@@ -772,6 +772,7 @@ methods! {
                 ProviderCommandPathNotRunnable,
                 ProviderCapabilityUnsupported,
                 ProviderAccountNotAuthenticated,
+                ProviderAccountSignInInFlight,
             ],
         },
         /// `Continue from here`: the session's last good point becomes its end, its damaged events

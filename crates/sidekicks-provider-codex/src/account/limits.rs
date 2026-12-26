@@ -1,20 +1,11 @@
-//! Codex's limits read of one account's home: `account/rateLimits/read` on the home's own service,
-//! or on the transient service on that home, never on a service of another home. The read
-//! answers its windows with the plan its reply named, the email and plan the home's account read
-//! names, and the sign-in's last renewal from the home's `auth.json`, and keeps its reset credits
-//! on the account's row. A read that answers no figures reads as a lost sign-in when the home's own
-//! account read finds none signed in, or when it needed a renewal (an expired access token), the
-//! usage server refused the sign-in, and the home's `auth.json` stayed unchanged, twice in a row; a
-//! read the server never answered, as with no network, says nothing of the sign-in. A read in the
-//! home of the account the switching service carries hands that service the home's tokens again
-//! when the read left them renewed, and fails when that hand fails.
-
-use std::path::Path;
+//! Read `account/rateLimits/read` on the selected home's own or transient service.
+//! Codex reports the windows, reset credits and account identity. Only a file-backed login
+//! supplies renewal details or hands renewed tokens to the switching service.
 
 use jiff::Timestamp;
 use sidekicks_contracts::provider::account::label::plan_names_account;
 use sidekicks_contracts::provider::account::record::{
-    PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN, ProviderAccountId,
+    PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN, ProviderAccountId, ProviderAuthMode,
 };
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -29,14 +20,19 @@ use sidekicks_std::mutex_lock::lock;
 
 use crate::account::auth_file::{CodexAuthFile, read_codex_auth_file};
 use crate::account::{CodexAccountLegs, switch};
-use crate::auth_status::{CODEX_ACCOUNT_READ_TIMEOUT, CodexAccountReading, read_codex_account};
-use crate::rate_limits::{CodexRateLimitFiling, CodexRateLimitRead};
-use crate::service::home::{CodexServiceHome, codex_account_home_kind};
+use crate::auth_status::{
+    CODEX_ACCOUNT_READ_TIMEOUT, CodexAccountReading, read_codex_account, read_codex_auth_mode,
+};
+use crate::rate_limits::CodexRateLimitRead;
+use crate::service::home::{CodexHomeKind, CodexServiceHome, codex_account_home_kind};
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 
 /// Dead renewals in a row that read as a lost sign-in.
 const DEAD_RENEWALS_FOR_SIGN_IN_GONE: u8 = 2;
+
+// Codex includes the usage server's status only when the server answered.
+const CODEX_SIGN_IN_REFUSED_STATUS: &str = "failed: 401 Unauthorized;";
 
 // What the read on the home's service answered: its reply with the home's account read, or Codex's
 // refusal as judged by that read, and whether the usage server answered it by refusing the
@@ -52,14 +48,8 @@ enum LimitsRead {
     },
 }
 
-/// Reads `provider_account_id`'s limits in `folders`' Codex home, whatever its sign-in: Codex
-/// answers a sign-in it reads no limits for, an API key with no usage address among them, with a
-/// refusal that reads out of scope. The sign-in reads as gone when the home's account read finds
-/// none signed in, or on the second read in a row that needed a renewal, had the sign-in refused
-/// by the usage server and left the home's `auth.json` unchanged. Fails when the account cannot be
-/// read from the registry, the home's `auth.json` cannot be read, the service cannot start, the
-/// read gets no answer, its reset credits cannot be kept, or the switching service carrying the
-/// account refuses or never answers the renewed sign-in handed to it.
+/// Reads the registered account's limits and checks its sign-in on a refusal.
+/// Fails on registry, credential, service, reset credit storage or renewed login errors.
 pub(super) async fn observe_codex_limits(
     legs: &CodexAccountLegs,
     provider_account_id: ProviderAccountId,
@@ -71,26 +61,36 @@ pub(super) async fn observe_codex_limits(
         .read(provider_account_id.clone())
         .await
         .map_err(|error| DriverError::Internal(Box::new(error)))?;
-    let mode = registered.observed_auth_mode;
-    let codex_home = folders.configuration_folder;
-    let before = read_codex_auth_file(&codex_home)
-        .await
-        .map_err(|error| DriverError::Internal(Box::new(error)))?;
     let home = CodexServiceHome {
-        codex_home: codex_home.clone(),
-        kind: codex_account_home_kind(provider_account_id.clone(), mode),
+        codex_home: folders.configuration_folder.clone(),
+        kind: codex_account_home_kind(provider_account_id.clone(), registered.observed_auth_mode),
     };
-    let read = legs
-        .registry
-        .read_on_home(home, |service| async move {
-            read_limits(&legs.rate_limits, &service).await
-        })
-        .await?;
+    // A pasted key lives in memory. Any auth.json on that home belongs to another login.
+    let token_home = matches!(home.kind, CodexHomeKind::Account(_)).then_some(&folders);
+    let before = read_renewal(token_home).await?;
+    let read = {
+        let held = legs
+            .registry
+            .hold_credential_service(home, &folders)
+            .await?;
+        let selected = &held;
+        selected
+            .access(|service| async move {
+                let limits = legs.rate_limits.read_whole(&service).await;
+                // A second account request must still use the selected home.
+                selected.verify().await?;
+                finish_limits_read(limits, &service).await
+            })
+            .await?
+    };
     let (observation, reset_credits, refusal) = match read {
         LimitsRead::Read { read, account } if !read.windows.is_empty() => (
             ProviderObservation::Figures(ProviderAccountFigures {
                 identity: name_account(read.plan, account),
-                refreshed_at: read_refreshed_at(&codex_home).await?,
+                refreshed_at: read_renewal(token_home)
+                    .await?
+                    .and_then(|file| file.last_refresh)
+                    .and_then(WireInstant::from_timestamp),
                 windows: read.windows,
             }),
             Some(read.reset_credits_available),
@@ -112,10 +112,13 @@ pub(super) async fn observe_codex_limits(
             .await
             .map_err(|error| DriverError::Internal(Box::new(error)))?;
     }
+    let Some(token_home) = token_home else {
+        return Ok(observation);
+    };
     // The read may have renewed the sign-in, which the switching service then takes again. A
     // hand that fails fails the read, so the account's status says so; the token it did not take
     // still reads as renewed, so the next read hands it again.
-    switch::hand_switching_service_again(legs, &provider_account_id, &codex_home).await?;
+    switch::hand_switching_service_again(legs, &provider_account_id, token_home).await?;
     match (&observation, refusal) {
         (ProviderObservation::Figures(_), _) => {
             lock(&legs.dead_renewals).remove(&provider_account_id);
@@ -124,15 +127,7 @@ pub(super) async fn observe_codex_limits(
         // Only a refusal of the sign-in the usage server answered judges the renewal; a read it
         // never answered leaves the count as it was.
         (ProviderObservation::RefusedInBand | ProviderObservation::Unanswered, Some(message)) => {
-            judge_renewal(
-                legs,
-                &registered,
-                &codex_home,
-                before,
-                observation,
-                &message,
-            )
-            .await
+            judge_renewal(legs, &registered, token_home, before, observation, &message).await
         }
         (ProviderObservation::RefusedInBand | ProviderObservation::Unanswered, None)
         | (
@@ -166,15 +161,15 @@ pub(super) fn name_account(
     }
 }
 
-// When Codex last renewed the home's sign-in, from its `auth.json`; `None` where the file or its
-// mark is absent.
-async fn read_refreshed_at(codex_home: &Path) -> Result<Option<WireInstant>, DriverError> {
-    let auth_file = read_codex_auth_file(codex_home)
+async fn read_renewal(
+    token_home: Option<&ProviderAccountFolders>,
+) -> Result<Option<CodexAuthFile>, DriverError> {
+    let Some(folders) = token_home else {
+        return Ok(None);
+    };
+    read_codex_auth_file(folders)
         .await
-        .map_err(|error| DriverError::Internal(Box::new(error)))?;
-    Ok(auth_file
-        .and_then(|auth_file| auth_file.last_refresh)
-        .and_then(WireInstant::from_timestamp))
+        .map_err(|error| DriverError::Internal(Box::new(error)))
 }
 
 // Counts a read that answered no figures as a dead renewal when the access token in `before` had
@@ -184,7 +179,7 @@ async fn read_refreshed_at(codex_home: &Path) -> Result<Option<WireInstant>, Dri
 async fn judge_renewal(
     legs: &CodexAccountLegs,
     account: &RegisteredAccount,
-    codex_home: &Path,
+    folders: &ProviderAccountFolders,
     before: Option<CodexAuthFile>,
     observation: ProviderObservation,
     message: &str,
@@ -199,9 +194,7 @@ async fn judge_renewal(
     if !needed_renewal {
         return Ok(observation);
     }
-    let after = read_codex_auth_file(codex_home)
-        .await
-        .map_err(|error| DriverError::Internal(Box::new(error)))?;
+    let after = read_renewal(Some(folders)).await?;
     let is_unchanged = after.is_some_and(|after| {
         after.last_refresh == before.last_refresh
             && after.access_token_expiry == before.access_token_expiry
@@ -239,46 +232,28 @@ fn sign_in_gone(message: &str) -> ProviderObservation {
     }
 }
 
-// What Codex's refusal of a limits read carries where the usage server answered it by refusing
-// the sign-in: Codex writes the server's status into the message, a read that never reached the
-// server carrying no status at all.
-const CODEX_SIGN_IN_REFUSED_STATUS: &str = "failed: 401 Unauthorized;";
-
-// Codex's refusal of a limits read for a sign-in it reads no limits for, an API key among them,
-// where its provider names no usage address, as `get_account_rate_limits_response` in
-// `codex-rs/app-server/src/request_processors/account_processor.rs` words it at `rust-v0.175.0`.
-// Matched on its words: its code is the invalid-request code its other refusals share, and it
-// carries no reason. Reworded, it falls to the other refusals' path.
-const CODEX_NO_LIMITS_SIGN_IN_REFUSAL: &str = "chatgpt authentication required to read rate limits";
-
-// Reads the account's limits on `service`, started, through `rate_limits` and the account that
-// answered them, which names it where that read succeeds. Codex's refusal for a sign-in it reads
-// no limits for is out of scope; on any other refusal it reads the home's sign-in without a
-// refresh: none signed in is a lost sign-in, one signed in a refused or throttled read, and an
-// unreadable answer neither.
-async fn read_limits(
-    rate_limits: &CodexRateLimitFiling,
+// Only a refused read needs the sign-in kind to decide whether limits apply.
+// A key with a usage address can return figures.
+async fn finish_limits_read(
+    limits: Result<CodexRateLimitRead, CodexError>,
     service: &CodexService,
 ) -> Result<LimitsRead, DriverError> {
-    match rate_limits.read_whole(service).await {
+    match limits {
         Ok(read) => Ok(LimitsRead::Read {
             read,
             account: read_naming_account(service).await,
         }),
-        Err(CodexError::ProviderRequest { message, .. })
-            if message.contains(CODEX_NO_LIMITS_SIGN_IN_REFUSAL) =>
-        {
-            Ok(LimitsRead::Refused {
-                observation: ProviderObservation::OutOfScope,
-                refusal: None,
-            })
-        }
         Err(CodexError::ProviderRequest { message, .. }) => {
             let account =
                 read_codex_account(&*service.connection()?, CODEX_ACCOUNT_READ_TIMEOUT).await?;
             Ok(LimitsRead::Refused {
                 observation: match account {
                     CodexAccountReading::SignedOut => sign_in_gone(&message),
+                    CodexAccountReading::SignedIn { kind, .. }
+                        if read_codex_auth_mode(&kind) == ProviderAuthMode::ApiKey =>
+                    {
+                        ProviderObservation::OutOfScope
+                    }
                     CodexAccountReading::SignedIn { .. } => ProviderObservation::RefusedInBand,
                     CodexAccountReading::Unreadable => ProviderObservation::Unanswered,
                 },

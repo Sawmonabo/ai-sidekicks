@@ -15,15 +15,16 @@ use sidekicks_std::elapsed::elapsed_ms_since;
 use sidekicks_std::error_description::describe_error;
 use tokio::time::Instant;
 
-use crate::app_server_protocol::{THREAD_DELETE_METHOD, ThreadDeleteParams};
+use crate::app_server_protocol::ThreadDeleteParams;
 use crate::service::home::CodexConversationHome;
-use crate::service::registry::CodexServiceRegistry;
+use crate::service::registry::account_home_read::HeldServiceOnHome;
+use crate::service::registry::{CodexServiceRegistry, PurgeSelection};
 use crate::service::supervisor::{CodexService, CodexServiceId};
 use crate::session::errors::CodexError;
 use crate::session::helper_roles::remove_codex_helper_roles;
 use crate::session::recovery::CodexServiceRecovery;
 use crate::session::recovery::build_move::CodexServiceRestart;
-use crate::session::slots::let_go_codex_thread;
+use crate::transport::connection::CodexAppServerConnection;
 
 /// How long a conversation's `thread/delete` may wait for Codex's answer before the purge fails
 /// and restarts the service.
@@ -70,7 +71,7 @@ pub(crate) async fn purge_codex_conversations(
     }
     for conversation in &params.conversations {
         let account = &conversation.provider_account_id;
-        let held = match services
+        let (held, selected) = match services
             .purge_service(
                 params.place.as_ref(),
                 account,
@@ -78,7 +79,7 @@ pub(crate) async fn purge_codex_conversations(
             )
             .await
         {
-            Ok(held) => held,
+            Ok(selection) => selection,
             Err(error) => {
                 failures.push(error);
                 continue;
@@ -97,13 +98,17 @@ pub(crate) async fn purge_codex_conversations(
                 }
                 .into(),
             );
-        } else if let Err(error) = delete_conversation(service, start_bound, thread_id).await {
+        } else if let Err(error) =
+            delete_conversation(&held, selected, start_bound, thread_id).await
+        {
             if error.is_past_deadline() && !held.is_transient() {
                 restarts.restart(service);
             }
             failures.push(error.into());
         }
-        held.release().await;
+        if let Err(error) = held.release().await {
+            failures.push(error.into());
+        }
     }
     if failures.is_empty() {
         Ok(())
@@ -129,23 +134,40 @@ impl From<CodexPurgeFailed> for DriverError {
 }
 
 /// Unloads and deletes a conversation. Fails on a service error or a refusal from Codex.
-pub(super) async fn delete_conversation(
-    service: &CodexService,
+async fn delete_conversation(
+    held: &HeldServiceOnHome,
+    selected: PurgeSelection,
     start_bound: Duration,
     thread_id: &str,
 ) -> Result<(), CodexError> {
-    service.ensure_started(start_bound).await?;
-    let_go_codex_thread(service, thread_id).await;
+    let service = held.service();
+    if !held.is_transient() {
+        service.ensure_started(start_bound).await?;
+        held.verify().await?;
+    }
+    let connection = service.connection()?;
+    service
+        .reserve_dormant(&connection, thread_id, Some(selected))?
+        .delete()
+        .await?;
+    held.verify().await
+}
+
+/// Delete only through the dial on which the caller unloaded the conversation.
+pub(crate) async fn delete_conversation_on(
+    connection: &CodexAppServerConnection,
+    thread_id: &str,
+    selected: Option<&PurgeSelection>,
+) -> Result<(), CodexError> {
     let began = Instant::now();
-    let deleted = service
-        .connection()?
-        .request_within(
-            THREAD_DELETE_METHOD,
+    let deleted = connection
+        .delete_thread(
             &ThreadDeleteParams {
                 saved_side_chat_ids: None,
                 thread_id: thread_id.to_owned(),
             },
             CODEX_THREAD_DELETE_TIMEOUT,
+            selected,
         )
         .await;
     tracing::debug!(
@@ -153,8 +175,7 @@ pub(super) async fn delete_conversation(
         elapsed_ms = elapsed_ms_since(began).get(),
         "a codex conversation's delete ended"
     );
-    deleted?;
-    Ok(())
+    deleted
 }
 
 #[cfg(test)]

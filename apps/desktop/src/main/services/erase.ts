@@ -47,7 +47,7 @@ export async function finishDesktopErase(
   if (warnings.length > 0) {
     dialog.showMessageBoxSync({
       type: "warning",
-      message: "Some data could not be erased",
+      message: "Erase all data · Warnings",
       detail: warnings.join("\n"),
       buttons: [canRestart ? "Restart the app" : "Close the app"],
     });

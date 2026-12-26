@@ -19,13 +19,12 @@ use sidekicks_provider::driver::mcp_server::write::{
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use tokio::time::Instant;
 
-use super::edit::{ClaudeEditTarget, edit_claude_mcp_entry, refused_by_daemon};
+use super::edit::refused_by_daemon;
 use super::observe::observe_claude_mcp_server;
-use super::project_key::resolve_claude_config_project_key;
-use super::{ClaudePersonConfigFiles, SERVERS_FILE, is_refused};
+use super::publication::ConfigAccess;
+use super::{ClaudePersonConfigFiles, is_refused};
 use crate::lifecycle::ClaudeDriver;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
-use crate::session::settings_file::ClaudeSettingsReadError;
 use crate::spawn::one_shot_command::{
     CLAUDE_MCP_WRITE_TIMEOUT, ClaudeCommandInput, ClaudeOneShotError, run_claude_one_shot,
 };
@@ -83,14 +82,16 @@ impl ClaudeDriver {
     pub(crate) async fn mcp_config_in(
         &self,
         guest: Option<&sidekicks_provider::wsl::GuestHome>,
-    ) -> (ClaudePersonConfigFiles, PathBuf) {
-        let person = ClaudePersonConfigFiles::for_process(&self.sources, guest).await;
+    ) -> Result<(ClaudePersonConfigFiles, PathBuf), DriverError> {
+        let person = ClaudePersonConfigFiles::for_process(&self.sources, guest, None)
+            .await
+            .map_err(config_unreadable)?;
         let plugins = person
             .user_settings
             .parent()
             .expect("settings are in a config folder")
             .to_owned();
-        (person, plugins)
+        Ok((person, plugins))
     }
 
     /// What Claude Code's config holds for `binding`, read from the person's own files and the
@@ -114,19 +115,27 @@ impl ClaudeDriver {
                 ),
                 None => None,
             };
-        let (person, plugin_home) = self.mcp_config_in(guest.as_ref()).await;
+        let (person, plugin_home) = self.mcp_config_in(guest.as_ref()).await?;
+        if matches!(
+            binding,
+            McpServerBindingRef::Project { .. }
+                | McpServerBindingRef::Local { .. }
+                | McpServerBindingRef::User { .. }
+        ) {
+            return ConfigAccess {
+                sources: &self.sources,
+                guest: guest.as_ref(),
+                person: &person,
+            }
+            .observe(binding)
+            .await
+            .map_err(config_unreadable);
+        }
         observe_claude_mcp_server(&person, &plugin_home, binding)
             .await
             .map_err(|error| {
                 if is_refused(&error) {
-                    DriverError::from(DomainError {
-                        source: Some(Box::new(error)),
-                        ..DomainError::new(
-                            "the Claude Code config file that holds this server was refused \
-                             access",
-                            RefusalCode::McpServerConfigUnreadable,
-                        )
-                    })
+                    config_unreadable(error)
                 } else {
                     DriverError::Internal(Box::new(error))
                 }
@@ -189,7 +198,10 @@ impl ClaudeDriver {
             Ok(executable) => executable,
             Err(error) => return refused_by_daemon(UNWRITTEN_CONTEXT, &error),
         };
-        let place = ClaudeMcpWritePlace::of(binding, &sources.home_folder);
+        let home = guest
+            .as_deref()
+            .map_or(&sources.home_folder, |guest| &guest.user_home);
+        let place = ClaudeMcpWritePlace::of(binding, home);
         let command = ClaudeMcpCommand {
             sources,
             executable: &executable,
@@ -197,48 +209,60 @@ impl ClaudeDriver {
             deadline,
         };
         let server_name = place.server_name.as_str();
-        match change {
-            ClaudeMcpChange::Edit(entry) => {
-                let (person, _plugin_home) = self.mcp_config_in(guest.as_deref()).await;
-                let target = match edit_target(binding, &person).await {
-                    Ok(target) => target,
-                    Err(error) => return refused_by_daemon(UNWRITTEN_CONTEXT, &error),
-                };
-                match edit_claude_mcp_entry(
-                    target,
-                    place.server_name,
-                    entry,
-                    &before.entry,
-                    deadline,
-                )
-                .await
-                {
-                    McpServerWriteOutcome::Applied { .. } => {}
-                    outcome @ (McpServerWriteOutcome::Refused(_)
-                    | McpServerWriteOutcome::Unknown) => return outcome,
-                }
+        let person = match ClaudePersonConfigFiles::for_process(
+            sources,
+            guest.as_deref(),
+            Some(&executable.environment),
+        )
+        .await
+        {
+            Ok(person) => person,
+            Err(error) => return refused_by_daemon(UNWRITTEN_CONTEXT, &error),
+        };
+        let access = ConfigAccess {
+            sources,
+            guest: guest.as_deref(),
+            person: &person,
+        };
+        let binding = binding.binding();
+        let desired = match change {
+            ClaudeMcpChange::Edit(entry) => Some(entry),
+            ClaudeMcpChange::Remove => None,
+        };
+        let selected = match access.prepare(&binding, before, desired, deadline).await {
+            Ok(selected) => selected,
+            Err(outcome) => return outcome,
+        };
+        let unknown = McpServerWriteOutcome::Unknown {
+            reload_failure: None,
+        };
+        if desired.is_some() {
+            if command.run(&[GET_COMMAND, server_name]).await.is_err() {
+                return unknown;
             }
-            ClaudeMcpChange::Remove => {
-                return match command
-                    .run(&[REMOVE_COMMAND, server_name, SCOPE_FLAG, place.scope])
-                    .await
-                {
-                    Ok(()) => McpServerWriteOutcome::Applied {
-                        reload_failure: None,
-                    },
-                    Err(outcome) => outcome,
-                };
-            }
+        } else if let Err(outcome) = command
+            .run(&[REMOVE_COMMAND, server_name, SCOPE_FLAG, place.scope])
+            .await
+        {
+            return outcome;
         }
-        // Claude Code's own read-back, after the lock is released; a read-back that does not
-        // answer cleanly leaves the write for the service to observe.
-        match command.run(&[GET_COMMAND, server_name]).await {
-            Ok(()) => McpServerWriteOutcome::Applied {
+        match tokio::time::timeout_at(deadline, access.confirmed(&binding, selected, desired)).await
+        {
+            Ok(true) => McpServerWriteOutcome::Applied {
                 reload_failure: None,
             },
-            Err(_unread) => McpServerWriteOutcome::Unknown,
+            Ok(false) | Err(_) => unknown,
         }
     }
+}
+
+fn config_unreadable(error: impl Error + Send + Sync + 'static) -> DriverError {
+    DomainError::new(
+        "The Claude Code config file for this server could not be read.",
+        RefusalCode::McpServerConfigUnreadable,
+    )
+    .with_source(error)
+    .into()
 }
 
 impl<'binding> ClaudeMcpWritePlace<'binding> {
@@ -270,45 +294,6 @@ impl<'binding> ClaudeMcpWritePlace<'binding> {
             },
         }
     }
-}
-
-// The file an add or an update of `binding` edits: the person's config, at the project's key for a
-// `local` binding, as Claude Code keys it, or the project's `.mcp.json` for a `project` one. Fails
-// as the key's resolve does.
-async fn edit_target(
-    binding: &McpWritableBindingRef,
-    person: &ClaudePersonConfigFiles,
-) -> Result<ClaudeEditTarget, ClaudeSettingsReadError> {
-    Ok(match binding {
-        McpWritableBindingRef::User { .. } => ClaudeEditTarget::PersonConfig {
-            path: person.person_config.clone(),
-            project_key: None,
-        },
-        McpWritableBindingRef::Local {
-            scope_ref, place, ..
-        } => ClaudeEditTarget::PersonConfig {
-            path: person.person_config.clone(),
-            project_key: Some(
-                resolve_claude_config_project_key(
-                    &sidekicks_platforms::wsl::host_path(
-                        place.as_ref(),
-                        Path::new(scope_ref.as_str()),
-                    )
-                    .to_string_lossy(),
-                )
-                .await?,
-            ),
-        },
-        McpWritableBindingRef::Project {
-            scope_ref, place, ..
-        } => ClaudeEditTarget::ProjectServersFile {
-            path: sidekicks_platforms::wsl::host_path(
-                place.as_ref(),
-                Path::new(scope_ref.as_str()),
-            )
-            .join(SERVERS_FILE),
-        },
-    })
 }
 
 impl ClaudeMcpCommand<'_> {
@@ -343,12 +328,20 @@ impl ClaudeMcpCommand<'_> {
                     error = &error as &(dyn Error + 'static),
                     "a Claude Code MCP command's end is not known"
                 );
-                return Err(McpServerWriteOutcome::Unknown);
+                return Err(McpServerWriteOutcome::Unknown {
+                    reload_failure: None,
+                });
             }
-            Err(_elapsed) => return Err(McpServerWriteOutcome::Unknown),
+            Err(_elapsed) => {
+                return Err(McpServerWriteOutcome::Unknown {
+                    reload_failure: None,
+                });
+            }
         };
         if ended.exit.signal_name.is_some() {
-            return Err(McpServerWriteOutcome::Unknown);
+            return Err(McpServerWriteOutcome::Unknown {
+                reload_failure: None,
+            });
         }
         if ended.is_success() {
             return Ok(());
@@ -371,8 +364,7 @@ mod tests {
     use sidekicks_contracts::mcp::server::McpWritableBindingRef;
     use sidekicks_platforms::{make_folder_link, real_path};
     use sidekicks_provider::driver::mcp_server::write::{
-        McpServerEntry, McpServerObserved, McpServerObservedEntry, McpServerWrite,
-        McpServerWriteOutcome, McpServerWriteRefusal,
+        McpServerEntry, McpServerWrite, McpServerWriteOutcome, McpServerWriteRefusal,
     };
     use sidekicks_std::file::atomic_write::write_file_atomically;
     use tempfile::TempDir;
@@ -476,14 +468,6 @@ mod tests {
         }
     }
 
-    fn observed(entry: McpServerObservedEntry) -> McpServerObserved {
-        McpServerObserved {
-            entry,
-            config_version: None,
-            config_files: Vec::new(),
-        }
-    }
-
     // An add edits the file of its scope, made where it is not there yet, and runs no command but
     // the read-back, in the project's root for a `project` or `local` binding and in the home for
     // a `user` one, under the person's own `CLAUDE_CONFIG_DIR`, so no value it carries reaches a
@@ -501,15 +485,18 @@ mod tests {
             "args": ["docs"],
             "env": {"DOCS_TOKEN": "SECRET-VALUE"},
         });
+        let binding = stand_in.binding(scope);
+        let before = stand_in
+            .driver
+            .observe_mcp_server(&binding.binding())
+            .await
+            .expect("the binding reads");
         let write = McpServerWrite::Upsert {
-            binding: stand_in.binding(scope),
+            binding,
             entry: McpServerEntry::from_json(added.clone()),
         };
 
-        let outcome = stand_in
-            .driver
-            .write_mcp_server(&write, &observed(McpServerObservedEntry::Absent))
-            .await;
+        let outcome = stand_in.driver.write_mcp_server(&write, &before).await;
 
         assert_eq!(
             outcome,
@@ -545,19 +532,23 @@ mod tests {
     #[tokio::test]
     async fn a_refusal_carries_no_value_the_command_quoted() {
         let stand_in = StandIn::new().await;
+        tokio::fs::write(
+            stand_in.folder("config").join(".claude.json"),
+            json!({"mcpServers": {"docs": {"command": "npx"}}}).to_string(),
+        )
+        .await
+        .unwrap();
         tokio::fs::write(stand_in.folder("refuse"), "")
             .await
             .unwrap();
-        let write = McpServerWrite::Remove {
-            binding: stand_in.binding("user"),
-        };
-        let before =
-            McpServerObservedEntry::Present(McpServerEntry::from_json(json!({"command": "npx"})));
-
-        let outcome = stand_in
+        let binding = stand_in.binding("user");
+        let before = stand_in
             .driver
-            .write_mcp_server(&write, &observed(before))
-            .await;
+            .observe_mcp_server(&binding.binding())
+            .await
+            .expect("the binding reads");
+        let write = McpServerWrite::Remove { binding };
+        let outcome = stand_in.driver.write_mcp_server(&write, &before).await;
 
         let McpServerWriteOutcome::Refused(McpServerWriteRefusal::Provider { words }) = outcome
         else {

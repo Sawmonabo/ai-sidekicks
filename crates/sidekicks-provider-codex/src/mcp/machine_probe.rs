@@ -17,7 +17,6 @@ use sidekicks_provider::driver::mcp_server::status::{
     McpServerReading, McpServerStatusEmission, McpServerStatusIngestResult,
 };
 use sidekicks_provider::driver::mcp_server::write::{ENTRY_SWITCH_MEMBER, McpServerEntry};
-use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::app_server_protocol::{
@@ -31,7 +30,7 @@ use crate::mcp::inspection::ListedServer;
 use crate::mcp::status_list::{list_codex_mcp_server_status_pages, list_codex_mcp_server_statuses};
 use crate::service::command_line::compose_own_thread_unload;
 use crate::service::supervisor::CodexService;
-use crate::session::detached_conversation::{CodexDetachedFrame, CodexDetachedFrames};
+use crate::session::detached_conversation::{CodexDetachedFrames, CodexDetachedReceiver};
 use crate::session::errors::CodexError;
 use crate::thread::settings::MCP_SERVERS_KEY;
 use crate::thread::view::read_thread;
@@ -388,7 +387,7 @@ fn find_probe_place(
 async fn probe_site(
     service: &CodexService,
     connection: CodexAppServerConnection,
-    mut frames: mpsc::UnboundedReceiver<CodexDetachedFrame>,
+    mut frames: CodexDetachedReceiver,
     site: &CodexMcpProbeSite,
 ) -> Result<Vec<McpProbeReading>, CodexError> {
     for server in &site.servers {
@@ -472,7 +471,7 @@ fn compose_probe_overrides(site: &CodexMcpProbeSite) -> Map<String, Value> {
 // Only a server still starting after the first read needs a notice and a fresh tool list.
 async fn wait_for_startups(
     connection: &CodexAppServerConnection,
-    frames: &mut mpsc::UnboundedReceiver<CodexDetachedFrame>,
+    frames: &mut CodexDetachedReceiver,
     thread_id: &str,
     site: &CodexMcpProbeSite,
 ) -> Result<HashMap<String, McpServerStatusEmission>, CodexError> {
@@ -515,6 +514,7 @@ async fn wait_for_startups(
     while !pending.is_empty() {
         let Ok(Some((method, params))) = tokio::time::timeout_at(deadline, frames.recv()).await
         else {
+            frames.check()?;
             break;
         };
         if method != MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD {

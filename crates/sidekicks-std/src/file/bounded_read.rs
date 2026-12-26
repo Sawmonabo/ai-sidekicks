@@ -19,7 +19,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use sidekicks_platforms::{FileFacts, RegularFileOpen, file_facts_of, open_regular_file};
+use sidekicks_platforms::{
+    FileFacts, HeldFolder, RegularFileOpen, entry_identity, file_facts_of, open_regular_file,
+};
 use tokio::sync::{Semaphore, SemaphorePermit, oneshot};
 
 use crate::mutex_lock::lock;
@@ -80,6 +82,43 @@ impl FileSnapshot {
         };
         let facts = file_facts_of(&file)?;
         check(&facts)?;
+        Self::read_open(file, facts, limit)
+    }
+
+    /// Read a single-name file from its selected parent. Only a missing file returns
+    /// `None`. Fail on a displaced directory, changed entry or oversized read. Blocks.
+    pub fn read_isolated(
+        parent: &HeldFolder,
+        path: &Path,
+        limit: usize,
+    ) -> io::Result<Option<Self>> {
+        let folder = path.parent().ok_or(ErrorKind::InvalidInput)?;
+        let name = Path::new(path.file_name().ok_or(ErrorKind::InvalidInput)?);
+        let Some((file, facts)) = parent.open_isolated_file(folder, name)? else {
+            return Ok(None);
+        };
+        let snapshot = Self::read_open(file, facts, limit)?;
+        parent.require_named_entry(folder)?;
+        if entry_identity(path)?.identity != facts.identity {
+            return Err(ErrorKind::NotFound.into());
+        }
+        Ok(Some(snapshot))
+    }
+
+    /// Recheck the selected parent, named file and its entire contents, including
+    /// permissions. A different or missing file returns false. Other read errors fail.
+    pub fn matches_isolated(&self, parent: &HeldFolder, path: &Path) -> io::Result<bool> {
+        match Self::read_isolated(parent, path, self.bytes.len()) {
+            Ok(Some(current)) => self.still_matches(&current),
+            Ok(None) => Ok(false),
+            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::FileTooLarge) => {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn read_open(file: File, facts: FileFacts, limit: usize) -> io::Result<Self> {
         if facts.size > limit as u64 {
             return Err(ErrorKind::FileTooLarge.into());
         }

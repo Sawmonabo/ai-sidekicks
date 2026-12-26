@@ -3,14 +3,14 @@
 //! legs and a helper mode's, run with no daemon serving, both sign a home out through it.
 
 use std::io;
-use std::path::{Path, PathBuf};
 
-use sidekicks_platforms::Spawner;
+use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::ProviderAccountFolders;
+use sidekicks_provider::driver::contract::account::ProviderSignOutProgress;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 
-use crate::account::ClaudeAccountProcessSources;
+use crate::account::{ClaudeAccountCommand, ClaudeAccountProcessSources};
+use crate::lifecycle::internal;
 use crate::session::settings_file::ClaudeSettingsReadError;
 use crate::spawn::one_shot_command::{ClaudeCommandInput, ClaudeOneShotError, run_claude_one_shot};
 
@@ -50,55 +50,46 @@ enum ClaudeSignOutError {
 /// because the output can name the account.
 pub(super) async fn sign_out_claude_home(
     sources: &ClaudeAccountProcessSources,
-    executable: &ResolvedProviderExecutable,
+    command: &ClaudeAccountCommand,
     folders: &ProviderAccountFolders,
+    progress: &mut ProviderSignOutProgress,
 ) -> Result<(), DriverError> {
     let (account_home, working_folder) = sources
-        .command_folders(executable, folders)
+        .command_folders(&command.executable, folders)
         .await
         .map_err(ClaudeSignOutError::WorkingFolder)
-        .map_err(|error| DriverError::Internal(Box::new(error)))?;
-    run_sign_out(
-        &sources.0.spawner,
-        executable,
-        &account_home,
-        working_folder,
-    )
-    .await
-    .map_err(|error| DriverError::Internal(Box::new(error)))
-}
-
-// Dropping the wait at the caller's bound kills the command.
-async fn run_sign_out(
-    spawner: &Spawner,
-    executable: &ResolvedProviderExecutable,
-    account_home: &Path,
-    working_folder: PathBuf,
-) -> Result<(), ClaudeSignOutError> {
+        .map_err(internal)?;
     let ended = run_claude_one_shot(
-        spawner,
-        executable,
+        &sources.0.spawner,
+        &command.executable,
         &CLAUDE_SIGN_OUT_ARGUMENTS,
-        Some(account_home),
+        Some(&account_home),
         &working_folder,
         None,
-        ClaudeCommandInput::Closed,
+        ClaudeCommandInput::SignOut {
+            folders,
+            progress,
+            temporary: command.temporary.as_ref().map(ReadFolder::selection),
+        },
     )
     .await
     .map_err(|error| match error {
         ClaudeOneShotError::Start(error) => ClaudeSignOutError::Start(error),
         ClaudeOneShotError::Wait(error) => ClaudeSignOutError::Wait(error),
         ClaudeOneShotError::SettingsCopy(error) => ClaudeSignOutError::SettingsCopy(error),
-    })?;
+    })
+    .map_err(internal)?;
     if ended.is_success() {
+        progress.confirmed();
         return Ok(());
     }
-    Err(match ended.exit.signal_name {
+    // Revocation precedes local deletion. A failed exit cannot tell us which steps ran.
+    Err(internal(match ended.exit.signal_name {
         Some(signal) => ClaudeSignOutError::Signaled { signal },
         None => ClaudeSignOutError::Failed {
             exit_code: ended.exit.exit_code,
         },
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -106,7 +97,9 @@ mod tests {
     use std::path::Path;
     use std::sync::Weak;
 
-    use sidekicks_provider::driver::contract::account::ProviderAccountLegs;
+    use sidekicks_provider::driver::contract::account::{
+        ProviderAccountLegs, ProviderSignOutProgress,
+    };
     use sidekicks_provider::driver::{DriverServices, ProviderAccountFolders};
     use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
     use sidekicks_std::file::atomic_write::write_file_atomically;
@@ -164,9 +157,13 @@ mod tests {
         let legs = test_account_legs(&services, Weak::new());
         let named = account_folders(root.path(), "one");
 
-        legs.sign_out_home(test_provider_account_id(), named.clone())
-            .await
-            .expect("the sign-out exits cleanly");
+        legs.sign_out_home(
+            test_provider_account_id(),
+            named.clone(),
+            &mut ProviderSignOutProgress::default(),
+        )
+        .await
+        .expect("the sign-out exits cleanly");
 
         let recorded = tokio::fs::read_to_string(root.path().join("sign-outs"))
             .await

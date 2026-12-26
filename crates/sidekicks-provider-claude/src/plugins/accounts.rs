@@ -139,7 +139,7 @@ async fn apply(
     driver
         .account_legs
         .own_setup
-        .hand_over(folder)
+        .hand_over(account)
         .await
         .map_err(internal)?;
     let current = records(folder).await?;

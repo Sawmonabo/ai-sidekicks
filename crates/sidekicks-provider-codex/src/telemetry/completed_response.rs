@@ -54,11 +54,10 @@ pub(crate) struct CodexCompletedResponse {
     pub(crate) service_tier: Option<BoundedText<1, EVENT_FIELD_MAX_LEN>>,
     /// The counts, input with its cached and written share inside it, as Codex's usage counts it.
     pub(crate) counts: UsageAxisCounts,
-    /// When the SDK observed the record, in Unix milliseconds by the process's wall clock; zero
-    /// where the record carries none.
+    /// The event time or, if absent, the SDK's observation time in Unix milliseconds.
+    /// Zero means neither timestamp is available.
     pub(crate) observed_at_ms: u64,
-    /// The account the request ran on, which the reader stamps from its launch's service by the
-    /// time it was observed; `None` where the service carries none.
+    /// The account proven by the launch or the request's own filing, if known.
     pub(crate) provider_account_id: Option<ProviderAccountId>,
 }
 
@@ -136,6 +135,15 @@ pub(crate) fn read_codex_completed_responses(
         .collect()
 }
 
+/// Prefer the event's own timestamp. The collector may have observed it after a switch.
+pub(super) fn record_time_ms(record: &LogRecord) -> u64 {
+    let nanos = match record.time_unix_nano {
+        0 => record.observed_time_unix_nano,
+        timestamp => timestamp,
+    };
+    nanos / 1_000_000
+}
+
 // `record` as a completed response; `None` for a record of another kind, the count-free twin or a
 // failed response.
 fn read_completed_response(
@@ -196,7 +204,7 @@ fn read_completed_response(
         model_id,
         service_tier,
         counts,
-        observed_at_ms: record.observed_time_unix_nano / 1_000_000,
+        observed_at_ms: record_time_ms(record),
         provider_account_id: None,
     }))
 }

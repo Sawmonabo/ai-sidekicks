@@ -78,6 +78,7 @@ pub(crate) struct CodexTurnEndWaiters {
 
 /// One bound on every wait of one act: its clock starts at the first wait that has something to
 /// wait for, so the bounds of several waits never add up.
+#[derive(Clone)]
 pub(crate) struct CodexTurnEndDeadline {
     timeout: Duration,
     at: OnceLock<Instant>,

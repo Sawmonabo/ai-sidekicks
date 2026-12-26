@@ -11,9 +11,10 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use sidekicks_provider::driver::session_messages::SessionMessageDelivery;
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
-use super::seat::{TerminalSeat, hold_while_commands_run, let_go};
-use super::{CodexTerminalExchangeError, require_terminal_session};
+use super::seat::{TerminalSeat, hold_while_commands_run};
+use super::{CodexTerminalExchangeError, TerminalDispatch, require_terminal_session};
 use crate::app_server_protocol::{
     ITEM_COMPLETED_METHOD, TURN_COMPLETED_METHOD, TURN_START_METHOD, TURN_STEER_METHOD,
     TurnItemsView, TurnSteerParams, USER_MESSAGE_ITEM_TYPE, UserInput,
@@ -69,25 +70,81 @@ pub(crate) enum CodexTerminalTurnEnd {
 /// resume or the message's request fails.
 pub(super) async fn deliver_to_terminal_session(
     service: &CodexService,
+    (primary, admission): TerminalDispatch,
     thread_id: &str,
     message: &SessionMessageDelivery,
 ) -> Result<CodexTerminalDelivery, CodexTerminalExchangeError> {
+    if admission.is_cancelled() {
+        return Err(withdrawn().into());
+    }
     require_terminal_session(service, thread_id).await?;
     let conversations = service.terminal_conversations();
-    // A seat the conversation's turn end took keeps holding it beside this one.
-    let claim = conversations.claim_seat(thread_id);
-    let seat = TerminalSeat::open(service, thread_id, claim).await?;
+    let mut seat = TerminalSeat::open(service, thread_id, None).await?;
     // Held from the resume to the write, so two sends never both read the conversation idle and
     // both open a turn: the second reads the first's turn running and steers into it.
-    let _writing = conversations.write_turn(thread_id).await;
-    Ok(deliver_on_seat(seat, message, service).await?)
+    let _writing = tokio::select! {
+        biased;
+        () = admission.cancelled() => return Err(withdrawn().into()),
+        writing = conversations.write_turn(thread_id) => writing,
+    };
+    if !Arc::ptr_eq(&primary, &service.connection()?) {
+        return Err(withdrawn().into());
+    }
+    let resumed =
+        request_bare_thread_resume(&seat.connection, thread_id, TurnItemsView::NotLoaded).await?;
+    let sent = write_message(&mut seat, &resumed, message, service, &admission).await;
+    let (turn_id, ended) = match sent {
+        Ok(TerminalWrite::Started(id)) => (id, Some(oneshot::channel())),
+        Ok(TerminalWrite::Steered(id)) => (id, None),
+        Err(error) => {
+            // The resumed conversation can own a command even if our write was withdrawn.
+            service
+                .dependencies()
+                .tasks
+                .spawn(hold_while_commands_run(seat));
+            return Err(error.into());
+        }
+    };
+    let (echo, echoed) = oneshot::channel();
+    let (ended, answer) = ended.unzip();
+    let delivery = CodexTerminalDelivery {
+        turn_id: turn_id.clone(),
+        echoed,
+        ended: answer,
+    };
+    let message_id = message.message_id.to_string();
+    service.dependencies().tasks.spawn(async move {
+        let Some(turn_end) = read_turn_end(&mut seat, &turn_id, Some((message_id, echo))).await
+        else {
+            // Let the sender reread the turn. A notification gap can leave the
+            // connection alive and still responsible for background commands.
+            drop(ended);
+            if seat.frames.check().is_err() {
+                hold_while_commands_run(seat).await;
+            }
+            return;
+        };
+        if let Some(ended) = ended {
+            // A sender that stopped waiting has no use for the turn's end.
+            let _unheard = ended.send(turn_end);
+        }
+        hold_while_commands_run(seat).await;
+    });
+    Ok(delivery)
+}
+
+// Only a turn still running at resume can deliver its end on the new seat.
+enum SeatRead {
+    Watched(Option<CodexTerminalTurnEnd>),
+    Ended(Box<RawValue>),
+    ReadList,
 }
 
 /// How the turn `turn_id` of `thread_id` on `service`, which is up, ended, read again once a
 /// seat's connection ended before it did: from the conversation's stored turn list on the
 /// daemon's own connection where the turn ended, whether or not a terminal still holds the
 /// conversation, its reply read from its items only where it answered, else on a new seat until
-/// it ends; a turn the seat's resume shows ended is answered from that and the seat let go. A
+/// it ends. A resumed seat stays until its background commands finish. A
 /// turn the list does not hold, which the service's stop lost from its record, failed as one that
 /// stop cut off. `None` where that seat's connection ended first too. Fails as the reads fail.
 pub(super) async fn reread_turn_end(
@@ -99,25 +156,49 @@ pub(super) async fn reread_turn_end(
     if let Some(end) = read_stored_turn_end(&connection, thread_id, turn_id).await? {
         return Ok(Some(end));
     }
-    let claim = service.terminal_conversations().claim_seat(thread_id);
-    let mut seat = TerminalSeat::open(service, thread_id, claim).await?;
-    let resumed =
-        request_bare_thread_resume(&seat.connection, thread_id, TurnItemsView::NotLoaded).await?;
-    match read_codex_resumed_newest_turn(&resumed).filter(|newest| newest.id == turn_id) {
-        Some(newest) if is_codex_turn_in_progress(&newest.turn) => {
-            Ok(read_turn_end(&mut seat, turn_id, None).await)
-        }
-        // The turn ended between the list and the seat's subscription, so no end reaches the seat.
-        Some(newest) => {
-            let_go(seat).await;
-            read_ended_turn(&connection, thread_id, turn_id, &newest.turn)
-                .await
-                .map(Some)
-        }
-        None => {
-            let_go(seat).await;
-            read_stored_turn_end(&connection, thread_id, turn_id).await
-        }
+    let mut seat = TerminalSeat::open(service, thread_id, None).await?;
+    let watched = turn_id.to_owned();
+    let (mut answer, reading) = oneshot::channel();
+    // Another target can win the wait while the resume is in flight. Finish that bounded
+    // request, then stop watching as soon as the caller leaves. The seat's claim kept
+    // the service's own command watcher from taking another seat.
+    service.dependencies().tasks.spawn(async move {
+        let newest = match request_bare_thread_resume(
+            &seat.connection,
+            &seat.thread_id,
+            TurnItemsView::NotLoaded,
+        )
+        .await
+        {
+            Ok(reply) => read_codex_resumed_newest_turn(&reply),
+            Err(error) => {
+                let _unheard = answer.send(Err(error));
+                return;
+            }
+        };
+        let read = match newest.filter(|turn| turn.id == watched) {
+            Some(turn) if is_codex_turn_in_progress(&turn.turn) => {
+                SeatRead::Watched(tokio::select! {
+                    biased;
+                    () = answer.closed() => None,
+                    end = read_turn_end(&mut seat, &watched, None) => end,
+                })
+            }
+            Some(turn) => SeatRead::Ended(turn.turn),
+            None => SeatRead::ReadList,
+        };
+        let _unheard = answer.send(Ok(read)).is_err();
+        hold_while_commands_run(seat).await;
+    });
+    let Ok(read) = reading.await else {
+        return Ok(None);
+    };
+    match read? {
+        SeatRead::Watched(end) => Ok(end),
+        SeatRead::Ended(turn) => read_ended_turn(&connection, thread_id, turn_id, &turn)
+            .await
+            .map(Some),
+        SeatRead::ReadList => read_stored_turn_end(&connection, thread_id, turn_id).await,
     }
 }
 
@@ -180,96 +261,89 @@ impl CodexTerminalTurnEnd {
     }
 }
 
-// Resumes the seat's conversation, which subscribes the seat to it, and writes `message` once the
-// reload is done: a turn of its own when no turn runs, else a steer into the running one. Then
-// holds the seat on the service until that turn ended and no command of the conversation runs, and
-// lets it go. Fails as the resume or the message's request fails, the seat then dropped.
-async fn deliver_on_seat(
-    mut seat: TerminalSeat,
+// Only the sender who opened a turn owns its answer.
+enum TerminalWrite {
+    Started(String),
+    Steered(String),
+}
+
+/// A listing or hook check made before a change cannot authorize a later write.
+pub(super) fn withdrawn() -> CodexError {
+    CodexError::Transport {
+        detail: "The Codex terminal service changed before the message could be sent.".to_owned(),
+        cause: None,
+    }
+}
+
+// A withdrawal can end the tool wait. Once a request queues, always await its receipt.
+async fn write_message(
+    seat: &mut TerminalSeat,
+    resumed: &RawValue,
     message: &SessionMessageDelivery,
     service: &CodexService,
-) -> Result<CodexTerminalDelivery, CodexError> {
-    let resumed =
-        request_bare_thread_resume(&seat.connection, &seat.thread_id, TurnItemsView::NotLoaded)
-            .await?;
+    admission: &CancellationToken,
+) -> Result<TerminalWrite, CodexError> {
+    if admission.is_cancelled() {
+        return Err(withdrawn());
+    }
     if let Some(hooks) = ThreadHooks::inherited(service).await? {
+        // Dropping a queued hook listing mid-flush would close the seat and
+        // could end a command still running on this conversation.
         hooks
-            .confirm(&seat.connection, &seat.thread_id, &resumed)
+            .confirm(&seat.connection, &seat.thread_id, resumed)
             .await?;
     }
-    let mut running_turn = read_codex_resumed_newest_turn(&resumed)
-        .filter(|newest| is_codex_turn_in_progress(&newest.turn));
-    if let Some(running) = &running_turn
-        && !await_tool_boundary(&mut seat, &running.id).await?
+    let running_turn = if let Some(running) = read_codex_resumed_newest_turn(resumed)
+        && is_codex_turn_in_progress(&running.turn)
+        && await_tool_boundary(seat, &running.id, admission).await?
     {
-        running_turn = None;
-    }
-    if service.is_retiring_terminal() {
-        return Err(CodexError::Transport {
-            detail: "This terminal session no longer accepts messages.".to_owned(),
-            cause: None,
-        });
-    }
-    let (turn_id, ended) = match running_turn {
+        Some(running.id)
+    } else {
+        None
+    };
+    seat.frames.check()?;
+    let overflow = seat.frames.overflow();
+    match running_turn {
         None => {
             let reply = seat
                 .connection
-                .request(
+                .request_guarded_start(
                     TURN_START_METHOD,
                     &terminal_turn_params(
                         &seat.thread_id,
                         compose_message_input(message, CodexArrivalMoment::Idle),
                         Some(message.message_id.to_string()),
                     ),
+                    &[admission, &overflow],
                 )
                 .await?;
-            (
-                read_turn_id(&reply, TURN_START_METHOD)?,
-                Some(oneshot::channel()),
-            )
+            Ok(TerminalWrite::Started(read_turn_id(
+                &reply,
+                TURN_START_METHOD,
+            )?))
         }
         Some(running) => {
             let reply = seat
                 .connection
-                .request(
+                .request_guarded_start(
                     TURN_STEER_METHOD,
                     &TurnSteerParams {
                         thread_id: seat.thread_id.clone(),
                         input: vec![compose_message_input(message, CodexArrivalMoment::MidTurn)],
-                        expected_turn_id: running.id.clone(),
+                        expected_turn_id: running.clone(),
                         client_user_message_id: Some(message.message_id.to_string()),
                         additional_context: None,
                         responsesapi_client_metadata: None,
                         responsesapi_client_metadata_patch: None,
                     },
+                    &[admission, &overflow],
                 )
                 .await?;
-            (read_steered_turn_id(&reply).unwrap_or(running.id), None)
+            Ok(TerminalWrite::Steered(
+                read_steered_turn_id(&reply).unwrap_or(running),
+            ))
         }
-    };
-    let (echo, echoed) = oneshot::channel();
-    let (ended, answer) = ended.unzip();
-    let delivery = CodexTerminalDelivery {
-        turn_id: turn_id.clone(),
-        echoed,
-        ended: answer,
-    };
-    let message_id = message.message_id.to_string();
-    service.dependencies().tasks.spawn(async move {
-        let Some(turn_end) = read_turn_end(&mut seat, &turn_id, Some((message_id, echo))).await
-        else {
-            // The connection ended, which let the conversation go with it.
-            return;
-        };
-        if let Some(ended) = ended {
-            // A sender that stopped waiting has no use for the turn's end.
-            let _unheard = ended.send(turn_end);
-        }
-        if hold_while_commands_run(&mut seat).await {
-            let_go(seat).await;
-        }
-    });
-    Ok(delivery)
+    }
 }
 
 // The text of `message` landing at `moment`, as one input item.
@@ -312,8 +386,16 @@ struct CompletedItem {
     item: serde_json::Map<String, Value>,
 }
 
-async fn await_tool_boundary(seat: &mut TerminalSeat, turn_id: &str) -> Result<bool, CodexError> {
-    while let Some((method, params)) = seat.next_frame().await {
+async fn await_tool_boundary(
+    seat: &mut TerminalSeat,
+    turn_id: &str,
+    admission: &CancellationToken,
+) -> Result<bool, CodexError> {
+    while let Some((method, params)) = tokio::select! {
+        biased;
+        () = admission.cancelled() => return Err(withdrawn()),
+        frame = seat.next_frame() => frame,
+    } {
         if method == TURN_COMPLETED_METHOD && read_turn_id(&params, &method)? == turn_id {
             return Ok(false);
         }
@@ -325,6 +407,7 @@ async fn await_tool_boundary(seat: &mut TerminalSeat, turn_id: &str) -> Result<b
             return Ok(true);
         }
     }
+    seat.frames.check()?;
     Err(CodexError::Transport {
         detail: "Codex disconnected before taking the message.".to_owned(),
         cause: None,

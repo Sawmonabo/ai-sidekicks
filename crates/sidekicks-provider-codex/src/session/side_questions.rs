@@ -1,17 +1,10 @@
-//! A side question on Codex: a throwaway, read-only copy of the session's conversation answers it
-//! in one turn, the person's answer is delivered as `session.sideQuestion.answered`, and the ask is
-//! answered once the copy's turn ended: with the answer, refused where Codex's policy refused the
-//! turn, else refused `provider.unavailable` in Codex's words for why no answer came. The copy runs
-//! under the daemon's read-only profile, which keeps the credential denies, asks nothing and
-//! reaches no tool server; another session's ask also runs it with the session's folder untrusted,
-//! so none of the person's project rules or hooks load, and delivers its answer to no stream. On a
-//! live session the copy is forked on the session's service and its frames are diverted before the
-//! session's own routing; on a resting one it is forked from the stored conversation on the
-//! account's service over a connection of its own, which only it reads. Its cost is metered apart
-//! from the session's turns, and the copy is let go once it answered or its session closed.
+//! A side question runs one turn on an ephemeral, read-only copy. A live session diverts
+//! the copy's frames before its own routing. A resting session uses a detached connection.
+//! Each copy meters its own usage. A person's answer is delivered as
+//! `session.sideQuestion.answered`. Another session's ask also disables project trust
+//! and returns the answer only to the requester.
 
 use std::collections::HashMap;
-use std::error::Error;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -39,7 +32,7 @@ use sidekicks_provider::port::usage_sink::{MeteredUsage, MeteredUsageOwner};
 use sidekicks_provider::run::delivery::{InboundDelivery, SessionScopedRow};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::text_cut::cut_to_code_points;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -70,7 +63,7 @@ use crate::session::establishment::mcp_read::{CodexServerRead, send_with_stale_n
 use crate::session::side_questions::copy_turn::{
     CopyFrameReading, CopyTurn, CopyTurnFailure, CopyTurnMeter,
 };
-use crate::session::slots::let_go_codex_thread;
+use crate::session::slots::unsubscribe_codex_thread;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::settings::{
     CodexThreadSettings, CodexTurnStartParams, compose_codex_relay_environments,
@@ -86,6 +79,14 @@ pub(crate) mod test_copies;
 
 /// The `codexErrorInfo` arms of a turn Codex's policy refused.
 const CODEX_POLICY_REFUSALS: [&str; 2] = ["cyberPolicy", "misalignmentPolicyViolation"];
+
+/// A held switch must wait outside the session that delivers live copy replies.
+pub(crate) enum CodexSideQuestionStart {
+    /// Try the unchanged question on the current session after its pending login settles.
+    WaitForLogin(watch::Receiver<usize>),
+    /// The copy owns its lease and sends its own answer.
+    Started(CodexSideQuestionAnswer),
+}
 
 /// What came of a side question whose copy was forked: its answer, once delivered, or why none
 /// came. It closes unanswered when a close or the driver's shutdown stopped the copy.
@@ -116,6 +117,7 @@ pub(crate) struct CodexDivertedFrame {
 /// One side question being answered on its copy.
 struct CodexSideQuestion {
     service: Arc<CodexService>,
+    primary: Arc<CodexAppServerConnection>,
     session_id: SessionId,
     purpose: SideQuestionPurpose,
     // The session's binding, which the copy's cost is filed under.
@@ -131,7 +133,9 @@ struct CodexSideQuestion {
     // Where what came of the question goes.
     answered: oneshot::Sender<CodexSideQuestionOutcome>,
     // Fires once the copy's session closed or the driver shut down before its turn ended.
-    stop: CancellationToken,
+    stop: Arc<CancellationToken>,
+    // End the disconnect wait as soon as this exact question leaves the map.
+    done: Option<tokio_util::sync::DropGuard>,
     // The copy's turn, once its start answered.
     turn_id: Option<String>,
     // The copy's turn counted among its service's running turns, once its start answered.
@@ -171,7 +175,7 @@ struct CodexCopyStops {
 /// What stops a side question's copy when its session closes or the driver shuts down first.
 struct CodexCopyStop {
     session_id: SessionId,
-    stop: CancellationToken,
+    stop: Arc<CancellationToken>,
 }
 
 impl CodexSideQuestions {
@@ -201,17 +205,26 @@ impl CodexSideQuestions {
         record: &CodexSessionRecord,
         services: &CodexServiceRegistry,
         params: &AskSideQuestionParams,
-    ) -> Result<CodexSideQuestionAnswer, CodexError> {
+        stop: CancellationToken,
+    ) -> Result<CodexSideQuestionStart, CodexError> {
+        let service = Arc::clone(&record.service);
+        let connection = service.connection()?;
+        let lease = service.hold_payer(&record.provider_account_id, &connection);
+        if let Some(held) = service.dependencies().switching.held_login() {
+            return Ok(CodexSideQuestionStart::WaitForLogin(held));
+        }
+        let lease = lease?;
+        let payment =
+            resting_copy::CopyPayment::capture(&service, &record.provider_account_id, &connection)?;
+        let stop = Arc::new(stop);
         let (answered, reply) = oneshot::channel();
         let mut answer = CodexSideQuestionAnswer {
             reply,
             cancel: None,
         };
-        let stop = self.enter_copy(params);
-        if stop.is_cancelled() {
-            return Ok(answer);
+        if !self.enter_copy(params, &stop) {
+            return Ok(CodexSideQuestionStart::Started(answer));
         }
-        let service = Arc::clone(&record.service);
         // Frames of the copy that arrive before it is registered are held for it.
         let claim = service.begin_thread_claim();
         let forked = async {
@@ -219,7 +232,6 @@ impl CodexSideQuestions {
             settings.level = PermissionLevel::Readonly;
             let read_only_profile =
                 compose_codex_profile_name(settings.level, &settings.profile_folders);
-            let connection = service.connection()?;
             let hook = copy_message_hook(&service).await?;
             let reply = request_copy_fork(
                 &connection,
@@ -227,6 +239,7 @@ impl CodexSideQuestions {
                 &settings,
                 &record.thread_id,
                 is_project_untrusted_for(params.purpose),
+                &payment.guards(&stop),
             )
             .await?;
             let copy_thread_id = read_copy_thread_id(&service, &record.thread_id, &reply)?;
@@ -243,25 +256,26 @@ impl CodexSideQuestions {
         let model = record.thread_settings.model.clone();
         let tier = read_codex_declared_tier(record.session_id, &reply);
         let question = CodexSideQuestion::new(
-            Arc::clone(&service),
+            (Arc::clone(&service), Arc::clone(&connection)),
             record.provider_account_id.clone(),
             params,
             (&copy_thread_id, model, tier),
-            stop.clone(),
+            Arc::clone(&stop),
             answered,
         );
+        if let Err(error) =
+            service.register_side_question_thread(copy_thread_id.clone(), params.session_id)
+        {
+            self.remove_copy_stop(params.side_question_id);
+            return Err(error);
+        }
         if !self.hand_over_live_copy(params.side_question_id, &copy_thread_id, question) {
             drop(claim);
-            let_go_codex_thread(&service, &copy_thread_id).await;
-            return Ok(answer);
+            unsubscribe_codex_thread(&connection, &copy_thread_id).await;
+            service.release_thread(&copy_thread_id);
+            return Ok(CodexSideQuestionStart::Started(answer));
         }
-        service.register_side_question_thread(copy_thread_id.clone(), params.session_id);
         drop(claim);
-        let lease = service
-            .dependencies()
-            .switching
-            .lease_copy_turn(&service)
-            .await;
         let started = async {
             assert_active_permission_profile(&reply, &read_only_profile, THREAD_FORK_METHOD)?;
             if let Some(hook) = hook {
@@ -279,6 +293,9 @@ impl CodexSideQuestions {
             if stop.is_cancelled() {
                 return Ok(None);
             }
+            if !service.serves_account_on(&record.provider_account_id, &connection) {
+                return Err(resting_copy::changed_payer());
+            }
             start_turn(
                 &connection,
                 &copy_thread_id,
@@ -286,42 +303,54 @@ impl CodexSideQuestions {
                 &record.thread_settings.working_directory,
                 &record.thread_settings.skill_pack,
                 &params.question,
+                &payment.guards(&stop),
             )
             .await
-            .map(Some)
+            .map(|turn_id| Some((turn_id, lease)))
         }
         .await;
-        let turn_id = match started {
-            Ok(Some(turn_id)) => turn_id,
+        let (turn_id, lease) = match started {
+            Ok(Some(started)) => started,
             outcome => {
                 let question = self.lock().remove(&copy_thread_id);
                 if let Some(question) = question {
-                    let_go_codex_thread(&question.service, &copy_thread_id).await;
+                    let_go_live_copy(copy_thread_id, question).await;
                 }
-                return outcome.map(|_| answer);
+                return outcome.map(|_| CodexSideQuestionStart::Started(answer));
             }
         };
-        self.keep_live_turn(&copy_thread_id, turn_id, lease).await;
+        self.keep_live_turn(&copy_thread_id, turn_id, lease, payment)
+            .await;
         if params.purpose == SideQuestionPurpose::SessionAsk {
             let questions = Arc::clone(&self.questions);
             let tasks = self.tasks.clone();
             answer.cancel = Some(Box::new(move || {
-                if let Some(question) = lock(&questions).remove(&copy_thread_id) {
+                if let Some(question) = take_copy(&questions, &copy_thread_id, &stop) {
                     question.stop.cancel();
                     tasks.spawn(let_go_live_copy(copy_thread_id, question));
                 }
             }));
         }
-        Ok(answer)
+        Ok(CodexSideQuestionStart::Started(answer))
     }
 
     /// Takes a frame of a side question's copy, `None` when it belongs to none. The copy's reply
     /// is kept, its usage metered, and its turn's end delivers the answer and lets the copy go
     /// off the caller's task. Never fails.
-    pub(crate) fn divert(&self, method: &str, params: &RawValue) -> Option<CodexDivertedFrame> {
+    pub(crate) fn divert(
+        &self,
+        owner: &CodexSessionRecord,
+        method: &str,
+        params: &RawValue,
+    ) -> Option<CodexDivertedFrame> {
         let thread_id = read_codex_frame_thread_id(method, params)?;
         let mut questions = self.lock();
         let question = questions.get_mut(&thread_id)?;
+        if !Arc::ptr_eq(&question.service, &owner.service)
+            || !question.service.registered_on(&owner.inbound, &thread_id)
+        {
+            return None;
+        }
         match question.take_frame(method, params) {
             CopyFrameTaken::Kept(usage) => Some(CodexDivertedFrame {
                 usage: usage.map(|usage| *usage),
@@ -346,15 +375,11 @@ impl CodexSideQuestions {
     /// turn stopped on its own task, and one still forking or starting its turn let go by its ask,
     /// its turn stopped once started.
     pub(crate) async fn forget_session(&self, session_id: SessionId) {
-        lock(&self.copy_stops)
-            .copies
-            .retain(|_side_question_id, copy| {
-                let is_kept = copy.session_id != session_id;
-                if !is_kept {
-                    copy.stop.cancel();
-                }
-                is_kept
-            });
+        for copy in lock(&self.copy_stops).copies.values() {
+            if copy.session_id == session_id {
+                copy.stop.cancel();
+            }
+        }
         // Together, so a wedged service holds the close one let-go's bound, not one per copy.
         let let_go = self
             .take_live_copies(|question| question.session_id == session_id)
@@ -402,7 +427,13 @@ impl CodexSideQuestions {
 
     // Keeps the live copy's started turn `turn_id` in its entry; where a close or the driver's
     // shutdown stopped the copy while its turn started, stops the turn and lets the copy go.
-    async fn keep_live_turn(&self, copy_thread_id: &str, turn_id: String, lease: CodexTurnLease) {
+    async fn keep_live_turn(
+        &self,
+        copy_thread_id: &str,
+        turn_id: String,
+        lease: CodexTurnLease,
+        payment: resting_copy::CopyPayment,
+    ) {
         let stopped = {
             let mut questions = self.lock();
             // A copy whose turn already ended was let go as it ended.
@@ -412,6 +443,22 @@ impl CodexSideQuestions {
             question.turn_id = Some(turn_id);
             question.turn_lease = Some(lease);
             if !question.stop.is_cancelled() {
+                let done = CancellationToken::new();
+                question.done = Some(done.clone().drop_guard());
+                let stop = Arc::clone(&question.stop);
+                let id = copy_thread_id.to_owned();
+                let live = Arc::downgrade(&self.questions);
+                self.tasks.spawn(async move {
+                    tokio::select! {
+                        () = done.cancelled() => return,
+                        () = payment.ended() => {}
+                    }
+                    if let Some(live) = live.upgrade()
+                        && let Some(question) = take_copy(&live, &id, &stop)
+                    {
+                        let_go_live_copy(id, question).await;
+                    }
+                });
                 return;
             }
             questions.remove(copy_thread_id)
@@ -430,30 +477,39 @@ impl CodexSideQuestions {
         question: CodexSideQuestion,
     ) -> bool {
         let mut copy_stops = lock(&self.copy_stops);
-        let is_entered = copy_stops.copies.remove(&side_question_id).is_some();
-        if is_entered {
-            self.lock().insert(copy_thread_id.to_owned(), question);
+        if copy_stops.copies.remove(&side_question_id).is_none() || question.stop.is_cancelled() {
+            return false;
         }
-        is_entered
+        let mut questions = self.lock();
+        if questions.contains_key(copy_thread_id) {
+            return false;
+        }
+        questions.insert(copy_thread_id.to_owned(), question);
+        true
     }
 
     // Enters `params`' copy under its session before its fork, so a close meanwhile stops it; a
     // stop already fired, entering nothing, once the driver stopped every copy.
-    fn enter_copy(&self, params: &AskSideQuestionParams) -> CancellationToken {
-        let stop = CancellationToken::new();
+    fn enter_copy(&self, params: &AskSideQuestionParams, stop: &Arc<CancellationToken>) -> bool {
         let mut copy_stops = lock(&self.copy_stops);
-        if copy_stops.is_closed {
-            stop.cancel();
-            return stop;
+        if stop.is_cancelled()
+            || copy_stops.is_closed
+            || copy_stops.copies.contains_key(&params.side_question_id)
+            || self
+                .lock()
+                .values()
+                .any(|q| q.side_question_id == params.side_question_id)
+        {
+            return false;
         }
         copy_stops.copies.insert(
             params.side_question_id,
             CodexCopyStop {
                 session_id: params.session_id,
-                stop: stop.clone(),
+                stop: Arc::clone(stop),
             },
         );
-        stop
+        true
     }
 
     fn remove_copy_stop(&self, side_question_id: SideQuestionId) {
@@ -474,9 +530,10 @@ pub(crate) async fn start_turn(
     working_directory: &Path,
     skill_pack: &Arc<sidekicks_provider::driver::session_pack::SkillPack>,
     question: &str,
+    guards: &[&CancellationToken],
 ) -> Result<String, CodexError> {
     let reply = connection
-        .request(
+        .request_guarded_start(
             TURN_START_METHOD,
             &CodexTurnStartParams {
                 cyber_access_program: None,
@@ -498,6 +555,7 @@ pub(crate) async fn start_turn(
                     working_directory,
                 )),
             },
+            guards,
         )
         .await?;
     read_turn_id(&reply, TURN_START_METHOD)
@@ -516,15 +574,12 @@ pub(crate) async fn wait_for_side_question_answer(
 }
 
 impl CodexSideQuestion {
-    // The question asked as `params` on `service`'s copy `copy_thread_id` of a conversation on
-    // `model` at the tier its fork declared, its cost based fresh, stopped through `stop`, what
-    // came of it sent on `answered`.
     fn new(
-        service: Arc<CodexService>,
+        (service, primary): (Arc<CodexService>, Arc<CodexAppServerConnection>),
         provider_account_id: ProviderAccountId,
         params: &AskSideQuestionParams,
         (copy_thread_id, model, declared_tier): (&str, String, Option<ProviderOutputSpeedState>),
-        stop: CancellationToken,
+        stop: Arc<CancellationToken>,
         answered: oneshot::Sender<CodexSideQuestionOutcome>,
     ) -> Self {
         let meter = CopyTurnMeter::new(
@@ -534,6 +589,7 @@ impl CodexSideQuestion {
         );
         Self {
             service,
+            primary,
             session_id: params.session_id,
             purpose: params.purpose,
             binding_id: params.binding_id.clone(),
@@ -548,6 +604,7 @@ impl CodexSideQuestion {
             answer: None,
             answered,
             stop,
+            done: None,
             turn_id: None,
             turn_lease: None,
         }
@@ -566,7 +623,7 @@ impl CodexSideQuestion {
                 binding_id: self.binding_id.clone(),
                 owner: MeteredUsageOwner::Session,
                 delta: *delta,
-                provider_account_id: None,
+                provider_account_id: Some(self.provider_account_id.clone()),
             }))),
             CopyFrameReading::Ended(turn) => CopyFrameTaken::Ended(turn),
             CopyFrameReading::Other => CopyFrameTaken::Kept(None),
@@ -592,6 +649,7 @@ async fn request_copy_fork(
     settings: &CodexThreadSettings,
     thread_id: &str,
     is_project_untrusted: bool,
+    guards: &[&CancellationToken],
 ) -> Result<Box<RawValue>, CodexError> {
     let purpose = if is_project_untrusted {
         CodexServerRead::UntrustedCopy
@@ -615,20 +673,22 @@ async fn request_copy_fork(
                 settings.level,
             )
             .await;
-            connection.request(THREAD_FORK_METHOD, &fork).await
+            connection
+                .request_guarded_start(THREAD_FORK_METHOD, &fork, guards)
+                .await
         },
     )
     .await
 }
 
-// A failed check releases the copy. Never let a malformed reply release a live conversation.
-fn read_copy_thread_id(
+/// Reject a fork reply that would give a question control of the source or a live session.
+pub(crate) fn read_copy_thread_id(
     service: &CodexService,
     source: &str,
     reply: &RawValue,
 ) -> Result<String, CodexError> {
     let id = read_thread(reply, THREAD_FORK_METHOD)?.id;
-    if id.trim() != id || id == source || service.session_of_thread(&id).is_some() {
+    if id == source || service.session_of_thread(&id).is_some() {
         return Err(CodexError::Transport {
             detail: "Codex did not open a separate conversation for the question.".to_owned(),
             cause: None,
@@ -679,26 +739,28 @@ fn compose_copy_fork(
     fork
 }
 
-// Takes the live copy off its session's routing, stops its turn where it started, as a throwaway
-// turn is stopped, then lets the copy go off its session's service.
-async fn let_go_live_copy(thread_id: String, question: CodexSideQuestion) {
-    // The copy's frames, its stopped turn's end among them, reach no session.
-    question.service.release_thread(&thread_id);
-    if let Some(turn_id) = question.turn_id {
-        match question.service.connection() {
-            Ok(connection) => {
-                stop_detached_turn(&connection, &thread_id, async { Ok(turn_id) }).await;
-            }
-            // A service the daemon stopped runs no turn of the copy's; a lasting one may.
-            Err(error) => tracing::warn!(
-                error = &error as &(dyn Error + 'static),
-                thread_id,
-                turn_id,
-                "a side question's copy has no connection left to stop its turn on"
-            ),
-        }
+// A late cancellation or disconnect can only take the copy it started.
+fn take_copy(
+    live: &Mutex<HashMap<String, CodexSideQuestion>>,
+    id: &str,
+    stop: &Arc<CancellationToken>,
+) -> Option<CodexSideQuestion> {
+    let mut questions = lock(live);
+    if !Arc::ptr_eq(&questions.get(id)?.stop, stop) {
+        return None;
     }
-    let_go_codex_thread(&question.service, &thread_id).await;
+    questions.remove(id)
+}
+
+// Hold the id through interruption and unsubscribe, both on the original socket.
+async fn let_go_live_copy(thread_id: String, question: CodexSideQuestion) {
+    if !question.primary.is_closed() {
+        if let Some(turn_id) = question.turn_id {
+            stop_detached_turn(&question.primary, &thread_id, async { Ok(turn_id) }).await;
+        }
+        unsubscribe_codex_thread(&question.primary, &thread_id).await;
+    }
+    question.service.release_thread(&thread_id);
 }
 
 // Delivers the copy's answer and lets the copy go off its session's service.
@@ -708,9 +770,11 @@ async fn finish(
     question: CodexSideQuestion,
     turn: Option<CopyTurn>,
 ) {
-    let service = Arc::clone(&question.service);
+    if !question.primary.is_closed() {
+        unsubscribe_codex_thread(&question.primary, &thread_id).await;
+    }
+    question.service.release_thread(&thread_id);
     deliver_answer(&*dispatch, question, turn).await;
-    let_go_codex_thread(&service, &thread_id).await;
 }
 
 // Delivers the person's answer when the copy's turn completed with one, another session's to no

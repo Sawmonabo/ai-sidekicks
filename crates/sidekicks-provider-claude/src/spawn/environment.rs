@@ -177,9 +177,13 @@ pub(crate) struct ClaudeConfigPlaces {
 impl ClaudeConfigPlaces {
     /// The places in `home` where no config folder is named: `.claude` in it, and `.claude.json`
     /// in the home itself.
-    pub(crate) fn in_home(home: PathBuf) -> Self {
+    fn in_home(home: PathBuf, rules: PathRules) -> Self {
+        let config_folder = home.to_str().map_or_else(
+            || home.join(".claude"),
+            |home| PathBuf::from(rules.join(home, ".claude")),
+        );
         Self {
-            config_folder: home.join(".claude"),
+            config_folder,
             config_file_folder: home,
         }
     }
@@ -333,9 +337,24 @@ pub(crate) fn claude_config_places(
         .or_else(|| claude_home_places(spawn_environment, rules))
 }
 
+/// Resolve a personal profile using the process environment and the login home of
+/// that same place. A guest without HOME must never fall back to the host's home.
+pub(crate) fn claude_profile_places(
+    environment: &[(String, String)],
+    rules: PathRules,
+    login_home: &Path,
+) -> ClaudeConfigPlaces {
+    claude_configured_places(environment, rules).unwrap_or_else(|| {
+        let home = rules
+            .environment_value(environment, rules.home_environment_name())
+            .map_or_else(|| login_home.to_owned(), PathBuf::from);
+        ClaudeConfigPlaces::in_home(home, rules)
+    })
+}
+
 /// The places `CLAUDE_CONFIG_DIR` names in `spawn_environment`, both in that folder; `None` where
 /// it is unset or empty.
-pub(crate) fn claude_configured_places(
+fn claude_configured_places(
     spawn_environment: &[(String, String)],
     rules: PathRules,
 ) -> Option<ClaudeConfigPlaces> {
@@ -359,7 +378,7 @@ pub(crate) fn claude_home_places(
         .environment_value(spawn_environment, rules.home_environment_name())
         .map(PathBuf::from)
         .or_else(std::env::home_dir)
-        .map(ClaudeConfigPlaces::in_home)
+        .map(|home| ClaudeConfigPlaces::in_home(home, rules))
 }
 
 /// The value of the text variable `name` in `environment` as Claude Code reads it: trimmed of

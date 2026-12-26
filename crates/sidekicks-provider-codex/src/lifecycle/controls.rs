@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
@@ -39,10 +40,11 @@ use sidekicks_provider::driver::mcp_server::read::{
 };
 use sidekicks_provider::driver::read_current_account;
 use sidekicks_provider::driver::session_control::{
-    AnswerSessionCommandParams, AskSideQuestionParams, RevokeRuleParams, StartingLevel,
-    StartingLevelParams, UpdatePermissionLevelParams, UpdateSessionModeParams,
+    AnswerSessionCommandParams, AskSideQuestionParams, RevokeRuleParams, SideQuestionPurpose,
+    StartingLevel, StartingLevelParams, UpdatePermissionLevelParams, UpdateSessionModeParams,
 };
 use sidekicks_provider::installation::same_place;
+use tokio_util::sync::CancellationToken;
 
 use super::CodexDriver;
 use crate::DESCRIPTOR;
@@ -54,15 +56,14 @@ use crate::model_windows::join_codex_model_windows;
 use crate::pricing::CODEX_REVIEWER_MODELS;
 use crate::rules::read_codex_rule_folders;
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
-use crate::service::home::{CodexConversationHome, CodexServiceKind};
+use crate::service::home::CodexServiceKind;
 use crate::service::registry::personal_folder::TerminalCommand;
-use crate::service::registry::remove_capability_read_home;
 use crate::service::supervisor::CodexService;
 use crate::session::calls::wait_for_codex_turns;
 use crate::session::errors::CodexError;
 use crate::session::lifecycle_call::{CodexLifecycleCall, call_codex_lifecycle};
 use crate::session::recovery::build_move::CodexServiceRestart;
-use crate::session::side_questions::wait_for_side_question_answer;
+use crate::session::side_questions::{CodexSideQuestionStart, wait_for_side_question_answer};
 use crate::session::starting_level::read_codex_starting_level;
 
 /// The id of the switch that runs a Codex service on the person's own folder.
@@ -187,18 +188,33 @@ impl CodexDriver {
         &self,
         params: AskSideQuestionParams,
     ) -> Result<Option<FreeFormText<{ usize::MAX }>>, DriverError> {
+        let stop = CancellationToken::new();
+        let _canceled =
+            (params.purpose == SideQuestionPurpose::SessionAsk).then(|| stop.clone().drop_guard());
         let answer = match (
             self.sessions.slots.require_live(params.session_id),
             &params.resume,
         ) {
             // Asked on the session's task, which reads the copy's frames; waited for off it.
-            (Ok(inbound), _) => {
-                call_codex_lifecycle(&inbound, |reply| CodexLifecycleCall::AskSideQuestion {
-                    params: Box::new(params),
-                    reply,
-                })
-                .await??
-            }
+            (Ok(inbound), _) => loop {
+                let opening =
+                    call_codex_lifecycle(&inbound, |reply| CodexLifecycleCall::AskSideQuestion {
+                        params: Box::new(params.clone()),
+                        stop: stop.clone(),
+                        reply,
+                    })
+                    .await??;
+                match opening {
+                    CodexSideQuestionStart::Started(answer) => break answer,
+                    CodexSideQuestionStart::WaitForLogin(mut held) => {
+                        // Resume on the session's current service, even if the old one retired.
+                        tokio::select! {
+                            () = inbound.closed() => return Ok(None),
+                            _ = held.wait_for(|count| *count == 0) => {}
+                        }
+                    }
+                }
+            },
             (Err(_no_live_record), Some(_)) => {
                 // A canceled call may already have sent turn/start. Finish reading its id so
                 // dropping the answer can interrupt that turn on its own connection.
@@ -207,8 +223,8 @@ impl CodexDriver {
                     .spawn(async move {
                         Box::pin(parts.side_questions.ask_at_rest(
                             &parts.establishment,
-                            params.resume.as_ref().expect("a resting session's resume"),
                             &params,
+                            stop,
                             Arc::clone(&parts.ports.usage),
                             Arc::clone(&parts.pricing),
                         ))
@@ -346,9 +362,13 @@ impl CodexDriver {
             Some(session) => self.registry.session_guest(session, account).await?,
             None => self.registry.preferred_guest(Some(account)).await?,
         };
-        // The catalog and its windows, everything the list reads on the service.
-        let read = |mut service: Arc<CodexService>| async move {
-            let models = match read_service_models(&service).await {
+        let read = |service: Arc<CodexService>| async move {
+            let models = read_service_models(&service).await?;
+            let windows = self.model_windows.refresh(&service, Some(&models)).await;
+            Ok::<_, DriverError>((models, windows))
+        };
+        let first = |service: Arc<CodexService>| async move {
+            match read(Arc::clone(&service)).await {
                 // A transient service runs the build the program resolves to now.
                 Err(DriverError::Internal(error))
                     if service.kind() != CodexServiceKind::Transient
@@ -359,32 +379,29 @@ impl CodexDriver {
                         .find_map(|current| current.downcast_ref::<CodexError>())
                         .is_some_and(CodexError::asks_for_restart) =>
                 {
-                    self.parts()?
-                        .recovery
-                        .restart_and_wait(&service, CodexServiceRestart::Beside(None))
-                        .await?;
-                    // The home's service is now the one started beside the first.
-                    service = self
-                        .registry
-                        .conversation_service(
-                            account,
-                            CodexConversationHome::Account,
-                            service.dependencies().guest.clone(),
-                        )
-                        .await?;
-                    read_service_models(&service).await?
+                    Ok(ControlFlow::Break(service))
                 }
-                read => read?,
-            };
-            let windows = self.model_windows.refresh(&service, Some(&models)).await;
-            Ok::<_, DriverError>((models, windows))
+                result => result.map(ControlFlow::Continue),
+            }
         };
-        let (models, windows) = Box::pin(self.registry.read_on_account_home(
+        let outcome = Box::pin(self.registry.read_on_account_home(
             account,
             guest.as_ref(),
-            |service| Box::pin(read(service)),
+            |service| Box::pin(first(service)),
         ))
         .await?;
+        let (models, windows) = match outcome {
+            ControlFlow::Continue(catalog) => catalog,
+            ControlFlow::Break(service) => {
+                // Replacement needs the first read's enrollment released before it can finish.
+                let recovery = &self.parts()?.recovery;
+                let held = Box::pin(self.registry.hold_after_restart(&service, || {
+                    recovery.restart_and_wait(&service, CodexServiceRestart::Beside(None))
+                }))
+                .await?;
+                Box::pin(held.access(read)).await?
+            }
+        };
         self.pricing.mark_in_use(&CODEX_REVIEWER_MODELS).await;
         Ok(join_codex_model_windows(models, &windows))
     }
@@ -395,22 +412,15 @@ impl CodexDriver {
     /// Fails as the read fails, and as the folder cannot be made or removed.
     pub(crate) async fn get_capabilities(&self) -> Result<GetCapabilitiesResult, DriverError> {
         let _one_read = self.capability_read.lock().await;
-        let service = self.registry.capability_read_service().await?;
-        let read = probe_codex_service_capabilities(&service).await;
-        service.stop().await?;
-        let removed = remove_capability_read_home(&service.home().codex_home).await;
-        match (read, removed) {
-            (Ok(capabilities), removed) => removed.map(|()| capabilities),
-            (Err(error), Ok(())) => Err(error),
-            (Err(error), Err(removal)) => {
-                // The read's own failure is the one the caller acts on.
-                tracing::warn!(
-                    error = &removal as &(dyn Error + 'static),
-                    "the Codex capability read's scratch home was not removed"
-                );
-                Err(error)
-            }
-        }
+        let held = self.registry.capability_read_service().await?;
+        let read = held
+            .access(|service| async move { probe_codex_service_capabilities(&service).await })
+            .await;
+        let released = held.release().await;
+        // Retirement logs its own failure even if the probe's failure takes precedence.
+        let capabilities = read?;
+        released?;
+        Ok(capabilities)
     }
 
     /// Codex's MCP servers for `request`, read on the service on the person's own Codex folder.

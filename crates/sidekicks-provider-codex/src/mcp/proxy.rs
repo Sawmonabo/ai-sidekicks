@@ -24,6 +24,7 @@ use sidekicks_provider::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX;
 use sidekicks_provider::port::tool_server_route::FrontedServer;
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAMES;
 use sidekicks_std::mutex_lock::lock;
+use tokio_util::sync::CancellationToken;
 
 use super::config::server_entry::{
     COMMAND_MEMBER, DEFAULT_TOOLS_APPROVAL_MODE_MEMBER, DISABLED_TOOLS_MEMBER,
@@ -41,33 +42,35 @@ use crate::session::errors::CodexError;
 use crate::thread::settings::CodexThreadSettings;
 use crate::thread::settings::hook_rows::{CodexHookRow, ToolHookRoute};
 use crate::thread::settings::tool_servers::{CodexDaemonToolServers, changed_route};
+use crate::transport::connection::CodexAppServerConnection;
 
 mod declarations;
+mod names;
 
 pub(super) use declarations::current_route;
+use names::{alias_for, wire_name};
 
 type ToolHintsByServer = HashMap<McpServerName, Vec<(McpToolName, McpToolAnnotations)>>;
-
-// Resource and hook calls must use the same alias when the original name is occupied.
-fn wire_name(names: &HashMap<String, McpServerName>, declared: &McpServerName) -> String {
-    names
-        .iter()
-        .find_map(|(name, original)| (original == declared).then(|| name.clone()))
-        .unwrap_or_else(|| declared.as_str().to_owned())
-}
 
 // The exact installation and working directory under which this route was granted.
 #[derive(Clone)]
 struct RouteSource {
     service: Weak<CodexService>,
+    connection: Weak<CodexAppServerConnection>,
+    retired: CancellationToken,
     account: ProviderAccountId,
     folder: PathBuf,
 }
 
 impl RouteSource {
-    // A loaded conversation keeps its old address. Only an identical effective
-    // grant may answer there. Include the resolved credentials and inherited
-    // variables that the declaration itself names only by reference.
+    fn live(&self) -> Option<Arc<CodexService>> {
+        let service = self.service.upgrade()?;
+        (!self.retired.is_cancelled()
+            && service.serves_account_on(&self.account, self.connection.upgrade()?.as_ref()))
+        .then_some(service)
+    }
+
+    // Include resolved credentials and inherited variables in a loaded address's grant.
     fn receipt(
         &self,
         settings: &CodexThreadSettings,
@@ -151,20 +154,33 @@ impl CodexProxy {
         }
     }
 
-    /// Capture the executing service before exposing its routes. A helper reopening
-    /// an existing route must not substitute another account, service or working folder.
+    /// Pin the service, dial, payer and folder before exposing this route.
     pub(crate) fn bind_source(
         &self,
         service: &Arc<CodexService>,
         account: &ProviderAccountId,
         folder: &Path,
+        connection: &CodexAppServerConnection,
     ) -> Result<(), CodexError> {
+        let current = service.connection()?;
+        if !std::ptr::eq(current.as_ref(), connection) {
+            return Err(changed_route());
+        }
+        let payment = service
+            .current_payment(account, connection)
+            .ok_or_else(changed_route)?;
+        // Revocation must precede the queued move. A fixed home can rejoin on a new dial.
+        let revoked = service.uses_handed_login().then(|| payment.child_token());
         let source = self.source.get_or_init(|| RouteSource {
             service: Arc::downgrade(service),
+            connection: Arc::downgrade(&current),
+            retired: revoked.unwrap_or_default(),
             account: account.clone(),
             folder: folder.to_owned(),
         });
-        if source.service.as_ptr() != Arc::as_ptr(service)
+        if source.retired.is_cancelled()
+            || source.service.as_ptr() != Arc::as_ptr(service)
+            || source.connection.as_ptr() != connection
             || &source.account != account
             || source.folder != folder
         {
@@ -193,11 +209,34 @@ impl CodexProxy {
         let sink = lock(&self.status).clone();
         sink.is_some_and(|sink| sink.permits_binding(binding))
             && lock(&self.bindings).get(binding.server_name()) == Some(binding)
-            && self.source.get().is_none_or(|source| {
-                source
-                    .service
-                    .upgrade()
-                    .is_some_and(|service| service.serves_account(&source.account))
+            && self.is_live()
+    }
+
+    /// Charged or external effects require both the original dial and its payer.
+    pub(crate) fn is_live(&self) -> bool {
+        self.source.get().and_then(RouteSource::live).is_some()
+    }
+
+    /// A native server can report before the route is bound. Only cancellation retires it.
+    pub(crate) fn is_retired(&self) -> bool {
+        self.source
+            .get()
+            .is_some_and(|source| source.retired.is_cancelled())
+    }
+
+    fn keeps_table(
+        &self,
+        selected: &HashMap<McpServerName, McpServerBindingRef>,
+        names: &HashMap<String, McpServerName>,
+        tools: &McpToolSettings,
+    ) -> bool {
+        let bindings = lock(&self.bindings);
+        let held = lock(&self.tool_settings);
+        &*bindings == selected
+            && &*lock(&self.names) == names
+            && selected.keys().all(|name| {
+                held.overrides.get(name) == tools.overrides.get(name)
+                    && held.lifetimes.get(name) == tools.lifetimes.get(name)
             })
     }
 
@@ -206,8 +245,7 @@ impl CodexProxy {
         *lock(&self.status) = status;
     }
 
-    /// Bind a fork to its destination account, even if the source conversation was opened
-    /// before that account was registered.
+    /// Bind a fork to its destination account.
     pub(crate) async fn session_servers(
         &self,
         account: &ProviderAccountId,
@@ -231,8 +269,11 @@ impl CodexProxy {
         Ok(grants)
     }
 
-    /// Discard the entire previous account's grant, including expanded commands.
+    /// Permanently retire the previous grant. Its own frames still use its original names.
     pub(crate) fn leave_account(&self) {
+        if let Some(source) = self.source.get() {
+            source.retired.cancel();
+        }
         let mut bindings = lock(&self.bindings);
         bindings.clear();
         self.retain_tool_settings(&bindings);
@@ -258,11 +299,6 @@ impl CodexProxy {
         if let Some(sink) = sink {
             sink.replace_reported_bindings(lock(&self.bindings).clone());
         }
-    }
-
-    /// The key a resource request uses on this conversation.
-    pub(crate) fn wire_name(&self, declared: &McpServerName) -> String {
-        wire_name(&lock(&self.names), declared)
     }
 
     /// Restores the configured name on one typed provider field without changing any tool data.
@@ -302,6 +338,9 @@ impl CodexProxy {
 
     /// Drops the disabled original's row and puts the proxy's row under the original name.
     pub(crate) fn restore_status(&self, emission: &mut McpServerStatusEmission) -> bool {
+        if self.is_retired() {
+            return false;
+        }
         let names = lock(&self.names);
         if let Some(original) = names.get(emission.server_name.as_str()) {
             emission.server_name = original.clone();
@@ -335,15 +374,14 @@ impl McpServerStatusSink for CodexProxy {
             let Some((source, sink)) = source.zip(sink) else {
                 return Ok(None);
             };
-            let Some(service) = source.service.upgrade() else {
+            let Some(service) = source.live() else {
                 return Ok(None);
             };
-            if !service.serves_account(&source.account) || !sink.permits_binding(&binding) {
+            if !sink.permits_binding(&binding) {
                 return Ok(None);
             }
             let registration = sink.binding_id();
             let unavailable = |_| "Codex could not verify the current server settings.".to_owned();
-            let connection = service.connection().map_err(unavailable)?;
             // The launch refused every new alias under a requirements allowlist.
             // Recheck that same boundary before another daemon operation.
             let can_front = Listing::permits_routes(&service, &source.folder)
@@ -367,10 +405,7 @@ impl McpServerStatusSink for CodexProxy {
             )
             .await
             .map_err(unavailable)?;
-            if !service.serves_account(&source.account)
-                || !service
-                    .connection()
-                    .is_ok_and(|dial| Arc::ptr_eq(&dial, &connection))
+            if source.live().is_none()
                 || sink.binding_id() != registration
                 || !sink.permits_binding(&binding)
             {
@@ -519,7 +554,8 @@ impl RoutingPolicy {
             return Ok(false);
         };
         let binding = &server.declaration.binding;
-        let current = || service.serves_account(account);
+        let connection = service.connection()?;
+        let current = || service.serves_account_on(account, &connection);
         if !current() || self.selected.get(binding.server_name()) != Some(binding) {
             return Ok(false);
         }
@@ -625,7 +661,7 @@ impl RoutingPolicy {
             entry.extend(overlay.clone());
             let proxy = proxy.ok_or_else(changed_route)?;
             let source = proxy.source.get().ok_or_else(changed_route)?;
-            let service = source.service.upgrade().ok_or_else(changed_route)?;
+            let service = source.live().ok_or_else(changed_route)?;
             let reach = match effective_reach(
                 &entry,
                 binding,
@@ -772,20 +808,13 @@ impl RoutingPolicy {
             }
         })?;
         if let Some(proxy) = proxy {
-            let mut bindings = lock(&proxy.bindings);
             if retained {
-                let tools = lock(&proxy.tool_settings);
-                if *bindings != selected
-                    || *lock(&proxy.names) != names
-                    || selected.keys().any(|name| {
-                        tools.overrides.get(name) != self.tools.overrides.get(name)
-                            || tools.lifetimes.get(name) != self.tools.lifetimes.get(name)
-                    })
-                {
-                    return Err(changed_route());
-                }
-                return Ok(rows);
+                return proxy
+                    .keeps_table(&selected, &names, &self.tools)
+                    .then_some(rows)
+                    .ok_or_else(changed_route);
             }
+            let mut bindings = lock(&proxy.bindings);
             *lock(&proxy.identities) = Default::default();
             lock(&proxy.listed).clear();
             *lock(&proxy.tool_settings) = self.tools;
@@ -809,36 +838,4 @@ fn hook_tool_enabled(entry: &Value, base: Option<&Map<String, Value>>, tool: &Mc
 struct ToolFilters {
     enabled_tools: Option<Vec<String>>,
     disabled_tools: Option<Vec<String>>,
-}
-
-// Codex leaves an existing mcp__ prefix in place when it qualifies a tool. Prefer that
-// spelling to preserve the names in commands and hooks even for a loaded stdio server.
-fn alias_for(
-    name: &str,
-    loaded: &CodexLoadedServers,
-    servers: &Map<String, Value>,
-    reserved: &HashMap<String, McpServerName>,
-) -> String {
-    let unused = |name: &str| {
-        !loaded.owns_name(name) && !servers.contains_key(name) && !reserved.contains_key(name)
-    };
-    let preferred = name
-        .strip_prefix(TOOL_SERVER_TOOL_PREFIX)
-        .filter(|remaining| !remaining.is_empty())
-        .map_or_else(|| format!("{TOOL_SERVER_TOOL_PREFIX}{name}"), str::to_owned);
-    if !is_kept_by_codex(&preferred)
-        && !DAEMON_TOOL_SERVER_NAMES.contains(&preferred.as_str())
-        && unused(&preferred)
-        && McpServerName::new(preferred.clone()).is_ok()
-    {
-        return preferred;
-    }
-    let hash = blake3::hash(name.as_bytes()).to_hex();
-    for suffix in 0u64.. {
-        let candidate = format!("{TOOL_SERVER_TOOL_PREFIX}server_{}_{suffix}", &hash[..16]);
-        if unused(&candidate) {
-            return candidate;
-        }
-    }
-    unreachable!("a finite server set leaves an unused name")
 }

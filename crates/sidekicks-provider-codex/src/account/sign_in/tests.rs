@@ -147,8 +147,12 @@ async fn a_cancel_sends_codex_s_own_cancel_for_this_login(
             json!({"id": cancel["id"], "result": {"status": status}}),
         )
         .await;
+        send_on_socket(
+            &mut socket,
+            completed(Some(DEVICE_LOGIN), status == "notFound"),
+        )
+        .await;
         if status == "notFound" {
-            send_on_socket(&mut socket, completed(Some(DEVICE_LOGIN), true)).await;
             answer_account_read(&mut socket).await;
         }
         cancel

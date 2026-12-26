@@ -10,7 +10,7 @@
 //! driver's own, a title's, a probe's or a resting session's copy, goes nowhere.
 //! A config warning read during a session's own start is kept for that session's attach.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -38,9 +38,12 @@ use crate::service::supervisor::CodexService;
 use crate::service::supervisor::rate_limit_readings::CodexRateLimitReadings;
 use crate::service::supervisor::running_turns::CodexRunningTurns;
 use crate::service::threads::{CodexHeldThreadFrame, CodexThreadFrameRoute};
+use crate::session::errors::CodexError;
 use crate::session::inbound::{CodexSessionInbound, CodexSessionInboundSender};
-use crate::transport::connection::read_codex_given_text;
+use crate::transport::connection::{CodexAppServerConnection, read_codex_given_text};
 use crate::transport::diagnostics::CodexTransportDiagnostic;
+
+mod registration;
 
 // The frames of a conversation no session holds that the terminal-session code reads: a status
 // change, a close, and an item's end, among them a command's.
@@ -61,6 +64,10 @@ struct AgentRoute {
 /// conversation's unload, the config warnings and the account's rate-limit readings.
 #[derive(Default)]
 pub(super) struct CodexServiceRouting {
+    // A new session's copy while its name, unload and any rollback are pending.
+    dormant: HashSet<String>,
+    // Roots and helpers created by an uncommitted registration, including replayed spawns.
+    provisional: HashMap<String, String>,
     /// The queue of each session on the service.
     sessions: HashMap<SessionId, CodexSessionInboundSender>,
     agents: HashMap<String, Arc<AgentRoute>>,
@@ -210,8 +217,16 @@ impl CodexServiceRouting {
 
     /// Stops sending a session its frames, keeping the warnings it was told for its next attach;
     /// answers whether it was attached.
-    pub(super) fn detach(&mut self, session_id: &SessionId) -> bool {
-        self.sessions.remove(session_id).is_some()
+    pub(super) fn detach(&mut self, sender: &CodexSessionInboundSender) -> bool {
+        let session = sender.session_id();
+        if self
+            .session(&session)
+            .is_some_and(|entry| entry.same_receiver(sender))
+        {
+            self.sessions.remove(&session);
+            return true;
+        }
+        false
     }
 
     /// The queue of one session, when it is attached.
@@ -249,10 +264,14 @@ impl CodexServiceRouting {
         receiver
     }
 
-    /// Settles the waits on one conversation, or on every one when `thread_id` is `None`, and ends
-    /// its running turn: the end of a connection unloads every conversation on it.
+    /// Ends one conversation or the entire process, including its request hooks.
     pub(super) fn settle_closed(&mut self, thread_id: Option<&str>) {
         self.running_turns.end(thread_id);
+        self.release_waiters(thread_id);
+    }
+
+    /// A closed connection releases its waits. The process and request hooks may survive.
+    pub(super) fn release_waiters(&mut self, thread_id: Option<&str>) {
         let waiters: Vec<oneshot::Sender<()>> = match thread_id {
             Some(thread_id) => self.closed_waiters.remove(thread_id).unwrap_or_default(),
             None => self
@@ -269,15 +288,14 @@ impl CodexServiceRouting {
 }
 
 impl CodexService {
-    /// Registers one agent conversation before releasing frames the service held during start.
-    pub(crate) fn register_agent_thread(
+    fn register_agent_on(
         &self,
+        routing: &mut CodexServiceRouting,
         thread_id: String,
         sender: CodexSessionInboundSender,
         hooks: Arc<CodexHookTools>,
     ) {
         let session_id = sender.session_id();
-        let mut routing = self.lock_routing();
         let warnings = self.lock_threads().take_start_warnings(session_id);
         routing.agents.insert(
             thread_id.clone(),
@@ -289,24 +307,26 @@ impl CodexService {
         );
         for warning in warnings {
             push_frame(
-                &routing,
+                routing,
                 &session_id,
                 Some(&thread_id),
                 CONFIG_WARNING_METHOD.to_owned(),
                 warning,
             );
         }
-        self.register_routed_thread(&routing, thread_id, session_id);
+        self.register_routed_thread(routing, thread_id, session_id);
     }
 
-    /// Every agent currently attached, once per root conversation.
+    /// Every attached agent once, even while a fork holds both roots.
     pub(crate) fn attached_agents(&self) -> Vec<CodexSessionInboundSender> {
-        self.lock_routing()
-            .agents
-            .iter()
-            .filter(|(id, route)| **id == route.root)
-            .map(|(_, route)| route.sender.clone())
-            .collect()
+        let routing = self.lock_routing();
+        let mut agents: Vec<CodexSessionInboundSender> = Vec::new();
+        for (id, route) in &routing.agents {
+            if *id == route.root && !agents.iter().any(|s| s.same_receiver(&route.sender)) {
+                agents.push(route.sender.clone());
+            }
+        }
+        agents
     }
 
     /// A helper follows the hooks of the conversation that spawned it.
@@ -325,15 +345,6 @@ impl CodexService {
             .map(|route| route.root.clone())
     }
 
-    /// Whether this thread is the lead's or belongs to the named agent conversation.
-    pub(crate) fn belongs_to(&self, thread_id: &str, agent_thread: Option<&str>) -> bool {
-        self.lock_routing()
-            .agents
-            .get(thread_id)
-            .map(|route| route.root.as_str())
-            == agent_thread
-    }
-
     /// Queues a thread's ask or withdrawal on its own conversation, never a sibling's.
     pub(crate) fn push_thread_item(
         &self,
@@ -349,17 +360,6 @@ impl CodexService {
             Some(sender) => sender.push(item),
             None => Err(Box::new(item)),
         }
-    }
-
-    /// Ends routing atomically with the thread's removal so no last frame can reach a sibling.
-    pub(super) fn unregister_thread(&self, thread_id: &str) -> Option<SessionId> {
-        let mut routing = self.lock_routing();
-        let session_id = self.lock_threads().release(thread_id);
-        if routing.agents.remove(thread_id).is_some() {
-            drop(routing);
-            self.last_conversation_closed();
-        }
-        session_id
     }
 
     /// The session holding `thread_id` on this service, `None` where none does.
@@ -558,24 +558,128 @@ impl CodexService {
         for helper in spawned_helpers {
             let is_registered = self.lock_threads().session_for(&helper.thread_id).is_some();
             if !is_registered {
-                if let Some(parent) = routing.agents.get(parent_thread_id).cloned() {
-                    routing.agents.insert(helper.thread_id.clone(), parent);
-                }
-                self.register_routed_thread(routing, helper.thread_id, session_id);
+                self.route_helper(routing, parent_thread_id, helper.thread_id, session_id);
             }
         }
+    }
+
+    /// Reserve a helper on its parent's queue, returning the original dial only for a new
+    /// subscription. Refuse a stale connection, missing parent or another actor's route.
+    pub(crate) fn reserve_restored_helper(
+        &self,
+        sender: &CodexSessionInboundSender,
+        parent: &str,
+        child: &str,
+        expected: &CodexAppServerConnection,
+    ) -> Result<Option<Arc<CodexAppServerConnection>>, CodexError> {
+        let session_id = sender.session_id();
+        let mut routing = self.lock_routing();
+        let connection = self
+            .lock_live()
+            .connection
+            .as_ref()
+            .filter(|live| std::ptr::eq(live.as_ref(), expected) && !live.is_closed())
+            .cloned()
+            .ok_or_else(|| CodexError::Transport {
+                detail: "The Codex connection changed.".to_owned(),
+                cause: None,
+            })?;
+        let threads = self.lock_threads();
+        let held = threads.session_for(child);
+        if parent == child
+            || routing.dormant.contains(child)
+            || threads.session_for(parent) != Some(&session_id)
+            || routing
+                .sender(&session_id, Some(parent))
+                .is_none_or(|owner| !owner.same_receiver(sender))
+            || held.is_some_and(|owner| {
+                *owner != session_id
+                    || routing
+                        .sender(&session_id, Some(child))
+                        .is_none_or(|owner| !owner.same_receiver(sender))
+                    || routing.agents.get(child).map(|route| &route.root)
+                        != routing.agents.get(parent).map(|route| &route.root)
+            })
+        {
+            return Err(CodexError::Transport {
+                detail: "The helper does not belong to this conversation.".to_owned(),
+                cause: None,
+            });
+        }
+        if held.is_some() {
+            return Ok(None);
+        }
+        drop(threads);
+        // A queued spawn can register descendants as soon as the helper's frames replay.
+        routing
+            .provisional
+            .insert(child.to_owned(), child.to_owned());
+        self.route_helper(&mut routing, parent, child.to_owned(), session_id);
+        Ok(Some(connection))
+    }
+
+    fn route_helper(
+        &self,
+        routing: &mut CodexServiceRouting,
+        parent: &str,
+        child: String,
+        session_id: SessionId,
+    ) {
+        let held = self.register_helper_frames(routing, parent, child, session_id);
+        self.replay_frames(routing, held, session_id);
+    }
+
+    fn register_helper_frames(
+        &self,
+        routing: &mut CodexServiceRouting,
+        parent: &str,
+        child: String,
+        session_id: SessionId,
+    ) -> Vec<CodexHeldThreadFrame> {
+        let mut threads = self.lock_threads();
+        if routing.dormant.contains(&child) || threads.session_for(&child).is_some() {
+            return Vec::new();
+        }
+        if let Some(agent) = routing.agents.get(parent).cloned() {
+            routing.agents.insert(child.clone(), agent);
+        }
+        if let Some(root) = routing.provisional.get(parent).cloned() {
+            routing.provisional.insert(child.clone(), root);
+        }
+        threads.register(child, session_id)
     }
 
     /// Records a conversation as a session's and queues the frames held for it, in order, under
     /// the caller's `routing` lock, so no frame the reader routes meanwhile comes between them.
     pub(super) fn register_routed_thread(
         &self,
-        routing: &CodexServiceRouting,
+        routing: &mut CodexServiceRouting,
         thread_id: String,
         session_id: SessionId,
     ) {
         let held = self.lock_threads().register(thread_id, session_id);
-        for frame in held {
+        self.replay_frames(routing, held, session_id);
+    }
+
+    fn replay_frames(
+        &self,
+        routing: &mut CodexServiceRouting,
+        held: Vec<CodexHeldThreadFrame>,
+        session_id: SessionId,
+    ) {
+        // A spawn can itself precede the parent's registration. Drain only the bounded
+        // frames already held, registering each descendant before delivering its frames.
+        let mut pending = VecDeque::from(held);
+        while let Some(frame) = pending.pop_front() {
+            let threads = read_codex_frame_threads(&frame.method, &frame.params);
+            for helper in threads.spawned_helpers {
+                pending.extend(self.register_helper_frames(
+                    routing,
+                    &frame.thread_id,
+                    helper.thread_id,
+                    session_id,
+                ));
+            }
             self.deliver_thread_frame(
                 routing,
                 &session_id,
@@ -584,40 +688,6 @@ impl CodexService {
                 frame.params,
             );
         }
-    }
-
-    /// Queues `item` for a session and records a conversation as that session's in a single step
-    /// against the reader's routing, the frames held for the conversation queued after `item`, so
-    /// no frame of it the reader routes meanwhile comes before `item`; answers whether an attached
-    /// session's queue took it.
-    pub(crate) fn register_thread_and_queue(
-        &self,
-        thread_id: String,
-        session_id: SessionId,
-        item: CodexSessionInbound,
-    ) -> bool {
-        let routing = self.lock_routing();
-        let is_queued = routing
-            .session(&session_id)
-            .is_some_and(|session| session.push(item).is_ok());
-        self.register_routed_thread(&routing, thread_id, session_id);
-        is_queued
-    }
-
-    /// Forgets one conversation and queues `item` for one session in a single step against the
-    /// reader's routing, so no frame of the conversation the reader looked up before the forget is
-    /// queued after `item`; answers whether an attached session's queue took it.
-    pub(crate) fn release_thread_and_queue(
-        &self,
-        thread_id: &str,
-        session_id: &SessionId,
-        item: CodexSessionInbound,
-    ) -> bool {
-        let routing = self.lock_routing();
-        self.lock_threads().release(thread_id);
-        routing
-            .session(session_id)
-            .is_some_and(|session| session.push(item).is_ok())
     }
 
     // A frame of a conversation a session holds, queued under the caller's `routing` lock. One
@@ -630,11 +700,17 @@ impl CodexService {
         method: &str,
         params: Box<RawValue>,
     ) {
-        let is_moved_off =
+        if let Some(sender) =
             self.dependencies()
                 .release
-                .observe_frame(self.id(), thread_id, method, &params);
-        if is_moved_off && !method.starts_with(CODEX_ITEM_METHOD_PREFIX) {
+                .observe_frame(self.id(), thread_id, method, &params)
+        {
+            if method.starts_with(CODEX_ITEM_METHOD_PREFIX) {
+                let _unheard = sender.push(CodexSessionInbound::Frame {
+                    method: method.to_owned(),
+                    params,
+                });
+            }
             return;
         }
         push_frame(

@@ -15,8 +15,8 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::private::PrivateMcpServers;
 use sidekicks_provider::driver::mcp_server::write::{
-    ENTRY_SWITCH_MEMBER, McpServerEntry, McpServerObserved, McpServerObservedEntry, McpServerWrite,
-    McpServerWriteOutcome, McpServerWriteRefusal,
+    ENTRY_SWITCH_MEMBER, McpConfigSelection, McpServerEntry, McpServerObserved,
+    McpServerObservedEntry, McpServerWrite, McpServerWriteOutcome, McpServerWriteRefusal,
 };
 use sidekicks_store::credential_store::seed_item::{encode_seed, item_seed, random_seed};
 use sidekicks_store::credential_store::{KeychainRefusal, SecretKeychain};
@@ -239,6 +239,8 @@ impl PrivateMcpServers for PrivateServerStore {
                     None => (McpServerObservedEntry::Absent, None),
                 };
             Ok(McpServerObserved {
+                unconfirmed_reload: None,
+                selection: Some(McpConfigSelection::Binding),
                 entry,
                 config_version,
                 config_files: Vec::new(),

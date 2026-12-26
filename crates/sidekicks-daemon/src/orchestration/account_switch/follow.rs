@@ -22,6 +22,7 @@ use sidekicks_contracts::provider::account::record::{
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::account::errors::ProviderAccountRegistryError;
 use sidekicks_provider::account::sign_in::InFlightGuard;
 use sidekicks_provider::driver::CurrentProviderAccount;
@@ -182,17 +183,16 @@ impl SessionAccountStarts for SwitchAccountStarts {
     fn hold_account_free(
         &self,
         provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, Option<Arc<InFlightGuard>>> {
+    ) -> BoxFuture<'_, Result<Option<Arc<InFlightGuard>>, DomainError>> {
         let switch = self.switch.upgrade();
         async move {
-            let switch = switch?;
-            Some(
-                switch
-                    .deps
-                    .accounts_in_flight
-                    .take_when_free(|| switch.hold_in_flight(&provider_account_id))
-                    .await,
-            )
+            let Some(switch) = switch else {
+                return Ok(None);
+            };
+            switch
+                .wait_for_account(&provider_account_id)
+                .await
+                .map(Some)
         }
         .boxed()
     }

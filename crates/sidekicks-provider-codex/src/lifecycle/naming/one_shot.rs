@@ -1,29 +1,36 @@
-//! A one-shot pass runs in a distribution on an ephemeral thread with the service's in-memory
-//! sign-in. A native pass runs one ephemeral `codex exec` on the home holding the account's sign-in
+//! A distribution or pasted key uses an ephemeral thread on the signed-in service.
+//! Other native passes run one ephemeral `codex exec` on the home holding the account's sign-in
 //! (the account's own home, also for a session on the switching home) in an empty folder of its
 //! own, locked down as the title conversation is, its answer read from a file and its spend filed
 //! as the session's own: each response its export to the daemon stated, or, where it exported
 //! none, its printed turn's counts.
 
+use std::io::{self, Read, Write};
+use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::Value;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_platforms::{DirectoryIdentity, RegularFileChange, ReplacementMode, file_facts_of};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::generation::{GenerationReply, GenerationRequest};
+use sidekicks_std::file::run_on_blocking_thread;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::{
     CODEX_REQUEST_TIMEOUT, CODEX_SERVER_LIST_DEADLINE, CodexConversationHome, CodexDriver,
-    CodexRecorderPricing, MODEL_KEY, Pass, PassRequest, REASONING_EFFORT_KEY, ReadFolder,
-    choose_title_model, internal, list_mcp_server_names, lockdown, make_pass_folder, read_title,
-    run_on_service, title_schema,
+    CodexRecorderPricing, MODEL_KEY, Pass, PassFolder, PassRequest, QuietPayer,
+    REASONING_EFFORT_KEY, ReadFolder, choose_title_model, internal, list_mcp_server_names,
+    lockdown, read_title, run_on_service, title_schema,
 };
 use crate::exec_turn::{ExecTurnEnd, read_exec_turn};
-use crate::service::command::{CodexCommandError, resolve_command_home, run_codex_command};
+use crate::service::command::{
+    CODEX_COMMAND_MAX_OUTPUT_BYTES, CodexCommandError, CommandHome, run_codex_command,
+};
+use crate::service::home::CodexHomeKind;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::start::{CodexNativeLaunch, compose_codex_native_launch};
 use crate::session::errors::CodexError;
@@ -40,7 +47,7 @@ const ANSWER_FILE_NAME: &str = "answer.json";
 /// model it ran on, `None` for the home's default, what came of the command, and its export.
 struct PassExec {
     /// The pass's own folder, dropped once its spend is filed and its answer read.
-    folder: tempfile::TempDir,
+    folder: ReadFolder,
     /// The model the pass set, `None` for the home's default.
     model: Option<String>,
     /// What the command printed, or why it failed.
@@ -52,7 +59,8 @@ struct PassExec {
 // The one-shot pass's `codex exec` before it starts: its folder, the model it sets, its launch and
 // its export.
 struct PassExecLaunch {
-    folder: tempfile::TempDir,
+    home: CommandHome,
+    folder: ReadFolder,
     model: Option<String>,
     native: CodexNativeLaunch,
     export: Option<CodexExecExport>,
@@ -89,13 +97,13 @@ impl CodexDriver {
         self.tasks
             .spawn(async move {
                 let deadline = Instant::now() + CODEX_REQUEST_TIMEOUT;
-                let answer = if service.dependencies().guest.is_some() {
+                let answer = if needs_in_memory_login(&service) {
                     let overrides = generation_overrides(&request);
                     let purpose = Pass::Generate {
                         schema: request.output_schema,
                         overrides,
                     };
-                    match guest_pass(
+                    match in_memory_pass(
                         service,
                         request.prompt,
                         purpose,
@@ -149,7 +157,12 @@ fn generation_overrides(request: &GenerationRequest) -> serde_json::Map<String, 
     overrides
 }
 
-async fn guest_pass(
+fn needs_in_memory_login(service: &CodexService) -> bool {
+    service.dependencies().guest.is_some()
+        || matches!(service.home().kind, CodexHomeKind::ApiKeyAccount(_))
+}
+
+async fn in_memory_pass(
     service: Arc<CodexService>,
     prompt: String,
     purpose: Pass,
@@ -161,7 +174,10 @@ async fn guest_pass(
     let dependencies = service.dependencies();
     let scratch = ReadFolder::create(
         &dependencies.data_folder,
-        dependencies.guest.as_deref(),
+        dependencies
+            .guest
+            .as_deref()
+            .map(|home| (home, &dependencies.spawner)),
         &[crate::DESCRIPTOR.id, "one-shot"],
     )
     .await
@@ -171,13 +187,11 @@ async fn guest_pass(
         session_id: filing.session_id,
         service,
         thread_id: None,
-        working_directory: scratch.path().to_owned(),
+        folder: PassFolder::Private(scratch),
         session_model,
         prompt,
     };
-    let result = run_on_service(request, filing, cancel, deadline).await;
-    scratch.remove().await;
-    result
+    run_on_service(request, filing, cancel, deadline).await
 }
 
 fn generation_failure(
@@ -210,15 +224,9 @@ fn generation_failure(
     Err(CodexError::Driver(refusal.into()))
 }
 
-// One `codex exec` of the account's home, ephemeral and in an empty folder of its own, under the
-// title conversation's config with each MCP server the home lists disabled, its answer held to the
-// requested schema, all within `deadline`; its spend filed through `filing` before its answer is
-// read, so a pass that names nothing keeps it: each response its export stated, at the model and
-// tier its record names, whether it ended clean or failed, or where it exported none the counts
-// of its printed turn. `None` with nothing launched once `deadline` passed or `cancel` fired
-// before the command started; a cancel once it started lets it run to its bounded end, files its
-// spend and answers `None`, since its request may have completed. Fails as the launch cannot be
-// composed, its token minted or the servers listed.
+/// One isolated title pass on the original account. Use a detached thread when the
+/// service holds the login in memory. Otherwise run a bounded command with its tools
+/// disabled. File any spend even when the pass returns no name.
 pub(super) async fn name_in_one_shot(
     service: &Arc<CodexService>,
     prompt: &str,
@@ -227,8 +235,8 @@ pub(super) async fn name_in_one_shot(
     cancel: &CancellationToken,
     filing: SessionUsageFiling,
 ) -> Result<Option<String>, CodexError> {
-    if service.dependencies().guest.is_some() {
-        return guest_pass(
+    if needs_in_memory_login(service) {
+        return in_memory_pass(
             Arc::clone(service),
             prompt.to_owned(),
             Pass::Title,
@@ -316,7 +324,7 @@ async fn answer_in_one_shot(
         return Ok(None);
     }
     // The answer is read from its file, since the pass prints more than the answer.
-    match tokio::fs::read_to_string(folder.path().join(ANSWER_FILE_NAME)).await {
+    match read_answer(&folder).await {
         Ok(answer) => Ok(Some(GenerationReply::Answer(answer))),
         Err(error) if matches!(purpose, Purpose::Generate(_)) => Err(CodexError::Transport {
             detail: "Codex did not write its answer.".to_owned(),
@@ -343,37 +351,37 @@ async fn run_exec(
     cancel: &CancellationToken,
     provider_account_id: &ProviderAccountId,
 ) -> Result<Option<PassExec>, CodexError> {
-    let launch = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Ok(None),
-        launch = compose_exec(
-            service,
-            purpose,
-            deadline,
-            provider_account_id,
-        ) => launch?,
-    };
-    let Some(PassExecLaunch {
+    let PassExecLaunch {
+        home,
         folder,
         model,
-        native,
+        mut native,
         export,
-    }) = launch
-    else {
-        return Ok(None);
+    } = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Ok(None),
+        () = tokio::time::sleep_until(deadline) => return Ok(None),
+        launch = compose_exec(service, purpose, deadline, provider_account_id, cancel) => launch?,
     };
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() || cancel.is_cancelled() {
+    if Instant::now() >= deadline || cancel.is_cancelled() {
         return Ok(None);
     }
+    native.launch.check = home.check;
+    native.launch.cancel = Some(cancel.clone());
     // A diff may exceed the argument limit and must never appear on the command line.
     let ran = run_codex_command(
         &service.dependencies().spawner,
         native.launch,
-        left,
+        deadline,
         Some(prompt.as_bytes().to_vec()),
     )
     .await;
+    if let Err(CodexCommandError::Start(error)) = &ran
+        && error.kind() == std::io::ErrorKind::Interrupted
+        && cancel.is_cancelled()
+    {
+        return Ok(None);
+    }
     Ok(Some(PassExec {
         folder,
         model,
@@ -382,56 +390,75 @@ async fn run_exec(
     }))
 }
 
-// The pass's `codex exec` on `provider_account_id` composed within `deadline`, its schema written
-// into its folder; `None` once it passed. Fails as `name_in_one_shot` fails.
+// Compose the pass under the caller's deadline, including its preliminary MCP command.
 async fn compose_exec(
     service: &CodexService,
     purpose: Purpose<'_>,
     deadline: Instant,
     provider_account_id: &ProviderAccountId,
-) -> Result<Option<PassExecLaunch>, CodexError> {
-    let time_left = || deadline.saturating_duration_since(Instant::now());
-    if time_left().is_zero() {
-        return Ok(None);
+    cancel: &CancellationToken,
+) -> Result<PassExecLaunch, CodexError> {
+    let dependencies = service.dependencies();
+    let mut home = CommandHome::for_payer(service, Some(provider_account_id)).await?;
+    if !matches!(
+        home.target.kind,
+        CodexHomeKind::Account(_) | CodexHomeKind::PersonalFolder
+    ) {
+        return Err(CodexError::Transport {
+            detail: "This Codex account needs an in-memory sign-in.".to_owned(),
+            cause: None,
+        });
     }
-    let folder = make_pass_folder()?;
+    let folder = ReadFolder::create(
+        &dependencies.data_folder,
+        None,
+        &[crate::DESCRIPTOR.id, "one-shot"],
+    )
+    .await
+    .map_err(CodexError::Driver)?;
+    home.use_working_folder(service, &folder)?;
     let schema_file = folder.path().join(SCHEMA_FILE_NAME);
     let answer_file = folder.path().join(ANSWER_FILE_NAME);
     let schema = match purpose {
         Purpose::Title(_) => title_schema(),
         Purpose::Generate(request) => Value::Object(request.output_schema.clone()),
     };
-    tokio::fs::write(&schema_file, schema.to_string())
+    write_schema(&folder, schema.to_string())
         .await
         .map_err(|error| CodexError::Transport {
             detail: "The schema of Codex's pass could not be written.".to_owned(),
             cause: Some(Box::new(error)),
         })?;
-    let dependencies = service.dependencies();
-    let home = tokio::select! {
-        () = tokio::time::sleep_until(deadline) => return Ok(None),
-        home = resolve_command_home(service, Some(provider_account_id)) => home?,
-    };
-    let executable = tokio::select! {
-        () = tokio::time::sleep_until(deadline) => return Ok(None),
-        executable = dependencies.program.resolve(&home) => {
-            executable.map_err(CodexError::Driver)?
-        }
-    };
+    let executable = home
+        .executable(dependencies, dependencies.guest.as_ref())
+        .await
+        .map_err(CodexError::Driver)?;
     let server_names = list_mcp_server_names(
         dependencies,
         &executable,
-        &home.kind,
-        time_left().min(CODEX_SERVER_LIST_DEADLINE),
+        &home,
+        deadline.min(Instant::now() + CODEX_SERVER_LIST_DEADLINE),
+        Some(cancel),
     )
     .await?;
     let mut overrides = lockdown::compose_lockdown_overrides(&server_names);
     let model = match purpose {
         Purpose::Title(session_model) => {
-            let connection = service.connection().ok();
-            let title = tokio::select! {
-                () = tokio::time::sleep_until(deadline) => return Ok(None),
-                title = choose_title_model(connection.as_deref(), session_model) => title,
+            let title = if let Ok(connection) = service.connection() {
+                let payer = QuietPayer::hold(
+                    service,
+                    provider_account_id,
+                    &connection,
+                    home.check.clone(),
+                )?;
+                let guards = payer.guards(cancel);
+                choose_title_model(
+                    Some(payer.requests(&connection, &guards, deadline)),
+                    session_model,
+                )
+                .await
+            } else {
+                choose_title_model(None, session_model).await
             };
             if let Some(effort) = title.effort {
                 overrides.push((
@@ -453,7 +480,7 @@ async fn compose_exec(
     );
     let telemetry = compose_exec_telemetry(
         &dependencies.exports,
-        &home.kind,
+        &home.target.kind,
         dependencies.telemetry_target.port().map(Arc::as_ref),
         provider_account_id,
     )
@@ -461,7 +488,7 @@ async fn compose_exec(
         detail: "The telemetry token of Codex's pass could not be minted.".to_owned(),
         cause: Some(Box::new(error)),
     })?;
-    let mut arguments = telemetry.exec_switches(&home.kind);
+    let mut arguments = telemetry.exec_switches(&home.target.kind);
     arguments.extend(lockdown::write_exec_overrides(overrides));
     arguments.extend([
         "exec".to_owned(),
@@ -481,10 +508,60 @@ async fn compose_exec(
         compose_codex_native_launch(&dependencies.data_folder, &executable, arguments).await?;
     folder.path().clone_into(&mut native.launch.working_folder);
     let export = telemetry.launched(&mut native.launch.environment);
-    Ok(Some(PassExecLaunch {
+    Ok(PassExecLaunch {
+        home,
         folder,
         model,
         native,
         export,
-    }))
+    })
+}
+
+// Publish through the selected directory. A preexisting entry cannot receive the schema.
+async fn write_schema(folder: &ReadFolder, schema: String) -> io::Result<()> {
+    let selected = folder.selection();
+    run_on_blocking_thread(move || {
+        selected.verify_entry()?;
+        let created = selected.held()?.write_regular_file_while(
+            selected.path(),
+            Path::new(SCHEMA_FILE_NAME),
+            ReplacementMode::Exact(0o600),
+            |file| file.write_all(schema.as_bytes()),
+            || {
+                selected.verify_entry()?;
+                Ok(RegularFileChange::Create)
+            },
+        )?;
+        if !created {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        selected.verify_entry()
+    })
+    .await
+    .map_err(io::Error::from)
+}
+
+// Read only the isolated answer in the original folder, with the command's output limit.
+async fn read_answer(folder: &ReadFolder) -> io::Result<String> {
+    let selected = folder.selection();
+    run_on_blocking_thread(move || {
+        let root = selected.path();
+        let identity = DirectoryIdentity::read(root)?;
+        selected.held()?.require_identity(root, identity)?;
+        let (file, facts) = identity
+            .open_isolated_file(root, Path::new(ANSWER_FILE_NAME))?
+            .ok_or(io::ErrorKind::NotFound)?;
+        if facts.size > CODEX_COMMAND_MAX_OUTPUT_BYTES as u64 {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let mut answer = String::new();
+        (&file).take(facts.size + 1).read_to_string(&mut answer)?;
+        if answer.len() as u64 != facts.size || file_facts_of(&file)? != facts {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        selected.verify_entry()?;
+        Ok(answer)
+    })
+    .await
+    .map_err(io::Error::from)
 }

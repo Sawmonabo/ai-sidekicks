@@ -16,7 +16,8 @@ use crate::run::control::record::run_codex_run_control_call;
 use crate::run::faster_model_retry::{restore_codex_retried_turn, stop_codex_turn_for_retry};
 use crate::run::helper_move::{begin_codex_helper_move, settle_codex_helper_move};
 use crate::run::start::record::{
-    CodexRunCallDependencies, begin_codex_turn_start, settle_codex_turn_start,
+    CodexRunCallDependencies, CodexTurnBeginAnswer, CodexTurnStartOutcome, begin_codex_turn_start,
+    settle_codex_turn_start,
 };
 use crate::run::steer::{register_codex_steer, withdraw_codex_steer};
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnEndWaiters, CodexTurnWait};
@@ -187,8 +188,21 @@ pub(crate) async fn run_codex_session_call(
             let _unheard = reply.send(moved);
         }
         CodexSessionCall::BeginTurnStart { begin, reply } => {
-            let _unheard =
-                reply.send(begin_codex_turn_start(task, &dependencies.runs, *begin).await);
+            let run_id = begin.run_id;
+            let answer = begin_codex_turn_start(task, &dependencies.runs, *begin).await;
+            if let Err(CodexTurnBeginAnswer::Ready(send)) = reply.send(answer) {
+                // The request never left this task. Undo its adoption before the next frame.
+                let outcome =
+                    CodexTurnStartOutcome::NotStarted(CodexError::TurnWithdrawn { run_id });
+                let _withdrawn = settle_codex_turn_start(
+                    task,
+                    &dependencies.runs,
+                    run_id,
+                    send.accepted,
+                    outcome,
+                )
+                .await;
+            }
         }
         CodexSessionCall::SettleTurnStart {
             run_id,
@@ -279,7 +293,7 @@ pub(crate) async fn run_codex_session_call(
                 restore_codex_retried_turn(task.record, &dependencies.runs, run_id, &turn_id);
             let _unheard = reply.send(restored);
         }
-        CodexSessionCall::DropTurns { reply } => {
+        CodexSessionCall::DropTurns { reply, .. } => {
             // The status sink's leg ran on the process that ended, so it ends with the turns.
             task.record.end_mcp_server_status_leg();
             // No change the ended process left open will end.
@@ -292,15 +306,13 @@ pub(crate) async fn run_codex_session_call(
                 .forks
                 .delivery
                 .move_unchecked_commands_to_background(task.record, None);
-            let _unheard = reply.send(drop_codex_turns(task, dependencies));
-        }
-        CodexSessionCall::EndSafetyHolds { reply } => {
+            let dropped = drop_codex_turns(task, dependencies);
             dependencies
                 .forks
                 .delivery
                 .end_safety_holds(task.record)
                 .await;
-            let _unheard = reply.send(());
+            let _unheard = reply.send(dropped);
         }
         CodexSessionCall::ResumeInPlace { resume, reply } => {
             let (result, released) =

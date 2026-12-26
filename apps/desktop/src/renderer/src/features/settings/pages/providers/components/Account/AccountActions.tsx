@@ -33,18 +33,12 @@ export function AccountActions({
   const { accountId, provider } = account;
   const providerName = useProviderName(provider);
   const signOut = useRowEdit();
-  const [loginGeneration, setLoginGeneration] = useState(account.credentialGeneration);
   const memory = useRowEdit();
   const [imported, setImported] = useState<ProviderAccountMemoryImportOutcome>();
   const outcome = account.memoryImport ?? imported;
   const isSignedOut =
     account.healthState === "reauthRequired" || account.healthState === "homeMissing";
   const pasted = hasPastedCredential(account);
-  const wasCleared =
-    account.healthState === "reauthRequired" &&
-    account.credentialGeneration === loginGeneration + 1;
-  const signOutRefusal =
-    wasCleared || account.credentialGeneration === loginGeneration ? signOut.refusal : undefined;
   const alreadyImported = memory.refusal?.code === PROVIDER_ACCOUNT_MEMORY_ALREADY_IMPORTED_CODE;
   const busy = signOut.pending || memory.pending;
 
@@ -63,7 +57,6 @@ export function AccountActions({
   }
 
   function endLogin(): void {
-    setLoginGeneration(account.credentialGeneration);
     signOut.submit(async () => {
       const reply = await callDaemon(bridge, "provider.account.credentialHome.reset", {
         accountId,
@@ -117,7 +110,7 @@ export function AccountActions({
           attempt={memory.refusal}
         />
       )}
-      {(pasted || !isSignedOut || signOutRefusal !== undefined || signOut.pending) && (
+      {(pasted || !isSignedOut || signOut.pending) && (
         <>
           <p className="meridian-settings-page__aside">
             {pasted
@@ -132,30 +125,39 @@ export function AccountActions({
           >
             {signOut.pending ? "Signing out…" : "Sign out"}
           </button>
-          {signOutRefusal && (
-            <InlineRefusal
-              isQuiet
-              code={signOutRefusal.code}
-              detail={signOutFailure(signOutRefusal, wasCleared)}
-              attempt={signOutRefusal}
-            />
-          )}
         </>
+      )}
+      {signOut.refusal && (
+        <InlineRefusal
+          isQuiet
+          code={signOut.refusal.code}
+          detail={signOutFailure(signOut.refusal)}
+          attempt={signOut.refusal}
+          action={
+            <button type="button" className="meridian-clickable-word" onClick={signOut.clear}>
+              Dismiss
+            </button>
+          }
+        />
       )}
     </div>
   );
 }
 
-function signOutFailure(refusal: ExtendedRefusal, wasCleared: boolean): string {
+function signOutFailure(refusal: ExtendedRefusal): string {
   if (refusal.code === PROVIDER_ACCOUNT_CREDENTIAL_DESTROY_REFUSED_CODE) {
-    const action = wasCleared
-      ? "Couldn't confirm keychain cleanup"
-      : "Couldn't clear the credential";
-    return refusal.cause === "locked"
-      ? `${action} · Unlock the keychain and try again`
-      : `${action} · Check Settings › Runtime`;
+    const cause = refusal.cause === "locked" ? "Unlock the keychain" : "Check Settings › Runtime";
+    if (refusal.signOutOutcome === "confirmed") {
+      return `Credential cleared · Couldn't finish keychain cleanup · ${cause}`;
+    }
+    return refusal.signOutOutcome === "uncertain"
+      ? `Couldn't confirm credential deletion · ${cause}`
+      : `Couldn't clear the credential · ${cause}`;
   }
-  // Another window can advance the generation while this request is refused.
+  if (refusal.signOutOutcome === "uncertain") return refusedActWords("confirm sign-out", refusal);
+  if (refusal.signOutOutcome === "confirmed") {
+    return `Sign-out confirmed · ${refusedActWords("finish cleanup", refusal)}`;
+  }
   return refusedActWords("sign out", refusal);
 }
 

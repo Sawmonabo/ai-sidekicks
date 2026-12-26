@@ -8,12 +8,15 @@ use std::sync::Arc;
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_provider::wsl::GuestHome;
 
+use crate::account::ClaudeSessionAccount;
 use crate::session::process::ClaudeProcessEnd;
 use crate::session::state::LiveClaudeSession;
 
 /// The conversation an ended process wrote, where its file is found again.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct ClaudeEndedConversation {
+    /// The original sign-in folders named by the saved process environment.
+    pub(crate) payer: ClaudeSessionAccount,
     /// Where the process ran and its files remain after shutdown.
     pub(crate) guest: Option<Arc<GuestHome>>,
     /// Claude Code's id of the conversation.
@@ -27,6 +30,7 @@ pub(crate) struct ClaudeEndedConversation {
 /// Where the file of the conversation `live`'s process wrote is found again.
 pub(crate) fn ended_conversation_of(live: &LiveClaudeSession) -> ClaudeEndedConversation {
     ClaudeEndedConversation {
+        payer: live.spawn_bound_legs.payer.clone(),
         guest: live.spawn_bound_legs.guest.clone(),
         provider_session_id: live.provider_session_id.clone(),
         spawn_environment: live.spawn_bound_legs.spawn_environment.clone(),

@@ -8,6 +8,7 @@ use futures::future::BoxFuture;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::account::sign_in::InFlightGuard;
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use sidekicks_std::keyed_lock::KeyHold;
@@ -23,11 +24,11 @@ pub trait SessionAccountStarts: Send + Sync {
 
     /// Waits until no sign-in or home reset holds `provider_account_id`, a switch's hold on it
     /// shared, and answers a hold that keeps them off the account until it is dropped; `None`
-    /// once the switch has stopped.
+    /// once the switch has stopped. A sign-in with an unconfirmed writer refuses the start.
     fn hold_account_free(
         &self,
         provider_account_id: ProviderAccountId,
-    ) -> BoxFuture<'_, Option<Arc<InFlightGuard>>>;
+    ) -> BoxFuture<'_, Result<Option<Arc<InFlightGuard>>, DomainError>>;
 
     /// Has `provider`'s current account followed once more, on a task of its own, where
     /// `provider_account_id`, the account a resume failed on, is no longer registered; a follow
@@ -82,14 +83,21 @@ impl ProviderSessions {
             // Wait for sign-in without either lock, then exclude a switch before taking the
             // session lock again and re-reading the leg the driver will actually resume.
             let free = async {
-                let guard = starts.hold_account_free(account.clone()).await?;
-                Some((guard, starts.provider_locks().read(provider.clone()).await))
+                let guard = starts
+                    .hold_account_free(account.clone())
+                    .await?
+                    .ok_or_else(|| ProviderSessionError::daemon_stopping(session_id))?;
+                Ok::<_, ProviderSessionError>((
+                    guard,
+                    starts.provider_locks().read(provider.clone()).await,
+                ))
             };
-            let held = tokio::select! {
-                guards = free => guards,
-                () = self.deps.stop.cancelled() => None,
-            };
-            Some(held.ok_or_else(|| ProviderSessionError::daemon_stopping(session_id))?)
+            Some(tokio::select! {
+                guards = free => guards?,
+                () = self.deps.stop.cancelled() => {
+                    return Err(ProviderSessionError::daemon_stopping(session_id));
+                }
+            })
         } else {
             None
         };

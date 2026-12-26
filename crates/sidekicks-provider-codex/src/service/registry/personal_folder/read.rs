@@ -23,7 +23,10 @@ use sidekicks_platforms::{
     entry_identity, real_path, remove_tree,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::mcp_server::write::McpConfigSelection;
 use sidekicks_provider::wsl::GuestHome;
+use sidekicks_std::file::bounded_read::read_within_ceiling;
+use sidekicks_std::file::real_location::real_location;
 use sidekicks_std::missing_entry::MissingEntry as _;
 
 use super::check_personal_folder;
@@ -43,6 +46,8 @@ pub(crate) const CODEX_ABSENT_FOLDER_READ_FOLDER: &str = "codex-personal-read";
 pub(crate) enum ReadFolderAction {
     /// Whether the personal folder is present on its own disk.
     Present(PathBuf),
+    /// Identify the resolved home on its own disk, even before a first write.
+    Selection(PathBuf),
     /// Start terminal reach, creating only the distribution's default folder.
     Terminal(PathBuf),
     /// Empty and create the scratch folder under the home's hold.
@@ -51,31 +56,80 @@ pub(crate) enum ReadFolderAction {
     Retire,
 }
 
+/// Evidence returned by the installation that owns the personal folder.
+#[derive(Serialize, Deserialize)]
+pub(crate) enum FolderReading {
+    /// An existing home for an ordinary read.
+    Present(DirectoryIdentity),
+    /// The selected location and any existing home for an MCP mutation.
+    Selection {
+        /// The resolved path and the identity of its parent, including for an absent home.
+        location: [u8; 32],
+        /// The directory itself, if present.
+        directory: Option<DirectoryIdentity>,
+    },
+}
+
+fn read_selection(path: &Path) -> io::Result<FolderReading> {
+    // A dangling final link must never be treated as a folder that can be created.
+    let present = path.symlink_metadata().none_if_missing()?.is_some();
+    let resolved = if present {
+        real_path(path)?
+    } else {
+        real_location(path)?
+    };
+    if sidekicks_platforms::distribution_of(&resolved).is_some() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let parent = DirectoryIdentity::read(resolved.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    let directory = present
+        .then(|| DirectoryIdentity::read(&resolved))
+        .transpose()?;
+    if parent.is_ambiguous()
+        || directory.is_some_and(DirectoryIdentity::is_ambiguous)
+        || real_location(path)? != resolved
+        || path.symlink_metadata().none_if_missing()?.is_some() != present
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut hash = blake3::Hasher::new();
+    serde_json::to_writer(&mut hash, &(resolved, parent))?;
+    Ok(FolderReading::Selection {
+        location: *hash.finalize().as_bytes(),
+        directory,
+    })
+}
+
 impl ReadFolderAction {
-    /// Inspect the selected folder on the provider's disk. Only a successful
-    /// presence check returns its identity. Maintenance actions return no selection.
+    /// Inspect the selected folder on the provider's disk. Maintenance actions return no selection.
     /// A link, junction, non-directory or mount in the scratch location stops the change.
     pub(crate) async fn on_disk(
         self,
         data: &Path,
         guest_personal: Option<(PathBuf, bool)>,
-    ) -> io::Result<Option<DirectoryIdentity>> {
+    ) -> io::Result<Option<FolderReading>> {
         let prepare = match &self {
-            Self::Present(folder) | Self::Terminal(folder) => {
-                let terminal = matches!(self, Self::Terminal(_));
+            Self::Present(folder) | Self::Selection(folder) | Self::Terminal(folder) => {
                 if let Some((expected, _)) = &guest_personal {
                     check_guest_personal_folder(folder, expected)?;
                 }
                 check_personal_folder(data, folder).await?;
-                if !terminal {
-                    let path = folder.clone();
-                    return tokio::task::spawn_blocking(move || {
-                        let Some(folder) = real_path(&path).none_if_missing()? else {
+                if matches!(self, Self::Selection(_)) {
+                    return read_within_ceiling(folder, read_selection).await.map(Some);
+                }
+                if matches!(self, Self::Present(_)) {
+                    return read_within_ceiling(folder, |path| {
+                        let Some(folder) = real_path(path).none_if_missing()? else {
                             return Ok(None);
                         };
-                        DirectoryIdentity::read(&folder).map(Some)
+                        if sidekicks_platforms::distribution_of(&folder).is_some() {
+                            return Err(io::ErrorKind::InvalidInput.into());
+                        }
+                        Ok(Some(FolderReading::Present(DirectoryIdentity::read(
+                            &folder,
+                        )?)))
                     })
-                    .await?;
+                    .await;
                 }
                 if matches!(guest_personal, Some((_, true))) {
                     match tokio::fs::create_dir(folder).await {
@@ -142,10 +196,90 @@ pub(crate) enum PersonalFolderRead {
     Probe,
 }
 
-struct PersonalFolder {
+/// The personal folder selected before a service starts, even for an absent home.
+pub(crate) struct PersonalFolder {
     home: CodexServiceHome,
+    /// The login's own spelling on the disk where the provider runs.
     source: PathBuf,
+    /// The selected directory, absent when reads use an empty stand-in.
     identity: Option<DirectoryIdentity>,
+    /// Pinned for MCP mutations before startup can create the home or follow a new link.
+    location: Option<[u8; 32]>,
+}
+
+impl PersonalFolder {
+    /// Bind a read to the installation, the provider's own spelling and its directory.
+    /// For a missing home the read-only stand-in never becomes a write destination.
+    pub(crate) async fn selection(
+        &mut self,
+        registry: &CodexServiceRegistry,
+        guest: Option<&GuestHome>,
+    ) -> Result<McpConfigSelection, CodexError> {
+        let Some(FolderReading::Selection {
+            location,
+            directory,
+        }) = ReadFolderAction::Selection(self.source.clone())
+            .apply(&registry.dependencies, guest)
+            .await?
+        else {
+            return Err(changed_folder());
+        };
+        if directory != self.identity {
+            return Err(changed_folder());
+        }
+        self.location = Some(location);
+        let mut hash = blake3::Hasher::new();
+        serde_json::to_writer(&mut hash, &(&self.home.codex_home, &self.source, location))
+            .map_err(|_| changed_folder())?;
+        Ok(McpConfigSelection::Folder {
+            location: *hash.finalize().as_bytes(),
+            directory: self.identity,
+        })
+    }
+
+    /// Recheck the selected login and disk before a write and after a provider read.
+    /// Starting a write service may have just created a previously absent folder.
+    pub(crate) async fn verify(
+        &mut self,
+        service: &CodexService,
+        purpose: PersonalFolderRead,
+    ) -> Result<(), CodexError> {
+        let services = service.dependencies();
+        let guest = services.guest.as_deref();
+        let source = guest.map_or_else(|| services.personal_home.clone(), personal_folder);
+        let host = guest.map_or_else(|| source.clone(), |guest| guest.host_path(&source));
+        let writing = purpose == PersonalFolderRead::Write;
+        if self.source.as_os_str() != source.as_os_str()
+            || self.home.codex_home.as_os_str() != host.as_os_str()
+            || ((writing || self.identity.is_some())
+                && service.home().codex_home.as_os_str() != host.as_os_str())
+        {
+            return Err(changed_folder());
+        }
+        let Some(FolderReading::Selection {
+            location,
+            directory,
+        }) = ReadFolderAction::Selection(source)
+            .apply(services, guest)
+            .await?
+        else {
+            return Err(changed_folder());
+        };
+        if self.location != Some(location)
+            || (directory != self.identity && !(writing && self.identity.is_none()))
+        {
+            return Err(changed_folder());
+        }
+        self.identity = directory;
+        Ok(())
+    }
+}
+
+fn changed_folder() -> CodexError {
+    CodexError::Transport {
+        detail: "The Codex settings folder changed.".to_owned(),
+        cause: None,
+    }
 }
 
 impl CodexServiceRegistry {
@@ -171,7 +305,8 @@ impl CodexServiceRegistry {
             .join(CODEX_ABSENT_FOLDER_READ_FOLDER)
     }
 
-    async fn select_personal_folder(
+    /// Read the personal directory identity from the selected login on its own disk.
+    pub(crate) async fn select_personal_folder(
         &self,
         guest: Option<&Arc<GuestHome>>,
     ) -> Result<PersonalFolder, CodexError> {
@@ -187,13 +322,19 @@ impl CodexServiceRegistry {
             let folder = home.codex_home.clone();
             (home, folder)
         };
-        let identity = ReadFolderAction::Present(source.clone())
+        let identity = match ReadFolderAction::Present(source.clone())
             .apply(&self.dependencies, guest.map(AsRef::as_ref))
-            .await?;
+            .await?
+        {
+            Some(FolderReading::Present(identity)) => Some(identity),
+            Some(FolderReading::Selection { .. }) => return Err(changed_folder()),
+            None => None,
+        };
         Ok(PersonalFolder {
             home,
             source,
             identity,
+            location: None,
         })
     }
 
@@ -208,6 +349,7 @@ impl CodexServiceRegistry {
             home,
             source,
             identity,
+            ..
         } = self
             .select_personal_folder(guest)
             .await
@@ -258,7 +400,20 @@ impl CodexServiceRegistry {
         guest: Option<&Arc<GuestHome>>,
         purpose: PersonalFolderRead,
     ) -> Result<HeldServiceOnHome, CodexError> {
-        let PersonalFolder { home, identity, .. } = self.select_personal_folder(guest).await?;
+        let selection = self.select_personal_folder(guest).await?;
+        self.hold_selected_personal_service(guest, purpose, &selection)
+            .await
+    }
+
+    /// Start on the selection already checked by a versioned write.
+    pub(crate) async fn hold_selected_personal_service(
+        &self,
+        guest: Option<&Arc<GuestHome>>,
+        purpose: PersonalFolderRead,
+        selection: &PersonalFolder,
+    ) -> Result<HeldServiceOnHome, CodexError> {
+        let home = selection.home.clone();
+        let identity = selection.identity;
         if identity.is_none() && purpose != PersonalFolderRead::Write {
             let stand_in = CodexServiceHome {
                 codex_home: self.absent_read_folder(guest.map(AsRef::as_ref)),

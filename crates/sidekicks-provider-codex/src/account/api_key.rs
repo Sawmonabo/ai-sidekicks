@@ -11,13 +11,12 @@ use secrecy::SecretString;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_ipc::domain_error::DomainError;
-use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::{ProviderAccountFolders, ProviderAccountReader};
 use sidekicks_std::port_registration::PortRegistration;
 
 use crate::account::login::CodexLoginAccountParams;
-use crate::app_server_protocol::ACCOUNT_LOGIN_START_METHOD;
-use crate::service::home::CodexHomeKind;
+use crate::service::process::LaunchFolders;
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
@@ -48,15 +47,12 @@ pub(crate) async fn read_codex_api_key(
 /// refusal of the key among them.
 pub(crate) async fn log_in_with_api_key(
     connection: &CodexAppServerConnection,
+    folders: &LaunchFolders,
     api_key: SecretString,
 ) -> Result<(), CodexError> {
-    connection
-        .request(
-            ACCOUNT_LOGIN_START_METHOD,
-            &CodexLoginAccountParams::ApiKey { api_key },
-        )
-        .await?;
-    Ok(())
+    CodexLoginAccountParams::ApiKey { api_key }
+        .hand(connection, folders, None)
+        .await
 }
 
 /// Hands a newly sealed key to this account's running services in every place. A stopped
@@ -64,35 +60,25 @@ pub(crate) async fn log_in_with_api_key(
 pub(crate) async fn hand_resupplied_codex_key(
     registry: &CodexServiceRegistry,
     provider_account_id: &ProviderAccountId,
+    folders: &ProviderAccountFolders,
     api_key: &SecretString,
 ) -> Result<(), CodexError> {
-    let services = registry.account_services(provider_account_id);
+    let services = registry.services_to_rekey(provider_account_id).await;
     join_all(services.iter().map(|service| async move {
-        match &service.home().kind {
-            CodexHomeKind::ApiKeyAccount(_) => {
-                if let Some(connection) = connection_once_back(service).await? {
-                    log_in_with_api_key(&connection, api_key.clone()).await?;
-                }
-            }
-            CodexHomeKind::Switching if connection_once_back(service).await?.is_some() => {
-                service
-                    .dependencies()
-                    .switching
-                    .hand_resupplied_key(service, provider_account_id, api_key.clone())
-                    .await?;
-            }
-            _ => {}
-        }
-        Ok(())
+        service
+            .dependencies()
+            .switching
+            .hand_resupplied_key(service, provider_account_id, folders, api_key.clone())
+            .await
     }))
     .await
     .into_iter()
     .collect()
 }
 
-// The connection of `service` once it is no longer on its way back up; `None` where it is then not
-// up, a service stopped or ended having no connection to hand anything on.
-async fn connection_once_back(
+/// The service's connection after recovery. A stopped service gets its key at launch.
+/// Fails if reconnecting exceeds the startup bound or no usable connection remains.
+pub(crate) async fn connection_once_back(
     service: &CodexService,
 ) -> Result<Option<Arc<CodexAppServerConnection>>, CodexError> {
     if service.is_coming_back() {

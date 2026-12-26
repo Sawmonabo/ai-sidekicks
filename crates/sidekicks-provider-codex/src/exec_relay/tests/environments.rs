@@ -125,6 +125,8 @@ async fn each_environment_is_admitted_by_its_own_token() {
 
     let started = relay
         .start(CodexProcessLaunch {
+            check: None,
+            cancel: None,
             distribution: None,
             program: folder.path().join("unexpected-executor"),
             arguments: Vec::new(),

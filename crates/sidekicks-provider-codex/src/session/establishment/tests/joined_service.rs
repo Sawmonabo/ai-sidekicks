@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_provider::driver::session_control::ProviderTurnAnswer;
 use sidekicks_provider::driver::test_registry::new_run_id;
+use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 
 use super::adoption::{
     AdoptionScript, CONTINUATION_TURN, CUT_TURN, OTHER_ROOT_TURN, adopt, cut_turn_listed, lead_run,
@@ -25,7 +26,8 @@ use crate::session::test_fixture::TestCodexSession;
 async fn a_joined_services_newest_turn_outside_the_cut_chain_continues_nothing(
     #[case] newest_turn: Value,
 ) {
-    let mut session = TestCodexSession::start_on(start_scripted_joined_service()).await;
+    let service = start_scripted_joined_service(Some(test_provider_account_id()));
+    let mut session = TestCodexSession::start_on(service).await;
     let run_id = new_run_id();
 
     let adoption = adopt(

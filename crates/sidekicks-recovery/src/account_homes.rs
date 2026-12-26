@@ -1,6 +1,7 @@
 //! The start's sweep of the homes minted for new accounts that a stop left with no row: each such
-//! home is signed out through its provider and removed, then its mark; an account a row names only
-//! loses its minted mark. A removal in progress or a retained home with a removed mark
+//! home is signed out through its provider and removed, then its mark. Interrupted cleanup
+//! resumes without launching the provider again. An account a row names only loses its
+//! minted mark. A removal in progress or a retained home with a removed mark
 //! gets the same protection. Read the marks before another sign-in can mint an account.
 //! The sign-outs then run in the background, all at once.
 
@@ -133,10 +134,12 @@ impl LeftoverMintedHomes {
             .homes
             .into_iter()
             .map(|(home, descriptor, retained)| async move {
-                if retained
-                    || remove_unadmitted_home(data_folder, &home, descriptor, Some(legs), bound)
-                        .await
-                {
+                let to_clear = if retained {
+                    Some(home)
+                } else {
+                    remove_unadmitted_home(data_folder, home, descriptor, Some(legs), bound).await
+                };
+                if let Some(home) = to_clear {
                     let data_folder = data_folder.clone();
                     if let Err(error) =
                         run_on_blocking_thread(move || clear_minted_mark(&data_folder, &home)).await

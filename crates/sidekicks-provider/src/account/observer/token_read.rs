@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::ProviderAuthMode;
 
-use crate::account::observer::{ObserverShared, ProviderAccountObserverError, READ_BOUND};
+use crate::account::observer::{ObserverShared, ProviderAccountObserverError};
 use crate::account::registry::RegisteredAccount;
 use crate::account::token_custody::TokenCustodyError;
 use crate::driver::ProviderAccountFolders;
@@ -47,31 +47,10 @@ impl ObserverShared {
             }
             Err(error) => return Err(error.into()),
         };
-        match tokio::time::timeout(
-            READ_BOUND,
-            legs.read_token_limits(&account.account_id, &folders, &token),
-        )
+        self.read_window_turn(account, |receipt| {
+            legs.read_token_limits(&account.account_id, &folders, &token, receipt)
+        })
         .await
-        {
-            Ok(Ok(reading)) => {
-                if let Some(spend) = &reading.spend {
-                    self.record_window_turn(account, std::slice::from_ref(spend))
-                        .await?;
-                }
-                Ok(Some(reading.observation))
-            }
-            Ok(Err(error)) => {
-                tracing::warn!(
-                    error = &error as &(dyn std::error::Error + 'static),
-                    "an account's token read by a turn failed"
-                );
-                Ok(None)
-            }
-            Err(_elapsed) => {
-                tracing::warn!("an account's token read by a turn took too long");
-                Ok(None)
-            }
-        }
     }
 }
 

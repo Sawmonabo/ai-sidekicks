@@ -17,13 +17,13 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::{PathRules, ProgramStart, Spawner};
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::background_work::BackgroundWorkForms;
-use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::child_records::UnrecordedChildren;
 use sidekicks_provider::driver::ports::DriverPorts;
 use sidekicks_provider::driver::session_control::{
     AskSideQuestionParams, ResumeSessionParams, SideQuestionPurpose,
 };
 use sidekicks_provider::driver::test_registry::{new_session_id, registered_test_accounts};
+use sidekicks_provider::driver::{CurrentProviderAccount, ProviderAccountFolders};
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_provider::port::in_process_tool_servers::{
     InProcessToolServerError, InProcessToolServerOutbound, InProcessToolServers,
@@ -247,6 +247,10 @@ async fn a_real_session_asks_copy_refuses_a_pre_approved_write_and_leaves_no_fil
         environment,
     };
     let legs = ClaudeSpawnBoundLegs {
+        payer: crate::account::ClaudeSessionAccount::new(
+            test_provider_account_id(),
+            ProviderAccountFolders::existing(&home, &home).expect("the account is identified"),
+        ),
         guest: None,
         skill_pack: Arc::default(),
         agent: None,

@@ -3,28 +3,36 @@
 //! handed, which leave the read only as secrets.
 
 use std::borrow::Borrow;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read as _};
+use std::marker::PhantomData;
 use std::path::Path;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jiff::Timestamp;
 use secrecy::{ExposeSecret as _, SecretString};
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serializer};
+use serde::de::{DeserializeOwned, Error as _};
+use serde::{Deserialize, Deserializer, Serializer};
+use sidekicks_platforms::file_facts_of;
+use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::saved_secret::{read_optional_secret, read_secret};
+use sidekicks_provider::lenient_json::LenientObjectVisitor;
+use sidekicks_std::file::run_on_blocking_thread;
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
 /// The file Codex's `file` store writes in its home.
 const CODEX_AUTH_FILE_NAME: &str = "auth.json";
 
+// Bound a damaged or sparse file before allocating a buffer for the credential.
+const CODEX_AUTH_FILE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
 /// What a Codex home's `auth.json` says of its sign-in's renewal.
 #[derive(Debug)]
 pub(crate) struct CodexAuthFile {
     /// When Codex last wrote renewed tokens, absent before the first renewal.
     pub(crate) last_refresh: Option<Timestamp>,
-    /// The access token's `exp` claim, absent with no tokens or no claim.
+    /// The access token's `exp` claim, absent when Codex's token has no readable expiry.
     pub(crate) access_token_expiry: Option<Timestamp>,
 }
 
@@ -52,19 +60,30 @@ pub(crate) enum CodexAuthFileError {
     Malformed(JsonFault),
     /// `last_refresh` is not an instant.
     #[error("the Codex home's auth.json has a last renewal that is not an instant")]
-    LastRefresh(#[source] jiff::Error),
-    /// The access token is not three dot-joined segments.
-    #[error("the access token in the Codex home's auth.json is not a JWT")]
-    AccessTokenShape,
-    /// The access token's payload is not URL-safe base64 without padding.
-    #[error("the access token's payload in the Codex home's auth.json is not base64")]
-    AccessTokenEncoding(#[source] base64::DecodeError),
-    /// The access token's payload is not JSON claims.
-    #[error("the access token's claims in the Codex home's auth.json are not JSON: {0}")]
-    AccessTokenClaims(JsonFault),
-    /// The identity token is not a JWT whose payload is base64 JSON claims, as the cause says.
-    #[error("the identity token in the Codex home's auth.json does not read")]
-    IdentityToken(#[source] Box<CodexAuthFileError>),
+    LastRefresh,
+    /// The sign-in has a token record with an empty access token.
+    #[error("the Codex home's auth.json has an empty access token")]
+    EmptyAccessToken,
+    /// The sign-in names a workspace but gives no usable id.
+    #[error("the Codex home's auth.json has a blank workspace id")]
+    BlankWorkspaceId,
+    /// The identity token's claims could not be read.
+    #[error("the identity token in the Codex home's auth.json could not be read")]
+    IdentityToken(#[source] TokenClaimsError),
+}
+
+/// A claims failure safe to include in the account observer's error chain.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum TokenClaimsError {
+    /// The token does not have exactly three nonempty segments.
+    #[error("the token is not a JWT")]
+    Shape,
+    /// The payload is not URL-safe base64 without padding.
+    #[error("the token payload is not base64")]
+    Encoding,
+    /// The decoded payload does not contain the expected claims.
+    #[error("the token claims could not be read: {0}")]
+    Claims(JsonFault),
 }
 
 /// Where and how a JSON read failed, without serde's message, which can quote the value it met.
@@ -75,11 +94,15 @@ pub(crate) struct JsonFault {
     column: usize,
 }
 
+// Credential fields must be named. Serde's derived structs also accept positional arrays.
+#[derive(Default)]
+struct CredentialObject<T>(T);
+
 // The members of `auth.json` the reader takes; serde skips the rest unread.
 #[derive(Deserialize)]
 struct AuthFileMembers {
     #[serde(default)]
-    tokens: Option<TokenMembers>,
+    tokens: Option<CredentialObject<TokenMembers>>,
     #[serde(default)]
     last_refresh: Option<String>,
 }
@@ -104,60 +127,64 @@ struct ExpiryClaim {
 #[derive(Deserialize)]
 struct IdentityClaims {
     #[serde(default, rename = "https://api.openai.com/auth")]
-    auth: Option<IdentityAuthClaim>,
+    auth: CredentialObject<IdentityAuthClaim>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct IdentityAuthClaim {
     #[serde(default)]
     chatgpt_plan_type: Option<String>,
 }
 
-/// Reads `home`'s `auth.json`: `None` when the home has none. Fails when the file cannot be read,
-/// is not JSON Codex writes, or holds a renewal time or an access token that does not parse.
+/// Reads the selected home's renewal details, returning `None` for an absent file.
+/// Fails on a changed home, unreadable file or malformed sign-in.
 pub(crate) async fn read_codex_auth_file(
-    home: &Path,
+    folders: &ProviderAccountFolders,
 ) -> Result<Option<CodexAuthFile>, CodexAuthFileError> {
-    let Some(members) = read_members(home).await? else {
+    let Some(members) = read_members(folders).await? else {
         return Ok(None);
     };
     let last_refresh = members
         .last_refresh
         .map(|text| text.parse::<Timestamp>())
         .transpose()
-        .map_err(CodexAuthFileError::LastRefresh)?;
+        // The parser's error can quote the contents of the credential file.
+        .map_err(|_private| CodexAuthFileError::LastRefresh)?;
     let access_token_expiry = members
         .tokens
-        .map(|tokens| read_expiry(&tokens.access_token))
-        .transpose()?
-        .flatten();
+        .and_then(|CredentialObject(tokens)| read_expiry(&tokens.access_token));
     Ok(Some(CodexAuthFile {
         last_refresh,
         access_token_expiry,
     }))
 }
 
-/// Reads the `ChatGPT` sign-in's tokens from `home`'s `auth.json`: `None` when the home has no
-/// file, or a file with no tokens or no account id, as an API-key sign-in writes. Fails as
-/// [`read_codex_auth_file`] does, and when the identity token's claims do not parse.
+/// Reads the home's `ChatGPT` tokens, returning `None` without a file, tokens or account id.
+/// Fails on a changed home, unreadable or malformed file, or invalid identity token.
 pub(crate) async fn read_codex_auth_tokens(
-    home: &Path,
+    folders: &ProviderAccountFolders,
 ) -> Result<Option<CodexAuthTokens>, CodexAuthFileError> {
     let Some(AuthFileMembers {
-        tokens: Some(tokens),
+        tokens: Some(CredentialObject(tokens)),
         ..
-    }) = read_members(home).await?
+    }) = read_members(folders).await?
     else {
         return Ok(None);
     };
     let Some(chatgpt_account_id) = tokens.account_id else {
         return Ok(None);
     };
+    if chatgpt_account_id.trim().is_empty() {
+        return Err(CodexAuthFileError::BlankWorkspaceId);
+    }
     let chatgpt_plan_type = match &tokens.id_token {
-        Some(id_token) => read_claims::<IdentityClaims>(id_token)
-            .map_err(|error| CodexAuthFileError::IdentityToken(Box::new(error)))?
-            .auth
-            .and_then(|auth| auth.chatgpt_plan_type),
+        Some(id_token) => {
+            read_claims::<IdentityClaims>(id_token)
+                .map_err(CodexAuthFileError::IdentityToken)?
+                .auth
+                .0
+                .chatgpt_plan_type
+        }
         None => None,
     };
     Ok(Some(CodexAuthTokens {
@@ -184,6 +211,15 @@ pub(crate) fn is_same_token(left: &SecretString, right: &SecretString) -> bool {
         .into()
 }
 
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for CredentialObject<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer
+            .deserialize_map(LenientObjectVisitor(PhantomData))?
+            .map(Self)
+            .ok_or_else(|| D::Error::custom("expected a credential object"))
+    }
+}
+
 impl std::fmt::Display for JsonFault {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -204,43 +240,76 @@ impl From<serde_json::Error> for JsonFault {
     }
 }
 
-// The members of `home`'s `auth.json`, `None` when the home has none.
-async fn read_members(home: &Path) -> Result<Option<AuthFileMembers>, CodexAuthFileError> {
-    let bytes = match tokio::fs::read(home.join(CODEX_AUTH_FILE_NAME)).await {
-        Ok(bytes) => Zeroizing::new(bytes),
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(CodexAuthFileError::Unreadable(error)),
+// Codex may replace auth.json between operations. Bind each open to the original home
+// and keep the secret in a single allocation, including on cancellation or a short read.
+async fn read_members(
+    folders: &ProviderAccountFolders,
+) -> Result<Option<AuthFileMembers>, CodexAuthFileError> {
+    let folders = folders.clone();
+    let contents = run_on_blocking_thread(move || {
+        let selected = folders.identity.ok_or(ErrorKind::InvalidData)?;
+        let opened = selected.configuration().open_isolated_file(
+            &folders.configuration_folder,
+            Path::new(CODEX_AUTH_FILE_NAME),
+        )?;
+        let bytes = if let Some((mut file, facts)) = opened {
+            if facts.size > CODEX_AUTH_FILE_MAX_BYTES {
+                return Err(ErrorKind::FileTooLarge.into());
+            }
+            let size = usize::try_from(facts.size)
+                .map_err(|error| std::io::Error::new(ErrorKind::FileTooLarge, error))?;
+            let mut bytes = Zeroizing::new(vec![0; size]);
+            file.read_exact(&mut bytes)?;
+            if file_facts_of(&file)? != facts {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            Some(bytes)
+        } else {
+            None
+        };
+        folders.verify_entry()?;
+        Ok(bytes)
+    })
+    .await
+    .map_err(|error| CodexAuthFileError::Unreadable(error.into()))?;
+    let Some(bytes) = contents else {
+        return Ok(None);
     };
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|error| CodexAuthFileError::Malformed(error.into()))
+    let CredentialObject(members) =
+        serde_json::from_slice::<CredentialObject<AuthFileMembers>>(&bytes)
+            .map_err(|error| CodexAuthFileError::Malformed(error.into()))?;
+    if let Some(CredentialObject(tokens)) = &members.tokens
+        && tokens.access_token.expose_secret().is_empty()
+    {
+        return Err(CodexAuthFileError::EmptyAccessToken);
+    }
+    Ok(Some(members))
 }
 
-// The access token's `exp` claim as Codex reads it, an instant out of range read as none.
-fn read_expiry(access_token: &SecretString) -> Result<Option<Timestamp>, CodexAuthFileError> {
-    let claim: ExpiryClaim = read_claims(access_token)?;
-    Ok(claim.exp.and_then(|exp| Timestamp::from_second(exp).ok()))
+// Codex can use opaque tokens. Only a readable expiry can establish that renewal was due.
+fn read_expiry(access_token: &SecretString) -> Option<Timestamp> {
+    let claim = read_claims::<ExpiryClaim>(access_token).ok()?;
+    Timestamp::from_second(claim.exp?).ok()
 }
 
-// A JWT's claims as Codex reads them: the payload segment decoded, its signature unchecked (the
-// file is the daemon's own home's).
-fn read_claims<Claims: DeserializeOwned>(
-    token: &SecretString,
-) -> Result<Claims, CodexAuthFileError> {
+// Read metadata only. Codex authenticates the token.
+fn read_claims<Claims: DeserializeOwned>(token: &SecretString) -> Result<Claims, TokenClaimsError> {
     let mut segments = token.expose_secret().split('.');
-    let payload = match (segments.next(), segments.next(), segments.next()) {
-        (Some(header), Some(payload), Some(signature))
-            if !header.is_empty() && !payload.is_empty() && !signature.is_empty() =>
-        {
-            payload
-        }
-        _ => return Err(CodexAuthFileError::AccessTokenShape),
+    let (Some(header), Some(payload), Some(signature)) =
+        (segments.next(), segments.next(), segments.next())
+    else {
+        return Err(TokenClaimsError::Shape);
     };
-    let claims = Zeroizing::new(
-        URL_SAFE_NO_PAD
-            .decode(payload)
-            .map_err(CodexAuthFileError::AccessTokenEncoding)?,
-    );
-    serde_json::from_slice(&claims)
-        .map_err(|error| CodexAuthFileError::AccessTokenClaims(error.into()))
+    if header.is_empty() || payload.is_empty() || signature.is_empty() || segments.next().is_some()
+    {
+        return Err(TokenClaimsError::Shape);
+    }
+    let mut claims = Zeroizing::new(Vec::new());
+    // The decoder's error can contain the offending byte.
+    URL_SAFE_NO_PAD
+        .decode_vec(payload, &mut claims)
+        .map_err(|_private| TokenClaimsError::Encoding)?;
+    serde_json::from_slice::<CredentialObject<Claims>>(&claims)
+        .map(|CredentialObject(claims)| claims)
+        .map_err(|error| TokenClaimsError::Claims(error.into()))
 }

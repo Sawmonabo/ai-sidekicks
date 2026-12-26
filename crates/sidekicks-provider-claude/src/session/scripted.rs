@@ -22,12 +22,12 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::background_work::BackgroundWorkForms;
 use sidekicks_provider::command::running_set::RunningCommandSets;
-use sidekicks_provider::driver::DriverServices;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::session_control::CreateSessionParams;
 use sidekicks_provider::driver::test_registry::{
     new_agent_id, new_run_id, new_session_id, test_driver_services,
 };
+use sidekicks_provider::driver::{DriverServices, ProviderAccountFolders};
 use sidekicks_provider::port::bun_program::BunProgram;
 use sidekicks_provider::port::run_host::test_host::RecordingRunEngine;
 use sidekicks_provider::pricing::store::HeldPriceList;
@@ -186,6 +186,14 @@ pub(crate) fn scripted_live_session(
             output_schema_digest: None,
         },
         spawn_bound_legs: ClaudeSpawnBoundLegs {
+            payer: crate::account::ClaudeSessionAccount::new(
+                test_provider_account_id(),
+                ProviderAccountFolders {
+                    configuration_folder: PathBuf::from("/account"),
+                    credential_store_folder: PathBuf::from("/account/store"),
+                    identity: None,
+                },
+            ),
             guest: None,
             skill_pack: Arc::default(),
             agent: None,

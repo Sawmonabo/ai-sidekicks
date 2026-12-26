@@ -297,7 +297,9 @@ interface GitActFrame {
 // sign-in, a timeout, a provider not installed or a spent allowance answers the shared provider and
 // account code for it; it never falls back to another provider, model or account. A chosen provider
 // other than the session's runs on that provider's `Default` account, and a `Default` account that
-// cannot run the request fails with its reason, never swapped.
+// cannot run the request fails with its reason, never swapped. Both generation methods return
+// `provider.account.signInInFlight` if the provider cannot confirm that a previous sign-in
+// on the selected account stopped.
 interface GitCommitMessageGenerateResponse {
   subject: string;
   body: string;

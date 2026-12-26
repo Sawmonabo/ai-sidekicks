@@ -42,9 +42,10 @@ use crate::lifecycle::CodexDriver;
 use crate::mcp::status_list::list_codex_mcp_server_status_pages;
 use crate::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::service::supervisor::CodexService;
+use crate::service::supervisor::running_turns::CodexTurnLease;
 use crate::session::errors::CodexError;
 use crate::session::lifecycle_call::{CodexLifecycleCall, call_codex_lifecycle};
-use crate::transport::connection::{read_codex_object, unreadable_reply};
+use crate::transport::connection::{CodexAppServerConnection, read_codex_object, unreadable_reply};
 
 // A thread-wide server has no environment. Keep a scoped server's exact registration for reads.
 #[derive(Deserialize)]
@@ -60,6 +61,24 @@ struct ResourceRow {
 #[derive(Deserialize)]
 struct ResourceReadReply {
     contents: Vec<Value>,
+}
+
+// Keep the provider's name and its original grant together until the final reply.
+struct ResourceConversation {
+    thread_id: String,
+    connection: Arc<CodexAppServerConnection>,
+    wire_name: String,
+    proxy: Option<Arc<super::proxy::CodexProxy>>,
+    _payer: Option<CodexTurnLease>,
+}
+
+impl ResourceConversation {
+    fn check(&self, declared: &McpServerName) -> Result<(), DriverError> {
+        if let Some(proxy) = &self.proxy {
+            proxy.check_resource(declared)?;
+        }
+        Ok(())
+    }
 }
 
 impl CodexDriver {
@@ -130,27 +149,21 @@ impl CodexDriver {
         session_id: SessionId,
         server_name: McpServerName,
     ) -> Result<McpResourceSource, DriverError> {
-        let inbound = self.sessions.slots.require_live(session_id)?;
-        let conversation = call_codex_lifecycle(&inbound, |reply| {
-            CodexLifecycleCall::ReadConversation { reply }
-        })
-        .await?;
-        let wire_name = conversation.proxy.as_ref().map_or_else(
-            || server_name.as_str().to_owned(),
-            |proxy| proxy.wire_name(&server_name),
-        );
-        let connection = conversation.connection?;
+        let conversation = self.resource_conversation(session_id, &server_name).await?;
         let mut resources = Vec::new();
         let mut is_listed = false;
         let mut is_page_unread = false;
         let is_every_page_read = list_codex_mcp_server_status_pages(
-            &connection,
+            &conversation.connection,
             Some(&conversation.thread_id),
-            Some(&wire_name),
+            Some(&conversation.wire_name),
             McpServerStatusDetail::Full,
             |rows| match Vec::<ResourceRow>::deserialize(rows) {
                 Ok(rows) => {
-                    for row in rows.into_iter().filter(|row| row.name == wire_name) {
+                    for row in rows
+                        .into_iter()
+                        .filter(|row| row.name == conversation.wire_name)
+                    {
                         is_listed = true;
                         resources.extend(
                             row.resources
@@ -169,6 +182,7 @@ impl CodexDriver {
             },
         )
         .await?;
+        conversation.check(&server_name)?;
         if !is_listed {
             return Err(DriverError::from(not_a_session_server(&server_name)));
         }
@@ -188,28 +202,22 @@ impl CodexDriver {
         server_name: McpServerName,
         uri: String,
     ) -> Result<McpResourceReadSource, DriverError> {
-        let inbound = self.sessions.slots.require_live(session_id)?;
-        let conversation = call_codex_lifecycle(&inbound, |reply| {
-            CodexLifecycleCall::ReadConversation { reply }
-        })
-        .await?;
-        let wire_name = conversation.proxy.as_ref().map_or_else(
-            || server_name.as_str().to_owned(),
-            |proxy| proxy.wire_name(&server_name),
-        );
-        let connection = conversation.connection?;
+        let conversation = self.resource_conversation(session_id, &server_name).await?;
         // The read's own refusal of an unknown server carries no code to read, so the list for the
         // name says whether the conversation runs it.
         let mut registration = None;
         let mut is_page_unread = false;
         let complete = list_codex_mcp_server_status_pages(
-            &connection,
+            &conversation.connection,
             Some(&conversation.thread_id),
-            Some(&wire_name),
+            Some(&conversation.wire_name),
             McpServerStatusDetail::ToolsAndAuthOnly,
             |rows| match Vec::<ResourceRow>::deserialize(rows) {
                 Ok(rows) => {
-                    for row in rows.into_iter().filter(|row| row.name == wire_name) {
+                    for row in rows
+                        .into_iter()
+                        .filter(|row| row.name == conversation.wire_name)
+                    {
                         if registration.replace(row).is_some() {
                             is_page_unread = true;
                         }
@@ -219,6 +227,7 @@ impl CodexDriver {
             },
         )
         .await?;
+        conversation.check(&server_name)?;
         if is_page_unread || !complete {
             return Err(DriverError::from(unreadable_reply(
                 MCP_SERVER_STATUS_LIST_METHOD,
@@ -226,21 +235,23 @@ impl CodexDriver {
         }
         let registration =
             registration.ok_or_else(|| DriverError::from(not_a_session_server(&server_name)))?;
-        let reply = connection
+        let reply = conversation
+            .connection
             .request(
                 MCP_SERVER_RESOURCE_READ_METHOD,
                 &McpResourceReadParams {
-                    thread_id: Some(conversation.thread_id),
+                    thread_id: Some(conversation.thread_id.clone()),
                     environment_id: registration.environment_id.map(NonEmptyText::into_string),
                     meta: None,
                     origin_call_id: None,
-                    server: wire_name,
+                    server: conversation.wire_name.clone(),
                     uri,
                     connector_id: None,
                     target: None,
                 },
             )
             .await?;
+        conversation.check(&server_name)?;
         let unreadable = || DriverError::from(unreadable_reply(MCP_SERVER_RESOURCE_READ_METHOD));
         let read = read_codex_object::<ResourceReadReply>(reply.get()).ok_or_else(unreadable)?;
         let contents = read
@@ -249,6 +260,32 @@ impl CodexDriver {
             .map(|content| read_mcp_resource_content(content).ok_or_else(unreadable))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(McpResourceReadSource::Read(contents))
+    }
+
+    async fn resource_conversation(
+        &self,
+        session_id: SessionId,
+        server_name: &McpServerName,
+    ) -> Result<ResourceConversation, DriverError> {
+        let inbound = self.sessions.slots.require_live(session_id)?;
+        let conversation = call_codex_lifecycle(&inbound, |reply| {
+            CodexLifecycleCall::ReadConversation { reply }
+        })
+        .await?;
+        let connection = conversation.connection?;
+        let (wire_name, payer) = match &conversation.proxy {
+            Some(proxy) => {
+                proxy.resource_name(server_name, &conversation.provider_account_id, &connection)?
+            }
+            None => (server_name.as_str().to_owned(), None),
+        };
+        Ok(ResourceConversation {
+            thread_id: conversation.thread_id,
+            connection,
+            wire_name,
+            proxy: conversation.proxy,
+            _payer: payer,
+        })
     }
 }
 

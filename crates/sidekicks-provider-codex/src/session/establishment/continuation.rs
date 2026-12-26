@@ -254,20 +254,31 @@ impl CodexSessionEstablishment {
     pub(crate) async fn continue_held_lead_in_place(
         &self,
         record: &mut CodexSessionRecord,
+        connection: &CodexAppServerConnection,
         status: Option<CodexThreadStatus>,
         listed_turns: &[CodexListedTurn],
         held: &CodexHeldLeadContinue,
         result: &mut DriverResumeResult,
     ) -> Option<CodexAnswerSteer> {
+        if held.cancel.is_cancelled()
+            || held.agent_id != record.lead_agent_id
+            || held.account != record.provider_account_id
+        {
+            return None;
+        }
         let binding_id = record.binding_id.clone()?;
         let read = async {
-            let connection = record.service.connection()?;
             let context = self
                 .resolve_spawn_context(record.session_id, &record.provider_account_id)
                 .await?;
-            Ok::<_, CodexError>((connection, context.step_bound))
+            super::mcp_read::CodexCall::new(
+                &record.service,
+                &record.provider_account_id,
+                connection,
+            )?;
+            Ok::<_, CodexError>(context.step_bound)
         };
-        let (connection, step_bound) = match read.await {
+        let step_bound = match read.await {
             Ok(read) => read,
             Err(error) => {
                 tracing::warn!(
@@ -280,17 +291,20 @@ impl CodexSessionEstablishment {
                 return None;
             }
         };
+        if held.cancel.is_cancelled() {
+            return None;
+        }
         let binding = CodexRunBinding {
             session_id: record.session_id,
             binding_id,
-            agent_id: held.agent_id,
+            agent_id: record.lead_agent_id,
             step_bound,
         };
         let mut continued = Vec::new();
         let answer_steer = self
             .continue_held_lead(
                 record,
-                &connection,
+                connection,
                 &held.live_runs,
                 status,
                 listed_turns,
@@ -480,6 +494,9 @@ impl CodexSessionEstablishment {
         listed_turns: &[CodexListedTurn],
         binding: &CodexRunBinding,
     ) -> Result<(), CodexError> {
+        let _payer = record
+            .service
+            .hold_payer(&record.provider_account_id, connection)?;
         let request = CodexTurnRequest {
             messages: vec![CodexTurnMessage {
                 text: continuation.words,

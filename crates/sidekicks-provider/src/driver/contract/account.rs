@@ -4,7 +4,8 @@
 
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::SystemTime;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -12,6 +13,7 @@ use futures::stream::BoxStream;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
+use sidekicks_contracts::provider::account::methods::ProviderSignOutOutcome;
 use sidekicks_contracts::provider::account::record::{
     PROVIDER_ACCOUNT_EMAIL_MAX_LEN, PROVIDER_ACCOUNT_ORG_ID_MAX_LEN,
     PROVIDER_ACCOUNT_ORG_NAME_MAX_LEN, PROVIDER_ACCOUNT_PLAN_MAX_LEN,
@@ -32,25 +34,27 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
 use sidekicks_platforms::{DirectoryIdentity, KeychainSignIn};
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::account::credential_home::CredentialHome;
-use crate::account::registry::{HealthObservation, ProviderAccountRegistry};
+use crate::account::registry::{HealthObservation, ProviderAccountRegistry, RegisteredAccount};
 use crate::driver::ProviderAccountFolders;
 use crate::driver::contract::error::DriverError;
 use crate::port::usage_sink::ProviderQuotaWindow;
-use crate::wsl::GuestHome;
+use crate::wsl::{GuestDispatch, GuestHome};
 
 /// A provider's own acts on one account's home, each run in the home the caller names and no
 /// other.
 pub trait ProviderAccountLegs: Send + Sync {
-    /// Runs the provider's own sign-out in this account's folders. The caller bounds the wait
-    /// and stops its services separately so a failed stop cannot hide a successful logout.
-    fn sign_out_home(
-        &self,
+    /// Sign out only this home. Mark dispatch and the provider's answer before further awaits
+    /// so a timeout or failed final check cannot hide a credential change. Report any failure.
+    fn sign_out_home<'call>(
+        &'call self,
         provider_account_id: ProviderAccountId,
         folders: ProviderAccountFolders,
-    ) -> BoxFuture<'_, Result<(), DriverError>>;
+        progress: &'call mut ProviderSignOutProgress,
+    ) -> BoxFuture<'call, Result<(), DriverError>>;
 
     /// Stops services using the account's login and discards cached sign-in state.
     /// Fails if a stop task ends prematurely.
@@ -125,21 +129,105 @@ pub trait ProviderAccountLegs: Send + Sync {
     }
 }
 
+/// Evidence retained by the caller even when it has to drop the provider's sign-out.
+#[derive(Default)]
+pub enum ProviderSignOutProgress {
+    /// The provider has not received the command.
+    #[default]
+    Preparing,
+    /// The command may have changed the login, but its result is unknown.
+    InFlight,
+    /// The provider confirmed the login is gone.
+    Confirmed,
+    /// The provider declined the request or dispatch definitively failed.
+    Refused,
+}
+
+/// Keep the right to dispatch a native login or logout only while the caller is waiting.
+/// A send that wins the race with cancellation means the command may have run.
+pub struct NativeAccountDispatch<'call> {
+    progress: NativeProgress<'call>,
+    started: oneshot::Receiver<()>,
+}
+
+enum NativeProgress<'call> {
+    SignIn(&'call mut ProviderSignInStart),
+    SignOut(&'call mut ProviderSignOutProgress),
+}
+
+impl<'call> NativeAccountDispatch<'call> {
+    fn new(progress: NativeProgress<'call>) -> (Self, oneshot::Sender<()>) {
+        let (sender, started) = oneshot::channel();
+        (Self { progress, started }, sender)
+    }
+}
+
+impl Drop for NativeAccountDispatch<'_> {
+    fn drop(&mut self) {
+        self.started.close();
+        if self.started.try_recv().is_ok() {
+            match &mut self.progress {
+                NativeProgress::SignIn(start) => start.progress = SignInProgress::Launched,
+                NativeProgress::SignOut(progress) => progress.started(),
+            }
+        }
+    }
+}
+
+impl ProviderSignOutProgress {
+    /// Hold the receipt across the spawner wait. Send after the final checks, immediately
+    /// before spawning, and abort the launch if the receipt has already closed.
+    pub fn native_dispatch(&mut self) -> (NativeAccountDispatch<'_>, oneshot::Sender<()>) {
+        NativeAccountDispatch::new(NativeProgress::SignOut(self))
+    }
+
+    /// Record the guest's command handoff or its explicit refusal to launch.
+    pub fn guest_dispatch(&mut self, dispatch: GuestDispatch) {
+        match dispatch {
+            GuestDispatch::Sent => self.started(),
+            GuestDispatch::Refused => self.refused(),
+        }
+    }
+
+    /// The receipt available when a sign-out fails or its caller stops waiting.
+    pub(crate) fn outcome(self) -> ProviderSignOutOutcome {
+        match self {
+            Self::Preparing | Self::Refused => ProviderSignOutOutcome::Unchanged,
+            Self::InFlight => ProviderSignOutOutcome::Uncertain,
+            Self::Confirmed => ProviderSignOutOutcome::Confirmed,
+        }
+    }
+
+    /// Record the point at which the provider may act on the login.
+    pub fn started(&mut self) {
+        *self = Self::InFlight;
+    }
+
+    /// Keep the receipt even if verifying the home or retiring a service later fails.
+    pub fn confirmed(&mut self) {
+        *self = Self::Confirmed;
+    }
+
+    /// Leave the existing login intact only for a definite refusal.
+    pub fn refused(&mut self) {
+        *self = Self::Refused;
+    }
+}
+
 /// A provider's setup of one account's home, so the home holds what the provider's processes read
 /// there before any starts on it.
 pub trait ProviderHomeSetupLegs: Send + Sync {
-    /// Sets up `home`, a registered account's, and no other folder. Fails with the driver's error
-    /// when the home cannot be set up.
+    /// Sets up only this registered account's own home. Fails if it cannot be verified or set up.
     fn set_up_home<'call>(
         &'call self,
-        home: &'call CredentialHome,
+        account: &'call RegisteredAccount,
     ) -> BoxFuture<'call, Result<(), DriverError>>;
 
     /// Applies changes to the attached projects in this account's folder. Fails if the
     /// provider cannot read or update its project trust.
     fn sync_project_trust<'call>(
         &'call self,
-        home: &'call CredentialHome,
+        account: &'call RegisteredAccount,
     ) -> BoxFuture<'call, Result<(), DriverError>>;
 }
 
@@ -157,12 +245,13 @@ pub trait HelperModeAccountLegs: Send + Sync {
     /// Signs `provider_account_id`'s account out through the provider's own sign-out, run by a
     /// short-lived process of its own in `folders` and no other home; the folders stay. Has no
     /// bound of its own, the caller bounds it. Fails with the driver's error when the sign-out
-    /// could not run or ended in a failure.
-    fn sign_out_home(
-        &self,
+    /// could not run or ended in a failure. Record dispatch and confirmation before cleanup.
+    fn sign_out_home<'call>(
+        &'call self,
         provider_account_id: ProviderAccountId,
         folders: ProviderAccountFolders,
-    ) -> BoxFuture<'_, Result<(), DriverError>>;
+        progress: &'call mut ProviderSignOutProgress,
+    ) -> BoxFuture<'call, Result<(), DriverError>>;
 }
 
 /// The broker can cancel startup before a challenge exists. Once the provider may
@@ -172,6 +261,8 @@ pub struct ProviderSignInStart {
     pub cancellation: CancellationToken,
     /// How far the provider got if the challenge could not be returned.
     pub(crate) progress: SignInProgress,
+    /// A provider may still own a callback after an uncertain opening.
+    pub(crate) settlement: Option<BoxFuture<'static, io::Result<()>>>,
 }
 
 /// The provider may finish even before a usable challenge arrives.
@@ -181,7 +272,7 @@ pub(crate) enum SignInProgress {
     Preparing,
     /// A launch may have touched this home.
     Launched,
-    /// A successful login needs observation even though the opening failed.
+    /// The provider may have saved credentials even though the opening failed.
     Finished,
 }
 
@@ -191,6 +282,7 @@ impl ProviderSignInStart {
         Self {
             cancellation,
             progress: SignInProgress::Preparing,
+            settlement: None,
         }
     }
 
@@ -206,9 +298,39 @@ impl ProviderSignInStart {
         Ok(())
     }
 
-    /// Retain a successful login for the broker when the challenge could not be shown.
+    /// Send after the final checks and before spawning. A closed receipt refuses the start.
+    pub fn native_dispatch(&mut self) -> (NativeAccountDispatch<'_>, oneshot::Sender<()>) {
+        NativeAccountDispatch::new(NativeProgress::SignIn(self))
+    }
+
+    /// Retract a handoff only when the spawner confirmed the command never ran.
+    pub fn native_spawn_refused(&mut self) {
+        self.progress = SignInProgress::Preparing;
+    }
+
+    /// Only a complete request can start a guest login. A prelaunch refusal rules it out.
+    pub fn guest_dispatch(&mut self, dispatch: GuestDispatch) {
+        self.progress = match dispatch {
+            GuestDispatch::Sent => SignInProgress::Launched,
+            GuestDispatch::Refused => SignInProgress::Preparing,
+        };
+    }
+
+    /// Whether a launch error could have left a provider writing to the home.
+    pub fn may_have_launched(&self) -> bool {
+        self.progress != SignInProgress::Preparing
+    }
+
+    /// Retain a successful or unconfirmed login for the broker after a failed opening.
     pub fn finished_before_opening(&mut self) {
         self.progress = SignInProgress::Finished;
+    }
+
+    /// Invalidate the old identity without a completed login. Keep the account and
+    /// browser reservations through bounded cleanup. An error means the broker
+    /// must retain ownership because a writer may still be alive.
+    pub fn settle_before_release(&mut self, settlement: BoxFuture<'static, io::Result<()>>) {
+        self.settlement = Some(settlement);
     }
 }
 
@@ -217,8 +339,8 @@ impl ProviderSignInStart {
 pub trait ProviderSignInLegs: Send + Sync {
     /// Starts the provider's own sign-in for `provider_account_id` in `home` and no other, on
     /// `arm`. Return a handle once the challenge is ready or the driver's error on failure.
-    /// Call [`ProviderSignInStart::launch`] before exposing the home to the provider. A launch
-    /// can require cleanup even if no challenge arrived. If the provider finished first,
+    /// Record [`ProviderSignInStart::launch`] or the process dispatch when exposing the home.
+    /// A launch can require cleanup even if no challenge arrived. If the provider finished first,
     /// retain the result and call [`ProviderSignInStart::finished_before_opening`] before
     /// returning an opening error. Settle or return the handle even on cancellation.
     fn start_sign_in<'call>(
@@ -256,8 +378,7 @@ pub struct ProviderSignInHandle {
     pub code_prompts: BoxStream<'static, ()>,
     /// The flow's input and its cancel.
     pub input: Box<dyn ProviderSignInInput>,
-    /// The flow's end, from the provider's own completion signal; it always resolves, as
-    /// [`ProviderSignInEnd::Canceled`] after a cancel.
+    /// The flow's end. A lost completion signal cannot prove cancellation.
     pub completion: BoxFuture<'static, ProviderSignInEnd>,
 }
 
@@ -283,6 +404,11 @@ pub trait ProviderSignInInput: Send + Sync {
 pub enum ProviderSignInEnd {
     /// The provider reported its flow finished.
     Finished,
+    /// The provider may have changed credentials but never confirmed the outcome.
+    Unconfirmed {
+        /// Whether the provider can rule out any further writes from this attempt.
+        stopped: bool,
+    },
     /// The flow failed or its process ended without finishing.
     Failed {
         /// Why, in the provider's own words where it reported any, bounded; `None` where it
@@ -483,28 +609,75 @@ pub enum WindowTurnAnswer {
     Refused,
 }
 
-/// What a pasted token's limits read by a turn answered: the reading its turn carried, as the
-/// account plane stores it, and what the turn spent, `None` where it ended in an error.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TokenLimitsReading {
-    /// What the turn's answer said of the account's limits and sign-in.
-    pub observation: ProviderObservation,
-    /// What the turn spent.
-    pub spend: Option<WindowTurnSpend>,
+/// The observer keeps one receipt for the original payer through the read deadline.
+/// An output listener can confirm spend before the process exits or a folder check fails.
+#[derive(Clone)]
+pub struct WindowTurnReceipt(Arc<WindowTurnState>);
+
+struct WindowTurnState {
+    deadline: Instant,
+    now: Box<dyn Fn() -> SystemTime + Send + Sync>,
+    sent_at: OnceLock<SystemTime>,
+    answer: OnceLock<WindowTurnAnswer>,
+}
+
+impl WindowTurnReceipt {
+    /// The read and all preparation for the turn share the observer's deadline.
+    pub fn until(deadline: Instant, now: impl Fn() -> SystemTime + Send + Sync + 'static) -> Self {
+        Self(Arc::new(WindowTurnState {
+            deadline,
+            now: Box::new(now),
+            sent_at: OnceLock::new(),
+            answer: OnceLock::new(),
+        }))
+    }
+
+    /// Stop the turn at this instant and collect any usage it already incurred.
+    pub fn deadline(&self) -> Instant {
+        self.0.deadline
+    }
+
+    /// Immediately before a paid start, require time left and let the observer know
+    /// to wait for its output during cancellation. Fails after the read deadline.
+    pub fn begin_turn(&self) -> Result<(), DriverError> {
+        self.0.sent_at.get_or_init(&self.0.now);
+        if Instant::now() >= self.deadline() {
+            return Err(DriverError::Internal(Box::new(io::Error::from(
+                io::ErrorKind::TimedOut,
+            ))));
+        }
+        Ok(())
+    }
+
+    /// When the paid start was attempted, before any cleanup or settlement.
+    pub(crate) fn sent_at(&self) -> Option<SystemTime> {
+        self.0.sent_at.get().copied()
+    }
+
+    /// Keep the first confirmed answer, including all the requests the turn spent.
+    pub fn confirm(&self, answer: WindowTurnAnswer) {
+        self.0.answer.get_or_init(|| answer);
+    }
+
+    /// The confirmed answer, if any, even after an error or timeout.
+    pub fn answer(&self) -> Option<&WindowTurnAnswer> {
+        self.0.answer.get()
+    }
 }
 
 /// A sessionless turn that starts the closed windows of one account using its own sign-in.
 pub trait ProviderWindowTurnLegs: Send + Sync {
     /// Sends one short message to the provider's smallest model on `provider_account_id`'s
-    /// account, using `auth_mode` to select its credential in `folders`, and answers its spend or the
-    /// provider's refusal. Has no bound of its own, the caller bounds it. Fails with the driver's
-    /// error when the turn could not start or no answer came.
+    /// account, using `auth_mode` to select its credential in `folders`. Confirm its answer on
+    /// `receipt` before any remaining waits. The caller bounds the turn. Fails on launch, a
+    /// missing answer or a failed folder check.
     fn start_window(
         &self,
         provider_account_id: ProviderAccountId,
         folders: ProviderAccountFolders,
         auth_mode: Option<ProviderAuthMode>,
-    ) -> BoxFuture<'_, Result<WindowTurnAnswer, DriverError>>;
+        receipt: WindowTurnReceipt,
+    ) -> BoxFuture<'_, Result<(), DriverError>>;
 }
 
 /// A provider's read of a pasted token's limits, which the token's own scope cannot read, by one
@@ -512,14 +685,15 @@ pub trait ProviderWindowTurnLegs: Send + Sync {
 pub trait ProviderTokenLimitsLegs: Send + Sync {
     /// Reads the limits of `provider_account_id`'s pasted `token` by one such turn, run in
     /// `folders` with the token handed to that one child on the provider's documented channel.
-    /// Has no bound of its own, the caller bounds it. Fails with the driver's error when the turn
-    /// could not start or no answer came.
+    /// Confirm its answer on `receipt` independently of the limits reading. The caller bounds
+    /// the read. Fails on launch, a missing answer or a failed folder check.
     fn read_token_limits<'call>(
         &'call self,
         provider_account_id: &'call ProviderAccountId,
         folders: &'call ProviderAccountFolders,
         token: &'call SecretString,
-    ) -> BoxFuture<'call, Result<TokenLimitsReading, DriverError>>;
+        receipt: WindowTurnReceipt,
+    ) -> BoxFuture<'call, Result<ProviderObservation, DriverError>>;
 }
 
 /// One running session a switch moves: the session, and the binding its lead runs on, which moves

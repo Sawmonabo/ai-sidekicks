@@ -8,8 +8,10 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::KeychainSignIn;
-use sidekicks_provider::account::read_folder::run_in_read_folder;
-use sidekicks_provider::driver::contract::account::HelperModeAccountLegs;
+use sidekicks_provider::account::read_folder::ReadFolder;
+use sidekicks_provider::driver::contract::account::{
+    HelperModeAccountLegs, ProviderSignOutProgress,
+};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::{HelperModeServices, ProviderAccountFolders};
 
@@ -48,11 +50,12 @@ impl HelperModeAccountLegs for CodexHelperModeLegs {
         Ok(None)
     }
 
-    fn sign_out_home(
-        &self,
+    fn sign_out_home<'call>(
+        &'call self,
         provider_account_id: ProviderAccountId,
         folders: ProviderAccountFolders,
-    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        progress: &'call mut ProviderSignOutProgress,
+    ) -> BoxFuture<'call, Result<(), DriverError>> {
         async move {
             let sources = &self.services;
             let data = &sources.data_folder;
@@ -67,29 +70,43 @@ impl HelperModeAccountLegs for CodexHelperModeLegs {
                     data,
                     provider_account_id,
                     folders,
+                    None,
+                    progress,
                 )
                 .await;
             };
             let codex_home = guest
                 .mounted_path(data, &folders.configuration_folder)
                 .map_err(|error| DriverError::Internal(Box::new(error)))?;
-            run_in_read_folder(
+            let sqlite = ReadFolder::create(
                 data,
-                Some(&guest),
+                Some((&guest, spawner)),
                 &[crate::DESCRIPTOR.id, "credential-reads"],
-                async |sqlite| {
-                    let program = CodexGuestProgram {
-                        guest: Arc::clone(&guest),
-                        command_search: Arc::clone(&sources.command_search),
-                        spawner: spawner.clone(),
-                        reserved_names: Arc::clone(&sources.reserved_names),
-                        codex_home,
-                        sqlite_home: Some(sqlite.to_path_buf()),
-                    };
-                    run_codex_sign_out(&program, spawner, data, provider_account_id, folders).await
-                },
             )
-            .await
+            .await?;
+            let program = CodexGuestProgram {
+                guest,
+                command_search: Arc::clone(&sources.command_search),
+                spawner: spawner.clone(),
+                reserved_names: Arc::clone(&sources.reserved_names),
+                codex_home,
+                sqlite_home: Some(sqlite.path().to_owned()),
+            };
+            let signed_out = run_codex_sign_out(
+                &program,
+                spawner,
+                data,
+                provider_account_id,
+                folders,
+                Some(&sqlite),
+                progress,
+            )
+            .await;
+            if signed_out.is_ok() {
+                return sqlite.try_remove().await;
+            }
+            sqlite.remove().await;
+            signed_out
         }
         .boxed()
     }

@@ -16,7 +16,9 @@ use sidekicks_provider::hand_over::brief::{handover_summary_template, strip_summ
 use crate::DESCRIPTOR;
 use crate::lifecycle::CodexDriver;
 use crate::pricing::CodexRecorderPricing;
-use crate::session::detached_conversation::{DetachedTurnRead, read_detached_turn};
+use crate::session::detached_conversation::{
+    DetachedTurnRead, file_received_usage, read_detached_turn, stop_detached_turn,
+};
 use crate::session::errors::CodexError;
 use crate::session::establishment::CodexSessionEstablishment;
 use crate::session::side_questions::copy_turn::{
@@ -78,7 +80,9 @@ async fn summarize_on_copy(
     // The person's own summary runs with the session's folder trusted, as the session does.
     let is_project_untrusted = false;
     let (service, mut copy) =
-        fork_resting_copy(establishment, &params.resume, is_project_untrusted).await?;
+        fork_resting_copy(establishment, &params.resume, is_project_untrusted, None).await?;
+    // Resolve the payer only once this copy owns the next model request.
+    filing.provider_account_id = copy.payment.account.clone();
     // Each exported response on the copy's thread is filed where its stream files.
     service.dependencies().exports.copy_thread(
         service.id(),
@@ -86,36 +90,65 @@ async fn summarize_on_copy(
         &filing,
         &copy.working_directory,
     );
-    // Counted among the service's running turns until the copy's read ends.
-    let _turn = service
-        .dependencies()
-        .switching
-        .lease_copy_turn(&service)
-        .await;
-    start_turn(
+    let overflow = copy.frames.overflow();
+    let guards = copy.payment.guards(&overflow);
+    let template = handover_summary_template();
+    let start = start_turn(
         &copy.connection,
         &copy.thread_id,
         &copy.environment.environment_id,
         &copy.working_directory,
         &copy.skill_pack,
-        &handover_summary_template(),
-    )
-    .await?;
+        &template,
+        &guards,
+    );
     let mut meter = CopyTurnMeter::new(
         copy.thread_id.clone(),
         Some(&copy.model),
         copy.declared_tier.as_ref(),
     );
-    // The hand-over has no stop of its own: the copy is read to its turn's end.
-    let read = read_detached_turn(
-        &mut copy.frames,
-        &mut meter,
-        &mut filing,
-        &service,
-        &copy.working_directory,
-        std::future::pending(),
-    )
-    .await;
+    // A hand-over has no stop of its own, but its login can still be withdrawn.
+    let started = copy
+        .frames
+        .await_start(
+            &copy.connection,
+            &copy.thread_id,
+            start,
+            copy.payment.ended(),
+        )
+        .await;
+    let read = if let Ok(Some(turn_id)) = &started {
+        let read = read_detached_turn(
+            &mut copy.frames,
+            &mut meter,
+            &mut filing,
+            &service,
+            &copy.working_directory,
+            copy.payment.ended(),
+        )
+        .await;
+        if read.is_none() {
+            stop_detached_turn(&copy.connection, &copy.thread_id, async {
+                Ok(turn_id.clone())
+            })
+            .await;
+        }
+        read
+    } else {
+        None
+    };
+    if read.is_none() {
+        file_received_usage(
+            &mut copy.frames,
+            &mut meter,
+            &mut filing,
+            &service,
+            &copy.working_directory,
+        )
+        .await;
+        copy.frames.check()?;
+        let _stopped = started?;
+    }
     let DetachedTurnRead { answer, turn } = read.unwrap_or(DetachedTurnRead {
         answer: None,
         turn: None,

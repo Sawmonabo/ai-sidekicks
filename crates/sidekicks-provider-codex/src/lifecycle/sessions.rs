@@ -10,6 +10,7 @@ use futures::future::join_all;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
@@ -65,7 +66,7 @@ impl CodexDriver {
         &self,
         params: CreateSessionParams,
     ) -> Result<ProviderSessionHandle, DriverError> {
-        self.create_conversation(self.parts()?, params).await
+        self.create_conversation(self.parts()?, params, None).await
     }
 
     /// Creates one conversation in its own set of session slots.
@@ -73,6 +74,7 @@ impl CodexDriver {
         &self,
         parts: &Arc<CodexDriverParts>,
         params: CreateSessionParams,
+        binding: Option<RuntimeBindingId>,
     ) -> Result<ProviderSessionHandle, DriverError> {
         let session_id = params.session_id;
         parts.slots.check_free(session_id)?;
@@ -86,12 +88,13 @@ impl CodexDriver {
             .into());
         }
         let (handle, established) = parts.establishment.create(&params).await?;
-        let opened = Box::pin(parts.establishment.open(
+        let mut opened = Box::pin(parts.establishment.open(
             established,
             UsageAxisCounts::default(),
             false,
         ))
         .await;
+        opened.record.binding_id = binding;
         claim.install(opened.record.inbound.clone());
         self.spawn_session_task(parts, opened);
         Ok(handle)
@@ -292,7 +295,7 @@ impl CodexDriver {
         session_id: SessionId,
     ) {
         parts.provider_commands.forget_session(session_id);
-        if !parts.is_agent {
+        if parts.independent_agent.is_none() {
             for service in self.registry.services() {
                 service.forget_session_reading(&session_id);
             }
@@ -349,13 +352,16 @@ impl CodexDriver {
             }
             let_go_codex_session_record(&inbound, CodexRecordExit::SessionClosed).await;
         }
+        parts
+            .release
+            .forget_session(&session_id, parts.independent_agent)
+            .await;
         claim.close();
         drop(claim);
-        parts.release.forget_session(&session_id).await;
         parts.adoptions.forget_session(session_id);
         parts.stopped_helpers.forget_session(session_id);
         parts.call_checks.forget_session(session_id);
-        if !parts.is_agent {
+        if parts.independent_agent.is_none() {
             self.forget_relayed_commands(session_id).await;
             if let Err(error) = crate::session::helper_roles::remove_codex_helper_roles(
                 &self.helper_roles_folder,

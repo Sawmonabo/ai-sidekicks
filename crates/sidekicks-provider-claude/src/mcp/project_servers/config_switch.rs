@@ -3,22 +3,22 @@
 //! because a stand-in on a closed port refuses a connection even when the write succeeds.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::json;
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::ProgramStart;
+use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::mcp_server::write::McpServerWriteOutcome;
 use sidekicks_provider::spawn_environment::SessionEnvironment;
 use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::output_tail::NO_OUTPUT;
-use std::sync::Arc;
 
 use super::refuse_switch;
-use crate::mcp::config::{
-    ClaudeSwitchChange, edit_claude_project_switch_offs, read_claude_project_switch_offs,
-};
+use crate::mcp::config::ClaudePersonConfigFiles;
+use crate::mcp::config::publication::{ConfigAccess, ProjectSwitches};
+use crate::mcp::machine_probe::ClaudeMcpProbeHome;
 use crate::session::errors::{ClaudeSessionError, ClaudeSessionUnavailableReason};
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::process::account::ClaudeProcessAccount;
@@ -32,8 +32,7 @@ use crate::spawn::launch::control_only::{CLAUDE_CONTROL_ONLY_ARGUMENTS, ClaudeSh
 use crate::spawn::launch::installed_build::has_managed_mcp_file;
 use crate::spawn::settings::{ClaudeConfigSwitchSettings, ClaudeLaunchSettings};
 
-/// The data folder's empty folder the switch's process takes as its credential store, so it signs
-/// in nowhere.
+/// Parent for the empty credential store made separately for each switch.
 pub(crate) const CONFIG_SWITCH_CREDENTIAL_STORE_FOLDER: &str = "claude-config-switch-store";
 
 // The address the stand-in server is declared at: the discard port on the loopback, where nothing
@@ -52,8 +51,8 @@ pub(crate) struct ClaudeConfigSwitch<'a> {
     pub(crate) working_folder: &'a Path,
     /// The person's config file, which the switch is read back from.
     pub(crate) person_config: &'a Path,
-    /// The project's key in it.
-    pub(crate) project_key: &'a str,
+    /// The original settings folder and resolved project key.
+    pub(crate) switches: &'a ProjectSwitches,
 }
 
 /// Changes one project switch through Claude Code or a locked edit under a managed file.
@@ -63,14 +62,13 @@ pub(crate) async fn write_claude_config_switch(
     launcher: &ClaudeProcessLauncher,
     switch: ClaudeConfigSwitch<'_>,
 ) -> Result<(), DriverError> {
-    let data_folder = switch.guest.as_ref().map_or_else(
-        || sources.data_folder.clone(),
-        |home| home.host_path(&home.data),
-    );
-    let credential_store_folder = data_folder.join(CONFIG_SWITCH_CREDENTIAL_STORE_FOLDER);
-    tokio::fs::create_dir_all(&credential_store_folder)
-        .await
-        .map_err(|error| DriverError::Internal(Box::new(error)))?;
+    let guest = switch.guest.as_deref();
+    let store = ReadFolder::create(
+        &sources.data_folder,
+        guest.map(|home| (home, &sources.spawner)),
+        &[CONFIG_SWITCH_CREDENTIAL_STORE_FOLDER],
+    )
+    .await?;
     let environment = match &switch.guest {
         Some(guest) => compose_claude_person_config_environment(
             SessionEnvironment {
@@ -80,12 +78,10 @@ pub(crate) async fn write_claude_config_switch(
                 reserved_names: &sources.reserved_names,
                 rules: sidekicks_platforms::PathRules::Posix,
             },
-            Path::new(&sidekicks_platforms::wsl::process_path(
-                &credential_store_folder,
-            )),
+            store.path(),
         )
         .map_err(|error| DriverError::Internal(Box::new(error)))?,
-        None => sources.person_config_environment(&credential_store_folder)?,
+        None => sources.person_config_environment(store.path())?,
     };
     let executable = launcher
         .resolve_session_build(
@@ -95,33 +91,42 @@ pub(crate) async fn write_claude_config_switch(
             environment,
         )
         .await?;
-    let (exit_words, failure) = if has_managed_mcp_file(&executable).await {
-        // A managed MCP file rejects both flags needed to isolate a stand-in.
-        let outcome = edit_claude_project_switch_offs(
-            switch.person_config,
-            switch.project_key,
-            ClaudeSwitchChange::Set {
-                server_name: switch.server_name,
-                enabled: switch.enabled,
-            },
+    let person =
+        ClaudePersonConfigFiles::for_process(sources, guest, Some(&executable.environment))
+            .await
+            .map_err(crate::lifecycle::internal)?;
+    if person.person_config.as_os_str() != switch.person_config.as_os_str() {
+        return Err(refuse_switch(None, None));
+    }
+    let access = ConfigAccess {
+        sources,
+        guest,
+        person: &person,
+    };
+    let managed = has_managed_mcp_file(&executable).await;
+    let checked = access
+        .switches(
+            switch.working_folder,
+            Some(switch.switches),
+            managed.then_some((switch.server_name, switch.enabled)),
         )
-        .await;
-        if let McpServerWriteOutcome::Refused(reason) = outcome {
-            tracing::warn!(
-                ?reason,
-                "the managed project's server switch could not be saved"
-            );
-            return Err(refuse_switch(None, None));
-        }
-        (None, None)
+        .await
+        .map_err(crate::lifecycle::internal)?;
+    let (exit_words, failure, switched_off) = if managed {
+        (None, None, checked.disabled)
     } else {
-        let launch = compose_config_switch_launch(
+        let token = ClaudeMcpProbeHome::Personal(store.selection())
+            .checked_token(&executable.environment, guest)
+            .await
+            .map_err(crate::lifecycle::internal)?;
+        let mut launch = compose_config_switch_launch(
             executable.guest.clone(),
             executable.start.clone(),
             executable.environment.clone(),
             sidekicks_platforms::wsl::process_path(switch.working_folder).into(),
             switch.server_name,
         );
+        launch.token = Some(token);
         let short = ClaudeShortProcess::launch(launcher, launch)
             .await
             .map_err(|error| DriverError::Internal(Box::new(error)))?;
@@ -144,11 +149,22 @@ pub(crate) async fn write_claude_config_switch(
             _ => None,
         };
         short.close().await;
-        (exit_words, answer.err())
-    };
-    let switched_off = read_claude_project_switch_offs(switch.person_config, switch.project_key)
+        store.verify().await?;
+        let current =
+            ClaudePersonConfigFiles::for_process(sources, guest, Some(&executable.environment))
+                .await
+                .map_err(crate::lifecycle::internal)?;
+        let read = ConfigAccess {
+            sources,
+            guest,
+            person: &current,
+        }
+        .switches(switch.working_folder, Some(switch.switches), None)
         .await
-        .map_err(|error| DriverError::Internal(Box::new(error)))?;
+        .map_err(crate::lifecycle::internal)?;
+        (exit_words, answer.err(), read.disabled)
+    };
+    store.remove().await;
     let is_off = switched_off.iter().any(|name| name == switch.server_name);
     if is_off != switch.enabled {
         return Ok(());

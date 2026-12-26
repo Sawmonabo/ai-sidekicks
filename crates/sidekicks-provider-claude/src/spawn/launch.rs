@@ -245,10 +245,11 @@ impl ClaudeProcessLauncher {
                 .await
                 .map_err(ClaudeLaunchError::SettingsCopy)?;
         }
-        if launch.token.is_none()
+        let token = launch.token.get_or_insert_default();
+        if token.value.is_none()
             && let Some(provider_account_id) = launch.account.read()
         {
-            launch.token = read_token_account_token(&self.provider_accounts, &provider_account_id)
+            token.value = read_token_account_token(&self.provider_accounts, &provider_account_id)
                 .await
                 .map_err(ClaudeLaunchError::SealedToken)?;
         }
@@ -328,15 +329,26 @@ impl ClaudeProcessLauncher {
         &self,
         launch: &ClaudeProcessLaunch,
     ) -> Result<Option<PathBuf>, ClaudeLaunchError> {
+        let user = launch.account.read();
+        let trust = if let Some(LaunchSettingsSources { own_setup, .. }) = &self.settings
+            && let Some(config) =
+                own_setup.project_config(&launch.environment, launch.guest.as_deref())
+        {
+            let held = config
+                .sync_trust(user.as_ref())
+                .await
+                .map_err(ClaudeLaunchError::ServerSwitches)?;
+            Some(held)
+        } else {
+            None
+        };
         if let Some(guest) = &launch.guest {
-            return Ok(distribution::hand_over(
-                &self.spawner,
-                guest,
-                &launch.environment,
-                launch.account.read(),
-            )
-            .await?);
+            // Keep the host registration held until the guest finishes registering its watch.
+            return Ok(
+                distribution::hand_over(&self.spawner, guest, &launch.environment, user).await?,
+            );
         }
+        drop(trust);
         let Some(home) = claude_config_folder(&launch.environment, PathRules::NATIVE)
             .filter(|folder| is_account_home(&self.data_folder, folder))
         else {
@@ -346,12 +358,7 @@ impl ClaudeProcessLauncher {
             .await
             .map_err(ClaudeLaunchError::MemoryLink)?;
         if let Some(LaunchSettingsSources { own_setup, .. }) = &self.settings {
-            own_setup
-                .sync_project_trust(&home, &launch.environment)
-                .await?;
-            own_setup
-                .hand_over_for(&home, launch.account.read())
-                .await?;
+            own_setup.hand_over_for(&home, user).await?;
         }
         Ok(Some(home))
     }

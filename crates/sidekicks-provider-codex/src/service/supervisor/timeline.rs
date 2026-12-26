@@ -1,6 +1,6 @@
 //! The account that owns a charge, including charges reported after a service stops.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 
@@ -16,16 +16,33 @@ pub(crate) enum CodexAccountTimeline {
     /// A service launched on the named account's API key.
     ApiKey(ProviderAccountId),
     /// The switching service's carried account and its changes.
-    Switching(Arc<CodexSwitchingAccount>),
+    Switching(SwitchingTimeline),
+}
+
+/// A restored exporter may send work from before the first login we witnessed.
+#[derive(Clone)]
+pub(crate) struct SwitchingTimeline {
+    switching: Arc<CodexSwitchingAccount>,
+    joined_login: Option<Arc<OnceLock<u64>>>,
 }
 
 impl CodexAccountTimeline {
-    /// The account run on at `at_ms`, in Unix milliseconds.
+    /// The account proven for this event in Unix milliseconds. Zero means no date,
+    /// so only a fixed account or a service with one known payer can identify it.
     pub(crate) fn account_at(&self, at_ms: u64) -> Option<ProviderAccountId> {
         match self {
             Self::Fixed(provider_account_id) => provider_account_id.clone(),
             Self::ApiKey(account) => Some(account.clone()),
-            Self::Switching(switching) => switching.carried_account_at(at_ms),
+            Self::Switching(timeline) => {
+                if let Some(login) = &timeline.joined_login
+                    && at_ms <= *login.get()?
+                {
+                    return None;
+                }
+                timeline
+                    .switching
+                    .carried_account_at(at_ms, timeline.joined_login.is_none())
+            }
         }
     }
 
@@ -34,7 +51,7 @@ impl CodexAccountTimeline {
         match self {
             Self::Fixed(_) => None,
             Self::ApiKey(launched) => (account == launched).then_some(false),
-            Self::Switching(switching) => switching.uses_plan(account),
+            Self::Switching(timeline) => timeline.switching.uses_plan(account),
         }
     }
 }
@@ -47,19 +64,27 @@ impl CodexService {
         self.account_at(u64::MAX)
     }
 
-    /// The account the service ran on at `at_ms`, in Unix milliseconds: the account a switching
-    /// service carried then, else its home's; `None` where [`Self::provider_account_id`] is.
+    /// The payer at the event's time in Unix milliseconds, if the service can establish it.
     pub(crate) fn account_at(&self, at_ms: u64) -> Option<ProviderAccountId> {
         self.account_timeline().account_at(at_ms)
     }
 
-    /// The accounts the service runs on through its life, which a charge of its launch keeps past
-    /// the service's end: the switching account's changes, else its home's one account.
+    /// A former daemon's export tag has unknown history until this launch confirms a login.
+    pub(crate) fn launch_timeline(&self, joined: bool) -> CodexAccountTimeline {
+        let mut accounts = self.account_timeline();
+        if let CodexAccountTimeline::Switching(timeline) = &mut accounts {
+            timeline.joined_login = timeline.switching.launch_login(joined);
+        }
+        accounts
+    }
+
+    /// The switching account's changes, else the home's one account.
     pub(crate) fn account_timeline(&self) -> CodexAccountTimeline {
         match &self.home.kind {
-            CodexHomeKind::Switching => {
-                CodexAccountTimeline::Switching(Arc::clone(&self.dependencies.switching))
-            }
+            CodexHomeKind::Switching => CodexAccountTimeline::Switching(SwitchingTimeline {
+                switching: Arc::clone(&self.dependencies.switching),
+                joined_login: None,
+            }),
             CodexHomeKind::ApiKeyAccount(account) => CodexAccountTimeline::ApiKey(account.clone()),
             CodexHomeKind::Account(_)
             | CodexHomeKind::PersonalFolder

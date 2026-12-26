@@ -18,6 +18,7 @@ use super::{
     AccountAdmission, HealthObservation, HealthObserver, KNOWN_HEALTH_STATE_SQL, MintedAccount,
     ProviderAccountRegistry, RegisteredAccount, credential_generation, refusal_or_failure,
 };
+use crate::account::credential_home::SignOutOutcome;
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::driver::contract::account::{ObservedAccountIdentity, ProviderSignInObservation};
 
@@ -70,10 +71,11 @@ static RECORD_HOME_RESET_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE provider_accounts
      SET credential_generation = credential_generation + 1,
-         token_replacement_pending = 0,
+         token_replacement_pending = CASE WHEN @health_state IS @indeterminate
+                                          THEN token_replacement_pending ELSE 0 END,
          health_state = @health_state,
          health_observed_at = @health_observed_at,
-         known_health_state = @health_state,
+         known_health_state = COALESCE({KNOWN_HEALTH_STATE_SQL}, known_health_state),
          logged_in_at = NULL,
          sign_in_needed_at_estimate = NULL,
          last_refresh_observed_at = NULL,
@@ -223,23 +225,27 @@ impl ProviderAccountRegistry {
         returned_generation(&results)
     }
 
-    /// Stores a reset of `account_id`'s home: its generation raised by one and its sign-in stored
-    /// as gone, observed at `observed_at`, in one statement, answering the generation after it.
-    /// Fails with [`ProviderAccountRegistryError::NotFound`] for an account not registered or
-    /// being removed.
+    /// Advance the generation and publish only the provider's actual sign-out evidence.
+    /// A missing account or one being removed returns [`ProviderAccountRegistryError::NotFound`].
     pub(in crate::account) async fn record_home_reset(
         &self,
         account_id: &ProviderAccountId,
         observed_at: &WireInstant,
+        outcome: SignOutOutcome,
     ) -> Result<CredentialGeneration, ProviderAccountRegistryError> {
+        let health = match outcome {
+            SignOutOutcome::Confirmed => ProviderAccountHealthState::ReauthRequired,
+            SignOutOutcome::Uncertain => ProviderAccountHealthState::Indeterminate,
+        };
         let results = self
             .write(vec![WriteStatement {
                 sql: Cow::Borrowed(RECORD_HOME_RESET_SQL.as_str()),
                 bindings: StatementBindings::Named(vec![
                     text_binding("@account_id", account_id.as_str()),
+                    text_binding("@health_state", health.into()),
                     text_binding(
-                        "@health_state",
-                        ProviderAccountHealthState::ReauthRequired.into(),
+                        "@indeterminate",
+                        ProviderAccountHealthState::Indeterminate.into(),
                     ),
                     text_binding("@health_observed_at", observed_at.as_str()),
                 ]),

@@ -107,7 +107,7 @@ impl Generate {
             let held = self
                 .accounts
                 .hold_account_free(account.clone())
-                .await
+                .await?
                 .ok_or(HandlerError::Canceled)?;
             let model = self
                 .model(session_id, &lead, choice.as_ref(), account)

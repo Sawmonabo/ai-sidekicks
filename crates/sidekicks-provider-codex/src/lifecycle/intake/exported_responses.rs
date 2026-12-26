@@ -28,6 +28,18 @@ impl CodexSessionIntake {
         let mut usage = Vec::with_capacity(hand_over.len());
         let mut unfiled = Vec::new();
         for mut exported in hand_over {
+            // A live copy holds its own payer. Only a direct delivery on its
+            // registered thread can use it, even if filing later fails.
+            if exported.response.provider_account_id.is_none()
+                && exported.placed.is_none()
+                && let Some(record) = &self.record
+            {
+                exported.response.provider_account_id = self.parts.side_questions.copy_payer(
+                    record,
+                    &exported.response.conversation_id,
+                    exported.response.turn_id.as_deref(),
+                );
+            }
             // With no usage record registered, nothing is recorded, so nothing is read.
             let is_filed = self.record.is_some()
                 && match &sink {
@@ -61,6 +73,9 @@ impl CodexSessionIntake {
     fn meter_exported_response(&self, exported: &CodexExportedResponse) -> Option<MeteredUsage> {
         let response = &exported.response;
         let record = self.record.as_ref()?;
+        // An absent override would bill the binding's current account. Leave an
+        // unproven response unfiled so a dated rollout or stream can still record it.
+        let account = response.provider_account_id.clone()?;
         // A placement chooses the filing run only. A helper keeps its own billing turn.
         let turn_id = match &exported.placed {
             _ if exported.rollout.is_some() => None,
@@ -86,7 +101,7 @@ impl CodexSessionIntake {
             exported.owner_thread(),
             delta,
             filing_run,
-            response.provider_account_id.clone(),
+            Some(account),
         )
         .ok();
         // A live side question's copy's spend is the session's own beside its runs.

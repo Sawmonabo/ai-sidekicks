@@ -206,7 +206,12 @@ impl ServiceRunner {
                 expected_launch,
                 stop_receipt,
             } = input;
-            if expected_launch.is_some_and(|launch| service.current_launch() != Some(launch)) {
+            if let Some(launch) = expected_launch
+                && service.current_launch() != Some(launch)
+            {
+                if let Some(receipt) = stop_receipt {
+                    self.acknowledge_old_stop(launch, receipt);
+                }
                 continue;
             }
             if let Some((ticket, parked)) = parked {
@@ -488,21 +493,30 @@ impl ServiceRunner {
         {
             let watching = Arc::downgrade(service);
             tokio::spawn(async move {
-                let exit = exit.await;
-                if let Some(watching) = watching.upgrade() {
-                    watching.send_input(RunnerInput {
-                        event: SupervisorEvent::ProcessExited {
+                let result = exit.await;
+                let Some(watching) = watching.upgrade() else {
+                    return;
+                };
+                let input = match result {
+                    Ok(exit) => {
+                        let mut input = RunnerInput::event(SupervisorEvent::ProcessExited {
                             launch,
                             at: SystemTime::now(),
-                        },
-                        parked: None,
-                        exit: exit.ok(),
-                        vacancy: None,
-                        deadline: None,
-                        expected_launch: None,
-                        stop_receipt: None,
-                    });
-                }
+                        });
+                        input.exit = Some(exit);
+                        input
+                    }
+                    Err(error) => {
+                        // Keep the original process in the stop path. A failed wait
+                        // must never disconnect a later launch or release its home.
+                        tracing::warn!(
+                            error = error.as_ref() as &(dyn std::error::Error + 'static),
+                            "the Codex exit could not be confirmed, stopping that launch"
+                        );
+                        RunnerInput::event(SupervisorEvent::Stop).for_launch(launch)
+                    }
+                };
+                watching.send_input(input);
             });
         }
         log_version(service, &started.version);
@@ -513,6 +527,7 @@ impl ServiceRunner {
         *service.lock_live() = super::LiveService {
             connection: Some(started.connection),
             hook_commands: started.terminal.commands,
+            terminal_messages: None,
             process: started
                 .process
                 .as_ref()
@@ -547,6 +562,7 @@ impl ServiceRunner {
         if version.is_some() {
             live.version = version;
         }
+        live.terminal_messages = None;
         live.connection = Some(connection);
         live.hook_commands = terminal.commands;
         drop(live);
@@ -563,13 +579,15 @@ impl ServiceRunner {
                 live.version = None;
             }
             live.hook_commands = None;
+            live.terminal_messages = None;
             live.connection.take()
         };
-        // The connection's end unloads every conversation on it.
-        service.lock_routing().settle_closed(None);
         if is_process_gone {
+            service.lock_routing().settle_closed(None);
             service.release_record_stop();
             self.process = None;
+        } else {
+            service.lock_routing().release_waiters(None);
         }
         if let Some(connection) = connection {
             close_connection(&connection, self.deadline()).await;

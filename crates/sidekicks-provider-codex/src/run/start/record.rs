@@ -7,7 +7,6 @@
 //! have accepted and lets the session's conversation go.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::Value;
@@ -15,13 +14,14 @@ use serde_json::value::RawValue;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
-use sidekicks_contracts::session::controls::methods::PermissionLevel;
+use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionReviewTarget};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::session_control::RequestedEffort;
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 use crate::attachments::compose_codex_message_input;
 use crate::capabilities::read_codex_turn_catalog;
@@ -34,6 +34,7 @@ use crate::output_speed::{
 use crate::permission_level::compose_codex_approvals_reviewer;
 use crate::run::routes::CodexRunRoutes;
 use crate::run::turn_interrupt::interrupt_codex_turn;
+use crate::service::supervisor::running_turns::CodexTurnLease;
 use crate::session::calls::CodexSessionTask;
 use crate::session::controls::update_codex_session_mode;
 use crate::session::errors::CodexError;
@@ -80,6 +81,8 @@ pub(crate) enum CodexTurnKind {
     Message(CodexTurnRequest),
     /// A provider review, which takes its model and effort only from the conversation.
     Review {
+        /// The changes Codex reviews.
+        target: SessionReviewTarget,
         /// The model requested for the review and subsequent turns.
         model: Option<String>,
         /// The settled model's larger window, or `None` for its default.
@@ -98,9 +101,8 @@ pub(crate) struct CodexTurnBegin {
     pub(crate) turn: CodexTurnKind,
     /// The run's binding, which a fork during or after the start points at its conversation.
     pub(crate) binding_id: RuntimeBindingId,
-    /// Set once the run no longer wants the turn, which then goes unsent; `None` for a start no
-    /// one withdraws.
-    pub(crate) withdrawn: Option<Arc<AtomicBool>>,
+    /// Withdrawn by the run before dispatch or while an account switch holds this start.
+    pub(crate) withdrawn: CancellationToken,
 }
 
 /// How the record took a turn's start.
@@ -110,9 +112,8 @@ pub(crate) enum CodexTurnBeginAnswer {
     /// A turn the daemon is stopping, one Codex started that no run holds, or the person's
     /// compaction ends first.
     WaitForStoppedTurns,
-    /// The account switch held on the service lands first: the turn goes once this reads
-    /// `false`.
-    WaitForAccountSwitch(watch::Receiver<bool>),
+    /// Wait until the pending account login count falls to zero.
+    WaitForAccountSwitch(watch::Receiver<usize>),
     /// The conversation owes a fork onto a changed config first.
     ForkOwed,
     /// The session cannot take the turn.
@@ -133,6 +134,8 @@ pub(crate) struct CodexTurnSend {
 
 /// What a turn's acceptance changes on the record, and the binding its start adopted.
 pub(crate) struct CodexAcceptedTurn {
+    // Moves with both turn and review starts through dispatch and settlement.
+    _payer: CodexTurnLease,
     adoption: CodexBindingAdoption,
     /// What a run's own turn carries; `None` for a turn the daemon starts.
     run_turn: Option<CodexAcceptedRunTurn>,
@@ -217,11 +220,7 @@ pub(crate) async fn begin_codex_turn_start(
     let session_id = record.session_id;
     let session_turn_in_flight =
         || CodexTurnBeginAnswer::Refused(CodexError::SessionTurnInFlight { session_id });
-    if begin
-        .withdrawn
-        .as_ref()
-        .is_some_and(|withdrawn| withdrawn.load(Ordering::Acquire))
-    {
+    if begin.withdrawn.is_cancelled() {
         return CodexTurnBeginAnswer::Refused(CodexError::TurnWithdrawn {
             run_id: begin.run_id,
         });
@@ -234,12 +233,7 @@ pub(crate) async fn begin_codex_turn_start(
     {
         return CodexTurnBeginAnswer::Refused(no_live_session_refusal(session_id));
     }
-    if let Some(is_held) = record
-        .service
-        .dependencies()
-        .switching
-        .held_switch_on(&record.service)
-    {
+    if let Some(is_held) = record.service.dependencies().switching.held_login() {
         return CodexTurnBeginAnswer::WaitForAccountSwitch(is_held);
     }
     // The compaction's turn runs with no run, so a turn sent before its end would fold into it.
@@ -269,6 +263,7 @@ pub(crate) async fn begin_codex_turn_start(
             model,
             larger_window,
             effort,
+            ..
         } => (model, *larger_window, effort),
     };
     record.stage_model_change(model.as_deref(), larger_window);
@@ -277,6 +272,18 @@ pub(crate) async fn begin_codex_turn_start(
     }
     let connection = match record.service.connection() {
         Ok(connection) => connection,
+        Err(error) => return CodexTurnBeginAnswer::Refused(error),
+    };
+    let payer = record
+        .service
+        .hold_payer(&record.provider_account_id, &connection);
+    // A switch may have won the race with admission. Let the session process
+    // its AccountMoved message before preparing another start.
+    if let Some(held) = record.service.dependencies().switching.held_login() {
+        return CodexTurnBeginAnswer::WaitForAccountSwitch(held);
+    }
+    let payer = match payer {
+        Ok(payer) => payer,
         Err(error) => return CodexTurnBeginAnswer::Refused(error),
     };
     if let Err(error) =
@@ -291,6 +298,11 @@ pub(crate) async fn begin_codex_turn_start(
         },
         CodexTurnKind::Review { .. } => None,
     };
+    if begin.withdrawn.is_cancelled() {
+        return CodexTurnBeginAnswer::Refused(CodexError::TurnWithdrawn {
+            run_id: begin.run_id,
+        });
+    }
     let adoption = dependencies
         .adoptions
         .adopt(record, begin.binding_id.clone());
@@ -333,6 +345,7 @@ pub(crate) async fn begin_codex_turn_start(
         thread_id: record.thread_id.clone(),
         params,
         accepted: CodexAcceptedTurn {
+            _payer: payer,
             adoption,
             run_turn: run_turn.map(|(_, accepted)| accepted),
         },

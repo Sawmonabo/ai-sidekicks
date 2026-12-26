@@ -105,6 +105,7 @@ impl McpMutationService {
             operation: operation.method().to_owned(),
             binding: key,
             request_digest,
+            selection_digest: None,
             before_digest: None,
             after_digest: None,
             wanted_enabled: Some(wanted),
@@ -165,7 +166,7 @@ impl McpMutationService {
         };
         let answer = self
             .parts
-            .write_and_settle(operation, driver, &intent, &receipt_key, write, before)
+            .write_and_settle(operation, driver, intent, &receipt_key, write, before)
             .await?;
         response_of(answer)
     }

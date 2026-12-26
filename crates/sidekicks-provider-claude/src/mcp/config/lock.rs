@@ -7,9 +7,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use sidekicks_platforms::{HeldFolder, real_path};
 use sidekicks_std::retry::jitter::{draw_jitter_sample, scale_to_unit};
 use tokio::runtime::Handle;
 use tokio::time::Instant;
+
+use super::ConfigFile;
 
 /// Claude Code's age past which a lock folder is stale: removed and taken by the next writer.
 pub(crate) const CLAUDE_CONFIG_LOCK_STALE_AGE: Duration = Duration::from_secs(10);
@@ -29,7 +32,8 @@ pub(crate) const CLAUDE_CONFIG_LOCK_WAITS: [Duration; 6] = [
 /// folder on a blocking thread.
 #[derive(Debug)]
 pub(crate) struct ClaudeConfigLock {
-    folder: Option<PathBuf>,
+    folder: Option<(PathBuf, HeldFolder)>,
+    acquired: std::time::Instant,
 }
 
 /// Why Claude Code's config lock was not taken.
@@ -48,19 +52,18 @@ impl ClaudeConfigLock {
     /// on Claude Code's schedule. Fails `Held` when the next wait would pass `deadline`, and
     /// `Folder` when a file call fails.
     pub(crate) async fn take(
-        config_path: &Path,
+        file: &ConfigFile,
         deadline: Instant,
     ) -> Result<Self, ClaudeConfigLockError> {
-        let folder = compose_lock_folder(config_path);
         let mut tries = 0_usize;
         loop {
-            if try_take(&folder)
+            let check = file.clone();
+            let taken = tokio::task::spawn_blocking(move || try_take(&check))
                 .await
-                .map_err(ClaudeConfigLockError::Folder)?
-            {
-                return Ok(Self {
-                    folder: Some(folder),
-                });
+                .map_err(|error| ClaudeConfigLockError::Folder(io::Error::other(error)))?
+                .map_err(ClaudeConfigLockError::Folder)?;
+            if let Some(lock) = taken {
+                return Ok(lock);
             }
             let base = CLAUDE_CONFIG_LOCK_WAITS[tries.min(CLAUDE_CONFIG_LOCK_WAITS.len() - 1)];
             let wait = base.mul_f64(1.0 + scale_to_unit(draw_jitter_sample()));
@@ -72,23 +75,36 @@ impl ClaudeConfigLock {
         }
     }
 
+    /// A stale or replaced lock no longer protects the pending write. Include time spent
+    /// waiting for the blocking thread and for the last content check.
+    pub(super) fn held_within(&self, bound: Duration) -> bool {
+        self.folder.as_ref().is_some_and(|(folder, held)| {
+            folder
+                .symlink_metadata()
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|modified| !is_stale(modified))
+                && held.require_named_entry(folder).is_ok()
+                && self.acquired.elapsed() <= bound
+        })
+    }
+
     /// Releases the lock by removing its folder, blocking the calling thread on the removal. Fails
     /// as the removal fails.
     pub(crate) fn release(mut self) -> io::Result<()> {
-        let folder = self
+        let (folder, held) = self
             .folder
             .take()
             .expect("a lock keeps its folder until it is released or dropped");
-        std::fs::remove_dir(folder)
+        release(&folder, &held)
     }
 }
 
 impl Drop for ClaudeConfigLock {
     fn drop(&mut self) {
-        let Some(folder) = self.folder.take() else {
+        let Some((folder, held)) = self.folder.take() else {
             return;
         };
-        let remove = move || log_unremoved(std::fs::remove_dir(&folder));
+        let remove = move || log_unremoved(release(&folder, &held));
         match Handle::try_current() {
             Ok(runtime) => drop(runtime.spawn_blocking(remove)),
             // Dropped off the runtime, where a blocking removal holds no task up.
@@ -103,34 +119,63 @@ fn compose_lock_folder(config_path: &Path) -> PathBuf {
     PathBuf::from(folder)
 }
 
-// One try, as Claude Code makes it: the folder made, or a stale one removed and made again, with
-// no second stale check. Answers whether the lock was taken.
-async fn try_take(folder: &Path) -> io::Result<bool> {
-    if make_folder(folder).await? {
-        return Ok(true);
+fn hold_lock(folder: &Path) -> io::Result<HeldFolder> {
+    let held = HeldFolder::open(folder)?;
+    held.require_named_entry(folder)?;
+    Ok(held)
+}
+
+fn release(folder: &Path, held: &HeldFolder) -> io::Result<()> {
+    match held.remove_empty(folder) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
-    let modified = match tokio::fs::metadata(folder).await {
-        Ok(metadata) => metadata.modified()?,
-        // Removed since the make: one more make.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return make_folder(folder).await,
-        Err(error) => return Err(error),
+}
+
+// Acquire and create the guard on the same blocking thread. If the caller is canceled
+// after mkdir, dropping the thread's result still releases this exact lock.
+fn try_take(file: &ConfigFile) -> io::Result<Option<ClaudeConfigLock>> {
+    file.verify_now()?;
+    // Claude locks the original spelling even when the file itself is a link.
+    let named = compose_lock_folder(&file.path);
+    let parent = real_path(named.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    let selected = HeldFolder::open(&parent)?;
+    let name = named.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let folder = parent.join(name);
+    let acquire = || -> io::Result<ClaudeConfigLock> {
+        file.verify_now()?;
+        let acquired = std::time::Instant::now();
+        let held = selected.create_held_private_child(&parent, name)?;
+        let lock = ClaudeConfigLock {
+            folder: Some((named.clone(), held)),
+            acquired,
+        };
+        file.verify_now()?;
+        Ok(lock)
     };
-    if !is_stale(modified) {
-        return Ok(false);
+    match acquire() {
+        Ok(lock) => return Ok(Some(lock)),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
     }
-    if let Err(error) = tokio::fs::remove_dir(folder).await
+    let stale = || -> io::Result<()> {
+        let held = hold_lock(&folder)?;
+        if is_stale(folder.symlink_metadata()?.modified()?) {
+            file.verify_now()?;
+            selected.require_named_entry(&parent)?;
+            release(&folder, &held)?;
+        }
+        Ok(())
+    };
+    if let Err(error) = stale()
         && error.kind() != io::ErrorKind::NotFound
     {
         return Err(error);
     }
-    make_folder(folder).await
-}
-
-// Answers false when the folder already exists.
-async fn make_folder(folder: &Path) -> io::Result<bool> {
-    match tokio::fs::create_dir(folder).await {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+    match acquire() {
+        Ok(lock) => Ok(Some(lock)),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(None),
         Err(error) => Err(error),
     }
 }

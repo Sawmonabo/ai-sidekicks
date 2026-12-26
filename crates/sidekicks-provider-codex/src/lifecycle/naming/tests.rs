@@ -9,7 +9,7 @@ use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::{CODEX_NAMING_DEADLINE, Pass, PassRequest, run_pass};
+use super::{CODEX_NAMING_DEADLINE, Pass, PassFolder, PassRequest, QuietPayer, run_pass};
 use crate::pricing::{CodexRecorderPricing, compose_codex_live_pricing};
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::test_service::{
@@ -116,13 +116,22 @@ fn start_filed_pass(
         session_id: filing.session_id,
         service,
         thread_id: Some("thread-1".to_owned()),
-        working_directory: FOLDER.into(),
+        folder: PassFolder::Session(FOLDER.into()),
         session_model: session_model.map(str::to_owned),
         prompt: "Name this.".to_owned(),
     };
     let pass = tokio::spawn(async move {
         let deadline = Instant::now() + CODEX_NAMING_DEADLINE;
-        run_pass(connection, frames, &request, filing, &cancel, deadline).await
+        let payer = QuietPayer::prepare(
+            &request.service,
+            &filing.provider_account_id,
+            &request.folder,
+        )
+        .await?;
+        run_pass(
+            connection, frames, &request, &payer, filing, &cancel, deadline,
+        )
+        .await
     });
     (pass, script)
 }

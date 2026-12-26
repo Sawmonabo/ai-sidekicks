@@ -2,17 +2,51 @@
 //! service even when its flush fails, times out or loses the waiting caller.
 
 use std::future::{pending, poll_fn};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
+use serde::Serialize;
+use serde_json::value::RawValue;
 use sidekicks_contracts::jsonrpc::message::JsonRpcId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_provider::driver::contract::error::DriverError;
 use tokio::sync::MutexGuard;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
-use super::{CODEX_REQUEST_TIMEOUT, ConnectionShared, ServiceMessageWriter};
+use super::{
+    CODEX_REQUEST_TIMEOUT, CodexAppServerConnection, ConnectionShared, ServiceMessageWriter,
+};
+use crate::app_server_protocol::{THREAD_DELETE_METHOD, ThreadDeleteParams};
+use crate::service::process::LaunchFolders;
+use crate::service::registry::PurgeSelection;
+use crate::service::registry::account_home_read::HeldServiceOnHome;
 use crate::session::errors::{CodexError, CodexUnansweredCause};
+
+/// Check withdrawal and the selected directories until the socket queues the request.
+#[derive(Clone, Copy)]
+pub(super) enum Dispatch<'a> {
+    Run(RunId, &'a CancellationToken),
+    Guarded {
+        guards: &'a [&'a CancellationToken],
+        selection: Option<Selection<'a>>,
+        on_queued: Option<&'a (dyn Fn() + Sync)>,
+    },
+}
+
+/// Keep the original selection through any wait on the writer or socket.
+#[derive(Clone, Copy)]
+pub(super) enum Selection<'a> {
+    Folders(&'a LaunchFolders),
+    Pass {
+        folders: Option<&'a LaunchFolders>,
+        deadline: Instant,
+    },
+    Home(&'a HeldServiceOnHome),
+    Purge(&'a PurgeSelection, &'a CodexAppServerConnection),
+}
 
 /// An outbound frame's reservation, completed under the same lock as the write.
 #[derive(Clone, Copy)]
@@ -20,16 +54,48 @@ pub(super) enum Outgoing<'a> {
     Notification,
     Request {
         id: u64,
-        turn: Option<(RunId, &'a AtomicBool)>,
+        dispatch: Option<Dispatch<'a>>,
     },
     Held(&'a str),
-    Automatic(&'a JsonRpcId),
+    Automatic(&'a JsonRpcId, Option<&'a LaunchFolders>),
 }
 
 struct Delivery<'a> {
     connection: &'a ConnectionShared,
     queued: AtomicBool,
     writer: MutexGuard<'a, Option<Box<dyn ServiceMessageWriter>>>,
+}
+
+impl<'a> Dispatch<'a> {
+    /// Keep the original directory selection even when there are no cancellation tokens.
+    pub(super) fn guard_folders(
+        guards: &'a [&'a CancellationToken],
+        folders: &'a LaunchFolders,
+    ) -> Self {
+        Self::Guarded {
+            guards,
+            selection: Some(Selection::Folders(folders)),
+            on_queued: None,
+        }
+    }
+}
+
+impl Selection<'_> {
+    async fn verify(self) -> Result<(), CodexError> {
+        let folders = match self {
+            Self::Folders(folders) => Some(folders),
+            Self::Pass { folders, .. } => folders,
+            Self::Home(held) => return held.verify().await,
+            Self::Purge(selection, connection) => return selection.verify(connection).await,
+        };
+        if let Some(folders) = folders {
+            folders
+                .verify()
+                .await
+                .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Delivery<'_> {
@@ -41,6 +107,97 @@ impl Drop for Delivery<'_> {
             self.connection
                 .handle_socket_closed("The Codex connection closed during delivery of a message.");
         }
+    }
+}
+
+/// A sequence of requests that must keep the same permission to use the writer.
+#[derive(Clone, Copy)]
+pub(crate) struct CodexRequests<'a> {
+    connection: &'a CodexAppServerConnection,
+    dispatch: Option<Dispatch<'a>>,
+}
+
+impl<'a> From<&'a CodexAppServerConnection> for CodexRequests<'a> {
+    fn from(connection: &'a CodexAppServerConnection) -> Self {
+        Self {
+            connection,
+            dispatch: None,
+        }
+    }
+}
+
+impl<'a> From<&'a Arc<CodexAppServerConnection>> for CodexRequests<'a> {
+    fn from(connection: &'a Arc<CodexAppServerConnection>) -> Self {
+        connection.as_ref().into()
+    }
+}
+
+impl<'a> CodexRequests<'a> {
+    /// Check the original selection and every guard at each write, including paged reads.
+    pub(crate) fn selected(
+        connection: &'a CodexAppServerConnection,
+        guards: &'a [&'a CancellationToken],
+        folders: Option<&'a LaunchFolders>,
+        deadline: Instant,
+    ) -> Self {
+        Self {
+            connection,
+            dispatch: Some(Dispatch::Guarded {
+                guards,
+                selection: Some(Selection::Pass { folders, deadline }),
+                on_queued: None,
+            }),
+        }
+    }
+
+    /// Record dispatch at the first successful queue, before a fallible flush.
+    /// Reject requests that have no writer guard.
+    pub(crate) fn on_queued(mut self, record: &'a (dyn Fn() + Sync)) -> Result<Self, CodexError> {
+        let Some(Dispatch::Guarded { on_queued, .. }) = &mut self.dispatch else {
+            return Err(CodexError::Transport {
+                detail: "The Codex request has no dispatch guard.".to_owned(),
+                cause: None,
+            });
+        };
+        *on_queued = Some(record);
+        Ok(self)
+    }
+
+    /// Wait for the reply once queued, as in [`CodexAppServerConnection::request`].
+    pub(crate) async fn request(
+        self,
+        method: &str,
+        params: &(impl Serialize + Sync),
+    ) -> Result<Box<RawValue>, CodexError> {
+        self.connection
+            .request_hooked(method, params, CODEX_REQUEST_TIMEOUT, None, self.dispatch)
+            .await
+    }
+}
+
+impl CodexAppServerConnection {
+    /// Delete through this connection only. A purge must still have its payer's admission
+    /// and original directories when the socket can accept the request.
+    pub(crate) async fn delete_thread(
+        &self,
+        params: &ThreadDeleteParams,
+        timeout: Duration,
+        selected: Option<&PurgeSelection>,
+    ) -> Result<(), CodexError> {
+        let guards;
+        let dispatch = if let Some(check) = selected {
+            guards = check.guards();
+            Some(Dispatch::Guarded {
+                guards: &guards,
+                selection: Some(Selection::Purge(check, self)),
+                on_queued: None,
+            })
+        } else {
+            None
+        };
+        self.request_hooked(THREAD_DELETE_METHOD, params, timeout, None, dispatch)
+            .await
+            .map(drop)
     }
 }
 
@@ -94,14 +251,52 @@ impl ConnectionShared {
             }
         };
         tokio::pin!(withdrawal);
-        if Instant::now() >= deadline {
+        let dispatch = match outgoing {
+            Outgoing::Request { dispatch, .. } => dispatch,
+            _ => None,
+        };
+        let selection = match (dispatch, outgoing) {
+            (Some(Dispatch::Guarded { selection, .. }), _) => selection,
+            (_, Outgoing::Automatic(_, folders)) => folders.map(Selection::Folders),
+            _ => None,
+        };
+        // All pages and both starts share the original pass deadline. Once queued,
+        // the transport still needs the reply to interrupt an accepted turn.
+        let queue_deadline = match selection {
+            Some(Selection::Pass {
+                deadline: until, ..
+            }) => deadline.min(until),
+            _ => deadline,
+        };
+        if Instant::now() >= queue_deadline {
             return Err(late());
         }
+        let queue_timeout = tokio::time::sleep_until(queue_deadline);
+        tokio::pin!(queue_timeout);
+        let abandoned = async {
+            match dispatch {
+                Some(Dispatch::Run(run_id, stop)) => {
+                    stop.cancelled().await;
+                    CodexError::TurnWithdrawn { run_id }
+                }
+                Some(Dispatch::Guarded { guards: [], .. }) | None => pending().await,
+                Some(Dispatch::Guarded { guards, .. }) => {
+                    let ended = guards.iter().map(|guard| Box::pin(guard.cancelled()));
+                    drop(futures::future::select_all(ended).await);
+                    CodexError::Transport {
+                        detail: "The request was withdrawn before Codex could start it.".to_owned(),
+                        cause: None,
+                    }
+                }
+            }
+        };
+        tokio::pin!(abandoned);
         let writer = tokio::select! {
             biased;
             () = self.retired.cancelled() => return Err(closed()),
             () = &mut withdrawal => return Err(withdrawn()),
-            () = tokio::time::sleep_until(deadline) => return Err(late()),
+            error = &mut abandoned => return Err(error),
+            () = &mut queue_timeout => return Err(late()),
             writer = self.writer.lock() => writer,
         };
         let mut delivery = Delivery {
@@ -112,9 +307,28 @@ impl ConnectionShared {
         let writer = delivery.writer.as_mut().ok_or_else(closed)?;
         let cause = {
             let mut send = writer.send_text(method, text, &delivery.queued);
+            let mut checking = None;
             // A replacement reserves its delivery under this same lock. Check and poll as
             // one operation, never holding the lock while a slow flush is pending.
             let write = poll_fn(|context| {
+                // Check after acquiring the writer and again if the sink could not
+                // queue the frame. Never block the reader during a directory lookup.
+                if !delivery.queued.load(Ordering::Relaxed)
+                    && let Some(selection) = selection
+                {
+                    if queue_timeout.as_mut().poll(context).is_ready() {
+                        return Poll::Ready(Some(Err(late())));
+                    }
+                    if let Poll::Ready(error) = abandoned.as_mut().poll(context) {
+                        return Poll::Ready(Some(Err(error)));
+                    }
+                    let check = checking.get_or_insert_with(|| Box::pin(selection.verify()));
+                    let result = std::task::ready!(check.as_mut().poll(context));
+                    checking = None;
+                    if let Err(error) = result {
+                        return Poll::Ready(Some(Err(error)));
+                    }
+                }
                 let mut state = self.lock_state();
                 if Instant::now() >= deadline
                     || state.close_reason.is_some()
@@ -123,14 +337,13 @@ impl ConnectionShared {
                 {
                     return Poll::Ready(None);
                 }
-                if let Outgoing::Request {
-                    turn: Some((run_id, stop)),
-                    ..
-                } = outgoing
-                    && !delivery.queued.load(Ordering::Relaxed)
-                    && stop.load(Ordering::Acquire)
-                {
-                    return Poll::Ready(Some(Err(CodexError::TurnWithdrawn { run_id })));
+                if !delivery.queued.load(Ordering::Relaxed) {
+                    if let Poll::Ready(error) = abandoned.as_mut().poll(context) {
+                        return Poll::Ready(Some(Err(error)));
+                    }
+                    if Instant::now() >= queue_deadline {
+                        return Poll::Ready(Some(Err(late())));
+                    }
                 }
                 let result = send.as_mut().poll(context);
                 let sent = matches!(result, Poll::Ready(Ok(())));
@@ -143,9 +356,16 @@ impl ConnectionShared {
                         {
                             request.sent_at = Some((written, Instant::now()));
                             state.written = written;
+                            if let Some(Dispatch::Guarded {
+                                on_queued: Some(record),
+                                ..
+                            }) = dispatch
+                            {
+                                record();
+                            }
                         }
                     }
-                    Outgoing::Automatic(id) if sent => {
+                    Outgoing::Automatic(id, _) if sent => {
                         state.automatic.remove(id);
                     }
                     Outgoing::Held(key) if sent => {
@@ -168,12 +388,17 @@ impl ConnectionShared {
                     reason: self.close_reason(),
                 },
                 () = &mut withdrawal => CodexUnansweredCause::ConnectionClosed {
-                    reason: "Codex withdrew the request while the answer was being sent.".to_owned(),
+                    reason: "Codex withdrew the request while the answer was being sent."
+                        .to_owned(),
                 },
-                () = tokio::time::sleep_until(deadline) => CodexUnansweredCause::Deadline { timeout },
+                () = tokio::time::sleep_until(deadline) => {
+                    CodexUnansweredCause::Deadline { timeout }
+                },
                 result = write => match result {
                     Some(result) => return result,
-                    None if Instant::now() >= deadline => CodexUnansweredCause::Deadline { timeout },
+                    None if Instant::now() >= deadline => {
+                        CodexUnansweredCause::Deadline { timeout }
+                    },
                     None => CodexUnansweredCause::ConnectionClosed {
                         reason: "The Codex request is no longer open.".to_owned(),
                     },

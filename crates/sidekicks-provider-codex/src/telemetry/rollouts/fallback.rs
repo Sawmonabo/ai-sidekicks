@@ -770,7 +770,7 @@ fn read_on(
         if let (Some(request), Some((target, service)), Some(thread)) =
             (request, target, file.thread())
         {
-            let provider_account_id = service.account_at(request.at_ms);
+            let provider_account_id = charge.account_at(request.at_ms);
             hand_over.extend(CodexExportedResponse::from_rollout(
                 &thread.thread_id,
                 request,

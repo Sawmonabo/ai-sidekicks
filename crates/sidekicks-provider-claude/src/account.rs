@@ -16,13 +16,15 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::account::command::preferred_guest;
 use sidekicks_provider::account::credential_home::{CredentialHome, home_account};
-use sidekicks_provider::account::read_folder::{ReadFolder, run_in_read_folder};
-use sidekicks_provider::account::registry::ProviderAccountRegistry;
+use sidekicks_provider::account::read_folder::{ReadFolder, ReadFolderSelection};
+use sidekicks_provider::account::registry::{ProviderAccountRegistry, RegisteredAccount};
+use sidekicks_provider::driver::child_records::ChildIntent;
 use sidekicks_provider::driver::contract::account::{
     MemoryImportStore, ProviderAccountLegs, ProviderHomeSetupLegs, ProviderMemoryImportLegs,
     ProviderObserveLegs, ProviderSignInHandle, ProviderSignInLegs, ProviderSignInObservation,
-    ProviderSignInStart, ProviderSwitchLegs, ProviderTokenLimitsLegs, ProviderTokenStatusLegs,
-    ProviderWindowTurnLegs, SessionAccountMove, SessionToMove, SwitchMovesAccepted,
+    ProviderSignInStart, ProviderSignOutProgress, ProviderSwitchLegs, ProviderTokenLimitsLegs,
+    ProviderTokenStatusLegs, ProviderWindowTurnLegs, SessionAccountMove, SessionToMove,
+    SwitchMovesAccepted,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::ports::DriverPorts;
@@ -32,12 +34,14 @@ use sidekicks_provider::driver::{
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_provider::spawn_environment::SessionEnvironment;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
-use sidekicks_provider::wsl::GuestHome;
+use sidekicks_provider::wsl::{GuestHome, GuestLaunchCheck};
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::DESCRIPTOR;
 use crate::rate_limit_windows::ClaudeUsageProbeModels;
 use crate::session::establishment::ClaudeSessionEstablishment;
+use crate::session::process::ClaudeLaunchToken;
 use crate::session::restart::relaunch::compose_claude_relaunch;
 use crate::spawn::environment::{
     ClaudeAccountFolders, ClaudeEnvironmentSources, ClaudeProcessEnvironmentRequest,
@@ -50,7 +54,7 @@ use crate::spawn::own_setup::ClaudeOwnSetup;
 
 pub(super) mod credentials;
 pub(super) mod helper_mode;
-mod limits;
+pub(super) mod limits;
 mod memory;
 mod sign_in;
 mod sign_in_move;
@@ -59,6 +63,8 @@ mod switch;
 mod token_resupply;
 mod token_status;
 mod window_start;
+
+const SIGN_IN_FOLDER: [&str; 2] = ["claude", "sign-in"];
 
 /// What every Claude Code process on an account's home starts from, which the running daemon's
 /// account legs and a helper mode's both hold: a helper mode's bundle, which a driver's services
@@ -78,7 +84,136 @@ struct ClaudeAccountCommand {
     temporary: Option<ReadFolder>,
 }
 
+/// A session's payer at launch, unaffected by later moves of the live binding.
+#[derive(Clone)]
+pub(crate) struct ClaudeSessionAccount {
+    /// The account charged for a turn on this environment.
+    pub(crate) id: ProviderAccountId,
+    /// The same account's original registration.
+    pub(crate) folders: ProviderAccountFolders,
+    /// A distinct native configuration home. Guest placements travel on the guest.
+    pub(crate) retained: Option<ReadFolderSelection>,
+}
+
+impl ClaudeSessionAccount {
+    /// Select a payer before applying a conversation's recovery location.
+    pub(crate) fn new(id: ProviderAccountId, folders: ProviderAccountFolders) -> Self {
+        Self {
+            id,
+            folders,
+            retained: None,
+        }
+    }
+
+    /// Verify both the payer and the conversation's configuration at dispatch.
+    pub(crate) fn launch_token(&self) -> ClaudeLaunchToken {
+        let mut selection = ClaudeProbeFolders::for_account(self.folders.clone());
+        selection.retained = self.retained.clone();
+        ClaudeLaunchToken::for_probe(selection, None)
+    }
+}
+
+/// The payer's original folders and any temporary or retained configuration.
+pub(crate) struct ClaudeProbeFolders {
+    folders: Option<Box<ProviderAccountFolders>>,
+    temporary: Option<ReadFolderSelection>,
+    retained: Option<ReadFolderSelection>,
+}
+
+impl ClaudeProbeFolders {
+    /// A personal read uses an isolated credential store without an account.
+    pub(crate) fn without_account(temporary: ReadFolderSelection) -> Self {
+        Self {
+            folders: None,
+            temporary: Some(temporary),
+            retained: None,
+        }
+    }
+
+    /// Keep the payer even if another account owns the process's configuration.
+    pub(crate) fn for_account(folders: ProviderAccountFolders) -> Self {
+        Self {
+            folders: Some(Box::new(folders)),
+            temporary: None,
+            retained: None,
+        }
+    }
+
+    /// Launch on a temporary configuration with the selected account's credentials.
+    pub(crate) fn with_temporary(
+        folders: ProviderAccountFolders,
+        temporary: ReadFolderSelection,
+    ) -> Self {
+        Self {
+            temporary: Some(temporary),
+            ..Self::for_account(folders)
+        }
+    }
+
+    /// Hold the same store and configuration through the guest spawner's final check.
+    pub(crate) fn guest_check(&self) -> GuestLaunchCheck<'_> {
+        GuestLaunchCheck {
+            account: self
+                .folders
+                .as_deref()
+                .map(|folders| (&DESCRIPTOR, folders)),
+            temporary: self.temporary.as_ref(),
+            progress: None,
+        }
+    }
+
+    /// A queued native launch must still have its caller and every selected folder.
+    /// Keep the guard until the spawner answers.
+    pub(crate) fn native_check(
+        self,
+        cancel: CancellationToken,
+    ) -> (DropGuard, impl FnOnce() -> io::Result<()>) {
+        (cancel.clone().drop_guard(), move || {
+            if let Some(folders) = self.folders {
+                folders.verify_entry()?;
+            }
+            if let Some(folder) = self.temporary {
+                folder.verify_entry()?;
+            }
+            if let Some(folder) = self.retained {
+                folder.verify_entry()?;
+            }
+            if cancel.is_cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        })
+    }
+
+    /// Hold the temporary store through recording, handoff and reap, even if
+    /// the task waiting for the child goes away.
+    pub(crate) fn recorded_check(self) -> (DropGuard, impl FnOnce(&ChildIntent) -> io::Result<()>) {
+        let temporary = self.temporary.clone();
+        let (guard, check) = self.native_check(CancellationToken::new());
+        (guard, move |intent| {
+            check()?;
+            if let Some(folder) = temporary {
+                intent.hold_read_folder(folder)?;
+            }
+            Ok(())
+        })
+    }
+}
+
 impl ClaudeAccountCommand {
+    fn selection(
+        &self,
+        folders: &ProviderAccountFolders,
+    ) -> Result<ClaudeProbeFolders, DriverError> {
+        let temporary = self.temporary.as_ref().ok_or_else(|| {
+            crate::lifecycle::internal(io::Error::from(io::ErrorKind::InvalidInput))
+        })?;
+        Ok(ClaudeProbeFolders::with_temporary(
+            folders.clone(),
+            temporary.selection(),
+        ))
+    }
+
     // Recheck the mounted credential home and the configuration selected at launch
     // before trusting either a process or its answer.
     async fn verify(
@@ -161,11 +296,12 @@ impl ClaudeAccountLegs {
 }
 
 impl ProviderAccountLegs for ClaudeAccountLegs {
-    fn sign_out_home(
-        &self,
+    fn sign_out_home<'call>(
+        &'call self,
         provider_account_id: ProviderAccountId,
         folders: ProviderAccountFolders,
-    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        progress: &'call mut ProviderSignOutProgress,
+    ) -> BoxFuture<'call, Result<(), DriverError>> {
         async move {
             let guest = self.account_guest().await?;
             if let Some(guest) = &guest {
@@ -173,7 +309,7 @@ impl ProviderAccountLegs for ClaudeAccountLegs {
                     .check_account_home(&self.sources.0.spawner, &DESCRIPTOR, &provider_account_id)
                     .await?;
             }
-            self.sources.sign_out(guest, &folders).await
+            self.sources.sign_out(guest, &folders, progress).await
         }
         .boxed()
     }
@@ -235,11 +371,11 @@ impl ProviderHomeSetupLegs for ClaudeAccountLegs {
     // handing over.
     fn set_up_home<'call>(
         &'call self,
-        home: &'call CredentialHome,
+        account: &'call RegisteredAccount,
     ) -> BoxFuture<'call, Result<(), DriverError>> {
         async move {
             self.own_setup
-                .hand_over(home.path())
+                .hand_over(account)
                 .await
                 .map_err(|error| DriverError::Internal(Box::new(error)))
         }
@@ -248,11 +384,11 @@ impl ProviderHomeSetupLegs for ClaudeAccountLegs {
 
     fn sync_project_trust<'call>(
         &'call self,
-        home: &'call CredentialHome,
+        account: &'call RegisteredAccount,
     ) -> BoxFuture<'call, Result<(), DriverError>> {
         async move {
             self.own_setup
-                .sync_project_trust(home.path(), &self.sources.0.base_environment.snapshot())
+                .sync_project_trust(account)
                 .await
                 .map_err(|error| DriverError::Internal(Box::new(error)))
         }
@@ -413,24 +549,29 @@ impl ClaudeAccountLegs {
         .await
     }
 
-    // Keep even a throwaway config and debug file local to the provider. The daemon makes and
-    // removes that folder by its host path, while the provider only sees its own spelling.
+    // Keep even a throwaway config and debug file on the provider's own disk.
     async fn read_on_account_store<Answer>(
         &self,
         folders: &ProviderAccountFolders,
         reads_folder: &[&str],
-        read: impl AsyncFnOnce(&ResolvedProviderExecutable, &Path) -> Result<Answer, DriverError>,
+        read: impl AsyncFnOnce(
+            &ResolvedProviderExecutable,
+            ClaudeProbeFolders,
+        ) -> Result<Answer, DriverError>,
     ) -> Result<Answer, DriverError> {
         let guest = self.account_guest().await?;
-        let data = &self.sources.0.data_folder;
-        run_in_read_folder(data, guest.as_deref(), reads_folder, async |folder| {
-            let executable = self
-                .sources
-                .resolve_read_build(guest.as_ref(), folder, folders)
-                .await?;
-            read(&executable, folder).await
-        })
-        .await
+        let command = self
+            .sources
+            .resolve_isolated_command(guest, folders, reads_folder)
+            .await?;
+        command.verify(&self.sources, folders).await?;
+        let answer = read(&command.executable, command.selection(folders)?).await;
+        let verified = command.verify(&self.sources, folders).await;
+        if let Some(folder) = command.temporary {
+            folder.remove().await;
+        }
+        verified?;
+        answer
     }
 }
 
@@ -472,9 +613,11 @@ impl ClaudeAccountProcessSources {
         &self,
         guest: Option<Arc<GuestHome>>,
         folders: &ProviderAccountFolders,
+        progress: &mut ProviderSignOutProgress,
     ) -> Result<(), DriverError> {
         let command = if guest.is_some() {
-            self.resolve_sign_in_command(guest, folders).await?
+            self.resolve_isolated_command(guest, folders, &SIGN_IN_FOLDER)
+                .await?
         } else {
             let home = ClaudeAccountFolders::from(folders);
             let executable = self
@@ -486,24 +629,29 @@ impl ClaudeAccountProcessSources {
             }
         };
         command.verify(self, folders).await?;
-        let answer = sign_out::sign_out_claude_home(self, &command.executable, folders).await;
+        let answer = sign_out::sign_out_claude_home(self, &command, folders, progress).await;
+        let result = answer.and(command.verify(self, folders).await);
         if let Some(folder) = command.temporary {
+            if result.is_ok() {
+                return folder.try_remove().await;
+            }
             folder.remove().await;
         }
-        answer
+        result
     }
 
-    // Login, status and the fallback control probe must share one configuration. No
-    // pre-admission process can use a registered account's trust or personal settings.
-    async fn resolve_sign_in_command(
+    // A probe or login uses its own configuration over the original credential store.
+    // Keep the same configuration through login, status and the fallback profile read.
+    async fn resolve_isolated_command(
         &self,
         guest: Option<Arc<GuestHome>>,
         folders: &ProviderAccountFolders,
+        reads_folder: &[&str],
     ) -> Result<ClaudeAccountCommand, DriverError> {
         let temporary = ReadFolder::create(
             &self.0.data_folder,
-            guest.as_deref(),
-            &["claude", "sign-in"],
+            guest.as_deref().map(|home| (home, &self.0.spawner)),
+            reads_folder,
         )
         .await?;
         let executable = self

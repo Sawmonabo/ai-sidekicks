@@ -100,6 +100,10 @@ async fn signing_out_keeps_the_home_and_marks_the_same_account_signed_out() {
     hanging
         .expect_account_legs()
         .returning(|| Arc::new(RecordedSignOuts::hanging()));
+    hanging
+        .expect_forget_account()
+        .times(1)
+        .returning(|_, _| Box::pin(async { Ok(()) }));
     tokio::time::pause();
     let failure = reset_credential_home(
         &registry,
@@ -112,13 +116,26 @@ async fn signing_out_keeps_the_home_and_marks_the_same_account_signed_out() {
     .await
     .expect_err("a logout that never answers times out");
     tokio::time::resume();
-    assert!(matches!(failure, CredentialHomeResetError::SignOut(_)));
+    assert!(matches!(failure, CredentialHomeResetError::Uncertain(_)));
+    let uncertain = registry
+        .read(account.account_id.clone())
+        .await
+        .expect("the account reads");
     assert_eq!(
-        registry
-            .read(account.account_id.clone())
-            .await
-            .expect("the account reads"),
-        account
+        uncertain.credential_generation.get(),
+        account.credential_generation.get() + 1
+    );
+    assert_eq!(
+        uncertain.health.as_ref().map(|health| health.state),
+        Some(ProviderAccountHealthState::Indeterminate)
+    );
+    assert_eq!(
+        uncertain,
+        RegisteredAccount {
+            health: uncertain.health.clone(),
+            credential_generation: uncertain.credential_generation,
+            ..account.clone()
+        }
     );
 
     let legs = Arc::new(RecordedSignOuts::default());
@@ -156,7 +173,7 @@ async fn signing_out_keeps_the_home_and_marks_the_same_account_signed_out() {
         .await
         .expect("the account reads");
     assert_eq!(after.credential_generation, generation);
-    assert!(generation > account.credential_generation);
+    assert_eq!(generation.get(), uncertain.credential_generation.get() + 1);
     let health = after.health.map(|health| health.state);
     assert_eq!(health, Some(ProviderAccountHealthState::ReauthRequired));
     assert_eq!(
@@ -288,7 +305,7 @@ async fn every_home_the_erase_deletes_is_signed_out_and_a_refused_one_is_answere
 
     assert!(answered.has_unnamed_home, "the damaged row is answered");
     let mut failed: Vec<_> = answered
-        .left_signed_in
+        .failures
         .into_iter()
         .map(|left| (left.account_id, left.provider, left.listing))
         .collect();

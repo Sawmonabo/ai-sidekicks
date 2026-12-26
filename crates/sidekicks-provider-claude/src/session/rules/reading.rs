@@ -1,6 +1,7 @@
 //! One short process per home and project pair. Claude Code decides which settings apply.
 //! The process receives no sign-in, messages, hooks or tool servers and keeps no conversation.
 
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -27,7 +28,7 @@ use crate::session::transport::control::{
 };
 use crate::spawn::environment::{
     ClaudeAccountFolders, ClaudeProcessEnvironmentRequest, ClaudeProcessHome,
-    claude_configured_places, compose_claude_person_config_environment,
+    claude_profile_places, compose_claude_person_config_environment,
     compose_claude_process_environment,
 };
 use crate::spawn::launch::control_only::{CLAUDE_CONTROL_ONLY_ARGUMENTS, ClaudeShortProcess};
@@ -77,17 +78,15 @@ impl ClaudeDriver {
                 PathRules::NATIVE,
             ),
         };
-        let mut config_folder = claude_configured_places(base, rules)
-            .map_or_else(|| home.join(".claude"), |places| places.config_folder);
-        if guest.is_some() {
-            config_folder = PathBuf::from(PathRules::NATIVE.posix_form(&config_folder));
-        }
-        let person = config_folder.join(CLAUDE_USER_SETTINGS_FILE);
-        let person = if guest.is_some() {
-            PathBuf::from(PathRules::NATIVE.posix_form(&person))
-        } else {
-            person
-        };
+        let mut config_folder = claude_profile_places(base, rules, home).config_folder;
+        let person = PathBuf::from(
+            rules.join(
+                config_folder
+                    .to_str()
+                    .ok_or_else(|| internal(io::Error::from(io::ErrorKind::InvalidData)))?,
+                CLAUDE_USER_SETTINGS_FILE,
+            ),
+        );
         let session = SessionEnvironment {
             base,
             every_project_rows: &[],

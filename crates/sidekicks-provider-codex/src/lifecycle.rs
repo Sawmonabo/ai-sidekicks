@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::background_work::BackgroundWorkForms;
 use sidekicks_provider::command::askpass::command_askpass_program_path;
@@ -153,8 +154,7 @@ pub(crate) struct CodexDriver {
     rate_limits: CodexRateLimitFiling,
     /// Codex's own acts on one account's home, which the account plane runs.
     pub(crate) account_legs: Arc<CodexAccountLegs>,
-    // Held through a capability read, so a second one never empties the scratch home the first
-    // runs in.
+    // Allow one capability probe at a time through retirement of its private service.
     capability_read: tokio::sync::Mutex<()>,
     tasks: TaskTracker,
     // The export drain, its launches' work and each write of a charge outside any session, apart
@@ -179,7 +179,7 @@ pub(crate) struct CodexDriverParts {
     /// The active voice call and any start awaiting its answer.
     pub(crate) voice_calls: Arc<crate::realtime::Calls>,
     /// A separate agent conversation never owns the session's lead or its relay.
-    pub(crate) is_agent: bool,
+    pub(crate) independent_agent: Option<AgentId>,
     /// The local hook requests awaiting the person's answers.
     pub(crate) call_checks: Arc<CodexCallChecks>,
     /// The helpers stopped in this set of conversations.
@@ -556,17 +556,14 @@ impl CodexDriver {
         link: &Arc<CodexDriverLink>,
         agent: Option<Arc<AgentRunSettings>>,
     ) -> Result<CodexDriverParts, DriverError> {
-        let is_agent = agent.is_some();
-        let (processes, release, pending_compactions) = if is_agent {
-            (
-                Arc::default(),
-                Arc::default(),
-                PendingCompactionRegistry::default(),
-            )
+        let independent_agent = agent.as_ref().map(|settings| settings.agent_id);
+        // The shared service observes command endings and owes their release,
+        // even when an independent agent has already left its last thread.
+        let (processes, pending_compactions) = if independent_agent.is_some() {
+            (Arc::default(), PendingCompactionRegistry::default())
         } else {
             (
                 Arc::clone(&self.processes),
-                Arc::clone(&self.release),
                 self.pending_compactions.clone(),
             )
         };
@@ -613,6 +610,7 @@ impl CodexDriver {
         }));
         let establishment = Arc::new(CodexSessionEstablishment::new(
             CodexSessionEstablishmentDependencies {
+                slots: Arc::clone(&sessions.slots),
                 agent,
                 services: Arc::clone(&self.registry),
                 spawn_contexts: Arc::clone(&self.spawn_contexts),
@@ -633,7 +631,10 @@ impl CodexDriver {
         ));
         let rate_limits = self.rate_limits.clone();
         let run_start = Arc::new(CodexRunStart::new(CodexRunStartDependencies {
-            readings: (!is_agent).then(|| Arc::clone(&ports.session_message_readings)),
+            tasks: self.tasks.clone(),
+            readings: independent_agent
+                .is_none()
+                .then(|| Arc::clone(&ports.session_message_readings)),
             slots: Arc::clone(&sessions.slots),
             config_forks: Arc::clone(&sessions.config_forks),
             run_routes: Arc::clone(&sessions.run_routes),
@@ -653,7 +654,7 @@ impl CodexDriver {
                 slots: Arc::clone(&sessions.slots),
                 establishment: Arc::clone(&establishment),
                 services: Arc::clone(&self.registry),
-                release: Arc::clone(&release),
+                release: Arc::clone(&self.release),
                 run_ends: Arc::clone(&engine),
                 dispatch: Arc::clone(&dispatch),
                 answer_steers: Arc::clone(&answer_steers),
@@ -699,7 +700,7 @@ impl CodexDriver {
         }));
         Ok(CodexDriverParts {
             voice_calls: calls,
-            is_agent,
+            independent_agent,
             call_checks: Arc::clone(&sessions.call_checks),
             stopped_helpers: Arc::clone(&sessions.stopped_helpers),
             peer_delivery,
@@ -729,7 +730,7 @@ impl CodexDriver {
             calls: CodexSessionCallDependencies {
                 forks: CodexForkDependencies {
                     delivery: Arc::clone(&delivery),
-                    release: Arc::clone(&release),
+                    release: Arc::clone(&self.release),
                     bindings: Arc::clone(&self.runtime_bindings),
                     services: Arc::clone(&self.registry),
                     tool_server_route: Arc::clone(&ports.tool_server_route),
@@ -756,7 +757,7 @@ impl CodexDriver {
             engine,
             ports: Arc::clone(ports),
             registry: Arc::clone(&self.registry),
-            release: Arc::clone(&release),
+            release: Arc::clone(&self.release),
             slots: Arc::clone(&sessions.slots),
             run_routes: Arc::clone(&sessions.run_routes),
             config_forks: Arc::clone(&sessions.config_forks),

@@ -95,8 +95,8 @@ pub(crate) struct CodexServiceCommandLineInput {
 }
 
 /// The terminal service's hook commands that run `daemon_program`, the daemon's own program as it
-/// started, in its hidden `hook provider` mode for each tool event: the program and its arguments
-/// alone, quoted for `shell_kind`, the session's shell. Codex runs a session's hooks in the shell
+/// started, in its hidden `hook provider` mode for each tool event, quoted for the
+/// session's `shell_kind`. Codex runs a session's hooks in the shell
 /// of its one local environment, zsh, bash and sh with `-c`, PowerShell with `-NoProfile -Command`
 /// and cmd with `/c`, and through `$SHELL -lc`, `/bin/sh` or `%COMSPEC% /C` only while a session
 /// has no single local environment. Fails when the path is not UTF-8 text or a word cannot be
@@ -240,7 +240,7 @@ fn compose_daemon_hook_command(
     event_name: &str,
     shell_kind: CodexShellKind,
 ) -> Result<String, ShellWordRefused> {
-    quote_hook_words(
+    let mut command = quote_hook_words(
         [
             program,
             "hook",
@@ -251,7 +251,16 @@ fn compose_daemon_hook_command(
             event_name,
         ],
         shell_kind,
-    )
+    )?;
+    // The IPC check pins both the shell and its parent service. A shell may
+    // replace itself with a final external command. Keep it until the child exits.
+    if matches!(
+        shell_kind,
+        CodexShellKind::Zsh | CodexShellKind::Bash | CodexShellKind::Sh
+    ) {
+        command.push_str("; exit \"$?\"");
+    }
+    Ok(command)
 }
 
 /// A helper command gate receives only the private path. The event arrives on standard input.

@@ -8,12 +8,15 @@
 
 use std::sync::Arc;
 
+use sidekicks_provider::account::read_folder::ReadFolder;
+use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use tokio_util::sync::CancellationToken;
 
 use crate::app_server_protocol::ENVIRONMENT_ADD_METHOD;
 use crate::exec_relay::compose_codex_executor_arguments;
 use crate::service::home::{CodexHomeKind, CodexServiceKind};
+use crate::service::process::{LaunchFolders, ServiceLaunchCheck};
 use crate::service::record::LockedServiceRecord;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::own_record::{retire_last_process_record, socket_record_file};
@@ -33,6 +36,84 @@ use crate::session::errors::CodexError;
 use crate::thread::view::{CodexThreadStatus, request_thread_reading};
 use crate::transport::connection::CodexAppServerConnection;
 
+impl CodexService {
+    /// Bind the original account and database before publication. A shared caller must
+    /// bring the same selection even if the directory names have not changed.
+    pub(in crate::service) fn bind_account_folders(
+        &self,
+        folders: &ProviderAccountFolders,
+        sqlite: Option<&ReadFolder>,
+    ) -> Result<(), CodexError> {
+        let home = self.home();
+        let selected = match &self.dependencies().guest {
+            Some(guest) if sqlite.is_none() => guest
+                .account
+                .as_ref()
+                .is_some_and(|account| guest.host_path(&account.local) == home.codex_home),
+            _ => folders.configuration_folder == home.codex_home,
+        };
+        if !selected
+            || home.provider_account_id().is_none()
+            || self.uses_mounted_home() != sqlite.is_some()
+            || folders.identity.is_none()
+        {
+            return Err(super::start_stood_down().error);
+        }
+        self.bind_folders(LaunchFolders::account(folders, sqlite))
+    }
+
+    /// Bind a temporary home without transferring the holder's cleanup responsibility.
+    pub(in crate::service) fn bind_read_folder(
+        &self,
+        folder: &ReadFolder,
+    ) -> Result<(), CodexError> {
+        let selected = folder.selection();
+        if selected.host_path() != self.home().codex_home {
+            return Err(super::start_stood_down().error);
+        }
+        self.bind_folders(LaunchFolders::Read(selected))
+    }
+
+    /// Refuse a second caller that selected different entries for this service.
+    pub(in crate::service) fn bind_folders(
+        &self,
+        folders: LaunchFolders,
+    ) -> Result<(), CodexError> {
+        if let Err(other) = self.launch_folders.set(folders)
+            && self.launch_folders.get() != Some(&other)
+        {
+            return Err(super::start_stood_down().error);
+        }
+        Ok(())
+    }
+
+    /// A replacement gets the same directories but uses its own admission and withdrawal.
+    pub(in crate::service) fn inherit_launch_folders(
+        &self,
+        prior: &Self,
+    ) -> Result<(), CodexError> {
+        if let Some(folders) = prior.launch_folders.get() {
+            self.bind_folders(folders.clone())?;
+        }
+        Ok(())
+    }
+
+    /// The same evidence stays bound across starts and shared reads.
+    pub(in crate::service) fn launch_check(&self) -> Option<ServiceLaunchCheck> {
+        Some(self.launch_check_for(self.launch_folders.get()?.clone()))
+    }
+
+    /// A service's own child and a separate calibration both stop accepting launches
+    /// when this service is withdrawn. Each keeps the folders selected for that launch.
+    pub(crate) fn launch_check_for(&self, folders: LaunchFolders) -> ServiceLaunchCheck {
+        ServiceLaunchCheck {
+            folders,
+            withdrawing: self.dependencies().switching.withdrawing.clone(),
+            admission: None,
+        }
+    }
+}
+
 /// Readies the executor and the owned or rejoined service. No conversation is
 /// admitted before the relay and any required login are confirmed. Cancellation
 /// leaves the dispatched service with its supervisor for teardown.
@@ -51,8 +132,10 @@ pub(super) async fn start_relayed_service(
         } else {
             &service.home().kind
         });
-        let native =
+        let mut native =
             compose_codex_native_launch(&dependencies.data_folder, executable, arguments).await?;
+        native.launch.check = service.launch_check();
+        native.launch.cancel = Some(cancel.clone());
         Ok(native.launch)
     })
     .await?;
@@ -72,7 +155,7 @@ pub(super) async fn start_relayed_service(
         start_account_home_service(service, launch, cancel, executable).await?
     };
     let deadline = tokio::time::Instant::now() + dependencies.startup_timeout;
-    let hands_login = executable.guest.is_some() || service.home().kind == CodexHomeKind::Switching;
+    let hands_login = service.uses_handed_login();
     let needs_hand = hands_login || matches!(service.home().kind, CodexHomeKind::ApiKeyAccount(_));
     let retained = started
         .earlier_record_file

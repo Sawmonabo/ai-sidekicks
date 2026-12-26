@@ -226,8 +226,12 @@ impl CodexSessionInboundHandler for SessionQueue {
         unreachable!("an account switch takes no turn wait from the session")
     }
 
-    fn lifecycle(&mut self, _call: CodexLifecycleCall) -> BoxFuture<'_, ()> {
-        unreachable!("the driver makes no call")
+    fn lifecycle(&mut self, call: CodexLifecycleCall) -> BoxFuture<'_, ()> {
+        let CodexLifecycleCall::LoginRestored { account, .. } = call else {
+            unreachable!("only a confirmed restoration refreshes tools")
+        };
+        assert_eq!(&*lock(&self.record_account), &account);
+        async {}.boxed()
     }
 
     fn account_moved(&mut self, account_move: CodexAccountMove) -> BoxFuture<'_, ()> {

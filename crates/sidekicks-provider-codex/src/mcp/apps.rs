@@ -96,7 +96,7 @@ async fn read_live_apps(
     account: &ProviderAccountId,
     refreshed_since: Option<Instant>,
 ) -> Result<Option<Arc<AppsReading>>, CodexError> {
-    let home = registry.resolve_home(account, None).await?;
+    let (home, _) = registry.resolve_home(account, None).await?;
     if matches!(home.kind, CodexHomeKind::ApiKeyAccount(_)) {
         return Ok(Some(Arc::default()));
     }
@@ -106,11 +106,13 @@ async fn read_live_apps(
     };
     // A switching service may carry another account with identical configuration.
     // Hold this one through the read and keep its cached response account-specific.
-    let _lease = service.lease_turn();
-    if !service.serves_account(account) {
+    let connection = service.connection()?;
+    let Ok(_lease) = service.hold_payer(account, &connection) else {
+        return Ok(None);
+    };
+    if service.is_coming_back() {
         return Ok(None);
     }
-    let connection = service.connection()?;
     let config = read_codex_config::<Value>(&connection, None, true).await?;
     let mut key = blake3::Hasher::new();
     key.update(config_version(&config).as_bytes());

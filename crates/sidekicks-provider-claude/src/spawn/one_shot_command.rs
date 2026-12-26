@@ -3,21 +3,29 @@
 //! kept on their account where they run on an account's home, with their exit read and, where
 //! asked, their output handed to the caller as it arrives and the tail of their error output.
 
+use std::future::{pending, ready};
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
 use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
-use sidekicks_platforms::{ChildExit, Spawner, read_child_exit, wrap_child_command};
+use sidekicks_platforms::{
+    ChildExit, Spawner, is_native_spawn_refusal, read_child_exit, wrap_child_command,
+};
+use sidekicks_provider::account::read_folder::ReadFolderSelection;
+use sidekicks_provider::driver::ProviderAccountFolders;
+use sidekicks_provider::driver::contract::account::ProviderSignOutProgress;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
-use sidekicks_provider::wsl::{self, GuestLaunch};
+use sidekicks_provider::wsl::{self, GuestLaunchCheck};
 use sidekicks_std::output_tail::{OutputTail, read_output_chunks};
 use tokio::io::AsyncWriteExt as _;
+use tokio_util::sync::CancellationToken;
 
 use super::arguments::CLAUDE_SETTINGS_FLAG;
 use super::command::compose_claude_command;
 use super::settings::ClaudeSpawnSettings;
+use crate::account::ClaudeProbeFolders;
 use crate::session::settings_file::ClaudeSettingsReadError;
 
 /// The longest one write of Claude Code's MCP config runs: the wait for Claude Code's lock and
@@ -33,6 +41,17 @@ pub(crate) type ClaudeOneShotOutputTaker<'output> = dyn FnMut(&[u8]) + Send + 'o
 pub(crate) enum ClaudeCommandInput<'a> {
     /// Close stdin and discard errors.
     Closed,
+    /// Read the same isolated login that just completed. Keep no error output.
+    LoginStatus(ClaudeProbeFolders),
+    /// Close stdin, discard errors and authorize logout only at dispatch.
+    SignOut {
+        /// The original configuration and sign-in store.
+        folders: &'a ProviderAccountFolders,
+        /// Remains available to the caller after a timeout.
+        progress: &'a mut ProviderSignOutProgress,
+        /// The distribution's isolated configuration, held from creation.
+        temporary: Option<ReadFolderSelection>,
+    },
     /// Close stdin and keep the tail of stderr.
     KeepErrors,
     /// Write a single JSON object to stdin without retaining errors.
@@ -136,8 +155,22 @@ pub(crate) async fn run_claude_one_shot(
     .await
     .map_err(ClaudeOneShotError::SettingsCopy)?;
     let keeps_errors = matches!(input, ClaudeCommandInput::KeepErrors);
+    let mut sign_out = None;
+    let mut login = None;
     let bytes = match input {
         ClaudeCommandInput::Closed | ClaudeCommandInput::KeepErrors => None,
+        ClaudeCommandInput::LoginStatus(selection) => {
+            login = Some(selection);
+            None
+        }
+        ClaudeCommandInput::SignOut {
+            folders,
+            progress,
+            temporary,
+        } => {
+            sign_out = Some((folders, progress, temporary));
+            None
+        }
         ClaudeCommandInput::Secrets(bytes) => Some(bytes),
         ClaudeCommandInput::Question { text, permissions } => {
             settings.permissions = Some(permissions);
@@ -153,9 +186,35 @@ pub(crate) async fn run_claude_one_shot(
             working_folder: working_folder.to_owned(),
             files: Vec::new(),
         };
-        let child = wsl::launch(spawner, GuestLaunch::Provider(guest), command, None)
-            .await
-            .map_err(ClaudeOneShotError::Start)?;
+        let mut record;
+        let check = if let Some((folders, progress, temporary)) = &mut sign_out {
+            let temporary = temporary
+                .as_ref()
+                .filter(|folder| folder.path() == working_folder)
+                .ok_or_else(|| ClaudeOneShotError::Start(io::ErrorKind::InvalidInput.into()))?;
+            record = move |dispatch| progress.guest_dispatch(dispatch);
+            GuestLaunchCheck {
+                account: Some((&crate::DESCRIPTOR, *folders)),
+                temporary: Some(temporary),
+                progress: Some(&mut record),
+            }
+        } else {
+            login
+                .as_ref()
+                .map(ClaudeProbeFolders::guest_check)
+                .unwrap_or_default()
+        };
+        let child = wsl::launch_checked(
+            spawner,
+            guest,
+            command,
+            None,
+            check,
+            ready(Ok(())),
+            pending(),
+        )
+        .await
+        .map_err(ClaudeOneShotError::Start)?;
         let _ends = child.ends;
         return finish_command(
             Some(child.input),
@@ -190,11 +249,40 @@ pub(crate) async fn run_claude_one_shot(
             Stdio::null()
         });
     let daemon_pid = std::process::id();
-    let mut child = spawner
-        .run(move || wrap_child_command(command, daemon_pid).spawn())
+    let (pending, dispatch) = if let Some((folders, progress, _)) = sign_out.as_mut() {
+        let (receipt, sender) = progress.native_dispatch();
+        (Some(receipt), Some(((*folders).clone(), sender)))
+    } else {
+        (None, None)
+    };
+    let (_guard, check) = login
+        .map(|folders| folders.native_check(CancellationToken::new()))
+        .unzip();
+    let (spawned, refused) = spawner
+        .run(move || {
+            let mut refused = false;
+            let child = wrap_child_command(command, daemon_pid).spawn_with(|native| {
+                if let Some(check) = check {
+                    check()?;
+                }
+                if let Some((folders, sender)) = dispatch {
+                    folders.verify_entry()?;
+                    sender.send(()).map_err(|()| io::ErrorKind::Interrupted)?;
+                }
+                // The wrapper can still fail after the program starts.
+                native.spawn().inspect_err(|error| {
+                    refused = is_native_spawn_refusal(error);
+                })
+            });
+            (child, refused)
+        })
         .await
-        .and_then(|spawned| spawned)
         .map_err(ClaudeOneShotError::Start)?;
+    drop(pending);
+    if refused && let Some((_, progress, _)) = &mut sign_out {
+        progress.refused();
+    }
+    let mut child = spawned.map_err(ClaudeOneShotError::Start)?;
     finish_command(
         child.stdin().take(),
         child.stdout().take(),
@@ -258,9 +346,8 @@ async fn finish_command(
     })
 }
 
-/// Runs `executable` as [`run_claude_one_shot`] does, its error output kept, and answers how it
-/// ended with its output's bytes as written, none where they ran past `max_bytes`, which are never
-/// held. Fails as [`run_claude_one_shot`] does.
+/// Runs `executable` with the given input policy. Returns its exit and output bytes, dropping
+/// the whole reply if it exceeds `max_bytes`. Fails as [`run_claude_one_shot`] does.
 pub(crate) async fn run_claude_one_shot_reply(
     spawner: &Spawner,
     executable: &ResolvedProviderExecutable,
@@ -268,6 +355,7 @@ pub(crate) async fn run_claude_one_shot_reply(
     account_home: Option<&Path>,
     working_folder: &Path,
     max_bytes: usize,
+    input: ClaudeCommandInput<'_>,
 ) -> Result<(ClaudeOneShotExit, Option<Vec<u8>>), ClaudeOneShotError> {
     let mut reply: Option<Vec<u8>> = Some(Vec::new());
     let mut take_reply = |chunk: &[u8]| {
@@ -288,7 +376,7 @@ pub(crate) async fn run_claude_one_shot_reply(
         account_home,
         working_folder,
         Some(&mut take_reply),
-        ClaudeCommandInput::KeepErrors,
+        input,
     )
     .await?;
     Ok((ended, reply))

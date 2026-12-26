@@ -37,6 +37,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::data_folder::agent_memory_folder;
 
 use crate::DESCRIPTOR;
+use crate::account::ClaudeSessionAccount;
 use crate::delivery::commands::ClaudeCommandChannel;
 use crate::session::errors::{ClaudeSessionError, ClaudeSessionUnavailableReason};
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
@@ -67,7 +68,9 @@ pub(crate) struct ClaudeSpawnContext {
     pub(crate) every_project_rows: Vec<EnvironmentRow>,
     /// The session's project's own environment rows, which win over an `Every project` row.
     pub(crate) project_rows: Vec<EnvironmentRow>,
-    /// The account's folders.
+    /// The registered payer, unchanged when a conversation keeps its original configuration.
+    pub(crate) payer: ClaudeSessionAccount,
+    /// Configuration and credential paths as the process sees them.
     pub(crate) account_folders: ClaudeAccountFolders,
     /// The session's advisor.
     pub(crate) advisor: ClaudeSessionAdvisor,
@@ -182,9 +185,14 @@ impl ClaudeSpawnContext {
         conversation_home: Option<&Path>,
     ) -> Result<Self, sidekicks_provider::driver::contract::error::DriverError> {
         if let Some(home) = conversation_home {
-            sources
+            let owner = sources
                 .check_conversation_home(home, self.guest.as_deref())
                 .await?;
+            if owner.id() != &self.payer.id {
+                self.payer.retained = owner
+                    .retain(&sources.data_folder, self.guest.as_mut())
+                    .await?;
+            }
             self.account_folders.config_folder = home.to_string_lossy().into_owned();
         }
         Ok(self)
@@ -252,6 +260,7 @@ pub(crate) async fn build_claude_spawn_bound_legs(
     };
     let pack = crate::session_pack::load_pack(services.session_packs, request.session_id).await?;
     let legs = ClaudeSpawnBoundLegs {
+        payer: context.payer,
         skill_pack: Arc::new(std::sync::Mutex::new(pack)),
         agent: None,
         agent_settings: None,

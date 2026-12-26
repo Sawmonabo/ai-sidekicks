@@ -13,6 +13,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::account::registry::{
     AccountAdmission, HealthObservation, open_test_registry,
 };
+use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
     FirstRequestAfterMove, SessionAccountMove, SessionToMove,
 };
@@ -164,9 +165,14 @@ impl Fixture {
 
     // What the session's task saw, once the service let it go and its queue drained.
     async fn seen_by_the_session(self) -> Vec<String> {
-        self.scripted
+        let sender = self
+            .scripted
             .service
-            .detach_session(&self.session.session_id);
+            .attached_sessions()
+            .pop()
+            .expect("the session is attached");
+        self.scripted.service.detach_session(&sender);
+        drop(sender);
         self.drained.await.expect("the session's task ends");
         self.queue.seen()
     }
@@ -371,6 +377,8 @@ async fn a_renewal_waiting_on_a_switch_hands_nothing_once_the_switch_lands() {
     let mut fixture = Fixture::new().await;
     let left = fixture.left.clone();
     let left_home = fixture.homes[&left].clone();
+    let folders = ProviderAccountFolders::existing(&left_home, &left_home)
+        .expect("the account folders are identified");
     write_sign_in(&left_home, WORKSPACE_LEFT, &compose_access_token("renewed"));
     let to = fixture.to.clone();
     let sessions = vec![fixture.session.clone()];
@@ -379,7 +387,7 @@ async fn a_renewal_waiting_on_a_switch_hands_nothing_once_the_switch_lands() {
     let scripted = &mut fixture.scripted;
     let renewal = async {
         renewal_starts.await.expect("the switch's login is sent");
-        hand_switching_service_again(legs, &left, &left_home).await
+        hand_switching_service_again(legs, &left, &folders).await
     };
     let script = async {
         let login = scripted.next_request(ACCOUNT_LOGIN_START_METHOD).await;

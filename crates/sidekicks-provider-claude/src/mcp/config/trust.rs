@@ -4,40 +4,114 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sidekicks_contracts::place::Place;
-use sidekicks_provider::account::credential_home::is_account_home;
+use sidekicks_contracts::place::WslPlace;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_platforms::PathRules;
+use sidekicks_provider::account::credential_home::home_path;
 use sidekicks_provider::driver::mcp_server::write::{McpServerWriteOutcome, McpServerWriteRefusal};
-use sidekicks_std::file::real_location::{resolve_real_location, resolve_real_path};
+use sidekicks_std::settle_all::settle_all;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_workspace::project::records::{
     ProjectReadError, read_detached_roots_on, read_roots_on,
 };
 use tokio::time::Instant;
 
-use super::edit::{ACCOUNT_CONFIG_WAIT, CONFIG_EDIT_TRIES, edit_locked};
+use super::edit::{
+    ACCOUNT_CONFIG_WAIT, CONFIG_EDIT_TRIES, ClaudeSwitchChange, edit_claude_project_switch_offs,
+    edit_locked,
+};
 use super::observe::observed_entry;
-use super::{ClaudePersonConfigFiles, PROJECTS_MEMBER, read_json_value};
-use crate::spawn::environment::ClaudeConfigPlaces;
+use super::person::{ConfigProfile, check_person_paths};
+use super::publication::SwitchSource;
+use super::{ConfigFile, PROJECTS_MEMBER, read_checked_config};
+use crate::session::conversation_home::check_local_home;
 
 /// Claude Code's own answer to the trust dialog in a project's config.
 pub(crate) const TRUST_MEMBER: &str = "hasTrustDialogAccepted";
 
-/// Applies the current trust decisions to one account, leaving every unrelated project and
-/// setting alone. Fails if the account path escapes the app or the read or edit fails.
-pub(crate) async fn sync_claude_project_trust(
-    pool: &DatabaseReadPool,
-    data_folder: &Path,
-    home: &Path,
-    environment: &[(String, String)],
-) -> io::Result<()> {
-    if !is_account_home(data_folder, home) {
-        return Err(io::Error::other(
-            "Claude Code's config is outside the account homes",
-        ));
+/// The complete trust decision for one launch or project change. The account's own
+/// service applies it to the profile Claude Code reads on that disk.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) enum ProjectChange {
+    /// Verify both sides of a switch copy before reading any server declarations.
+    Inspect,
+    /// Carry one project's disabled servers into the account folder.
+    Switches {
+        /// The original personal selection. Resolve its project again on this disk.
+        source: SwitchSource,
+        /// Server names only, never connection details.
+        names: Vec<String>,
+    },
+    /// Explicit attachments and detachments on one disk.
+    Trust(Vec<(PathBuf, bool)>),
+}
+
+impl ProjectChange {
+    /// Apply one change in the service that owns the disk. Only a background refresh may
+    /// skip an absent account. Launches must have a usable account before they proceed.
+    pub(crate) async fn apply(
+        &self,
+        data: &Path,
+        account: &ProviderAccountId,
+        profile: Option<ConfigProfile>,
+        login: &[(String, String)],
+        home: &Path,
+    ) -> io::Result<()> {
+        let folder = home_path(data, account);
+        if !check_local_home(data, &folder).await? {
+            return if profile.is_none() && matches!(self, Self::Trust(_)) {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::NotFound.into())
+            };
+        }
+        let person = check_person_paths(data, login, home).await?;
+        let profile =
+            profile.unwrap_or_else(|| ConfigProfile::in_environment(login, PathRules::NATIVE));
+        let (mut file, others) = profile.checked_files(data, account).await?;
+        match self {
+            Self::Inspect => Ok(()),
+            Self::Switches { source, names } => {
+                source.bind_mirror(data, &person, &mut file).await?;
+                match edit_claude_project_switch_offs(&file, ClaudeSwitchChange::Mirror(names))
+                    .await
+                {
+                    McpServerWriteOutcome::Applied { .. } => Ok(()),
+                    McpServerWriteOutcome::Refused(reason) => Err(io::Error::other(format!(
+                        "Claude Code refused the project switches: {reason:?}"
+                    ))),
+                    McpServerWriteOutcome::Unknown { .. } => Err(io::Error::other(
+                        "Claude Code's switch update did not finish",
+                    )),
+                }
+            }
+            Self::Trust(decisions) if decisions.is_empty() => Ok(()),
+            Self::Trust(decisions) => {
+                // A running session can still use an earlier profile after a host change.
+                let mut results = Vec::new();
+                for path in std::iter::once(file).chain(others) {
+                    results.push(edit_project_trust(&path, decisions).await);
+                }
+                settle_all(results, "updating Claude Code project trust")
+                    .map(drop)
+                    .map_err(io::Error::other)
+            }
+        }
     }
-    let decisions = pool
-        .read(ReadLength::Short, |connection| {
+}
+
+/// Read the active and detached folders from one snapshot. The main checkout and plain
+/// attached folders are stored as canonical roots. Never infer trust in an ancestor.
+pub(crate) struct ProjectTrust {
+    roots: Vec<(PathBuf, Option<WslPlace>, bool)>,
+}
+
+impl ProjectTrust {
+    /// Read a fresh snapshot under the same lock as its application.
+    pub(crate) async fn read(pool: &DatabaseReadPool) -> io::Result<Self> {
+        pool.read(ReadLength::Short, |connection| {
             let snapshot = connection.unchecked_transaction()?;
             let attached = read_roots_on(&snapshot, None)?;
             let detached = read_detached_roots_on(&snapshot)?;
@@ -49,55 +123,55 @@ pub(crate) async fn sync_claude_project_trust(
                     detached
                         .into_iter()
                         .map(|root| (root.canonical_root, root.place, false)),
-                );
-            // This account home is native. A path in another distribution belongs to its own home.
-            Ok::<_, ProjectReadError>(
-                roots
-                    .filter_map(|(path, place, trust)| {
-                        (!matches!(place, Some(Place::Wsl(_)))).then_some((path, trust))
-                    })
-                    .collect::<Vec<_>>(),
-            )
+                )
+                .map(|(path, place, trust)| {
+                    let guest = sidekicks_workspace::wsl::distribution_place(place.as_ref());
+                    (path, guest.cloned(), trust)
+                })
+                .collect();
+            Ok::<_, ProjectReadError>(Self { roots })
         })
         .await
-        .map_err(io::Error::other)?;
-    if decisions.is_empty() || !tokio::fs::try_exists(home).await? {
-        return Ok(());
+        .map_err(io::Error::other)
     }
-    let real_data = resolve_real_path(data_folder).await?;
-    let expected_home = real_data.join(home.strip_prefix(data_folder).map_err(io::Error::other)?);
-    let account_config = ClaudePersonConfigFiles::resolve_in(
-        environment,
-        ClaudeConfigPlaces {
-            config_folder: home.to_path_buf(),
-            config_file_folder: home.to_path_buf(),
-        },
-    )
-    .await
-    .person_config;
-    let resolved = resolve_real_location(&account_config).await?;
-    let file_name = account_config
-        .file_name()
-        .expect("the config has a file name");
-    if resolved != expected_home.join(file_name) {
-        return Err(io::Error::other(
-            "Claude Code's config links outside its account home",
-        ));
+
+    /// A distribution receives only its own paths, in its own spelling.
+    pub(crate) fn for_place(&self, place: Option<&WslPlace>) -> io::Result<ProjectChange> {
+        let rules = place.map_or(PathRules::NATIVE, |_| PathRules::Posix);
+        let mut decisions = Vec::new();
+        for (path, owner, trust) in &self.roots {
+            if owner.as_ref() != place {
+                continue;
+            }
+            let path = if let Some(shared) = sidekicks_platforms::distribution_of(path) {
+                if place
+                    .is_none_or(|place| !place.distro.as_str().eq_ignore_ascii_case(&shared.distro))
+                {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                PathBuf::from(shared.linux_path)
+            } else {
+                path.clone()
+            };
+            if !path
+                .to_str()
+                .is_some_and(|path| rules.names_complete_location(path))
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            decisions.push((path, *trust));
+        }
+        Ok(ProjectChange::Trust(decisions))
     }
-    edit_project_trust(&account_config, &resolved, &decisions).await
 }
 
 // Compare the projects object under the lock so one attach, move or detach takes one write
 // without replacing a change Claude Code made since the read.
-async fn edit_project_trust(
-    path: &Path,
-    file: &Path,
-    decisions: &[(PathBuf, bool)],
-) -> io::Result<()> {
+async fn edit_project_trust(path: &ConfigFile, decisions: &[(PathBuf, bool)]) -> io::Result<()> {
     let deadline = Instant::now() + ACCOUNT_CONFIG_WAIT;
     let keys = [PROJECTS_MEMBER.to_owned()];
     for _try in 0..CONFIG_EDIT_TRIES {
-        let config = read_json_value(file).await?;
+        let config = read_checked_config(path).await?;
         let held = config.as_ref().and_then(|value| value.get(PROJECTS_MEMBER));
         let mut projects = match held {
             None => Map::new(),
@@ -133,7 +207,6 @@ async fn edit_project_trust(
         let before = observed_entry(held);
         match edit_locked(
             path,
-            file,
             &keys,
             Value::Object(projects),
             Some(&before),
@@ -151,7 +224,7 @@ async fn edit_project_trust(
                     "Claude Code project trust update refused: {reason:?}"
                 )));
             }
-            McpServerWriteOutcome::Unknown => {
+            McpServerWriteOutcome::Unknown { .. } => {
                 return Err(io::Error::other(
                     "Claude Code project trust update did not finish",
                 ));

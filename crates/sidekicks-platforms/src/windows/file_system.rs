@@ -8,7 +8,7 @@ use std::error::Error;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::windows::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle as _};
 use std::path::Path;
 
 use walkdir::WalkDir;
@@ -18,24 +18,28 @@ use windows_sys::Wdk::Storage::FileSystem::{
 };
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+    FALSE, INVALID_HANDLE_VALUE,
 };
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
+    CREATE_NEW, CreateFileW, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_READ,
     FileDispositionInfo, FileDispositionInfoEx, FileRenameInfo, FileRenameInfoEx, MOVE_FILE_FLAGS,
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, SYNCHRONIZE,
-    SetFileInformationByHandle,
+    SetFileInformationByHandle, WRITE_DAC,
 };
 
 use crate::held_folder::FolderRemoval;
 use crate::regular_file_open::{RegularFileOpen, ReplacementMode, check_stays_beneath};
-use crate::regular_write::{finish_regular_write, staging_name, verify_parent};
+use crate::regular_write::{WritePermissions, finish_regular_write, staging_name, verify_parent};
 use crate::windows::error_codes::win32_code;
+use crate::windows::folder_security::FolderSecurity;
+use crate::windows::process_user::UserOnlyDescriptor;
 use crate::windows::real_path::verbatim_path;
-use crate::{AtomicWriteError, HeldFolder, RegularFileChange};
+use crate::{AtomicWriteError, ConditionalWrite, HeldFolder, RegularFileChange};
 
 pub(crate) mod children;
 
@@ -165,16 +169,94 @@ pub(crate) fn hold_parents(root: &Path, relative: &Path, create: bool) -> io::Re
     Ok(held)
 }
 
+enum StageAccess<'a> {
+    Inherit,
+    Private,
+    Preserve(&'a File, FolderSecurity),
+}
+
+impl<'a> StageAccess<'a> {
+    fn select(permissions: WritePermissions<'a>) -> io::Result<Self> {
+        match permissions {
+            WritePermissions::Conditional(ConditionalWrite::Replace(file)) => {
+                Ok(Self::Preserve(file, FolderSecurity::read(file)?))
+            }
+            WritePermissions::Conditional(ConditionalWrite::Create(bits)) if bits & 0o077 == 0 => {
+                Ok(Self::Private)
+            }
+            WritePermissions::Regular(_)
+            | WritePermissions::Conditional(ConditionalWrite::Create(_)) => Ok(Self::Inherit),
+        }
+    }
+
+    // An altered destination cancels publication. An unsafe stage is an error.
+    fn verify(&self, stage: &File) -> io::Result<bool> {
+        match self {
+            Self::Inherit => Ok(true),
+            Self::Private => FolderSecurity::check_private_file(stage).map(|()| true),
+            Self::Preserve(original, expected) => {
+                if !expected.matches_file(stage)? {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                expected.matches_file(original)
+            }
+        }
+    }
+
+    fn create(&self, path: &Path) -> io::Result<File> {
+        let access = DELETE | FILE_GENERIC_READ | FILE_GENERIC_WRITE;
+        if matches!(self, Self::Inherit) {
+            return OpenOptions::new()
+                .write(true)
+                .access_mode(access)
+                .create_new(true)
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_WRITE_THROUGH)
+                .open(path);
+        }
+        // Start private even when restoring a less restrictive ACL. Deny data
+        // access through other handles until the rename or cleanup is complete.
+        let descriptor = UserOnlyDescriptor::new()?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).expect("the size fits"),
+            lpSecurityDescriptor: descriptor.as_raw(),
+            bInheritHandle: FALSE,
+        };
+        let mut wide = verbatim_path(path)?;
+        wide.push(0);
+        // SAFETY: the terminated path, attributes and descriptor live through the call.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                access | WRITE_DAC,
+                0,
+                &raw const attributes,
+                CREATE_NEW,
+                FILE_FLAG_WRITE_THROUGH,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: CreateFileW transferred the new file handle to this caller.
+        Ok(unsafe { File::from_raw_handle(handle) })
+    }
+}
+
 /// Keep the checked parents in place and bind both the final move and cleanup to the
 /// temporary file that received the contents.
 pub(crate) fn write_regular_file(
     root: &Path,
     relative: &Path,
-    mode: ReplacementMode,
+    permissions: WritePermissions<'_>,
     selected: Option<&HeldFolder>,
     write: impl FnOnce(&mut File) -> io::Result<()>,
     check: impl FnOnce() -> io::Result<RegularFileChange>,
+    permit: impl FnOnce(ReplacementMode) -> io::Result<bool>,
 ) -> Result<bool, AtomicWriteError> {
+    let mode = permissions.mode()?;
+    let access = StageAccess::select(permissions)?;
     let parents = hold_parents(root, relative, selected.is_none())?;
     let opened = parents.last().expect("the open includes the root folder");
     let destination = root.join(relative);
@@ -182,16 +264,16 @@ pub(crate) fn write_regular_file(
     verify_parent(selected, parent, opened)?;
     // Keep DELETE access exclusively until the temporary file takes its final name or
     // is disposed of. Neither operation reopens the temporary by name.
-    let mut file = OpenOptions::new()
-        .write(true)
-        .access_mode(DELETE | FILE_GENERIC_READ | FILE_GENERIC_WRITE)
-        .create_new(true)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_WRITE_THROUGH)
-        .open(parent.join(staging_name()?))?;
+    let mut file = access.create(&parent.join(staging_name()?))?;
     let mut original_permissions = None;
     let written = (|| -> io::Result<bool> {
         original_permissions = Some(file.metadata()?.permissions());
+        if let StageAccess::Preserve(_, security) = &access {
+            security.copy_to_stage(&file)?;
+        }
+        if !access.verify(&file)? {
+            return Ok(false);
+        }
         write(&mut file)?;
         let (ReplacementMode::Exact(bits) | ReplacementMode::Create(bits)) = mode;
         if bits & 0o222 == 0 {
@@ -212,6 +294,9 @@ pub(crate) fn write_regular_file(
             || file.metadata()?.permissions().readonly() != readonly
         {
             return Err(io::ErrorKind::InvalidData.into());
+        }
+        if !access.verify(&file)? || !permit(mode)? {
+            return Ok(false);
         }
         let replace = change == RegularFileChange::Replace;
         match rename_open_file(&file, &destination, replace) {

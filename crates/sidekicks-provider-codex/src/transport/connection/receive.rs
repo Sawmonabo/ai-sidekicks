@@ -111,7 +111,7 @@ impl ConnectionShared {
             Some(routed) => {
                 tokio::spawn(self.route_ask(id, routed, params));
             }
-            None => self.route_automatic(id, method),
+            None => self.route_automatic(id, method, &params),
         }
     }
 

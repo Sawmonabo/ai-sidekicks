@@ -5,6 +5,7 @@ use sidekicks_provider::spawned_version::to_binding_version_carriers;
 use tokio::time::Instant;
 
 use super::CodexSessionEstablishment;
+use super::mcp_read::CodexCall;
 use crate::app_server_protocol::{
     AskForApproval, SandboxMode, THREAD_FORK_METHOD, THREAD_NAME_SET_METHOD, ThreadForkParams,
     ThreadSetNameParams,
@@ -13,8 +14,7 @@ use crate::lifecycle::naming::compose_quiet_thread_config;
 use crate::service::home::CodexConversationHome;
 use crate::session::errors::CodexError;
 use crate::session::history::{CodexSoughtMessage, CodexTurnListing, find_codex_turn};
-use crate::session::purge::delete_conversation;
-use crate::session::slots::{CODEX_LET_GO_TIMEOUT, let_go_codex_thread};
+use crate::session::slots::{CODEX_LET_GO_TIMEOUT, request_unsubscribe};
 use crate::thread::view::read_thread;
 
 impl CodexSessionEstablishment {
@@ -35,6 +35,8 @@ impl CodexSessionEstablishment {
             )
             .await?;
         let connection = service.connection()?;
+        let call = CodexCall::new(&service, &source.provider_account_id, &connection)?;
+        let _payer = call.hold()?;
         let version = service
             .version_reading()
             .ok_or_else(|| CodexError::Transport {
@@ -60,6 +62,7 @@ impl CodexSessionEstablishment {
         };
         let config = compose_quiet_thread_config(&connection, &params.working_folder).await?;
         let claim = service.begin_thread_claim();
+        call.check()?;
         let reply = connection
             .request(
                 THREAD_FORK_METHOD,
@@ -92,14 +95,16 @@ impl CodexSessionEstablishment {
             )
             .await?;
         let thread = read_thread(&reply, THREAD_FORK_METHOD)?;
-        if thread.id == source.resume_handle || service.session_of_thread(&thread.id).is_some() {
+        if thread.id == source.resume_handle {
             return Err(CodexError::Transport {
                 detail: "The Codex fork did not start a new conversation.".to_owned(),
                 cause: None,
             });
         }
+        let reservation = service.reserve_dormant(&connection, &thread.id, None)?;
         claim.mark_own(thread.id.clone());
         let prepared = async {
+            call.check()?;
             if let Some(name) = params.name {
                 connection
                     .request(
@@ -111,7 +116,7 @@ impl CodexSessionEstablishment {
                     )
                     .await?;
             }
-            let_go_codex_thread(&service, &thread.id).await;
+            request_unsubscribe(&connection, &thread.id).await?;
             if !service
                 .await_unloaded(&thread.id, Instant::now() + CODEX_LET_GO_TIMEOUT)
                 .await
@@ -121,14 +126,11 @@ impl CodexSessionEstablishment {
                     cause: None,
                 });
             }
-            Ok(())
+            call.check()
         }
         .await;
         if let Err(error) = prepared {
-            if let Err(cleanup) =
-                delete_conversation(&service, service.dependencies().startup_timeout, &thread.id)
-                    .await
-            {
+            if let Err(cleanup) = reservation.delete().await {
                 return Err(CodexError::Transport {
                     detail: format!(
                         "{error}. The unused conversation could not be deleted: {cleanup}"
@@ -138,6 +140,7 @@ impl CodexSessionEstablishment {
             }
             return Err(error);
         }
+        reservation.keep();
         Ok(ProviderSessionHandle {
             provider_session_id: thread.session_id,
             resume_handle: thread.id,

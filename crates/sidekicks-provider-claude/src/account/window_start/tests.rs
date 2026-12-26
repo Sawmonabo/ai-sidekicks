@@ -4,7 +4,9 @@ use std::sync::{Arc, Weak};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::real_path;
-use sidekicks_provider::driver::contract::account::{ProviderWindowTurnLegs, WindowTurnAnswer};
+use sidekicks_provider::driver::contract::account::{
+    ProviderWindowTurnLegs, WindowTurnAnswer, WindowTurnReceipt,
+};
 use sidekicks_provider::driver::test_registry::TestProviderAccounts;
 use sidekicks_provider::driver::{
     CurrentProviderAccount, ProviderAccountFolders, ProviderAccountReader,
@@ -97,11 +99,19 @@ async fn the_smallest_turn_runs_its_one_command_line_on_the_account_s_store_and_
     let folders = ProviderAccountFolders::existing(&configuration, &store)
         .expect("the account's folders are identified");
 
-    let answer = legs
-        .start_window(test_provider_account_id(), folders.clone(), None)
-        .await
-        .expect("the turn answers");
-    let WindowTurnAnswer::Spent(spends) = answer else {
+    let receipt = WindowTurnReceipt::until(
+        tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+        std::time::SystemTime::now,
+    );
+    legs.start_window(
+        test_provider_account_id(),
+        folders.clone(),
+        None,
+        receipt.clone(),
+    )
+    .await
+    .expect("the turn answers");
+    let Some(WindowTurnAnswer::Spent(spends)) = receipt.answer() else {
         panic!("the successful turn meters one request");
     };
     let [spend] = spends.as_slice() else {

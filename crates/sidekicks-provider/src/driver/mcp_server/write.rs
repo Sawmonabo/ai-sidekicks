@@ -91,14 +91,42 @@ pub enum McpServerObservedEntry {
     Present(McpServerEntry),
 }
 
+/// The provider's choice of storage for a binding, independent of the declaration
+/// and the file version. Only a keyed digest survives a pending mutation.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum McpConfigSelection {
+    /// Private storage addressed entirely by the binding.
+    Binding,
+    /// A provider fingerprint of a profile, its directory and any project key.
+    Profile(String),
+    /// A configuration directory the first write can create.
+    Folder {
+        /// Fingerprint of the installation, selected path and containing directory.
+        location: [u8; 32],
+        /// Identity of the configuration directory when already present.
+        directory: Option<sidekicks_platforms::DirectoryIdentity>,
+    },
+}
+
+impl fmt::Debug for McpConfigSelection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("McpConfigSelection")
+    }
+}
+
 /// One observation of a binding in the provider's config, with the version and files a write
 /// after it is checked against.
 #[derive(Clone, Debug, PartialEq)]
 pub struct McpServerObserved {
     /// What the config holds for the binding.
     pub entry: McpServerObservedEntry,
-    /// The version of the user layer of the config, which a write expects; `None` where the
-    /// provider versions no layer.
+    /// Required before a provider edit and on every observation used to settle it.
+    pub selection: Option<McpConfigSelection>,
+    /// What recovery should say if it confirms the edit without a reload result.
+    /// Absent when this provider and scope need no reload.
+    pub unconfirmed_reload: Option<&'static str>,
+    /// The version a write expects for this binding, including a guarded project file's
+    /// revision where the provider versions only user writes. Absent for unversioned writes.
     pub config_version: Option<String>,
     /// The paths of the config's layers as the provider reports them; empty where it reports none.
     pub config_files: Vec<String>,
@@ -141,7 +169,10 @@ pub enum McpServerWriteOutcome {
     /// The provider surely does not hold the write.
     Refused(McpServerWriteRefusal),
     /// The write may or may not have landed, so the binding is observed again to tell.
-    Unknown,
+    Unknown {
+        /// Report a withheld reload only if a new observation confirms publication.
+        reload_failure: Option<String>,
+    },
 }
 
 /// A write failure's words, with their source so the service never presents its own diagnostic

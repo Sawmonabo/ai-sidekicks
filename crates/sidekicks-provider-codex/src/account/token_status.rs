@@ -5,12 +5,14 @@
 
 use secrecy::SecretString;
 use sidekicks_contracts::provider::account::record::ProviderAuthMode;
-use sidekicks_provider::account::read_folder::run_in_read_folder;
+use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::contract::error::DriverError;
 
 use crate::account::CodexAccountLegs;
 use crate::account::api_key::log_in_with_api_key;
 use crate::account::sign_in::read_signed_in_mode;
+use crate::service::home::CodexHomeKind;
+use crate::service::process::LaunchFolders;
 
 /// The data folder's folder of the status reads' own folders, one per read.
 const CODEX_TOKEN_STATUS_FOLDER: [&str; 2] = ["codex", "token-status"];
@@ -26,26 +28,30 @@ pub(super) async fn read_codex_token_status(
     token: &SecretString,
 ) -> Result<Option<ProviderAuthMode>, DriverError> {
     let guest = legs.registry.preferred_guest(None).await?;
-    run_in_read_folder(
+    let folder = ReadFolder::create(
         &legs.dependencies.data_folder,
-        guest.as_deref(),
+        guest
+            .as_deref()
+            .map(|home| (home, &legs.dependencies.spawner)),
         &CODEX_TOKEN_STATUS_FOLDER,
-        async |folder| {
-            let held = legs
-                .registry
-                .hold_token_status_service(folder, guest.as_ref())
-                .await?;
-            let read = async {
-                let connection = held.service().connection()?;
-                log_in_with_api_key(&connection, token.clone()).await?;
-                read_signed_in_mode(&connection).await
-            }
-            .await;
-            held.release().await;
-            Ok(read?.map(|(mode, _identity)| mode))
-        },
     )
-    .await
+    .await?;
+    let folders = LaunchFolders::Read(folder.selection());
+    let held = legs
+        .registry
+        .hold_read_service(folder, guest.as_ref(), CodexHomeKind::TokenStatusRead)
+        .await?;
+    let selected = &held;
+    let read = selected
+        .access(|service| async move {
+            let connection = service.connection()?;
+            log_in_with_api_key(&connection, &folders, token.clone()).await?;
+            selected.verify().await?;
+            read_signed_in_mode(&connection).await
+        })
+        .await;
+    held.release().await?;
+    Ok(read?.map(|(mode, _identity)| mode))
 }
 
 #[cfg(test)]

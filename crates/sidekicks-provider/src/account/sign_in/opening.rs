@@ -58,11 +58,16 @@ impl ProviderSignInBroker {
             accounts: Arc::clone(&services.accounts_in_flight),
             id: attempt_id.clone(),
         };
-        lock(&place.attempts).waiting.push(WaitingAttempt {
-            id: attempt_id.clone(),
-            account,
-            browser: arm == ProviderSignInArm::Browser,
-        });
+        {
+            let mut live = lock(&place.attempts);
+            let browser = arm == ProviderSignInArm::Browser;
+            live.check_available(account.as_ref(), browser)?;
+            live.waiting.push(WaitingAttempt {
+                id: attempt_id.clone(),
+                account,
+                browser,
+            });
+        }
         let (answer, answered) = oneshot::channel();
         let mut opening = Opening {
             answer,
@@ -85,8 +90,9 @@ impl ProviderSignInBroker {
             };
             let reserved = services.reserve(starting, &mut opening).await;
             drop(place);
-            if let Some(reservation) = reserved {
-                reservation.run_attempt(legs, arm, opening).await;
+            match reserved {
+                Ok(reservation) => reservation.run_attempt(legs, arm, opening).await,
+                Err(error) => opening.fail(error),
             }
         });
         Ok(async move {
@@ -165,7 +171,7 @@ impl Opening {
         }
     }
 
-    /// Return a startup failure after releasing the account.
+    /// Return a startup failure even when a possible writer still holds the home.
     pub(super) fn fail(self, error: ProviderSignInError) {
         let _unheard = self.answer.send(Err(error));
     }

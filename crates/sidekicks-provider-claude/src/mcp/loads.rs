@@ -16,6 +16,7 @@ use sidekicks_contracts::plugin::PluginToken;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_ipc::redaction::sanitize_failure_chain;
+use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::read::{
     McpFailedAccount, McpProbeReading, McpProbeScope,
@@ -30,10 +31,13 @@ use sidekicks_std::mutex_lock::lock;
 use crate::DESCRIPTOR;
 use crate::lifecycle::ClaudeDriver;
 use crate::mcp::config::{
-    ClaudeMcpConfigReading, ClaudeMcpServer, ClaudeRootRead, DISABLED_MCPJSON_SERVERS_KEY,
+    ClaudeMcpConfigReading, ClaudeMcpServer, ClaudePersonConfigFiles, ClaudeRootRead,
+    DISABLED_MCPJSON_SERVERS_KEY,
 };
 use crate::mcp::connectors::is_connector_row;
-use crate::mcp::machine_probe::{ClaudeMcpProbeProcessRequest, loaded_statuses};
+use crate::mcp::machine_probe::{
+    ClaudeMcpProbeHome, ClaudeMcpProbeProcessRequest, loaded_statuses,
+};
 use crate::mcp::organization::is_organization_row;
 use crate::mcp::precedence::ClaudeMcpAccountServers;
 use crate::session::rules::compose_claude_tool_server_name;
@@ -421,8 +425,10 @@ pub(super) async fn refresh_loads(
                     .record(load, guest.map(|guest| guest.place.clone()));
             }
             Err(error) => {
-                tracing::warn!(error = %sanitize_failure_chain(&error, FAILURE_TEXT_MAX_CODE_POINTS),
-                    "Claude Code could not report the servers in a folder");
+                tracing::warn!(
+                    error = %sanitize_failure_chain(&error, FAILURE_TEXT_MAX_CODE_POINTS),
+                    "Claude Code could not report the servers in a folder"
+                );
                 if let Some(root) = root
                     && root.read == ClaudeRootRead::Whole
                 {
@@ -451,8 +457,10 @@ pub(super) async fn refresh_loads(
         match read_account_load(driver, file, account_id).await {
             Ok(load) => loads.record(load, None),
             Err(error) => {
-                tracing::warn!(error = %sanitize_failure_chain(&error, FAILURE_TEXT_MAX_CODE_POINTS),
-                    "Claude Code could not report an account's load of the person's servers");
+                tracing::warn!(
+                    error = %sanitize_failure_chain(&error, FAILURE_TEXT_MAX_CODE_POINTS),
+                    "Claude Code could not report an account's load of the person's servers"
+                );
                 failures.push(McpFailedAccount {
                     provider_account_id: account_id.clone(),
                 });
@@ -468,7 +476,10 @@ async fn read_account_load(
     file: &Path,
     account: &ProviderAccountId,
 ) -> Result<ClaudeMcpLoad, DriverError> {
-    let environment = driver.sources.account_environment(account).await?;
+    let folders = driver.sources.account_folders(account).await?;
+    let environment = driver
+        .sources
+        .account_process_environment(&folders, &[], &[])?;
     let mut arguments = compose_claude_control_only_arguments(None);
     arguments.extend([
         CLAUDE_MCP_CONFIG_FLAG.to_owned(),
@@ -476,14 +487,13 @@ async fn read_account_load(
     ]);
     let request = ClaudeMcpProbeProcessRequest {
         guest: None,
-        working_folder: Some(crate::session::account_servers::account_read_folder(
-            &environment,
-        )?),
+        working_folder: crate::session::account_servers::account_read_folder(&environment)?,
         environment,
         arguments,
-        provider_account_id: Some(account.clone()),
+        home: ClaudeMcpProbeHome::Account(account.clone(), Box::new(folders.clone())),
     };
     let (load, _) = run_probe(driver, request, None, &McpProbeScope::EveryBinding).await?;
+    folders.verify().await.map_err(crate::lifecycle::internal)?;
     Ok(load)
 }
 
@@ -494,15 +504,13 @@ async fn read_folder(
     guest: Option<&Arc<GuestHome>>,
 ) -> Result<(ClaudeMcpLoad, Vec<McpProbeReading>), DriverError> {
     let sources = &driver.sources;
-    let data = guest.map_or_else(
-        || sources.data_folder.clone(),
-        |guest| guest.host_path(&guest.data),
-    );
-    let empty = tempfile::Builder::new()
-        .prefix("mcp-read-")
-        .tempdir_in(data)
-        .map_err(|error| DriverError::Internal(Box::new(error)))?;
-    let credentials = sidekicks_platforms::wsl::process_path(empty.path());
+    let guest_home = guest.map(Arc::as_ref);
+    let empty = ReadFolder::create(
+        &sources.data_folder,
+        guest_home.map(|home| (home, &sources.spawner)),
+        &[DESCRIPTOR.id, "mcp-reads"],
+    )
+    .await?;
     let environment = match guest {
         Some(guest) => compose_claude_person_config_environment(
             SessionEnvironment {
@@ -512,19 +520,29 @@ async fn read_folder(
                 reserved_names: &sources.reserved_names,
                 rules: sidekicks_platforms::PathRules::Posix,
             },
-            std::path::Path::new(&credentials),
+            empty.path(),
         )
         .map_err(|error| DriverError::Internal(Box::new(error)))?,
         None => sources.person_config_environment(empty.path())?,
     };
+    ClaudePersonConfigFiles::for_process(sources, guest_home, Some(&environment))
+        .await
+        .map_err(crate::lifecycle::internal)?;
     let request = ClaudeMcpProbeProcessRequest {
         guest: guest.cloned(),
         environment,
         arguments: compose_claude_control_only_arguments(None),
-        working_folder: root.as_ref().map(|root| root.path.as_str().into()),
-        provider_account_id: None,
+        working_folder: root
+            .as_ref()
+            .map_or_else(|| empty.path().to_owned(), |root| root.path.as_str().into()),
+        home: ClaudeMcpProbeHome::Personal(empty.selection()),
     };
-    run_probe(driver, request, root, scope).await
+    empty.verify().await?;
+    let read = run_probe(driver, request, root, scope).await;
+    let verified = empty.verify().await;
+    empty.remove().await;
+    verified?;
+    read
 }
 
 async fn run_probe(
@@ -539,7 +557,7 @@ async fn run_probe(
     request
         .environment
         .push((CONNECTORS_SWITCH_VARIABLE.to_owned(), "false".to_owned()));
-    let account = request.provider_account_id.clone();
+    let account = request.home.account();
     let mut probe = driver.starts.start_mcp_probe(request).await?;
     let mut report = read_load(&*probe.channel, root, scope, account).await;
     probe.channel.close().await;

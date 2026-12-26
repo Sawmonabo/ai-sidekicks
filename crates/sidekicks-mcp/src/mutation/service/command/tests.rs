@@ -152,6 +152,7 @@ async fn begin_pending(fixture: &Fixture, key: &ClientUuid, request: &Value) {
         operation: McpCommand::SignIn.method().to_owned(),
         binding: McpBindingKey::of(&docs()),
         request_digest,
+        selection_digest: None,
         before_digest: None,
         after_digest: None,
         wanted_enabled: None,

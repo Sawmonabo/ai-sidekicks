@@ -17,12 +17,15 @@ use sidekicks_provider::driver::session_control::{
 };
 use sidekicks_provider::run::posture::CredentialDenyPath;
 
+use crate::account::ClaudeSessionAccount;
 use crate::delivery::commands::ClaudeCommandChannel;
 use crate::spawn::settings::ClaudeSessionAdvisor;
 
 /// The legs a session's process is started with.
 #[derive(Clone)]
 pub(crate) struct ClaudeSpawnBoundLegs {
+    /// Original host registration of the account supplying this process's sign-in.
+    pub(crate) payer: ClaudeSessionAccount,
     /// The distribution where this process and its files live.
     pub(crate) guest: Option<std::sync::Arc<sidekicks_provider::wsl::GuestHome>>,
     /// The latest revision accepted by the running process, inherited by its copies and forks.

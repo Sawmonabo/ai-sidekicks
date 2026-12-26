@@ -7,28 +7,32 @@
 //! its value.
 
 use std::error::Error;
-use std::fs;
+use std::fmt;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use serde::Deserializer;
+use serde::de::{MapAccess, Visitor};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::McpServerName;
-use sidekicks_platforms::{LeftoverSweep, create_file_atomically, flush_folder};
+use sidekicks_platforms::ConditionalWrite;
 use sidekicks_provider::driver::mcp_server::write::{
     McpServerEntry, McpServerObservedEntry, McpServerWriteOutcome, McpServerWriteRefusal,
     McpWriteFailureWords,
 };
-use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::file::atomic_write::{AtomicWriteError, write_and_flush_while};
-use sidekicks_std::file::real_location::resolve_real_location;
+use sidekicks_std::file::bounded_read::FileSnapshot;
+use tokio_util::sync::CancellationToken;
 
 use super::lock::{ClaudeConfigLock, ClaudeConfigLockError, log_unremoved};
 use super::observe::observed_entry;
 use super::{
-    DISABLED_MCP_SERVERS_MEMBER, MCP_SERVERS_MEMBER, PROJECTS_MEMBER, read_json_value, value_at,
+    ConfigFile, DISABLED_MCP_SERVERS_MEMBER, MCP_SERVERS_MEMBER, PROJECTS_MEMBER,
+    read_checked_config, value_at,
 };
+use crate::session::process::CLAUDE_OUTPUT_LINE_MAX_BYTES;
 
 /// The mode the person's config is made with where it is not there yet, as Claude Code makes it:
 /// read and written by its owner alone.
@@ -38,8 +42,7 @@ const PERSON_CONFIG_MODE: u32 = 0o600;
 /// it: a file kept with the repository, which everyone may read.
 const SERVERS_FILE_MODE: u32 = 0o644;
 
-/// The longest the edit of the person's config runs from its stat to its rename: the least age
-/// past which Claude Code's lock library reads a lock as stale, since the lock is never refreshed.
+/// Limit the time from acquiring the lock through publication, well before stale takeover.
 const LOCK_HOLD_MAX: Duration = Duration::from_secs(2);
 
 /// The longest a change to an account's project settings waits for Claude Code's lock.
@@ -49,29 +52,35 @@ pub(super) const ACCOUNT_CONFIG_WAIT: Duration = Duration::from_secs(5);
 pub(super) const CONFIG_EDIT_TRIES: usize = 5;
 
 /// The config file an edit goes to.
-#[derive(Clone, Debug)]
 pub(super) enum ClaudeEditTarget {
     /// The person's own config, its `user` servers at `mcpServers` and a project's `local` ones
     /// under `projects.<project_key>.mcpServers`; edited under Claude Code's lock.
     PersonConfig {
         /// The config's path as Claude Code names it, before any link is followed.
-        path: PathBuf,
-        /// The project's key, its root, for a `local` server; `None` for a `user` one.
-        project_key: Option<String>,
+        path: ConfigFile,
     },
     /// A project's `.mcp.json`, its servers at `mcpServers`; edited with no lock, as Claude Code
     /// edits it.
     ProjectServersFile {
         /// The file's path, before any link is followed.
-        path: PathBuf,
+        path: ConfigFile,
     },
+}
+
+impl ClaudeEditTarget {
+    /// The same selection supplies the entry key and guards the edit.
+    pub(super) fn file(&self) -> &ConfigFile {
+        match self {
+            Self::PersonConfig { path } | Self::ProjectServersFile { path } => path,
+        }
+    }
 }
 
 /// How one try of an edit ended.
 enum EditTry {
     /// The edit's outcome.
     Ended(McpServerWriteOutcome),
-    /// The file's size or modification time moved before the rename, so nothing was written.
+    /// The selected file changed before publication, so nothing was written.
     FileChanged,
 }
 
@@ -109,18 +118,16 @@ pub(crate) enum ClaudeSwitchChange<'a> {
 /// Changes the project's switches under Claude Code's config lock. Retries a concurrent
 /// edit against the new project entry so unrelated switches and other settings survive.
 pub(crate) async fn edit_claude_project_switch_offs(
-    path: &Path,
-    project_key: &str,
+    path: &ConfigFile,
     change: ClaudeSwitchChange<'_>,
 ) -> McpServerWriteOutcome {
+    let Some(project_key) = path.project_key() else {
+        return McpServerWriteOutcome::Refused(McpServerWriteRefusal::ConfigFileChanged);
+    };
     let deadline = tokio::time::Instant::now() + ACCOUNT_CONFIG_WAIT;
     let keys = [PROJECTS_MEMBER.to_owned(), project_key.to_owned()];
-    let target = ClaudeEditTarget::PersonConfig {
-        path: path.to_path_buf(),
-        project_key: Some(project_key.to_owned()),
-    };
     for _try in 0..CONFIG_EDIT_TRIES {
-        let config = match read_json_value(path).await {
+        let config = match read_checked_config(path).await {
             Ok(config) => config,
             Err(failure) => {
                 return refused_by_daemon("Claude Code's config could not be read", &failure);
@@ -169,15 +176,8 @@ pub(crate) async fn edit_claude_project_switch_offs(
         }
         project.insert(DISABLED_MCP_SERVERS_MEMBER.to_owned(), Value::from(edited));
         let before = observed_entry(held);
-        let outcome = edit_at(
-            target.clone(),
-            &keys,
-            Value::Object(project),
-            Some(&before),
-            deadline,
-            || (),
-        )
-        .await;
+        let edited = Value::Object(project);
+        let outcome = edit_locked(path, &keys, edited, Some(&before), deadline, || ()).await;
         if !matches!(
             outcome,
             McpServerWriteOutcome::Refused(
@@ -203,10 +203,7 @@ async fn edit_entry<RenameDue>(
 where
     RenameDue: FnOnce() + Clone + Send + 'static,
 {
-    let project_key = match &target {
-        ClaudeEditTarget::PersonConfig { project_key, .. } => project_key.as_deref(),
-        ClaudeEditTarget::ProjectServersFile { .. } => None,
-    };
+    let project_key = target.file().project_key();
     let mut keys: Vec<String> = project_key
         .map_or_default(|project_key| vec![PROJECTS_MEMBER.to_owned(), project_key.to_owned()]);
     keys.extend([
@@ -231,29 +228,18 @@ async fn edit_at<RenameDue>(
 where
     RenameDue: FnOnce() + Clone + Send + 'static,
 {
-    let path = match &target {
-        ClaudeEditTarget::PersonConfig { path, .. }
-        | ClaudeEditTarget::ProjectServersFile { path } => path,
-    };
-    // Claude Code writes through a link to its config, so the edit goes to the link's target.
-    let file = match resolve_real_location(path).await {
-        Ok(file) => file,
-        Err(failure) => {
-            return refused_by_daemon("Claude Code's config could not be found", &failure);
-        }
-    };
     match target {
-        ClaudeEditTarget::PersonConfig { path, .. } => {
-            edit_locked(&path, &file, keys, edited, before, deadline, on_rename_due).await
+        ClaudeEditTarget::PersonConfig { path } => {
+            edit_locked(&path, keys, edited, before, deadline, on_rename_due).await
         }
-        ClaudeEditTarget::ProjectServersFile { .. } => {
+        ClaudeEditTarget::ProjectServersFile { path } => {
             for _try in 0..CONFIG_EDIT_TRIES {
                 if let EditTry::Ended(outcome) = edit_once(
-                    &file,
+                    &path,
                     keys,
                     edited.clone(),
                     before,
-                    SERVERS_FILE_MODE,
+                    deadline,
                     None,
                     on_rename_due.clone(),
                 )
@@ -267,18 +253,20 @@ where
     }
 }
 
-/// Edits the resolved `file` under Claude Code's lock for `path`, comparing the object at
+/// Edit the selected `file` under Claude Code's lock, comparing the object at
 /// `keys` with `before` where given. Answers as [`edit_claude_mcp_entry`] does.
 pub(super) async fn edit_locked(
-    path: &Path,
-    file: &Path,
+    file: &ConfigFile,
     keys: &[String],
     edited: Value,
     before: Option<&McpServerObservedEntry>,
     deadline: tokio::time::Instant,
     on_rename_due: impl FnOnce() + Send + 'static,
 ) -> McpServerWriteOutcome {
-    let lock = match ClaudeConfigLock::take(path, deadline).await {
+    if tokio::time::Instant::now() >= deadline {
+        return McpServerWriteOutcome::Refused(McpServerWriteRefusal::ConfigFileBusy);
+    }
+    let lock = match ClaudeConfigLock::take(file, deadline).await {
         Ok(lock) => lock,
         Err(ClaudeConfigLockError::Held) => {
             return McpServerWriteOutcome::Refused(McpServerWriteRefusal::ConfigFileBusy);
@@ -292,7 +280,7 @@ pub(super) async fn edit_locked(
         keys,
         edited,
         before,
-        PERSON_CONFIG_MODE,
+        deadline,
         Some(lock),
         on_rename_due,
     )
@@ -305,31 +293,31 @@ pub(super) async fn edit_locked(
     }
 }
 
-// One try on a blocking thread: the file read, the entry compared and the edit renamed in place,
-// or the file made with `new_file_mode` where it is not there. The thread owns `lock`, where one
-// is held, and releases it once the try ends, so a caller dropped meanwhile never frees the lock
-// ahead of the rename.
+// Dropping the caller withdraws an unissued edit. The blocking thread keeps the file
+// selection and lock through publication even if its caller has already gone.
 async fn edit_once<RenameDue>(
-    file: &Path,
+    file: &ConfigFile,
     keys: &[String],
     edited: Value,
     before: Option<&McpServerObservedEntry>,
-    new_file_mode: u32,
+    deadline: tokio::time::Instant,
     lock: Option<ClaudeConfigLock>,
     on_rename_due: RenameDue,
 ) -> EditTry
 where
     RenameDue: FnOnce() + Send + 'static,
 {
-    let (file, keys, before) = (file.to_path_buf(), keys.to_vec(), before.cloned());
+    let (file, keys, before) = (file.clone(), keys.to_vec(), before.cloned());
+    let cancelled = CancellationToken::new();
+    let _withdraw = cancelled.clone().drop_guard();
     match tokio::task::spawn_blocking(move || {
         let tried = edit_file(
             &file,
             &keys,
             edited,
             before.as_ref(),
-            new_file_mode,
-            lock.as_ref().map(|_held| LOCK_HOLD_MAX),
+            || tokio::time::Instant::now() < deadline && !cancelled.is_cancelled(),
+            lock.as_ref(),
             on_rename_due,
         );
         // The write stands whether or not the lock's folder goes.
@@ -347,36 +335,42 @@ where
                 error = &failure as &(dyn Error + 'static),
                 "the edit of Claude Code's config ended before it finished"
             );
-            EditTry::Ended(McpServerWriteOutcome::Unknown)
+            EditTry::Ended(McpServerWriteOutcome::Unknown {
+                reload_failure: None,
+            })
         }
     }
 }
 
-// One try on the calling thread. The hold runs from the stat to the rename, or to the making of
-// a file not there, and is bounded by `hold_max` where given, checked before the rename and never
-// after it.
+// The file and the lock must still be the same when this thread runs and before publication.
 fn edit_file(
-    file: &Path,
+    target: &ConfigFile,
     keys: &[String],
     edited: Value,
     before: Option<&McpServerObservedEntry>,
-    new_file_mode: u32,
-    hold_max: Option<Duration>,
+    is_active: impl Fn() -> bool,
+    lock: Option<&ClaudeConfigLock>,
     on_rename_due: impl FnOnce(),
 ) -> EditTry {
-    let hold_started = Instant::now();
-    let is_hold_past_bound = || hold_max.is_some_and(|hold_max| hold_started.elapsed() > hold_max);
-    let read = fs::metadata(file).and_then(|stat| {
-        let modified = stat.modified()?;
-        Ok((stat.len(), modified, fs::read(file)?))
+    let file = &target.file;
+    let still_held = || lock.is_none_or(|lock| lock.held_within(LOCK_HOLD_MAX)) && is_active();
+    let busy = || {
+        EditTry::Ended(McpServerWriteOutcome::Refused(
+            McpServerWriteRefusal::ConfigFileBusy,
+        ))
+    };
+    if !still_held() {
+        return busy();
+    }
+    let read = target.verify_now().and_then(|()| {
+        FileSnapshot::read_isolated(&target.parent, file, CLAUDE_OUTPUT_LINE_MAX_BYTES)
     });
-    // The size and modification time of the file read, and its bytes; `None` where no file is
-    // there yet.
-    let (held_stat, bytes) = match read {
-        Ok((held_length, held_modified, bytes)) => {
-            (Some((held_length, held_modified)), Some(bytes))
+    let original = match read {
+        Ok(read) => read,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return EditTry::FileChanged,
+        Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
+            return config_file_invalid("Claude Code's config exceeds its supported size");
         }
-        Err(gone) if gone.kind() == io::ErrorKind::NotFound => (None, None),
         Err(failure) => {
             return EditTry::Ended(refused_by_daemon(
                 "Claude Code's config could not be read",
@@ -384,81 +378,90 @@ fn edit_file(
             ));
         }
     };
-    let parsed = bytes.map(|bytes| serde_json::from_str::<Value>(&decode_inbound_json(&bytes)));
-    let mut config = match parsed {
-        None => Value::Object(Map::new()),
-        Some(Ok(config)) if config.is_object() => config,
-        Some(Ok(_)) => return config_file_invalid("Claude Code's config is not a JSON object"),
-        Some(Err(failure)) => {
-            return config_file_invalid(&format!(
-                "Claude Code's config is not valid JSON: {failure}"
-            ));
-        }
+    let bytes = original
+        .as_ref()
+        .map_or(b"{}".as_slice(), |held| held.bytes.as_slice());
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return config_file_invalid("Claude Code's config is not UTF-8");
+    };
+    let json = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let Ok(config @ Value::Object(_)) = serde_json::from_str::<Value>(json) else {
+        return config_file_invalid("Claude Code's config is not a valid JSON object");
     };
     let held = value_at(&config, keys);
+    if held.is_some_and(|entry| !entry.is_object()) {
+        return config_file_invalid("Claude Code's config entry is not an object");
+    }
     if before.is_some_and(|before| observed_entry(held) != *before) {
         return EditTry::Ended(McpServerWriteOutcome::Refused(
             McpServerWriteRefusal::EntryChanged,
         ));
     }
-    if held == Some(&edited) {
-        return EditTry::Ended(McpServerWriteOutcome::Applied {
-            reload_failure: None,
-        });
-    }
-    let (member, containers) = keys
-        .split_last()
-        .expect("an edited value's place ends with its own member's name");
-    let Some(container) = containers_object(&mut config, containers) else {
-        return config_file_invalid(
-            "a member on the way to the edited value in Claude Code's config is not a JSON object",
-        );
-    };
-    container.insert(member.clone(), edited);
-    // Two-space indentation and no closing newline, as Claude Code writes its config.
-    let rendered = match serde_json::to_string_pretty(&config) {
-        Ok(rendered) => rendered,
-        Err(failure) => {
-            return EditTry::Ended(refused_by_daemon(
-                "Claude Code's config could not be written",
-                &failure,
-            ));
-        }
-    };
-    let Some((held_length, held_modified)) = held_stat else {
-        on_rename_due();
-        if is_hold_past_bound() {
-            return EditTry::Ended(McpServerWriteOutcome::Refused(
-                McpServerWriteRefusal::ConfigFileBusy,
-            ));
-        }
-        return create_config_file(file, rendered.as_bytes(), new_file_mode);
-    };
-    let mut is_past_bound = false;
-    let written = write_and_flush_while(file, rendered.as_bytes(), || {
-        on_rename_due();
-        if is_hold_past_bound() {
-            is_past_bound = true;
+    let is_current = || -> io::Result<bool> {
+        if let Some(held) = &original
+            && !held.matches_isolated(&target.parent, file)?
+        {
             return Ok(false);
         }
-        match fs::metadata(file) {
-            Ok(stat) => Ok(stat.len() == held_length && stat.modified()? == held_modified),
-            Err(gone) if gone.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(failure) => Err(failure),
-        }
-    });
+        target.verify_now()?;
+        Ok(true)
+    };
+    if held == Some(&edited) {
+        return match is_current() {
+            Ok(true) if still_held() => EditTry::Ended(McpServerWriteOutcome::Applied {
+                reload_failure: None,
+            }),
+            Ok(true) => busy(),
+            Ok(false) => EditTry::FileChanged,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => EditTry::FileChanged,
+            Err(error) => EditTry::Ended(refused_by_daemon("Claude Code's config changed", &error)),
+        };
+    }
+    let Some(rendered) = render_edit(text, json, &config, keys, edited) else {
+        return config_file_invalid("Claude Code's config contains an invalid object");
+    };
+    if rendered.len() > CLAUDE_OUTPUT_LINE_MAX_BYTES {
+        return config_file_invalid("Claude Code's config would exceed its supported size");
+    }
+    let publication = match &original {
+        Some(held) => ConditionalWrite::Replace(held.file()),
+        None if lock.is_some() => ConditionalWrite::Create(PERSON_CONFIG_MODE),
+        None => ConditionalWrite::Create(SERVERS_FILE_MODE),
+    };
+    let mut is_past_bound = false;
+    let written = write_and_flush_while(
+        file,
+        rendered.as_bytes(),
+        &target.parent,
+        publication,
+        || {
+            on_rename_due();
+            is_current()
+        },
+        || {
+            is_past_bound = !still_held();
+            !is_past_bound
+        },
+    );
     EditTry::Ended(match written {
-        Ok(true) => McpServerWriteOutcome::Applied {
+        Ok(Some(_)) if target.verify_project_now().is_err() => McpServerWriteOutcome::Unknown {
             reload_failure: None,
         },
-        Ok(false) if is_past_bound => {
-            McpServerWriteOutcome::Refused(McpServerWriteRefusal::ConfigFileBusy)
-        }
-        Ok(false) => return EditTry::FileChanged,
-        // The file may hold the edit, or holds it with its folder not yet flushed, so it is
-        // observed again.
+        Ok(Some(_)) => McpServerWriteOutcome::Applied {
+            reload_failure: None,
+        },
+        Ok(None) if is_past_bound => return busy(),
+        Ok(None) => return EditTry::FileChanged,
         Err(AtomicWriteError::FlushFolder { .. } | AtomicWriteError::Interrupted { .. }) => {
-            McpServerWriteOutcome::Unknown
+            McpServerWriteOutcome::Unknown {
+                reload_failure: None,
+            }
+        }
+        Err(AtomicWriteError::Write { failure, .. })
+            if failure.original().kind() == io::ErrorKind::NotFound
+                && failure.cleanup_failures().is_empty() =>
+        {
+            return EditTry::FileChanged;
         }
         Err(failure @ AtomicWriteError::Write { .. }) => {
             refused_by_daemon("Claude Code's config could not be written", &failure)
@@ -466,52 +469,115 @@ fn edit_file(
     })
 }
 
-// Makes `file`, not there when it was read, holding `contents` with `mode`, then flushes its
-// folder; a file another writer made meanwhile is left as it is.
-fn create_config_file(file: &Path, contents: &[u8], mode: u32) -> EditTry {
-    match create_file_atomically(file, contents, mode, LeftoverSweep::Unswept) {
-        Ok(()) => {}
-        Err(made) if made.failure.kind() == io::ErrorKind::AlreadyExists => {
-            return EditTry::FileChanged;
-        }
-        Err(failure) => {
-            return EditTry::Ended(refused_by_daemon(
-                "Claude Code's config could not be written",
-                &failure,
-            ));
-        }
+// Follow the selected path in the exact file that passed the comparison. Only missing
+// members are new JSON. Preserve the BOM and all text around the edited object.
+fn render_edit(
+    text: &str,
+    json: &str,
+    mut held: &Value,
+    keys: &[String],
+    mut edited: Value,
+) -> Option<String> {
+    let mut object = serde_json::from_str::<&RawValue>(json).ok()?.get();
+    for (index, key) in keys.iter().enumerate() {
+        let before = held.as_object()?;
+        let members = raw_members(object, before)?;
+        let Some((_, value)) = members.into_iter().find(|(name, _)| name == key) else {
+            for child in keys[index + 1..].iter().rev() {
+                edited = Value::Object(Map::from_iter([(child.clone(), edited)]));
+            }
+            let offset = object.as_ptr().addr() - text.as_ptr().addr() + object.len() - 1;
+            let comma = if before.is_empty() { "" } else { "," };
+            let key = serde_json::to_string(key).ok()?;
+            let mut result = text.to_owned();
+            result.insert_str(offset, &format!("{comma}{key}:{edited}"));
+            return Some(result);
+        };
+        object = value.get();
+        held = before.get(key)?;
     }
-    let folder = file
-        .parent()
-        .expect("a path ending in a file name has the folder before it");
-    EditTry::Ended(match flush_folder(folder) {
-        Ok(()) => McpServerWriteOutcome::Applied {
-            reload_failure: None,
-        },
-        // The file holds the edit with its folder not yet flushed, so it is observed again.
-        Err(failure) => {
-            tracing::warn!(
-                error = &failure as &(dyn Error + 'static),
-                "the folder of Claude Code's new config could not be flushed"
-            );
-            McpServerWriteOutcome::Unknown
-        }
-    })
+    let start = object.as_ptr().addr() - text.as_ptr().addr();
+    let mut result = String::with_capacity(text.len());
+    result.push_str(&text[..start]);
+    render_change(&mut result, object, held, &edited)?;
+    result.push_str(&text[start + object.len()..]);
+    Some(result)
 }
 
-// The object at `keys` in `config`, each missing member on the way made an empty object; `None`
-// where a member on the way is something other than an object.
-fn containers_object<'config>(
-    config: &'config mut Value,
-    keys: &[String],
-) -> Option<&'config mut Map<String, Value>> {
-    keys.iter()
-        .try_fold(config.as_object_mut()?, |object, key| {
-            object
-                .entry(key.clone())
-                .or_insert_with(|| Value::Object(Map::new()))
-                .as_object_mut()
-        })
+// A switch edits one list and a trust refresh may edit several projects. Copy unchanged
+// values verbatim, including integers that would round on a round trip through Value.
+fn render_change(result: &mut String, raw: &str, held: &Value, edited: &Value) -> Option<()> {
+    if held == edited {
+        result.push_str(raw);
+        return Some(());
+    }
+    let (Some(before), Some(after)) = (held.as_object(), edited.as_object()) else {
+        result.push_str(&serde_json::to_string(edited).ok()?);
+        return Some(());
+    };
+    result.push('{');
+    let mut cursor = 1;
+    let mut has_member = false;
+    for (name, value) in raw_members(raw, before)? {
+        let value = value.get();
+        let start = value.as_ptr().addr() - raw.as_ptr().addr();
+        // The original separator, escaped key, colon and whitespace precede each value.
+        let prefix = &raw[cursor..start];
+        cursor = start + value.len();
+        let Some(updated) = after.get(&name) else {
+            continue;
+        };
+        // Removing the first members leaves a comma before the first survivor.
+        if !has_member && let Some(first) = prefix.trim_start().strip_prefix(',') {
+            result.push_str(first);
+        } else {
+            result.push_str(prefix);
+        }
+        render_change(result, value, before.get(&name)?, updated)?;
+        has_member = true;
+    }
+    for (name, value) in after {
+        if !before.contains_key(name) {
+            if has_member {
+                result.push(',');
+            }
+            result.push_str(&serde_json::to_string(name).ok()?);
+            result.push(':');
+            result.push_str(&serde_json::to_string(value).ok()?);
+            has_member = true;
+        }
+    }
+    result.push_str(&raw[cursor..]);
+    Some(())
+}
+
+// Keep source order and reject ambiguous edits where a repeated key collapsed in Value.
+fn raw_members<'a>(
+    raw: &'a str,
+    object: &Map<String, Value>,
+) -> Option<Vec<(String, &'a RawValue)>> {
+    struct Members;
+
+    impl<'de> Visitor<'de> for Members {
+        type Value = Vec<(String, &'de RawValue)>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut members = Vec::new();
+            while let Some(entry) = map.next_entry()? {
+                members.push(entry);
+            }
+            Ok(members)
+        }
+    }
+
+    let members = serde_json::Deserializer::from_str(raw)
+        .deserialize_map(Members)
+        .ok()?;
+    (members.len() == object.len()).then_some(members)
 }
 
 // A refusal of a config the edit cannot write into, in the daemon's `words`.
@@ -549,7 +615,7 @@ mod tests {
     use tokio::sync::Notify;
     use tokio::time::Instant;
 
-    use super::{ClaudeConfigLock, ClaudeEditTarget, edit_entry};
+    use super::{ClaudeConfigLock, ClaudeEditTarget, ConfigFile, edit_entry};
 
     // One row of the guarded edit: how the file stands and what happens to it during the edit.
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -631,8 +697,9 @@ mod tests {
             }
         };
         let target = ClaudeEditTarget::PersonConfig {
-            path: config.clone(),
-            project_key: None,
+            path: ConfigFile::personal(&config, &home.path().join("data"), None)
+                .await
+                .unwrap(),
         };
         let written = json!({"command": "npx", "args": ["--verbose"]});
 
@@ -659,7 +726,7 @@ mod tests {
                 assert!(has_file_mode(&file, 0o600).unwrap());
                 assert!(fs::symlink_metadata(&config).unwrap().is_symlink());
             }
-            McpServerWriteOutcome::Refused(_) | McpServerWriteOutcome::Unknown => {
+            McpServerWriteOutcome::Refused(_) | McpServerWriteOutcome::Unknown { .. } => {
                 let kept = if is_file_rewritten {
                     other_bytes
                 } else {
@@ -670,17 +737,16 @@ mod tests {
         }
     }
 
-    // A caller dropped while its edit is under way leaves Claude Code's lock in place through the
-    // rename, which still lands, and the lock goes once the try ends. The drop runs off the
-    // runtime, where a lock the caller held is removed before the drop returns. Killed by the lock
-    // released by the caller, a release ahead of the rename, and a lock never released.
+    // Drop off the runtime while the worker pauses before the final check. The worker
+    // must still own the lock when it resumes, but the cancelled edit must not land.
     #[tokio::test]
-    async fn a_dropped_callers_rename_lands_under_the_lock() {
+    async fn a_cancelled_edit_keeps_the_lock_until_the_worker_withdraws_it() {
         let home = tempfile::tempdir().unwrap();
         let config = home.path().join(".claude.json");
         let folder = home.path().join(".claude.json.lock");
         let observed = json!({"command": "npx"});
-        write_file_atomically(&config, config_bytes(&observed, 3), 0o600)
+        let original = config_bytes(&observed, 3);
+        write_file_atomically(&config, original.clone(), 0o600)
             .await
             .unwrap();
         let rename_due = Arc::new(Notify::new());
@@ -696,17 +762,17 @@ mod tests {
             }
         };
         let written = json!({"command": "npx", "args": ["--verbose"]});
+        let target = ConfigFile::personal(&config, &home.path().join("data"), None)
+            .await
+            .unwrap();
         let mut edit = Box::pin({
-            let (config, written) = (config.clone(), written.clone());
+            let config = target.clone();
             async move {
                 let server_name = McpServerName::new("docs".to_owned()).unwrap();
                 let entry = McpServerEntry::from_json(written);
                 let before = McpServerObservedEntry::Present(McpServerEntry::from_json(observed));
                 edit_entry(
-                    ClaudeEditTarget::PersonConfig {
-                        path: config,
-                        project_key: None,
-                    },
+                    ClaudeEditTarget::PersonConfig { path: config },
                     &server_name,
                     &entry,
                     &before,
@@ -727,17 +793,12 @@ mod tests {
             .await
             .unwrap();
         dropped.unwrap();
-        let lock = ClaudeConfigLock::take(&config, Instant::now() + Duration::from_secs(5))
+        let lock = ClaudeConfigLock::take(&target, Instant::now() + Duration::from_secs(5))
             .await
             .unwrap();
 
         assert_eq!(is_locked_at_rename.get(), Some(&true));
-        let after: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-        assert_eq!(
-            after,
-            json!({"numStartups": 3, "mcpServers": {"docs": written}}),
-            "the rename lands only while the hook's pause stays under the 2 s LOCK_HOLD_MAX"
-        );
+        assert_eq!(fs::read(&config).unwrap(), original);
         lock.release().unwrap();
     }
 }

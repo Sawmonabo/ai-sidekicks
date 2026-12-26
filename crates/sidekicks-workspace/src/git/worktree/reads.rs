@@ -38,7 +38,7 @@ use crate::git::process::{
 pub(crate) const BRANCH_REF_PREFIX: &str = "refs/heads/";
 
 /// The folder in a repository's git common folder that holds a record per linked tree.
-pub(crate) const LINKED_RECORDS_FOLDER_NAME: &str = "worktrees";
+pub const LINKED_RECORDS_FOLDER_NAME: &str = "worktrees";
 /// The file in a linked tree's record that names the tree's `.git` file.
 pub const RECORD_GITDIR_FILE_NAME: &str = "gitdir";
 /// The file in a linked tree's record that names the repository's git common folder.
@@ -769,7 +769,8 @@ pub(crate) async fn read_pointer(path: &Path) -> io::Result<Option<Vec<u8>>> {
     sidekicks_std::file::bounded_read::read_within_ceiling(path, read_pointer_here).await
 }
 
-fn read_pointer_here(path: &Path) -> io::Result<Option<Vec<u8>>> {
+/// Blocking Git pointer read. Fails on links, special files, oversize or read errors.
+pub fn read_pointer_here(path: &Path) -> io::Result<Option<Vec<u8>>> {
     use sidekicks_platforms::{RegularFileOpen, entry_identity, open_regular_file};
 
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {

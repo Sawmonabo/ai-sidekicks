@@ -9,6 +9,19 @@ use sidekicks_contracts::event::usage::{UsageSighting, UsageSightingSource};
 use sidekicks_contracts::wire::text::BoundedText;
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 
+/// Within one selected thread the six counts alone identify a request occurrence.
+pub(crate) fn sighting_counts(counts: &UsageAxisCounts) -> [u64; 6] {
+    [
+        counts.input,
+        counts.cached_input,
+        counts.cache_write_input,
+        counts.output,
+        counts.reasoning_output,
+        counts.total,
+    ]
+    .map(|count| count.unwrap_or(0))
+}
+
 /// The sighting by `source` of the request on `thread_id` with `counts`, with `response_id` where
 /// the source names it; `None`, logged, for a thread id too long for the key, which is then
 /// priced on its own.
@@ -18,16 +31,8 @@ pub(crate) fn compose_codex_sighting(
     counts: &UsageAxisCounts,
     response_id: Option<&str>,
 ) -> Option<UsageSighting> {
-    let count = |count: Option<u64>| count.unwrap_or(0);
-    let match_key = format!(
-        "{thread_id}:{}:{}:{}:{}:{}:{}",
-        count(counts.input),
-        count(counts.cached_input),
-        count(counts.cache_write_input),
-        count(counts.output),
-        count(counts.reasoning_output),
-        count(counts.total),
-    );
+    let [input, cached, written, output, reasoning, total] = sighting_counts(counts);
+    let match_key = format!("{thread_id}:{input}:{cached}:{written}:{output}:{reasoning}:{total}");
     compose_sighting(source, match_key, response_id)
 }
 

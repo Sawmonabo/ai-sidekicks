@@ -8,7 +8,6 @@ use std::error::Error;
 use std::sync::Arc;
 
 use futures::future::join_all;
-use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::app_server_protocol::THREAD_CLOSED_METHOD;
@@ -16,7 +15,7 @@ use crate::lifecycle::kept_turns::join_kept_service;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::routing::read_codex_frame_threads;
 use crate::service::supervisor::start::is_thread_unloaded;
-use crate::session::detached_conversation::CodexDetachedFrame;
+use crate::session::detached_conversation::CodexDetachedReceiver;
 use crate::session::errors::CodexError;
 use crate::session::slots::unsubscribe_codex_thread;
 use crate::transport::connection::CodexAppServerConnection;
@@ -103,7 +102,7 @@ pub(super) fn still_written(refusal: CodexError, writers: &[u32]) -> CodexError 
 async fn let_go_on_kept_service(
     process_id: u32,
     connection: Arc<CodexAppServerConnection>,
-    mut frames: mpsc::UnboundedReceiver<CodexDetachedFrame>,
+    mut frames: CodexDetachedReceiver,
     thread_id: &str,
     deadline: Instant,
 ) -> (u32, bool) {
@@ -122,7 +121,7 @@ async fn let_go_on_kept_service(
 // connection that dropped holds nothing.
 async fn await_unloaded_on(
     connection: &CodexAppServerConnection,
-    frames: &mut mpsc::UnboundedReceiver<CodexDetachedFrame>,
+    frames: &mut CodexDetachedReceiver,
     thread_id: &str,
 ) -> bool {
     loop {
@@ -132,7 +131,8 @@ async fn await_unloaded_on(
         }
         loop {
             let Some((method, params)) = frames.recv().await else {
-                return true;
+                // Overflow says nothing about whether the other writer unloaded.
+                return frames.check().is_ok();
             };
             if method == THREAD_CLOSED_METHOD
                 && read_codex_frame_threads(&method, &params)

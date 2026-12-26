@@ -132,18 +132,9 @@ pub(crate) async fn confirm_account_stop(
                     return false;
                 };
                 service.owns_record(running.locked.file(), &running.record.process)
-                    // A payer shared by distinct supervisors cannot identify
-                    // which credentials this specific listener actually received.
-                    && !current.iter().any(|other| {
-                        other.id() != service.id()
-                            && Arc::ptr_eq(
-                                &other.dependencies().switching,
-                                &service.dependencies().switching,
-                            )
-                    })
-                    && service.provider_account_id().is_some_and(|id| &id != account)
-                    && service.connection().is_ok_and(|live| Arc::ptr_eq(&live, &dial))
-                    && !dial.is_closed()
+                    && service
+                        .provider_account_id()
+                        .is_some_and(|id| &id != account && service.serves_account_on(&id, &dial))
             }) {
                 return Err(start_failed(
                     "The retained Codex service's account is not confirmed.",

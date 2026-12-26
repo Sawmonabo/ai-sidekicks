@@ -15,9 +15,31 @@ pub(crate) use crate::posix::file_system::write_regular_file;
 use crate::windows::file_system::remove_selected_file;
 #[cfg(target_os = "windows")]
 pub(crate) use crate::windows::file_system::write_regular_file;
-use crate::{AtomicWriteError, HeldFolder, ReplacementMode};
+use crate::{AtomicWriteError, ConditionalWrite, HeldFolder, ReplacementMode};
 
 const STAGE_PREFIX: &str = ".write-";
+
+/// Keep the original handle for platforms where mode bits cannot represent access.
+#[derive(Clone, Copy)]
+pub(crate) enum WritePermissions<'a> {
+    /// Ordinary publication uses the requested mode.
+    Regular(ReplacementMode),
+    /// A conditional edit also preserves the selected file's access list.
+    Conditional(ConditionalWrite<'a>),
+}
+
+impl WritePermissions<'_> {
+    /// Select the mode once for staging and the final comparison. Fail on a lost handle.
+    pub(crate) fn mode(self) -> io::Result<ReplacementMode> {
+        match self {
+            Self::Regular(mode) => Ok(mode),
+            Self::Conditional(ConditionalWrite::Create(bits)) => Ok(ReplacementMode::Create(bits)),
+            Self::Conditional(ConditionalWrite::Replace(file)) => {
+                crate::file_mode_of(file).map(ReplacementMode::Exact)
+            }
+        }
+    }
+}
 
 /// The result of checking the destination after the staged file is flushed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,7 +103,15 @@ pub fn replace_regular_file_while(
     write: impl FnOnce(&mut File) -> io::Result<()>,
     check: impl FnOnce() -> io::Result<RegularFileChange>,
 ) -> io::Result<bool> {
-    regular_result(write_regular_file(root, relative, mode, None, write, check))
+    regular_result(write_regular_file(
+        root,
+        relative,
+        WritePermissions::Regular(mode),
+        None,
+        write,
+        check,
+        |_| Ok(true),
+    ))
 }
 
 impl HeldFolder {
@@ -99,10 +129,11 @@ impl HeldFolder {
         regular_result(write_regular_file(
             parent,
             name,
-            mode,
+            WritePermissions::Regular(mode),
             Some(self),
             write,
             check,
+            |_| Ok(true),
         ))
     }
 

@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,6 +7,7 @@ use futures::future::BoxFuture;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::test_registry::{new_run_id, new_session_id};
 use sidekicks_provider::port::hook_tool_server::{HookToolAnswer, HookToolCall};
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
@@ -15,14 +15,13 @@ use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use crate::app_server_protocol::ACCOUNT_LOGIN_START_METHOD;
+use crate::app_server_protocol::{ACCOUNT_LOGIN_START_METHOD, MODEL_LIST_METHOD};
 use crate::hooks::server::CodexHook;
 use crate::hooks::tools::CodexHookTools;
 use crate::run::routes::CodexRunBinding;
 use crate::run::start::CODEX_TURN_START_TIMEOUT;
 use crate::run::start::record::CodexTurnRequest;
 use crate::run::turn_end_waiters::CodexTurnEndDeadline;
-use crate::server_requests::CodexTokenRefresher as _;
 use crate::service::supervisor::test_service::{
     ScriptedCodexService, start_scripted_switching_service,
 };
@@ -61,7 +60,7 @@ struct Fixture {
     scripted: ScriptedCodexService,
     left: ProviderAccountId,
     key_account: ProviderAccountId,
-    key_home: PathBuf,
+    key_folders: ProviderAccountFolders,
     _folder: TempDir,
 }
 
@@ -73,11 +72,18 @@ struct TurnFixture {
     _folder: TempDir,
 }
 
-// Killed by the refusal leaving the previous account carried, which the service, signed out of
-// it, no longer holds, and by the refused login moving the session or answering as handed.
+// The previous payer is lost at sign-out until a fresh login confirms it.
 #[tokio::test]
-async fn a_key_refused_after_the_sign_out_leaves_the_service_carrying_none() {
+async fn a_key_refused_after_the_sign_out_restores_the_previous_login() {
     let mut fixture = Fixture::new(false);
+    assert!(
+        fixture
+            .scripted
+            .dependencies
+            .account_home_lock
+            .register(Arc::default())
+            .is_ok()
+    );
     fixture.carry_the_account_left().await;
     let moves = Arc::new(RecordedMoves::default());
     let queue = SessionQueue::new(new_session_id(), fixture.left.clone(), &moves);
@@ -94,7 +100,13 @@ async fn a_key_refused_after_the_sign_out_leaves_the_service_carrying_none() {
             switching_person(),
             oneshot::channel().0
         ),
-        answer_through_login(&mut fixture.scripted, true)
+        async {
+            let refused = answer_through_login(&mut fixture.scripted, true).await;
+            let restored = answer_through_login(&mut fixture.scripted, false).await;
+            assert_eq!(restored.methods, [ACCOUNT_LOGIN_START_METHOD]);
+            assert_eq!(restored.carried_at_login, None);
+            refused
+        }
     );
 
     assert!(
@@ -106,8 +118,8 @@ async fn a_key_refused_after_the_sign_out_leaves_the_service_carrying_none() {
         ["account/logout", ACCOUNT_LOGIN_START_METHOD]
     );
     assert_eq!(answered.carried_at_login, Some(fixture.left.clone()));
-    assert_eq!(switching.carried_account(), None);
-    assert_eq!(service.provider_account_id(), None);
+    assert_eq!(switching.carried_account(), Some(fixture.left.clone()));
+    assert_eq!(service.provider_account_id(), Some(fixture.left.clone()));
     assert_eq!(queue.seen(), Vec::<String>::new());
     assert_eq!(fixture.unread_requests(), Vec::<Value>::new());
 }
@@ -127,19 +139,21 @@ async fn a_key_account_carried_never_takes_its_homes_tokens() {
         .connection()
         .expect("the service is up");
 
-    let refreshed = switching.refresh_tokens().await;
+    let refresher = fixture
+        .scripted
+        .service
+        .token_refresher()
+        .expect("the switching service takes refreshes");
+    let refused = refresher.refresh_tokens(None).await.is_none();
     let handed = tokio::time::timeout(
         Duration::from_secs(5),
-        switching.hand_again_if_renewed(&connection, &fixture.key_account, &fixture.key_home),
+        switching.hand_again_if_renewed(&connection, &fixture.key_account, &fixture.key_folders),
     )
     .await
     .expect("no login waits on an answer")
     .expect("the hand answers");
 
-    assert!(
-        refreshed.is_none(),
-        "a refresh was answered with the home's tokens"
-    );
+    assert!(refused, "a refresh was answered with the home's tokens");
     assert!(!handed, "the home's tokens were handed over the key");
     assert_eq!(fixture.unread_requests(), Vec::<Value>::new());
 }
@@ -156,7 +170,12 @@ async fn a_resupplied_key_reaches_the_switching_service_only_while_it_carries_th
     let key_account = on_the_key.key_account.clone();
 
     let (handed, answered) = tokio::join!(
-        switching.hand_resupplied_key(&service, &key_account, SecretString::from(NEW_KEY)),
+        switching.hand_resupplied_key(
+            &service,
+            &key_account,
+            &on_the_key.key_folders,
+            SecretString::from(NEW_KEY),
+        ),
         answer_through_login(&mut on_the_key.scripted, false)
     );
 
@@ -181,6 +200,7 @@ async fn a_resupplied_key_reaches_the_switching_service_only_while_it_carries_th
         switching.hand_resupplied_key(
             &on_another.scripted.service,
             &on_another.key_account,
+            &on_another.key_folders,
             SecretString::from(NEW_KEY),
         ),
     )
@@ -328,7 +348,10 @@ async fn a_copy_turn_leased_holds_the_switch_until_the_lease_goes() {
     let mut fixture = TurnFixture::new().await;
     let switching = Arc::clone(&fixture.session.scripted.dependencies.switching);
     let service = Arc::clone(&fixture.session.scripted.service);
-    let lease = switching.lease_copy_turn(&service).await;
+    let lease = switching
+        .lease_copy_turn(&service)
+        .await
+        .expect("the copy has a confirmed login");
     let to = fixture.to[0].clone();
     let switch = switching.hand_switch(
         &service,
@@ -393,7 +416,8 @@ impl Fixture {
             scripted,
             left,
             key_account,
-            key_home,
+            key_folders: ProviderAccountFolders::existing(&key_home, &key_home)
+                .expect("the key account folders are identified"),
             _folder: folder,
         }
     }
@@ -401,7 +425,7 @@ impl Fixture {
     // Leaves a `ChatGPT` sign-in in the key account's home, as one written there before its key.
     fn sign_in_the_key_home(&self) {
         write_sign_in(
-            &self.key_home,
+            &self.key_folders.configuration_folder,
             WORKSPACE_IN_THE_KEY_HOME,
             &compose_access_token(WORKSPACE_IN_THE_KEY_HOME),
         );
@@ -528,21 +552,25 @@ impl TurnFixture {
     async fn run_a_turn(&mut self, turn_id: &str) {
         let start = self.start_a_turn().await;
         let script = &mut self.session.scripted.script;
-        let flow = async {
-            tokio::try_join!(start, async {
-                let sent = script.next_sent().await;
-                assert_eq!(sent["method"], "turn/start", "{sent}");
-                script.answer(&sent, &turn_reply(turn_id));
-                script.send(&turn_started(turn_id));
-                Ok(())
-            })
+        let task = &mut self.session.task;
+        let responder = async {
+            let catalog = script.next_sent().await;
+            assert_eq!(catalog["method"], MODEL_LIST_METHOD, "{catalog}");
+            script.answer(&catalog, &json!({"data": [], "nextCursor": null}));
+            let sent = script.next_sent().await;
+            assert_eq!(sent["method"], "turn/start", "{sent}");
+            script.answer(&sent, &turn_reply(turn_id));
+            script.send(&turn_started(turn_id));
         };
-        drive(&mut self.session.task, flow)
-            .await
-            .expect("the turn starts");
-        while self.session.task.record.active_turn_run(turn_id).is_none() {
-            self.session.task.handle_next().await;
-        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (started, ()) = tokio::join!(task.drive(start), responder);
+            started.expect("the turn starts");
+            while task.record.active_turn_run(turn_id).is_none() {
+                task.handle_next().await;
+            }
+        })
+        .await
+        .expect("the start and the session's turn settle");
     }
 }
 

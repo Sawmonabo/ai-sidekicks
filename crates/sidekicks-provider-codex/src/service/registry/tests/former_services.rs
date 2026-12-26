@@ -154,20 +154,17 @@ async fn a_daemon_stop_kills_a_service_that_ignores_its_stop_at_the_deadline() {
         })
     });
     // The capability read's service is the daemon's own child.
-    let service = this_daemon(&services)
+    let held = this_daemon(&services)
         .capability_read_service()
         .await
-        .expect("the read's folder is made");
-    service
-        .ensure_started(services.dependencies.startup_timeout)
-        .await
         .expect("the read's service starts");
+    let service = held.service();
     let process_id = service
         .process_id()
         .expect("the read's service runs a process of its own");
 
     let deadline = Instant::now() + STOP_BOUND;
-    service.shutdown(DaemonStopIntent::Stop, deadline).await;
+    let _reported = service.shutdown(DaemonStopIntent::Stop, deadline).await;
     let returned_at = Instant::now();
     // The service ignores its stop, so only the kill ends it.
     let is_killed = tokio::time::timeout_at(deadline + KILL_MARGIN, wait_until_gone(process_id))

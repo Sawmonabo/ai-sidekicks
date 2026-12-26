@@ -97,13 +97,11 @@ pub(crate) struct ClaudeSettingsSourcesReading {
 impl ClaudeSpawnSources {
     /// The config folder used by terminal plugin commands and their file readers.
     pub(crate) fn plugin_folder(&self) -> PathBuf {
-        crate::spawn::environment::claude_configured_places(
+        crate::spawn::environment::claude_profile_places(
             &self.base_environment.snapshot(),
             PathRules::NATIVE,
+            &self.home_folder,
         )
-        .unwrap_or_else(|| {
-            crate::spawn::environment::ClaudeConfigPlaces::in_home(self.home_folder.clone())
-        })
         .config_folder
     }
 
@@ -286,9 +284,9 @@ impl ClaudeSpawnSources {
             .await
     }
 
-    /// The spawn context the daemon resolves now for `live`'s session on the account it runs on,
-    /// which a process started from `live`'s legs takes its step bound and `Auto memory` switch
-    /// from. Fails as the resolver is not registered or cannot resolve it.
+    /// Resolve current settings for a copy or fork on the original process's payer.
+    /// A concurrent switch can move the live binding while the copy is being prepared.
+    /// Fails as the resolver is not registered or cannot resolve the context.
     pub(crate) async fn resolve_live_spawn_context(
         &self,
         live: &LiveClaudeSession,
@@ -296,7 +294,7 @@ impl ClaudeSpawnSources {
         resolve_session_spawn_context(
             &self.ports.spawn_contexts,
             live.session_id,
-            live.admitted_provider_account_id(),
+            live.spawn_bound_legs.payer.id.clone(),
         )
         .await
     }

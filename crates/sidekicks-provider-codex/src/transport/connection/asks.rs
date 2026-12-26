@@ -5,6 +5,7 @@
 
 use std::error::Error;
 use std::sync::{Arc, LazyLock, MutexGuard};
+use std::time::Duration;
 
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -17,16 +18,18 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::{DriverError, bound_failure_detail};
 use sidekicks_std::error_description::describe_error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::account::token_refresh::CodexTokenRefreshAnswer;
 use crate::app_server_protocol::ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD;
 use crate::server_requests::{
     CODEX_OUTBOUND_ANSWER_TOO_LARGE_REASON, CodexAnswerSent, CodexInboundServerRequest,
-    CodexRoutedMethod, CodexServerRequestAnswer, CodexServerRequestDecision, CodexTokenRefresher,
+    CodexRefresh, CodexRoutedMethod, CodexServerRequestAnswer, CodexServerRequestDecision,
     CodexUnadjudicatedAsk, compose_token_refresh_refusal, compose_unrouted_request_error,
     is_codex_server_request_method,
 };
+use crate::service::process::LaunchFolders;
 use crate::session::errors::CodexError;
 use crate::session::state::CODEX_THREAD_FRAME_ROUTER_CONFIG;
 use crate::transport::connection::write::Outgoing;
@@ -36,6 +39,12 @@ use crate::transport::connection::{
 };
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 use crate::transport::socket::CODEX_MAX_RECEIVED_MESSAGE_BYTES;
+
+/// Codex waits about ten seconds. Include both the renewal and its delivery.
+const CODEX_TOKEN_REFRESH_BOUND: Duration = Duration::from_secs(8);
+
+/// Leave room to write a refusal if the home never answers the renewing read.
+const REFRESH_WRITE_RESERVE: Duration = Duration::from_secs(1);
 
 /// Stands in for a responder failure that carries no words, as the refusal's reason.
 static RESPONDER_FAILURE_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>> =
@@ -47,19 +56,20 @@ static RESPONDER_FAILURE_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL
 /// Bound concurrent callbacks by the pending-frame limit and the total retained
 /// request data by one maximum incoming message. The reader must never wait for
 /// a permit, since a later response on the same socket can unblock a callback.
-pub(super) struct RequestCapacity {
+pub(crate) struct RequestCapacity {
     tasks: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
 }
 
-struct Reservation {
+/// Capacity held while an inbound frame is pending.
+pub(crate) struct Reservation {
     _task: OwnedSemaphorePermit,
     _data: OwnedSemaphorePermit,
 }
 
 impl RequestCapacity {
-    /// A connection's budget for all its automatic and interactive answers.
-    pub(super) fn new() -> Self {
+    /// One budget for a connection's callbacks or its detached notification reader.
+    pub(crate) fn new() -> Self {
         Self {
             tasks: Arc::new(Semaphore::new(
                 CODEX_THREAD_FRAME_ROUTER_CONFIG.max_pending_hold_frames,
@@ -68,7 +78,8 @@ impl RequestCapacity {
         }
     }
 
-    fn reserve(&self, bytes: usize) -> Option<Reservation> {
+    /// Claim a frame and its retained bytes without waiting on the socket reader.
+    pub(crate) fn reserve(&self, bytes: usize) -> Option<Reservation> {
         Some(Reservation {
             _task: Arc::clone(&self.tasks).try_acquire_owned().ok()?,
             _data: Arc::clone(&self.bytes)
@@ -76,6 +87,14 @@ impl RequestCapacity {
                 .ok()?,
         })
     }
+}
+
+// The workspace is optional when Codex did not previously know one.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RefreshRequest {
+    reason: String,
+    previous_account_id: Option<String>,
 }
 
 /// A routed ask reserved before handing it to the session.
@@ -300,7 +319,12 @@ impl ConnectionShared {
 
     // Every request shares the same id space. A refresh may wait on a credential
     // operation, so reserve its id synchronously before spawning any work.
-    pub(super) fn route_automatic(self: &Arc<Self>, id: Box<RawValue>, method: String) {
+    pub(super) fn route_automatic(
+        self: &Arc<Self>,
+        id: Box<RawValue>,
+        method: String,
+        params: &RawValue,
+    ) {
         let Some(reservation) = self.requests.reserve(id.get().len()) else {
             self.handle_socket_closed("Codex sent too many outstanding requests.");
             return;
@@ -327,15 +351,30 @@ impl ConnectionShared {
                 return;
             }
         }
+        // Capture the login on the reader, before a subsequent switch can
+        // land and make a queued refresh refer to a different account.
+        let renewal = if method == ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD {
+            self.token_refresher.as_ref().map(|refresher| {
+                let request = read_codex_object::<RefreshRequest>(params.get())
+                    .filter(|request| request.reason == "unauthorized");
+                match request {
+                    Some(request) => {
+                        Arc::clone(refresher).refresh_tokens(request.previous_account_id.as_deref())
+                    }
+                    None => Box::pin(std::future::ready(None)) as BoxFuture<'static, _>,
+                }
+            })
+        } else {
+            None
+        };
+        let deadline = Instant::now() + CODEX_TOKEN_REFRESH_BOUND;
         let shared = Arc::clone(self);
         tokio::spawn(async move {
             let _reservation = reservation;
             let answer = async {
-                if method == ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD
-                    && let Some(refresher) = &shared.token_refresher
-                {
+                if let Some(renewal) = renewal {
                     shared
-                        .answer_token_refresh(id, refresher.as_ref(), &key)
+                        .answer_token_refresh(id, renewal, &key, deadline)
                         .await
                 } else {
                     shared
@@ -385,7 +424,7 @@ impl ConnectionShared {
             error: &unrouted_error,
         })
         .map_err(encoding_failure)?;
-        self.write_answer(method, text, Outgoing::Automatic(key))
+        self.write_answer(method, text, Outgoing::Automatic(key, None))
             .await
     }
 
@@ -395,14 +434,21 @@ impl ConnectionShared {
     async fn answer_token_refresh(
         &self,
         id: Box<RawValue>,
-        refresher: &dyn CodexTokenRefresher,
+        renewing: BoxFuture<'static, Option<CodexRefresh>>,
         key: &JsonRpcId,
+        deadline: Instant,
     ) -> Result<(), CodexError> {
-        let encoded = match refresher.refresh_tokens().await {
+        let renewal = tokio::time::timeout_at(deadline - REFRESH_WRITE_RESERVE, renewing)
+            .await
+            .unwrap_or_else(|_elapsed| {
+                tracing::warn!("a Codex token refresh was refused: its answer outlived its bound");
+                None
+            });
+        let encoded = match renewal.as_ref().and_then(|reply| reply.tokens.as_ref()) {
             Some(tokens) => serde_json::to_string(&OutboundResult {
                 jsonrpc: JSON_RPC_VERSION,
                 id: &id,
-                result: &CodexTokenRefreshAnswer::from(&tokens),
+                result: &CodexTokenRefreshAnswer::from(tokens),
             }),
             None => serde_json::to_string(&OutboundError {
                 jsonrpc: JSON_RPC_VERSION,
@@ -411,12 +457,35 @@ impl ConnectionShared {
             }),
         };
         let text = encoded.map_err(encoding_failure)?;
-        self.write_answer(
-            ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD,
-            text,
-            Outgoing::Automatic(key),
-        )
-        .await
+        let method = ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD;
+        let Some(renewal) = renewal else {
+            let reply = Outgoing::Automatic(key, None);
+            return self
+                .send_text(method, text, reply, deadline, CODEX_TOKEN_REFRESH_BOUND)
+                .await;
+        };
+        let folders = LaunchFolders::account(&renewal.observation.folders, None);
+        let reply = Outgoing::Automatic(key, Some(&folders));
+        tokio::select! {
+            biased;
+            () = renewal.observation.superseded.cancelled() => Err(CodexError::Transport {
+                detail: "The Codex account received a newer sign-in.".to_owned(),
+                cause: None,
+            }),
+            () = renewal.withdrawn.cancelled() => Err(CodexError::Transport {
+                detail: "The Codex account changed during sign-in.".to_owned(),
+                cause: None,
+            }),
+            () = renewal.disconnected.cancelled() => Err(CodexError::Transport {
+                detail: "The Codex connection changed during sign-in.".to_owned(),
+                cause: None,
+            }),
+            result = self.send_text(method, text, reply, deadline, CODEX_TOKEN_REFRESH_BOUND) => {
+                result?;
+                (renewal.delivered)();
+                Ok(())
+            }
+        }
     }
 
     // Reserve the delivery before routing. A following withdrawal or turn end can now

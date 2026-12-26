@@ -24,6 +24,7 @@ use sidekicks_provider::usage_delta_accountant::{
 };
 use sidekicks_std::port_registration::PortRegistration;
 
+use super::CodexSideQuestions;
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{
     AGENT_MESSAGE_ITEM_TYPE, ITEM_COMPLETED_METHOD, THREAD_TOKEN_USAGE_UPDATED_METHOD,
@@ -31,6 +32,7 @@ use crate::app_server_protocol::{
 };
 use crate::pricing::{CodexRecorderPricing, compose_codex_request_facts};
 use crate::service::supervisor::CodexService;
+use crate::session::state::CodexSessionRecord;
 use crate::telemetry::sighting::compose_codex_sighting;
 use crate::token_usage::read_codex_token_usage;
 use crate::transport::connection::read_codex_object;
@@ -108,6 +110,28 @@ pub(crate) struct SessionUsageFiling {
 #[derive(Debug, thiserror::Error)]
 #[error("{}", .0.as_deref().unwrap_or(NO_ANSWER_DETAIL))]
 pub(crate) struct CopyTurnFailure(Option<String>);
+
+impl CodexSideQuestions {
+    /// The payer held for this session's live, single-turn copy. If the export
+    /// names a turn, the copy must already have confirmed that same turn.
+    pub(crate) fn copy_payer(
+        &self,
+        owner: &CodexSessionRecord,
+        thread_id: &str,
+        turn_id: Option<&str>,
+    ) -> Option<ProviderAccountId> {
+        let questions = self.lock();
+        let question = questions.get(thread_id)?;
+        if question.session_id != owner.session_id
+            || !Arc::ptr_eq(&question.service, &owner.service)
+            || !question.service.registered_on(&owner.inbound, thread_id)
+            || turn_id.is_some_and(|turn| question.turn_id.as_deref() != Some(turn))
+        {
+            return None;
+        }
+        Some(question.provider_account_id.clone())
+    }
+}
 
 impl CopyTurn {
     /// Whether `turn` completed.

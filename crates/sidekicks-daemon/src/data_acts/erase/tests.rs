@@ -9,15 +9,16 @@ use rusqlite::params;
 use secrecy::SecretString;
 use sidekicks_contracts::daemon::data::{
     DAEMON_ERASE_DESKTOP_LOGS_FILE_NAME, DAEMON_LOCK_FILE_NAME, DaemonDataEraseResponse,
-    DataEraseAccountListing, DataEraseSignOutFailure, DataEraseSignedInAccount,
+    DataEraseAccountFailure, DataEraseAccountListing, DataEraseSignOutFailure,
 };
 use sidekicks_contracts::daemon::secrets_place::{PlaceRecord, SecretsPlace};
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::provider::account::methods::ProviderSignOutOutcome;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::{CredentialStore, read_volume, real_path, volume_user_folder_name};
 use sidekicks_provider::account::credential_home::{
-    HomeLeftSignedIn, HomeSignOutError, HomesSignOut,
+    HomeSignOutError, HomeSignOutFailure, HomesSignOut,
 };
 use sidekicks_provider::account::homes::AccountHomesReadError;
 use sidekicks_provider::driver::contract::MockProviderDriver;
@@ -46,14 +47,14 @@ type SignOutAnswer = Result<HomesSignOut, AccountHomesReadError>;
 
 // The erase runs in its order: the sign-ins under way end, then the provider accounts sign out in
 // their homes while the folder and the keychain are whole, and only then does the erase answer,
-// naming the account left signed in and that a home row could not be named, so the account list
+// naming the unconfirmed sign-out and that a home row could not be named, so the account list
 // could not all be read; then the work stops while the data folder is whole, each
 // provider's services end, the keychain's items go before the data folder closes, and the process
 // ends last. Backups, worktrees and project folders survive. An
 // account that does not sign out stops nothing. A second erase sent while the accounts sign out is
 // refused and starts nothing. Killed by the sign-ins' end run after the sign-outs, after the answer
 // or not at all, by the sign-out moved after the answer or after the work stops, by the account
-// left signed in missing from the answer or answered without its provider or listing, by the
+// missing from the answer or answered without its provider, outcome or listing, by the
 // unnamed row's flag dropped from the answer, by an erase
 // that stops on that account, by a delete before the stop, by items deleted after the folder, by a
 // provider service ended as for a restart, by a project folder or a backup deleted, by a second
@@ -181,10 +182,11 @@ async fn an_erase_runs_in_order_and_keeps_backups_and_project_folders() {
                     .await
                     .expect("the gate stays while the test runs");
                 Ok(HomesSignOut {
-                    left_signed_in: vec![HomeLeftSignedIn {
+                    failures: vec![HomeSignOutFailure {
                         account_id: signed_in_account(),
                         provider: first_provider(),
                         listing: DataEraseAccountListing::Removed,
+                        sign_out_outcome: ProviderSignOutOutcome::Uncertain,
                         cause: HomeSignOutError::Overran,
                     }],
                     has_unnamed_home: true,
@@ -236,10 +238,11 @@ async fn an_erase_runs_in_order_and_keeps_backups_and_project_folders() {
     assert_eq!(
         answer,
         DaemonDataEraseResponse {
-            signed_in_accounts: vec![DataEraseSignedInAccount {
+            account_failures: vec![DataEraseAccountFailure {
                 account_id: signed_in_account(),
                 provider: first_provider(),
                 listing: DataEraseAccountListing::Removed,
+                sign_out_outcome: ProviderSignOutOutcome::Uncertain,
                 cause: DataEraseSignOutFailure::TimedOut,
             }],
             is_account_list_unread: true,
@@ -443,7 +446,7 @@ async fn an_erase_removes_every_sessions_other_volume_folder_and_names_each_left
         sign_out_accounts: Arc::new(|| {
             async {
                 Ok(HomesSignOut {
-                    left_signed_in: Vec::new(),
+                    failures: Vec::new(),
                     has_unnamed_home: false,
                 })
             }

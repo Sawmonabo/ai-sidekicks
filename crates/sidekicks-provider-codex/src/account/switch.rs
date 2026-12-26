@@ -1,26 +1,25 @@
-//! One switching service per place holds each account change until its outstanding requests
-//! finish. Each login then moves the sessions on that service and watches their first requests.
+//! Move sessions on the supervisor that actually owns each conversation. During
+//! a build change an older supervisor can keep serving busy sessions in this place.
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 
 use futures::future::join_all;
-use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
     SessionAccountMove, SessionToMove, SwitchMovesAccepted,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_provider::wsl::session_distribution;
 use tokio::sync::oneshot;
 
 use super::CodexAccountLegs;
 use crate::service::home::{CodexConversationHome, CodexHomeKind};
+use crate::service::supervisor::{CodexService, CodexServiceId};
 use crate::service::switching::CodexNamedMove;
 use crate::service::switching::held::CodexSwitchLanding;
 use crate::session::errors::CodexError;
@@ -34,28 +33,28 @@ pub(crate) async fn move_codex_sessions(
     actor: DeviceId,
     accepted: SwitchMovesAccepted,
 ) -> Vec<Result<SessionAccountMove, (SessionId, DriverError)>> {
-    let mut groups: HashMap<Option<WslPlace>, Vec<SessionToMove>> = HashMap::new();
+    let mut groups: HashMap<CodexServiceId, (Arc<CodexService>, Vec<SessionToMove>)> =
+        HashMap::new();
     let mut results = Vec::new();
     for session in sessions {
-        match session_distribution(
-            &legs.dependencies.spawner,
-            &legs.dependencies.pool,
-            session.session_id,
-        )
-        .await
-        {
-            Ok(place) => groups.entry(place).or_default().push(session),
+        match service_for_move(legs, &to, session.session_id).await {
+            Ok(service) => {
+                let (_, sessions) = groups
+                    .entry(service.id())
+                    .or_insert_with(|| (service, Vec::new()));
+                sessions.push(session);
+            }
             Err(error) => results.push(Err((session.session_id, error))),
         }
     }
     let mut waits = Vec::new();
     let mut moves = Vec::new();
-    for (place, sessions) in groups {
+    for (service, sessions) in groups.into_values() {
         let (held, wait) = oneshot::channel();
         waits.push(wait);
-        moves.push(move_in_place(
+        moves.push(move_on_service(
             legs,
-            place,
+            service,
             to.clone(),
             sessions,
             actor.clone(),
@@ -71,9 +70,62 @@ pub(crate) async fn move_codex_sessions(
     results
 }
 
-async fn move_in_place(
+// Never treat an attached session as dormant just because its supervisor
+// no longer owns the home socket. A concurrent transfer must settle first.
+fn attached_service(
     legs: &CodexAccountLegs,
-    place: Option<WslPlace>,
+    to: &ProviderAccountId,
+    session: SessionId,
+) -> Result<Option<Arc<CodexService>>, DriverError> {
+    let mut owners = legs
+        .registry
+        .account_services(to)
+        .into_iter()
+        .filter(|service| {
+            service.home().kind == CodexHomeKind::Switching
+                && service
+                    .attached_sessions()
+                    .into_iter()
+                    .chain(service.attached_agents())
+                    .any(|sender| sender.session_id() == session)
+        });
+    let first = owners.next();
+    if owners.next().is_some() {
+        return Err(changed_service());
+    }
+    Ok(first)
+}
+
+/// A move cannot be applied to a conversation on another generation.
+pub(crate) fn changed_service() -> DriverError {
+    DriverError::from(CodexError::Transport {
+        detail: "The Codex conversation changed services during the account switch.".to_owned(),
+        cause: None,
+    })
+}
+
+async fn service_for_move(
+    legs: &CodexAccountLegs,
+    to: &ProviderAccountId,
+    session: SessionId,
+) -> Result<Arc<CodexService>, DriverError> {
+    if let Some(service) = attached_service(legs, to, session)? {
+        return Ok(service);
+    }
+    let place =
+        session_distribution(&legs.dependencies.spawner, &legs.dependencies.pool, session).await?;
+    let guest = match place {
+        Some(place) => Some(legs.registry.personal_guest(&place).await?),
+        None => None,
+    };
+    legs.registry
+        .conversation_service(to, CodexConversationHome::Switching, guest)
+        .await
+}
+
+async fn move_on_service(
+    legs: &CodexAccountLegs,
+    service: Arc<CodexService>,
     to: ProviderAccountId,
     sessions: Vec<SessionToMove>,
     actor: DeviceId,
@@ -96,7 +148,7 @@ async fn move_in_place(
     let CodexSwitchLanding {
         landed_on,
         replaced,
-    } = match switch_service(legs, place, to, named, actor, accepted).await {
+    } = match switch_service(legs, Arc::clone(&service), to, named, actor, accepted).await {
         Ok(landing) => landing,
         Err(error) => {
             let error = Arc::new(DriverError::from(error));
@@ -114,6 +166,7 @@ async fn move_in_place(
             .map(|(session, landed, first_request)| {
                 let landed_on = landed_on.clone();
                 let is_replaced = replaced.contains(&session.session_id);
+                let owner = service.id();
                 async move {
                     let session_id = session.session_id;
                     if is_replaced {
@@ -121,7 +174,9 @@ async fn move_in_place(
                     }
                     wait_for_move(
                         landed,
-                        &*legs.bindings,
+                        legs,
+                        owner,
+                        session_id,
                         session.binding_id,
                         landed_on.clone(),
                     )
@@ -140,19 +195,27 @@ async fn move_in_place(
 
 /// Waits for a session's move queued among its frames to land on `landed`, its lead's binding
 /// `binding_id` with it; a queue that took no move holds no frame of it, so the binding moves onto
-/// `to` through `bindings` at once. Fails with the move's error.
+/// `to` unless a different generation has the live session. Fails if the
+/// owner changed or the move could not be written.
 pub(crate) async fn wait_for_move(
     landed: oneshot::Receiver<Result<(), DriverError>>,
-    bindings: &dyn RuntimeBindingWriter,
+    legs: &CodexAccountLegs,
+    owner: CodexServiceId,
+    session: SessionId,
     binding_id: RuntimeBindingId,
     to: ProviderAccountId,
 ) -> Result<(), DriverError> {
     match landed.await {
         Ok(moved) => moved,
-        Err(_untaken) => bindings
-            .move_account(binding_id, to)
-            .await
-            .map_err(DriverError::Internal),
+        Err(_untaken) => {
+            if attached_service(legs, &to, session)?.is_some_and(|current| current.id() != owner) {
+                return Err(changed_service());
+            }
+            legs.bindings
+                .move_account(binding_id, to)
+                .await
+                .map_err(DriverError::Internal)
+        }
     }
 }
 
@@ -161,19 +224,17 @@ pub(crate) async fn wait_for_move(
 pub(super) async fn hand_switching_service_again(
     legs: &CodexAccountLegs,
     provider_account_id: &ProviderAccountId,
-    codex_home: &Path,
+    folders: &ProviderAccountFolders,
 ) -> Result<(), DriverError> {
     let services = legs.registry.account_services(provider_account_id);
     join_all(services.iter().map(|service| async move {
-        let carries_tokens = matches!(service.home().kind, CodexHomeKind::Switching)
-            || (service.dependencies().guest.is_some()
-                && !service.uses_mounted_home()
-                && matches!(service.home().kind, CodexHomeKind::Account(_)));
-        if carries_tokens && let Ok(connection) = service.connection() {
+        if service.uses_handed_login()
+            && let Ok(connection) = service.connection()
+        {
             service
                 .dependencies()
                 .switching
-                .hand_again_if_renewed(&connection, provider_account_id, codex_home)
+                .hand_again_if_renewed(&connection, provider_account_id, folders)
                 .await?;
         }
         Ok(())
@@ -188,24 +249,32 @@ pub(super) async fn hand_switching_service_again(
 // session on it, each of `named` among them, takes its move in its queue.
 async fn switch_service(
     legs: &CodexAccountLegs,
-    place: Option<WslPlace>,
+    service: Arc<CodexService>,
     to: ProviderAccountId,
     named: Vec<CodexNamedMove>,
     actor: DeviceId,
     accepted: SwitchMovesAccepted,
 ) -> Result<CodexSwitchLanding, CodexError> {
-    let guest = match place {
-        Some(place) => Some(legs.registry.personal_guest(&place).await?),
-        None => None,
-    };
-    let service = legs
+    if legs
         .registry
-        .conversation_service(&to, CodexConversationHome::Switching, guest)
-        .await
-        .map_err(CodexError::Driver)?;
-    service
-        .ensure_started(legs.dependencies.startup_timeout)
-        .await?;
+        .home_service(&service.home().codex_home)
+        .is_some_and(|current| Arc::ptr_eq(&service, &current))
+    {
+        service
+            .ensure_started(legs.dependencies.startup_timeout)
+            .await?;
+    } else {
+        // A replacement must never cause this retired supervisor to relaunch.
+        service.connection()?;
+    }
+    for session in &named {
+        if attached_service(legs, &to, session.session_id)
+            .map_err(CodexError::Driver)?
+            .is_some_and(|current| !Arc::ptr_eq(&service, &current))
+        {
+            return Err(CodexError::Driver(changed_service()));
+        }
+    }
     service
         .dependencies()
         .switching

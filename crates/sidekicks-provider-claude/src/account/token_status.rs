@@ -8,6 +8,7 @@ use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::error::DriverError;
 
 use crate::account::ClaudeAccountLegs;
+use crate::session::process::ClaudeLaunchToken;
 use crate::spawn::launch::control_only::probe_claude_sign_in;
 
 /// The data folder's folder of the status reads' own folders, one per read.
@@ -26,12 +27,12 @@ pub(super) async fn read_claude_token_status(
     legs.read_on_account_store(
         folders,
         &CLAUDE_TOKEN_STATUS_FOLDER,
-        async |executable, _folder| {
+        async |executable, selection| {
             let sources = probe_claude_sign_in(
                 &legs.launcher,
                 executable,
                 Some(provider_account_id.clone()),
-                Some(token.clone()),
+                ClaudeLaunchToken::for_probe(selection, Some(token.clone())),
             )
             .await?;
             Ok(sources

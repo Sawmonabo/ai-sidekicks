@@ -15,6 +15,7 @@ use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::keychain::KeychainRefusalCause;
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
+use crate::provider::account::methods::ProviderSignOutOutcome;
 use crate::provider::account::record::ProviderAccountId;
 use crate::provider::id::ProviderId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
@@ -168,21 +169,19 @@ pub struct DaemonDataStoreUnavailableDetails {
     pub cause: KeychainRefusalCause,
 }
 
-/// Why the erase left an account signed in with its provider: no registered provider runs its
-/// sign-out (`noProvider`), the provider's own sign-out failed or was refused (`refused`), or it
-/// did not end within its bound (`timedOut`).
+/// Why an erase could not finish a provider sign-out or cleanup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum DataEraseSignOutFailure {
     /// No registered provider runs the account's sign-out.
     NoProvider,
-    /// The provider's own sign-out failed or was refused.
-    Refused,
-    /// The sign-out did not end within its bound.
+    /// The provider's own sign-out or a subsequent cleanup step failed.
+    Failed,
+    /// The operation did not end within its bound.
     TimedOut,
 }
 
-/// How an account the erase left signed in stood on the account list: listed there (`listed`),
+/// How an account stood on the account list before erase: listed there (`listed`),
 /// removed from it, its home kept (`removed`), or minted by a sign-in that did not finish, so it
 /// never reached the list (`signInUnfinished`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -196,19 +195,20 @@ pub enum DataEraseAccountListing {
     SignInUnfinished,
 }
 
-/// An account the erase could not sign out, which stays signed in with its provider once its home
-/// is deleted.
+/// One incomplete account operation, including a confirmed logout followed by failed cleanup.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
-pub struct DataEraseSignedInAccount {
+pub struct DataEraseAccountFailure {
     /// The account.
     pub account_id: ProviderAccountId,
     /// The account's provider, named here since a removed account has no row to name it.
     pub provider: ProviderId,
     /// How the account stood on the account list.
     pub listing: DataEraseAccountListing,
-    /// Why it was not signed out.
+    /// Whether the provider signed out before the failure.
+    pub sign_out_outcome: ProviderSignOutOutcome,
+    /// What interrupted sign-out or cleanup.
     pub cause: DataEraseSignOutFailure,
 }
 
@@ -218,11 +218,9 @@ pub struct DataEraseSignedInAccount {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct DaemonDataEraseResponse {
-    /// Each account left signed in with its provider, with why; empty when every one signed out.
-    pub signed_in_accounts: Vec<DataEraseSignedInAccount>,
-    /// Whether the account list could not all be read: none was signed out where it could not be
-    /// read at all, and a row naming no valid account or provider id was left signed in while the
-    /// rest were signed out.
+    /// Each account whose sign-out or cleanup failed.
+    pub account_failures: Vec<DataEraseAccountFailure>,
+    /// Whether the service could not identify all the accounts to sign out.
     pub is_account_list_unread: bool,
     /// Each session's own folder on another volume that stays once the data folder is gone, its
     /// volume not connected or its removal refused; empty when every one went.
@@ -303,7 +301,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<DaemonDataStoreUnavailableDetails>(),
         Definition::read::<DataEraseSignOutFailure>(),
         Definition::read::<DataEraseAccountListing>(),
-        Definition::read::<DataEraseSignedInAccount>(),
+        Definition::read::<DataEraseAccountFailure>(),
         Definition::read::<DaemonDataEraseResponse>(),
     ],
     constants: TS_CONSTANTS,

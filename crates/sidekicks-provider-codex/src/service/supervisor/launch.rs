@@ -5,14 +5,41 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sidekicks_std::mutex_lock::lock;
+use tokio_util::sync::CancellationToken;
 
 use crate::native_program::CodexNativeCommand;
 use crate::service::command_line::CodexHookCommands;
-use crate::service::home::CodexServiceKind;
+use crate::service::home::{CodexHomeKind, CodexServiceKind};
+use crate::service::supervisor::transition::event::SupervisorEvent;
 use crate::service::supervisor::{CodexService, LiveService};
 use crate::service::trust::{TerminalVerification, inherited_commands, verify_retained_terminal};
 use crate::session::errors::CodexError;
 use crate::transport::connection::CodexAppServerConnection;
+
+/// Only a service waiting for retirement can be reclaimed on its current connection.
+pub(super) enum TerminalAccess {
+    /// A send held for reconnect still belongs to this period of terminal reach.
+    Enabled(TerminalMessages),
+    /// Turning reach back on can cancel the retirement worker.
+    Retiring(CancellationToken),
+    /// Another service owns this home.
+    Replaced,
+}
+
+impl Default for TerminalAccess {
+    fn default() -> Self {
+        Self::Enabled(TerminalMessages(CancellationToken::new()))
+    }
+}
+
+/// A pending message loses permission when its reach or specific dial ends.
+pub(super) struct TerminalMessages(CancellationToken);
+
+impl Drop for TerminalMessages {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
 
 /// The retiring connection and the result of its own hook check.
 pub(in crate::service) struct TerminalReclaim {
@@ -94,6 +121,82 @@ impl CodexService {
         ))
     }
 
+    /// A message waiting for the next dial may survive a reconnect, but not a
+    /// retirement followed by a reclaim of the same service.
+    pub(crate) fn terminal_reach(&self) -> Option<CancellationToken> {
+        match &*lock(&self.terminal_access) {
+            TerminalAccess::Enabled(reach) => Some(reach.0.child_token()),
+            TerminalAccess::Retiring(_) | TerminalAccess::Replaced => None,
+        }
+    }
+
+    /// Capture before opening a seat. A reclaim of the very same connection
+    /// authorizes fresh work only, never a send waiting under its previous check.
+    pub(crate) fn terminal_dispatch(
+        &self,
+    ) -> Result<(Arc<CodexAppServerConnection>, CancellationToken), CodexError> {
+        let withdrawn = || CodexError::Transport {
+            detail: "This terminal session no longer accepts messages.".to_owned(),
+            cause: None,
+        };
+        let mut live = self.lock_live();
+        if !matches!(*lock(&self.terminal_access), TerminalAccess::Enabled(_)) {
+            return Err(withdrawn());
+        }
+        let primary = Arc::clone(live.open_connection()?);
+        let messages = live
+            .terminal_messages
+            .get_or_insert_with(|| TerminalMessages(primary.disconnected()));
+        let admission = messages.0.child_token();
+        drop(live);
+        // A locked-down copy disables its own hooks. Require the primary's verified
+        // commands and reject any change while reading them under the live lock.
+        drop(inherited_commands(self)?);
+        if admission.is_cancelled() {
+            return Err(withdrawn());
+        }
+        Ok((primary, admission))
+    }
+
+    /// Stop admitting new writes while existing terminal work drains.
+    pub(crate) fn retire_terminal(&self) -> CancellationToken {
+        let mut live = self.lock_live();
+        let mut access = lock(&self.terminal_access);
+        live.terminal_messages = None;
+        match &*access {
+            TerminalAccess::Retiring(retiring) => retiring.clone(),
+            TerminalAccess::Enabled(_) => {
+                let retiring = CancellationToken::new();
+                *access = TerminalAccess::Retiring(retiring.clone());
+                retiring
+            }
+            TerminalAccess::Replaced => {
+                let retired = CancellationToken::new();
+                retired.cancel();
+                retired
+            }
+        }
+    }
+
+    /// Whether the registry can reclaim this service from its retirement worker.
+    pub(crate) fn is_retiring_terminal(&self) -> bool {
+        matches!(*lock(&self.terminal_access), TerminalAccess::Retiring(_))
+    }
+
+    /// A side-by-side replacement cannot be reclaimed. Keep an existing retirement
+    /// armed until a fixed-socket stop succeeds or the registry reclaims it.
+    pub(crate) fn mark_replaced(&self) {
+        if self.home.kind == CodexHomeKind::PersonalFolder {
+            let mut live = self.lock_live();
+            let mut access = lock(&self.terminal_access);
+            live.terminal_messages = None;
+            if matches!(*access, TerminalAccess::Enabled(_)) {
+                *access = TerminalAccess::Replaced;
+            }
+        }
+        self.send(SupervisorEvent::Replaced);
+    }
+
     /// Recheck before restoring terminal access. A passive guest selection cannot
     /// launch hook discovery, so it may only reuse an already verified connection.
     pub(in crate::service) async fn prepare_terminal_reclaim(
@@ -135,10 +238,17 @@ impl CodexService {
                 cause: None,
             });
         }
+        let mut access = lock(&self.terminal_access);
+        let TerminalAccess::Retiring(retiring) = &*access else {
+            return Err(CodexError::Transport {
+                detail: "The Codex terminal changed during its hook check.".to_owned(),
+                cause: None,
+            });
+        };
         live.hook_commands = reclaim.verification.commands;
-        if let Some(retiring) = lock(&self.retiring_terminal).take() {
-            retiring.cancel();
-        }
+        retiring.cancel();
+        *access = TerminalAccess::default();
+        drop(access);
         if reclaim.verification.restart {
             self.request_planned_restart();
         }

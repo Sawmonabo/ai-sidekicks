@@ -6,28 +6,61 @@
 //! folder or on an empty one of the daemon's own standing in for it.
 
 use std::future::Future;
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_platforms::Spawner;
+use sidekicks_platforms::wsl::LaunchPolicy;
 use sidekicks_provider::account::command::{preferred_account_place, preferred_guest};
-use sidekicks_provider::account::read_folder::ReadFolder;
+use sidekicks_provider::account::credential_home::home_path;
+use sidekicks_provider::account::credential_home::marks::MarkedHome;
+use sidekicks_provider::account::read_folder::{ReadFolder, ReadFolderSelection};
+use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::wsl::{GuestHome, GuestTarget};
+use sidekicks_std::file::run_on_blocking_thread;
 use sidekicks_std::keyed_lock::{KeyHold, KeyWait};
+use sidekicks_std::mutex_lock::lock;
+use tokio::sync::OwnedRwLockReadGuard;
 use tokio::sync::futures::Notified;
+use tokio_util::sync::CancellationToken;
 
-use crate::service::home::{CodexHomeKind, CodexServiceHome};
-use crate::service::registry::CodexServiceRegistry;
+use crate::service::home::{CodexConversationHome, CodexHomeKind, CodexServiceHome};
+use crate::service::process::LaunchFolders;
 use crate::service::registry::personal_folder::read::ReadFolderAction;
-use crate::service::registry::transient::{HeldTransientService, TRANSIENT_HOLDS, TransientUse};
+use crate::service::registry::retire::HomeLookup;
+use crate::service::registry::transient::{
+    HeldTransientService, TRANSIENT_HOLDS, TransientUse, withdrawn_refusal,
+};
+use crate::service::registry::{CodexServiceRegistry, RegisteredServices, switching_home};
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
+use crate::transport::connection::CodexAppServerConnection;
 
 /// A service a caller holds on an account's home: the home's lasting service, which it
 /// leaves running, or the transient service there, which the last holder's release or drop stops.
-pub(crate) struct HeldServiceOnHome(HeldService);
+pub(crate) struct HeldServiceOnHome {
+    selected: HeldService,
+    services: Arc<Mutex<RegisteredServices>>,
+    // Replacement must not move the home between verification and a queued request.
+    _enrollment: Option<OwnedRwLockReadGuard<()>>,
+}
+
+/// One purge holds the original removal record and the actual conversation folder.
+/// Several removed accounts can have conversations in the same switching folder.
+#[derive(Clone)]
+pub(crate) struct RemovedHome(Arc<RemovedSelection>);
+
+struct RemovedSelection {
+    original: MarkedHome,
+    data: PathBuf,
+    target: ReadFolderSelection,
+    guest: Option<Arc<GuestHome>>,
+    spawner: Spawner,
+}
 
 // Which service a caller holds.
 enum HeldService {
@@ -37,18 +70,58 @@ enum HeldService {
 
 /// Which service a hold on a home may take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum HomeHold {
+pub(super) enum HomeHold<'a> {
     /// The home's lasting service, or the folder's terminal or joined one, while it serves, else
     /// the shared transient service.
     ServingFirst,
+    /// The original selection of a window start, even if the account moves.
+    Selected,
     /// May run a sign-in or an account check on the mounted home in a distribution.
-    Credentials,
+    Credentials(&'a ProviderAccountFolders),
     /// The shared transient service alone, never a service the home already runs.
     TransientOnly,
     /// The shared transient service alone, on a folder of the daemon's own that the caller who
     /// makes the service empties and makes first, and that the service's retirement removes.
     OwnFolder,
 }
+
+impl RemovedHome {
+    /// The guest must hold the same folder while the launch waits for its spawner.
+    pub(in crate::service) fn target(&self) -> &ReadFolderSelection {
+        &self.0.target
+    }
+
+    /// Check the original registration and the exact entry the provider will open.
+    pub(in crate::service) fn verify_entry(&self) -> io::Result<()> {
+        self.0
+            .original
+            .verify_removed(&self.0.data, &crate::DESCRIPTOR)?;
+        self.target().verify_entry()
+    }
+
+    /// Require the selected guest roots and any marked local account on the live channel.
+    pub(in crate::service) async fn verify_guest(&self) -> io::Result<()> {
+        if let Some(guest) = &self.0.guest {
+            guest
+                .check_running_account_home(
+                    &self.0.spawner,
+                    &crate::DESCRIPTOR,
+                    &self.0.original.account_id,
+                )
+                .await
+                .map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+}
+
+impl PartialEq for RemovedHome {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for RemovedHome {}
 
 impl CodexServiceRegistry {
     /// For display reads with no session, reuse a live service on the account's preferred
@@ -97,51 +170,91 @@ impl CodexServiceRegistry {
         Reading: Future<Output = Result<Answer, Failure>>,
         Failure: From<CodexError>,
     {
-        let home = self.resolve_home(provider_account_id, guest).await?;
+        let (home, folders) = self.resolve_home(provider_account_id, guest).await?;
         let held = self
             .hold_service(
                 home,
-                Some(provider_account_id),
+                Some((provider_account_id, folders)),
                 guest,
                 HomeHold::ServingFirst,
             )
             .await?;
-        read(Arc::clone(held.service())).await
+        held.access(read).await
     }
 
-    /// Runs `read`, which no session names, on a started service held on `home`, as
-    /// [`Self::hold_service_on_home`] holds one, let go once `read` settled. Fails as the hold
-    /// fails and as `read` fails.
+    /// Hold the service on the window turn's original folders. Refuse any move or replacement.
+    pub(crate) async fn hold_selected_account_home(
+        &self,
+        account: &ProviderAccountId,
+        guest: Option<&Arc<GuestHome>>,
+        folders: &ProviderAccountFolders,
+    ) -> Result<HeldServiceOnHome, CodexError> {
+        let (home, current) = self.resolve_home(account, guest).await?;
+        if &current != folders {
+            return Err(withdrawn_refusal());
+        }
+        self.hold_service(home, Some((account, current)), guest, HomeHold::Selected)
+            .await
+    }
+
+    /// Reacquire the original account after a restart that needs exclusive enrollment.
+    /// Refuse a withdrawn account or a change of folders even if the paths are reused.
+    pub(crate) async fn hold_after_restart<Restart>(
+        &self,
+        original: &Arc<CodexService>,
+        restart: impl FnOnce() -> Restart,
+    ) -> Result<HeldServiceOnHome, CodexError>
+    where
+        Restart: Future<Output = Result<(), CodexError>>,
+    {
+        let home = original.home();
+        let account = home.provider_account_id().ok_or_else(withdrawn_refusal)?;
+        let lookup = {
+            let registered = self.lock();
+            if !registered
+                .by_home
+                .get(&home.codex_home)
+                .is_some_and(|current| Arc::ptr_eq(current, original))
+            {
+                return Err(withdrawn_refusal());
+            }
+            registered.begin_lookup(account)?
+        };
+        restart().await?;
+        let guest = original.dependencies().guest.as_ref();
+        let (resolved, folders) = self.resolve_home(account, guest).await?;
+        if &resolved != home {
+            return Err(withdrawn_refusal());
+        }
+        original.bind_account_folders(&folders, None)?;
+        let current = {
+            let registered = self.lock();
+            registered.check_lookup(Some(&lookup), &home.codex_home)?;
+            registered
+                .by_home
+                .get(&home.codex_home)
+                .filter(|current| current.home() == home)
+                .cloned()
+                .ok_or_else(withdrawn_refusal)?
+        };
+        self.start_hold(HeldService::Lasting(current), guest, Some(&folders))
+            .await
+    }
+
+    /// Reads an account's selected credential folders through the service held
+    /// on that home. Fails if the folders or service change or the read fails.
     pub(crate) async fn read_on_home<Answer, Failure, Reading>(
         &self,
         home: CodexServiceHome,
+        folders: &ProviderAccountFolders,
         read: impl FnOnce(Arc<CodexService>) -> Reading,
     ) -> Result<Answer, Failure>
     where
         Reading: Future<Output = Result<Answer, Failure>>,
         Failure: From<CodexError>,
     {
-        let held = if home.provider_account_id().is_some() {
-            self.hold_credential_service(home).await?
-        } else {
-            self.hold_service_on_home(home).await?
-        };
-        read(Arc::clone(held.service())).await
-    }
-
-    /// A started service on `home`, an account's home or the person's own Codex folder its caller
-    /// names, never resolved: the home's lasting service, or the folder's terminal or joined one,
-    /// while it serves; else the transient service on the home of `home`'s kind, joined where one
-    /// runs and otherwise made once the caller holds the home under that kind, which every caller
-    /// of that kind shares while any holds it; a caller of another kind holds the home under its
-    /// own. Fails as the service's start fails, and once the daemon is shutting down where it
-    /// would take a transient service.
-    pub(crate) async fn hold_service_on_home(
-        &self,
-        home: CodexServiceHome,
-    ) -> Result<HeldServiceOnHome, CodexError> {
-        self.hold_service(home, None, None, HomeHold::ServingFirst)
-            .await
+        let held = self.hold_credential_service(home, folders).await?;
+        held.access(read).await
     }
 
     /// Holds a service for account commands, using the mounted sign-in only if Codex is
@@ -149,29 +262,126 @@ impl CodexServiceRegistry {
     pub(crate) async fn hold_credential_service(
         &self,
         home: CodexServiceHome,
+        folders: &ProviderAccountFolders,
     ) -> Result<HeldServiceOnHome, CodexError> {
-        self.hold_service(home, None, None, HomeHold::Credentials)
+        self.hold_service(home, None, None, HomeHold::Credentials(folders))
             .await
     }
 
-    /// Holds a private service in a pasted key's temporary folder. The key stays in memory.
-    pub(crate) async fn hold_token_status_service(
+    /// An API key only lives in the named account's current process. Refuse a
+    /// draining or withdrawn owner instead of sending a logout to its replacement.
+    pub(crate) async fn hold_api_key_service(
         &self,
-        folder: &Path,
+        account: &ProviderAccountId,
+        folders: &ProviderAccountFolders,
+    ) -> Result<Option<HeldServiceOnHome>, CodexError> {
+        let path = &folders.configuration_folder;
+        let service = {
+            let registered = self.lock();
+            registered.check_admission(Some(account), path)?;
+            let Some(service) = registered
+                .by_home
+                .get(path)
+                .filter(|service| service.is_serving())
+            else {
+                if registered
+                    .replaced
+                    .iter()
+                    .any(|service| service.home().codex_home == *path && service.is_serving())
+                {
+                    return Err(withdrawn_refusal());
+                }
+                return Ok(None);
+            };
+            if !matches!(&service.home().kind, CodexHomeKind::ApiKeyAccount(id) if id == account) {
+                return Err(withdrawn_refusal());
+            }
+            Arc::clone(service)
+        };
+        self.start_hold(HeldService::Lasting(service), None, Some(folders))
+            .await
+            .map(Some)
+    }
+
+    /// Keep a removed payer's selection private through retirement. A missing conversation
+    /// folder fails the purge, even when another service has already opened that path.
+    pub(super) async fn hold_removed_home(
+        &self,
+        original: MarkedHome,
+        home: CodexConversationHome,
+        guest: Option<Arc<GuestHome>>,
+        lookup: &HomeLookup<'_>,
+    ) -> Result<(HeldServiceOnHome, LaunchFolders), DriverError> {
+        let data = self.data_folder().to_owned();
+        let mut location = guest;
+        let spawner = self.dependencies.spawner.clone();
+        let selected = run_on_blocking_thread(move || {
+            let root = location.as_ref().map_or(&data, |guest| &guest.data);
+            let folder = match home {
+                CodexConversationHome::Account => home_path(root, &original.account_id),
+                CodexConversationHome::Switching => switching_home(root),
+            };
+            let target = ReadFolderSelection::open_existing(&data, location.as_deref(), folder)?;
+            if let Some(guest) = location.as_mut() {
+                Arc::make_mut(guest).retain_conversation_home(
+                    &target,
+                    (home == CodexConversationHome::Account).then_some(&original),
+                )?;
+            }
+            Ok(RemovedHome(Arc::new(RemovedSelection {
+                original,
+                data,
+                target,
+                guest: location,
+                spawner,
+            })))
+        })
+        .await
+        .map_err(|error| DriverError::Internal(Box::new(error)))?;
+        let hold = TRANSIENT_HOLDS
+            .acquire(CodexServiceHome {
+                codex_home: selected.target().host_path().to_owned(),
+                kind: CodexHomeKind::RemovedAccount,
+            })
+            .await;
+        let hold = self.settle_prior_transient(hold).await?;
+        let guest = selected.0.guest.as_ref();
+        let transient = self.transient_service(
+            hold,
+            guest.map(|guest| (guest, selected.target().path())),
+            TransientUse::Removed(&selected, lookup),
+        )?;
+        let held = self
+            .start_hold(HeldService::Transient(transient), guest, None)
+            .await?;
+        Ok((held, LaunchFolders::Removed(selected)))
+    }
+
+    /// Hold an exclusive probe or key check until its service stops. Refuse changed storage,
+    /// a failed start or a request to run a persistent home in a disposable directory.
+    pub(crate) async fn hold_read_service(
+        &self,
+        folder: ReadFolder,
         guest: Option<&Arc<GuestHome>>,
+        kind: CodexHomeKind,
     ) -> Result<HeldServiceOnHome, CodexError> {
+        if !kind.is_temporary_read() {
+            return Err(withdrawn_refusal());
+        }
+        let path = folder.path().to_owned();
         let home = CodexServiceHome {
-            kind: CodexHomeKind::TokenStatusRead,
-            codex_home: guest.map_or_else(|| folder.to_owned(), |guest| guest.host_path(folder)),
+            kind,
+            codex_home: folder.selection().host_path().to_owned(),
         };
         let hold = TRANSIENT_HOLDS.acquire(home).await;
         let hold = self.settle_prior_transient(hold).await?;
         let transient = self.transient_service(
             hold,
-            guest.map(|guest| (guest, folder)),
-            TransientUse::Private,
+            guest.map(|guest| (guest, path.as_path())),
+            TransientUse::Temporary(folder),
         )?;
-        self.hold_transient(transient, guest).await
+        self.start_hold(HeldService::Transient(transient), guest, None)
+            .await
     }
 
     /// Selects an installation for a read with no project, failing when it cannot be reached.
@@ -197,28 +407,39 @@ impl CodexServiceRegistry {
             .filter(|service| service.is_serving())
     }
 
-    /// A started service on `home` of the kind `hold` may take, as `hold_service_on_home` holds
-    /// one; given the account `provider_account_id` the home was resolved for, its home is
-    /// resolved again once the caller holds it, and a home it moved to is followed. Fails as the
-    /// resolve and the start fail, and as an own folder cannot be emptied or made.
+    /// A started service on `home` of the kind `hold` may take, shared by callers on that
+    /// home of the same kind. Resolve a registered account again once the caller
+    /// holds it. Only ordinary reads follow moves. Refuse replacements at the selected paths.
+    /// Fails if selection, folder preparation or service startup fails.
     pub(super) async fn hold_service(
         &self,
         mut home: CodexServiceHome,
-        provider_account_id: Option<&ProviderAccountId>,
+        mut registered: Option<(&ProviderAccountId, ProviderAccountFolders)>,
         guest: Option<&Arc<GuestHome>>,
-        hold: HomeHold,
+        hold: HomeHold<'_>,
     ) -> Result<HeldServiceOnHome, CodexError> {
-        let may_take_serving = matches!(hold, HomeHold::ServingFirst | HomeHold::Credentials);
+        let may_take_serving = !matches!(hold, HomeHold::TransientOnly | HomeHold::OwnFolder);
+        let account = home.provider_account_id().cloned();
+        let lookup = if let Some(id) = &account {
+            self.retry_account_withdrawal(id).await?;
+            Some(self.lock().begin_lookup(id)?)
+        } else {
+            None
+        };
         // The caller's place in line for the home, kept while it waits on.
         let mut waiting = None;
         loop {
+            let folders = match hold {
+                HomeHold::Credentials(folders) => Some(folders),
+                _ => registered.as_ref().map(|(_, folders)| folders),
+            };
             // Armed before the looks, so a transient shared after them still wakes the wait.
             let shared = self.transient_shared();
             let notified = shared.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             let lasting = || {
-                let service = if provider_account_id.is_some() {
+                let service = if home.provider_account_id().is_some() {
                     self.home_service(&home.codex_home)
                 } else {
                     self.service_on(&home.codex_home)
@@ -228,13 +449,9 @@ impl CodexServiceRegistry {
             let selected = if may_take_serving && let Some(service) = lasting() {
                 HeldService::Lasting(service)
             } else if let Some(transient) = self.join_shared_transient(&home)
-                && (hold == HomeHold::Credentials || !transient.service().uses_mounted_home())
+                && (matches!(hold, HomeHold::Credentials(_))
+                    || !transient.service().uses_mounted_home())
             {
-                if hold == HomeHold::Credentials
-                    && let Some(guest) = &transient.service().dependencies().guest
-                {
-                    self.check_mounted_home(guest, &home).await?;
-                }
                 HeldService::Transient(transient)
             } else {
                 let Some(home_hold) = take_home(&home, &mut waiting, notified).await else {
@@ -243,15 +460,31 @@ impl CodexServiceRegistry {
                 if may_take_serving && let Some(service) = lasting() {
                     HeldService::Lasting(service)
                 } else {
-                    HeldService::Transient(self.publish_transient(home_hold, guest, hold).await?)
+                    HeldService::Transient(
+                        self.publish_transient(home_hold, guest, hold, lookup.as_ref(), folders)
+                            .await?,
+                    )
                 }
             };
             // A removal before publication fails the lookup. After publication it can
             // find and retire this exact holder, even if the caller waited for it.
-            if let Some(account) = provider_account_id {
-                let resolved = self.resolve_home(account, guest).await?;
+            if let Some((account, original)) = &registered {
+                let (resolved, current) = self.resolve_home(account, guest).await?;
+                if current != *original
+                    && (current.configuration_folder == original.configuration_folder
+                        || resolved == home)
+                {
+                    return Err(CodexError::Transport {
+                        detail: "The Codex account folder changed.".to_owned(),
+                        cause: None,
+                    });
+                }
                 if resolved != home {
+                    if hold == HomeHold::Selected {
+                        return Err(withdrawn_refusal());
+                    }
                     home = resolved;
+                    registered = Some((*account, current));
                     continue;
                 }
                 if let HeldService::Lasting(service) = &selected
@@ -260,10 +493,9 @@ impl CodexServiceRegistry {
                     continue;
                 }
             }
-            return match selected {
-                HeldService::Lasting(service) => self.hold_lasting(service, guest).await,
-                HeldService::Transient(transient) => self.hold_transient(transient, guest).await,
-            };
+            self.lock()
+                .check_lookup(lookup.as_ref(), &home.codex_home)?;
+            return self.start_hold(selected, guest, folders).await;
         }
     }
 
@@ -271,7 +503,9 @@ impl CodexServiceRegistry {
         &self,
         mut home_hold: KeyHold<'static, CodexServiceHome>,
         guest: Option<&Arc<GuestHome>>,
-        hold: HomeHold,
+        hold: HomeHold<'_>,
+        lookup: Option<&HomeLookup<'_>>,
+        folders: Option<&ProviderAccountFolders>,
     ) -> Result<Arc<HeldTransientService>, CodexError> {
         home_hold = self.settle_prior_transient(home_hold).await?;
         let is_own_folder = hold == HomeHold::OwnFolder;
@@ -295,7 +529,7 @@ impl CodexServiceRegistry {
                     cause: Some(Box::new(error)),
                 })??;
         }
-        let mounted = if hold == HomeHold::Credentials {
+        let mounted = if matches!(hold, HomeHold::Credentials(_)) {
             self.preferred_guest(None)
                 .await
                 .map_err(CodexError::Driver)?
@@ -303,10 +537,17 @@ impl CodexServiceRegistry {
             None
         };
         let sqlite = if let Some(guest) = &mounted {
-            self.check_mounted_home(guest, home_hold.key()).await?;
+            let account = home_hold
+                .key()
+                .provider_account_id()
+                .expect("only an account home is mounted");
+            guest
+                .check_account_home(&self.dependencies.spawner, &crate::DESCRIPTOR, account)
+                .await
+                .map_err(CodexError::Driver)?;
             let sqlite = ReadFolder::create(
                 &self.dependencies.data_folder,
-                Some(guest),
+                Some((guest, &self.dependencies.spawner)),
                 &["codex", "credential-reads"],
             )
             .await
@@ -315,42 +556,38 @@ impl CodexServiceRegistry {
         } else {
             None
         };
-        self.share_transient_service(home_hold, is_own_folder, mounted.as_ref().or(guest), sqlite)
+        self.share_transient_service(
+            home_hold,
+            is_own_folder,
+            mounted.as_ref().or(guest),
+            sqlite,
+            lookup,
+            folders,
+        )
     }
 
-    async fn check_mounted_home(
-        &self,
-        guest: &GuestHome,
-        home: &CodexServiceHome,
-    ) -> Result<(), CodexError> {
-        if let Some(account) = home.provider_account_id() {
-            guest
-                .check_account_home(&self.dependencies.spawner, &crate::DESCRIPTOR, account)
-                .await
-                .map_err(CodexError::Driver)?;
-        }
-        Ok(())
-    }
-
-    /// The home of `provider_account_id`'s account now. Fails as the home's resolve fails.
+    /// Resolve both the service path and the original credentials. A distribution
+    /// uses its local home for the service and the host folders for the login.
     pub(crate) async fn resolve_home(
         &self,
         provider_account_id: &ProviderAccountId,
         guest: Option<&Arc<GuestHome>>,
-    ) -> Result<CodexServiceHome, CodexError> {
-        let mut home = self
+    ) -> Result<(CodexServiceHome, ProviderAccountFolders), CodexError> {
+        let (folders, kind) = self
             .homes
             .codex_home_for(provider_account_id)
             .await
             .map_err(CodexError::Driver)?;
-        if let Some(guest) = guest {
+        let codex_home = if let Some(guest) = guest {
             let account = guest
                 .account
                 .as_ref()
                 .expect("an account read resolves its local home");
-            home.codex_home = guest.host_path(&account.local);
-        }
-        Ok(home)
+            guest.host_path(&account.local)
+        } else {
+            folders.configuration_folder.clone()
+        };
+        Ok((CodexServiceHome { codex_home, kind }, folders))
     }
 
     /// Waits for a lasting service to start or reconnect and leaves it running after the read.
@@ -360,30 +597,113 @@ impl CodexServiceRegistry {
         service: Arc<CodexService>,
         guest: Option<&Arc<GuestHome>>,
     ) -> Result<HeldServiceOnHome, CodexError> {
-        let bound = self.dependencies.startup_timeout;
-        if service.may_start_for(guest)? {
-            service.ensure_started(bound).await?;
-        } else {
-            service.join_start(bound).await?;
-        }
-        Ok(HeldServiceOnHome::lasting(service))
+        self.start_hold(HeldService::Lasting(service), guest, None)
+            .await
     }
 
-    // Holds `transient` once it is started, the start shared with every holder. Fails as the start
-    // fails, a withdrawn one's among them, this hold then let go.
-    async fn hold_transient(
+    // A wait for another holder, guest discovery or a previous retirement can
+    // outlive the original selection. Recheck it at launch and after startup.
+    async fn start_hold(
         &self,
-        transient: Arc<HeldTransientService>,
+        selected: HeldService,
         guest: Option<&Arc<GuestHome>>,
+        folders: Option<&ProviderAccountFolders>,
     ) -> Result<HeldServiceOnHome, CodexError> {
-        self.start_shared_transient(&transient, guest).await?;
-        Ok(HeldServiceOnHome(HeldService::Transient(transient)))
+        // Never wait behind a replacement while owning an account lock. Once
+        // admitted, verify that the selected supervisor still owns this home.
+        let enrollment = match &selected {
+            HeldService::Lasting(service) if service.home().provider_account_id().is_some() => {
+                Some(
+                    Arc::clone(&service.enrollment)
+                        .try_read_owned()
+                        .map_err(|_| CodexError::Transport {
+                            detail: "The Codex account is changing services.".to_owned(),
+                            cause: None,
+                        })?,
+                )
+            }
+            _ => None,
+        };
+        let held = HeldServiceOnHome {
+            selected,
+            services: Arc::clone(&self.services),
+            _enrollment: enrollment,
+        };
+        if let Some(folders) = folders {
+            let sqlite = match &held.selected {
+                HeldService::Lasting(_) => None,
+                HeldService::Transient(transient) => transient.read_folder.as_ref(),
+            };
+            held.service().bind_account_folders(folders, sqlite)?;
+        }
+        // Borrowing an active supervisor never grants its wake permission to a passive read.
+        let policy = if guest.is_some_and(|home| GuestTarget::Selected(home).running_only()) {
+            LaunchPolicy::RunningOnly
+        } else {
+            LaunchPolicy::AllowBoot
+        };
+        held.verify_with_policy(policy).await?;
+        let bound = self.dependencies.startup_timeout;
+        match &held.selected {
+            HeldService::Lasting(service) if service.may_start_for(guest)? => {
+                service.ensure_started(bound).await?
+            }
+            HeldService::Lasting(service) => service.join_start(bound).await?,
+            HeldService::Transient(transient) => {
+                self.start_shared_transient(transient, guest).await?
+            }
+        }
+        held.verify().await?;
+        Ok(held)
     }
 }
 
 impl CodexService {
-    /// Reuse only a service on the selected disk. A passive read may start a service
-    /// through its own live channel, but cannot trigger another holder's active launcher.
+    /// A removal mark participates in withdrawal without naming a signed-in payer.
+    pub(super) fn home_owner(&self) -> Option<ProviderAccountId> {
+        if self.home().kind == CodexHomeKind::RemovedAccount
+            && let LaunchFolders::Removed(home) = self.launch_check()?.folders
+        {
+            return Some(home.0.original.account_id.clone());
+        }
+        self.home().provider_account_id().cloned()
+    }
+
+    /// Check the bound host entries and the guest's original selection, including a
+    /// guest-local account. Return the same entries for a final blocking check.
+    pub(super) async fn verify_launch_folders(
+        &self,
+        policy: LaunchPolicy,
+    ) -> Result<LaunchFolders, CodexError> {
+        let check = self.launch_check().ok_or_else(withdrawn_refusal)?;
+        let dependencies = self.dependencies();
+        match (
+            &dependencies.guest,
+            self.home().provider_account_id(),
+            policy,
+        ) {
+            (Some(guest), Some(account), LaunchPolicy::RunningOnly) => {
+                guest
+                    .check_running_account_home(&dependencies.spawner, &crate::DESCRIPTOR, account)
+                    .await
+                    .map_err(CodexError::Driver)?;
+                check.folders.verify().await
+            }
+            (Some(guest), Some(account), LaunchPolicy::AllowBoot) => {
+                check
+                    .folders
+                    .verify_guest(&dependencies.spawner, guest, account)
+                    .await
+            }
+            _ => check.folders.verify().await,
+        }
+        .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
+        Ok(check.folders)
+    }
+
+    /// Reuse only a service on the selected disk and account directory.
+    /// A passive read may start a service through its own live channel,
+    /// but cannot trigger another holder's active launcher.
     pub(super) fn may_start_for(&self, guest: Option<&Arc<GuestHome>>) -> Result<bool, CodexError> {
         let Some(selected) = guest else {
             return Ok(true);
@@ -392,7 +712,12 @@ impl CodexService {
             .dependencies()
             .guest
             .as_deref()
-            .filter(|home| home.shares_storage(selected))
+            .filter(|home| {
+                home.shares_storage(selected)
+                    && (self.home().provider_account_id().is_none()
+                        || selected.account.is_none()
+                        || home.account == selected.account)
+            })
             .ok_or_else(|| CodexError::Transport {
                 detail: "The distribution's Codex storage changed.".to_owned(),
                 cause: None,
@@ -401,24 +726,126 @@ impl CodexService {
             || GuestTarget::Selected(serving).running_only())
     }
 
-    /// A service in recovery or moving to another account cannot confirm this account's data.
+    /// Outside recovery use the ready service's primary connection.
     pub(crate) fn serves_account(&self, account: &ProviderAccountId) -> bool {
         self.is_serving()
             && !self.is_coming_back()
-            && self.dependencies().switching.held_switch_on(self).is_none()
+            && self
+                .connection()
+                .is_ok_and(|live| self.serves_account_on(account, &live))
+    }
+
+    /// Captures the current payer on this exact connection. Also recheck
+    /// the dial after a wait since a redial may keep the same account.
+    pub(crate) fn current_payment(
+        &self,
+        account: &ProviderAccountId,
+        connection: &CodexAppServerConnection,
+    ) -> Option<CancellationToken> {
+        let payment = if self.uses_handed_login() {
+            self.dependencies().switching.current_payment(account)?
+        } else {
+            self.dependencies().switching.withdrawing.child_token()
+        };
+        (self.serves_account_on(account, connection) && !payment.is_cancelled()).then_some(payment)
+    }
+
+    /// Confirm this exact connection's payer. Recovery can use an adopted connection
+    /// while it is restoring the attached sessions, before publishing readiness.
+    pub(crate) fn serves_account_on(
+        &self,
+        account: &ProviderAccountId,
+        connection: &CodexAppServerConnection,
+    ) -> bool {
+        let switching = &self.dependencies().switching;
+        switching.check_sign_in(self).is_ok()
             && self.provider_account_id().as_ref() == Some(account)
+            && self
+                .connection()
+                .is_ok_and(|live| std::ptr::eq(live.as_ref(), connection))
+            && !connection.is_closed()
     }
 }
 
 impl HeldServiceOnHome {
+    /// Stop a pending write when this exact service is withdrawn.
+    pub(crate) fn withdrawal(&self) -> &CancellationToken {
+        &self.service().dependencies().switching.withdrawing
+    }
+
+    /// Reject withdrawal or replaced folders without starting a disconnected guest.
+    pub(crate) async fn verify(&self) -> Result<(), CodexError> {
+        self.verify_with_policy(LaunchPolicy::RunningOnly).await
+    }
+
+    async fn verify_with_policy(&self, policy: LaunchPolicy) -> Result<(), CodexError> {
+        let service = self.service();
+        let home = service.home();
+        let owner = service.home_owner();
+        let account = owner.as_ref();
+        if account.is_none() && home.kind == CodexHomeKind::RemovedAccount {
+            return Err(withdrawn_refusal());
+        }
+        if account.is_none()
+            && home.kind != CodexHomeKind::Switching
+            && !home.kind.is_temporary_read()
+        {
+            return Ok(());
+        }
+        let check_current = || {
+            let registered = lock(&self.services);
+            registered.check_admission(account, &home.codex_home)?;
+            let current = match &self.selected {
+                HeldService::Lasting(_) => registered
+                    .by_home
+                    .get(&home.codex_home)
+                    .is_some_and(|live| Arc::ptr_eq(live, service)),
+                HeldService::Transient(transient) => {
+                    !transient.is_withdrawn()
+                        && registered
+                            .transient
+                            .iter()
+                            .any(|live| Arc::ptr_eq(live, service))
+                }
+            };
+            if !current || service.is_shut_down() || self.withdrawal().is_cancelled() {
+                return Err(withdrawn_refusal());
+            }
+            Ok(())
+        };
+        check_current()?;
+        service.verify_launch_folders(policy).await?;
+        check_current()
+    }
+
+    /// Run one operation on this hold. Refuse its result if the folders changed
+    /// during the request, including when the provider refused it.
+    pub(crate) async fn access<Answer, Failure, Operation>(
+        &self,
+        operation: impl FnOnce(Arc<CodexService>) -> Operation,
+    ) -> Result<Answer, Failure>
+    where
+        Operation: Future<Output = Result<Answer, Failure>>,
+        Failure: From<CodexError>,
+    {
+        self.verify().await?;
+        let answer = operation(Arc::clone(self.service())).await;
+        self.verify().await?;
+        answer
+    }
+
     /// Holds a lasting service without starting it, so a purge can check for a restart first.
-    pub(super) fn lasting(service: Arc<CodexService>) -> Self {
-        Self(HeldService::Lasting(service))
+    pub(super) fn lasting(registry: &CodexServiceRegistry, service: Arc<CodexService>) -> Self {
+        Self {
+            selected: HeldService::Lasting(service),
+            services: Arc::clone(&registry.services),
+            _enrollment: None,
+        }
     }
 
     /// The service held.
     pub(crate) fn service(&self) -> &Arc<CodexService> {
-        match &self.0 {
+        match &self.selected {
             HeldService::Lasting(service) => service,
             HeldService::Transient(transient) => transient.service(),
         }
@@ -426,15 +853,15 @@ impl HeldServiceOnHome {
 
     /// Whether the service held is the home's transient one rather than its lasting one.
     pub(crate) fn is_transient(&self) -> bool {
-        matches!(self.0, HeldService::Transient(_))
+        matches!(self.selected, HeldService::Transient(_))
     }
 
     /// Lets the service go and answers once a transient one has stopped and the registry forgot
     /// it: at once where this was its last holder, else once every other holder let it go too; a
-    /// lasting one runs on. The daemon's stop, which stops a transient one itself, ends the wait.
-    pub(crate) async fn release(self) {
-        match self.0 {
-            HeldService::Lasting(_) => {}
+    /// lasting one runs on. Fails when retirement cannot be confirmed.
+    pub(crate) async fn release(self) -> Result<(), CodexError> {
+        match self.selected {
+            HeldService::Lasting(_) => Ok(()),
             HeldService::Transient(transient) => HeldTransientService::release(transient).await,
         }
     }

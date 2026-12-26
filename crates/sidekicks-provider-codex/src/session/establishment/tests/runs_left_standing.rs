@@ -7,6 +7,7 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_provider::driver::session_control::{LiveRunResume, ProviderTurnAnswer};
 use sidekicks_provider::driver::test_registry::new_run_id;
+use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 
 use super::adoption::{AdoptionScript, CONTINUATION_TURN, CUT_TURN, adopt, lead_run, turn_ends};
 use crate::service::supervisor::test_service::{
@@ -100,7 +101,7 @@ async fn no_turn_continues_a_run_the_rows_leave_as_it_stands(
     #[case] is_cut_turn_bound: bool,
 ) {
     let scripted = if is_joined {
-        start_scripted_joined_service()
+        start_scripted_joined_service(Some(test_provider_account_id()))
     } else {
         start_scripted_codex_service()
     };

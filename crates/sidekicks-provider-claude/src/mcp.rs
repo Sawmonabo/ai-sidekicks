@@ -110,7 +110,17 @@ async fn read_at_home(
         }
     };
     let has_managed_mcp_file = managed_mcp_servers.is_some();
-    let (person, plugin_home) = driver.mcp_config_in(guest.as_deref()).await;
+    let profile = match driver.mcp_config_in(guest.as_deref()).await {
+        Ok(profile) => Some(profile),
+        Err(error) => {
+            tracing::warn!(
+                error = %sanitize_failure_chain(&error, FAILURE_TEXT_MAX_CODE_POINTS),
+                "Claude Code's personal profile could not be read"
+            );
+            refused_config_files.push(McpConfigFile::PluginList);
+            None
+        }
+    };
     let roots: Vec<ClaudeMcpRoot> = request
         .attached_roots
         .iter()
@@ -122,7 +132,11 @@ async fn read_at_home(
             ),
         })
         .collect();
-    let installed_plugins = match read_installed_plugin_roots(&plugin_home).await {
+    let plugins = match &profile {
+        Some((_, home)) => read_installed_plugin_roots(home).await,
+        None => Ok(Vec::new()),
+    };
+    let installed_plugins = match plugins {
         Ok(plugins) => plugins,
         // Logged at `debug`: the list names the refused file, and it is read on each read.
         Err(error) if is_refused(&error) => {
@@ -140,15 +154,19 @@ async fn read_at_home(
         }
     };
     let config_sources = ClaudeMcpConfigSources {
-        person: &person,
+        person: profile.as_ref().map(|(files, _)| files),
         installed_plugins: &installed_plugins,
         roots: &roots,
     };
     let plugin_verdicts = async {
-        if guest.is_none() && request.asks_plugin_verdicts && !installed_plugins.is_empty() {
+        if let Some((_, plugin_home)) = &profile
+            && guest.is_none()
+            && request.asks_plugin_verdicts
+            && !installed_plugins.is_empty()
+        {
             driver
                 .plugin_list
-                .read_verdicts(&plugin_home, &installed_plugins)
+                .read_verdicts(plugin_home, &installed_plugins)
                 .await
         } else {
             BTreeMap::new()
@@ -198,7 +216,10 @@ async fn read_at_home(
             }
         }
     }
-    let mut probe_readings = if request.is_refresh {
+    let mut probe_readings = if request.is_refresh
+        && !reading.is_person_config_refused
+        && let Some((person, _)) = &profile
+    {
         loads::refresh_loads(
             driver,
             &mut reading,

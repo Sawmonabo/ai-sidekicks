@@ -182,6 +182,7 @@ impl McpMutationService {
             operation: operation.method().to_owned(),
             binding: key,
             request_digest,
+            selection_digest: None,
             before_digest: None,
             after_digest: None,
             wanted_enabled: None,
@@ -238,7 +239,7 @@ impl McpMutationService {
             };
             return response_of(
                 self.parts
-                    .write_and_settle(operation, driver, &intent, &receipt_key, write, before)
+                    .write_and_settle(operation, driver, intent, &receipt_key, write, before)
                     .await?,
             );
         }

@@ -14,6 +14,7 @@ use sidekicks_provider::driver::session_control::held_run_continue::{
     ContinueAnswer, ContinueEntry, HeldRunContinue,
 };
 use sidekicks_provider::driver::test_registry::new_run_id;
+use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 
 use super::adoption::{
     AdoptionScript, CONTINUATION_TURN, ROOT_TURN, adopt_continuing, lead_run, page_turn,
@@ -32,7 +33,8 @@ const ANSWER_LINE: &str = "You asked to approve Bash: npm publish. The person ap
 // the steer carries it, so it goes twice).
 #[tokio::test(start_paused = true)]
 async fn an_answer_reaches_a_running_continuation_as_a_keyed_steer() {
-    let mut session = TestCodexSession::start_on(start_scripted_joined_service()).await;
+    let service = start_scripted_joined_service(Some(test_provider_account_id()));
+    let mut session = TestCodexSession::start_on(service).await;
     let run_id = new_run_id();
     let card = new_card();
     let mut lead = lead_run(run_id, RunState::Running);

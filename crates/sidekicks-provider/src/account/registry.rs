@@ -10,7 +10,8 @@
 //! - The generation rises when a probe sees the account cross into or out of being signed in from
 //!   the last reading that could tell, in the same statement that stores the reading; a reading
 //!   that cannot tell crosses nothing, and the background observer stores its reading and never
-//!   moves the generation. A home reset always raises it, with the sign-in stored as gone.
+//!   moves the generation. A confirmed or unanswered logout raises the generation and
+//!   stores the login as gone or uncertain respectively.
 //! - An account's place on the limits read's throttle ladder is kept on its row, so a restart
 //!   resumes a hold where it stood.
 //! - The limit resets an account can redeem are kept from its last limits read, none where that
@@ -478,9 +479,11 @@ impl ProviderAccountRegistry {
         let descriptor = self.provider_descriptor(minted.provider());
         let home = minted.0;
         let data = self.data_folder.clone();
-        if !remove_unadmitted_home(&data, &home, descriptor, legs, ACCOUNT_SIGN_OUT_BOUND).await {
+        let Some(home) =
+            remove_unadmitted_home(&data, home, descriptor, legs, ACCOUNT_SIGN_OUT_BOUND).await
+        else {
             return Ok(());
-        }
+        };
         run_on_blocking_thread(move || clear_minted_mark(&data, &home))
             .await
             .map_err(ProviderAccountRegistryError::from)

@@ -1,60 +1,38 @@
-//! The hand-back window of a switch on the switching service. From the switch's acknowledgment
-//! until one `account/read` there is answered, every session the switch moved keeps the watch of
-//! its first request on the new account. Codex runs its workspace check on that read with the new
-//! login, and where the login is refused it asks for fresh tokens: a renewal that leaves the
-//! refused token in place hands the previous account back, its tokens the refresh's answer and
-//! every moved session moving back with it, reported by no one. A previous account that signs in
-//! with an API key has no tokens to answer with: the refresh is refused, its key is then handed as
-//! a switch hands one, and the sessions move back once Codex answers that login. Otherwise the
-//! read's end closes the window: an account named settles every watch as run, anything else as
-//! unobserved, so a network failure never hands back. A new hand closes an open window as
-//! unobserved.
+//! A switch's first account read can provoke a token refresh. If the new
+//! login cannot be renewed, refuse that refresh before trying the previous
+//! account as a fresh login. Only its typed acknowledgment moves sessions.
+//! A new hand, disconnection or an inconclusive read closes the window.
 
 use std::error::Error;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use futures::future::join_all;
-use secrecy::SecretString;
-use serde_json::value::RawValue;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::account::FirstRequestAfterMove;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
-use crate::account::auth_file::CodexAuthTokens;
+use crate::account::CodexAccountLegs;
 use crate::account::switch::wait_for_move;
-use crate::account::token_refresh::CodexTokenRenewer;
-use crate::app_server_protocol::ACCOUNT_LOGIN_START_METHOD;
 use crate::auth_status::{CodexAccountReading, read_codex_account};
-use crate::service::supervisor::CodexService;
+use crate::service::supervisor::{CodexService, CodexServiceId};
 use crate::service::switching::{
-    CarriedAccount, CarriedSignIn, CodexHandedLogin, CodexSwitchingAccount, PreparedLogin,
-    attached_by_session, carry, queue_reported_move,
+    CarriedAccount, CarriedSignIn, CodexSwitchingAccount, PreparedLogin, attached_by_session,
+    carry, queue_agent_moves, queue_attached_move,
 };
 use crate::session::errors::CodexError;
 use crate::session::inbound::{CodexAccountMove, CodexSessionInbound};
+use crate::session::lifecycle_call::CodexLifecycleCall;
 use crate::transport::connection::CodexAppServerConnection;
 
 /// How long the window's check waits for its `account/read`, inside which Codex asks for fresh
 /// tokens and retries with them.
 const CODEX_HAND_BACK_CHECK_WAIT: Duration = Duration::from_secs(20);
-
-/// What a hand-back answers a refresh with: the previous account's tokens, the refusal before its
-/// key is handed, or the refusal where nothing is handed back.
-pub(crate) enum CodexHandBack {
-    /// The previous account's tokens, carried again at once.
-    Tokens(CodexAuthTokens),
-    /// The refusal; the previous account's key is handed once the hand is let go.
-    KeyToFollow,
-    /// The refusal; no window is open onto the refused account, or its previous account's
-    /// sign-in could not be read.
-    NotHanded,
-}
 
 /// Where a moved session's first request on the account it moved to settles.
 pub(crate) type FirstRequestWatch = oneshot::Sender<Result<FirstRequestAfterMove, DriverError>>;
@@ -80,7 +58,7 @@ pub(crate) struct HandBackWindows(Mutex<WindowSlot>);
 
 #[derive(Default)]
 struct WindowSlot {
-    // An explicit close also supersedes work already queued for a window.
+    // An explicit close also supersedes rollback already queued for a window.
     revision: u64,
     open: Option<HandBackWindow>,
 }
@@ -92,6 +70,7 @@ struct HandBackWindow {
     previous: ProviderAccountId,
     to: ProviderAccountId,
     service: Weak<CodexService>,
+    connection: Weak<CodexAppServerConnection>,
     sessions: Vec<WatchedSession>,
 }
 
@@ -103,6 +82,7 @@ impl HandBackWindows {
         previous: ProviderAccountId,
         to: ProviderAccountId,
         service: &Arc<CodexService>,
+        connection: Weak<CodexAppServerConnection>,
         sessions: Vec<WatchedSession>,
     ) {
         let closed = {
@@ -113,6 +93,7 @@ impl HandBackWindows {
                 previous,
                 to,
                 service: Arc::downgrade(service),
+                connection,
                 sessions,
             };
             slot.open.replace(window)
@@ -157,15 +138,6 @@ impl HandBackWindows {
         if let Some(closed) = closed {
             closed.settle(first_request);
         }
-    }
-
-    // The account the switch whose window is open onto `to` left.
-    fn previous_of(&self, to: &ProviderAccountId) -> Option<ProviderAccountId> {
-        lock(&self.0)
-            .open
-            .as_ref()
-            .filter(|window| window.to == *to)
-            .map(|window| window.previous.clone())
     }
 
     // Takes the window open onto `to`.
@@ -220,132 +192,243 @@ impl CodexSwitchingAccount {
         });
     }
 
-    /// Hands the previous account back, under the hand, where the login Codex refused and could
-    /// not renew is `refused`'s, the account a switch whose window is open moved onto. A previous
-    /// account on its tokens is carried again at once, every session the switch moved moves back
-    /// waited on and reported by no one, every session attached since moves back reported, and each
-    /// watch settles once its move landed; its tokens are the refresh's answer. A previous account
-    /// on its API key answers [`CodexHandBack::KeyToFollow`], and its key is handed on a task once
-    /// the hand is let go, the sessions moving back at that login's answer. Answers
-    /// [`CodexHandBack::NotHanded`] where no window is open onto `refused`, or where the previous
-    /// account's sign-in cannot be read, every watch then failing with that error.
-    pub(crate) async fn hand_back(&self, refused: &ProviderAccountId) -> CodexHandBack {
-        let Some(previous) = self.windows.previous_of(refused) else {
-            return CodexHandBack::NotHanded;
-        };
-        let Some(bindings) = self.renewer.get().and_then(CodexTokenRenewer::bindings) else {
-            return CodexHandBack::NotHanded;
-        };
-        let login = self.read_login(&previous).await;
-        // The window's check may have ended during the read; then there is nothing to hand back.
-        let Some(window) = self.windows.take_onto(refused) else {
-            return CodexHandBack::NotHanded;
-        };
-        let login = match login {
-            Ok(login) => login,
-            Err(error) => {
-                window.fail(DriverError::from(error));
-                return CodexHandBack::NotHanded;
-            }
-        };
-        // A service gone left no session to move; the window dropped settles each as unobserved.
-        let Some(service) = window.service.upgrade() else {
-            return CodexHandBack::NotHanded;
-        };
-        match login {
-            CodexHandedLogin::Tokens(tokens) => {
-                let sign_in = CarriedSignIn::Tokens {
-                    access_token: tokens.access_token.clone(),
-                };
-                land_hand_back(&self.carried, &service, window, sign_in, bindings);
-                CodexHandBack::Tokens(tokens)
-            }
-            CodexHandedLogin::ApiKey(api_key) => {
-                // The switching service's own account, owned by the task that waits for the hand.
-                let switching = Arc::clone(&service.dependencies().switching);
-                service
-                    .dependencies()
-                    .tasks
-                    .spawn(switching.hand_back_key(window, api_key, bindings));
-                CodexHandBack::KeyToFollow
-            }
+    /// Reserve this exact switch's rollback. The transport starts it only
+    /// once Codex has received the refusal for the failed renewal.
+    pub(super) fn hand_back(
+        &self,
+        refused: &ProviderAccountId,
+        primary: &Arc<CodexAppServerConnection>,
+        superseded: CancellationToken,
+    ) -> Option<impl FnOnce() + Send + 'static + use<>> {
+        let window = self.windows.take_onto(refused)?;
+        if !window.connection.ptr_eq(&Arc::downgrade(primary)) {
+            window.settle(FirstRequestAfterMove::Unobserved);
+            return None;
         }
+        let service = window.service.upgrade()?;
+        let switching = Arc::clone(&service.dependencies().switching);
+        let hold = self.hold_requests();
+        Some(move || {
+            service
+                .dependencies()
+                .tasks
+                .spawn(switching.restore_login(window, hold, superseded));
+        })
     }
 
-    // Wait for outstanding answers before handing back the key. A newer login supersedes
-    // the window, so the previous account cannot overwrite a later choice.
-    async fn hand_back_key(
+    // Signing out to offer a key is reversible only after a definite refusal.
+    // Re-read the original account under its home lock and accept no change of
+    // workspace, service, connection or pending selection during the rollback.
+    pub(super) async fn restore_signed_out(
+        &self,
+        service: &Arc<CodexService>,
+        connection: &Arc<CodexAppServerConnection>,
+        account: ProviderAccountId,
+        workspace: String,
+        revision: u64,
+    ) -> Result<(), CodexError> {
+        let homes = service
+            .dependencies()
+            .account_home_lock
+            .require_port()
+            .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
+        let (_home, change) = tokio::time::timeout(
+            CODEX_HAND_BACK_CHECK_WAIT,
+            self.take_home_and_hand(service, homes, &account),
+        )
+        .await
+        .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))??;
+        let current = || {
+            self.windows.revision() == revision
+                && self.carried_account().is_none()
+                && lock(&self.held).is_none()
+                && self.serves_connection(service, connection)
+        };
+        if !current() {
+            return Ok(());
+        }
+        let _registration = self.reserve_login(&account).await?;
+        let (folders, super::CodexHandedLogin::Tokens(tokens)) = self.read_login(&account).await?
+        else {
+            return Ok(());
+        };
+        if tokens.chatgpt_account_id != workspace || !current() {
+            return Ok(());
+        }
+        let sign_in = CarriedSignIn::Tokens {
+            workspace,
+            access_token: tokens.access_token.clone(),
+        };
+        let acknowledged = Arc::downgrade(service);
+        let expected = Arc::clone(connection);
+        let restored = account.clone();
+        super::compose_login(tokens)
+            .hand(
+                connection,
+                &folders,
+                Some(Box::new(move || {
+                    let Some(service) = acknowledged.upgrade() else {
+                        return false;
+                    };
+                    let owner = &service.dependencies().switching;
+                    let held = lock(&owner.held);
+                    if held.is_some()
+                        || owner.windows.revision() != revision
+                        || owner.carried_account().is_some()
+                        || !owner.serves_connection(&service, &expected)
+                    {
+                        return false;
+                    }
+                    carry(&owner.carried, &owner.switches, account, sign_in);
+                    true
+                })),
+            )
+            .await?;
+        // The refused switch moved no bindings. Once the original payer is confirmed,
+        // let each conversation replace the tool grant lost at sign-out.
+        drop(change);
+        for session in service
+            .attached_sessions()
+            .into_iter()
+            .chain(service.attached_agents())
+        {
+            let _closed = session.push(CodexSessionInbound::Lifecycle(
+                CodexLifecycleCall::LoginRestored {
+                    account: restored.clone(),
+                    connection: Arc::clone(connection),
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    async fn restore_login(
         self: Arc<Self>,
         window: HandBackWindow,
-        api_key: SecretString,
-        bindings: Arc<dyn RuntimeBindingWriter>,
+        _hold: super::held::LoginHold,
+        superseded: CancellationToken,
     ) {
         let Some(service) = window.service.upgrade() else {
             return;
         };
-        let hand = self.take_hand_between_requests(&service).await;
-        let sent = if self.carried_account().as_ref() == Some(&window.to) {
-            let unlanded = Arc::new(Mutex::new(Some(window)));
-            let sent = self
-                .send_key_back(&service, &unlanded, api_key, bindings)
-                .await;
-            Some((sent, unlanded))
-        } else {
-            None
-        };
-        self.let_turns_start();
-        drop(hand);
-        let Some((Err(error), unlanded)) = sent else {
+        let Some(connection) = window.connection.upgrade() else {
             return;
         };
-        tracing::warn!(
-            error = &error as &(dyn Error + 'static),
-            "the previous Codex account's API key could not be handed back"
-        );
-        let failed = lock(&unlanded).take();
-        if let Some(window) = failed {
-            window.fail(DriverError::from(error));
+        let Some(renewer) = self.renewer.get() else {
+            return;
+        };
+        let (Some(legs), Some(homes)) = (renewer.account_legs(), renewer.home_lock()) else {
+            return;
+        };
+        let (_home, hand) = match tokio::time::timeout(
+            CODEX_HAND_BACK_CHECK_WAIT,
+            self.take_home_and_hand(&service, &homes, &window.previous),
+        )
+        .await
+        {
+            Ok(Ok(home)) => home,
+            Ok(Err(error)) => {
+                window.fail(error.into());
+                return;
+            }
+            Err(error) => {
+                window.fail(DriverError::Internal(Box::new(error)));
+                return;
+            }
+        };
+        let unlanded = Arc::new(Mutex::new(Some(window)));
+        let sent = self
+            .send_previous_login(&service, &connection, &unlanded, legs, superseded)
+            .await;
+        drop(hand);
+        let remaining = lock(&unlanded).take();
+        if let Some(window) = remaining {
+            match sent {
+                Ok(()) => window.settle(FirstRequestAfterMove::Unobserved),
+                Err(error) => {
+                    tracing::warn!(
+                        error = &error as &(dyn Error + 'static),
+                        "the previous Codex account could not be handed back"
+                    );
+                    window.fail(DriverError::from(error));
+                }
+            }
         }
     }
 
-    // The key's login on `service`, sent as a switch sends one, its answer landing the window in
-    // `unlanded` on the key: taken from there by the hook, so a failed login leaves it for its
-    // watches to fail. Fails while the service has no connection, and as the read, the sign-out
-    // or the login does.
-    async fn send_key_back(
+    // Resolve the previous credential only after taking both holds. A newer
+    // choice, including a replacement key on the same account, wins.
+    async fn send_previous_login(
         &self,
         service: &Arc<CodexService>,
+        connection: &Arc<CodexAppServerConnection>,
         unlanded: &Arc<Mutex<Option<HandBackWindow>>>,
-        api_key: SecretString,
-        bindings: Arc<dyn RuntimeBindingWriter>,
+        legs: Arc<CodexAccountLegs>,
+        superseded: CancellationToken,
     ) -> Result<(), CodexError> {
-        let connection = service.connection()?;
+        let current = || {
+            let held = lock(unlanded);
+            let window = held.as_ref()?;
+            (!superseded.is_cancelled()
+                && self.windows.revision() == window.serial
+                && self.carried_account().as_ref() == Some(&window.to)
+                && lock(&self.held).is_none()
+                && self.serves_connection(service, connection))
+            .then(|| window.previous.clone())
+        };
+        let Some(previous) = current() else {
+            return Ok(());
+        };
+        let _registration = self.reserve_login(&previous).await?;
+        let (folders, login) = self.read_login(&previous).await?;
+        if current().is_none() {
+            return Ok(());
+        }
         let PreparedLogin {
             params,
             sign_in,
             is_signed_out,
-        } = self
-            .prepare_login(&connection, CodexHandedLogin::ApiKey(api_key))
-            .await?;
+        } = self.prepare_login(connection, login).await?;
+        if current().is_none() {
+            if is_signed_out {
+                self.carry_none();
+            }
+            return Ok(());
+        }
         let carried = Arc::clone(&self.carried);
         let landing = Arc::clone(unlanded);
         let acknowledged = Arc::downgrade(service);
-        let answer = connection
-            .request_ordered(
-                ACCOUNT_LOGIN_START_METHOD,
-                &params,
-                Box::new(move |answer: Option<&RawValue>| {
-                    let Some(service) = answer.and(acknowledged.upgrade()) else {
-                        return;
+        let answer = params
+            .hand(
+                connection,
+                &folders,
+                Some(Box::new(move || {
+                    let Some(service) = acknowledged.upgrade() else {
+                        return false;
                     };
-                    let landed = lock(&landing).take();
-                    if let Some(window) = landed {
-                        land_hand_back(&carried, &service, window, sign_in, bindings);
+                    let Some(window) = lock(&landing).take() else {
+                        return false;
+                    };
+                    let owner = &service.dependencies().switching;
+                    let queued = lock(&owner.held);
+                    if queued.is_some()
+                        || superseded.is_cancelled()
+                        || owner.windows.revision() != window.serial
+                        || owner.carried_account().as_ref() != Some(&window.to)
+                        || window
+                            .connection
+                            .upgrade()
+                            .is_none_or(|live| !owner.serves_connection(&service, &live))
+                    {
+                        window.settle(FirstRequestAfterMove::Unobserved);
+                        return false;
                     }
-                }),
+                    land_hand_back(&carried, &service, window, sign_in, legs);
+                    true
+                })),
             )
             .await;
-        self.settle_handed_login(answer, is_signed_out).map(drop)
+        self.settle_handed_login(answer, is_signed_out)
     }
 }
 
@@ -356,7 +439,7 @@ fn land_hand_back(
     service: &CodexService,
     window: HandBackWindow,
     sign_in: CarriedSignIn,
-    bindings: Arc<dyn RuntimeBindingWriter>,
+    legs: Arc<CodexAccountLegs>,
 ) {
     let HandBackWindow {
         previous, sessions, ..
@@ -369,11 +452,12 @@ fn land_hand_back(
             sign_in,
         );
     });
+    service.dependencies().switching.confirm_key(&previous);
     let landings = move_back(service, &previous, sessions);
     service
         .dependencies()
         .tasks
-        .spawn(settle_hand_back(landings, previous, bindings));
+        .spawn(settle_hand_back(landings, previous, legs, service.id()));
 }
 
 // Queues each of `sessions` its move back onto `previous`, waited on and reported by no one, and
@@ -395,6 +479,8 @@ fn move_back(
                 .push_session_item(
                     &session.session_id,
                     CodexSessionInbound::AccountMoved(CodexAccountMove {
+                        service: service.id(),
+                        is_agent: false,
                         provider_account_id: previous.clone(),
                         binding_id: session.binding_id.clone(),
                         moved: Some(moved),
@@ -407,8 +493,9 @@ fn move_back(
         })
         .collect();
     for session in attached_since.into_values() {
-        queue_reported_move(&session, previous, None, None);
+        queue_attached_move(service, &session, previous, None, None, false);
     }
+    queue_agent_moves(service, previous);
     landings
 }
 
@@ -418,14 +505,25 @@ fn move_back(
 async fn settle_hand_back(
     landings: WatchedSessionMoves,
     previous: ProviderAccountId,
-    bindings: Arc<dyn RuntimeBindingWriter>,
+    legs: Arc<CodexAccountLegs>,
+    owner: CodexServiceId,
 ) {
     join_all(landings.into_iter().map(|(session, landed)| {
         let previous = previous.clone();
-        let bindings = Arc::clone(&bindings);
+        let legs = Arc::clone(&legs);
         async move {
             let moved = match session.binding_id {
-                Some(binding_id) => wait_for_move(landed, &*bindings, binding_id, previous).await,
+                Some(binding_id) => {
+                    wait_for_move(
+                        landed,
+                        &legs,
+                        owner,
+                        session.session_id,
+                        binding_id,
+                        previous,
+                    )
+                    .await
+                }
                 None => landed.await.unwrap_or_else(|_untaken| {
                     Err(DriverError::Internal(
                         "the session ended before its previous account was handed back".into(),

@@ -88,11 +88,20 @@ impl VoiceCallLeg for CodexDriver {
                 .filter(|view| view.provider_account_id == request.account)
                 .ok_or_else(|| no_live_session_refusal(request.session))?;
             // Keep the admitted payer through the account reads and the offer's answer.
-            let _offer = view.service.lease_turn();
-            if !view.service.serves_account(&request.account) {
+            let connection = view.service.connection()?;
+            let _offer = view
+                .service
+                .hold_payer(&request.account, &connection)
+                .map_err(|_| no_live_session_refusal(request.session))?;
+            if view.service.is_coming_back()
+                || view.service.dependencies().switching.held_login().is_some()
+            {
                 return Err(no_live_session_refusal(request.session).into());
             }
-            let connection = view.service.connection()?;
+            let payment = view
+                .service
+                .current_payment(&request.account, &connection)
+                .ok_or_else(|| no_live_session_refusal(request.session))?;
             let accounts = parts
                 .ports
                 .provider_accounts
@@ -117,6 +126,8 @@ impl VoiceCallLeg for CodexDriver {
                 .map_err(DriverError::Internal)?;
             let current = self.sessions.views.conversation(request.session);
             if generation != current_generation
+                || payment.is_cancelled()
+                || view.service.dependencies().switching.held_login().is_some()
                 || !view.service.serves_account(&request.account)
                 || !Arc::ptr_eq(&connection, &view.service.connection()?)
                 || !current.is_some_and(|current| {
@@ -197,14 +208,25 @@ impl VoiceCallLeg for CodexDriver {
                 stopping: CancellationToken::new(),
                 closed: CancellationToken::new(),
             });
-            *lock(&parts.voice_calls.0) = Some(Arc::clone(&active));
+            {
+                let mut route = lock(&parts.voice_calls.0);
+                if route.is_some() {
+                    return Err(start_failed("A call is already in progress."));
+                }
+                *route = Some(Arc::clone(&active));
+            }
+            let mut pending = PendingOffer(Some(Arc::clone(&active)));
             let started = async {
                 // An error frame can precede the RPC response. A successful offer needs both
                 // the response and the SDP, while either failure ends the wait immediately.
                 let acknowledge = async {
                     active
                         .connection
-                        .request(THREAD_REALTIME_START_METHOD, &params)
+                        .request_guarded_start(
+                            THREAD_REALTIME_START_METHOD,
+                            &params,
+                            &[&payment, &active.stopping],
+                        )
                         .await
                         .map_err(|error| refusal(error, RefusalCode::VoiceCallStartFailed))
                 };
@@ -214,19 +236,42 @@ impl VoiceCallLeg for CodexDriver {
                         .map_err(|_closed| start_failed("The call closed before it could start."))?
                 };
                 let (_, answer) = tokio::try_join!(acknowledge, peer)?;
+                let confirmed = accounts
+                    .read_credential_generation(request.account.clone())
+                    .await
+                    .map_err(DriverError::Internal)?;
+                if confirmed != current_generation
+                    || payment.is_cancelled()
+                    || active.stopping.is_cancelled()
+                    || active.service.is_coming_back()
+                    || !active
+                        .service
+                        .serves_account_on(&request.account, &active.connection)
+                    || !self
+                        .sessions
+                        .views
+                        .conversation(request.session)
+                        .is_some_and(|current| {
+                            current.provider_account_id == request.account
+                                && current.thread_id == active.thread
+                                && Arc::ptr_eq(&current.service, &active.service)
+                        })
+                {
+                    return Err(start_failed(
+                        "The account or conversation changed. Try again.",
+                    ));
+                }
                 Ok(answer)
             };
             let result = tokio::time::timeout(CODEX_REQUEST_TIMEOUT, started)
                 .await
                 .unwrap_or_else(|_| Err(timeout()));
+            pending.0.take();
             if result.is_err() {
-                parts.voice_calls.remove(&active);
-                if !active.stopping.is_cancelled()
-                    && !active.closed.is_cancelled()
-                    && let Err(error) = active.send_stop().await
-                {
-                    tracing::warn!(%error,"could not close a failed voice start");
-                }
+                let _stopped = parts
+                    .tasks
+                    .spawn(async move { active.cancel_offer().await })
+                    .await;
             }
             result
         })
@@ -259,7 +304,32 @@ impl VoiceCallLeg for CodexDriver {
     }
 }
 
+// Keep the old route installed until its stop has finished. A late stop names only the
+// thread, so it must not follow a second offer on that thread.
+struct PendingOffer(Option<Arc<Active>>);
+
+impl Drop for PendingOffer {
+    fn drop(&mut self) {
+        if let Some(active) = self.0.take() {
+            let tasks = active.tasks.clone();
+            tasks.spawn(async move { active.cancel_offer().await });
+        }
+    }
+}
+
 impl Active {
+    async fn cancel_offer(self: &Arc<Self>) {
+        if !self.stopping.is_cancelled() && !self.closed.is_cancelled() {
+            self.stopping.cancel();
+            if let Err(error) = self.send_stop().await {
+                tracing::warn!(%error, "could not close a failed voice start");
+            }
+            if let Some(route) = self.route.upgrade() {
+                route.remove(self);
+            }
+        }
+    }
+
     async fn send_stop(&self) -> Result<(), CodexError> {
         self.connection
             .request(

@@ -24,7 +24,6 @@ use sidekicks_provider::spawned_version::{
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::app_server_protocol::CONFIG_WARNING_METHOD;
@@ -34,6 +33,7 @@ use crate::server_requests::{CodexServerRequestResponder, CodexTokenRefresher};
 use crate::service::asks::CodexServiceAsks;
 use crate::service::command_line::CodexHookCommands;
 use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
+use crate::service::process::LaunchFolders;
 use crate::service::supervisor::connection_events::ServiceConnectionEvents;
 use crate::service::supervisor::drain::LastingServiceDrains;
 use crate::service::supervisor::events::CodexServiceEvents;
@@ -195,6 +195,7 @@ pub(crate) struct CodexServiceId(u64);
 struct LiveService {
     connection: Option<Arc<CodexAppServerConnection>>,
     hook_commands: Option<CodexHookCommands>,
+    terminal_messages: Option<launch::TerminalMessages>,
     version: Option<SpawnedProviderVersionReading>,
     // Minted where the process is pinned, so a later process on a reused pid is another.
     process: Option<ProviderProcessIdentity>,
@@ -205,10 +206,14 @@ pub(crate) struct CodexService {
     installed_skills: tokio::sync::Mutex<skill_packs::InstalledSkills>,
     id: CodexServiceId,
     home: CodexServiceHome,
+    // A path may be reused. A shared service may never adopt a new selection at that path.
+    launch_folders: OnceLock<LaunchFolders>,
     socket: CodexServiceSocket,
     dependencies: Arc<CodexServiceDependencies>,
     // The `-c` switches this service alone starts with, after the driver's.
     config_overrides: Vec<String>,
+    /// A service replacement waits for new lead and agent queues to be published.
+    pub(crate) enrollment: Arc<tokio::sync::RwLock<()>>,
     supervision: Mutex<Supervision>,
     inputs: mpsc::UnboundedSender<RunnerInput>,
     availability: watch::Sender<CodexServiceAvailability>,
@@ -231,7 +236,7 @@ pub(crate) struct CodexService {
     /// Provider-reported hook identities, shared only within this service's launch.
     pub(super) hook_identities: crate::service::trust::HookCache,
     // An off switch may join a retained process solely to wait for its work to end.
-    retiring_terminal: Mutex<Option<CancellationToken>>,
+    terminal_access: Mutex<launch::TerminalAccess>,
     // Whether the home's link was moved onto this service's own socket and it still holds it.
     holds_home_link: AtomicBool,
     // The ticket of the connection whose frames are routed; an older one's are not.
@@ -261,16 +266,21 @@ impl CodexService {
         home: CodexServiceHome,
         socket: CodexServiceSocket,
         kind: CodexServiceKind,
-        dependencies: Arc<CodexServiceDependencies>,
+        mut dependencies: Arc<CodexServiceDependencies>,
         config_overrides: Vec<String>,
     ) -> Arc<Self> {
+        // Two running generations may share a home, but never an admission gate or payer.
+        let switching = dependencies.switching.for_service();
+        Arc::make_mut(&mut dependencies).switching = Arc::new(switching);
         let (inputs, received) = mpsc::unbounded_channel();
         let service = Arc::new(Self {
             id: CodexServiceId(NEXT_SERVICE_ID.fetch_add(1, Ordering::Relaxed)),
             home,
+            launch_folders: OnceLock::new(),
             socket,
             dependencies,
             config_overrides,
+            enrollment: Arc::default(),
             supervision: Mutex::new(Supervision::new(kind)),
             inputs,
             availability: watch::Sender::new(CodexServiceAvailability::Stopped),
@@ -283,7 +293,7 @@ impl CodexService {
             lasting_log_file: Mutex::default(),
             native_command: Mutex::default(),
             hook_identities: Default::default(),
-            retiring_terminal: Mutex::default(),
+            terminal_access: Mutex::default(),
             holds_home_link: AtomicBool::new(false),
             routed_dial: AtomicU64::new(0),
             threads: Arc::new(Mutex::new(CodexServiceThreads::new(
@@ -341,24 +351,6 @@ impl CodexService {
     /// Records whether the home's link belongs to this service, as the registry moves it on.
     pub(crate) fn set_holds_home_link(&self, is_held: bool) {
         self.holds_home_link.store(is_held, Ordering::Release);
-    }
-
-    /// A terminal awaiting retirement needs no replacement, even if its hooks changed.
-    pub(crate) fn retire_terminal(&self) -> CancellationToken {
-        lock(&self.retiring_terminal)
-            .get_or_insert_default()
-            .clone()
-    }
-
-    /// Whether this terminal connection is now only waiting for its existing users to leave.
-    pub(crate) fn is_retiring_terminal(&self) -> bool {
-        lock(&self.retiring_terminal).is_some()
-    }
-
-    /// Tells the service a second service started beside it took its place on its home, so it is
-    /// never started again and its record goes once its process ends.
-    pub(crate) fn mark_replaced(&self) {
-        self.send(SupervisorEvent::Replaced);
     }
 
     /// The kind of service it is, as its last start found it; a session's recovery and a
@@ -541,13 +533,23 @@ impl CodexService {
         Ok(())
     }
 
-    // Only services running on handed tokens ask the daemon for a refresh.
-    fn token_refresher(&self) -> Option<Arc<dyn CodexTokenRefresher>> {
-        (matches!(self.home.kind, CodexHomeKind::Switching)
+    /// Services that depend on a login supplied by the daemon.
+    pub(crate) fn uses_handed_login(&self) -> bool {
+        matches!(self.home.kind, CodexHomeKind::Switching)
             || self.dependencies.guest.is_some()
                 && !self.uses_mounted_home()
-                && self.home.provider_account_id().is_some())
-        .then(|| Arc::clone(&self.dependencies.switching) as Arc<dyn CodexTokenRefresher>)
+                && (matches!(self.home.kind, CodexHomeKind::Account(_))
+                    || matches!(self.home.kind, CodexHomeKind::ApiKeyAccount(_))
+                        && self.kind() != CodexServiceKind::Transient)
+    }
+
+    /// Only a connection on the current service may answer a token refresh.
+    pub(crate) fn token_refresher(&self) -> Option<Arc<dyn CodexTokenRefresher>> {
+        self.uses_handed_login().then(|| {
+            self.dependencies
+                .switching
+                .refresher_for(self.id, self.routed_dial.load(Ordering::Acquire))
+        })
     }
 
     /// Whether the service is up or on its way back up: starting, reconnecting or restarting.
@@ -672,9 +674,21 @@ impl CodexService {
 
     /// Sends a session's frames and asks to `sender` from now on, and first the config warnings
     /// the service sent that the session has not heard.
-    pub(crate) fn attach_session(&self, sender: CodexSessionInboundSender) {
-        let session_id = sender.session_id();
+    pub(crate) fn attach_session(&self, sender: CodexSessionInboundSender) -> bool {
         let mut routing = self.lock_routing();
+        if let Some(current) = routing.session(&sender.session_id()) {
+            return current.same_receiver(&sender);
+        }
+        self.attach_session_on(&mut routing, sender);
+        true
+    }
+
+    fn attach_session_on(
+        &self,
+        routing: &mut CodexServiceRouting,
+        sender: CodexSessionInboundSender,
+    ) {
+        let session_id = sender.session_id();
         let warnings = routing.config_warnings.attach(session_id);
         // A start's own warnings follow the service's, which its reading began from.
         let start_warnings = self.lock_threads().take_start_warnings(session_id);
@@ -697,10 +711,9 @@ impl CodexService {
             .forget_session(session_id);
     }
 
-    /// Stops sending a session its frames; the last session the daemon held on a joined service
-    /// leaving has it check whether Codex's managed daemon it joined is free.
-    pub(crate) fn detach_session(&self, session_id: &SessionId) {
-        if self.lock_routing().detach(session_id) {
+    /// Detach only the queue being closed. A new session can reuse the same id.
+    pub(crate) fn detach_session(&self, sender: &CodexSessionInboundSender) {
+        if self.lock_routing().detach(sender) {
             self.last_conversation_closed();
         }
     }
@@ -718,30 +731,9 @@ impl CodexService {
     }
 
     /// Records a conversation as a session's and delivers the frames held for it, in order.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn register_thread(&self, thread_id: String, session_id: SessionId) {
-        self.register_routed_thread(&self.lock_routing(), thread_id, session_id);
-    }
-
-    /// Records a side question's read-only copy as the session's, marked so its commands are
-    /// given no way to ask the person anything.
-    pub(crate) fn register_side_question_thread(&self, thread_id: String, session_id: SessionId) {
-        self.lock_threads().mark_side_question(thread_id.clone());
-        self.register_thread(thread_id, session_id);
-    }
-
-    /// Forgets one conversation, remembering the session it was bound to until it is registered
-    /// again; a side question's copy's session is told, since the copy's turn now never ends.
-    pub(crate) fn release_thread(&self, thread_id: &str) {
-        if let Some(session_id) = self.unregister_thread(thread_id) {
-            let thread_id = thread_id.to_owned();
-            // A session already let go holds no turn of the copy.
-            let _is_taken = self
-                .push_session_item(
-                    &session_id,
-                    CodexSessionInbound::SideQuestionReleased { thread_id },
-                )
-                .is_ok();
-        }
+        self.register_routed_thread(&mut self.lock_routing(), thread_id, session_id);
     }
 
     /// Whether `thread_id` is a live side question's copy, whose spend is its session's own.
@@ -783,7 +775,9 @@ impl CodexService {
             }),
             responder: Some(Arc::new(CodexServiceAsks::new(Arc::downgrade(self)))
                 as Arc<dyn CodexServerRequestResponder>),
-            token_refresher: self.token_refresher(),
+            token_refresher: self
+                .uses_handed_login()
+                .then(|| self.dependencies.switching.refresher_for(self.id, dial)),
             raw_messages: Arc::clone(&self.dependencies.raw_messages),
         }
     }
@@ -819,7 +813,8 @@ impl CodexService {
         Arc::clone(self.exec_relay.get_or_init(make))
     }
 
-    fn is_routed_dial(&self, dial: u64) -> bool {
+    /// Whether this connection ticket still owns this service's incoming requests.
+    pub(crate) fn is_routed_dial(&self, dial: u64) -> bool {
         self.routed_dial.load(Ordering::Acquire) == dial
     }
 

@@ -3,22 +3,28 @@
 //! so everyone waiting shares one login.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use secrecy::SecretString;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_provider::account::home_lock::AccountHomeLock;
+use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{oneshot, watch};
+use tokio_util::sync::CancellationToken;
 
-use crate::app_server_protocol::ACCOUNT_LOGIN_START_METHOD;
+use crate::account::api_key::{connection_once_back, log_in_with_api_key};
+use crate::service::command::changed_command_home;
 use crate::service::home::CodexHomeKind;
+use crate::service::process::LaunchFolders;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::running_turns::CodexTurnLease;
-use crate::service::switching::{CodexHandedLogin, CodexNamedMove, CodexSwitchingAccount};
+use crate::service::switching::{CodexNamedMove, CodexSwitchingAccount};
 use crate::session::errors::CodexError;
-use crate::transport::connection::CodexAppServerConnection;
 
 /// Who asks the switching service a switch.
 pub(crate) enum CodexSwitchAsker {
@@ -26,9 +32,9 @@ pub(crate) enum CodexSwitchAsker {
     Person(DeviceId),
     /// A session start's carry onto the current account, which joins a held switch as it is.
     SessionStart,
-    /// The account's API key re-supplied, handed again where the service carries the account on
-    /// its key; it joins a held switch as it is.
-    KeyResupply(SecretString),
+    /// A replacement may learn the source payer only if no conversation
+    /// has already attached to it on a different account.
+    Transfer,
 }
 
 /// Where a held switch landed for one caller: the account the service carries by it, and the
@@ -41,14 +47,13 @@ pub(crate) struct CodexSwitchLanding {
 }
 
 // A switch held until every model request finishes: the account it moves to, the
-// sessions it names, each with the caller that named it, the person whose switch it is, the key
-// re-supplied for the account it moves to, handed again where the service carries it, and each
-// caller it lands for.
+// sessions it names, the person whose switch it is and each caller it lands for.
 pub(super) struct HeldSwitch {
+    hold: LoginHold,
+    requires_empty: bool,
     to: ProviderAccountId,
     named: Vec<(usize, CodexNamedMove)>,
     actor: Option<DeviceId>,
-    resupplied_key: Option<SecretString>,
     callers: Vec<HeldCaller>,
 }
 
@@ -84,13 +89,9 @@ impl HeldSwitch {
             CodexSwitchAsker::Person(actor) => {
                 self.to = to;
                 self.actor = Some(actor);
+                self.requires_empty = false;
             }
-            CodexSwitchAsker::KeyResupply(api_key) => {
-                if self.to == to {
-                    self.resupplied_key = Some(api_key);
-                }
-            }
-            CodexSwitchAsker::SessionStart => {}
+            CodexSwitchAsker::SessionStart | CodexSwitchAsker::Transfer => {}
         }
         self.callers.push(HeldCaller {
             landing,
@@ -99,27 +100,96 @@ impl HeldSwitch {
     }
 }
 
+/// Prevents new requests through one queued or active login.
+pub(super) struct LoginHold(watch::Sender<usize>);
+
+impl Drop for LoginHold {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
+}
+
+/// The brief interval with an exclusive hand and no outstanding answers.
+/// A tool on a still-running answer retains its payer while a switch queues.
+pub(super) struct LoginChange<'a> {
+    _hand: tokio::sync::MutexGuard<'a, ()>,
+    changing: &'a AtomicBool,
+}
+
+impl Drop for LoginChange<'_> {
+    fn drop(&mut self) {
+        self.changing.store(false, Ordering::Release);
+    }
+}
+
 impl CodexSwitchingAccount {
-    /// The wait of a turn or model request on `service` for a held switch to land, `None` where none is
-    /// held or `service` is not the switching one, the only service whose sign-in a switch changes;
-    /// the receiver reads `false` once no switch is held.
-    pub(crate) fn held_switch_on(&self, service: &CodexService) -> Option<watch::Receiver<bool>> {
-        (service.home().kind == CodexHomeKind::Switching && *self.is_switch_held.borrow())
-            .then(|| self.is_switch_held.subscribe())
+    /// Each independent login releases only its own hold, even on cancellation.
+    pub(super) fn hold_requests(&self) -> LoginHold {
+        self.login_holds.send_modify(|count| *count += 1);
+        LoginHold(self.login_holds.clone())
+    }
+
+    /// A zero count admits new requests once all pending logins have settled.
+    pub(crate) fn held_login(&self) -> Option<watch::Receiver<usize>> {
+        let held = *self.login_holds.borrow() != 0;
+        held.then(|| self.login_holds.subscribe())
+    }
+
+    // Keep the rejection on this exact hand until this service receives a
+    // confirmed replacement. Another service can change the shared observation.
+    fn usable_login(&self) -> bool {
+        let mut carried = lock(&self.carried);
+        let Some(login) = carried.as_mut() else {
+            return false;
+        };
+        if let super::CarriedSignIn::Tokens { access_token, .. } = &login.sign_in
+            && self
+                .renewer
+                .get()
+                .is_some_and(|renewer| renewer.is_dead(&login.provider_account_id, access_token))
+        {
+            login.rejected = true;
+        }
+        !login.rejected
+    }
+
+    /// Refuses new work after an ambiguous login or on a service that has
+    /// yielded this account to a replacement. A fresh confirmed hand restores it.
+    pub(crate) fn check_sign_in(&self, service: &CodexService) -> Result<(), CodexError> {
+        let blocked = lock(&self.key_admission).blocked.clone();
+        let payer = service.provider_account_id();
+        if self.withdrawing.is_cancelled()
+            || payer
+                .as_ref()
+                .is_some_and(|id| self.admissions.withdrawing(id))
+            || self.changing_login.load(Ordering::Acquire)
+            || blocked.is_some() && blocked == payer
+            || service.uses_handed_login() && (!self.is_serving(service) || !self.usable_login())
+        {
+            return Err(CodexError::Transport {
+                detail: "Codex has not confirmed the account for this service.".to_owned(),
+                cause: None,
+            });
+        }
+        Ok(())
     }
 
     /// Waits until no switch is held on `service`, then counts a copy's turn there among its
     /// running turns until the lease is dropped, so a switch held after this waits for that turn.
-    pub(crate) async fn lease_copy_turn(&self, service: &CodexService) -> CodexTurnLease {
+    pub(crate) async fn lease_copy_turn(
+        &self,
+        service: &CodexService,
+    ) -> Result<CodexTurnLease, CodexError> {
         loop {
-            if let Some(mut is_held) = self.held_switch_on(service) {
+            if let Some(mut is_held) = self.held_login() {
                 // The sender lives as long as `self`, so the wait ends only once none is held.
-                drop(is_held.wait_for(|is_held| !*is_held).await);
+                drop(is_held.wait_for(|count| *count == 0).await);
             }
             let lease = service.lease_turn();
             // A switch held between the read and the lease would not have seen the lease.
-            if self.held_switch_on(service).is_none() {
-                return lease;
+            if self.held_login().is_none() {
+                self.check_sign_in(service)?;
+                return Ok(lease);
             }
         }
     }
@@ -127,9 +197,9 @@ impl CodexSwitchingAccount {
     /// Waits until no switch is held, so a switching service started next signs in with the
     /// account any held switch lands on.
     pub(crate) async fn wait_for_held_switch_to_land(&self) {
-        let mut is_held = self.is_switch_held.subscribe();
+        let mut is_held = self.login_holds.subscribe();
         // The sender lives as long as `self`, so the wait ends only once none is held.
-        drop(is_held.wait_for(|is_held| !*is_held).await);
+        drop(is_held.wait_for(|count| *count == 0).await);
     }
 
     // Holds the switch onto `to` for `asker`, joining any held already, telling `accepted` once
@@ -150,15 +220,15 @@ impl CodexSwitchingAccount {
                 false
             } else {
                 let mut first = HeldSwitch {
+                    hold: self.hold_requests(),
+                    requires_empty: matches!(asker, CodexSwitchAsker::Transfer),
                     to: to.clone(),
                     named: Vec::new(),
                     actor: None,
-                    resupplied_key: None,
                     callers: Vec::new(),
                 };
                 first.join(to, named, asker, landing);
                 *held = Some(first);
-                self.is_switch_held.send_replace(true);
                 true
             }
         };
@@ -183,49 +253,74 @@ impl CodexSwitchingAccount {
         })
     }
 
-    // Lands the held switch once no model request runs on the switching service, `held_on` or the one
-    // signed in beside it since: its one login under the hand, then,
-    // with the hand let go, the check of the hand-back window it opened, whose refresh is answered
+    // Lands the held switch on this generation once its model requests have finished,
+    // then checks the hand-back window it opened. The refresh is answered
     // under the hand. A switch asking only to carry the account the service carries sends
-    // nothing, unless a re-supplied key asks it handed again. The requests go on once the login
+    // nothing. The requests go on once the login
     // is answered and no newer switch is held, and every caller is answered.
     async fn land_held_switch(&self, held_on: &Arc<CodexService>) {
-        let (hand, service) = self.take_hand_on_serving_service(held_on).await;
-        let service = &service;
+        let service = held_on;
+        let hand = self.take_hand_between_requests(service).await;
         let HeldSwitch {
+            hold,
+            requires_empty,
             to,
             named,
             actor,
-            resupplied_key,
             callers,
         } = lock(&self.held)
             .take()
             .expect("a held switch is taken once, by the task its hold started");
         let named: Vec<_> = named.into_iter().map(|(_, session)| session).collect();
-        let is_carried =
-            named.is_empty() && actor.is_none() && self.carried_account().as_ref() == Some(&to);
-        let landed = match (is_carried, resupplied_key) {
-            (true, None) => Ok(None),
-            (true, Some(api_key)) => match service.connection() {
-                Ok(connection) => self
-                    .hand_carried_key_again(&connection, &to, api_key)
-                    .await
-                    .map(|()| None),
-                Err(error) => Err(error),
-            },
-            (false, _) => match service.connection() {
+        let mut restore = None;
+        let landed = if named.is_empty()
+            && actor.is_none()
+            && self.carried_account().as_ref() == Some(&to)
+            && self.usable_login()
+        {
+            Ok(None)
+        } else if requires_empty
+            && (!service.attached_sessions().is_empty() || !service.attached_agents().is_empty())
+        {
+            Err(CodexError::Driver(crate::account::switch::changed_service()))
+        } else {
+            match service.connection() {
                 Ok(connection) => {
+                    let previous = self.carried_workspace();
                     let opened = self
-                        .hand_switch_holding(&hand, service, &connection, to.clone(), named, actor)
+                        .hand_switch_holding(
+                            super::LoginOrigin::Serving,
+                            service,
+                            &connection,
+                            to.clone(),
+                            named,
+                            actor,
+                        )
                         .await;
+                    if matches!(opened, Err(CodexError::ProviderRequest { .. }))
+                        && self.carried_account().is_none()
+                    {
+                        restore = previous.map(|login| (Arc::clone(&connection), login));
+                    }
                     opened.map(|opened| opened.map(|window| (connection, window)))
                 }
                 Err(error) => Err(error),
-            },
+            }
         };
-        // Under the hand, so no newer switch's login is sent before requests are released.
-        self.let_turns_start();
+        // Release our admission hold only after the payer can be verified again.
+        let revision = self.windows.revision();
         drop(hand);
+        if let Some((connection, (account, workspace))) = restore
+            && let Err(error) = self
+                .restore_signed_out(service, &connection, account, workspace, revision)
+                .await
+        {
+            tracing::warn!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "the previous Codex login could not be restored after a key refusal"
+            );
+        }
+        drop(hold);
         let landed = match landed {
             Ok(Some((connection, window))) => {
                 self.check_window(service, connection, window);
@@ -237,75 +332,165 @@ impl CodexSwitchingAccount {
         answer_held_switch(callers, &to, landed);
     }
 
-    // Takes the hand between requests on the switching service signed in last, read under the hand,
-    // else on `held_on`, waiting out the requests of each it reads, and answers that service.
-    async fn take_hand_on_serving_service(
-        &self,
-        held_on: &Arc<CodexService>,
-    ) -> (tokio::sync::MutexGuard<'_, ()>, Arc<CodexService>) {
-        let mut service = Arc::clone(held_on);
-        loop {
-            let hand = self.take_hand_between_requests(&service).await;
-            let serving = lock(&self.serving)
-                .upgrade()
-                .unwrap_or_else(|| Arc::clone(&service));
-            if Arc::ptr_eq(&serving, &service) || !serving.has_model_request() {
-                return (hand, serving);
-            }
-            drop(hand);
-            service = serving;
-        }
-    }
-
-    /// Serializes logins while no requests are in flight. Recheck after acquiring the
-    /// lock because another login may have released parked requests in the meantime.
+    /// Serialize logins once all outstanding answers finish. Recheck for an
+    /// overlapping admission after acquiring the hand.
     pub(super) async fn take_hand_between_requests(
         &self,
         service: &CodexService,
-    ) -> tokio::sync::MutexGuard<'_, ()> {
+    ) -> LoginChange<'_> {
         loop {
-            self.is_switch_held.send_replace(true);
             service.wait_for_no_model_requests().await;
             let hand = self.hands.lock().await;
-            // A switch landed meanwhile may have let requests go; they are held again here.
-            self.is_switch_held.send_replace(true);
-            if !service.has_model_request() {
-                return hand;
+            if let Some(change) = self.begin_login_if_idle(service, hand) {
+                return change;
             }
-            self.let_turns_start();
         }
     }
 
-    /// Lets requests go unless a switch is still held; called under the hand.
-    pub(super) fn let_turns_start(&self) {
-        let held = lock(&self.held);
-        self.is_switch_held.send_replace(held.is_some());
+    /// Wait for the service before taking a home that an active request might
+    /// itself need to refresh. Observe the account-before-login lock order.
+    /// Refuse a hand on a home whose previous writer could still be running.
+    pub(super) async fn take_home_and_hand<'a>(
+        &'a self,
+        service: &CodexService,
+        homes: &'a AccountHomeLock,
+        account: &ProviderAccountId,
+    ) -> Result<(KeyHold<'a, ProviderAccountId>, LoginChange<'a>), CodexError> {
+        loop {
+            service.wait_for_no_model_requests().await;
+            let home = homes
+                .hold_after_sign_in(account)
+                .await
+                .map_err(|_| changed_command_home())?;
+            let hand = self.hands.lock().await;
+            if let Some(change) = self.begin_login_if_idle(service, hand) {
+                return Ok((home, change));
+            }
+        }
     }
 
-    // Hands the service on `connection` `api_key`, just re-supplied for `provider_account_id`'s
-    // account, where it carries that account on its key, so its conversations take the new key;
-    // carrying it on tokens, it is handed nothing. Fails with Codex's refusal of the login.
-    async fn hand_carried_key_again(
+    /// Atomically exclude new leases only after all admitted calls have ended.
+    pub(super) fn begin_login_if_idle<'a>(
+        &'a self,
+        service: &CodexService,
+        hand: tokio::sync::MutexGuard<'a, ()>,
+    ) -> Option<LoginChange<'a>> {
+        service.when_idle(|| {
+            self.changing_login.store(true, Ordering::Release);
+            LoginChange {
+                _hand: hand,
+                changing: &self.changing_login,
+            }
+        })
+    }
+
+    // A replacement follows its key account only. Never join an unrelated
+    // pending switch or reactivate an account a newer login left.
+    fn uses_key(&self, service: &CodexService, account: &ProviderAccountId) -> bool {
+        matches!(&service.home().kind, CodexHomeKind::ApiKeyAccount(id) if id == account)
+            || self.is_serving(service)
+                && matches!(self.carried_token(), Some((id, None)) if id == *account)
+    }
+
+    /// Only writes still waiting to start depend on the specific key the service holds.
+    pub(crate) fn key_start(
         &self,
-        connection: &CodexAppServerConnection,
-        provider_account_id: &ProviderAccountId,
+        service: &CodexService,
+        account: &ProviderAccountId,
+    ) -> Option<CancellationToken> {
+        self.uses_key(service, account)
+            .then(|| lock(&self.key_admission).starts.child_token())
+    }
+
+    /// Quarantine the prior key while the registry still excludes earlier hands.
+    /// Even cancellation before delivery must leave this service unable to use it.
+    pub(in crate::service) fn block_previous_key(
+        &self,
+        service: &CodexService,
+        account: &ProviderAccountId,
+    ) {
+        if self.uses_key(service, account) {
+            let mut key = lock(&self.key_admission);
+            key.starts.cancel();
+            key.blocked = Some(account.clone());
+        }
+    }
+
+    /// Confirm the newly sealed key independently of a queued account change.
+    /// Fails on reconnect or login failure and blocks further use of the old key.
+    pub(crate) async fn hand_resupplied_key(
+        &self,
+        service: &Arc<CodexService>,
+        account: &ProviderAccountId,
+        folders: &ProviderAccountFolders,
         api_key: SecretString,
     ) -> Result<(), CodexError> {
-        if !matches!(self.carried_token(), Some((carried, None)) if carried == *provider_account_id)
-        {
+        if !self.uses_key(service, account) {
             return Ok(());
         }
-        let prepared = self
-            .prepare_login(connection, CodexHandedLogin::ApiKey(api_key))
-            .await?;
+        let _hold = self.hold_requests();
+        self.block_previous_key(service, account);
+        let connected = connection_once_back(service).await;
+        if matches!(connected, Ok(None)) {
+            return Ok(());
+        }
+        let _change = self.take_hand_between_requests(service).await;
+        if !self.uses_key(service, account) {
+            return Ok(());
+        }
+        let _registration = self.reserve_login(account).await?;
+        let Some(connection) = connected? else {
+            return Ok(());
+        };
+        if !service
+            .connection()
+            .is_ok_and(|live| Arc::ptr_eq(&live, &connection))
+        {
+            return Err(CodexError::Transport {
+                detail: "The Codex connection changed during the key replacement.".to_owned(),
+                cause: None,
+            });
+        }
+        // A switching service has no fixed account. A pinned service must still
+        // own the supplied home and any temporary database it started with.
+        let selected = match service.launch_check().map(|check| check.folders) {
+            Some(LaunchFolders::Switching(_)) | None
+                if service.home().kind == CodexHomeKind::Switching =>
+            {
+                LaunchFolders::account(folders, None)
+            }
+            Some(LaunchFolders::Account(bound, sqlite)) if &bound == folders => {
+                LaunchFolders::Account(bound, sqlite)
+            }
+            _ => {
+                return Err(CodexError::Transport {
+                    detail: "The Codex account folder changed.".to_owned(),
+                    cause: None,
+                });
+            }
+        };
         self.windows.close();
-        self.settle_handed_login(
-            connection
-                .request(ACCOUNT_LOGIN_START_METHOD, &prepared.params)
-                .await,
-            prepared.is_signed_out,
-        )
-        .map(drop)
+        log_in_with_api_key(&connection, &selected, api_key).await?;
+        if connection.is_closed()
+            || !service
+                .connection()
+                .is_ok_and(|live| Arc::ptr_eq(&live, &connection))
+        {
+            return Err(CodexError::Transport {
+                detail: "The Codex connection changed during the key replacement.".to_owned(),
+                cause: None,
+            });
+        }
+        self.confirm_key(account);
+        Ok(())
+    }
+
+    /// A confirmed initial login also supersedes a failed earlier replacement.
+    pub(in crate::service) fn confirm_key(&self, account: &ProviderAccountId) {
+        let mut key = lock(&self.key_admission);
+        if key.blocked.as_ref() == Some(account) {
+            *key = super::KeyAdmission::default();
+        }
     }
 }
 

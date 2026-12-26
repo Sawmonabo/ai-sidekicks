@@ -325,7 +325,7 @@ async fn a_sign_in_beside_a_managed_file_passes_no_servers_file(
     let signing_in = tokio::spawn(async move {
         sign_in_with_claude_client(
             &*driver.starts,
-            driver.sign_in_sources_for(Some(servers)).await,
+            driver.sign_in_sources_for(Some(servers)).await?,
             |folder| driver.sign_in_environment(folder, &[], &[]),
             request,
         )

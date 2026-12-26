@@ -204,24 +204,20 @@ pub(crate) async fn bring_up_claude_process(
             &legs.spawn_environment,
             legs.guest.as_deref(),
         )
-        .await;
-        let folder = sidekicks_platforms::wsl::host_path(
-            legs.guest.as_ref().map(|guest| &guest.place),
-            &legs.working_directory,
-        );
+        .await
+        .map_err(ClaudeLaunchError::ServerSwitches)?;
         match read_claude_session_tool_servers(
             &homes,
-            &folder,
             legs.on_mcp_server_status.as_ref(),
             has_managed_mcp_file,
             ClaudeLaunchProbe {
                 launcher,
                 executable,
                 account: request.account.read(),
+                payer: &legs.payer.folders,
                 settings: &settings,
                 loads_settings_files,
                 working_directory: &legs.working_directory,
-                data_folder: &sources.data_folder,
             },
         )
         .await
@@ -323,7 +319,7 @@ pub(crate) async fn bring_up_claude_process(
                 working_folder: legs.working_directory.clone(),
                 provider_session_id: request.provider_session_id,
                 account: request.account,
-                token: None,
+                token: Some(legs.payer.launch_token()),
                 telemetry_target: None,
             },
             request.listener,

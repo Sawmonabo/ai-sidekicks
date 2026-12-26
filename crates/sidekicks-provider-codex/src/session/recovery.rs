@@ -30,7 +30,7 @@ use sidekicks_provider::run::state_entry::ProviderProcessExit;
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio_util::task::TaskTracker;
 
 use self::build_move::ServiceRestart;
@@ -49,7 +49,7 @@ use crate::session::establishment::continuation::CodexHeldLeadContinue;
 use crate::session::establishment::{
     CodexInPlaceOutcome, CodexSessionEstablishment, compose_failed_resume,
 };
-use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
+use crate::session::inbound::{CodexSessionCall, CodexSessionInbound, CodexSessionInboundSender};
 use crate::session::lifecycle_call::let_go_codex_session_record;
 use crate::session::slots::{CodexRecoveryGeneration, CodexSessionClaim, CodexSessionSlots};
 use crate::transport::diagnostics::{CodexDeliveryPort, CodexTransportDiagnostic};
@@ -103,9 +103,8 @@ struct RecoveryState {
     // turn the service's exit ended, and each its crash loop held that a restart did not bring
     // back.
     owed_restart_notices: HashMap<CodexServiceId, HashSet<SessionId>>,
-    // Whether each service's last exit has ended its sessions' turns, which a restart's notice
-    // waits for so it reads every session that exit marked.
-    turn_ends: HashMap<CodexServiceId, watch::Sender<bool>>,
+    // A restart waits for every outstanding exit so its notice sees all marked sessions.
+    turn_ends: HashMap<CodexServiceId, watch::Sender<usize>>,
     // The sessions whose restart waits for the resume the restart's recovery makes.
     restart_waits: HashMap<CodexServiceId, Vec<restart::RestartWait>>,
     // The services a build move left, from the wait for their held conversations to be let go
@@ -123,7 +122,8 @@ struct RecoveryState {
     replacing: HashMap<CodexServiceId, Option<ProviderBuildChange>>,
     // The sessions each service that came back owes a resume, by recovery, until that recovery
     // resumed them.
-    owed_resumes: HashMap<CodexServiceId, HashMap<CodexRecoveryGeneration, Vec<SessionId>>>,
+    owed_resumes:
+        HashMap<CodexServiceId, HashMap<CodexRecoveryGeneration, Vec<CodexSessionInboundSender>>>,
     // The last recovery minted.
     last_generation: u64,
 }
@@ -147,17 +147,6 @@ impl CodexServiceRecovery {
     /// service's own event order, ahead of the exit's other work.
     pub(crate) fn remember_exit(&self, service: &CodexService, exit: ProcessExit) {
         self.lock().last_exit.insert(service.id(), exit);
-    }
-
-    /// Marks the service's exit's turn ends as begun, in the service's own event order, so a
-    /// restart's recovery spawned after it waits for [`Self::end_turns_on_exit`] to end them; a
-    /// recovery already waiting on an earlier exit waits for this one's too.
-    pub(crate) fn begin_turn_ends(&self, service: &CodexService) {
-        self.lock()
-            .turn_ends
-            .entry(service.id())
-            .or_insert_with(|| watch::channel(false).0)
-            .send_replace(false);
     }
 
     /// Takes the service's remembered exit once it runs again, so a later crash loop names only
@@ -208,11 +197,7 @@ impl CodexServiceRecovery {
     /// move or run reaches its conversation until [`Self::recover`] of the answered recovery
     /// claimed its slot.
     pub(crate) fn owe_resumes(&self, service: &CodexService) -> CodexRecoveryGeneration {
-        let owed: Vec<SessionId> = service
-            .attached_sessions()
-            .iter()
-            .map(CodexSessionInboundSender::session_id)
-            .collect();
+        let owed = service.attached_sessions();
         let mut state = self.lock();
         state.last_generation += 1;
         let generation = CodexRecoveryGeneration(state.last_generation);
@@ -230,8 +215,10 @@ impl CodexServiceRecovery {
                 }
             }
         }
-        for session_id in &owed {
-            self.dependencies.slots.owe_resume(*session_id, generation);
+        for sender in &owed {
+            self.dependencies
+                .slots
+                .owe_resume(sender.session_id(), generation);
         }
         state
             .owed_resumes
@@ -241,13 +228,19 @@ impl CodexServiceRecovery {
         generation
     }
 
-    /// Ends runs, safety holds and approval presses for every attached conversation. Only leads
-    /// schedule session restart notices and tell the queue the session's process ended.
-    pub(crate) async fn end_turns_on_exit(
-        &self,
+    /// Capture the queues and subscriptions in service event order. A later launch
+    /// can open conversations before the task runs or while a queue answers.
+    pub(crate) fn end_turns_on_exit(
+        self: &Arc<Self>,
         service: &Arc<CodexService>,
         exit: Option<ProcessExit>,
-    ) {
+    ) -> impl Future<Output = ()> + use<> {
+        self.lock()
+            .turn_ends
+            .entry(service.id())
+            .or_insert_with(|| watch::channel(0).0)
+            .send_modify(|pending| *pending += 1);
+        let cleanup = self.dependencies.release.forget_service(service.id());
         if exit.is_none() {
             tracing::warn!(
                 provider_account_id = service
@@ -268,42 +261,68 @@ impl CodexServiceRecovery {
             .attached_agents()
             .into_iter()
             .map(|inbound| (inbound, false));
-        for (inbound, is_lead) in leads.chain(agents) {
-            let session_id = inbound.session_id();
-            let Ok(dropped) =
-                call_codex_session(&inbound, |reply| CodexSessionCall::DropTurns { reply }).await
-            else {
-                // The session closed meanwhile; its close ended what it held.
-                continue;
-            };
-            if is_lead && !dropped.run_ids.is_empty() {
-                self.lock()
+        // Enqueue before returning to the supervisor. Neither a delayed unsubscribe nor
+        // another session's teardown can order this after the next launch's resume.
+        let drops: Vec<_> = leads
+            .chain(agents)
+            .map(|(inbound, is_lead)| {
+                let (reply, dropped) = oneshot::channel();
+                let _closed =
+                    inbound.push(CodexSessionInbound::Call(CodexSessionCall::DropTurns {
+                        service: service.id(),
+                        reply,
+                    }));
+                (inbound.session_id(), is_lead, dropped)
+            })
+            .collect();
+        let recovery = Arc::clone(self);
+        let service = Arc::clone(service);
+        async move {
+            cleanup.await;
+            for (session, is_lead, dropped) in drops {
+                if let Ok(dropped) = dropped.await {
+                    recovery
+                        .end_conversation_turns(&service, session, is_lead, dropped, exit.as_ref())
+                        .await;
+                }
+            }
+            if let Some(turn_ends) = recovery.lock().turn_ends.get(&service.id()) {
+                turn_ends.send_modify(|pending| *pending -= 1);
+            }
+        }
+    }
+
+    // Only leads schedule session restart notices and tell the queue the process ended.
+    async fn end_conversation_turns(
+        &self,
+        service: &Arc<CodexService>,
+        session_id: SessionId,
+        is_lead: bool,
+        dropped: dropped_turns::CodexDroppedTurns,
+        exit: Option<&ProcessExit>,
+    ) {
+        if is_lead && !dropped.run_ids.is_empty() {
+            let mut state = self.lock();
+            if state.turn_ends.contains_key(&service.id()) {
+                state
                     .owed_restart_notices
                     .entry(service.id())
                     .or_default()
                     .insert(session_id);
             }
-            for run_id in dropped.run_ids.iter().chain(&dropped.helper_run_ids) {
-                self.end_run_on_exit(service, session_id, *run_id, exit.as_ref())
-                    .await;
-            }
-            // A session whose task ended has no hold left to end.
-            let _ended =
-                call_codex_session(&inbound, |reply| CodexSessionCall::EndSafetyHolds { reply })
-                    .await;
-            if let (Some(binding_id), Some(denials)) = (
-                &dropped.binding_id,
-                self.dependencies.reviewer_denials.port(),
-            ) {
-                denials.release_held_presses(binding_id);
-            }
-            if is_lead && let Some(listener) = self.dependencies.process_gone.port() {
-                listener.process_gone(session_id);
-            }
         }
-        self.dependencies.release.forget_service(service.id()).await;
-        if let Some(turn_ends) = self.lock().turn_ends.get(&service.id()) {
-            turn_ends.send_replace(true);
+        for run_id in dropped.run_ids.iter().chain(&dropped.helper_run_ids) {
+            self.end_run_on_exit(service, session_id, *run_id, exit)
+                .await;
+        }
+        if let (Some(binding_id), Some(denials)) = (
+            &dropped.binding_id,
+            self.dependencies.reviewer_denials.port(),
+        ) {
+            denials.release_held_presses(binding_id);
+        }
+        if is_lead && let Some(listener) = self.dependencies.process_gone.port() {
+            listener.process_gone(session_id);
         }
     }
 
@@ -412,14 +431,14 @@ impl CodexServiceRecovery {
                 state.last_exit.get(&service.id()).cloned(),
             )
         };
-        for (generation, session_id) in owed
+        for (generation, sender) in owed
             .into_iter()
             .flatten()
             .flat_map(|(generation, owed)| owed.into_iter().map(move |id| (generation, id)))
         {
             self.dependencies
                 .slots
-                .settle_resume(session_id, generation);
+                .settle_resume(sender.session_id(), generation);
         }
         if let Some(listener) = self.dependencies.process_gone.port() {
             for session_id in &sessions {
@@ -438,7 +457,14 @@ impl CodexServiceRecovery {
         generation: CodexRecoveryGeneration,
     ) -> Vec<(SessionId, String, DriverResumeResult)> {
         let mut resumed = Vec::new();
-        for inbound in service.attached_sessions() {
+        let owed = self
+            .lock()
+            .owed_resumes
+            .get(&service.id())
+            .and_then(|by_generation| by_generation.get(&generation))
+            .cloned()
+            .unwrap_or_default();
+        for inbound in owed {
             let session_id = inbound.session_id();
             let mut wait = self.take_restart_wait(service, generation, &inbound);
             let held = wait.as_mut().and_then(|wait| wait.held.take());
@@ -482,10 +508,10 @@ impl CodexServiceRecovery {
             }
             owed
         };
-        for session_id in owed.into_iter().flatten() {
+        for sender in owed.into_iter().flatten() {
             self.dependencies
                 .slots
-                .settle_resume(session_id, generation);
+                .settle_resume(sender.session_id(), generation);
         }
         resumed
     }
@@ -715,7 +741,7 @@ impl CodexServiceRecovery {
             .map(watch::Sender::subscribe);
         if let Some(mut turn_ends) = turn_ends {
             // A sender dropped unsent went with a retired service, whose sessions owe nothing.
-            let _ended = turn_ends.wait_for(|is_done| *is_done).await;
+            let _ended = turn_ends.wait_for(|pending| *pending == 0).await;
         }
         // The crash loop is over once the service runs again; a session it held that this restart
         // did not bring back stays owed, beside each whose turn an exit ended, for the next restart

@@ -10,16 +10,35 @@
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 use tempfile::{NamedTempFile, TempPath};
 
+use crate::regular_write::{WritePermissions, write_regular_file};
 use crate::{
-    create_held_file, create_new_file, flush_open_file, remove_unless_held, rename_replacing,
+    EntryIdentity, HeldFolder, RegularFileChange, ReplacementMode, create_held_file,
+    create_new_file, flush_open_file, remove_unless_held, rename_replacing,
 };
 
 /// The suffix of the temporary file a write makes before its rename, which a watch for renamed
 /// records leaves out.
 pub(crate) const TEMPORARY_SUFFIX: &str = ".tmp";
+
+// Only one app edit may replace an open file at a time, including through aliases.
+// No lock on this set spans a filesystem call. Creation is already exclusive.
+static PUBLISHING: Mutex<Vec<EntryIdentity>> = Mutex::new(Vec::new());
+
+struct Publishing(EntryIdentity);
+
+/// Which publication a conditional write permits.
+#[derive(Clone, Copy)]
+pub enum ConditionalWrite<'file> {
+    /// Add a missing file with the given mode less the umask. On Windows, an owner-only
+    /// mode requests a protected file. Shared files inherit directory permissions.
+    Create(u32),
+    /// Replace this exact file, preserving its mode and, on Windows, its owner and DACL.
+    Replace(&'file File),
+}
 
 /// Why a crash-safe write failed; the target keeps its old contents, or stays absent.
 #[derive(Debug, thiserror::Error)]
@@ -87,46 +106,94 @@ pub fn replace_file_atomically_without_flush(
     rename_over_target(held, temporary_path, target)
 }
 
-/// Replaces the existing file `target` with `contents` as [`replace_file_atomically`] does, the new
-/// file keeping the old one's permissions, but only while `is_current`, asked once the temporary
-/// file is flushed and just before the rename, answers `true`: on `false` the temporary file is
-/// removed, the target is left as it stands and the call answers `false`. Blocks; fails when the
-/// target cannot be read, as a write fails, or with `is_current`'s own error.
-pub fn replace_file_atomically_while(
+/// Stage through the selected parent, then check the contents and destination before
+/// publication. Check the original file and readiness again after staging checks.
+/// Return the published identity or `None` for a changed file, concurrent
+/// app edit or competing creation. Blocks and fails on filesystem errors.
+pub fn write_file_atomically_while(
     target: &Path,
     contents: &[u8],
-    sweep: LeftoverSweep,
+    parent: &HeldFolder,
+    publication: ConditionalWrite<'_>,
     is_current: impl FnOnce() -> io::Result<bool>,
-) -> Result<bool, AtomicWriteError> {
-    let permissions = fs::metadata(target)
-        .map_err(|failure| AtomicWriteError {
-            failure,
-            removal_failure: None,
-        })?
-        .permissions();
-    // Made private to the owner first, then given the target's permissions before any byte lands.
-    let (held, temporary_path) =
-        write_temporary(target, contents, 0o600, sweep, true, |file, contents| {
-            file.set_permissions(permissions)?;
+    ready: impl FnOnce() -> bool,
+) -> Result<Option<EntryIdentity>, AtomicWriteError> {
+    let folder = target
+        .parent()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let name = Path::new(
+        target
+            .file_name()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?,
+    );
+    parent.require_named_entry(folder)?;
+    let original = match publication {
+        ConditionalWrite::Create(_) => None,
+        ConditionalWrite::Replace(file) => {
+            let facts = crate::file_facts_of(file)?;
+            let Some(hold) = Publishing::take(facts.identity) else {
+                return Ok(None);
+            };
+            Some((hold, file, facts))
+        }
+    };
+    let mut staged = None;
+    let written = write_regular_file(
+        folder,
+        name,
+        WritePermissions::Conditional(publication),
+        Some(parent),
+        |file| {
+            staged = Some(crate::open_file_identity(file)?);
             file.write_all(contents)
-        })?;
-    match is_current() {
-        Ok(true) => rename_over_target(held, temporary_path, target).map(|()| true),
-        Ok(false) => {
-            drop(held);
-            match remove_temporary(temporary_path) {
-                None => Ok(false),
-                // The removal is the one step that failed.
-                Some(failure) => Err(AtomicWriteError {
-                    failure,
-                    removal_failure: None,
-                }),
+        },
+        || {
+            if !is_current()? {
+                return Ok(RegularFileChange::Skip);
             }
+            Ok(match publication {
+                ConditionalWrite::Create(_) => RegularFileChange::Create,
+                ConditionalWrite::Replace(_) => RegularFileChange::Replace,
+            })
+        },
+        |mode| {
+            if let Some((_, file, facts)) = &original {
+                match crate::entry_identity::require_named_entry(target, file) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                    Err(error) => return Err(error),
+                }
+                let current = crate::file_mode_of(file)?;
+                if facts.link_count != 1
+                    || crate::file_facts_of(file)? != *facts
+                    || !matches!(mode, ReplacementMode::Exact(bits) if bits == current)
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(ready())
+        },
+    )?;
+    Ok(staged.filter(|_| written))
+}
+
+impl Publishing {
+    fn take(identity: EntryIdentity) -> Option<Self> {
+        let mut publishing = PUBLISHING.lock().unwrap_or_else(PoisonError::into_inner);
+        if publishing.contains(&identity) {
+            return None;
         }
-        Err(failure) => {
-            drop(held);
-            Err(remove_temporary_after(failure, temporary_path))
-        }
+        publishing.push(identity);
+        Some(Self(identity))
+    }
+}
+
+impl Drop for Publishing {
+    fn drop(&mut self) {
+        PUBLISHING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|identity| *identity != self.0);
     }
 }
 
@@ -326,8 +393,8 @@ mod tests {
     use rstest::rstest;
 
     use super::{
-        LeftoverSweep, create_file_atomically_through, remove_atomic_write_leftovers,
-        replace_file_atomically, replace_file_atomically_while,
+        ConditionalWrite, LeftoverSweep, create_file_atomically_through,
+        remove_atomic_write_leftovers, replace_file_atomically, write_file_atomically_while,
     };
 
     #[test]
@@ -355,11 +422,18 @@ mod tests {
         fs::remove_dir_all(&target).expect("the target folder is removed");
         fs::write(&target, b"theirs").expect("the competing file is written");
 
-        let is_written =
-            replace_file_atomically_while(&target, b"ours", LeftoverSweep::Unswept, || Ok(false))
-                .expect("a refused write is no failure");
+        let original = File::open(&target).expect("the competing file opens");
+        let is_written = write_file_atomically_while(
+            &target,
+            b"ours",
+            &crate::HeldFolder::open(scratch.path()).expect("the folder opens"),
+            ConditionalWrite::Replace(&original),
+            || Ok(false),
+            || true,
+        )
+        .expect("a refused write is no failure");
 
-        assert!(!is_written);
+        assert!(is_written.is_none());
         assert_eq!(
             fs::read(&target).expect("the competing file reads"),
             b"theirs"

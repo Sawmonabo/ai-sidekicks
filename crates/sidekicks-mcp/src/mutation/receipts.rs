@@ -16,6 +16,7 @@ use sidekicks_contracts::method::Method as _;
 use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_provider::driver::mcp_server::write::McpConfigSelection;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
@@ -37,7 +38,7 @@ pub(crate) const MCP_MUTATION_RECEIPTS_STATEMENT_CAPACITY: usize = 3;
 // The columns `read_intent` reads, the binding's key first as `read_key` reads it.
 const INTENT_COLUMNS: &str = "scope, scope_ref, scope_place, server_name, provider, \
                               client_idempotency_key, operation, request_digest, before_digest, \
-                              after_digest, wanted_enabled, project_root, tool_change_json, has_secret_args";
+                              after_digest, wanted_enabled, project_root, tool_change_json, has_secret_args, selection_digest";
 
 static SAVED_CHECK_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -70,10 +71,10 @@ static PRUNE_SQL: LazyLock<String> = LazyLock::new(|| {
 static BEGIN_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO mcp_mutation_receipts (client_idempotency_key, operation, provider, scope,
-    scope_ref, scope_place, server_name, request_digest, before_digest, after_digest,
+    scope_ref, scope_place, server_name, request_digest, selection_digest, before_digest, after_digest,
     wanted_enabled, project_root, tool_change_json, has_secret_args, status, created_at)
   VALUES (@key, @operation, @provider, @scope, @scope_ref, @scope_place, @server_name,
-    @request_digest, @before_digest, @after_digest, @wanted_enabled, @project_root, @tool_change, @has_secret_args, '{}',
+    @request_digest, @selection_digest, @before_digest, @after_digest, @wanted_enabled, @project_root, @tool_change, @has_secret_args, '{}',
     {DATABASE_NOW_SQL})",
         <&'static str>::from(McpMutationReceiptStatus::Pending)
     )
@@ -82,7 +83,7 @@ static BEGIN_SQL: LazyLock<String> = LazyLock::new(|| {
 static COMMIT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE mcp_mutation_receipts SET status = '{}', response_json = @response,
-    tool_change_json = NULL, rule_undo_json = NULL
+    selection_digest = NULL, tool_change_json = NULL, rule_undo_json = NULL
   WHERE client_idempotency_key = @key AND status = '{}'",
         <&'static str>::from(McpMutationReceiptStatus::Committed),
         <&'static str>::from(McpMutationReceiptStatus::Pending)
@@ -93,7 +94,7 @@ static COMMIT_SQL: LazyLock<String> = LazyLock::new(|| {
 static COMMIT_KEY_LOST_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE mcp_mutation_receipts SET status = '{}', response_json = @response,
-    tool_change_json = NULL, rule_undo_json = NULL, request_digest = NULL, before_digest = NULL, after_digest = NULL
+    selection_digest = NULL, tool_change_json = NULL, rule_undo_json = NULL, request_digest = NULL, before_digest = NULL, after_digest = NULL
   WHERE client_idempotency_key = @key AND status = '{}'",
         <&'static str>::from(McpMutationReceiptStatus::Committed),
         <&'static str>::from(McpMutationReceiptStatus::Pending)
@@ -108,10 +109,10 @@ static EXPIRE_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// The daemon's 32-byte key every receipt digest is keyed with, wiped when it drops.
+/// The daemon's 32-byte key for request and declaration digests, wiped when it drops.
 pub(crate) struct McpReceiptKey(SecretBox<[u8; 32]>);
 
-/// A keyed digest a receipt keeps in place of a request or a declaration. Two digests compare in
+/// A receipt digest of a request, selection or declaration. Two digests compare in
 /// constant time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct McpReceiptDigest(blake3::Hash);
@@ -128,6 +129,9 @@ pub(crate) struct McpIntentReceipt {
     pub(crate) binding: McpBindingKey,
     /// The digest of the idempotency key, the method and the request.
     pub(crate) request_digest: McpReceiptDigest,
+    /// The selected configuration for an observed provider write, including a deletion.
+    /// Absent for operations that never edit a declaration through the provider.
+    pub(crate) selection_digest: Option<McpReceiptDigest>,
     /// The digest of the binding's declaration before the write; `None` where it had none.
     pub(crate) before_digest: Option<McpReceiptDigest>,
     /// The digest of the declaration the write leaves; `None` for a remove.
@@ -184,6 +188,53 @@ impl McpIntentReceipt {
     /// Whether the receipt is a switch's, which settles by its wanted state.
     pub(crate) fn is_switch(&self) -> bool {
         self.operation == McpServerEnabledUpdate::DESCRIPTOR.method
+    }
+
+    /// Bind the non-secret storage identity to this receipt independently of its entry.
+    /// Use the stored request digest so a lost-key delete can still check its location
+    /// before removing local rules. No declaration or request values enter this digest.
+    pub(super) fn digest_selection(&self, selection: &McpConfigSelection) -> McpReceiptDigest {
+        let mut hash = blake3::Hasher::new_keyed(self.request_digest.as_bytes());
+        let binding = &self.binding;
+        serde_json::to_writer(
+            &mut hash,
+            &(
+                "selection",
+                self.idempotency_key.as_str(),
+                binding.provider.as_str(),
+                <&'static str>::from(binding.scope),
+                &binding.scope_ref,
+                &binding.scope_place,
+                binding.server_name.as_str(),
+                selection,
+            ),
+        )
+        .expect("the binding and configuration identity serialize");
+        McpReceiptDigest(hash.finalize())
+    }
+
+    /// A first write can make a missing folder. Only a receipt originally bound to
+    /// that absence may accept a new directory at the same selected location.
+    pub(super) fn matches_selection(&self, selection: &McpConfigSelection) -> bool {
+        let Some(expected) = self.selection_digest else {
+            return false;
+        };
+        if self.digest_selection(selection) == expected {
+            return true;
+        }
+        let McpConfigSelection::Folder {
+            location,
+            directory: Some(_),
+        } = selection
+        else {
+            return false;
+        };
+        self.before_digest.is_none()
+            && (self.after_digest.is_some() || self.is_switch())
+            && self.digest_selection(&McpConfigSelection::Folder {
+                location: *location,
+                directory: None,
+            }) == expected
     }
 }
 
@@ -277,7 +328,7 @@ impl McpMutationReceipts {
                 let Some(row) = rows.next()? else {
                     return Ok(McpSavedCheck::Fresh);
                 };
-                let status: McpMutationReceiptStatus = text_column(row, 14, |text| text.parse())?;
+                let status: McpMutationReceiptStatus = text_column(row, 15, |text| text.parse())?;
                 match status {
                     McpMutationReceiptStatus::Committed => {
                         let stored_digest: Option<[u8; 32]> = row.get(7)?;
@@ -287,7 +338,7 @@ impl McpMutationReceipts {
                         if !matches {
                             return Ok(McpSavedCheck::Conflict);
                         }
-                        let response = text_column(row, 15, |text| {
+                        let response = text_column(row, 16, |text| {
                             serde_json::from_str(&text).map_err(StoredJsonFault::from)
                         })?;
                         Ok(McpSavedCheck::Saved(response))
@@ -329,6 +380,7 @@ impl McpMutationReceipts {
                 text_binding("@scope_place", &binding.scope_place),
                 text_binding("@server_name", binding.server_name.as_str()),
                 digest_binding("@request_digest", Some(&intent.request_digest)),
+                digest_binding("@selection_digest", intent.selection_digest.as_ref()),
                 digest_binding("@before_digest", intent.before_digest.as_ref()),
                 digest_binding("@after_digest", intent.after_digest.as_ref()),
                 (
@@ -497,7 +549,7 @@ impl McpMutationReceipts {
     }
 
     /// The statement that commits `idempotency_key`'s `pending` receipt with `response` and clears
-    /// its three digests, for a receipt key that was lost; the write it joins is refused when the
+    /// its digests, for a receipt key that was lost; the write it joins is refused when the
     /// key has no `pending` receipt.
     pub(crate) fn commit_key_lost_statement(
         idempotency_key: &ClientUuid,
@@ -556,6 +608,7 @@ fn read_intent(row: &rusqlite::Row<'_>) -> rusqlite::Result<McpIntentReceipt> {
         idempotency_key: text_column(row, 5, ClientUuid::new)?,
         operation: row.get(6)?,
         request_digest: McpReceiptDigest::from_bytes(row.get(7)?),
+        selection_digest: digest(14)?,
         before_digest: digest(8)?,
         after_digest: digest(9)?,
         wanted_enabled: row.get(10)?,
@@ -629,6 +682,7 @@ pub(crate) mod tests {
             operation: "mcp.server.upsert".to_owned(),
             binding: project_binding(),
             request_digest,
+            selection_digest: Some(digest_of(4)),
             before_digest: Some(digest_of(2)),
             after_digest: Some(digest_of(3)),
             wanted_enabled: Some(false),

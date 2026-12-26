@@ -66,18 +66,16 @@ impl ClaudeSpawnSettings {
         } else {
             PathRules::NATIVE
         };
-        self.pin_to_account(environment, copy.as_ref(), rules);
+        self.pin_to_account(environment, telemetry_names(copy.as_ref()), rules);
         Ok(())
     }
 
-    // Pins a process started in `environment` to its account over `copy`, the person's settings
-    // copy, `None` where it holds no settings object: each sign-in, routing and folder variable set
-    // to its value in `environment` or `""`, each telemetry name the copy sets left to the
-    // telemetry switches or `""`, and the account's top-level pins.
-    fn pin_to_account(
+    /// Pin sign-in, routing and folder variables to the process's own environment.
+    /// Clear telemetry from the selected settings copy unless the daemon supplies it.
+    pub(crate) fn pin_to_account(
         &mut self,
         environment: &[(String, String)],
-        copy: Option<&Map<String, Value>>,
+        telemetry: Vec<String>,
         rules: PathRules,
     ) {
         for name in CLAUDE_SIGN_IN_AND_ROUTING_VARIABLES
@@ -89,14 +87,8 @@ impl ClaudeSpawnSettings {
                 .unwrap_or_default();
             self.env.insert(Cow::Borrowed(*name), value.to_owned());
         }
-        let copy_entry = |key: &str| {
-            copy.and_then(|copy| copy.get(key))
-                .and_then(Value::as_object)
-        };
-        for name in copy_entry(ENV_KEY).into_iter().flat_map(Map::keys) {
-            if is_claude_telemetry_name(name) {
-                self.env.entry(Cow::Owned(name.clone())).or_default();
-            }
+        for name in telemetry {
+            self.env.entry(Cow::Owned(name)).or_default();
         }
         self.account_pins = Some(ClaudeAccountPins {
             api_key_helper: NoCommand,
@@ -107,6 +99,17 @@ impl ClaudeSpawnSettings {
             disable_remote_control: true,
         });
     }
+}
+
+/// Only the names are needed to pin the launch. Settings values stay on their disk.
+pub(crate) fn telemetry_names(copy: Option<&Map<String, Value>>) -> Vec<String> {
+    copy.and_then(|copy| copy.get(ENV_KEY))
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(Map::keys)
+        .filter(|name| is_claude_telemetry_name(name))
+        .cloned()
+        .collect()
 }
 
 impl Serialize for NoCommand {

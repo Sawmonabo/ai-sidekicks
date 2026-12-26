@@ -34,8 +34,12 @@ use crate::agent_sdk::fork::{ClaudeForkError, ClaudeForkRequest, fork_claude_con
 use crate::delivery::requests::answers::read_claude_repository;
 use crate::hooks::peer_send::check_registry;
 use crate::live_sessions::names_socket;
+use crate::mcp::config::publication::ConfigRequest;
+use crate::mcp::config::trust::ProjectChange;
+use crate::mcp::config::{ConfigProfile, check_person_paths};
 use crate::spawn::environment::{
-    ClaudeEnvironmentSources, claude_config_folder, compose_claude_scratch_folder,
+    ClaudeEnvironmentSources, claude_config_folder, claude_profile_places,
+    compose_claude_scratch_folder,
 };
 use crate::spawn::own_setup::distribution;
 
@@ -48,6 +52,21 @@ pub(crate) enum Request {
         account: ProviderAccountId,
         /// The current sign-in, or none for a transient file check.
         user: Option<ProviderAccountId>,
+    },
+    /// Return the checked personal file names from the same login as the provider.
+    PersonalConfig(ConfigProfile),
+    /// Verify or edit one declaration or project switch beside Claude Code.
+    Mcp(ConfigRequest),
+    /// List the original configuration owners whose sessions now use this sign-in.
+    RetainedHomes(ProviderAccountId),
+    /// Apply a host-verified attachment or switch decision on the disk of the launch.
+    ProjectConfig {
+        /// Original configuration owner, independent of the sign-in.
+        account: ProviderAccountId,
+        /// A launch selects the host it will use. Background refreshes use the login.
+        profile: Option<ConfigProfile>,
+        /// The action for this account.
+        change: ProjectChange,
     },
     /// Stop refreshing this account's files on sign-out or removal.
     ForgetSetup(ProviderAccountId),
@@ -116,7 +135,10 @@ impl Request {
         spawner: &Spawner,
         guest: &GuestHome,
     ) -> Result<T, DriverError> {
-        if matches!(self, Self::NamesSocket { .. } | Self::PeerSend { .. }) {
+        if matches!(
+            self,
+            Self::NamesSocket { .. } | Self::PeerSend { .. } | Self::Mcp(_)
+        ) {
             return RuleFileRequest::send_if_running(
                 spawner,
                 GuestTarget::Selected(guest),
@@ -159,10 +181,9 @@ impl Request {
         match self {
             Self::PluginScratch { config, root } => {
                 let login = guest_environment(spawner)?.snapshot();
-                let current = claude_config_folder(&login, PathRules::Posix);
+                let current = claude_profile_places(&login, PathRules::Posix, &folders.login);
                 if root.as_os_str() != scratch.as_os_str()
-                    || current.as_deref().map(std::path::Path::as_os_str)
-                        != Some(config.as_os_str())
+                    || current.config_folder.as_os_str() != config.as_os_str()
                 {
                     return Err(io::Error::other(
                         "The distribution's Claude folders changed.",
@@ -180,6 +201,31 @@ impl Request {
             }
             Self::HandOver { account, user } => {
                 distribution::apply(spawner, &account, user).await?;
+                Ok(Value::Null)
+            }
+            Self::Mcp(request) => {
+                let login = guest_environment(spawner)?.snapshot();
+                let person = check_person_paths(data, &login, &folders.login).await?;
+                request.serve(data, &person).await
+            }
+            Self::PersonalConfig(profile) => {
+                let login = guest_environment(spawner)?.snapshot();
+                if profile != ConfigProfile::in_environment(&login, PathRules::Posix) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                let files = check_person_paths(data, &login, &folders.login).await?;
+                serde_json::to_value(files).map_err(io::Error::other)
+            }
+            Self::RetainedHomes(account) => {
+                let owners = distribution::retained_homes(&account).await?;
+                serde_json::to_value(owners).map_err(io::Error::other)
+            }
+            Self::ProjectConfig {
+                account,
+                profile,
+                change,
+            } => {
+                distribution::project_config(spawner, &account, profile, change).await?;
                 Ok(Value::Null)
             }
             Self::ForgetSetup(account) => {
@@ -219,14 +265,12 @@ impl Request {
             }
             Self::Deny { working, config } => {
                 use crate::delivery::requests::answers::claude_project_folder;
-                use crate::mcp::config::ClaudePersonConfigFiles;
                 use crate::session::rules::deny_list::read_claude_deny_list;
                 use crate::session::settings_file::ClaudeSettingsSources;
 
                 let home = &folders.login;
-                let person =
-                    ClaudePersonConfigFiles::resolve(&guest_environment(spawner)?.snapshot(), home)
-                        .await;
+                let login = guest_environment(spawner)?.snapshot();
+                let person = check_person_paths(data, &login, home).await?;
                 let repository = read_claude_repository(&*services.repositories, &working)
                     .await
                     .map_err(io::Error::other)?;

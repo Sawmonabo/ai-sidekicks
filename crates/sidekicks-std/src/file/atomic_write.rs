@@ -9,9 +9,10 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use sidekicks_platforms::LeftoverSweep;
+use sidekicks_platforms::{ConditionalWrite, HeldFolder, LeftoverSweep, open_file_identity};
 use tokio::task::JoinError;
 
+use super::bounded_read::FileSnapshot;
 use crate::cleanup_failures::CleanupFailures;
 use crate::missing_entry::{MissingEntry as _, is_missing_entry};
 
@@ -28,13 +29,12 @@ pub enum AtomicWriteError {
         #[source]
         failure: CleanupFailures<io::Error>,
     },
-    /// The target already holds its new contents, but flushing its folder to disk failed, so a
-    /// power loss could still bring the old contents back.
-    #[error("{} was written, but flushing its folder to disk failed", path.display())]
+    /// The rename landed, but the folder flush or confirmation of the published file failed.
+    #[error("{} was written, but its durable publication could not be confirmed", path.display())]
     FlushFolder {
         /// The file written.
         path: PathBuf,
-        /// The folder flush's own failure.
+        /// The flush or confirmation failure.
         #[source]
         failure: io::Error,
     },
@@ -223,26 +223,45 @@ pub fn write_without_flush(
     .map_err(|error| write_failure(target, error))
 }
 
-/// Replaces the existing file `target` with `contents` as [`write_and_flush`] does, the new file
-/// keeping the old one's permissions, but only while `is_current`, asked just before the rename,
-/// answers `true`; on `false` nothing is written and the call answers `false`. Fails as
-/// [`write_and_flush`] does, and with `is_current`'s own error as a write failure.
+/// Creates or replaces `target` while `is_current` still holds just before publication.
+/// Check cancellation and any deadline after the final filesystem checks.
+/// Returns the confirmed file, or `None` when a writer wins or the check refuses. A failed
+/// parent flush or failed confirmation of the published file follows the rename.
 pub fn write_and_flush_while(
     target: &Path,
     contents: &[u8],
+    parent: &HeldFolder,
+    publication: ConditionalWrite<'_>,
     is_current: impl FnOnce() -> io::Result<bool>,
-) -> Result<bool, AtomicWriteError> {
-    let is_written = sidekicks_platforms::replace_file_atomically_while(
+    ready: impl FnOnce() -> bool,
+) -> Result<Option<FileSnapshot>, AtomicWriteError> {
+    let Some(identity) = sidekicks_platforms::write_file_atomically_while(
         target,
         contents,
-        LeftoverSweep::Unswept,
+        parent,
+        publication,
         is_current,
+        ready,
     )
-    .map_err(|error| write_failure(target, error))?;
-    if is_written {
-        flush_folder_of(target)?;
-    }
-    Ok(is_written)
+    .map_err(|error| write_failure(target, error))?
+    else {
+        return Ok(None);
+    };
+    let confirm = || -> io::Result<FileSnapshot> {
+        parent.flush(target.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        let file = FileSnapshot::read_isolated(parent, target, contents.len())?
+            .ok_or(io::ErrorKind::NotFound)?;
+        if open_file_identity(file.file())? != identity || file.bytes != contents {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(file)
+    };
+    confirm()
+        .map(Some)
+        .map_err(|failure| AtomicWriteError::FlushFolder {
+            path: target.to_path_buf(),
+            failure,
+        })
 }
 
 // The platform write's failure, with any failure to remove its temporary file, as the write of

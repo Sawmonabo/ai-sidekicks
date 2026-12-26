@@ -1,5 +1,5 @@
-//! Sign out under the account lock and publish the resulting health, including when a service
-//! fails to stop after its credential has been destroyed.
+//! Publish every changed credential generation, even if sign-out is uncertain or final
+//! cleanup fails. A refusal before a change leaves the account untouched.
 
 use std::sync::Arc;
 
@@ -67,20 +67,30 @@ pub(super) fn register_provider_account_credential_home_reset(
                         },
                     )
                     .await;
-                    if let Err(CredentialHomeResetError::Registry(error)) = &result {
+                    if let Err(CredentialHomeResetError::Recording { source: error, .. }) = &result
+                    {
                         report(error);
                     }
                     if matches!(
                         result,
                         Ok(_)
                             | Err(CredentialHomeResetError::Cleanup(_)
+                                | CredentialHomeResetError::Uncertain(_)
                                 | CredentialHomeResetError::TokenCleanup(_))
                     ) {
-                        let reset = sources
-                            .accounts
-                            .read(account.account_id.clone())
-                            .await
-                            .inspect_err(|error| report(error))?;
+                        let reset = match sources.accounts.read(account.account_id.clone()).await {
+                            Ok(reset) => reset,
+                            Err(source) => {
+                                report(&source);
+                                // Keep a provider or keychain refusal even if publishing also fails.
+                                result?;
+                                return Err(CredentialHomeResetError::Recording {
+                                    original: None,
+                                    source,
+                                }
+                                .into());
+                            }
+                        };
                         sources.publish_change(method, &device, &reset);
                         if reset.has_pasted_credential() {
                             sources.observer.forget(&reset.account_id);

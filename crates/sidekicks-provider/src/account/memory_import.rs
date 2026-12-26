@@ -53,6 +53,9 @@ pub enum MemoryImportError {
     /// The requester left before the first file or empty outcome was authorized.
     #[error("the memory import was canceled")]
     Canceled,
+    /// The earlier sign-in still owns the home after an unconfirmed stop.
+    #[error(transparent)]
+    SignInInFlight(#[from] DomainError),
     /// The account's one memory import has already run; nothing was copied.
     #[error("the account's memory has already been imported")]
     AlreadyImported,
@@ -105,7 +108,7 @@ pub async fn import_memory(
     let _hold = tokio::select! {
         biased;
         () = cancellation.cancelled() => return Err(MemoryImportError::Canceled),
-        held = home_lock.hold_after_sign_in(&account_id) => held,
+        held = home_lock.hold_after_sign_in(&account_id) => held?,
     };
     let account = registry.read(account_id.clone()).await?;
     if account.memory_import.is_some() {
@@ -203,11 +206,12 @@ pub async fn import_memory(
 }
 
 impl From<MemoryImportError> for HandlerError {
-    /// A repeat refuses `provider.account.memory.alreadyImported`, a registry failure answers as
-    /// the registry answers it, and a failed copy is the daemon's own.
+    /// A repeat refuses `provider.account.memory.alreadyImported`. A retained sign-in or
+    /// registry failure keeps its own refusal. A failed copy is the daemon's own.
     fn from(error: MemoryImportError) -> Self {
         match error {
             MemoryImportError::Canceled => Self::Canceled,
+            MemoryImportError::SignInInFlight(refusal) => Self::Refused(refusal),
             MemoryImportError::AlreadyImported => Self::Refused(DomainError::new(
                 "The account's memory has already been imported",
                 RefusalCode::ProviderAccountMemoryAlreadyImported,

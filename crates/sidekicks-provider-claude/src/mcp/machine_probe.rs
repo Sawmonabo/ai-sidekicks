@@ -2,17 +2,26 @@
 //! omitted servers a second route around the provider's policy.
 
 use std::collections::HashMap;
+use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerStatus};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_platforms::PathRules;
+use sidekicks_provider::account::read_folder::ReadFolderSelection;
+use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::mcp_server::read::McpProbeReading;
 use sidekicks_provider::driver::mcp_server::status::McpServerReading;
+use sidekicks_provider::wsl::GuestHome;
 use tokio::time::Instant;
 
+use crate::account::ClaudeProbeFolders;
+use crate::account::credentials::SECURE_STORAGE_FOLDER_VARIABLE;
 use crate::mcp::precedence::claude_reported_server_name;
 use crate::session::errors::ClaudeSessionError;
+use crate::session::process::ClaudeLaunchToken;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::ClaudeControlRequest;
 use crate::session::transport::mcp_status::ClaudeMcpStatusReply;
@@ -25,19 +34,64 @@ pub(super) const SERVER_NOT_REPORTED_TEXT: &str = "Claude Code did not report th
 const PROBE_CEILING: Duration = Duration::from_secs(35);
 const PROBE_STATUS_INTERVAL: Duration = Duration::from_secs(1);
 
-/// How the probe's process starts: its environment, its whole command line, the folder it runs in
-/// (the daemon's empty folder where `None`) and the account it runs under.
+/// Which credentials the probe can use.
+pub(crate) enum ClaudeMcpProbeHome {
+    /// The account whose load is being compared.
+    Account(ProviderAccountId, Box<ProviderAccountFolders>),
+    /// The person's settings with a private, empty credential store.
+    Personal(ReadFolderSelection),
+}
+
+impl ClaudeMcpProbeHome {
+    /// The payer, absent for a personal read.
+    pub(crate) fn account(&self) -> Option<ProviderAccountId> {
+        match self {
+            Self::Account(id, _) => Some(id.clone()),
+            Self::Personal(_) => None,
+        }
+    }
+
+    /// Bind the resolved command to the account or the original empty store.
+    pub(crate) async fn checked_token(
+        self,
+        environment: &[(String, String)],
+        guest: Option<&GuestHome>,
+    ) -> io::Result<ClaudeLaunchToken> {
+        match self {
+            Self::Account(_, folders) => {
+                folders.verify().await.map_err(io::Error::from)?;
+                Ok(ClaudeLaunchToken::for_account(*folders))
+            }
+            Self::Personal(folder) => {
+                let rules = guest.map_or(PathRules::NATIVE, |_| PathRules::Posix);
+                let store = rules
+                    .environment_value(environment, SECURE_STORAGE_FOLDER_VARIABLE)
+                    .ok_or(io::ErrorKind::InvalidInput)?;
+                if folder.path().as_os_str() != store {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                folder.verify().await?;
+                Ok(ClaudeLaunchToken::for_probe(
+                    ClaudeProbeFolders::without_account(folder),
+                    None,
+                ))
+            }
+        }
+    }
+}
+
+/// The environment, command line and folders selected for a hook-free probe.
 pub(crate) struct ClaudeMcpProbeProcessRequest {
     /// The distribution whose configuration this probe is verifying.
-    pub(crate) guest: Option<std::sync::Arc<sidekicks_provider::wsl::GuestHome>>,
-    /// The environment of a process on the account's home.
+    pub(crate) guest: Option<Arc<GuestHome>>,
+    /// The environment with the probe's credential store.
     pub(crate) environment: Vec<(String, String)>,
     /// The command line.
     pub(crate) arguments: Vec<String>,
-    /// The folder it runs in; the daemon's empty folder where `None`.
-    pub(crate) working_folder: Option<PathBuf>,
-    /// The account it runs under.
-    pub(crate) provider_account_id: Option<ProviderAccountId>,
+    /// The project root, account read folder or private empty folder.
+    pub(crate) working_folder: PathBuf,
+    /// The original account or temporary store.
+    pub(crate) home: ClaudeMcpProbeHome,
 }
 
 /// Waits for the requested servers on the same process that reported them. Rows still

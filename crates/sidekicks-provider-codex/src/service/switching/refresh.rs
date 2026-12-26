@@ -1,93 +1,194 @@
-//! Renew the credential Codex refused. A concurrent account change or later login invalidates
-//! the answer. A dead renewal just after a switch opens a return to the previous account.
-//! A key is handed back after the refusal. The same failed credential gets no second
-//! provider renewal. A later sign-in can leave a new credential in the home. A timeout
-//! refuses the reply while the shared renewal may still finish under the home lock.
+//! Refreshes are scoped to the specific service and primary connection.
+//! Token renewal runs once per home. A later hand may supersede it before
+//! delivery, so recheck under the login lock and keep it through the write.
 
 use std::error::Error;
-use std::time::Duration;
+use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use secrecy::SecretString;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_std::mutex_lock::lock;
 
-use crate::account::auth_file::{CodexAuthTokens, is_same_token};
-use crate::server_requests::CodexTokenRefresher;
-use crate::service::switching::CodexSwitchingAccount;
-use crate::service::switching::hand_back::CodexHandBack;
+use crate::account::auth_file::is_same_token;
+use crate::server_requests::{CodexRefresh, CodexTokenRefresher};
+use crate::service::supervisor::CodexServiceId;
+use crate::service::switching::{CarriedSignIn, CodexSwitchingAccount};
+use crate::transport::connection::CodexAppServerConnection;
 
-/// How long a refresh's answer may take: Codex waits about 10 s for it.
-const CODEX_TOKEN_REFRESH_BOUND: Duration = Duration::from_secs(8);
+struct ServiceRefresh {
+    switching: Arc<CodexSwitchingAccount>,
+    service: CodexServiceId,
+    dial: u64,
+}
 
-impl CodexTokenRefresher for CodexSwitchingAccount {
-    fn refresh_tokens(&self) -> BoxFuture<'_, Option<CodexAuthTokens>> {
-        async move {
-            if let Ok(answer) =
-                tokio::time::timeout(CODEX_TOKEN_REFRESH_BOUND, self.answer_refresh()).await
-            {
-                return answer;
-            }
-            tracing::warn!("a Codex token refresh was refused: its answer outlived its bound");
-            None
-        }
-        .boxed()
+// The login that owned a refresh when Codex asked for it.
+struct RequestedLogin {
+    primary: Arc<CodexAppServerConnection>,
+    account: ProviderAccountId,
+    workspace: String,
+    refused: SecretString,
+    serial: u64,
+}
+
+impl CodexTokenRefresher for ServiceRefresh {
+    fn refresh_tokens(
+        self: Arc<Self>,
+        previous_workspace: Option<&str>,
+    ) -> BoxFuture<'static, Option<CodexRefresh>> {
+        let login = self.requested_login(previous_workspace);
+        async move { self.answer(login?).await }.boxed()
     }
 }
 
-impl CodexSwitchingAccount {
-    // The tokens a refresh is answered with, `None` for its refusal.
-    async fn answer_refresh(&self) -> Option<CodexAuthTokens> {
-        let revision = self.windows.revision();
-        let (provider_account_id, refused) = self.carried_token()?;
-        // A key carried has no token to renew; its home's tokens are never handed over it.
-        let refused = refused?;
-        let renewer = self.renewer.get()?;
+impl ServiceRefresh {
+    fn primary(&self) -> Option<Arc<CodexAppServerConnection>> {
+        let service = lock(&self.switching.serving).upgrade()?;
+        let connection = service.connection().ok()?;
+        (service.id() == self.service
+            && service.is_routed_dial(self.dial)
+            && !connection.is_closed())
+        .then_some(connection)
+    }
+
+    fn requested_login(&self, previous_workspace: Option<&str>) -> Option<RequestedLogin> {
+        let primary = self.primary()?;
+        let serial = self.switching.windows.revision();
+        let carried = lock(&self.switching.carried);
+        let account = carried.as_ref()?;
+        let CarriedSignIn::Tokens {
+            workspace,
+            access_token,
+        } = &account.sign_in
+        else {
+            return None;
+        };
+        if previous_workspace.is_some_and(|previous| previous != workspace) {
+            return None;
+        }
+        Some(RequestedLogin {
+            primary,
+            account: account.provider_account_id.clone(),
+            workspace: workspace.clone(),
+            refused: access_token.clone(),
+            serial,
+        })
+    }
+
+    async fn answer(&self, login: RequestedLogin) -> Option<CodexRefresh> {
+        let RequestedLogin {
+            primary,
+            account,
+            workspace,
+            refused,
+            serial,
+        } = login;
+        let owner = &self.switching;
+        if !Arc::ptr_eq(&self.primary()?, &primary) || owner.windows.revision() != serial {
+            return None;
+        }
+        let renewer = owner.renewer.get()?;
         let renewal = renewer
-            .renew(provider_account_id.clone(), refused.clone())
+            .renew(account.clone(), refused.clone())
             .await
             .inspect_err(|error| report_refusal(error))
             .ok()?;
-        let _hand = self.hands.lock().await;
-        let (current, active) = self.carried_token()?;
-        if current != provider_account_id
-            || self.windows.revision() != revision
+        let hand = Arc::clone(&owner.hands).lock_owned().await;
+        // The renewal released its home before waiting for this service's login.
+        // A changed directory cannot authorize even a rollback to the prior payer.
+        renewal
+            .observation
+            .folders
+            .verify()
+            .await
+            .inspect_err(|error| report_refusal(error))
+            .ok()?;
+        // A fresh sign-in elsewhere can supersede this judgment at the
+        // account home, but the service still has its old refused credential.
+        if renewal.tokens.is_none() {
+            let mut carried = lock(&owner.carried);
+            if let Some(login) = carried.as_mut()
+                && login.provider_account_id == account
+                && matches!(&login.sign_in, CarriedSignIn::Tokens { access_token, .. }
+                    if is_same_token(access_token, &refused))
+            {
+                login.rejected = true;
+            }
+        }
+        if !Arc::ptr_eq(&self.primary()?, &primary)
+            || owner.windows.revision() != serial
             || renewal.observation.superseded.is_cancelled()
         {
             return None;
         }
-        let active = active?;
+        let (current, token) = owner.carried_token()?;
+        if account != current {
+            return None;
+        }
+        let token = token?;
+        let disconnected = primary.disconnected();
+        let withdrawn = lock(&owner.carried).as_ref()?.withdrawn.clone();
         match renewal.tokens {
             Some(tokens) => {
-                if is_same_token(&tokens.access_token, &refused)
-                    || renewer.is_dead(&provider_account_id, &tokens.access_token)
-                    || !is_same_token(&active, &refused)
-                        && !is_same_token(&active, &tokens.access_token)
+                // Another connection may have answered this very same renewal.
+                if workspace != tokens.chatgpt_account_id
+                    || is_same_token(&tokens.access_token, &refused)
+                    || !is_same_token(&token, &refused)
+                        && !is_same_token(&token, &tokens.access_token)
                 {
                     return None;
                 }
-                self.renew_carried_token(&provider_account_id, tokens.access_token.clone());
-                Some(tokens)
+                let renewed = tokens.access_token.clone();
+                let owner = Arc::clone(owner);
+                Some(CodexRefresh {
+                    tokens: Some(tokens),
+                    disconnected,
+                    withdrawn,
+                    observation: renewal.observation,
+                    delivered: Box::new(move || {
+                        owner.renew_carried_token(&account, &workspace, renewed);
+                        drop(hand);
+                    }),
+                })
             }
             None => {
-                if !is_same_token(&active, &refused) {
+                if !is_same_token(&token, &refused) {
                     return None;
                 }
-                // Refused right after a switch moved onto it: the previous account goes back, its
-                // tokens the answer; a previous account on its key is handed back after a refusal.
-                let hand_back = tokio::select! {
-                    biased;
-                    () = renewal.observation.superseded.cancelled() => return None,
-                    result = self.hand_back(&provider_account_id) => result,
-                };
-                if let CodexHandBack::Tokens(previous_tokens) = hand_back {
-                    return Some(previous_tokens);
-                }
-                // A key handed back after the refusal recovers the sessions, so no end is logged.
-                if matches!(hand_back, CodexHandBack::NotHanded) {
+                let Some(rollback) =
+                    owner.hand_back(&account, &primary, renewal.observation.superseded.clone())
+                else {
                     tracing::warn!("a Codex token refresh was refused: its sign-in renews no more");
-                }
-                None
+                    return None;
+                };
+                Some(CodexRefresh {
+                    tokens: None,
+                    disconnected,
+                    withdrawn,
+                    observation: renewal.observation,
+                    delivered: Box::new(move || {
+                        rollback();
+                        drop(hand);
+                    }),
+                })
             }
         }
+    }
+}
+
+impl CodexSwitchingAccount {
+    /// Binds refresh authority to the service and the connection ticket it runs on.
+    pub(in crate::service) fn refresher_for(
+        self: &Arc<Self>,
+        service: CodexServiceId,
+        dial: u64,
+    ) -> Arc<dyn CodexTokenRefresher> {
+        Arc::new(ServiceRefresh {
+            switching: Arc::clone(self),
+            service,
+            dial,
+        })
     }
 }
 

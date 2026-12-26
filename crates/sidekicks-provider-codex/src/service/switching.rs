@@ -1,4 +1,4 @@
-//! The sign-in of the one switching service, which keeps none of its own: the account it carries,
+//! The sign-in of each switching service, which keeps none of its own. The account it carries,
 //! whose tokens the daemon reads from that account's own home and hands it with Codex's
 //! `account/login/start {type: "chatgptAuthTokens"}`, or whose sealed API key it hands with
 //! `{type: "apiKey"}` once the service is signed out of any other kind of sign-in, Codex refusing a
@@ -21,34 +21,31 @@
 //! until every in-flight request finishes, in `held`.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use secrecy::SecretString;
-use serde_json::value::RawValue;
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
-use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::account::FirstRequestAfterMove;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::{ProviderAccountReader, read_current_account};
+use sidekicks_std::keyed_lock::read_write::{KeyReadHold, KeyedReadWriteLock};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_std::unix_time::read_unix_time_ms;
 use tokio::sync::{oneshot, watch};
+use tokio_util::sync::CancellationToken;
 
 use self::held::{CodexSwitchAsker, CodexSwitchLanding, HeldSwitch};
 use crate::DESCRIPTOR;
-use crate::account::api_key::read_codex_api_key;
-use crate::account::auth_file::{CodexAuthTokens, is_same_token, read_codex_auth_tokens};
+use crate::account::auth_file::CodexAuthTokens;
 use crate::account::login::CodexLoginAccountParams;
 use crate::account::token_refresh::CodexTokenRenewer;
-use crate::app_server_protocol::{ACCOUNT_LOGIN_START_METHOD, ACCOUNT_LOGOUT_METHOD};
-use crate::service::home::{CodexHomeKind, resolve_codex_account_home};
 use crate::service::supervisor::CodexService;
+use crate::service::supervisor::running_turns::CodexTurnLease;
 use crate::service::switching::hand_back::{FirstRequestWatch, HandBackWindows, WatchedSession};
 use crate::session::errors::CodexError;
 use crate::session::inbound::{CodexAccountMove, CodexSessionInbound, CodexSessionInboundSender};
@@ -56,7 +53,9 @@ use crate::transport::connection::CodexAppServerConnection;
 
 pub(crate) mod hand_back;
 pub(crate) mod held;
+mod login;
 mod refresh;
+mod renewed;
 /// What a test of the switching service's moves runs its sessions and binding store on.
 #[cfg(test)]
 pub(crate) mod test_moves;
@@ -88,37 +87,72 @@ pub(crate) struct CodexNamedMove {
 /// switch held until the service's requests finish.
 pub(crate) struct CodexSwitchingAccount {
     provider_accounts: Arc<PortRegistration<Arc<dyn ProviderAccountReader>>>,
+    // Before taking the list of services to retire or rekey, wait for every
+    // hand that could still publish the older credential. Different services
+    // can start on the same account concurrently.
+    pub(super) handing: Arc<KeyedReadWriteLock<ProviderAccountId>>,
+    /// A pending login and a fresh home lookup share one withdrawal boundary.
+    pub(super) admissions: Arc<crate::service::registry::AccountAdmissions>,
+    pub(super) withdrawing: CancellationToken,
     // Shared with the hook a switch's answer runs on the connection's reader.
     carried: Arc<Mutex<Option<CarriedAccount>>>,
     // Each change of the carried account, shared with that hook too.
-    switches: Arc<AccountSwitches>,
+    switches: Arc<Mutex<AccountSwitches>>,
     // Held by each hand from its tokens' read through its login's answer.
-    hands: tokio::sync::Mutex<()>,
+    hands: Arc<tokio::sync::Mutex<()>>,
     // Attached once the account legs are built; a refresh before then is refused.
     renewer: Arc<OnceLock<CodexTokenRenewer>>,
     // Shared with the hook a switch's answer runs, which opens it, and with its check's task.
     windows: Arc<HandBackWindows>,
     // The one switch waiting for outstanding answers, which a newer one joins.
     held: Mutex<Option<HeldSwitch>>,
-    // `true` from a switch's hold until its login is answered and no other is held, while every
-    // new model request on the switching service waits.
-    is_switch_held: watch::Sender<bool>,
-    // The switching service last signed in at its start, set under the hand: the one a held switch
-    // lands on, so a service started beside another takes the landing.
+    // Every queued login holds new model requests. Only an actual hand suspends
+    // tools that still belong to the previous payer.
+    login_holds: watch::Sender<usize>,
+    changing_login: AtomicBool,
+    // An unconfirmed replacement must never authorize further use of the old key.
+    key_admission: Mutex<KeyAdmission>,
+    // Only the latest renewal needs to wait for already admitted requests.
+    renewal: Mutex<Option<CancellationToken>>,
+    // The service that owns this login. A replacement receives its own instance.
     serving: Mutex<Weak<CodexService>>,
+}
+
+// A key replacement revokes pending writes immediately. Turns already accepted
+// remain on the same payer until their leases end.
+#[derive(Default)]
+struct KeyAdmission {
+    blocked: Option<ProviderAccountId>,
+    starts: CancellationToken,
 }
 
 // The account the service carries and the kind of sign-in last handed for it.
 struct CarriedAccount {
     provider_account_id: ProviderAccountId,
     sign_in: CarriedSignIn,
+    // Learning of a new token on disk cannot repair this service's rejected login.
+    rejected: bool,
+    withdrawn: CancellationToken,
+}
+
+impl Drop for CarriedAccount {
+    fn drop(&mut self) {
+        self.withdrawn.cancel();
+    }
 }
 
 // The changes of the carried account, oldest first, each when it landed, in Unix milliseconds by
 // the wall clock Codex stamps its records with, and the account carried before it.
 #[derive(Default)]
 struct AccountSwitches {
-    switches: Mutex<VecDeque<(u64, Option<PreviousLogin>)>>,
+    changes: VecDeque<(u64, Option<PreviousLogin>)>,
+    // The oldest reliable interval starts after the last eviction or clock overlap.
+    retained_since_ms: u64,
+    // Only the restored launch holds this receipt, never a later fresh launch.
+    pending_join: Weak<OnceLock<u64>>,
+    // Set on the first login. Once a different payer has appeared, trimming history
+    // must never make an undated export look unambiguous again.
+    only_account: Option<ProviderAccountId>,
 }
 
 // Late usage needs the sign-in kind without retaining credentials.
@@ -135,10 +169,20 @@ impl CarriedAccount {
 
 // The sign-in a carried account was handed.
 enum CarriedSignIn {
-    // The last access token handed for a ChatGPT sign-in.
-    Tokens { access_token: SecretString },
+    // The workspace and access token last handed.
+    Tokens {
+        workspace: String,
+        access_token: SecretString,
+    },
     // Its sealed API key, which Codex never asks to refresh.
     ApiKey,
+}
+
+// A startup connection is still private until the runner adopts it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoginOrigin {
+    Starting,
+    Serving,
 }
 
 // What a hand gives the service: an account's `ChatGPT` tokens, read from its home, or its sealed
@@ -164,20 +208,28 @@ impl CodexSwitchingAccount {
     ) -> Self {
         Self {
             provider_accounts,
+            handing: Arc::default(),
+            admissions: Arc::default(),
+            withdrawing: CancellationToken::new(),
             carried: Arc::default(),
             switches: Arc::default(),
-            hands: tokio::sync::Mutex::default(),
+            hands: Arc::default(),
             renewer: Arc::default(),
             windows: Arc::default(),
             held: Mutex::default(),
-            is_switch_held: watch::channel(false).0,
+            login_holds: watch::channel(0).0,
+            changing_login: AtomicBool::new(false),
+            key_admission: Mutex::default(),
+            renewal: Mutex::default(),
             serving: Mutex::default(),
         }
     }
 
     /// Keeps a separate sign-in per service, with refreshes serialized on the same account.
-    pub(crate) fn in_distribution(&self) -> Self {
+    pub(crate) fn for_service(&self) -> Self {
         Self {
+            handing: Arc::clone(&self.handing),
+            admissions: Arc::clone(&self.admissions),
             renewer: Arc::clone(&self.renewer),
             ..Self::new(Arc::clone(&self.provider_accounts))
         }
@@ -189,6 +241,11 @@ impl CodexSwitchingAccount {
         let _first_kept = self.renewer.set(renewer);
     }
 
+    /// The account home's renewal owner, shared by every service after registration.
+    pub(crate) fn token_renewer(&self) -> Option<&CodexTokenRenewer> {
+        self.renewer.get()
+    }
+
     /// The account the switching service carries; `None` before its first hand and after a login
     /// that went unanswered.
     pub(crate) fn carried_account(&self) -> Option<ProviderAccountId> {
@@ -197,35 +254,92 @@ impl CodexSwitchingAccount {
             .map(|carried| carried.provider_account_id.clone())
     }
 
-    /// Discards a removed or signed-out account's in-memory sign-in. The next launch then
-    /// resolves the current account afresh.
-    pub(crate) fn forget_account(&self, account: &ProviderAccountId) {
+    /// A receipt for the account currently carried, invalidated even if a
+    /// subsequent hand comes back to the same account.
+    pub(super) fn current_payment(&self, account: &ProviderAccountId) -> Option<CancellationToken> {
+        lock(&self.carried)
+            .as_ref()
+            .filter(|carried| &carried.provider_account_id == account)
+            .map(|carried| carried.withdrawn.child_token())
+    }
+
+    fn is_serving(&self, service: &CodexService) -> bool {
+        lock(&self.serving)
+            .upgrade()
+            .is_some_and(|owner| owner.id() == service.id())
+    }
+
+    /// Forget renewal history even when no services remain.
+    pub(super) fn forget_account(&self, account: &ProviderAccountId) {
         if let Some(renewer) = self.renewer.get() {
             renewer.forget(account);
         }
-        let removed =
-            lock(&self.carried).take_if(|carried| &carried.provider_account_id == account);
-        if let Some(removed) = removed {
-            self.switches.note(Some(&removed), None);
-            self.windows.close();
-        }
     }
 
-    /// The account the switching service carried at `at_ms`, in Unix milliseconds: the one a
-    /// switch since then left, else the one it carries now.
-    pub(crate) fn carried_account_at(&self, at_ms: u64) -> Option<ProviderAccountId> {
-        self.switches.carried_at(at_ms, self.carried_account())
+    /// End this service's login authority before its retirement begins.
+    pub(super) fn withdraw(&self) {
+        self.withdrawing.cancel();
+        self.carry_none();
+        self.windows.close();
+    }
+
+    /// Hold both the account leaving this service and the one arriving until
+    /// the login settles. A withdrawal can only claim this supervisor while
+    /// that pair is stable. Fails when withdrawal has already claimed it.
+    pub(super) async fn reserve_login(
+        &self,
+        to: &ProviderAccountId,
+    ) -> Result<Vec<KeyReadHold<'_, ProviderAccountId>>, CodexError> {
+        let mut keys = vec![to.clone()];
+        if let Some(from) = self.carried_account().filter(|from| from != to) {
+            keys.push(from);
+            keys.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+        }
+        let lookups = keys
+            .iter()
+            .map(|key| self.admissions.begin(key))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut holds = Vec::with_capacity(keys.len());
+        for key in &keys {
+            holds.push(self.handing.read(key.clone()).await);
+        }
+        for lookup in &lookups {
+            self.admissions.check(lookup)?;
+        }
+        if self.withdrawing.is_cancelled() {
+            return Err(crate::service::supervisor::refusals::shut_down_refusal());
+        }
+        Ok(holds)
+    }
+
+    /// A retained process can have an unknown payer until its startup hand completes.
+    pub(super) fn launch_login(&self, joined: bool) -> Option<Arc<OnceLock<u64>>> {
+        let login = joined.then(|| Arc::new(OnceLock::new()));
+        lock(&self.switches).pending_join = login.as_ref().map_or_else(Weak::new, Arc::downgrade);
+        login
+    }
+
+    /// Read the current login and its changes together, in the same order as a hand.
+    pub(super) fn carried_account_at(
+        &self,
+        at_ms: u64,
+        known_origin: bool,
+    ) -> Option<ProviderAccountId> {
+        let carried = lock(&self.carried);
+        lock(&self.switches).carried_at(at_ms, carried.as_ref(), known_origin)
     }
 
     /// Whether the service was handed a plan login for this account, including a recent switch.
     pub(crate) fn uses_plan(&self, account: &ProviderAccountId) -> Option<bool> {
-        if let Some(carried) = lock(&self.carried)
+        let current = lock(&self.carried);
+        if let Some(carried) = current
             .as_ref()
             .filter(|carried| &carried.provider_account_id == account)
         {
             return Some(carried.uses_plan());
         }
-        lock(&self.switches.switches)
+        lock(&self.switches)
+            .changes
             .iter()
             .rev()
             .filter_map(|(_, login)| login.as_ref())
@@ -244,9 +358,10 @@ impl CodexSwitchingAccount {
     pub(crate) async fn hand_at_start(
         &self,
         service: &Arc<CodexService>,
-        connection: &CodexAppServerConnection,
+        connection: &Arc<CodexAppServerConnection>,
     ) -> Result<(), CodexError> {
-        let hand = self.hands.lock().await;
+        let _hand = self.hands.lock().await;
+        let joined = std::mem::take(&mut lock(&self.switches).pending_join);
         // Another service can reject a later token than this stopped service
         // remembers. Use the current selection for an unpinned restart. The
         // selected home is read afresh, so a newer sign-in there can still work.
@@ -259,45 +374,46 @@ impl CodexSwitchingAccount {
         {
             self.carry_none();
         }
-        let handed = async {
-            let Some(provider_account_id) = service
-                .home()
-                .provider_account_id()
-                .cloned()
-                .or_else(|| self.carried_account())
-            else {
-                let current =
-                    read_current_account(&self.provider_accounts, DESCRIPTOR.provider_id())
-                        .await
-                        .map_err(CodexError::Driver)?;
-                // Carrying none, the service has no account to hand back to, so no window opens.
-                return self
-                    .hand_switch_holding(&hand, service, connection, current, Vec::new(), None)
-                    .await
-                    .map(drop);
-            };
-            let login = self.read_login(&provider_account_id).await?;
+        let carried = service
+            .home()
+            .provider_account_id()
+            .cloned()
+            .or_else(|| self.carried_account());
+        let account = match &carried {
+            Some(id) => id.clone(),
+            None => read_current_account(&self.provider_accounts, DESCRIPTOR.provider_id())
+                .await
+                .map_err(CodexError::Driver)?,
+        };
+        // Include publication in the hand. A key replacement or withdrawal
+        // taking its snapshot next must find this supervisor and its payer.
+        let _registration = self.reserve_login(&account).await?;
+        if carried.is_some() {
+            let (folders, login) = self.read_login(&account).await?;
             let prepared = self.prepare_login(connection, login).await?;
             self.windows.close();
             self.settle_handed_login(
-                connection
-                    .request(ACCOUNT_LOGIN_START_METHOD, &prepared.params)
-                    .await,
+                prepared.params.hand(connection, &folders, None).await,
                 prepared.is_signed_out,
             )?;
-            carry(
-                &self.carried,
-                &self.switches,
-                provider_account_id,
-                prepared.sign_in,
-            );
-            Ok(())
+            carry(&self.carried, &self.switches, account, prepared.sign_in);
+        } else {
+            self.hand_switch_holding(
+                LoginOrigin::Starting,
+                service,
+                connection,
+                account,
+                Vec::new(),
+                None,
+            )
+            .await?;
         }
-        .await;
-        if handed.is_ok() {
-            *lock(&self.serving) = Arc::downgrade(service);
+        *lock(&self.key_admission) = KeyAdmission::default();
+        if let Some(login) = joined.upgrade() {
+            let _first_login = login.set(read_unix_time_ms());
         }
-        handed
+        *lock(&self.serving) = Arc::downgrade(service);
+        Ok(())
     }
 
     /// Hands the switching `service` the sign-in of `to`'s account, the switch's one call for
@@ -307,9 +423,10 @@ impl CodexSwitchingAccount {
     /// the service's frames its readings start afresh, it carries the account landed on, and every
     /// session attached to it is queued its move there, each of `named` with its lead's binding and
     /// its switch's wait, every other one reported as moved by `actor`; a refused login moves
-    /// nothing and leaves it carrying what it did, or nothing where it was signed out for a key. A
-    /// switch off another account then checks its hand-back window. Answers where it landed, with
-    /// the sessions of `named` a newer switch named too, once the login is answered, and fails as
+    /// nothing. A refusal after sign-out for a key restores the prior account
+    /// only through a confirmed login. A switch off another account then checks
+    /// its hand-back window. Answers where it landed, with the sessions of `named`
+    /// a newer switch named too, once the login is answered, and fails as
     /// [`Self::hand_at_start`] does, before anything is sent where the account has no sign-in to
     /// hand, and while the service has no connection; a caller whose switch another joined gets a
     /// copy of the failure.
@@ -341,35 +458,79 @@ impl CodexSwitchingAccount {
         service: &Arc<CodexService>,
         to: &ProviderAccountId,
     ) -> Result<(), CodexError> {
-        if lock(&self.held).is_none() && self.carried_account().as_ref() == Some(to) {
-            return Ok(());
-        }
-        self.hold_switch(
-            service,
-            to.clone(),
-            Vec::new(),
-            CodexSwitchAsker::SessionStart,
-            None,
-        )
-        .await
-        .map(drop)
+        self.carry_for(service, to, CodexSwitchAsker::SessionStart)
+            .await
     }
 
-    // The switch's login, sent on `connection` under `_hand`. Its answer is the place among the
+    /// Align a new service to the payer of a moving session. An occupied
+    /// service carrying a different payer cannot take over this conversation.
+    /// Fails if the move would change another session's account.
+    pub(crate) async fn hold_for_transfer(
+        &self,
+        service: &Arc<CodexService>,
+        to: &ProviderAccountId,
+    ) -> Result<CodexTurnLease, CodexError> {
+        if service.home().kind == crate::service::home::CodexHomeKind::Switching {
+            self.carry_for(service, to, CodexSwitchAsker::Transfer)
+                .await?;
+        }
+        let connection = service.connection()?;
+        service.hold_payer(to, &connection)
+    }
+
+    async fn carry_for(
+        &self,
+        service: &Arc<CodexService>,
+        to: &ProviderAccountId,
+        asker: CodexSwitchAsker,
+    ) -> Result<(), CodexError> {
+        if self.held_login().is_none()
+            && self.carried_account().as_ref() == Some(to)
+            && self.check_sign_in(service).is_ok()
+        {
+            return Ok(());
+        }
+        self.hold_switch(service, to.clone(), Vec::new(), asker, None)
+            .await?;
+        // A key replacement or a newer switch can have owned the hold.
+        self.check_sign_in(service)?;
+        if self.carried_account().as_ref() != Some(to) {
+            return Err(CodexError::Transport {
+                detail: "The Codex account changed while the session was opening.".to_owned(),
+                cause: None,
+            });
+        }
+        Ok(())
+    }
+
+    // The switch's login under the login lock. Its answer is the place among the
     // service's frames where the service and every session attached to it move onto `to`; each
     // session not in `named` is reported as moved by `actor`, the person whose switch it is, or
     // else by no one. A key's sign-out before it moves nothing. A switch off another account opens
     // the hand-back window over every session it moved, whose serial it answers.
     async fn hand_switch_holding(
         &self,
-        _hand: &tokio::sync::MutexGuard<'_, ()>,
+        source: LoginOrigin,
         service: &Arc<CodexService>,
-        connection: &CodexAppServerConnection,
+        connection: &Arc<CodexAppServerConnection>,
         to: ProviderAccountId,
         named: Vec<CodexNamedMove>,
         actor: Option<DeviceId>,
     ) -> Result<Option<u64>, CodexError> {
-        let login = self.read_login(&to).await?;
+        let serving = source == LoginOrigin::Serving;
+        let _registration = if serving {
+            Some(self.reserve_login(&to).await?)
+        } else {
+            // The start holds the reservation through publication.
+            None
+        };
+        let (folders, login) = self.read_login(&to).await?;
+        if serving && !self.serves_connection(service, connection) {
+            return Err(CodexError::Transport {
+                detail: "The Codex connection changed before the account switch.".to_owned(),
+                cause: None,
+            });
+        }
         let PreparedLogin {
             params,
             sign_in,
@@ -379,300 +540,118 @@ impl CodexSwitchingAccount {
         let switches = Arc::clone(&self.switches);
         let windows = Arc::clone(&self.windows);
         let acknowledged = Arc::downgrade(service);
+        let origin = Arc::downgrade(connection);
         self.windows.close();
-        let answer = connection
-            .request_ordered(
-                ACCOUNT_LOGIN_START_METHOD,
-                &params,
-                Box::new(move |answer: Option<&RawValue>| {
-                    let Some(service) = answer.and(acknowledged.upgrade()) else {
-                        return;
+        let revision = self.windows.revision();
+        let answer = params
+            .hand(
+                connection,
+                &folders,
+                Some(Box::new(move || {
+                    let Some(service) = acknowledged.upgrade() else {
+                        return false;
                     };
+                    if windows.revision() != revision
+                        || serving
+                            && origin.upgrade().is_none_or(|expected| {
+                                !service
+                                    .dependencies()
+                                    .switching
+                                    .serves_connection(&service, &expected)
+                            })
+                    {
+                        return false;
+                    }
+                    *lock(&service.dependencies().switching.key_admission) =
+                        KeyAdmission::default();
                     let mut previous = None;
                     service.restart_rate_limits(|| {
                         previous = carry(&carried, &switches, to.clone(), sign_in);
                     });
                     let watched = move_attached_sessions(&service, &to, named, actor.as_ref());
                     if let Some(previous) = previous.filter(|previous| *previous != to) {
-                        windows.open(previous, to, &service, watched);
+                        windows.open(previous, to, &service, origin, watched);
                     }
-                }),
+                    true
+                })),
             )
             .await;
         self.settle_handed_login(answer, is_signed_out)?;
         // The hook ran before the answer came back, so the window it opened is the one open.
         Ok(self.windows.open_serial())
     }
-
-    /// Hands the switching service on `connection` the tokens in `codex_home` again where that
-    /// home is the carried `provider_account_id`'s and its access token is no longer the one last
-    /// handed, as a renewal there leaves it; the carried account is checked under the hand, so a
-    /// switch that landed first is never undone, and an account carried on its API key is never
-    /// handed its home's tokens. Answers whether it handed them. Fails as the home's `auth.json`
-    /// cannot be read and with Codex's refusal of the login.
-    pub(crate) async fn hand_again_if_renewed(
-        &self,
-        connection: &CodexAppServerConnection,
-        provider_account_id: &ProviderAccountId,
-        codex_home: &Path,
-    ) -> Result<bool, CodexError> {
-        let _hand = self.hands.lock().await;
-        let Some((carried_id, Some(handed))) = self.carried_token() else {
-            return Ok(false);
-        };
-        if carried_id != *provider_account_id {
-            return Ok(false);
-        }
-        let Some(tokens) = self
-            .read_home_tokens(provider_account_id, codex_home)
-            .await?
-        else {
-            return Ok(false);
-        };
-        if is_same_token(&handed, &tokens.access_token) {
-            return Ok(false);
-        }
-        let access_token = tokens.access_token.clone();
-        self.windows.close();
-        self.settle_login(
-            connection
-                .request(ACCOUNT_LOGIN_START_METHOD, &compose_login(tokens))
-                .await,
-        )?;
-        self.renew_carried_token(provider_account_id, access_token);
-        Ok(true)
-    }
-
-    /// Hands the switching `service` `api_key`, just re-supplied for `provider_account_id`'s
-    /// account, where it carries that account on its key, so its
-    /// conversations take the new key, once outstanding answers finish, since the
-    /// login cuts every request in flight; a switch held already is joined as it is. Carrying
-    /// another account or that one on tokens, it is handed nothing, its next hand reading the
-    /// sealed key. Fails with Codex's refusal of the login.
-    pub(crate) async fn hand_resupplied_key(
-        &self,
-        service: &Arc<CodexService>,
-        provider_account_id: &ProviderAccountId,
-        api_key: SecretString,
-    ) -> Result<(), CodexError> {
-        let is_carried_on_its_key = matches!(
-            self.carried_token(),
-            Some((carried, None)) if carried == *provider_account_id
-        );
-        if lock(&self.held).is_none() && !is_carried_on_its_key {
-            return Ok(());
-        }
-        self.hold_switch(
-            service,
-            provider_account_id.clone(),
-            Vec::new(),
-            CodexSwitchAsker::KeyResupply(api_key),
-            None,
-        )
-        .await
-        .map(drop)
-    }
-
-    // A login's answer: one written and never answered may have landed or not, so the service's
-    // account is unknown and carried as none, which the next hand at a start or session start
-    // replaces; any other failure leaves the account carried as it was.
-    fn settle_login<Answer>(
-        &self,
-        answer: Result<Answer, CodexError>,
-    ) -> Result<Answer, CodexError> {
-        if let Err(CodexError::Unanswered { .. }) = &answer {
-            self.carry_none();
-        }
-        answer
-    }
-
-    // A hand's login answer, settled as [`Self::settle_login`] settles it, except that one failed
-    // after the service was signed out for it leaves the service signed out, so it carries none.
-    fn settle_handed_login<Answer>(
-        &self,
-        answer: Result<Answer, CodexError>,
-        is_signed_out: bool,
-    ) -> Result<Answer, CodexError> {
-        if is_signed_out && answer.is_err() {
-            self.carry_none();
-        }
-        self.settle_login(answer)
-    }
-
-    // Carries no account, the service's being unknown or signed out.
-    fn carry_none(&self) {
-        let before = lock(&self.carried).take();
-        self.switches.note(before.as_ref(), None);
-    }
-
-    // The account carried and the access token last handed it, the one Codex refuses; `None` for
-    // the token where the account was handed its API key.
-    fn carried_token(&self) -> Option<(ProviderAccountId, Option<SecretString>)> {
-        lock(&self.carried).as_ref().map(|carried| {
-            let access_token = match &carried.sign_in {
-                CarriedSignIn::Tokens { access_token } => Some(access_token.clone()),
-                CarriedSignIn::ApiKey => None,
-            };
-            (carried.provider_account_id.clone(), access_token)
-        })
-    }
-
-    // Keeps `access_token` as the token last handed where `provider_account_id` is still carried
-    // on its tokens.
-    fn renew_carried_token(
-        &self,
-        provider_account_id: &ProviderAccountId,
-        access_token: SecretString,
-    ) {
-        if let Some(CarriedAccount {
-            sign_in: CarriedSignIn::Tokens {
-                access_token: handed,
-            },
-            ..
-        }) = lock(&self.carried)
-            .as_mut()
-            .filter(|carried| carried.provider_account_id == *provider_account_id)
-        {
-            *handed = access_token;
-        }
-    }
-
-    // What `provider_account_id`'s account is handed: its sealed API key where it signs in with
-    // one, else its home's `ChatGPT` tokens. Its home is resolved first, so an account that is not
-    // registered or has no home is refused as such. Fails as how it signs in, its home's sign-in
-    // or its key cannot be read, and refuses `provider.account.notAuthenticated` where the one it
-    // signs in with is missing.
-    async fn read_login(
-        &self,
-        provider_account_id: &ProviderAccountId,
-    ) -> Result<CodexHandedLogin, CodexError> {
-        let home = resolve_codex_account_home(&self.provider_accounts, provider_account_id)
-            .await
-            .map_err(CodexError::Driver)?;
-        if matches!(home.kind, CodexHomeKind::ApiKeyAccount(_)) {
-            return Ok(CodexHandedLogin::ApiKey(
-                read_codex_api_key(&self.provider_accounts, provider_account_id).await?,
-            ));
-        }
-        let tokens = self
-            .read_home_tokens(provider_account_id, &home.codex_home)
-            .await?
-            .ok_or_else(|| {
-                CodexError::Driver(DriverError::from(DomainError::new(
-                    "The Codex account needs to sign in again.",
-                    RefusalCode::ProviderAccountNotAuthenticated,
-                )))
-            })?;
-        Ok(CodexHandedLogin::Tokens(tokens))
-    }
-
-    // An account read can observe a fresh login ahead of an older refresh reply.
-    async fn read_home_tokens(
-        &self,
-        account: &ProviderAccountId,
-        home: &Path,
-    ) -> Result<Option<CodexAuthTokens>, CodexError> {
-        let renewer = self.renewer.get();
-        for first in [true, false] {
-            let before = renewer.and_then(|owner| owner.observation(account));
-            if !first {
-                // Two services may have read the same fresh login over a refusal.
-                // Retry once against a still-registered home after a concurrent change.
-                let registered = resolve_codex_account_home(&self.provider_accounts, account)
-                    .await
-                    .map_err(CodexError::Driver)?;
-                if registered.codex_home != home
-                    || !matches!(registered.kind, CodexHomeKind::Account(_))
-                {
-                    return Ok(None);
-                }
-            }
-            let tokens = read_codex_auth_tokens(home)
-                .await
-                .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
-            let token = tokens.as_ref().map(|tokens| &tokens.access_token);
-            if renewer.is_none_or(|owner| owner.accepts_read(account, before.as_ref(), token)) {
-                return Ok(tokens);
-            }
-            if let Some(token) = token
-                && renewer.is_some_and(|owner| owner.is_dead(account, token))
-            {
-                break;
-            }
-        }
-        Ok(None)
-    }
-
-    // `login` ready to send. Codex refuses a key while handed tokens are active, so a key's
-    // service is signed out first unless it carries an account on a key. A service carrying none
-    // is signed out unread, a sign-out of a signed-out service changing nothing, since a read on a
-    // token Codex refuses asks for a refresh that waits on this hand. The sign-out leaves the
-    // handed tokens unrevoked. Fails as the sign-out does.
-    async fn prepare_login(
-        &self,
-        connection: &CodexAppServerConnection,
-        login: CodexHandedLogin,
-    ) -> Result<PreparedLogin, CodexError> {
-        match login {
-            CodexHandedLogin::Tokens(tokens) => Ok(PreparedLogin {
-                sign_in: CarriedSignIn::Tokens {
-                    access_token: tokens.access_token.clone(),
-                },
-                params: compose_login(tokens),
-                is_signed_out: false,
-            }),
-            CodexHandedLogin::ApiKey(api_key) => {
-                let is_clear = matches!(self.carried_token(), Some((_, None)));
-                if !is_clear {
-                    self.settle_login(connection.request(ACCOUNT_LOGOUT_METHOD, &()).await)?;
-                }
-                Ok(PreparedLogin {
-                    params: CodexLoginAccountParams::ApiKey { api_key },
-                    sign_in: CarriedSignIn::ApiKey,
-                    is_signed_out: !is_clear,
-                })
-            }
-        }
-    }
 }
 
 impl AccountSwitches {
     // Notes a change from `before` to `after` now; a hand onto the same account changes nothing.
-    fn note(&self, before: Option<&CarriedAccount>, after: Option<&ProviderAccountId>) {
+    fn note(&mut self, before: Option<&CarriedAccount>, after: Option<&ProviderAccountId>) {
         if before.map(|carried| &carried.provider_account_id) == after {
             return;
         }
-        let mut switches = lock(&self.switches);
-        if switches.len() >= ACCOUNT_SWITCHES_KEPT {
-            switches.pop_front();
+        if self.changes.is_empty() {
+            self.only_account = after.cloned();
+        } else if after.is_some() && after != self.only_account.as_ref() {
+            self.only_account = None;
+        }
+        let now = read_unix_time_ms();
+        if let Some(&(last, _)) = self.changes.back()
+            && now < last
+        {
+            // A repeated wall-clock interval cannot distinguish two logins.
+            self.retained_since_ms = self.retained_since_ms.max(last);
+        }
+        if self.changes.len() >= ACCOUNT_SWITCHES_KEPT
+            && let Some((at_ms, _)) = self.changes.pop_front()
+        {
+            self.retained_since_ms = self.retained_since_ms.max(at_ms);
         }
         let previous = before.map(|carried| PreviousLogin {
             account: carried.provider_account_id.clone(),
             uses_plan: carried.uses_plan(),
         });
-        switches.push_back((read_unix_time_ms(), previous));
+        self.changes.push_back((now, previous));
     }
 
-    // The account carried at `at_ms`: the one carried before the first change noted after it,
-    // else `current`, where no change was noted since.
+    // Walk back to the request's interval. Earlier events need the same proof
+    // as undated records, unavailable for a launch another daemon started.
     fn carried_at(
         &self,
         at_ms: u64,
-        current: Option<ProviderAccountId>,
+        current: Option<&CarriedAccount>,
+        known_origin: bool,
     ) -> Option<ProviderAccountId> {
-        lock(&self.switches)
-            .iter()
-            .find(|(switched_at_ms, _before)| *switched_at_ms > at_ms)
-            .map_or(current, |(_switched_at_ms, before)| {
-                before.as_ref().map(|login| login.account.clone())
-            })
+        if at_ms <= self.retained_since_ms {
+            return if known_origin {
+                self.only_account.clone()
+            } else {
+                None
+            };
+        }
+        let mut account = current.map(|login| &login.provider_account_id);
+        for (at, before) in self.changes.iter().rev() {
+            if *at < at_ms {
+                break;
+            }
+            let prior = before.as_ref().map(|login| &login.account);
+            if *at > at_ms {
+                account = prior;
+            } else if let Some(prior) = prior {
+                // An event and several changes can share one millisecond. Every
+                // possible paying account in that interval must agree.
+                if account.is_some_and(|payer| payer != prior) {
+                    return None;
+                }
+                account = Some(prior);
+            }
+        }
+        account.cloned()
     }
 }
 
 // Records a change of sign-in, returning the previous account where there was one.
 fn carry(
     carried: &Mutex<Option<CarriedAccount>>,
-    switches: &AccountSwitches,
+    switches: &Mutex<AccountSwitches>,
     provider_account_id: ProviderAccountId,
     sign_in: CarriedSignIn,
 ) -> Option<ProviderAccountId> {
@@ -681,10 +660,12 @@ fn carry(
     let previous = before
         .as_ref()
         .map(|before| before.provider_account_id.clone());
-    switches.note(before.as_ref(), Some(&provider_account_id));
+    lock(switches).note(before.as_ref(), Some(&provider_account_id));
     *carried = Some(CarriedAccount {
         provider_account_id,
         sign_in,
+        rejected: false,
+        withdrawn: CancellationToken::new(),
     });
     previous
 }
@@ -708,6 +689,8 @@ fn move_attached_sessions(
             .push_session_item(
                 &session.session_id,
                 CodexSessionInbound::AccountMoved(CodexAccountMove {
+                    service: service.id(),
+                    is_agent: false,
                     provider_account_id: to.clone(),
                     binding_id: Some(session.binding_id.clone()),
                     moved: Some(session.moved),
@@ -724,13 +707,14 @@ fn move_attached_sessions(
     }
     for session in unnamed.into_values() {
         let (watch, first_request) = oneshot::channel();
-        queue_reported_move(&session, to, actor, Some(first_request));
+        queue_attached_move(service, &session, to, actor, Some(first_request), false);
         watched.push(WatchedSession {
             session_id: session.session_id(),
             binding_id: None,
             watch,
         });
     }
+    queue_agent_moves(service, to);
     watched
 }
 
@@ -743,17 +727,28 @@ fn attached_by_session(service: &CodexService) -> HashMap<SessionId, CodexSessio
         .collect()
 }
 
+// Each independent agent has its own queue and binding on this service.
+fn queue_agent_moves(service: &CodexService, to: &ProviderAccountId) {
+    for agent in service.attached_agents() {
+        queue_attached_move(service, &agent, to, None, None, true);
+    }
+}
+
 // Queues `session` its move onto `to` with its own binding alone, reported as moved by `actor`,
 // its first request settling on `first_request` where it is watched.
-fn queue_reported_move(
+fn queue_attached_move(
+    service: &CodexService,
     session: &CodexSessionInboundSender,
     to: &ProviderAccountId,
     actor: Option<&DeviceId>,
     first_request: Option<oneshot::Receiver<Result<FirstRequestAfterMove, DriverError>>>,
+    is_agent: bool,
 ) {
     // A queue whose task ended takes nothing more; its session is closing.
     let _taken = session
         .push(CodexSessionInbound::AccountMoved(CodexAccountMove {
+            service: service.id(),
+            is_agent,
             provider_account_id: to.clone(),
             binding_id: None,
             moved: None,

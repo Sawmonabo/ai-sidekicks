@@ -1,5 +1,5 @@
-//! A distribution applies its own personal setup on launch and after saves. Only account IDs
-//! cross the channel. After a switch the sign-in may differ from the configuration's owner.
+//! A distribution applies its login's setup and the host's project decisions under one lock.
+//! Account ids select local files even after the person switched to another sign-in.
 
 use std::io;
 use std::path::PathBuf;
@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::wsl::{guest_environment, guest_folders, running_distributions};
 use sidekicks_platforms::{PathRules, Spawner};
-use sidekicks_provider::account::credential_home::{home_path, is_account_home};
+use sidekicks_provider::account::credential_home::{home_account, home_path, is_account_home};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::rules::RuleFileRequest;
 use sidekicks_provider::wsl::{GuestHome, GuestTarget};
@@ -16,6 +16,8 @@ use sidekicks_provider::wsl::{GuestHome, GuestTarget};
 use super::SetupCopies;
 use crate::DESCRIPTOR;
 use crate::lifecycle::internal;
+use crate::mcp::config::ConfigProfile;
+use crate::mcp::config::trust::ProjectChange;
 use crate::session::conversation_home::guest_config_account;
 use crate::session::distribution::Request;
 use crate::session::rules::FileRequest;
@@ -80,8 +82,9 @@ pub(crate) async fn apply(
     let copies = COPIES
         .get_or_init(|| SetupCopies::new(guest.data.clone(), Some(guest.mounted_data.clone())));
     let login = guest_environment(spawner)?.clone();
+    let held = Arc::clone(&copies.handed_over).lock_owned().await;
     if copies
-        .hand_over(login, &home_path(&guest.data, account), user)
+        .hand_over(held, login, &home_path(&guest.data, account), user)
         .await
         .map_err(io::Error::other)?
     {
@@ -89,6 +92,40 @@ pub(crate) async fn apply(
     } else {
         Err(io::ErrorKind::NotFound.into())
     }
+}
+
+/// The host verifies each retained owner against the registry or its removal mark.
+pub(crate) async fn retained_homes(
+    account: &ProviderAccountId,
+) -> io::Result<Vec<ProviderAccountId>> {
+    let Some(copies) = COPIES.get() else {
+        return Ok(Vec::new());
+    };
+    copies
+        .handed_over
+        .lock()
+        .await
+        .retained_homes(account)
+        .iter()
+        .map(|path| home_account(path))
+        .collect()
+}
+
+/// Edit the managed profile only after rechecking the service's own storage and login.
+pub(crate) async fn project_config(
+    spawner: &Spawner,
+    account: &ProviderAccountId,
+    profile: Option<ConfigProfile>,
+    change: ProjectChange,
+) -> io::Result<()> {
+    let guest = guest_folders(spawner)?;
+    let copies = COPIES
+        .get_or_init(|| SetupCopies::new(guest.data.clone(), Some(guest.mounted_data.clone())));
+    let _held = copies.handed_over.lock().await;
+    let login = guest_environment(spawner)?.snapshot();
+    change
+        .apply(&guest.data, account, profile, &login, &guest.login)
+        .await
 }
 
 /// Drop this sign-in's interest only after any in-flight update finishes.

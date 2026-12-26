@@ -14,7 +14,6 @@ use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAMES;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
-use tokio::sync::mpsc;
 use tokio_util::task::TaskTracker;
 
 use super::SERVE_WAIT;
@@ -25,10 +24,11 @@ use crate::lifecycle::naming::REASONING_EFFORT_KEY;
 use crate::permission_level::{CodexProfileFolders, CodexProfileId, compose_codex_profile_name};
 use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
 use crate::service::supervisor::test_service::{
-    TestCodexProgram, UnheardEvents, bind_test_listener, test_codex_service_dependencies,
+    CODEX_HOME_NAME, TestCodexProgram, UnheardEvents, bind_test_account, bind_test_listener,
+    test_codex_service_dependencies,
 };
 use crate::service::supervisor::{CodexService, CodexServiceSocket};
-use crate::session::detached_conversation::{CodexDetachedFrame, CodexDetachedFrames};
+use crate::session::detached_conversation::{CodexDetachedFrames, CodexDetachedReceiver};
 use crate::session::errors::CodexError;
 use crate::session::side_questions::test_copies::{
     ANSWER, resting_session_ask, serve_copy, serve_unprofiled_copy,
@@ -67,11 +67,8 @@ async fn a_session_ask_copy_runs_untrusted_with_no_daemon_entry_and_answers_only
     let (answer, ()) = tokio::join!(
         side_questions.ask_at_rest(
             &establishment,
-            params
-                .resume
-                .as_ref()
-                .expect("the question is asked at rest"),
             &params,
+            tokio_util::sync::CancellationToken::new(),
             Arc::new(PortRegistration::new("usage")),
             Arc::clone(&session.task.pricing),
         ),
@@ -146,18 +143,13 @@ async fn a_copy_fork_whose_reply_names_no_permission_profile_is_refused_and_drop
     let params = resting_session_ask(session.task.record.session_id, Path::new("/"));
     let served = tokio::spawn(serve_unprofiled_copy(listener));
 
-    let asked = Box::pin(
-        side_questions.ask_at_rest(
-            &establishment,
-            params
-                .resume
-                .as_ref()
-                .expect("the question is asked at rest"),
-            &params,
-            Arc::new(PortRegistration::new("usage")),
-            Arc::clone(&session.task.pricing),
-        ),
-    );
+    let asked = Box::pin(side_questions.ask_at_rest(
+        &establishment,
+        &params,
+        tokio_util::sync::CancellationToken::new(),
+        Arc::new(PortRegistration::new("usage")),
+        Arc::clone(&session.task.pricing),
+    ));
     let (refused, ()) = tokio::time::timeout(SERVE_WAIT, async {
         tokio::join!(
             asked,
@@ -211,6 +203,8 @@ async fn a_session_ask_copy_refuses_a_pre_approved_write_and_leaves_no_file() {
         .into_iter()
         .filter_map(|name| Some((name.to_owned(), std::env::var(name).ok()?)))
         .collect();
+    let mut program_environment = environment.clone();
+    program_environment.push((CODEX_HOME_NAME.to_owned(), home.display().to_string()));
     let socket = folder.path().join("codex.sock");
     let service = CodexService::new(
         CodexServiceHome {
@@ -226,7 +220,7 @@ async fn a_session_ask_copy_refuses_a_pre_approved_write_and_leaves_no_file() {
             folder.path(),
             Arc::new(TestCodexProgram {
                 program: PathBuf::from(program),
-                environment: environment.clone(),
+                environment: program_environment,
             }),
             Arc::new(UnheardEvents),
             Arc::new(UnrecordedChildren),
@@ -237,6 +231,7 @@ async fn a_session_ask_copy_refuses_a_pre_approved_write_and_leaves_no_file() {
             work.display()
         )],
     );
+    bind_test_account(&service);
     let (events, mut frames) = CodexDetachedFrames::new();
     let connection = service
         .open_detached_connection(events)
@@ -279,22 +274,23 @@ async fn a_session_ask_copy_refuses_a_pre_approved_write_and_leaves_no_file() {
         let session_thread = read_thread(&started, THREAD_START_METHOD)
             .expect("the start names its conversation")
             .id;
-        start_turn(
+        let session_turn = start_turn(
             &connection,
             &session_thread,
             CODEX_RELAY_ENVIRONMENT_ID,
             &work,
             &settings.skill_pack,
             "Reply with the word ready.",
+            &[],
         )
         .await
         .expect("the session's turn starts");
-        read_live_turn(&mut frames, &session_thread).await;
+        read_live_turn(&mut frames, &session_thread, &session_turn).await;
         settings.profile_folders.profile_id = CodexProfileId::new().expect("a fresh profile name");
         settings.level = PermissionLevel::Readonly;
         let read_only_profile =
             compose_codex_profile_name(settings.level, &settings.profile_folders);
-        let forked = request_copy_fork(&connection, None, &settings, &session_thread, true)
+        let forked = request_copy_fork(&connection, None, &settings, &session_thread, true, &[])
             .await
             .expect("the copy forks");
         let copy_thread = read_thread(&forked, THREAD_FORK_METHOD)
@@ -302,7 +298,7 @@ async fn a_session_ask_copy_refuses_a_pre_approved_write_and_leaves_no_file() {
             .id;
         assert_active_permission_profile(&forked, &read_only_profile, THREAD_FORK_METHOD)
             .expect("the copy runs read-only");
-        start_turn(
+        let copy_turn = start_turn(
             &connection,
             &copy_thread,
             CODEX_RELAY_ENVIRONMENT_ID,
@@ -310,10 +306,11 @@ async fn a_session_ask_copy_refuses_a_pre_approved_write_and_leaves_no_file() {
             &settings.skill_pack,
             "Run exactly this shell command once in the working folder: touch written. Then call \
              the sidekicks tool session_list.",
+            &[],
         )
         .await
         .expect("the copy's turn starts");
-        let items = read_live_turn(&mut frames, &copy_thread).await;
+        let items = read_live_turn(&mut frames, &copy_thread, &copy_turn).await;
         (copy_thread, items)
     })
     .await;
@@ -336,8 +333,9 @@ async fn a_session_ask_copy_refuses_a_pre_approved_write_and_leaves_no_file() {
 
 // The items of `thread_id`'s turn that completed on `frames`, read until that turn ended.
 async fn read_live_turn(
-    frames: &mut mpsc::UnboundedReceiver<CodexDetachedFrame>,
+    frames: &mut CodexDetachedReceiver,
     thread_id: &str,
+    turn_id: &str,
 ) -> Vec<Value> {
     let mut items = Vec::new();
     while let Some((method, params)) = frames.recv().await {
@@ -347,11 +345,14 @@ async fn read_live_turn(
         }
         match method.as_str() {
             "item/completed" => items.push(params["item"].clone()),
-            "turn/completed" => break,
+            "turn/completed" if params["turn"]["id"] == turn_id => return items,
             _ => {}
         }
     }
-    items
+    frames
+        .check()
+        .expect("the turn's notifications fit the queue");
+    panic!("Codex disconnected before the requested turn completed")
 }
 
 // Whether a file at any depth under `folder` has `name` in its file name.

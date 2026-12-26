@@ -92,6 +92,7 @@ impl McpMutationService {
             operation: command.method().to_owned(),
             binding: McpBindingKey::of(binding),
             request_digest,
+            selection_digest: None,
             before_digest: None,
             after_digest: None,
             wanted_enabled: None,

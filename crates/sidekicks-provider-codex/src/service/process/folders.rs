@@ -1,0 +1,132 @@
+//! The exact directory entries a service or command must keep through dispatch.
+
+use std::io;
+use std::sync::Arc;
+
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_platforms::Spawner;
+use sidekicks_provider::account::read_folder::{ReadFolder, ReadFolderSelection};
+use sidekicks_provider::driver::ProviderAccountFolders;
+use sidekicks_provider::wsl::{self, GuestHome};
+use sidekicks_std::file::run_on_blocking_thread;
+use tokio_util::sync::CancellationToken;
+
+use crate::service::registry::account_home_read::RemovedHome;
+
+/// The directories selected for an account command, independent of their path spelling.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum LaunchFolders {
+    /// A sign-in or registered home, with a separate database when mounted in a guest.
+    Account(ProviderAccountFolders, Option<ReadFolderSelection>),
+    /// The shared conversation directory. Its payer can change without moving the home.
+    Switching(ReadFolderSelection),
+    /// A temporary home on the same disk as the process.
+    Read(ReadFolderSelection),
+    /// A retained conversation home with no login or cleanup authority.
+    Removed(RemovedHome),
+}
+
+/// The service's directory selection and existing withdrawal signal, carried to the spawner.
+#[derive(Clone)]
+pub(crate) struct ServiceLaunchCheck {
+    /// Original entries selected before executable resolution.
+    pub(crate) folders: LaunchFolders,
+    /// The owner's signal that no further launch may start.
+    pub(crate) withdrawing: CancellationToken,
+    /// A command may also be bound to a particular account registration.
+    pub(crate) admission: Option<Arc<CancellationToken>>,
+}
+
+impl ServiceLaunchCheck {
+    /// Either the owner or the original registration can withdraw this command.
+    pub(crate) fn is_withdrawn(&self) -> bool {
+        self.withdrawing.is_cancelled()
+            || self
+                .admission
+                .as_ref()
+                .is_some_and(|admission| admission.is_cancelled())
+    }
+}
+
+impl LaunchFolders {
+    /// Keep the exact selection made by the caller, including any temporary database.
+    pub(crate) fn account(folders: &ProviderAccountFolders, sqlite: Option<&ReadFolder>) -> Self {
+        Self::Account(folders.clone(), sqlite.map(ReadFolder::selection))
+    }
+
+    /// Only a private read or database can confirm exit through its directory owner.
+    pub(in crate::service) fn private_read(&self) -> Option<&ReadFolderSelection> {
+        match self {
+            Self::Account(_, sqlite) => sqlite.as_ref(),
+            Self::Read(home) => Some(home),
+            Self::Switching(_) | Self::Removed(_) => None,
+        }
+    }
+
+    /// Pin a mounted login or a selected directory through the guest's actual spawn.
+    pub(super) fn guest_check(&self) -> wsl::GuestLaunchCheck<'_> {
+        let account = match self {
+            Self::Account(folders, Some(_)) => Some((&crate::DESCRIPTOR, folders)),
+            Self::Account(_, None) | Self::Read(_) | Self::Switching(_) | Self::Removed(_) => None,
+        };
+        let temporary = match self {
+            Self::Switching(home) => Some(home),
+            Self::Removed(home) => Some(home.target()),
+            Self::Account(_, _) | Self::Read(_) => self.private_read(),
+        };
+        wsl::GuestLaunchCheck {
+            account,
+            temporary,
+            progress: None,
+        }
+    }
+
+    /// Check the original entries on the thread about to launch the process.
+    pub(crate) fn verify_entry(&self) -> io::Result<()> {
+        match self {
+            Self::Account(folders, sqlite) => {
+                folders.verify_entry()?;
+                if let Some(sqlite) = sqlite {
+                    sqlite.verify_entry()?;
+                }
+                Ok(())
+            }
+            Self::Read(home) | Self::Switching(home) => home.verify_entry(),
+            Self::Removed(home) => home.verify_entry(),
+        }
+    }
+
+    /// Check each entry on its original disk. Refuse lost guest ownership or changed folders.
+    pub(crate) async fn verify(&self) -> io::Result<()> {
+        match self {
+            Self::Account(folders, sqlite) => {
+                if let Some(sqlite) = sqlite {
+                    sqlite.verify().await?;
+                }
+                folders.verify().await.map_err(io::Error::from)
+            }
+            Self::Read(home) | Self::Switching(home) => home.verify().await,
+            Self::Removed(home) => {
+                home.verify_guest().await?;
+                let home = home.clone();
+                run_on_blocking_thread(move || home.verify_entry())
+                    .await
+                    .map_err(io::Error::from)
+            }
+        }
+    }
+
+    /// Check the guest's view of a mounted account before the host's final identity check.
+    pub(crate) async fn verify_guest(
+        &self,
+        spawner: &Spawner,
+        guest: &GuestHome,
+        account: &ProviderAccountId,
+    ) -> io::Result<()> {
+        guest
+            .check_account_home(spawner, &crate::DESCRIPTOR, account)
+            .await
+            .map_err(io::Error::other)?;
+        self.verify().await
+    }
+}

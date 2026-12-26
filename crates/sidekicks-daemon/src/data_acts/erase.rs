@@ -2,7 +2,7 @@
 //! with nothing changed; then every sign-in under way ends, every account home the erase deletes
 //! signs out through its provider's own sign-out, listed, removed and unfinished ones alike, while
 //! the services still serve, every session's own folder on another volume is removed, its user
-//! folder with it once empty, and the erase answers naming each account left signed in and each
+//! folder with it once empty, and the erase answers naming each account failure and each
 //! such folder left, since no row names it once the store is gone. Then, in order, every run
 //! and shell stops as Runtime's `Stop` stops them, every provider service ends, every
 //! credential-store item the app made is deleted, everything that holds a file in the data folder
@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::daemon::data::{
-    DaemonDataEraseResponse, DataEraseSignOutFailure, DataEraseSignedInAccount,
+    DaemonDataEraseResponse, DataEraseAccountFailure, DataEraseSignOutFailure,
 };
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_platforms::Spawner;
@@ -58,8 +58,8 @@ const VOLUME_FOLDERS_STATEMENTS: usize = 2;
 pub(crate) type EraseStep<T = ()> =
     Arc<dyn Fn() -> BoxFuture<'static, io::Result<T>> + Send + Sync>;
 
-/// Signs every account home the erase deletes out, answering each account that did not sign out
-/// with why and whether a row could not be named; fails when the homes cannot be read.
+/// Reports failures signing out or cleaning up each account and any unidentified home.
+/// Fails when the homes cannot be read.
 pub(crate) type AccountsSignOut =
     Arc<dyn Fn() -> BoxFuture<'static, Result<HomesSignOut, AccountHomesReadError>> + Send + Sync>;
 
@@ -190,7 +190,7 @@ impl DataErase {
 
     /// Checks that every credential-store item the erase must delete can be, then starts the erase,
     /// which signs every account out, removes the sessions' folders on other volumes and answers
-    /// naming each account left signed in and each folder left, so the reply is written while the
+    /// naming each account failure and each folder left, so the reply is written while the
     /// erase stops the work; a locked store raises its unlock prompt while the person is at the
     /// screen. Fails with [`DataEraseRefusal::Running`] while an erase runs, and with
     /// [`DataEraseRefusal::Keychain`] when the store is locked or cannot be used; this call then
@@ -334,26 +334,26 @@ impl DataErase {
         (self.deps.end_process)();
     }
 
-    // Signs every provider account out, each account that did not sign out and a failed read of
-    // the accounts told in the service log and in the answer; a row that could not be named, or a
-    // read that failed, answers that the account list could not all be read.
+    // Report the sign-out receipt separately from the failure that interrupted cleanup.
     async fn sign_out_accounts(&self) -> DaemonDataEraseResponse {
         match (self.deps.sign_out_accounts)().await {
             Ok(signed_out) => DaemonDataEraseResponse {
-                signed_in_accounts: signed_out
-                    .left_signed_in
+                account_failures: signed_out
+                    .failures
                     .into_iter()
-                    .map(|left| {
+                    .map(|failure| {
                         tracing::warn!(
-                            account = left.account_id.as_str(),
-                            error = &left.cause as &(dyn Error + 'static),
-                            "a provider account did not sign out before the erase"
+                            account = failure.account_id.as_str(),
+                            outcome = ?failure.sign_out_outcome,
+                            error = &failure.cause as &(dyn Error + 'static),
+                            "provider sign-out or cleanup failed during erase"
                         );
-                        DataEraseSignedInAccount {
-                            cause: sign_out_failure(&left.cause),
-                            account_id: left.account_id,
-                            provider: left.provider,
-                            listing: left.listing,
+                        DataEraseAccountFailure {
+                            cause: sign_out_failure(&failure.cause),
+                            sign_out_outcome: failure.sign_out_outcome,
+                            account_id: failure.account_id,
+                            provider: failure.provider,
+                            listing: failure.listing,
                         }
                     })
                     .collect(),
@@ -367,7 +367,7 @@ impl DataErase {
                     "the provider accounts could not be read to sign them out before the erase"
                 );
                 DaemonDataEraseResponse {
-                    signed_in_accounts: Vec::new(),
+                    account_failures: Vec::new(),
                     is_account_list_unread: true,
                     volume_folders_left: Vec::new(),
                     is_volume_folder_list_unread: false,
@@ -518,11 +518,11 @@ pub(crate) async fn erase_data(
     }
 }
 
-// The wire's word for why `failure` left an account signed in.
+// Keep a failed final check distinct from a deadline even after confirmed logout.
 fn sign_out_failure(failure: &HomeSignOutError) -> DataEraseSignOutFailure {
     match failure {
         HomeSignOutError::NoProvider => DataEraseSignOutFailure::NoProvider,
-        HomeSignOutError::SignOut(_) => DataEraseSignOutFailure::Refused,
+        HomeSignOutError::Failed(_) => DataEraseSignOutFailure::Failed,
         HomeSignOutError::Overran => DataEraseSignOutFailure::TimedOut,
     }
 }

@@ -349,12 +349,12 @@ impl McpMutationService {
                         .binding_locks
                         .acquire(intent.binding.clone())
                         .await;
-                    let settlement = self
+                    let (settlement, reload) = self
                         .parts
                         .settlement(operation, &intent, &receipt_key)
                         .await;
                     self.parts
-                        .commit_settlement(operation, &intent, settlement, None)
+                        .commit_settlement(operation, &intent, settlement, reload)
                         .await
                         .map(McpMutationStart::Answered)
                 }
@@ -462,11 +462,19 @@ impl McpMutationParts {
         &self,
         operation: McpOperation,
         driver: &dyn ProviderDriver,
-        intent: &McpIntentReceipt,
+        mut intent: McpIntentReceipt,
         receipt_key: &McpReceiptKey,
         write: McpServerWrite,
         before: McpServerObserved,
     ) -> Result<Value, DomainError> {
+        let Some(selection) = before.selection.as_ref() else {
+            return Err(McpRefusal::ServerConfigUnreadable {
+                binding: rebuilt_binding(&intent)?,
+            }
+            .into());
+        };
+        intent.selection_digest = Some(intent.digest_selection(selection));
+        let intent = &intent;
         let mut removal = self.prepare_removal(operation, intent).await?;
         self.receipts
             .begin(intent)
@@ -483,12 +491,18 @@ impl McpMutationParts {
                 let refusal = mcp_refusal_of_write(&binding, refusal, &before);
                 return commit_refusal(&self.receipts, &intent.idempotency_key, refusal).await;
             }
-            McpServerWriteOutcome::Applied { reload_failure } => reload_failure,
-            McpServerWriteOutcome::Unknown => None,
+            McpServerWriteOutcome::Applied { reload_failure }
+            | McpServerWriteOutcome::Unknown { reload_failure } => reload_failure,
         };
-        let settlement = observe_settlement(driver, receipt_key, intent).await;
-        self.finish_settlement(operation, intent, settlement, reload_failure, removal)
-            .await
+        let (settlement, _) = observe_settlement(driver, receipt_key, intent).await;
+        self.finish_settlement(
+            operation,
+            intent,
+            settlement,
+            reload_failure.as_deref(),
+            removal,
+        )
+        .await
     }
 
     // How `intent`, a `pending` receipt of `operation` whose idempotency key's lock the caller
@@ -500,9 +514,12 @@ impl McpMutationParts {
         operation: McpOperation,
         intent: &McpIntentReceipt,
         receipt_key: &McpReceiptKey,
-    ) -> McpIntentSettlement {
-        match self.driver_of_intent(intent) {
+    ) -> (McpIntentSettlement, Option<&'static str>) {
+        let settlement = match self.driver_of_intent(intent) {
             None => McpIntentSettlement::NoDriver,
+            Some(driver) if intent.selection_digest.is_some() => {
+                return observe_settlement(driver, receipt_key, intent).await;
+            }
             Some(_) if intent.tool_change.is_some() && intent.after_digest.is_none() => {
                 McpIntentSettlement::Unlanded
             }
@@ -513,15 +530,15 @@ impl McpMutationParts {
             {
                 McpIntentSettlement::Landed
             }
-            Some(driver) if operation == McpOperation::SetEnabled => {
+            Some(_) if operation == McpOperation::SetEnabled => {
                 match self.is_switch_kept_by_daemon(intent).await {
                     Some(true) => McpIntentSettlement::Unlanded,
-                    Some(false) => observe_settlement(driver, receipt_key, intent).await,
-                    None => McpIntentSettlement::Unsettled,
+                    Some(false) | None => McpIntentSettlement::Unsettled,
                 }
             }
-            Some(driver) => observe_settlement(driver, receipt_key, intent).await,
-        }
+            Some(_) => McpIntentSettlement::Unsettled,
+        };
+        (settlement, None)
     }
 
     // Answers `intent` by `settlement` and keeps its receipt so, sending the binding's
@@ -533,11 +550,11 @@ impl McpMutationParts {
         operation: McpOperation,
         intent: &McpIntentReceipt,
         settlement: McpIntentSettlement,
-        reload_failure: Option<String>,
+        unconfirmed_reload: Option<&str>,
     ) -> Result<Value, DomainError> {
         let mut removal = self.prepare_removal(operation, intent).await?;
         removal.recover(&self.receipts, intent, settlement).await?;
-        self.finish_settlement(operation, intent, settlement, reload_failure, removal)
+        self.finish_settlement(operation, intent, settlement, unconfirmed_reload, removal)
             .await
     }
 
@@ -546,7 +563,7 @@ impl McpMutationParts {
         operation: McpOperation,
         intent: &McpIntentReceipt,
         settlement: McpIntentSettlement,
-        reload_failure: Option<String>,
+        reload_failure: Option<&str>,
         mut removal: McpRemoval<'_>,
     ) -> Result<Value, DomainError> {
         let binding = rebuilt_binding(intent)?;
@@ -639,9 +656,9 @@ impl McpMutationParts {
         operation: McpOperation,
         intent: &McpIntentReceipt,
         binding: &McpServerBindingRef,
-        reload_failure: Option<String>,
+        reload_failure: Option<&str>,
     ) -> Result<McpLandedCommit, DomainError> {
-        let reload_failure = reload_failure.and_then(|text| failure_reason_text(&text));
+        let reload_failure = reload_failure.and_then(failure_reason_text);
         let key = &intent.binding;
         let commit = match operation {
             // A project switch the provider took commits as its live answer does: no row, the
@@ -731,10 +748,10 @@ impl McpIntentSettler for McpOperationSettler {
                 .binding_locks
                 .acquire(intent.binding.clone())
                 .await;
-            let settlement = self.parts.settlement(self.operation, &intent, &key).await;
+            let (settlement, reload) = self.parts.settlement(self.operation, &intent, &key).await;
             if let Err(refusal) = self
                 .parts
-                .commit_settlement(self.operation, &intent, settlement, None)
+                .commit_settlement(self.operation, &intent, settlement, reload)
                 .await
             {
                 if settlement == McpIntentSettlement::Landed

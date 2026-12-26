@@ -21,7 +21,7 @@ use crate::held_folder::{FolderRemoval, check_child_name};
 use crate::posix::c_string::c_string;
 use crate::posix::private_folder::verify_private_parent;
 use crate::regular_file_open::{RegularFileOpen, ReplacementMode, check_stays_beneath};
-use crate::regular_write::{finish_regular_write, staging_name, verify_parent};
+use crate::regular_write::{WritePermissions, finish_regular_write, staging_name, verify_parent};
 use crate::{AtomicWriteError, HeldFolder, RegularFileChange};
 
 #[derive(Clone, Copy)]
@@ -356,11 +356,13 @@ fn open_tree_folder(parent: &File, name: &Path) -> io::Result<File> {
 pub(crate) fn write_regular_file(
     root: &Path,
     relative: &Path,
-    mode: ReplacementMode,
+    permissions: WritePermissions<'_>,
     selected: Option<&HeldFolder>,
     write: impl FnOnce(&mut File) -> io::Result<()>,
     check: impl FnOnce() -> io::Result<RegularFileChange>,
+    permit: impl FnOnce(ReplacementMode) -> io::Result<bool>,
 ) -> Result<bool, AtomicWriteError> {
+    let mode = permissions.mode()?;
     let (folder, name) = open_parent(root, relative, selected.is_none())?;
     let destination = root.join(relative);
     let parent = destination.parent().expect("a file has a parent");
@@ -396,6 +398,9 @@ pub(crate) fn write_regular_file(
         }
         verify_private_parent(&staging.folder)?;
         require_entry(&staging.folder, temporary, &file)?;
+        if !permit(mode)? {
+            return Ok(false);
+        }
         if change == RegularFileChange::Create {
             match rename_exclusive(
                 staging.folder.as_raw_fd(),

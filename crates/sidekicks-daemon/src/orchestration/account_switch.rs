@@ -65,6 +65,7 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::account::errors::ProviderAccountRegistryError;
 use sidekicks_provider::account::observer::ProviderAccountObserver;
@@ -334,7 +335,23 @@ impl AccountSwitch {
         let account = self.deps.accounts.read(account_id.clone()).await?;
         // Read before the account is put in flight, since the observer reads no account in flight.
         let reason = self.read_sign_in_again(&account).await;
-        let in_flight_guard = self.hold_in_flight(&account_id);
+        // Read the previous mark before admission, so a retained writer refuses a
+        // switch even if the sign-in failed while we were listing the accounts.
+        let left = if account.is_default {
+            None
+        } else {
+            self.deps
+                .accounts
+                .list(Some(provider.clone()))
+                .await?
+                .into_iter()
+                .find(|other| other.is_default)
+                .map(|other| RegisteredAccount {
+                    is_default: false,
+                    ..other
+                })
+        };
+        let in_flight_guard = self.hold_in_flight(&account_id)?;
         let account = if in_flight_guard.is_some() {
             match self.check_switch_target(&account_id, reason).await {
                 Ok(current) => current,
@@ -352,17 +369,6 @@ impl AccountSwitch {
         let (account, left) = if account.is_default {
             (account, None)
         } else {
-            let left = self
-                .deps
-                .accounts
-                .list(Some(provider.clone()))
-                .await?
-                .into_iter()
-                .find(|other| other.is_default)
-                .map(|other| RegisteredAccount {
-                    is_default: false,
-                    ..other
-                });
             let account = self.deps.accounts.make_current(account_id.clone()).await?;
             (account, left)
         };
@@ -481,11 +487,16 @@ impl AccountSwitch {
         actor: DeviceId,
         is_following_current: bool,
     ) -> BoxFuture<'static, ()> {
-        let in_flight_guard = self
-            .deps
-            .accounts_in_flight
-            .take_when_free(|| self.hold_in_flight(&to))
-            .await;
+        let in_flight_guard = match self.wait_for_account(&to).await {
+            Ok(guard) => guard,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "the account is unavailable, so its sessions stay where they are"
+                );
+                return futures::future::ready(()).boxed();
+            }
+        };
         let hold = self.locks.write(provider.clone()).await;
         let Some(leads) = self
             .read_current_leads(provider.clone(), to.clone(), is_following_current)
@@ -566,17 +577,32 @@ impl AccountSwitch {
         }
     }
 
-    // Puts `account_id` in flight for a switch onto it or a session's start on it, sharing the
-    // hold of either whose moves or start have not ended; `None` where a sign-in or a reset holds
-    // it.
-    fn hold_in_flight(&self, account_id: &ProviderAccountId) -> Option<Arc<InFlightGuard>> {
+    // A queued move or start wakes both on release and when a sign-in cannot release.
+    async fn wait_for_account(
+        &self,
+        account_id: &ProviderAccountId,
+    ) -> Result<Arc<InFlightGuard>, DomainError> {
+        self.deps
+            .accounts_in_flight
+            .take_when_free(|| self.hold_in_flight(account_id).transpose())
+            .await
+    }
+
+    // Share a switch or start's hold. Only a temporary sign-in or reset returns None.
+    fn hold_in_flight(
+        &self,
+        account_id: &ProviderAccountId,
+    ) -> Result<Option<Arc<InFlightGuard>>, DomainError> {
         let mut holds = lock(&self.in_flight_holds);
         if let Some(guard) = holds.get(account_id).and_then(Weak::upgrade) {
-            return Some(guard);
+            return Ok(Some(guard));
         }
-        let guard = Arc::new(self.deps.accounts_in_flight.begin(account_id.clone())?);
+        let Some(guard) = self.deps.accounts_in_flight.begin_or_wait(account_id)? else {
+            return Ok(None);
+        };
+        let guard = Arc::new(guard);
         holds.insert(account_id.clone(), Arc::downgrade(&guard));
-        Some(guard)
+        Ok(Some(guard))
     }
 
     // Notes each of `leads` as heading for `to` while its move is held in the driver, under the

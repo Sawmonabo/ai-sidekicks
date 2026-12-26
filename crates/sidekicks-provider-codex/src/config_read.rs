@@ -19,7 +19,9 @@ use crate::app_server_protocol::{
     CONFIG_READ_METHOD, CONFIG_REQUIREMENTS_READ_METHOD, ConfigReadParams,
 };
 use crate::session::errors::{CODEX_INVALID_REQUEST_CODE, CodexError};
-use crate::transport::connection::{CodexAppServerConnection, read_codex_object, unreadable_reply};
+use crate::transport::connection::{
+    CodexAppServerConnection, CodexRequests, read_codex_object, unreadable_reply,
+};
 
 pub(crate) mod permission_profiles;
 
@@ -188,12 +190,13 @@ struct CodexModelProviderEndpoint {
 /// reply when `include_layers` asks; with no `cwd`, the config Codex loads for no folder, which no
 /// project layer joins. Fails as the request fails, and with `CodexError::Transport` for a reply
 /// `Config` cannot read.
-pub(crate) async fn read_codex_config<Config: DeserializeOwned>(
-    connection: &CodexAppServerConnection,
+pub(crate) async fn read_codex_config<'a, Config: DeserializeOwned>(
+    connection: impl Into<CodexRequests<'a>>,
     cwd: Option<&Path>,
     include_layers: bool,
 ) -> Result<CodexConfigRead<Config>, CodexError> {
     let reply = connection
+        .into()
         .request(
             CONFIG_READ_METHOD,
             &ConfigReadParams {

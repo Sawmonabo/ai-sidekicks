@@ -11,18 +11,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures::FutureExt as _;
-use futures::future::BoxFuture;
 use sidekicks_contracts::daemon::data::DataEraseAccountListing;
+use sidekicks_contracts::provider::account::methods::ProviderSignOutOutcome;
 use sidekicks_contracts::provider::account::record::{
-    CredentialGeneration, ProviderAccountHealthState, ProviderAccountId,
+    ProviderAccountHealthState, ProviderAccountId,
 };
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::{
-    HeldFolder, check_mount_path, contains_location, create_missing_private_folders,
-    entry_identity, make_folder_link, real_path, remove_tree, wsl,
+    DirectoryIdentity, HeldFolder, check_mount_path, contains_location,
+    create_missing_private_folders, entry_identity, make_folder_link, real_path, wsl,
 };
 use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::file::run_on_blocking_thread;
@@ -34,23 +31,24 @@ use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLen
 pub use self::identity::{CredentialHomeIdentity, HomePresence};
 use self::marks::{MarkedHome, clear_minted_mark};
 pub use self::provision::StagedFolder;
+pub use self::reset::{CredentialHomeResetError, reset_credential_home};
+pub(super) use self::reset::{SignOutOutcome, complete_sign_out};
 use crate::account::errors::ProviderAccountRegistryError;
-use crate::account::home_lock::AccountHomeLock;
 use crate::account::homes::{
     AccountHomesReadError, HeldAccountHome, homes_to_erase, query_account_homes,
 };
-use crate::account::registry::removal::require_token_owner;
 use crate::account::registry::{ProviderAccountRegistry, RegisteredAccount};
 use crate::account::resolver::credential_home_folders;
-use crate::account::token_custody::{ProviderTokenCustody, TokenCustodyError};
-use crate::driver::contract::ProviderDriver;
-use crate::driver::contract::account::ProviderAccountLegs;
+use crate::driver::contract::account::{
+    HelperModeAccountLegs, ProviderAccountLegs, ProviderSignOutProgress,
+};
 use crate::driver::contract::error::DriverError;
 use crate::driver::{ProviderAccountFolders, ProviderDescriptor, ProviderDescriptorLookup};
 
 mod identity;
 pub mod marks;
 mod provision;
+mod reset;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_legs;
 
@@ -60,7 +58,7 @@ pub const ACCOUNT_HOMES_FOLDER_NAME: &str = "accounts";
 // Concurrent launches must not replace the same memory link at once.
 static REPAIR: Mutex<()> = Mutex::new(());
 
-/// How long a provider's logout and the retirement of its services may take for one account.
+/// The separate bound for each provider logout and each subsequent service withdrawal.
 pub const ACCOUNT_SIGN_OUT_BOUND: Duration = Duration::from_secs(30);
 
 /// One account's credential home, always the folder minted for it under the daemon's data folder,
@@ -83,38 +81,28 @@ pub enum CredentialHomeCondition {
     SignedIn,
 }
 
-/// Why a credential home could not be reset.
-#[derive(Debug, thiserror::Error)]
-pub enum CredentialHomeResetError {
-    /// The provider's own sign-out could not run, timed out or was refused.
-    #[error("the provider's own sign-out did not complete")]
-    SignOut(#[source] DriverError),
-    /// The keychain refused to delete the pasted credential.
-    #[error(transparent)]
-    TokenCustody(#[from] TokenCustodyError),
-    /// The usable credential is gone, but the keychain did not confirm full cleanup.
-    #[error(transparent)]
-    TokenCleanup(TokenCustodyError),
-    /// The credential was destroyed and the new health recorded, but a service failed to stop.
-    #[error("the signed-out account's services could not be stopped")]
-    Cleanup(#[source] DriverError),
-    /// The account could not be read, its home prepared or its reset stored.
-    #[error(transparent)]
-    Registry(#[from] ProviderAccountRegistryError),
-}
-
-/// Why [`sign_out_homes`] could not sign an account out.
+/// Why [`sign_out_homes`] could not complete an account's sign-out or cleanup.
 #[derive(Debug, thiserror::Error)]
 pub enum HomeSignOutError {
     /// No registered provider runs the account's sign-out.
     #[error("no registered provider signs the account out")]
     NoProvider,
-    /// The provider's own sign-out could not run or was refused.
-    #[error("the provider's own sign-out did not complete")]
-    SignOut(#[source] DriverError),
-    /// The sign-out did not end within its bound.
-    #[error("the provider's own sign-out outlived its bound")]
+    /// The provider's sign-out or cleanup failed.
+    #[error("the provider operation failed")]
+    Failed(#[source] DriverError),
+    /// A step did not end within its bound.
+    #[error("the provider operation timed out")]
     Overran,
+}
+
+/// A running erase withdraws account services even when the provider does not answer.
+/// An offline erase has only the provider's short-lived command.
+#[derive(Clone, Copy)]
+pub enum HomeSignOutLegs<'legs> {
+    /// Account services owned by the daemon.
+    Running(&'legs dyn ProviderAccountLegs),
+    /// A command run while the daemon is stopped.
+    Offline(&'legs dyn HelperModeAccountLegs),
 }
 
 /// One account [`sign_out_homes`] signs out: its id, its provider, how it stood on the list and its
@@ -130,28 +118,65 @@ pub struct HomeSignOut {
     pub(super) held: Option<Arc<HeldAccountHome>>,
 }
 
-/// An account [`sign_out_homes`] left signed in: its id, its provider, how it stood on the list,
-/// and why.
+/// One account with a failed sign-out or cleanup step.
 #[derive(Debug)]
-pub struct HomeLeftSignedIn {
+pub struct HomeSignOutFailure {
     /// The account's id.
     pub account_id: ProviderAccountId,
     /// The account's provider.
     pub provider: ProviderId,
     /// How the account stood on the list.
     pub listing: DataEraseAccountListing,
-    /// Why it was not signed out.
+    /// The provider's receipt before the failure.
+    pub sign_out_outcome: ProviderSignOutOutcome,
+    /// Why the operation failed.
     pub cause: HomeSignOutError,
 }
 
-/// What [`sign_out_every_home`] did: each account it left signed in, with why, and whether a row
-/// named no valid account or provider id, so the account list could not all be read.
+/// What [`sign_out_every_home`] could not complete or identify.
 #[derive(Debug)]
 pub struct HomesSignOut {
-    /// Each account left signed in, with why.
-    pub left_signed_in: Vec<HomeLeftSignedIn>,
-    /// Whether a row named no valid account or provider id, so its home was left signed in.
+    /// Each failed sign-out or cleanup.
+    pub failures: Vec<HomeSignOutFailure>,
+    /// Whether a row lacked a valid account or provider id.
     pub has_unnamed_home: bool,
+}
+
+// A confirmed logout does not authorize removing a home while its services may still run.
+struct HomeRelease {
+    signed_out: Result<(), HomeSignOutError>,
+    stopped: Result<(), HomeSignOutError>,
+}
+
+impl MarkedHome {
+    // Only absence under the original accounts folder can settle an unfinished sign-in.
+    fn check_parent(&self, data: &Path) -> io::Result<()> {
+        let Some(expected) = self.accounts_folder() else {
+            return Ok(());
+        };
+        if expected.is_ambiguous() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let path = account_homes_folder(data);
+        if let Some(held) = &self.cleanup_parent {
+            return held.require_identity(&path, expected);
+        }
+        if DirectoryIdentity::read(&path)? != expected {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    // Keep this handle through withdrawal, removal and the final directory flush.
+    fn prepare_cleanup(&mut self, data: &Path) -> io::Result<()> {
+        if self.accounts_folder().is_none() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if self.cleanup_parent.is_none() {
+            self.cleanup_parent = Some(Arc::new(HeldFolder::open(&account_homes_folder(data))?));
+        }
+        self.check_parent(data)
+    }
 }
 
 impl CredentialHome {
@@ -337,9 +362,15 @@ pub(super) fn create_credential_home(
         .and_then(|()| link_agent_memory(data_folder, descriptor, marked.home.path()))
         .and_then(|()| marked.finish(data_folder, descriptor));
     if let Err(error) = result {
-        let cleanup = marked
-            .retire_preparation(data_folder, descriptor, &held)
-            .and_then(|()| clear_minted_mark(data_folder, &marked));
+        let cleanup = if previous.is_some() {
+            marked
+                .retire_preparation(data_folder, descriptor, &held)
+                .map(|()| marked)
+        } else {
+            marked.retire_unadmitted(data_folder, descriptor, &held)
+        };
+        drop(held);
+        let cleanup = cleanup.and_then(|record| clear_minted_mark(data_folder, &record));
         if let Err(cleanup) = cleanup {
             tracing::warn!(
                 error = &cleanup as &(dyn std::error::Error + 'static),
@@ -351,208 +382,159 @@ pub(super) fn create_credential_home(
     Ok(marked)
 }
 
-// A provider can be busy for a long time. Confirm both the durable record
-// and the same open directory at the final removal boundary.
-fn remove_held_home(
-    data: &Path,
-    marked: &MarkedHome,
-    descriptor: Option<&ProviderDescriptor>,
-    held: &HeldFolder,
-) -> io::Result<()> {
-    let path = marked.home.path();
-    let Some(_current) = marked.check_minted(data, descriptor)? else {
-        return Err(io::ErrorKind::NotFound.into());
-    };
-    sidekicks_platforms::check_no_nested_mounts(&real_path(path)?)?;
-    held.require_named_entry(path)?;
-    remove_tree(path)
+impl HomeRelease {
+    fn into_result(self) -> Result<(), HomeSignOutError> {
+        if self.signed_out.is_err()
+            && let Err(error) = &self.stopped
+        {
+            tracing::warn!(
+                error = error as &(dyn std::error::Error + 'static),
+                "the account's services also failed to stop"
+            );
+        }
+        self.signed_out.and(self.stopped)
+    }
 }
 
-// A home about to be deleted needs both steps to finish before it is safe to remove.
+// The service may hold the old login even if the command timed out or its final
+// check failed. An unfinished account also needs withdrawal when its path is gone.
 async fn sign_out_and_stop(
-    legs: &dyn ProviderAccountLegs,
-    account_id: ProviderAccountId,
-    folders: ProviderAccountFolders,
-) -> Result<(), DriverError> {
-    legs.sign_out_home(account_id.clone(), folders).await?;
-    legs.forget_account(&account_id).await
+    legs: HomeSignOutLegs<'_>,
+    account_id: &ProviderAccountId,
+    folders: Option<ProviderAccountFolders>,
+    deadline: tokio::time::Instant,
+    bound: Duration,
+    progress: &mut ProviderSignOutProgress,
+) -> HomeRelease {
+    let signed_out = if let Some(folders) = folders {
+        let signing_out = match legs {
+            HomeSignOutLegs::Running(legs) => {
+                legs.sign_out_home(account_id.clone(), folders, progress)
+            }
+            HomeSignOutLegs::Offline(legs) => {
+                legs.sign_out_home(account_id.clone(), folders, progress)
+            }
+        };
+        match tokio::time::timeout_at(deadline, signing_out).await {
+            Ok(Ok(())) => {
+                progress.confirmed();
+                Ok(())
+            }
+            Ok(Err(error)) => Err(HomeSignOutError::Failed(error)),
+            Err(_elapsed) => Err(HomeSignOutError::Overran),
+        }
+    } else {
+        Ok(())
+    };
+    let stopped = if let HomeSignOutLegs::Running(legs) = legs {
+        match tokio::time::timeout(bound, legs.forget_account(account_id)).await {
+            Ok(result) => result.map_err(HomeSignOutError::Failed),
+            Err(_elapsed) => Err(HomeSignOutError::Overran),
+        }
+    } else {
+        Ok(())
+    };
+    HomeRelease {
+        signed_out,
+        stopped,
+    }
 }
 
 /// Sign out and remove the unadmitted home only while the original mark and
 /// directory still match. `None` for the provider map means no login was started.
-/// An unavailable provider, failed sign-out or uncertain identity preserves the home.
+/// Return the mark to clear on success. An unavailable provider, unconfirmed logout,
+/// failed withdrawal or uncertain identity preserves the mark for recovery.
 pub async fn remove_unadmitted_home<S: BuildHasher>(
     data: &Path,
-    marked: &MarkedHome,
+    mut marked: MarkedHome,
     descriptor: Option<&'static ProviderDescriptor>,
     legs: Option<&HashMap<ProviderId, Arc<dyn ProviderAccountLegs>, S>>,
     bound: Duration,
-) -> bool {
+) -> Option<MarkedHome> {
     if marked.replaces().is_some() {
-        return false;
+        return None;
     }
-    let provider = &marked.provider;
+    let provider = marked.provider.clone();
+    let account = marked.account_id.clone();
+    let needs_sign_out = marked.needs_sign_out();
     let root = data.to_owned();
-    let record = marked.clone();
-    let held = run_on_blocking_thread(move || record.check_minted(&root, descriptor)).await;
+    let held = run_on_blocking_thread(move || {
+        marked.prepare_cleanup(&root)?;
+        let held = marked.check_minted(&root, descriptor)?;
+        marked.check_parent(&root)?;
+        Ok((marked, held))
+    })
+    .await;
     if let Some(available) = legs
-        && marked.needs_sign_out()
+        && needs_sign_out
     {
-        let Some(legs) = available.get(provider) else {
+        let Some(legs) = available.get(&provider) else {
             tracing::warn!(
                 provider = provider.as_str(),
                 "an unfinished sign-in has no sign-out service, so its home stays marked"
             );
-            return false;
+            return None;
         };
         // A finished flow can own a temporary folder or a pending observation
         // even if the account path disappeared. Release these by account id
         // independently of whether a path-based sign-out is possible.
-        let deadline = tokio::time::Instant::now() + bound;
-        let timed_out = |error| Err(DriverError::Internal(Box::new(error)));
-        let signed_out = if matches!(&held, Ok(Some(_))) {
-            let folders = credential_home_folders(descriptor, &marked.home);
-            let sign_out = legs.sign_out_home(marked.account_id.clone(), folders);
-            tokio::time::timeout_at(deadline, sign_out)
-                .await
-                .unwrap_or_else(timed_out)
+        let folders = if let Ok((marked, Some(_))) = &held {
+            Some(credential_home_folders(descriptor, &marked.home))
         } else {
-            Ok(())
+            None
         };
-        let stopped = tokio::time::timeout_at(deadline, legs.forget_account(&marked.account_id))
-            .await
-            .unwrap_or_else(timed_out);
-        if let Err(error) = signed_out.and(stopped) {
+        let mut progress = ProviderSignOutProgress::default();
+        let release = sign_out_and_stop(
+            HomeSignOutLegs::Running(legs.as_ref()),
+            &account,
+            folders,
+            tokio::time::Instant::now() + bound,
+            bound,
+            &mut progress,
+        )
+        .await;
+        let settled =
+            release.stopped.is_ok() && progress.outcome() == ProviderSignOutOutcome::Confirmed;
+        if let Err(error) = release.into_result() {
             tracing::warn!(
                 provider = provider.as_str(),
+                settled,
                 error = &error as &(dyn std::error::Error + 'static),
-                "an unfinished account could not be released and stays marked for recovery"
+                "an unfinished account's sign-out or cleanup reported a failure"
             );
-            return false;
+            if !settled {
+                return None;
+            }
         }
     }
-    let held = match held {
-        Ok(Some(held)) => held,
-        Ok(None) => return true,
+    let (marked, held) = match held {
+        Ok(selected) => selected,
         Err(error) => {
             tracing::warn!(
                 provider = provider.as_str(),
                 error = &error as &(dyn std::error::Error + 'static),
                 "an unfinished account home could not be verified and stays marked for recovery"
             );
-            return false;
+            return None;
         }
     };
+    let Some(held) = held else {
+        return Some(marked);
+    };
     let root = data.to_owned();
-    let record = marked.clone();
-    let cleanup = run_on_blocking_thread(move || {
-        if record.needs_sign_out() {
-            remove_held_home(&root, &record, descriptor, &held)
-        } else {
-            record.retire_preparation(&root, descriptor, &held)
-        }
-    })
-    .await;
+    let cleanup =
+        run_on_blocking_thread(move || marked.retire_unadmitted(&root, descriptor, &held)).await;
     match cleanup {
-        Ok(()) => true,
+        Ok(record) => Some(record),
         Err(error) => {
             tracing::warn!(
                 provider = provider.as_str(),
                 error = &error as &(dyn std::error::Error + 'static),
                 "a new account's home was not removed; the next start sweeps it"
             );
-            false
+            None
         }
     }
-}
-
-/// Ends the account's login without removing its settings, sessions or imported memory.
-/// A refused logout leaves health unchanged. Once the usable credential is gone,
-/// record the reset even if subsequent cleanup fails. Report a keychain failure
-/// through `unanswered` while retaining the home through the actual result.
-pub async fn reset_credential_home(
-    registry: &ProviderAccountRegistry,
-    home_lock: &AccountHomeLock,
-    driver: &dyn ProviderDriver,
-    account_id: ProviderAccountId,
-    token_custody: &ProviderTokenCustody,
-    unanswered: impl FnOnce(TokenCustodyError),
-) -> Result<CredentialGeneration, CredentialHomeResetError> {
-    let hold = home_lock.hold(account_id.clone()).await;
-    let account = registry.read(account_id.clone()).await?;
-    let mut deadline = tokio::time::Instant::now() + ACCOUNT_SIGN_OUT_BOUND;
-    let timed_out = |error| Err(DriverError::Internal(Box::new(error)));
-    let mut token_cleanup = None;
-    if account.has_pasted_credential() {
-        require_token_owner(
-            registry.data_folder(),
-            &account_id,
-            account.credential_home.path(),
-        )?;
-        if let Err(mut failure) = token_custody.destroy_token(&account_id).await {
-            let TokenCustodyError::Destroying(refusal) = &mut failure else {
-                return Err(failure.into());
-            };
-            if !refusal
-                .removal_confirmed(|early| unanswered(TokenCustodyError::Destroying(early)))
-                .await
-            {
-                return Err(failure.into());
-            }
-            token_cleanup = Some(failure);
-        }
-        // The store owns its timeout. A late deletion still needs a full
-        // service stop before a new login can be admitted on this account.
-        deadline = tokio::time::Instant::now() + ACCOUNT_SIGN_OUT_BOUND;
-    } else {
-        let home = make_missing_credential_home(registry, &account, &hold).await?;
-        let folders =
-            credential_home_folders(registry.provider_descriptor(&account.provider), &home);
-        let legs = driver.account_legs();
-        let sign_out = legs.sign_out_home(account_id.clone(), folders);
-        tokio::time::timeout_at(deadline, sign_out)
-            .await
-            .unwrap_or_else(timed_out)
-            .map_err(CredentialHomeResetError::SignOut)?;
-    }
-    let (generation, cleanup) = complete_sign_out(registry, driver, &account, deadline).await?;
-    if let Some(failure) = token_cleanup {
-        if let Err(error) = cleanup {
-            tracing::warn!(
-                error = &error as &(dyn std::error::Error + 'static),
-                "the signed-out account also failed to stop its services"
-            );
-        }
-        return Err(CredentialHomeResetError::TokenCleanup(failure));
-    }
-    cleanup.map_err(CredentialHomeResetError::Cleanup)?;
-    Ok(generation)
-}
-
-/// Retire services and record a confirmed logout, including one recovered at
-/// startup. Return any cleanup failure separately from a failed health write.
-pub(super) async fn complete_sign_out(
-    registry: &ProviderAccountRegistry,
-    driver: &dyn ProviderDriver,
-    account: &RegisteredAccount,
-    deadline: tokio::time::Instant,
-) -> Result<(CredentialGeneration, Result<(), DriverError>), ProviderAccountRegistryError> {
-    let withdrawal = driver.forget_account(&account.account_id, Some(account.provider.clone()));
-    let cleanup = tokio::time::timeout_at(deadline, withdrawal)
-        .await
-        .unwrap_or_else(|error| Err(DriverError::Internal(Box::new(error))));
-    // A late deletion receipt settles the same pending replacement as an immediate one.
-    // Acquire after withdrawal so a retiring service can finish any credential read.
-    let _settling = if account.has_pasted_credential() {
-        let access = &registry.sealed_tokens.access;
-        Some(access.write(account.account_id.clone()).await)
-    } else {
-        None
-    };
-    let generation = registry
-        .record_home_reset(&account.account_id, &WireInstant::now())
-        .await?;
-    Ok((generation, cleanup))
 }
 
 /// Checks the path as the guest sees it, where a link or a bind mount can hide the host's home.
@@ -718,18 +700,13 @@ pub(crate) async fn make_missing_credential_home(
     .map_err(Into::into)
 }
 
-/// Signs every account of `accounts` out in its home through the provider's own sign-out that
-/// `sign_out` starts for its provider, all at once and each within `bound`. Answers each account
-/// left signed in, with why: [`HomeSignOutError::NoProvider`] where `sign_out` answers `None`.
+/// Sign out each selected home in parallel and report failures, including missing providers.
+/// Logout and subsequent withdrawal each have their own wait of at most `bound`.
 pub async fn sign_out_homes<'legs>(
     accounts: impl IntoIterator<Item = HomeSignOut>,
-    sign_out: impl Fn(
-        &ProviderId,
-        ProviderAccountId,
-        ProviderAccountFolders,
-    ) -> Option<BoxFuture<'legs, Result<(), DriverError>>>,
+    lookup: impl Fn(&ProviderId) -> Option<HomeSignOutLegs<'legs>>,
     bound: Duration,
-) -> Vec<HomeLeftSignedIn> {
+) -> Vec<HomeSignOutFailure> {
     let sign_outs = accounts.into_iter().map(|account| async {
         let HomeSignOut {
             provider,
@@ -738,29 +715,39 @@ pub async fn sign_out_homes<'legs>(
             held,
             folders,
         } = account;
+        let mut progress = ProviderSignOutProgress::default();
         let signing_out = async {
+            let deadline = tokio::time::Instant::now() + bound;
             let id = account_id.clone();
-            let (_selection, folders) = run_on_blocking_thread(move || {
+            let selection = run_on_blocking_thread(move || {
                 let held = held.ok_or(io::ErrorKind::NotFound)?;
                 held.verify(&id, &folders)?;
                 Ok((held, folders))
-            })
-            .await
-            .map_err(|error| HomeSignOutError::SignOut(DriverError::Internal(Box::new(error))))?;
-            sign_out(&provider, account_id.clone(), folders)
-                .ok_or(HomeSignOutError::NoProvider)?
+            });
+            let (_selection, folders) = tokio::time::timeout_at(deadline, selection)
                 .await
-                .map_err(HomeSignOutError::SignOut)
+                .map_err(|_elapsed| HomeSignOutError::Overran)?
+                .map_err(|error| {
+                    HomeSignOutError::Failed(DriverError::Internal(Box::new(error)))
+                })?;
+            let legs = lookup(&provider).ok_or(HomeSignOutError::NoProvider)?;
+            sign_out_and_stop(
+                legs,
+                &account_id,
+                Some(folders),
+                deadline,
+                bound,
+                &mut progress,
+            )
+            .await
+            .into_result()
         };
-        let cause = match tokio::time::timeout(bound, signing_out).await {
-            Ok(Ok(())) => return None,
-            Ok(Err(error)) => error,
-            Err(_elapsed) => HomeSignOutError::Overran,
-        };
-        Some(HomeLeftSignedIn {
+        let cause = signing_out.await.err()?;
+        Some(HomeSignOutFailure {
             account_id,
             provider,
             listing,
+            sign_out_outcome: progress.outcome(),
             cause,
         })
     });
@@ -775,8 +762,8 @@ pub async fn sign_out_homes<'legs>(
 /// [`sign_out_homes`] does, in the folders its provider's descriptor names, found through
 /// `find_descriptor`: each listed account's, each whose removal has begun, each removed account's
 /// kept home and each home minted for a sign-in that did not finish, read from the accounts table
-/// on `reads` and the marks under the daemon's `data_folder`. Answers each account it could not
-/// sign out, with why. A row that names no valid account or provider id is left signed in, told in
+/// on `reads` and the marks under the daemon's `data_folder`. Reports sign-out and cleanup
+/// failures. A row that names no valid account or provider id is skipped, reported in
 /// the service log and answered as [`HomesSignOut::has_unnamed_home`], and the rest sign out.
 /// Fails when the rows or the marks cannot be read at all, with nothing signed out.
 pub async fn sign_out_every_home<S: BuildHasher>(
@@ -802,32 +789,20 @@ pub async fn sign_out_every_home<S: BuildHasher>(
             Err(unnamed) => {
                 tracing::warn!(
                     error = &unnamed as &(dyn std::error::Error + 'static),
-                    "an account home names no valid id, so it was left signed in"
+                    "an account home names no valid id, so its sign-out was skipped"
                 );
                 has_unnamed_home = true;
             }
         }
     }
-    let sign_out = |provider: &ProviderId, account_id, folders| {
+    let lookup = |provider: &ProviderId| {
         legs.get(provider)
-            .map(|legs| sign_out_and_stop(legs.as_ref(), account_id, folders).boxed())
+            .map(|legs| HomeSignOutLegs::Running(legs.as_ref()))
     };
     Ok(HomesSignOut {
-        left_signed_in: sign_out_homes(accounts, sign_out, bound).await,
+        failures: sign_out_homes(accounts, lookup, bound).await,
         has_unnamed_home,
     })
-}
-
-impl From<CredentialHomeResetError> for HandlerError {
-    fn from(error: CredentialHomeResetError) -> Self {
-        match error {
-            CredentialHomeResetError::SignOut(failure)
-            | CredentialHomeResetError::Cleanup(failure) => failure.into(),
-            CredentialHomeResetError::TokenCustody(failure)
-            | CredentialHomeResetError::TokenCleanup(failure) => failure.into(),
-            CredentialHomeResetError::Registry(failure) => failure.into(),
-        }
-    }
 }
 
 impl fmt::Debug for CredentialHome {

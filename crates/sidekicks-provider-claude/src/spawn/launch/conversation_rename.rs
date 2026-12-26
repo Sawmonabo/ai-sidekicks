@@ -46,6 +46,7 @@ pub(crate) async fn rename_claude_conversation(
         compose_claude_rename_arguments(has_managed_mcp_file),
         working_directory,
         provider_session_id.clone(),
+        conversation.payer.launch_token(),
     )
     .await?;
     let rename = async {

@@ -413,7 +413,7 @@ impl ClaudeDriver {
         let guest = self.sources.passive_guest(None).await?;
         let folder = sidekicks_provider::account::read_folder::ReadFolder::create(
             &self.sources.data_folder,
-            guest.as_deref(),
+            guest.as_deref().map(|home| (home, &self.sources.spawner)),
             &[CLAUDE_CAPABILITY_READ_FOLDER],
         )
         .await?;
@@ -425,10 +425,12 @@ impl ClaudeDriver {
         )?;
         let read = self
             .starts
-            .read_capabilities(guest.clone(), environment)
+            .read_capabilities(guest.clone(), environment, folder.selection())
             .await;
+        let verified = folder.verify().await;
         folder.remove().await;
         let result = read?;
+        verified?;
         self.figures
             .for_build(guest.as_deref(), Some(&result.cli_version.raw_version));
         Ok(result)

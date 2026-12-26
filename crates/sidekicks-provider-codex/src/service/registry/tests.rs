@@ -86,6 +86,11 @@ async fn a_failed_switch_off_wait_puts_the_service_back_only_into_an_empty_slot(
 // running command.
 async fn hold_with_a_running_command(scripted: &mut ScriptedCodexService) {
     let session_id = new_session_id();
+    let (sender, _receiver) = crate::session::inbound::codex_session_inbound(session_id);
+    scripted.service.attach_session(sender.clone());
+    scripted
+        .service
+        .register_thread(THREAD.to_owned(), session_id);
     let release = Arc::clone(&scripted.dependencies.release);
     let service = Arc::clone(&scripted.service);
     let held = tokio::spawn(async move {
@@ -93,11 +98,12 @@ async fn hold_with_a_running_command(scripted: &mut ScriptedCodexService) {
             .let_go(
                 &service,
                 THREAD.to_owned(),
-                session_id,
+                &sender,
                 test_provider_account_id(),
                 crate::session::test_fixture::test_thread_settings(),
             )
             .await;
+        service.detach_session(&sender);
     });
     let list = scripted
         .next_request("thread/backgroundTerminals/list")

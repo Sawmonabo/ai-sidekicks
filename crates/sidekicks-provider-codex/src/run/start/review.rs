@@ -4,7 +4,6 @@
 //! the request; its end once Codex leaves review mode.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
@@ -13,6 +12,8 @@ use sidekicks_provider::driver::contract::params_and_results::StartRunParams;
 use sidekicks_provider::driver::delivery_dispatch::{DeliveryOrigin, dispatch_delivery};
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::run::delivery::InboundDelivery;
+use sidekicks_std::keyed_lock::KeyHold;
+use tokio_util::sync::CancellationToken;
 
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{REVIEW_START_METHOD, ReviewStartParams, ReviewTarget};
@@ -29,7 +30,7 @@ impl CodexRunStart {
     /// every turn the daemon is stopping ended, within one turn-start deadline. A run whose review
     /// did not start keeps no route. Fails as [`Self::start_run`] does for a message.
     pub(super) async fn start_queued_review(
-        &self,
+        self: &Arc<Self>,
         params: &StartRunParams,
         target: SessionReviewTarget,
     ) -> Result<(), CodexError> {
@@ -38,79 +39,66 @@ impl CodexRunStart {
         self.dependencies.config_forks.join(session_id).await;
         let inbound = self.dependencies.slots.require_live(session_id)?;
         // Before the run's route is recorded: the end of its own interrupted turn forgets it.
-        wait_out_stopped_turns(
-            &inbound,
-            &CodexTurnEndDeadline::new(CODEX_TURN_START_TIMEOUT),
-        )
-        .await?;
+        let deadline = CodexTurnEndDeadline::new(CODEX_TURN_START_TIMEOUT);
+        wait_out_stopped_turns(&inbound, &deadline).await?;
         let run_id = params.run_id;
-        self.dependencies.run_routes.bind_run_delivery(
+        let binding = CodexRunBinding {
+            session_id,
+            binding_id: opening.binding_id.clone(),
+            agent_id: opening.agent_id,
+            step_bound: params.step_bound,
+        };
+        let begin = CodexTurnBegin {
             run_id,
-            CodexRunBinding {
-                session_id,
-                binding_id: opening.binding_id.clone(),
-                agent_id: opening.agent_id,
-                step_bound: params.step_bound,
+            turn: CodexTurnKind::Review {
+                target,
+                model: params.model.as_ref().map(|model| model.as_str().to_owned()),
+                larger_window: params.larger_window,
+                effort: params.effort.clone(),
             },
-        );
-        let sent = self.send_review_turn(&inbound, params, target).await;
-        if sent.is_err() {
-            self.dependencies.run_routes.forget_run(run_id);
-        }
-        sent
+            binding_id: opening.binding_id.clone(),
+            withdrawn: CancellationToken::new(),
+        };
+        self.withdrawable(inbound, begin, deadline, Some(binding))
+            .await
     }
 
-    // Sends `review/start` with the run waiting as the turn starting next, so the turn's first
-    // frames reach it even when they come before the reply, and records the review's start once
-    // Codex took it; the run's interrupt withdraws it meanwhile.
-    async fn send_review_turn(
+    /// Records the review once Codex accepts its request. Fails on refusal or lost delivery.
+    pub(super) async fn send_review_turn(
         &self,
+        hold: &KeyHold<'_, SessionId>,
         inbound: &CodexSessionInboundSender,
-        params: &StartRunParams,
+        begin: CodexTurnBegin,
         target: SessionReviewTarget,
+        deadline: &CodexTurnEndDeadline,
     ) -> Result<(), CodexError> {
         let session_id = inbound.session_id();
-        let run_id = params.run_id;
-        let withdrawn = Arc::new(AtomicBool::new(false));
-        self.withdrawable(inbound, run_id, Arc::clone(&withdrawn), async {
-            let hold = self.turn_sends.acquire(session_id).await;
-            let deadline = CodexTurnEndDeadline::new(CODEX_TURN_START_TIMEOUT);
-            let begin = CodexTurnBegin {
-                run_id,
-                turn: CodexTurnKind::Review {
-                    model: params.model.as_ref().map(|model| model.as_str().to_owned()),
-                    larger_window: params.larger_window,
-                    effort: params.effort.clone(),
+        let run_id = begin.run_id;
+        let withdrawn = begin.withdrawn.clone();
+        let send = self.begin_turn(hold, inbound, begin, deadline).await?;
+        let reply = send
+            .connection
+            .request_turn_start(
+                REVIEW_START_METHOD,
+                &ReviewStartParams {
+                    delivery: None,
+                    target: compose_review_target(target),
+                    thread_id: send.thread_id.clone(),
                 },
-                binding_id: params.opening.binding_id.clone(),
-                withdrawn: Some(Arc::clone(&withdrawn)),
-            };
-            let send = self.begin_turn(&hold, inbound, begin, &deadline).await?;
-            let reply = send
-                .connection
-                .request_turn_start(
-                    REVIEW_START_METHOD,
-                    &ReviewStartParams {
-                        delivery: None,
-                        target: compose_review_target(target),
-                        thread_id: send.thread_id.clone(),
-                    },
-                    deadline.remaining(),
-                    run_id,
-                    &withdrawn,
-                )
-                .await;
-            if reply.is_ok() {
-                record_review_started(&*self.dependencies.dispatch, session_id, target).await;
-            }
-            self.settle_turn(
-                inbound,
+                deadline.remaining(),
                 run_id,
-                send.accepted,
-                CodexTurnStartOutcome::of_request(reply, REVIEW_START_METHOD),
+                &withdrawn,
             )
-            .await
-        })
+            .await;
+        if reply.is_ok() {
+            record_review_started(&*self.dependencies.dispatch, session_id, target).await;
+        }
+        self.settle_turn(
+            inbound,
+            run_id,
+            send.accepted,
+            CodexTurnStartOutcome::of_request(reply, REVIEW_START_METHOD),
+        )
         .await
     }
 }

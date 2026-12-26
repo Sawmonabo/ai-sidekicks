@@ -13,10 +13,9 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_messages::{SessionWaitEnd, TerminalSessionQueries};
 use sidekicks_provider::run::posture::CURATED_CREDENTIAL_POLICY_REF;
 
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::exchanges::terminal_turn_params;
+use super::exchanges::{terminal_turn_params, withdrawn};
 use super::{
     CodexTerminalExchangeError, CodexTerminalTurnEnd, TurnEndReread, await_turn_end_again,
     require_terminal_session,
@@ -32,7 +31,7 @@ use crate::service::command_line::compose_own_thread_unload;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::routing::read_codex_frame_thread_id;
 use crate::session::detached_conversation::{
-    CodexDetachedFrame, CodexDetachedFrames, stop_detached_turn,
+    CodexDetachedFrames, CodexDetachedReceiver, stop_detached_turn,
 };
 use crate::session::errors::CodexError;
 use crate::session::establishment::mcp_read::{CodexServerRead, send_with_stale_name_resend};
@@ -41,10 +40,9 @@ use crate::session::history::read_codex_newest_turn;
 use crate::session::side_questions::copy_turn::{
     CopyFrameReading, CopyTurn, CopyTurnFailure, CopyTurnMeter,
 };
+use crate::session::side_questions::read_copy_thread_id;
 use crate::thread::settings::{MCP_SERVERS_KEY, set_codex_project_config};
-use crate::thread::view::{
-    assert_active_permission_profile, read_thread, read_turn_id, request_thread_reading,
-};
+use crate::thread::view::{assert_active_permission_profile, read_turn_id, request_thread_reading};
 use crate::transport::connection::{CODEX_REQUEST_TIMEOUT, CodexAppServerConnection};
 
 impl TerminalSessionQueries for CodexDriver {
@@ -55,29 +53,47 @@ impl TerminalSessionQueries for CodexDriver {
     ) -> BoxFuture<'_, Result<Option<FreeFormText<{ usize::MAX }>>, DriverError>> {
         async move {
             let service = terminal_service(self, &session_id).await?;
+            let (primary, admission) = service.terminal_dispatch()?;
             require_terminal_session(&service, &session_id)
                 .await
                 .map_err(|error| match error {
                     CodexTerminalExchangeError::Codex(error) => DriverError::from(error),
                     other => DriverError::Internal(Box::new(other)),
                 })?;
+            let disconnected = primary.disconnected();
             let (events, frames) = CodexDetachedFrames::new();
             let connection = service.open_detached_connection(events).await?;
             let claim = service.begin_thread_claim();
-            let thread_id = fork_terminal(self, &service, &connection, &session_id).await?;
+            let thread_id =
+                fork_terminal(self, &service, &connection, &session_id, &admission).await?;
             claim.mark_own(thread_id.clone());
             let stop = CancellationToken::new();
             let _cancel = stop.clone().drop_guard();
-            let lease = service
-                .dependencies()
-                .switching
-                .lease_copy_turn(&service)
-                .await;
+            let lease = tokio::select! {
+                biased;
+                () = admission.cancelled() => return Err(withdrawn().into()),
+                lease = service.dependencies().switching.lease_copy_turn(&service) => lease?,
+            };
+            if !Arc::ptr_eq(&primary, &service.connection()?) || primary.is_closed() {
+                return Err(DriverError::from(CodexError::Transport {
+                    detail: "The Codex terminal service disconnected.".to_owned(),
+                    cause: None,
+                }));
+            }
             self.parts()?
                 .tasks
                 .spawn(async move {
                     let _lease = lease;
-                    ask_copy(connection, frames, thread_id, question, stop).await
+                    ask_copy(
+                        connection,
+                        frames,
+                        thread_id,
+                        question,
+                        stop,
+                        disconnected,
+                        admission,
+                    )
+                    .await
                 })
                 .await
                 .map_err(|error| DriverError::Internal(Box::new(error)))?
@@ -131,29 +147,43 @@ impl TerminalSessionQueries for CodexDriver {
 // Keep the connection until an in-flight start yields the id needed to interrupt the copy.
 async fn ask_copy(
     connection: CodexAppServerConnection,
-    mut frames: mpsc::UnboundedReceiver<CodexDetachedFrame>,
+    mut frames: CodexDetachedReceiver,
     thread_id: String,
     question: String,
     stop: CancellationToken,
+    disconnected: CancellationToken,
+    admission: CancellationToken,
 ) -> Result<Option<FreeFormText<{ usize::MAX }>>, CodexError> {
+    if stop.is_cancelled() {
+        return Ok(None);
+    }
     let start = terminal_turn_params(&thread_id, compose_codex_text_input(question), None);
+    let overflow = frames.overflow();
     let started = async {
-        let reply = connection.request(TURN_START_METHOD, &start).await?;
+        let reply = connection
+            .request_guarded_start(TURN_START_METHOD, &start, &[&stop, &admission, &overflow])
+            .await?;
         read_turn_id(&reply, TURN_START_METHOD)
     };
-    tokio::pin!(started);
-    let turn_id = tokio::select! {
-        id = &mut started => id?,
-        () = stop.cancelled() => {
-            stop_detached_turn(&connection, &thread_id, started).await;
-            return Ok(None);
+    // Retirement withdraws starts only. A queued copy still needs its answer.
+    let stopped = async {
+        tokio::select! {
+            () = stop.cancelled() => {}
+            () = disconnected.cancelled() => {}
         }
+    };
+    tokio::pin!(stopped);
+    let Some(turn_id) = frames
+        .await_start(&connection, &thread_id, started, &mut stopped)
+        .await?
+    else {
+        return Ok(None);
     };
     let mut meter = CopyTurnMeter::new(thread_id.clone(), None, None);
     let mut reply = None;
     while let Some((method, params)) = tokio::select! {
         frame = frames.recv() => frame,
-        () = stop.cancelled() => {
+        () = &mut stopped => {
             stop_detached_turn(&connection, &thread_id, async { Ok(turn_id) }).await;
             return Ok(None);
         }
@@ -176,6 +206,10 @@ async fn ask_copy(
             }
             CopyFrameReading::Usage(_) | CopyFrameReading::Other => {}
         }
+    }
+    if let Err(error) = frames.check() {
+        stop_detached_turn(&connection, &thread_id, async { Ok(turn_id) }).await;
+        return Err(error);
     }
     Err(CodexError::Transport {
         detail: "Codex disconnected before answering the question.".to_owned(),
@@ -203,6 +237,7 @@ async fn fork_terminal(
     service: &Arc<CodexService>,
     connection: &CodexAppServerConnection,
     thread_id: &str,
+    admission: &CancellationToken,
 ) -> Result<String, CodexError> {
     let thread = request_thread_reading(connection, thread_id, CODEX_REQUEST_TIMEOUT)
         .await?
@@ -290,10 +325,12 @@ async fn fork_terminal(
                 approvals_reviewer: None,
                 model: model.clone(),
             };
-            connection.request(THREAD_FORK_METHOD, &fork).await
+            connection
+                .request_guarded_start(THREAD_FORK_METHOD, &fork, &[admission])
+                .await
         },
     )
     .await?;
     assert_active_permission_profile(&reply, profile_id, THREAD_FORK_METHOD)?;
-    Ok(read_thread(&reply, THREAD_FORK_METHOD)?.id)
+    read_copy_thread_id(service, thread_id, &reply)
 }

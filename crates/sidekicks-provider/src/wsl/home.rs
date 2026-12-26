@@ -11,20 +11,23 @@ use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_platforms::Spawner;
 use sidekicks_platforms::wsl::{self, guest_environment, guest_folders};
+use sidekicks_platforms::{HeldFolder, Spawner, check_mount_path, real_path};
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::session_place::read_session_place;
 
 use super::command::GuestExecutable;
-use super::{Request, user_home};
+use super::read_folder::RegisteredFolder;
+use super::{GuestLaunchFolder, Request, user_home};
+use crate::account::credential_home::marks::MarkedHome;
 use crate::account::credential_home::{
     StagedFolder, check_guest_home, confirm_guest_home, home_path, prepare_guest_home,
     verify_guest_home,
 };
 use crate::account::errors::ProviderAccountRegistryError;
+use crate::account::read_folder::ReadFolderSelection;
 use crate::account::registry::{ProviderAccountRegistry, RegisteredAccount};
 use crate::command_search::ProviderCommandSearch;
 use crate::driver::contract::error::DriverError;
@@ -241,6 +244,17 @@ pub struct GuestHome {
     pub environment: Vec<(String, String)>,
     /// The account's folders for an authenticated launch.
     pub account: Option<GuestAccount>,
+    // A removed account can constrain a launch but cannot authorize a login or memory import.
+    #[serde(skip)]
+    retained: Option<RetainedHome>,
+}
+
+// A switching conversation has no account-local placement. Its directory must
+// still be checked for links and mounts in the distribution's own namespace.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RetainedHome {
+    path: PathBuf,
+    account: Option<(ProviderAccountId, StagedFolder)>,
 }
 
 /// Whether a host operation may start a distribution and which paths it can use.
@@ -364,18 +378,86 @@ pub struct GuestRoots {
     data: PathBuf,
     mounted_data: PathBuf,
     account: Option<(ProviderAccountId, StagedFolder)>,
+    retained: Option<RetainedHome>,
+}
+
+/// Keep the guest's view of the selected directories open while the host checks
+/// its original entries and the command waits for the spawner.
+pub(super) struct HeldLaunchFolders {
+    roots: GuestRoots,
+    runtime: wsl::GuestFolders,
+    mounted: Option<(&'static ProviderDescriptor, ProviderAccountId)>,
+    temporary: Option<GuestLaunchFolder>,
+    held: Vec<(PathBuf, HeldFolder)>,
 }
 
 impl GuestRoots {
     /// Returns the active roots only if they still name this selected home.
     pub(crate) async fn checked(self, spawner: &Spawner) -> io::Result<&wsl::GuestFolders> {
-        let folders = active_folders(spawner).await?;
-        self.require(folders)?;
-        if let Some((id, selected)) = self.account {
-            let data = folders.data.clone();
-            tokio::task::spawn_blocking(move || verify_guest_home(&data, &id, selected)).await??;
-        }
+        let folders = guest_folders(spawner)?;
+        let selected = folders.clone();
+        tokio::task::spawn_blocking(move || self.verify(&selected)).await??;
         Ok(folders)
+    }
+
+    /// Bind both roots and each credential or temporary directory before admitting the command.
+    pub(super) async fn hold_for_launch(
+        self,
+        spawner: &Spawner,
+        mounted: Option<(&'static ProviderDescriptor, ProviderAccountId)>,
+        temporary: Option<GuestLaunchFolder>,
+    ) -> io::Result<HeldLaunchFolders> {
+        let runtime = guest_folders(spawner)?.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut folders = HeldLaunchFolders {
+                roots: self,
+                runtime,
+                mounted,
+                temporary,
+                held: Vec::new(),
+            };
+            drop(folders.verify()?);
+            let mut hold = |path: &Path| -> io::Result<()> {
+                let held = HeldFolder::open(path)?;
+                held.require_named_entry(path)?;
+                folders.held.push((path.to_owned(), held));
+                Ok(())
+            };
+            if let Some((descriptor, account)) = &folders.mounted {
+                let home = home_path(&folders.roots.mounted_data, account);
+                hold(&home)?;
+                let store = mounted_store(&home, descriptor);
+                if store != home {
+                    hold(&store)?;
+                }
+            }
+            if let Some(GuestLaunchFolder::Directory(path)) = &folders.temporary {
+                hold(path)?;
+            }
+            Ok(folders)
+        })
+        .await?
+    }
+
+    fn verify(&self, runtime: &wsl::GuestFolders) -> io::Result<()> {
+        self.require(runtime)?;
+        runtime.verify()?;
+        let retained = self.retained.as_ref();
+        if let Some(home) = retained {
+            self.check_folder(&home.path)?;
+        }
+        let local = retained.and_then(|home| home.account.as_ref());
+        for (id, selected) in self.account.iter().chain(local) {
+            verify_guest_home(&self.data, id, *selected)?;
+        }
+        Ok(())
+    }
+
+    fn check_folder(&self, path: &Path) -> io::Result<()> {
+        if path == self.data || real_path(path)?.as_os_str() != path.as_os_str() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        check_mount_path(&self.data, path)
     }
 
     /// The account authorized for a write, absent for a personal installation.
@@ -409,6 +491,36 @@ impl GuestRoots {
     }
 }
 
+impl HeldLaunchFolders {
+    /// Check the runtime, registration and held entries. Keep each temporary
+    /// folder alive through child exit. Refuse a closed or displaced owner.
+    pub(super) fn verify(&self) -> io::Result<Option<Arc<RegisteredFolder>>> {
+        self.roots.verify(&self.runtime)?;
+        if let Some((provider, account)) = &self.mounted {
+            check_account_home(&self.runtime, provider, account)?;
+        }
+        if let Some(GuestLaunchFolder::Directory(path)) = &self.temporary
+            && !self
+                .roots
+                .retained
+                .as_ref()
+                .is_some_and(|home| home.path == *path)
+        {
+            self.roots.check_folder(path)?;
+        }
+        for (path, held) in &self.held {
+            held.require_named_entry(path)?;
+        }
+        if let Some(GuestLaunchFolder::Registered(path)) = &self.temporary {
+            if !path.starts_with(&self.roots.data) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            return RegisteredFolder::verify(path).map(Some);
+        }
+        Ok(None)
+    }
+}
+
 /// Check both sides of an account operation without requiring a registered local home.
 pub(super) fn check_account_home(
     folders: &wsl::GuestFolders,
@@ -419,6 +531,13 @@ pub(super) fn check_account_home(
         check_guest_home(root, provider, account)?;
     }
     folders.verify()
+}
+
+fn mounted_store(home: &Path, provider: &ProviderDescriptor) -> PathBuf {
+    provider
+        .account_home_credential_store_folder
+        .iter()
+        .fold(home.to_owned(), |path, part| path.join(part))
 }
 
 // A running server can lose its Windows mount after it first resolved the paths.
@@ -452,6 +571,65 @@ impl fmt::Debug for GuestHome {
 }
 
 impl GuestHome {
+    /// Continue on the same roots without permitting a stopped distribution to restart.
+    pub fn require_running(&mut self) {
+        self.running_only = true;
+    }
+
+    /// Restrict this unauthenticated launch to the selected conversation directory.
+    /// A local account also needs its original placement. Never create or repair a folder.
+    pub fn retain_conversation_home(
+        &mut self,
+        target: &ReadFolderSelection,
+        marked: Option<&MarkedHome>,
+    ) -> io::Result<()> {
+        if self.account.is_some() || self.retained.is_some() || self.selected.is_some() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if self.host_path(target.path()) != target.host_path() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let account = if let Some(marked) = marked {
+            Some((
+                marked.account_id.clone(),
+                marked.retained_folder(&self.place)?,
+            ))
+        } else {
+            None
+        };
+        self.retained = Some(RetainedHome {
+            path: target.path().to_owned(),
+            account,
+        });
+        Ok(())
+    }
+
+    /// Keep another account's original configuration beside the active sign-in. Its
+    /// recorded placement constrains the launch but never authorizes credentials.
+    pub fn retain_account_configuration(
+        &mut self,
+        owner: ProviderAccountId,
+        placement: StagedFolder,
+    ) -> io::Result<()> {
+        if self
+            .account
+            .as_ref()
+            .is_none_or(|payer| payer.selection.0 == owner)
+            || self.retained.is_some()
+            || self.selected.is_some()
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let path = home_path(&self.data, &owner);
+        self.retained = Some(RetainedHome {
+            path: sidekicks_platforms::PathRules::NATIVE
+                .posix_form(&path)
+                .into(),
+            account: Some((owner, placement)),
+        });
+        Ok(())
+    }
+
     /// The program and file this particular launch resolved, independent of later lookups.
     pub(super) fn selected_program(&self) -> io::Result<GuestExecutable> {
         self.selected.clone().ok_or_else(|| {
@@ -473,6 +651,7 @@ impl GuestHome {
                 .account
                 .as_ref()
                 .map(|account| account.selection.clone()),
+            retained: self.retained.clone(),
         }
     }
 
@@ -494,15 +673,36 @@ impl GuestHome {
         provider: &ProviderDescriptor,
         account: &ProviderAccountId,
     ) -> Result<(), DriverError> {
-        let request = Request::CheckAccountHome {
+        GuestTarget::Selected(self)
+            .request(spawner, &self.account_home_check(provider, account))
+            .await
+            .map_err(|error| DriverError::Internal(Box::new(error)))
+    }
+
+    /// Check the original selection through a live channel only. Fail if the channel
+    /// has closed, even when the service that selected these roots may start the guest.
+    pub async fn check_running_account_home(
+        &self,
+        spawner: &Spawner,
+        provider: &ProviderDescriptor,
+        account: &ProviderAccountId,
+    ) -> Result<(), DriverError> {
+        GuestTarget::Running(&self.place)
+            .request(spawner, &self.account_home_check(provider, account))
+            .await
+            .map_err(|error| DriverError::Internal(Box::new(error)))
+    }
+
+    fn account_home_check(
+        &self,
+        provider: &ProviderDescriptor,
+        account: &ProviderAccountId,
+    ) -> Request {
+        Request::CheckAccountHome {
             roots: self.roots(),
             provider: provider.provider_id(),
             account: account.clone(),
-        };
-        GuestTarget::Selected(self)
-            .request::<()>(spawner, &request)
-            .await
-            .map_err(|error| DriverError::Internal(Box::new(error)))
+        }
     }
 
     /// The host spelling of a guest path, for readers which open a file from the daemon.
@@ -569,10 +769,7 @@ pub(super) async fn resolve(
             Ok::<_, io::Error>(prepared)
         })
         .await??;
-        let store = provider
-            .account_home_credential_store_folder
-            .iter()
-            .fold(mounted.clone(), |path, part| path.join(part));
+        let store = mounted_store(&mounted, provider);
         Some(GuestAccount {
             selection: (account_id, selected),
             local,
@@ -613,5 +810,6 @@ pub(super) async fn resolve(
         no_browser_opener: sidekicks_platforms::NO_BROWSER_OPENER.to_owned(),
         environment: environment.to_vec(),
         account,
+        retained: None,
     })
 }

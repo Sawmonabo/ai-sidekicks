@@ -14,18 +14,33 @@ use sidekicks_provider::driver::session_control::{
     AskSideQuestionParams, SessionToolServer, UpdatePermissionLevelParams,
 };
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 use crate::compaction::turn::CodexCompactionWithdrawal;
 use crate::run::turn_end_waiters::CodexRecordExit;
 use crate::session::calls::ask_codex_session;
 use crate::session::errors::CodexError;
 use crate::session::inbound::{CodexSessionInbound, CodexSessionInboundSender};
-use crate::session::side_questions::CodexSideQuestionAnswer;
+use crate::session::side_questions::CodexSideQuestionStart;
 use crate::transport::connection::CodexAppServerConnection;
 
-/// A call of the driver's own on a session's record, each answering on its own `reply`; a dropped
+/// A driver call on a session's record. When a call expects an answer, a dropped
 /// `reply` means the session's task let the record go first.
 pub(crate) enum CodexLifecycleCall {
+    /// A refused switch signed out the current payer and a fresh login restored it.
+    LoginRestored {
+        /// The restored account.
+        account: ProviderAccountId,
+        /// The connection that acknowledged the new login.
+        connection: Arc<CodexAppServerConnection>,
+    },
+    /// Restore an independent agent on its own queue after a reconnect.
+    ReopenAgent {
+        /// The connection that triggered the resume.
+        connection: Arc<CodexAppServerConnection>,
+        /// False when this live connection refused the conversation.
+        reply: oneshot::Sender<bool>,
+    },
     /// Marks the session's close intended, so a turn that ends now ends as closed, and answers the
     /// runs the record still holds.
     BeginClose {
@@ -97,9 +112,10 @@ pub(crate) enum CodexLifecycleCall {
     AskSideQuestion {
         /// The question.
         params: Box<AskSideQuestionParams>,
-        /// Where what will come of the question goes once the copy's turn started, or the ask's
-        /// failure.
-        reply: oneshot::Sender<Result<CodexSideQuestionAnswer, CodexError>>,
+        /// Canceled if the person withdraws the question before dispatch.
+        stop: CancellationToken,
+        /// Where a queued login, the started copy or a failed ask goes.
+        reply: oneshot::Sender<Result<CodexSideQuestionStart, CodexError>>,
     },
     /// Begins a compaction of the session's live conversation: reads it only while no turn of the
     /// session is in flight and no goal's run waits for the next turn Codex starts by itself, since

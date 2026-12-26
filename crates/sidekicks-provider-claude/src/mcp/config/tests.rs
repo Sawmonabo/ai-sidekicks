@@ -59,7 +59,7 @@ async fn a_declaration_reads_names_only_and_no_value_reaches_debug() {
     );
 
     let reading = read_claude_mcp_config(&ClaudeMcpConfigSources {
-        person: &ClaudePersonConfigFiles::resolve(&[], &home).await,
+        person: Some(&ClaudePersonConfigFiles::resolve(&[], &home).await),
         installed_plugins: &[],
         roots: &[],
     })
@@ -155,7 +155,7 @@ async fn a_streamable_http_entry_lists_and_sends_as_http() {
     );
 
     let reading = read_claude_mcp_config(&ClaudeMcpConfigSources {
-        person: &ClaudePersonConfigFiles::resolve(&[], &home).await,
+        person: Some(&ClaudePersonConfigFiles::resolve(&[], &home).await),
         installed_plugins: &[],
         roots: &[],
     })

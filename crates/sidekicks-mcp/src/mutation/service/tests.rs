@@ -26,7 +26,7 @@ use sidekicks_provider::driver::mcp_server::read::{
     McpServerDeclaration, McpServerPolicy, McpServerToolDefaults, ProviderMcpServersReading,
 };
 use sidekicks_provider::driver::mcp_server::write::{
-    McpServerEntry, McpServerObserved, McpServerObservedEntry, McpServerWrite,
+    McpConfigSelection, McpServerEntry, McpServerObserved, McpServerObservedEntry, McpServerWrite,
     McpServerWriteOutcome,
 };
 use sidekicks_provider::driver::test_registry::{first_provider, registry_of_first_providers};
@@ -119,6 +119,8 @@ pub(crate) fn scripted_driver(
         .returning(move |binding| {
             let is_present = lock(&observe_config).contains_key(binding.server_name().as_str());
             Box::pin(ready(Ok(McpServerObserved {
+                unconfirmed_reload: None,
+                selection: Some(McpConfigSelection::Binding),
                 entry: if is_present {
                     McpServerObservedEntry::Present(entry())
                 } else {

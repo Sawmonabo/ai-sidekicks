@@ -216,6 +216,9 @@ CREATE TABLE mcp_mutation_receipts (
   -- The keyed digest of the idempotency key and the request; NULL only on a row committed when
   -- the receipt key was lost.
   request_digest          BLOB CHECK(request_digest IS NULL OR length(request_digest) = 32),
+  -- The original configuration selection, bound to the request digest so interrupted deletes
+  -- can check it after a key loss. NULL on commit and when no provider entry was to be edited.
+  selection_digest        BLOB CHECK(selection_digest IS NULL OR length(selection_digest) = 32),
   -- The keyed digest of the binding's declaration before the write; NULL where it had none.
   before_digest           BLOB CHECK(before_digest IS NULL OR length(before_digest) = 32),
   -- The keyed digest of the declaration the write leaves; NULL for a remove.

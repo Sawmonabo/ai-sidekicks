@@ -259,16 +259,14 @@ impl ClaudeDriver {
             instructions: String::new(),
             turn_cap: None,
         });
-        let account = charge.provider_account_id.clone();
         let text = OutboundText {
             text: prompt,
             origin: OutboundTextOrigin::DriverCommand,
         };
         let starts = Arc::clone(&self.starts);
         run_naming_pass_until(cancel, deadline, |stop| {
-            let turn = async move {
-                run_hidden_turn(&*starts, &legs, account, text, &stop, offers_tools).await
-            };
+            let turn =
+                async move { run_hidden_turn(&*starts, &legs, text, &stop, offers_tools).await };
             parts.session_controls.run_recorded_turn(turn, charge)
         })
         .await
@@ -277,8 +275,8 @@ impl ClaudeDriver {
 }
 
 /// Names the session from its first exchange: Claude Code's title verb on `live` where it answers
-/// with a title, else a one-turn pass on `account`'s home (the account `live` runs on, else the one
-/// its stored leg ran on), on `live`'s legs or the session's own folder, its spend recorded and
+/// with a title, else a one-turn pass on `live`'s legs and their original payer. At rest the
+/// pass uses the session's folder and stored `account`. Its spend is recorded and
 /// priced on `params.binding_id` as the session's own on a task of `controls`, so a cancel never
 /// drops it. `None` when both gave no title, `params.cancel` fired, or the pass ran past
 /// [`CLAUDE_NAMING_DEADLINE`], where its one-turn process is stopped as a cancel stops it. Fails
@@ -349,25 +347,16 @@ async fn draw_claude_title(
             ..super::controls::one_turn_legs(live, None, None, auto_memory)
         }
     } else {
-        compose_resting_legs(
-            sources,
-            params.session_id,
-            account.clone(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .await?
+        compose_resting_legs(sources, params.session_id, account, None, None, None, None).await?
     };
     let charge = ClaudeOneTurnCharge {
         session_id: params.session_id,
         binding_id: params.binding_id,
         owner: MeteredUsageOwner::Session,
-        provider_account_id: account.clone(),
+        provider_account_id: legs.payer.id.clone(),
     };
     let (starts, stop) = (Arc::clone(starts), stop.clone());
-    let turn = async move { run_hidden_turn(&*starts, &legs, account, text, &stop, false).await };
+    let turn = async move { run_hidden_turn(&*starts, &legs, text, &stop, false).await };
     match controls.run_recorded_turn(turn, charge).await {
         Ok(reply) => Ok(clean_title(&reply.text)),
         Err(ClaudeLaunchError::TurnStopped) => Ok(None),
@@ -546,6 +535,7 @@ pub(crate) async fn stored_claude_conversation(
     )
     .await?;
     Ok(ClaudeEndedConversation {
+        payer: legs.payer,
         guest: legs.guest,
         provider_session_id,
         spawn_environment: legs.spawn_environment,
@@ -605,7 +595,6 @@ pub(crate) async fn compose_resting_legs(
 async fn run_hidden_turn(
     starts: &dyn ClaudeProcessStarts,
     legs: &ClaudeSpawnBoundLegs,
-    provider_account_id: ProviderAccountId,
     text: OutboundText,
     stop: &CancellationToken,
     offers_tools: bool,
@@ -629,7 +618,7 @@ async fn run_hidden_turn(
                 // A hidden turn has no tool server.
                 config_sources: None,
             },
-            provider_account_id,
+            provider_account_id: legs.payer.id.clone(),
             resume_handle: None,
             // No one watches a hidden turn, so it refuses anything that would ask.
             permission_mode: Some(ClaudePermissionMode::DontAsk),

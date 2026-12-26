@@ -94,7 +94,7 @@ impl HookServices {
             .hold_account_free(request.provider_account_id.clone());
         let _hold = tokio::select! {
             () = cancel.cancelled() => return Err("The model hook was canceled.".into()),
-            hold = hold => hold.ok_or("The provider account service stopped.")?,
+            hold = hold => hold?.ok_or("The provider account service stopped.")?,
         };
         let (binding_id, _) = self.binding(request).await?;
         let input = serde_json::to_string(&request.input)?;

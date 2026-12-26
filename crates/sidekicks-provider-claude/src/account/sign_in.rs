@@ -28,6 +28,7 @@ use sidekicks_platforms::{ChildEnd, PathRules};
 use sidekicks_provider::account::credential_home::CredentialHome;
 use sidekicks_provider::account::resolver::credential_home_folders;
 use sidekicks_provider::child_ending::ChildEnding;
+use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
     ProviderSignInEnd, ProviderSignInHandle, ProviderSignInInput, ProviderSignInObservation,
     ProviderSignInStart, read_sign_in_address,
@@ -42,14 +43,15 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::DESCRIPTOR;
 use crate::account::credentials::CUSTOM_SIGN_IN_HOST_VARIABLE;
-use crate::account::sign_in::process::{Input, Output, SignInChild, SignInProcess};
-use crate::account::{ClaudeAccountCommand, ClaudeAccountLegs, CompletedLogin};
+use crate::account::sign_in::process::{Input, Output, SignInChild, SignInProcess, settle_login};
+use crate::account::{ClaudeAccountCommand, ClaudeAccountLegs, CompletedLogin, SIGN_IN_FOLDER};
+use crate::session::process::ClaudeLaunchToken;
 use crate::session::settings_file::ClaudeSettingsReadError;
 use crate::spawn::launch::control_only::{
     CLAUDE_SUBSCRIPTION_SOURCE, ClaudeSignInSources, probe_claude_sign_in,
 };
 use crate::spawn::one_shot_command::{
-    compose_claude_subcommand_arguments, compose_claude_subcommand_settings,
+    ClaudeCommandInput, compose_claude_subcommand_arguments, compose_claude_subcommand_settings,
     run_claude_one_shot_reply,
 };
 
@@ -146,6 +148,7 @@ enum FlowEvent {
     Output(io::Result<usize>),
     ErrorLine(io::Result<usize>),
     Input(Option<FlowInput>),
+    Written(Input),
     Bound,
     Abandoned,
     KillDue,
@@ -154,7 +157,7 @@ enum FlowEvent {
 // A started flow, run to its end on its own task.
 struct Flow {
     child: SignInChild,
-    input: Input,
+    input: Option<Input>,
     output: Output,
     errors: Take<BufReader<Output>>,
     ending: ChildEnding,
@@ -218,7 +221,7 @@ pub(super) async fn start_claude_sign_in(
     folders.verify().await.map_err(crate::lifecycle::internal)?;
     let command = legs
         .sources
-        .resolve_sign_in_command(guest, &folders)
+        .resolve_isolated_command(guest, &folders, &SIGN_IN_FOLDER)
         .await?;
     command.verify(&legs.sources, &folders).await?;
     let executable = &command.executable;
@@ -236,28 +239,37 @@ pub(super) async fn start_claude_sign_in(
             .await
             .map_err(ClaudeSignInError::SettingsCopy)?;
     command.verify(&legs.sources, &folders).await?;
-    start.launch()?;
     let SignInProcess {
         child,
         input,
         output,
         errors,
         is_browser_opened_by_provider,
-    } = SignInProcess::start(
+    } = match SignInProcess::start(
         &legs.sources.0,
         executable,
         compose_claude_subcommand_arguments(&settings, &CLAUDE_SIGN_IN_ARGUMENTS),
         &working_folder,
         arm,
+        command.selection(&folders)?,
+        start,
     )
     .await
-    .map_err(ClaudeSignInError::Start)?;
+    {
+        Ok(process) => process,
+        Err(error) => {
+            if start.may_have_launched() {
+                start.settle_before_release(settle_login(command).boxed());
+            }
+            return Err(ClaudeSignInError::Start(error).into());
+        }
+    };
     let (prompts, code_prompts) = prompt_channel::channel(PROMPT_CAPACITY);
     let (inputs, received) = mpsc::channel(INPUT_CAPACITY);
     let (end, completion) = oneshot::channel();
     let mut flow = Flow {
         child,
-        input,
+        input: Some(input),
         output,
         errors: BufReader::new(errors).take(ERROR_LINE_CAP),
         ending: ChildEnding::new(STOP_GRACE),
@@ -291,17 +303,16 @@ pub(super) async fn start_claude_sign_in(
     };
     let finished = Arc::clone(&legs.finished_sign_ins);
     let completion = async move {
-        let outcome = completion
-            .await
-            .unwrap_or(ProviderSignInEnd::Failed { reason: None });
+        let Ok(outcome) = completion.await else {
+            return Err(command);
+        };
         if outcome == ProviderSignInEnd::Finished {
             lock(&finished).insert(provider_account_id, CompletedLogin { home, command });
         } else if let Some(folder) = command.temporary {
             folder.remove().await;
         }
-        outcome
-    }
-    .boxed();
+        Ok(outcome)
+    };
     let verification_uri = match address {
         Ok(address) => address,
         Err(error) => {
@@ -315,8 +326,10 @@ pub(super) async fn start_claude_sign_in(
             }
             drop(inputs);
             flow.run().await;
-            if completion.await == ProviderSignInEnd::Finished {
-                start.finished_before_opening();
+            match completion.await {
+                Ok(ProviderSignInEnd::Finished) => start.finished_before_opening(),
+                Ok(_) => {}
+                Err(command) => start.settle_before_release(settle_login(command).boxed()),
             }
             return Err(error);
         }
@@ -329,7 +342,15 @@ pub(super) async fn start_claude_sign_in(
         is_browser_opened_by_provider,
         code_prompts: Box::pin(code_prompts),
         input: Box::new(ClaudeSignInInput { inputs }),
-        completion,
+        completion: async move {
+            match completion.await {
+                Ok(outcome) => outcome,
+                Err(command) => ProviderSignInEnd::Unconfirmed {
+                    stopped: settle_login(command).await.is_ok(),
+                },
+            }
+        }
+        .boxed(),
     })
 }
 
@@ -363,7 +384,7 @@ async fn read_completed_login(
 ) -> Result<ProviderSignInObservation, DriverError> {
     let folders = credential_home_folders(Some(&DESCRIPTOR), home);
     command.verify(&legs.sources, &folders).await?;
-    let status = tokio::time::timeout(STATUS_WAIT, read_login_status(legs, command, home))
+    let status = tokio::time::timeout(STATUS_WAIT, read_login_status(legs, command, &folders))
         .await
         .ok()
         .flatten();
@@ -387,7 +408,13 @@ async fn read_completed_login(
         tracing::warn!("Claude Code's login status was unavailable, checking its process instead");
     }
     // A fresh configuration can need its first process to fetch the profile.
-    let profile = probe_claude_sign_in(&legs.launcher, &command.executable, None, None).await;
+    let profile = probe_claude_sign_in(
+        &legs.launcher,
+        &command.executable,
+        None,
+        ClaudeLaunchToken::for_probe(command.selection(&folders)?, None),
+    )
+    .await;
     command.verify(&legs.sources, &folders).await?;
     // A failed profile lookup cannot erase an authenticated status reading.
     let (mode, email) = match profile {
@@ -412,16 +439,15 @@ async fn read_completed_login(
 async fn read_login_status(
     legs: &ClaudeAccountLegs,
     command: &ClaudeAccountCommand,
-    home: &CredentialHome,
+    folders: &ProviderAccountFolders,
 ) -> Option<LoginStatus> {
     let executable = &command.executable;
-    let folders = credential_home_folders(Some(&DESCRIPTOR), home);
     let (account_home, working_folder) = legs
         .sources
-        .command_folders(executable, &folders)
+        .command_folders(executable, folders)
         .await
         .ok()?;
-    command.verify(&legs.sources, &folders).await.ok()?;
+    command.verify(&legs.sources, folders).await.ok()?;
     let (ended, reply) = run_claude_one_shot_reply(
         &legs.sources.0.spawner,
         executable,
@@ -429,6 +455,7 @@ async fn read_login_status(
         Some(&account_home),
         &working_folder,
         STATUS_OUTPUT_CAP,
+        ClaudeCommandInput::LoginStatus(command.selection(folders).ok()?),
     )
     .await
     .ok()?;
@@ -571,7 +598,7 @@ impl Flow {
 
     // Reports each wait for a code, writes each code, and stops the flow on a cancel, at its bound
     // or once its handle is dropped. The exit result determines whether Stop won
-    // the race. If stop and kill both fail, the flow stays open.
+    // the race. A missing exit after escalation leaves the outcome unconfirmed.
     async fn run(mut self) {
         self.report_prompts();
         let bound = tokio::time::sleep(SIGN_IN_BOUND);
@@ -583,19 +610,23 @@ impl Flow {
         let mut last_error: Option<ErrorReason> = None;
         let (mut is_output_open, mut is_errors_open, mut is_input_open) = (true, true, true);
         let mut asked_end: Option<ProviderSignInEnd> = None;
-        // Cancels answered by how the flow ends, not at once.
-        let mut unanswered_cancels: Vec<CancelAnswer> = Vec::new();
-        // Why the kill failed, once nothing can end the flow.
-        let mut unended: Option<io::ErrorKind> = None;
+        // One cancel waits for exit. Repeat callers can ask the broker for settlement.
+        let mut cancel = None;
+        let mut writing: Option<BoxFuture<'static, Input>> = None;
         let status = loop {
+            // An opening failure can already have asked the child to stop. The guest
+            // bounds its own stop and reap. A native kill arms one final exit wait.
+            let killed = self.ending.asked() == Some(ChildEnd::Kill);
             let event = tokio::select! {
                 status = self.child.wait() => FlowEvent::Exited(status),
+                input = async { writing.as_mut().expect("a code is being written").await },
+                    if writing.is_some() => FlowEvent::Written(input),
                 read = self.output.read(&mut chunk), if is_output_open => FlowEvent::Output(read),
                 read = self.errors.read_until(b'\n', &mut error_line), if is_errors_open => {
                     FlowEvent::ErrorLine(read)
                 }
                 input = self.inputs.recv(), if is_input_open => FlowEvent::Input(input),
-                () = &mut bound, if asked_end.is_none() => FlowEvent::Bound,
+                () = &mut bound, if asked_end.is_none() || killed => FlowEvent::Bound,
                 () = self.end.closed(), if asked_end.is_none() => FlowEvent::Abandoned,
                 () = self.ending.kill_due() => FlowEvent::KillDue,
             };
@@ -627,97 +658,83 @@ impl Flow {
                     None
                 }
                 FlowEvent::Input(Some(FlowInput::Code(code, answer))) => {
-                    let written = write_code(&mut self.input, &code).await;
-                    drop(code);
-                    if answer.send(written).is_err() {
-                        tracing::debug!("a sign-in code's writer stopped waiting for its answer");
+                    if let Some(input) = self.input.take() {
+                        writing = Some(write_code(input, code, answer).boxed());
+                    } else {
+                        let _unheard = answer.send(Err(io::ErrorKind::WouldBlock.into()));
                     }
                     None
                 }
+                FlowEvent::Written(input) => {
+                    writing = None;
+                    self.input = Some(input);
+                    None
+                }
                 FlowEvent::Input(Some(FlowInput::Cancel(answer))) => {
-                    if let Some(kind) = unended {
-                        answer_cancel(answer, Err(kind.into()));
+                    if asked_end.is_some() {
+                        answer_cancel(answer, Ok(SignInAttemptCancelStatus::NotFound));
                         None
-                    } else if asked_end.is_none() && unanswered_cancels.is_empty() {
-                        match self.child.ask(&mut self.ending, ChildEnd::Stop) {
-                            Ok(()) => {
-                                unanswered_cancels.push(answer);
-                                Some(ProviderSignInEnd::Canceled)
-                            }
-                            // The kill the failed stop armed ends the flow past its grace.
-                            Err(error) => {
-                                tracing::debug!(
-                                    error = &error as &(dyn std::error::Error + 'static),
-                                    "a canceled Claude Code sign-in could not be asked to stop"
-                                );
-                                unanswered_cancels.push(answer);
-                                None
-                            }
-                        }
                     } else {
-                        // The flow is already ending; its end answers the cancel.
-                        unanswered_cancels.push(answer);
-                        None
+                        cancel = Some(answer);
+                        Some(ProviderSignInEnd::Canceled)
                     }
                 }
                 FlowEvent::Input(None) => {
                     is_input_open = false;
                     None
                 }
+                FlowEvent::Bound if killed => break Err(io::ErrorKind::TimedOut.into()),
                 FlowEvent::Bound => Some(ProviderSignInEnd::Expired),
                 // No one waits for the end: the flow is stopped as a cancel stops it.
                 FlowEvent::Abandoned => Some(ProviderSignInEnd::Canceled),
-                FlowEvent::KillDue => match self.child.ask(&mut self.ending, ChildEnd::Kill) {
-                    Ok(()) => {
-                        (!unanswered_cancels.is_empty()).then_some(ProviderSignInEnd::Canceled)
-                    }
-                    // Nothing ends the flow now, so each cancel waiting fails and the attempt
-                    // stays as it was.
-                    Err(error) => {
+                FlowEvent::KillDue => {
+                    if let Err(error) = self.child.ask(&mut self.ending, ChildEnd::Kill) {
                         tracing::debug!(
                             error = &error as &(dyn std::error::Error + 'static),
                             "Claude Code's sign-in could not be killed past its stop's grace"
                         );
-                        unended = Some(error.kind());
-                        for answer in unanswered_cancels.drain(..) {
+                        if let Some(answer) = cancel.take() {
                             answer_cancel(answer, Err(error.kind().into()));
                         }
-                        None
+                        break Err(error);
                     }
-                },
+                    bound
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + STOP_GRACE);
+                    None
+                }
             };
             if let Some(end) = stop
                 && asked_end.is_none()
             {
-                // A cancel asked the stop already, which this asks no second time.
                 if let Err(error) = self.child.ask(&mut self.ending, ChildEnd::Stop) {
                     tracing::debug!(
                         error = &error as &(dyn std::error::Error + 'static),
                         "Claude Code's sign-in could not be asked to stop"
                     );
                 }
+                // Never resume a partially written code after asking the process to stop.
+                writing = None;
+                drop(self.input.take());
                 asked_end = Some(end);
             }
         };
+        drop(writing);
         if is_errors_open {
             self.drain_errors(error_line, &mut last_error).await;
         }
         let end = match status {
             Ok(true) => ProviderSignInEnd::Finished,
-            Ok(false) | Err(_) => asked_end.unwrap_or_else(|| {
-                if unanswered_cancels.is_empty() {
-                    ProviderSignInEnd::Failed { reason: last_error }
-                } else {
-                    ProviderSignInEnd::Canceled
-                }
-            }),
+            Ok(false) => asked_end.unwrap_or(ProviderSignInEnd::Failed { reason: last_error }),
+            // No exit receipt. Dropping the sender passes the original command to settlement.
+            Err(_) => return,
         };
         let canceled = if end == ProviderSignInEnd::Canceled {
             SignInAttemptCancelStatus::Canceled
         } else {
             SignInAttemptCancelStatus::NotFound
         };
-        for answer in unanswered_cancels {
+        if let Some(answer) = cancel {
             answer_cancel(answer, Ok(canceled));
         }
         if self.end.send(end).is_err() {
@@ -776,12 +793,20 @@ fn answer_cancel(answer: CancelAnswer, status: io::Result<SignInAttemptCancelSta
 
 // Writes `code` and a line end to the flow's input.
 async fn write_code(
-    input: &mut Input,
-    code: &FreeFormText<PROVIDER_SIGN_IN_CODE_MAX_LEN>,
-) -> io::Result<()> {
-    input.write_all(code.as_str().as_bytes()).await?;
-    input.write_all(b"\n").await?;
-    input.flush().await
+    mut input: Input,
+    code: FreeFormText<PROVIDER_SIGN_IN_CODE_MAX_LEN>,
+    answer: oneshot::Sender<io::Result<()>>,
+) -> Input {
+    let written = async {
+        input.write_all(code.as_str().as_bytes()).await?;
+        input.write_all(b"\n").await?;
+        input.flush().await
+    }
+    .await;
+    if answer.send(written).is_err() {
+        tracing::debug!("a sign-in code's writer stopped waiting for its answer");
+    }
+    input
 }
 
 impl ClaudeSignInInput {

@@ -679,15 +679,14 @@ async fn set_up_account_homes(
                 }
             };
             for account in accounts {
-                let home = &account.credential_home;
-                if is_start && let Err(error) = legs.set_up_home(home).await {
+                if is_start && let Err(error) = legs.set_up_home(&account).await {
                     tracing::warn!(
                         provider = provider.as_str(),
                         error = &error as &(dyn std::error::Error + 'static),
                         "an account's home could not be set up at startup"
                     );
                 }
-                if let Err(error) = legs.sync_project_trust(home).await {
+                if let Err(error) = legs.sync_project_trust(&account).await {
                     tracing::warn!(
                         provider = provider.as_str(),
                         error = &error as &(dyn std::error::Error + 'static),

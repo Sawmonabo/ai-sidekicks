@@ -275,16 +275,9 @@ impl CodexExecRelay {
         if !is_running {
             let executor = match guest {
                 Some(guest) => {
-                    CodexExecutor::start_guest(
-                        &self.dependencies.spawner,
-                        guest,
-                        command.into_guest(),
-                    )
-                    .await?
+                    CodexExecutor::start_guest(&self.dependencies.spawner, guest, command).await?
                 }
-                None => {
-                    CodexExecutor::start(&self.dependencies.spawner, command.into_command()).await?
-                }
+                None => CodexExecutor::start(&self.dependencies.spawner, command).await?,
             };
             if let Some(executor::ExecutorProcess::Guest(_, key)) = executor.process() {
                 let channels: Vec<_> = lock(&self.channels)

@@ -3,6 +3,8 @@
 //! token refresh a refresher answers and its one refusal, the `-32601` every other method gets,
 //! and the turn a routed ask names.
 
+use std::sync::Arc;
+
 use futures::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -16,8 +18,10 @@ use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_provider::mcp::elicitation_form::compose_elicitation_result;
 use sidekicks_provider::port::question::QuestionReply;
 use sidekicks_std::text_cut::cut_to_code_points;
+use tokio_util::sync::CancellationToken;
 
 use crate::account::auth_file::CodexAuthTokens;
+use crate::account::token_refresh::CredentialObservation;
 use crate::app_server_protocol::{
     ITEM_COMMAND_EXECUTION_REQUEST_APPROVAL_METHOD, ITEM_FILE_CHANGE_REQUEST_APPROVAL_METHOD,
     ITEM_PERMISSIONS_REQUEST_APPROVAL_METHOD, ITEM_TOOL_CALL_METHOD,
@@ -76,9 +80,26 @@ pub(crate) enum CodexRoutedMethod {
 
 /// What answers a service's token refresh with the tokens of the login it runs on.
 pub(crate) trait CodexTokenRefresher: Send + Sync {
-    /// The tokens a refresh is answered with, or `None` for its refusal. Never fails otherwise, and
-    /// no token it reads leaves it but in the answer.
-    fn refresh_tokens(&self) -> BoxFuture<'_, Option<CodexAuthTokens>>;
+    /// Read the current login before the reader can accept a later login's
+    /// answer. The future renews only that login, or yields a plain refusal.
+    fn refresh_tokens(
+        self: Arc<Self>,
+        previous_workspace: Option<&str>,
+    ) -> BoxFuture<'static, Option<CodexRefresh>>;
+}
+
+/// A refresh reply keeps its login held until delivery succeeds or is abandoned.
+pub(crate) struct CodexRefresh {
+    /// The renewed tokens, or a refusal before a separate login.
+    pub(crate) tokens: Option<CodexAuthTokens>,
+    /// Retirement of the primary connection also cancels a detached reply.
+    pub(crate) disconnected: CancellationToken,
+    /// Removing the account revokes a prepared reply even before the socket closes.
+    pub(crate) withdrawn: CancellationToken,
+    /// A newer home reading invalidates this result while the socket is busy.
+    pub(crate) observation: Arc<CredentialObservation>,
+    /// Commit the renewal or begin the previous login only after the reply was sent.
+    pub(crate) delivered: Box<dyn FnOnce() + Send>,
 }
 
 /// Why a routed ask was never decided, so it answers its method's refusal.

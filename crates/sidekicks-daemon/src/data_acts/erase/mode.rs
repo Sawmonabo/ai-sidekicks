@@ -2,8 +2,8 @@
 //! stopped. It makes the data folder when it is missing and takes its lock, so it is refused while
 //! a service runs, and checks that the keychain can be emptied, refused with nothing changed when
 //! it cannot. It then signs every account home it deletes out through the provider's own
-//! sign-out, as the running erase does, so no erase leaves an account signed in at its provider;
-//! an account that does not sign out is named with why, and the erase goes on. It then ends what
+//! sign-out, as the running erase does. It reports failed or uncertain sign-outs separately
+//! from cleanup failures after a confirmed sign-out. The erase goes on. It then ends what
 //! a stopped or crashed service left running, the children the orphan registry names and each
 //! provider's recorded services, removes every session's own folder on another volume, naming
 //! each it leaves, deletes every credential-store item the app made, then its managed files.
@@ -19,9 +19,14 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use sidekicks_contracts::daemon::data::DataEraseAccountListing;
 use sidekicks_contracts::daemon::mode_outcome::DaemonModeOutcome;
+use sidekicks_contracts::provider::account::methods::ProviderSignOutOutcome;
+use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_ipc::redaction::sanitize_failure_chain;
 use sidekicks_platforms::{Spawner, wsl};
-use sidekicks_provider::account::credential_home::{ACCOUNT_SIGN_OUT_BOUND, sign_out_homes};
+use sidekicks_provider::account::credential_home::{
+    ACCOUNT_SIGN_OUT_BOUND, HomeSignOutLegs, sign_out_homes,
+};
 use sidekicks_provider::driver::HelperModeServices;
 use sidekicks_provider::driver::contract::account::HelperModeAccountLegs;
 use sidekicks_shell::orphan::guard::sweep_left_orphans;
@@ -49,7 +54,7 @@ use crate::provider_table::{PROVIDER_REGISTRATIONS, descriptor_of};
 /// Runs the `data erase` mode. Writes its outcome on standard output and exits 0 once every account
 /// signed out and everything is erased; exits 1 with `daemon.dataFolder.held` while the data folder
 /// is held, `daemon.data.storeUnavailable` when the keychain cannot be emptied, both with nothing
-/// changed, an internal error naming each failure otherwise, an account left signed in among them,
+/// changed, an internal error naming each failure otherwise, including failed account cleanup,
 /// or, when the outcome cannot be written, that failure on standard error.
 pub(crate) fn run_data_erase_mode(isolated_home: Option<&Path>) -> ExitCode {
     run_data_folder_mode("erase", isolated_home, |folders| {
@@ -280,9 +285,8 @@ async fn finish_erase(
 
 // Signs every account home an erase of `data_folder` deletes out through its provider's helper-mode
 // legs over the bundle `account_services` gives, all at once and each within its bound, and
-// answers each account left signed in, naming its provider, how it stood on the list and why, or
-// why the homes could not be reached at all. A row that names no valid account or provider id is
-// named left signed in, and the rest sign out. Starts nothing when there is no home to sign out.
+// reports each failure with the provider's receipt. An unreadable account does not prevent
+// the rest from signing out. Starts nothing when there is no home to sign out.
 async fn sign_out_account_homes(
     data_folder: &Path,
     account_services: impl Future<Output = Result<HelperModeServices, ModeAccountsError>>,
@@ -316,24 +320,26 @@ async fn sign_out_account_homes(
     for home in homes {
         match home.sign_out() {
             Ok(account) => accounts.push(account),
-            Err(unnamed) => failures.push(left_signed_in(
+            Err(unnamed) => failures.push(account_failure(
                 provider_name(&home.home().provider),
                 &home.home().account_id,
                 home.listing,
+                ProviderSignOutOutcome::Unchanged,
                 &unnamed,
             )),
         }
     }
-    let sign_out = |provider: &ProviderId, account_id, folders| {
+    let lookup = |provider: &ProviderId| {
         legs.get(provider.as_str())
-            .map(|legs| legs.sign_out_home(account_id, folders))
+            .map(|legs| HomeSignOutLegs::Offline(legs.as_ref()))
     };
-    for left in sign_out_homes(accounts, sign_out, ACCOUNT_SIGN_OUT_BOUND).await {
-        failures.push(left_signed_in(
-            provider_name(left.provider.as_str()),
-            left.account_id.as_str(),
-            left.listing,
-            &left.cause,
+    for failure in sign_out_homes(accounts, lookup, ACCOUNT_SIGN_OUT_BOUND).await {
+        failures.push(account_failure(
+            provider_name(failure.provider.as_str()),
+            failure.account_id.as_str(),
+            failure.listing,
+            failure.sign_out_outcome,
+            &failure.cause,
         ));
     }
     failures
@@ -345,12 +351,12 @@ fn provider_name(provider: &str) -> &str {
     descriptor_of(provider).map_or(provider, |descriptor| descriptor.name)
 }
 
-// The line naming `provider`'s account `account_id`, which stood on the list as `listing`, as left
-// signed in, and why.
-fn left_signed_in(
+// No row remains after erase. Name the account without inferring its login from a failure.
+fn account_failure(
     provider: &str,
     account_id: &str,
     listing: DataEraseAccountListing,
+    outcome: ProviderSignOutOutcome,
     cause: &(dyn Error + 'static),
 ) -> String {
     let account = match listing {
@@ -362,7 +368,13 @@ fn left_signed_in(
             format!("the {provider} account {account_id} from a sign-in that did not finish")
         }
     };
-    format!("{account} was left signed in: {}", describe_error(cause))
+    let result = match outcome {
+        ProviderSignOutOutcome::Unchanged => "could not be signed out",
+        ProviderSignOutOutcome::Uncertain => "did not confirm sign-out",
+        ProviderSignOutOutcome::Confirmed => "signed out but cleanup failed",
+    };
+    let reason = sanitize_failure_chain(cause, PROVIDER_FAILURE_DETAIL_MAX_LEN);
+    format!("{account} {result}: {reason}")
 }
 
 // What the sweep of the orphan registry could not do, each as one of the erase's failures: the
@@ -425,7 +437,7 @@ mod tests {
     // and a fourth minted by a sign-in that did not finish, the erase runs `claude auth logout`,
     // after the settings document, in each home while it still holds its files, and only then
     // deletes the homes; the second's, third's and fourth's sign-outs
-    // exit 1, so the erase deletes every home and fails naming each as left signed in, the third
+    // exit 1, so the erase deletes every home and reports unconfirmed sign-outs, the third
     // as removed from the list and the fourth as from a sign-in that did not finish. Killed by the
     // sign-out skipped, by the sign-out run after the delete, by an early return on a failed
     // sign-out, by only the rows read, and by the removed or the unfinished account's line written
@@ -572,14 +584,16 @@ mod tests {
             assert!(!home.exists(), "the erase left an account's home");
         }
         let DaemonModeOutcome::Error(failure) = outcome else {
-            panic!("an erase that left an account signed in answered success");
+            panic!("an erase with unconfirmed sign-outs answered success");
         };
         for left in [
-            "the Claude Code account account-2 was left signed in".to_owned(),
-            format!("the Claude Code account {removed}, removed from the list, was left signed in"),
+            "the Claude Code account account-2 did not confirm sign-out".to_owned(),
             format!(
-                "the Claude Code account {unfinished} from a sign-in that did not finish was left \
-                 signed in"
+                "the Claude Code account {removed}, removed from the list, did not confirm sign-out"
+            ),
+            format!(
+                "the Claude Code account {unfinished} from a sign-in that did not finish did not \
+                 confirm sign-out"
             ),
         ] {
             assert!(failure.message.contains(&left), "{}", failure.message);

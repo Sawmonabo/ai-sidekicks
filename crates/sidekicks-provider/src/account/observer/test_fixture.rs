@@ -49,7 +49,7 @@ use crate::account::token_custody::ProviderTokenCustody;
 use crate::account::wake_helper::{MachineWakeHelper, ScriptedWakeHelper};
 use crate::driver::contract::account::{
     ProviderAccountFigures, ProviderObservation, ProviderObserveLegs, ProviderTokenLimitsLegs,
-    ProviderWindowTurnLegs, TokenLimitsReading, WindowTurnAnswer, WindowTurnSpend,
+    ProviderWindowTurnLegs, WindowTurnAnswer, WindowTurnReceipt, WindowTurnSpend,
 };
 use crate::driver::contract::error::DriverError;
 use crate::driver::ports::{
@@ -358,9 +358,15 @@ impl ProviderWindowTurnLegs for ScriptedTurns {
         _provider_account_id: ProviderAccountId,
         _folders: ProviderAccountFolders,
         _auth_mode: Option<ProviderAuthMode>,
-    ) -> BoxFuture<'_, Result<WindowTurnAnswer, DriverError>> {
+        receipt: WindowTurnReceipt,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
         self.window_starts.fetch_add(1, Ordering::SeqCst);
-        async { Ok(WindowTurnAnswer::Spent(vec![turn_spend()])) }.boxed()
+        async move {
+            receipt.begin_turn()?;
+            receipt.confirm(WindowTurnAnswer::Spent(vec![turn_spend()]));
+            Ok(())
+        }
+        .boxed()
     }
 }
 
@@ -370,13 +376,13 @@ impl ProviderTokenLimitsLegs for ScriptedTurns {
         _provider_account_id: &'call ProviderAccountId,
         _folders: &'call ProviderAccountFolders,
         token: &'call SecretString,
-    ) -> BoxFuture<'call, Result<TokenLimitsReading, DriverError>> {
+        receipt: WindowTurnReceipt,
+    ) -> BoxFuture<'call, Result<ProviderObservation, DriverError>> {
         lock(&self.tokens_read).push(token.expose_secret().to_owned());
-        async {
-            Ok(TokenLimitsReading {
-                observation: ProviderObservation::Figures(figures()),
-                spend: Some(turn_spend()),
-            })
+        async move {
+            receipt.begin_turn()?;
+            receipt.confirm(WindowTurnAnswer::Spent(vec![turn_spend()]));
+            Ok(ProviderObservation::Figures(figures()))
         }
         .boxed()
     }

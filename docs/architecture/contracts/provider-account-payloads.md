@@ -260,11 +260,13 @@ interface ProviderAccountRegisterRequest {
   // already carries its name. Trimmed, and refused when it matches another of that provider's
   // account names under the one fold, `foldName`.
   displayLabel?: string;
-  // RE-SUPPLY, not a second credential-accepting verb. Supplied, this means "replace the sealed
-  // token on THIS account": `provider` must match the stored row and the account must hold a sealed
-  // token, an account that signs in another way refused `provider.account.notFound` before any
-  // read, so a pasted token never turns a sign-in into a token account; omitted, this is an ordinary
-  // registration and the daemon mints a new identity. It exists because the terminal
+  // A re-supply waits for an active sign-in. If the provider cannot confirm the earlier
+  // sign-in stopped, `provider.account.signInInFlight` leaves the credential unchanged.
+  // Supplying `accountId` replaces the sealed token on that account. The provider must match
+  // the stored row and the account must already use a pasted credential. On an account
+  // named by the provider, a re-supply with `displayLabel` returns `provider.account.renameRefused`.
+  // Without a name it returns `provider.account.notFound`. Omitting `accountId` registers
+  // a new account with a new identity. Re-supply exists because the terminal
   // `reauthRequired` remedy is to mint a fresh token and re-supply it, and deregister-then-register
   // would daemon-mint a NEW immutable identity — discarding the spend, quota, and attention history
   // keyed to the account the person is trying to repair. A successful replacement bumps
@@ -397,24 +399,23 @@ interface ProviderAccountDeleteResponse {
 // SESSION on that provider that is not PINNED to an account moves to it. Pinned means a saved agent
 // definition or a workflow step set to a specific account; those stay where they are pinned.
 //
-// THE MOVE LANDS BETWEEN TURNS on both providers: the turn running when it is asked finishes and
-// bills on the account it started on — a running tool finishes and is never repeated — and the
-// session's next turn runs on the new account, with no interrupt, copy or `continue`. On Claude
-// Code the session's process starts again between turns on the new account's credential store or
-// pasted token and resumes its conversation by its id: an idle session at once, a busy one once
-// its turn settles; the daemon never reads or copies a Claude credential. On Codex every session
-// that follows the current account runs in the one Codex service the daemon keeps for the current
-// account, which runs on tokens the daemon hands it, and the switch is one
-// `account/login/start {type: "chatgptAuthTokens"}` on that service with the new account's tokens,
-// which the daemon holds only in its own memory and never stores, logs, shows or hands to a
-// renderer. That login waits until no session attached to the service runs, starts or is still
-// ending a turn, and no turn starts there meanwhile; an idle service switches at once. No turn
-// spans a switch, so each turn's cost stays on the account it ran on.
-// Every supported version moves the same way, and no version is checked: there is no second way to
-// move a session's account. A move asked while a turn runs waits in the driver, one per session on
-// Claude Code and one per switching service on Codex, a newer switch taking the waiting one's
-// place; it writes nothing to the agent's pending switch, so the working line shows no waiting
-// words for it.
+// Claude Code switches between turns. It restarts the session's process on the new account's
+// store or pasted token and resumes the conversation by id. An idle session moves immediately.
+// A busy session finishes its turn on the previous account. The daemon never reads or copies
+// a credential from the Claude Code store.
+//
+// Unpinned Codex sessions in each place share a service. Each affected service switches
+// independently, including a previous build still serving sessions. It holds new model requests
+// while outstanding answers finish, then changes its login with `account/login/start`. The daemon
+// hands it the new account's tokens (`chatgptAuthTokens`) or API key (`apiKey`) in memory, without
+// logging them or sending them to a renderer. Once Codex confirms the login, requests resume on
+// the new account. During tool work the first model request after the tool returns uses the new
+// account, even within the same turn.
+//
+// On every supported version, a running tool finishes once. Neither provider interrupts the
+// conversation, copies it or sends `continue`. A newer switch replaces one waiting in the driver
+// for that session on Claude Code or that service on Codex. No pending switch is written to the
+// agent and the working line shows no waiting message.
 //
 // Each move settles on its own session with `agent.providerBinding.changed`
 // (orchestration-payloads.md §Plan-013), `continuity: "inPlace"`: one faint collapsed row at the
@@ -424,11 +425,11 @@ interface ProviderAccountDeleteResponse {
 // on the account it had — where the new login fails at the next request, the daemon hands the
 // previous account back — and the transcript gains one system message naming the switch and the
 // reason.
-// Those events are the settlement; this reply is not. A session at a level its new account cannot
-// run (`Reviewed` on a Claude Code account whose plan lacks auto mode) moves with the rest and runs
-// at `Ask`; it gains one `session.notice.posted` of kind `levelUnavailable` naming the level it
-// left, whose flow row reads "Reviewed isn't available on this Claude Code account". Nothing is
-// blocked.
+// If the new account cannot run `Reviewed`, the session moves with the rest and temporarily
+// uses and displays `Ask`. Keep the saved `Reviewed` choice and restore it when available unless
+// the person chose another level. Retry unknown availability quietly. Switching, starting and
+// restoring a session add no capability warning. Explain a confirmed restriction when the person
+// tries to select the unavailable level.
 //
 // NO PER-SESSION SWITCH VERB EXISTS. `agent.config.update` carries no account member
 // (orchestration-payloads.md §Plan-013): one control setting one fact is what stops a session
@@ -441,29 +442,32 @@ interface ProviderAccountDeleteResponse {
 // and the provider, asked again at the press through `Check now`'s read, still answers it dead
 // (`provider.account.notAuthenticated`), or where that read cannot run then or fails, the last
 // reading standing. The current mark does not move, no session moves, and the refusal carries
-// that account's own remedy. A sign-in open on the named account refuses nothing: the mark moves
-// at the press, and the move of running sessions onto the account starts once that sign-in
-// settles, since until then the sign-in is using its home; a newer move asked meanwhile takes its
-// place. A registration whose `makeDefault` names such an account moves the same way.
+// that account's own remedy. If the provider could not confirm a previous sign-in stopped,
+// `provider.account.signInInFlight` leaves the mark in place. During an active sign-in the default
+// changes immediately. Once the sign-in releases the account, the daemon checks it again before
+// moving sessions. If the account is still signed out, sessions stay put. A newer selection supersedes
+// the waiting one. A registration with `makeDefault` follows the same rule.
 interface ProviderAccountCurrentUpdateRequest {
   accountId: ProviderAccountId;
 }
 interface ProviderAccountCurrentUpdateResponse {
   account: ProviderAccount; // the account now current for its provider
-  // The sessions the daemon is moving, each between its turns, so the caller knows the press
-  // reached live work rather than only the registry. It is NOT a settlement: each move settles on
-  // its own session's transcript. A press that reached no running session carries an empty array,
-  // which is a claim that nothing was live rather than an absence of information.
+  // These sessions are due to move. An empty list means the change reached no running session.
+  // Each session's binding events report whether its move succeeded.
   movingSessions: Array<{
     sessionId: SessionId;
   }>;
 }
 
-// Signs out using the provider's own logout or by deleting a pasted token or API key from
-// the keychain. A refusal before deletion leaves the account unchanged. Confirmed deletion
-// ends the login even if cleanup fails or confirmation comes after a timeout. Both return
-// `provider.account.credentialDestroyRefused`. A sign-in, switch, session start, token replacement,
-// reset or removal in progress on this account returns `provider.account.signInInFlight`.
+// Signs out through the provider or deletes a pasted credential from the keychain.
+// A refusal during sign-out or cleanup carries this request's data.fields.signOutOutcome.
+// "unchanged" means the command did not change the login. "uncertain" means the result
+// is unknown, including a keychain timeout with deletion still pending. "confirmed"
+// means the login ended before a later step failed. Keep the provider's original code
+// or the keychain's provider.account.credentialDestroyRefused and cause. The account
+// feed can report a later confirmation or a different request's change.
+// A sign-in, switch, session start, token replacement, reset or removal already using
+// this account returns provider.account.signInInFlight before sign-out starts.
 // The account keeps its identity, settings, conversations, imported memories and spend history.
 // Earlier quota readings become stale when the generation advances. A failure stopping services
 // after logout is reported after publishing the new health.
@@ -499,6 +503,8 @@ interface ProviderAccountProbeResponse {
 // agent. The two homes are never joined, no symbolic link is followed out of a source folder, and a
 // repeat call is refused `provider.account.memory.alreadyImported`, copying nothing. The outcome is also written to the account
 // (`ProviderAccount.memoryImport`) and published as `accountChanged`.
+// If the provider cannot confirm that sign-in stopped, the import returns
+// `provider.account.signInInFlight` before copying anything.
 interface ProviderAccountMemoryImportRequest {
   accountId: ProviderAccountId;
 }
@@ -570,11 +576,15 @@ interface ProviderAccountUsageListResponse {
 // `providerFailureDetail`, which the person reads under `Sign-in did not finish`. A provider arm
 // emitting neither cannot be brokered and is refused
 // `provider.account.signInUnsupported` rather than spawning a flow the person cannot finish.
+// Starting sign-in can also return `provider.commandPath.notRunnable` if the configured command
+// cannot run, or `provider.timeout` if the provider does not answer in time.
 // A start on an account whose attempt is open asks the provider to cancel it, waits for it
 // to settle and let go of the account, then starts a new attempt with a new code. The same
 // holds where a browser start meets another account's open attempt
 // holding the one callback port a provider's browser arm takes per machine (Codex's
-// `127.0.0.1:1455`). If the provider finished first, that result stands. An attempt canceled
+// `127.0.0.1:1455`). If the provider cannot confirm the previous sign-in stopped, a new start
+// needing the same account or browser callback returns `provider.account.signInInFlight`.
+// If the provider finished first, that result stands. An attempt canceled
 // by its replacement settles `signInCompleted` with outcome `failed` and no
 // `failureReason`, so wherever it is drawn it reads `Sign-in did not finish` with `Sign in` still
 // there. A start that meets a switch onto the account or its home's reset waits for that act to let
@@ -605,7 +615,8 @@ interface ProviderAccountSignInResponse {
 // answers `settling` and the client awaits `signInCompleted`. A retry can recover a missed
 // notification from the broker's bounded list of recent attempt IDs and outcomes. A client
 // refreshes the account list on `notFound`. It never repeats a successful or unknown login
-// automatically.
+// automatically. A failed cancellation can return `provider.timeout` or `provider.unavailable`.
+// Neither refusal confirms that the provider stopped the attempt.
 interface ProviderAccountSignInAttemptCancelRequest {
   attemptId: string;
 }
@@ -737,9 +748,11 @@ interface ProviderAccountUsageWindow {
 
 **Provider readiness.** `provider.account.list` answers the registry question and the admissibility question in one reply, because a client that had to ask them separately would be free to combine them differently from admission. `readiness` is a **derivation**, not a stored second opinion: resolve the provider's default account, then report that account's stored health verbatim, with the `noAccount` arm standing in where the provider has no account. No client re-derives it from `accounts` — a surface that recomputes readiness from account fields is the defect this member exists to remove, since the recomputed answer is the one nothing enforces. `authenticated` is a statement about the last observation and not a grant: a run bound to an `authenticated`-reading account still refuses at spawn if the home has since been signed out, and `indeterminate` is rendered as undetermined rather than as a sign-in failure.
 
-**Run-start selection.** Which account a run pays from is **resolved by the daemon and never supplied by a client**: the account pinned by the run's saved agent definition or workflow step where one pins, and otherwise the provider's current account. The resolved value rides the driver's session-creation and resume parameter shapes as `providerAccountId` ([Spec-004 §Interfaces And Contracts](../../specs/004-provider-driver-contract-and-capabilities.md#interfaces-and-contracts)) and is stamped server-side as `admittedProviderAccountId` on the run's admission record. No wire request carries an account per session or per run, so there is no per-run override to authorize and a client-supplied stamp is ignored. Resume rebinds to the account the session was last on rather than re-resolving whichever account is current now, so a restart never moves billing. Moving the current account DOES move a live session, between its turns (`provider.account.current.update` above): each turn's usage rows name the account the turn ran on, the turns before the move the old account and those after it the new one, so the receipt's per-paying-account key stays exact and a session that moved mid-way yields two account rows summing to the same total.
+**Run-start selection.** The daemon uses the account pinned by the saved agent definition or workflow step. Without a pin it uses the provider's current account. Only the daemon sets `admittedProviderAccountId` on the run's admission record. Clients cannot override it. The driver receives `providerAccountId` at creation and resume ([Spec-004 §Interfaces And Contracts](../../specs/004-provider-driver-contract-and-capabilities.md#interfaces-and-contracts)). Resume uses the session's last bound account even if the default has since changed.
 
-**Switching a live session's account is `provider.account.current.update` and nothing else.** A session starts on its provider's current account — the one marked current at the moment the session is minted — and moves when that mark moves: between its turns, and a session pinned to an account not at all. The verb's own comment above states the mechanism. `agent.config.update` carries no account member (orchestration-payloads.md §Plan-013), so there is no per-session account switch and nothing for a client to reconcile between two controls; an account move writes nothing to the agent's pending switch, a move asked while a turn runs waiting in the driver, and it settles with the same binding events as every other switch. The console's account word on the provider surface presses this verb; the session inspector's account fact reads which account the session is on and carries no control.
+**Switching a live session.** The Providers page uses `provider.account.current.update`. Pinned sessions stay on their account. Unpinned sessions move between turns on Claude Code and between model requests on Codex, as described above. The session inspector shows the session's account. Neither the inspector nor `agent.config.update` offers a per-session account switch.
+
+**Usage across a switch.** Each model request belongs to the account that started it, even when usage arrives later. A Codex turn can contain requests on both accounts. Neither the run's admission stamp nor the current account alone establishes how much each account consumed. The switch reply reports no usage breakdown.
 
 **The one-time memory import is `provider.account.memory.import`.** Each account row offers to copy the person's own ambient memory store into THAT account's credential home, once, on a press: after it the row reads how many were copied and when, and an account with nothing to copy settles into saying so and offers the press no more. The two homes are never joined, and the copy is the person's act rather than a background sweep. Its request is `ProviderAccountMemoryImportRequest` and its reply `ProviderAccountMemoryImportOutcome` above, the same outcome it records as `ProviderAccount.memoryImport`.
 

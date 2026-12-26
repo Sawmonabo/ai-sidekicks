@@ -35,7 +35,7 @@ pub(super) struct SetupCopies {
     pub(super) data: PathBuf,
     mounted_data: Option<PathBuf>,
     /// Serializes each write, including plugin and trust changes.
-    pub(super) handed_over: tokio::sync::Mutex<HandedOverFolders>,
+    pub(super) handed_over: Arc<tokio::sync::Mutex<HandedOverFolders>>,
 }
 
 /// Live users by managed folder and real settings watches by personal source.
@@ -56,6 +56,15 @@ struct SetupWatch {
 }
 
 impl HandedOverFolders {
+    /// Homes still using this sign-in after the person changed the account on a session.
+    pub(super) fn retained_homes(&self, account: &ProviderAccountId) -> Vec<PathBuf> {
+        self.homes
+            .iter()
+            .filter(|(_, home)| home.users.contains(account))
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
     fn retire_unused(&mut self) {
         self.homes.retain(|_, home| !home.users.is_empty());
         self.watches
@@ -69,7 +78,7 @@ impl SetupCopies {
         Arc::new(Self {
             data,
             mounted_data,
-            handed_over: tokio::sync::Mutex::default(),
+            handed_over: Arc::default(),
         })
     }
 
@@ -85,6 +94,7 @@ impl SetupCopies {
     /// Register each sign-in only after a successful copy. False means the home is absent.
     pub(super) async fn hand_over(
         self: &Arc<Self>,
+        mut folders: tokio::sync::OwnedMutexGuard<HandedOverFolders>,
         login: LoginEnvironment,
         folder: &Path,
         user: Option<ProviderAccountId>,
@@ -95,7 +105,6 @@ impl SetupCopies {
         let cancelled = CancellationToken::new();
         let _cancel = cancelled.clone().drop_guard();
         tokio::spawn(async move {
-            let mut folders = copies.handed_over.lock().await;
             if cancelled.is_cancelled() {
                 return Ok(false);
             }
@@ -409,8 +418,12 @@ impl SourcePaths {
     }
 }
 
-// Resolve each final link separately, including a relative link to an absent target.
-fn follow_links(mut path: PathBuf, links: &mut BTreeSet<PathBuf>) -> io::Result<PathBuf> {
+/// Resolve each final link separately, including a relative link to an absent target.
+/// Fails on a cycle or an unreadable component.
+pub(crate) fn follow_links(
+    mut path: PathBuf,
+    links: &mut BTreeSet<PathBuf>,
+) -> io::Result<PathBuf> {
     loop {
         let Some(name) = path.file_name() else {
             return real_location(&path);

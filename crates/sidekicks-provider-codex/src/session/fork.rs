@@ -47,12 +47,12 @@ use crate::session::context_reading::CodexSessionContextReadings;
 use crate::session::controls::update_codex_session_mode;
 use crate::session::conversation_release::CodexConversationRelease;
 use crate::session::errors::{CodexError, classify_rewind_fork_failure};
+use crate::session::establishment::adoption::registration::{Opening, Reservation};
 use crate::session::establishment::mcp_read::{
-    CodexServerRead, compose_codex_call_table, send_with_stale_name_resend,
+    CodexCall, CodexServerRead, compose_codex_call_table, send_with_stale_name_resend,
 };
 use crate::session::history::read_codex_turns;
 use crate::session::level_fallback::{CodexProfileFallback, read_codex_profile_fallback};
-use crate::session::slots::let_go_codex_thread;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::settings::tool_servers::CodexDaemonToolServers;
 use crate::thread::settings::{
@@ -124,13 +124,12 @@ impl CodexForkReply {
     fn install(
         self,
         record: &mut CodexSessionRecord,
+        connection: &CodexAppServerConnection,
         fallback: Option<CodexProfileFallback>,
     ) -> CodexThreadSettings {
         // The move is committed. Keep the old subscription for running commands only.
         // A disconnect already retired all deliveries on the former socket.
-        if let Ok(connection) = record.service.connection() {
-            connection.withdraw_thread_requests(&record.thread_id);
-        }
+        connection.withdraw_thread_requests(&record.thread_id);
         if let Some(hooks) = &self.settings.agent_hooks {
             hooks.bind_lead(&self.thread_id);
         }
@@ -164,6 +163,7 @@ impl CodexRecoveryFork {
         tool_servers: Option<&CodexDaemonToolServers>,
         service: &CodexService,
         connection: &CodexAppServerConnection,
+        reservation: &mut Reservation,
     ) -> Result<Self, CodexError> {
         let _claim = service.begin_thread_claim();
         let forked = request_codex_fork(
@@ -184,9 +184,8 @@ impl CodexRecoveryFork {
                 cause: None,
             });
         }
-        let (turn_ids, _) =
-            read_codex_fork_or_let_go(record, service, connection, &forked, true).await?;
-        service.register_thread(forked.thread_id.clone(), record.session_id);
+        reservation.reserve_fork(forked.thread_id.clone())?;
+        let (turn_ids, _) = read_codex_fork(record, service, connection, &forked, true).await?;
         Ok(Self { forked, turn_ids })
     }
 
@@ -196,9 +195,14 @@ impl CodexRecoveryFork {
     }
 
     /// Moves onto the prepared fork and retains the original while its commands still run.
-    pub(super) async fn install(self, record: &mut CodexSessionRecord) -> String {
+    pub(super) async fn install(
+        self,
+        record: &mut CodexSessionRecord,
+        connection: &CodexAppServerConnection,
+    ) -> String {
         let previous = record.thread_id.clone();
-        let settings = self.forked.install(record, None);
+        let settings = self.forked.install(record, connection, None);
+        record.service.move_agent_root(&previous, &record.thread_id);
         record.turn_boundaries = self.turn_ids;
         record.is_config_fork_owed = false;
         record
@@ -208,7 +212,7 @@ impl CodexRecoveryFork {
             .let_go(
                 &record.service,
                 previous.clone(),
-                record.session_id,
+                &record.inbound,
                 record.provider_account_id.clone(),
                 settings,
             )
@@ -290,19 +294,11 @@ pub(crate) async fn move_codex_session_to_fork(
         {
             return Ok(Err(degraded(REWIND_TARGET_ALREADY_REGISTERED)));
         }
-        let (turn_ids, profile_fallback) = read_codex_fork_or_let_go(
-            task.record,
-            &service,
-            &connection,
-            &forked,
-            task.record.leaves_full_access(forked.settings.level),
-        )
-        .await?;
-        let routed = move_record_to_fork(
+        let (turn_ids, routed) = move_record_to_fork(
             task,
             dependencies,
+            &connection,
             forked,
-            profile_fallback,
             Some(params.binding_id.clone()),
             &mut tool_servers,
         )
@@ -389,6 +385,7 @@ async fn request_codex_fork(
     connection: &CodexAppServerConnection,
     boundary: CodexForkBoundary<'_>,
 ) -> Result<CodexForkReply, CodexError> {
+    let call = CodexCall::new(service, &record.provider_account_id, connection)?;
     // A recovery fork keeps the staged resume's route even if it installed no saved hooks.
     // Decide once before any retry of a new spawn.
     let retained = tool_servers.is_some_and(CodexDaemonToolServers::has_installed_servers);
@@ -413,7 +410,6 @@ async fn request_codex_fork(
     .map_err(CodexError::Driver)?;
     let service_tier =
         compose_codex_service_tier(output_speed.as_deref()).map(CodexServiceTierChange);
-    let account = &record.provider_account_id;
     let thread_id = record.thread_id.as_str();
     let (reply, hooks) = send_with_stale_name_resend(
         connection,
@@ -424,9 +420,8 @@ async fn request_codex_fork(
             async move {
                 let (table, hooks) = compose_codex_call_table(
                     services,
-                    service,
+                    call,
                     settings,
-                    account,
                     tool_servers,
                     &mut loaded,
                     retained,
@@ -458,6 +453,7 @@ async fn request_codex_fork(
                         fork.last_turn_id = Some(turn_id.to_owned());
                     }
                 }
+                let _payer = call.hold()?;
                 connection
                     .request(THREAD_FORK_METHOD, &fork)
                     .await
@@ -467,12 +463,6 @@ async fn request_codex_fork(
     )
     .await?;
     let thread_id = read_thread(&reply, THREAD_FORK_METHOD)?.id;
-    if thread_id.trim() != thread_id {
-        return Err(CodexError::Transport {
-            detail: "Codex returned an invalid conversation ID for the fork.".to_owned(),
-            cause: None,
-        });
-    }
     Ok(CodexForkReply {
         reply,
         thread_id,
@@ -481,7 +471,7 @@ async fn request_codex_fork(
     })
 }
 
-async fn read_codex_fork_or_let_go(
+async fn read_codex_fork(
     record: &CodexSessionRecord,
     service: &CodexService,
     connection: &CodexAppServerConnection,
@@ -489,44 +479,38 @@ async fn read_codex_fork_or_let_go(
     require_profile: bool,
 ) -> Result<(Vec<String>, Option<CodexProfileFallback>), CodexError> {
     let settings = &forked.settings;
-    let read = async {
-        // A malformed reply could name the source. Only release a verified new conversation.
-        forked
-            .hooks
-            .confirm(connection, &forked.thread_id, &forked.reply)
-            .await?;
-        if require_profile {
-            let asked = crate::permission_level::compose_codex_profile_name(
-                settings.level,
-                &settings.profile_folders,
-            );
-            assert_active_permission_profile(&forked.reply, &asked, THREAD_FORK_METHOD)?;
-        }
-        let profile_fallback =
-            read_codex_profile_fallback(connection, &forked.reply, settings).await?;
-        // A fork starts in the session's mode before the session moves onto it.
-        update_codex_session_mode(
-            connection,
-            &forked.thread_id,
-            record.session_mode,
-            &settings.model,
-            choose_codex_mode_effort(
-                settings.effort.as_ref(),
-                read_thread_reasoning_effort(&forked.reply).as_deref(),
-            ),
-        )
+    forked
+        .hooks
+        .confirm(connection, &forked.thread_id, &forked.reply)
         .await?;
-        let turns = read_codex_turns(connection, &forked.thread_id).await?;
-        Ok((
-            turns.into_iter().map(|listed| listed.id).collect(),
-            profile_fallback,
-        ))
-    };
-    let read = read.await;
-    if read.is_err() {
-        let_go_codex_thread(service, &forked.thread_id).await;
+    let call = CodexCall::new(service, &record.provider_account_id, connection)?;
+    let _payer = call.hold()?;
+    if require_profile {
+        let asked = crate::permission_level::compose_codex_profile_name(
+            settings.level,
+            &settings.profile_folders,
+        );
+        assert_active_permission_profile(&forked.reply, &asked, THREAD_FORK_METHOD)?;
     }
-    read
+    let profile_fallback = read_codex_profile_fallback(connection, &forked.reply, settings).await?;
+    // A fork starts in the session's mode before the session moves onto it.
+    update_codex_session_mode(
+        connection,
+        &forked.thread_id,
+        record.session_mode,
+        &settings.model,
+        choose_codex_mode_effort(
+            settings.effort.as_ref(),
+            read_thread_reasoning_effort(&forked.reply).as_deref(),
+        ),
+    )
+    .await?;
+    let turns = read_codex_turns(connection, &forked.thread_id).await?;
+    call.check()?;
+    Ok((
+        turns.into_iter().map(|listed| listed.id).collect(),
+        profile_fallback,
+    ))
 }
 
 /// Moves the session onto fresh settings. A failed fork keeps the current binding and level.
@@ -568,19 +552,11 @@ pub(super) async fn fork_onto_settings(
                 cause: None,
             });
         }
-        let (turn_ids, profile_fallback) = read_codex_fork_or_let_go(
-            task.record,
-            &service,
-            &connection,
-            &forked,
-            task.record.leaves_full_access(forked.settings.level),
-        )
-        .await?;
-        let routed = move_record_to_fork(
+        let (turn_ids, routed) = move_record_to_fork(
             task,
             dependencies,
+            &connection,
             forked,
-            profile_fallback,
             binding_id,
             &mut tool_servers,
         )
@@ -609,25 +585,34 @@ pub(super) async fn fork_onto_settings(
 async fn move_record_to_fork(
     task: &mut CodexSessionTask<'_>,
     dependencies: &CodexForkDependencies,
+    connection: &Arc<CodexAppServerConnection>,
     forked: CodexForkReply,
-    profile_fallback: Option<CodexProfileFallback>,
     binding_id: Option<RuntimeBindingId>,
     tool_servers: &mut Option<CodexDaemonToolServers>,
-) -> Result<CodexRoutedFrames, CodexError> {
+) -> Result<(Vec<String>, CodexRoutedFrames), CodexError> {
     let pre_fork_thread_id = task.record.thread_id.clone();
     let service = Arc::clone(&task.record.service);
+    let reservation = Reservation::new(
+        task.record,
+        connection,
+        &dependencies.hook_tools,
+        Opening::Fork(&forked.thread_id),
+    )?;
+    let (turn_ids, profile_fallback) = read_codex_fork(
+        task.record,
+        &service,
+        connection,
+        &forked,
+        task.record.leaves_full_access(forked.settings.level),
+    )
+    .await?;
     let is_rebound = binding_id != task.record.binding_id;
     let legs = if is_rebound && binding_id.is_some() {
-        match open_fork_legs(task.record.session_id, dependencies).await {
-            Ok(legs) => Some(legs),
-            Err(error) => {
-                let_go_codex_thread(&service, &forked.thread_id).await;
-                return Err(error);
-            }
-        }
+        Some(open_fork_legs(task.record.session_id, dependencies).await?)
     } else {
         None
     };
+    let _payer = service.hold_payer(&task.record.provider_account_id, connection)?;
     let runtime_metadata = task.context_readings.recovery_data(task.record);
     record_fork_in_binding(
         task.record,
@@ -639,7 +624,6 @@ async fn move_record_to_fork(
     )
     .await?;
     let record = &mut *task.record;
-    let session_id = record.session_id;
     let retired = std::mem::replace(&mut record.binding_id, binding_id);
     // An `Allow once` held on the retired binding's blocks can be pressed again.
     if let (Some(retired), Some(denials)) = (retired, dependencies.reviewer_denials.port())
@@ -648,7 +632,9 @@ async fn move_record_to_fork(
         denials.release_held_presses(&retired);
     }
     let forked_thread_id = forked.thread_id.clone();
-    let previous_settings = forked.install(record, profile_fallback);
+    let previous_settings = forked.install(record, connection, profile_fallback);
+    service.move_agent_root(&pre_fork_thread_id, &record.thread_id);
+    reservation.commit();
     record.daemon_tool_servers = tool_servers.take();
     if is_rebound {
         record.end_mcp_server_status_leg();
@@ -681,16 +667,13 @@ async fn move_record_to_fork(
     // The helpers of the conversation the session leaves go with it, those whose commands still
     // run excepted; a side question's copy is no helper and stays.
     let routing = &*task.routing;
-    let connection = service.connection().ok();
     dependencies
         .release
-        .release_session_threads(&service, &session_id, |thread_id| {
+        .release_session_threads(&service, &task.record.inbound, |thread_id| {
             if !routing.is_helper_thread(thread_id) {
                 return false;
             }
-            if let Some(connection) = &connection {
-                connection.withdraw_thread_requests(thread_id);
-            }
+            connection.withdraw_thread_requests(thread_id);
             true
         })
         .await;
@@ -709,18 +692,17 @@ async fn move_record_to_fork(
             &helper_thread_id,
         );
     }
-    service.register_thread(forked_thread_id, session_id);
     dependencies
         .release
         .let_go(
             &service,
             pre_fork_thread_id,
-            session_id,
+            &task.record.inbound,
             task.record.provider_account_id.clone(),
             previous_settings,
         )
         .await;
-    Ok(routed)
+    Ok((turn_ids, routed))
 }
 
 // The daemon's tool servers opened for a fork of the record's session, which replaces the
@@ -792,7 +774,7 @@ async fn record_fork_in_binding(
     };
     let mut left_thread_ids = record.left_thread_ids_awaiting_binding.clone();
     left_thread_ids.push(pre_fork_thread_id.to_owned());
-    let rebound = rebind(
+    rebind(
         dependencies.bindings.as_ref(),
         RuntimeBindingRebind {
             binding_id: binding_id.clone(),
@@ -804,11 +786,7 @@ async fn record_fork_in_binding(
             ),
         },
     )
-    .await;
-    if let Err(error) = rebound {
-        let_go_codex_thread(&record.service, forked_thread_id).await;
-        return Err(error);
-    }
+    .await?;
     record.left_thread_ids_awaiting_binding.clear();
     Ok(())
 }

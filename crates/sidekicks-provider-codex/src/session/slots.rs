@@ -107,19 +107,18 @@ pub(crate) async fn let_go_codex_session(
 ) {
     let session_id = record.session_id;
     deps.run_routes.forget_run_routes(session_id);
-    if let Ok(connection) = record.service.connection() {
+    if record
+        .service
+        .registered_on(&record.inbound, &record.thread_id)
+        && let Ok(connection) = record.service.connection()
+    {
         end_codex_running_commands(&connection, &record.thread_id, true).await;
     }
-    let_go_codex_thread(&record.service, &record.thread_id).await;
+    let_go_registered_thread(&record.service, &record.inbound, &record.thread_id).await;
     // A conversation the session moved off stays routed until the command it runs ends.
     deps.release
-        .release_session_threads(&record.service, &session_id, |thread_id| {
-            let owner = record
-                .thread_settings
-                .agent
-                .as_ref()
-                .map(|_| record.thread_id.as_str());
-            record.service.belongs_to(thread_id, owner)
+        .release_session_threads(&record.service, &record.inbound, |thread_id| {
+            !record.service.is_side_question_thread(thread_id)
         })
         .await;
     if let Some(agent) = record.thread_settings.agent.as_deref()
@@ -137,13 +136,20 @@ pub(crate) async fn let_go_codex_session(
     deps.provider_commands.discard_listing(session_id);
 }
 
-/// Forgets `thread_id` on `service` and unsubscribes from it while the service runs, as
-/// [`unsubscribe_codex_thread`] does.
-pub(crate) async fn let_go_codex_thread(service: &CodexService, thread_id: &str) {
-    service.release_thread(thread_id);
+/// Keep the queue's registration until its unsubscribe finishes. A later owner
+/// can then reuse the id without an outstanding unsubscribe from this queue.
+pub(crate) async fn let_go_registered_thread(
+    service: &CodexService,
+    sender: &CodexSessionInboundSender,
+    thread_id: &str,
+) {
+    if !service.registered_on(sender, thread_id) {
+        return;
+    }
     if let Ok(connection) = service.connection() {
         unsubscribe_codex_thread(&connection, thread_id).await;
     }
+    service.rollback_registration(sender, &[thread_id.to_owned()], false);
 }
 
 /// Unsubscribes `connection` from `thread_id` within a short bound, so a wedged service cannot hold
@@ -298,7 +304,7 @@ impl CodexSessionSlots {
     /// back: it reads as being established until every recovery owing it settled.
     pub(crate) fn owe_resume(&self, session_id: SessionId, generation: CodexRecoveryGeneration) {
         if let Some(slot) = self.lock().get_mut(&session_id)
-            && slot.live.is_some()
+            && (slot.live.is_some() || slot.holder() == Some(CodexSessionSlotState::Establishing))
         {
             slot.owed_resumes.insert(generation);
         }

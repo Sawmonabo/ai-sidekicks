@@ -7,17 +7,22 @@ use std::sync::{Arc, Mutex, Weak};
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::app_server_protocol::{TURN_COMPLETED_METHOD, TURN_STARTED_METHOD};
+use crate::run::turn_interrupt::interrupt_codex_turn;
+use crate::service::home::{CodexHomeKind, CodexServiceKind};
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::routing::CodexServiceRouting;
+use crate::service::supervisor::runner::SERVICE_STOP_GRACE;
+use crate::session::errors::CodexError;
 use crate::session::history::CodexListedTurn;
 use crate::session::owed_turn_ends::is_codex_turn_in_progress;
 use crate::session::thread_turns::TurnFrame;
-use crate::transport::connection::read_codex_object;
+use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
 
 /// The identity Codex sends on both sides of a model request attempt.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq)]
@@ -42,26 +47,46 @@ enum SamplingKind {
 struct ParkedRequest<'a> {
     service: &'a CodexService,
     attempt: CodexRequestAttempt,
+    owner: Arc<()>,
+}
+
+#[derive(Default)]
+struct Admission {
+    owner: Arc<()>,
+    waiting: usize,
+    active: bool,
 }
 
 impl Drop for ParkedRequest<'_> {
     fn drop(&mut self) {
         let turns = &mut self.service.lock_routing().running_turns;
-        if turns.attempts.get(&self.attempt) == Some(&false) {
-            turns.attempts.remove(&self.attempt);
+        if let Some(admission) = turns.attempts.get_mut(&self.attempt)
+            && Arc::ptr_eq(&admission.owner, &self.owner)
+        {
+            admission.waiting -= 1;
+            if !admission.active && admission.waiting == 0 {
+                turns.attempts.remove(&self.attempt);
+            }
         }
     }
+}
+
+// The reservation that started this adoption and every turn seen since it
+// began. A late background hook must not hide a parked foreground request.
+struct AdoptingThread {
+    owner: Arc<()>,
+    observed: HashSet<String>,
 }
 
 /// The requests that may still use the current sign-in, kept under the routing lock.
 #[derive(Default)]
 pub(super) struct CodexRunningTurns {
     // A loaded conversation may have sent a request before the daemon reconnected.
-    adopting: HashSet<String>,
+    adopting: HashMap<String, AdoptingThread>,
     // A routed turn that has yet to reach a hook can already be running on adoption.
     unobserved: HashMap<String, String>,
     // A parked pre-hook can arrive before turn/started. Only admitted attempts delay login.
-    attempts: HashMap<CodexRequestAttempt, bool>,
+    attempts: HashMap<CodexRequestAttempt, Admission>,
     leased: usize,
     is_running: watch::Sender<bool>,
 }
@@ -71,9 +96,20 @@ pub(super) struct CodexRunningTurns {
 pub(crate) struct CodexRequestAdoption<'a> {
     service: &'a CodexService,
     threads: &'a [String],
+    owner: Arc<()>,
 }
 
 impl CodexRequestAdoption<'_> {
+    /// A socket loss can hide a turn's completion. Reconcile only that turn, leaving
+    /// later retries, background compaction and any surviving pre-hook intact.
+    pub(crate) fn reconcile(&self, thread: &str, turn: &CodexListedTurn) {
+        let turns = &mut self.service.lock_routing().running_turns;
+        if !is_codex_turn_in_progress(&turn.turn) {
+            turns.completed(thread, &turn.id);
+            turns.publish();
+        }
+    }
+
     /// Counts a running turn until the first request boundary, excluding a wait for a
     /// person or another agent.
     pub(crate) fn resumed(&self, thread_id: &str, newest: Option<&CodexListedTurn>, is_held: bool) {
@@ -82,7 +118,10 @@ impl CodexRequestAdoption<'_> {
             && is_codex_turn_in_progress(&turn.turn)
         {
             let turns = &mut self.service.lock_routing().running_turns;
-            if turns.adopting.remove(thread_id) {
+            if let Some(observation) = turns.adopting.get(thread_id)
+                && Arc::ptr_eq(&observation.owner, &self.owner)
+                && !observation.observed.contains(&turn.id)
+            {
                 turns
                     .unobserved
                     .insert(thread_id.to_owned(), turn.id.clone());
@@ -95,13 +134,19 @@ impl Drop for CodexRequestAdoption<'_> {
     fn drop(&mut self) {
         let turns = &mut self.service.lock_routing().running_turns;
         for thread in self.threads {
-            turns.adopting.remove(thread);
+            if turns
+                .adopting
+                .get(thread)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.owner, &self.owner))
+            {
+                turns.adopting.remove(thread);
+            }
         }
         turns.publish();
     }
 }
 
-/// A copy's turn counted among its service's running turns until dropped.
+/// A request that keeps its service's account unchanged until its reply is applied.
 pub(crate) struct CodexTurnLease {
     routing: Weak<Mutex<CodexServiceRouting>>,
 }
@@ -134,19 +179,15 @@ impl CodexRunningTurns {
                 self.unobserved.insert(thread_id, turn_id);
             }
         } else {
-            self.mark_observed(&thread_id, &turn_id);
-            // Background compaction belongs to the session and can outlive its turn.
-            self.attempts.retain(|attempt, _| {
-                attempt.kind == SamplingKind::BackgroundCompaction
-                    || attempt.thread_id != thread_id
-                    || attempt.turn_id != turn_id
-            });
+            self.completed(&thread_id, &turn_id);
         }
         self.publish();
     }
 
     fn mark_observed(&mut self, thread_id: &str, turn_id: &str) {
-        self.adopting.remove(thread_id);
+        if let Some(observed) = self.adopting.get_mut(thread_id) {
+            observed.observed.insert(turn_id.to_owned());
+        }
         if self
             .unobserved
             .get(thread_id)
@@ -156,7 +197,17 @@ impl CodexRunningTurns {
         }
     }
 
-    /// Releases a conversation on unload and all routed conversations on disconnect.
+    fn completed(&mut self, thread_id: &str, turn_id: &str) {
+        self.mark_observed(thread_id, turn_id);
+        // Background compaction belongs to the session and can outlive its turn.
+        self.attempts.retain(|attempt, _| {
+            attempt.kind == SamplingKind::BackgroundCompaction
+                || attempt.thread_id != thread_id
+                || attempt.turn_id != turn_id
+        });
+    }
+
+    /// Releases a conversation on unload and all routed conversations on process exit.
     pub(super) fn end(&mut self, thread_id: Option<&str>) {
         if let Some(thread_id) = thread_id {
             self.adopting.remove(thread_id);
@@ -175,7 +226,7 @@ impl CodexRunningTurns {
         let is_running = self.leased > 0
             || !self.adopting.is_empty()
             || !self.unobserved.is_empty()
-            || self.attempts.values().any(|active| *active);
+            || self.attempts.values().any(|admission| admission.active);
         self.is_running.send_if_modified(|was_running| {
             let is_changed = *was_running != is_running;
             *was_running = is_running;
@@ -191,12 +242,40 @@ impl CodexService {
         threads: &'a [String],
     ) -> CodexRequestAdoption<'a> {
         let turns = &mut self.lock_routing().running_turns;
-        turns.adopting.extend(threads.iter().cloned());
+        let owner = Arc::new(());
+        for thread in threads {
+            turns
+                .adopting
+                .entry(thread.clone())
+                .or_insert_with(|| AdoptingThread {
+                    owner: Arc::clone(&owner),
+                    observed: HashSet::new(),
+                });
+        }
         turns.publish();
         CodexRequestAdoption {
             service: self,
             threads,
+            owner,
         }
+    }
+
+    /// Keep this account through a request on this connection and its reply.
+    /// Register before checking so no login can overtake a blocked write.
+    /// Fails if either the connection or its confirmed payer has changed.
+    pub(crate) fn hold_payer(
+        &self,
+        account: &ProviderAccountId,
+        connection: &CodexAppServerConnection,
+    ) -> Result<CodexTurnLease, CodexError> {
+        let lease = self.lease_turn();
+        if !self.serves_account_on(account, connection) {
+            return Err(CodexError::Transport {
+                detail: "The Codex account or connection changed.".to_owned(),
+                cause: None,
+            });
+        }
+        Ok(lease)
     }
 
     /// Counts a copy's turn among the service's running turns until the lease is dropped.
@@ -219,40 +298,94 @@ impl CodexService {
         if token.is_cancelled() {
             return false;
         }
-        let mut held = {
-            // Check the hold under the same lock the login takes to count outstanding answers.
-            let turns = &mut self.lock_routing().running_turns;
-            turns.mark_observed(&attempt.thread_id, &attempt.turn_id);
-            let Some(held) = self.dependencies.switching.held_switch_on(self) else {
-                turns.attempts.insert(attempt, true);
-                turns.publish();
-                return true;
-            };
-            turns.attempts.entry(attempt.clone()).or_insert(false);
-            turns.publish();
-            held
-        };
-        let parked = ParkedRequest {
+        let launch = self.current_launch();
+        let mut parked = ParkedRequest {
             service: self,
             attempt,
+            owner: Arc::new(()),
         };
+        let attempt = &parked.attempt;
+        let switching = &self.dependencies.switching;
+        let mut first = true;
         loop {
-            tokio::select! {
-                () = token.cancelled() => return false,
-                _ = held.wait_for(|held| !*held) => {}
-            }
-            let turns = &mut self.lock_routing().running_turns;
-            let Some(active) = turns.attempts.get_mut(&parked.attempt) else {
-                // The turn ended, the thread unloaded or the connection closed while waiting.
+            // Count the attempt and check admission under the same lock a hand
+            // uses to count outstanding answers. Never wait with that lock held.
+            let held = {
+                let turns = &mut self.lock_routing().running_turns;
+                if first {
+                    turns.mark_observed(&attempt.thread_id, &attempt.turn_id);
+                    let admission = turns.attempts.entry(attempt.clone()).or_default();
+                    admission.waiting += 1;
+                    parked.owner = Arc::clone(&admission.owner);
+                    turns.publish();
+                    first = false;
+                }
+                let Some(admission) = turns.attempts.get_mut(attempt) else {
+                    return false;
+                };
+                if !Arc::ptr_eq(&admission.owner, &parked.owner) || token.is_cancelled() {
+                    return false;
+                }
+                if admission.active {
+                    return true;
+                }
+                let held = switching.held_login();
+                if held.is_none() && switching.check_sign_in(self).is_ok() {
+                    admission.active = true;
+                    turns.publish();
+                    return true;
+                }
+                held
+            };
+            let Some(mut held) = held else {
+                if let Some(launch) = launch {
+                    self.interrupt_unconfirmed_request(launch, attempt).await;
+                }
                 return false;
             };
-            if let Some(next) = self.dependencies.switching.held_switch_on(self) {
-                held = next;
-            } else {
-                *active = true;
-                turns.publish();
-                return true;
+            tokio::select! {
+                biased;
+                () = token.cancelled() => return false,
+                _ = held.wait_for(|count| *count == 0) => {}
             }
+        }
+    }
+
+    // Codex sends a model request even after a failed pre-hook. First interrupt the
+    // named turn. Background compaction can outlive that turn. If the interruption
+    // cannot cover the attempt, stop only this daemon-owned account launch.
+    async fn interrupt_unconfirmed_request(&self, launch: u64, attempt: &CodexRequestAttempt) {
+        if self.current_launch() != Some(launch)
+            || self.kind() != CodexServiceKind::Account
+            || !(self.uses_handed_login()
+                || matches!(self.home().kind, CodexHomeKind::ApiKeyAccount(_)))
+        {
+            return;
+        }
+        if attempt.kind == SamplingKind::Foreground
+            && let Ok(connection) = self.connection()
+            && self.current_launch() == Some(launch)
+            && let Ok(Ok(_)) = tokio::time::timeout(
+                SERVICE_STOP_GRACE,
+                interrupt_codex_turn(&connection, &attempt.thread_id, &attempt.turn_id),
+            )
+            .await
+        {
+            return;
+        }
+        let still_waiting = self
+            .lock_routing()
+            .running_turns
+            .attempts
+            .contains_key(attempt);
+        if still_waiting
+            && self.dependencies.switching.check_sign_in(self).is_err()
+            && let Err(error) = self.stop_launch(launch).await
+        {
+            tracing::error!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "Codex could not be stopped after losing its confirmed account"
+            );
         }
     }
 
@@ -264,9 +397,11 @@ impl CodexService {
         turns.publish();
     }
 
-    /// Whether changing sign-in could interrupt a model request on this service.
-    pub(crate) fn has_model_request(&self) -> bool {
-        *self.lock_routing().running_turns.is_running.borrow()
+    /// Start a change only while idle, under the same routing lock used by new leases.
+    pub(in crate::service) fn when_idle<T>(&self, begin: impl FnOnce() -> T) -> Option<T> {
+        let routing = self.lock_routing();
+        let busy = *routing.running_turns.is_running.borrow();
+        (!busy).then(begin)
     }
 
     /// Waits until the current account has no more answers in flight.

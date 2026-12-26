@@ -9,7 +9,6 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use secrecy::SecretString;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -31,8 +30,8 @@ use crate::hooks::registration::compose_claude_initialize_request;
 use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{
-    CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeCodeProcess, ClaudeProcessEnd, ClaudeProcessLaunch,
-    ClaudeProcessListener, ClaudeProcessOutput, ClaudeStreamFrame,
+    CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeCodeProcess, ClaudeLaunchToken, ClaudeProcessEnd,
+    ClaudeProcessLaunch, ClaudeProcessListener, ClaudeProcessOutput, ClaudeStreamFrame,
 };
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::channel::ClaudeProcessChannel;
@@ -277,8 +276,8 @@ impl ClaudeProcessLauncher {
 
 impl ClaudeShortProcess {
     /// Starts `executable` with `arguments` in `working_folder`, under `provider_account_id`'s
-    /// account where given. The supplied token takes precedence over the account's sealed one.
-    /// Only control replies are read. The person's hooks are off.
+    /// account where given. A probe keeps its original folders and uses a supplied token before
+    /// the account's sealed one. Only control replies are read. The person's hooks are off.
     /// Fails as the launcher's start does.
     pub(crate) async fn start(
         launcher: &ClaudeProcessLauncher,
@@ -286,7 +285,7 @@ impl ClaudeShortProcess {
         arguments: Vec<String>,
         working_folder: PathBuf,
         provider_account_id: Option<ProviderAccountId>,
-        token: Option<SecretString>,
+        token: Option<ClaudeLaunchToken>,
         pack: Option<&sidekicks_provider::driver::session_pack::SkillPack>,
     ) -> Result<Self, ClaudeLaunchError> {
         let launch = Self::compose_launch(
@@ -300,13 +299,14 @@ impl ClaudeShortProcess {
         Self::open(launcher, launch, ClaudeProcessOutput::ControlReplies).await
     }
 
-    /// Prepare a short process in default mode before choosing how to read its output.
+    /// Prepare a short process in default mode, including its probe folders and any
+    /// supplied token, before choosing how to read its output.
     pub(crate) fn compose_launch(
         executable: &ResolvedProviderExecutable,
         mut arguments: Vec<String>,
         working_folder: PathBuf,
         provider_account_id: Option<ProviderAccountId>,
-        token: Option<SecretString>,
+        token: Option<ClaudeLaunchToken>,
         pack: Option<&sidekicks_provider::driver::session_pack::SkillPack>,
     ) -> ClaudeProcessLaunch {
         let mut settings = ClaudeSpawnSettings::short_process();
@@ -339,6 +339,7 @@ impl ClaudeShortProcess {
         mut arguments: Vec<String>,
         working_folder: PathBuf,
         provider_session_id: String,
+        token: ClaudeLaunchToken,
     ) -> Result<Self, ClaudeLaunchError> {
         arguments.extend(["--resume".to_owned(), provider_session_id.clone()]);
         let launch = ClaudeProcessLaunch {
@@ -351,7 +352,7 @@ impl ClaudeShortProcess {
             working_folder,
             provider_session_id,
             account: ClaudeProcessAccount::new(None),
-            token: None,
+            token: Some(token),
             telemetry_target: None,
         };
         Self::launch(launcher, launch).await
@@ -380,7 +381,7 @@ impl ClaudeShortProcess {
     }
 
     /// Start the prepared launch with the output its caller consumes. Propagate launch failures.
-    pub(crate) async fn open(
+    pub(super) async fn open(
         launcher: &ClaudeProcessLauncher,
         launch: ClaudeProcessLaunch,
         output: ClaudeProcessOutput,
@@ -402,7 +403,7 @@ impl ClaudeShortProcess {
         working_folder: Option<PathBuf>,
         model: Option<&str>,
         provider_account_id: Option<ProviderAccountId>,
-        token: Option<SecretString>,
+        token: Option<ClaudeLaunchToken>,
     ) -> Result<Self, ClaudeLaunchError> {
         let working_folder = match working_folder {
             Some(folder) => folder,
@@ -585,7 +586,7 @@ pub(crate) async fn probe_claude_sign_in(
     launcher: &ClaudeProcessLauncher,
     executable: &ResolvedProviderExecutable,
     provider_account_id: Option<ProviderAccountId>,
-    token: Option<SecretString>,
+    token: ClaudeLaunchToken,
 ) -> Result<ClaudeSignInSources, ClaudeLaunchError> {
     let short = ClaudeShortProcess::start_control_only(
         launcher,
@@ -593,7 +594,7 @@ pub(crate) async fn probe_claude_sign_in(
         None,
         None,
         provider_account_id,
-        token,
+        Some(token),
     )
     .await?;
     let reply = short.initialize().await;

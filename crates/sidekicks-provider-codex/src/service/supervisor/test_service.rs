@@ -474,12 +474,14 @@ pub(crate) fn start_scripted_terminal_service() -> ScriptedCodexService {
     )
 }
 
-/// Starts a service on the person's own folder that is not the daemon's, which it only joins, its
-/// connection scripted by the test. Must be called within a runtime.
+/// Joins a service on the named account or, without an account, the person's terminal folder.
+/// The test scripts its connection. Must be called within a runtime.
 #[cfg(test)]
-pub(crate) fn start_scripted_joined_service() -> ScriptedCodexService {
+pub(crate) fn start_scripted_joined_service(
+    account: Option<ProviderAccountId>,
+) -> ScriptedCodexService {
     start_scripted_codex_service_on(
-        CodexHomeKind::PersonalFolder,
+        account.map_or(CodexHomeKind::PersonalFolder, CodexHomeKind::Account),
         CodexServiceKind::Joined,
         Arc::new(UnstartedProgram::default()),
         Arc::new(UnheardEvents),
@@ -569,14 +571,25 @@ fn start_scripted_codex_service_in(
             home_socket: socket,
         },
         kind,
-        Arc::clone(&dependencies),
+        dependencies,
     );
     ScriptedCodexService {
+        dependencies: Arc::clone(&service.dependencies),
         service,
         script,
-        dependencies,
         _folder: folder,
     }
+}
+
+/// Binds the account the fixture selected before its first connection.
+#[cfg(test)]
+pub(crate) fn bind_test_account(service: &CodexService) {
+    let home = &service.home().codex_home;
+    let folders = sidekicks_provider::driver::ProviderAccountFolders::existing(home, home)
+        .expect("the test account's home is identified");
+    service
+        .bind_account_folders(&folders, None)
+        .expect("the test account is bound");
 }
 
 /// A service of `kind` on `home` and `socket`, published as up on a connection the test scripts,
@@ -589,6 +602,11 @@ pub(crate) fn script_codex_service(
     dependencies: Arc<CodexServiceDependencies>,
 ) -> (Arc<CodexService>, ScriptedService) {
     let service = CodexService::new(home, socket, kind, dependencies, Vec::new());
+    if service.home().provider_account_id().is_some() {
+        let home = &service.home().codex_home;
+        std::fs::create_dir_all(home).expect("the scripted service owns its account home");
+        bind_test_account(&service);
+    }
     let hooks = listed_daemon_hook_rows().collect::<Vec<_>>();
     service.hook_identities.seed(
         &serde_json::from_value(serde_json::json!({"data": [{"hooks": hooks}]}))
@@ -758,6 +776,8 @@ pub(crate) async fn keep_former_service(
     let kept = start_lasting_codex_service(
         &service.dependencies().spawner,
         CodexProcessLaunch {
+            check: None,
+            cancel: None,
             distribution: None,
             program: script.path().to_owned(),
             arguments: vec![

@@ -14,6 +14,7 @@ use sidekicks_provider::port::session_message_reading_publisher::{
 };
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use self::exchanges::{CodexTerminalTurnEnd, deliver_to_terminal_session, reread_turn_end};
@@ -25,6 +26,7 @@ use crate::service::registry::personal_folder::stored_turns::{
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::away::{CodexAvailabilityWatch, CodexServiceRest};
 use crate::session::errors::CodexError;
+use crate::transport::connection::CodexAppServerConnection;
 
 pub(crate) mod conversations;
 pub(super) mod exchanges;
@@ -55,6 +57,9 @@ pub(crate) enum CodexTerminalExchangeError {
     #[error(transparent)]
     Codex(#[from] CodexError),
 }
+
+// The original dial and the permission to send on its behalf.
+type TerminalDispatch = (Arc<CodexAppServerConnection>, CancellationToken);
 
 /// Where the readings of one message to a terminal session go.
 type TerminalReadings = Arc<PortRegistration<Arc<dyn SessionMessageReadingPublisher>>>;
@@ -142,47 +147,69 @@ impl CodexServiceRegistry {
         let Some(service) = self.terminal_service_for_thread(thread_id).await? else {
             return Ok(given_up(thread_id));
         };
+        let Some(reach) = service.terminal_reach() else {
+            return Ok(given_up(thread_id));
+        };
         let away = service.away_for();
         let window_left = TERMINAL_RECONNECT_WINDOW.saturating_sub(away.unwrap_or_default());
         if window_left.is_zero() {
             return Ok(given_up(thread_id));
         }
         let message_id = message.message_id.to_string();
-        if away.is_some() {
+        let dispatch = if away.is_some() {
             publish_terminal_reading(
                 readings,
                 SessionMessageReading::Held {
                     message_id: message_id.clone(),
                 },
             );
-        } else if let Err(error) = require_terminal_session(&service, thread_id).await {
-            return match error {
-                CodexTerminalExchangeError::GivenUp { .. } => Ok(given_up(thread_id)),
-                CodexTerminalExchangeError::Codex(error) => Err(error.into()),
-            };
-        }
+            None
+        } else {
+            let dispatch = service.terminal_dispatch()?;
+            if let Err(error) = require_terminal_session(&service, thread_id).await {
+                return match error {
+                    CodexTerminalExchangeError::GivenUp { .. } => Ok(given_up(thread_id)),
+                    CodexTerminalExchangeError::Codex(error) => Err(error.into()),
+                };
+            }
+            Some(dispatch)
+        };
         let readings = Arc::clone(readings);
         let thread_id = thread_id.to_owned();
         let later_tasks = tasks.clone();
         let registry = Arc::clone(self);
         tasks.spawn(async move {
-            let is_back = away.is_none()
-                || tokio::time::timeout(window_left, service.when_up())
-                    .await
-                    .is_ok();
-            let sent = if is_back {
+            let sent = async {
+                let dispatch = match dispatch {
+                    Some(original) => original,
+                    None => {
+                        tokio::select! {
+                            biased;
+                            () = reach.cancelled() => return Ok(given_up(&thread_id)),
+                            result = tokio::time::timeout(window_left, service.when_up()) => {
+                                if result.is_err() {
+                                    return Ok(given_up(&thread_id));
+                                }
+                            }
+                        }
+                        service.terminal_dispatch()?
+                    }
+                };
+                if reach.is_cancelled() {
+                    return Ok(given_up(&thread_id));
+                }
                 deliver_and_publish(
                     &registry,
                     &service,
+                    dispatch,
                     &thread_id,
                     &message,
                     &readings,
                     &later_tasks,
                 )
                 .await
-            } else {
-                Ok(given_up(&thread_id))
-            };
+            }
+            .await;
             let reading = match sent {
                 Ok(SessionMessageSent::Sent | SessionMessageSent::Queued) => return,
                 Ok(SessionMessageSent::Refused { words }) => SessionMessageReading::Refused {
@@ -222,12 +249,13 @@ fn given_up(thread_id: &str) -> SessionMessageSent {
 async fn deliver_and_publish(
     registry: &Arc<CodexServiceRegistry>,
     service: &Arc<CodexService>,
+    dispatch: TerminalDispatch,
     thread_id: &str,
     message: &SessionMessageDelivery,
     readings: &TerminalReadings,
     tasks: &TaskTracker,
 ) -> Result<SessionMessageSent, DriverError> {
-    let delivered = match deliver_to_terminal_session(service, thread_id, message).await {
+    let delivered = match deliver_to_terminal_session(service, dispatch, thread_id, message).await {
         Ok(delivered) => delivered,
         Err(refusal @ CodexTerminalExchangeError::GivenUp { .. }) => {
             return Ok(SessionMessageSent::Refused {

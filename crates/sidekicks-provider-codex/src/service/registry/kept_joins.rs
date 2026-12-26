@@ -56,7 +56,7 @@ impl CodexServiceRegistry {
         if !retire_ended_kept_services(&self.dependencies.data_folder, &home.codex_home).await? {
             return Ok(());
         }
-        let service = self.service_on_home(home, None)?;
+        let service = self.service_on_home(home, None, None)?;
         let _retirement = service.retire_terminal();
         Ok(service
             .ensure_started(self.dependencies.startup_timeout)
@@ -66,18 +66,23 @@ impl CodexServiceRegistry {
     // Starts the service of `home` where its records keep one to join, after retiring each whose
     // service ended. Fails as the home's resolve, the records' settle or the join fails.
     async fn join_kept_service(&self, home: KeptServiceHome<'_>) -> Result<(), DriverError> {
-        let codex_home = match &home {
-            KeptServiceHome::Switching(codex_home) => codex_home.clone(),
-            KeptServiceHome::Account(account) => {
-                self.homes.codex_home_for(account).await?.codex_home
-            }
-        };
-        if !retire_ended_kept_services(&self.dependencies.data_folder, &codex_home).await? {
-            return Ok(());
-        }
+        let data = &self.dependencies.data_folder;
         let service = match home {
-            KeptServiceHome::Switching(_) => self.switching_service(None).await?,
-            KeptServiceHome::Account(account) => self.service_for(account).await?,
+            KeptServiceHome::Switching(path) => {
+                if !retire_ended_kept_services(data, &path).await? {
+                    return Ok(());
+                }
+                self.switching_service(None).await?
+            }
+            KeptServiceHome::Account(account) => {
+                let lookup = self.lock().begin_lookup(account)?;
+                let (home, folders) = self.resolve_home(account, None).await?;
+                if !retire_ended_kept_services(data, &home.codex_home).await? {
+                    return Ok(());
+                }
+                // The record inspection must authorize only the home it actually inspected.
+                self.service_on_home(home, Some(lookup), Some(&folders))?
+            }
         };
         Ok(service
             .ensure_started(service.dependencies().startup_timeout)

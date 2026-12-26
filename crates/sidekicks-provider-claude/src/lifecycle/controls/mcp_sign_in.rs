@@ -3,6 +3,7 @@
 //! the client its owner issued, and the removal of the folders a stopped daemon's sign-ins left.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use secrecy::SecretString;
 use serde_json::{Map, Value};
@@ -15,7 +16,6 @@ use sidekicks_provider::driver::contract::sign_in::{
 
 use crate::DESCRIPTOR;
 use crate::lifecycle::ClaudeDriver;
-use crate::mcp::config::ClaudePersonConfigFiles;
 use crate::mcp::organization::read_managed_mcp_servers;
 use crate::mcp::sign_in::address::read_claude_server_addresses;
 use crate::mcp::sign_in::owner_client_secret::read_claude_owner_client_secret;
@@ -37,7 +37,7 @@ impl ClaudeDriver {
         let project_rows = std::mem::take(&mut request.project_rows);
         sign_in_with_claude_client(
             &*self.starts,
-            self.sign_in_sources().await,
+            self.sign_in_sources().await?,
             |folder| self.sign_in_environment(folder, &every_project_rows, &project_rows),
             request,
         )
@@ -54,7 +54,16 @@ impl ClaudeDriver {
         &self,
         requests: Vec<McpServerAddressRead>,
     ) -> Vec<Result<McpServerAddressReading, DriverError>> {
-        let sources = self.sign_in_sources().await;
+        let sources = match self.sign_in_sources().await {
+            Ok(sources) => sources,
+            Err(error) => {
+                let failure = Arc::new(error);
+                return requests
+                    .into_iter()
+                    .map(|_| Err(DriverError::shared(&failure)))
+                    .collect();
+            }
+        };
         read_claude_server_addresses(&sources, requests, |request| {
             self.sources
                 .environment_without_home(&request.every_project_rows, &request.project_rows)
@@ -74,7 +83,7 @@ impl ClaudeDriver {
             .sources
             .environment_without_home(&request.every_project_rows, &request.project_rows)?;
         read_claude_owner_client_secret(
-            &self.sign_in_sources().await,
+            &self.sign_in_sources().await?,
             &self.credentials,
             &self.sources.spawner,
             &request,
@@ -96,7 +105,7 @@ impl ClaudeDriver {
         let environment = self
             .sources
             .environment_without_home(&request.every_project_rows, &request.project_rows)?;
-        let sources = self.sign_in_sources().await;
+        let sources = self.sign_in_sources().await?;
         let address = read_claude_server_addresses(&sources, vec![request.clone()], |_request| {
             Ok(environment.clone())
         })
@@ -133,13 +142,13 @@ impl ClaudeDriver {
 
     // Where an MCP sign-in reads its server's entry and saved sign-in, the administrator's MCP file
     // and settings files read from the system's managed settings folder.
-    async fn sign_in_sources(&self) -> ClaudeMcpSignInSources<'_> {
+    async fn sign_in_sources(&self) -> Result<ClaudeMcpSignInSources<'_>, DriverError> {
         let folder = DESCRIPTOR.managed_settings_folder();
         let managed_mcp_servers = read_managed_mcp_servers(folder.as_deref()).await;
-        ClaudeMcpSignInSources {
+        Ok(ClaudeMcpSignInSources {
             administrator_settings_folder: folder,
-            ..self.sign_in_sources_for(managed_mcp_servers).await
-        }
+            ..self.sign_in_sources_for(managed_mcp_servers).await?
+        })
     }
 
     /// Where an MCP sign-in reads its server's entry and saved sign-in: the person's files as the
@@ -149,20 +158,17 @@ impl ClaudeDriver {
     pub(crate) async fn sign_in_sources_for(
         &self,
         managed_mcp_servers: Option<Map<String, Value>>,
-    ) -> ClaudeMcpSignInSources<'_> {
-        ClaudeMcpSignInSources {
-            person: ClaudePersonConfigFiles::resolve(
-                &self.sources.base_environment.snapshot(),
-                &self.sources.home_folder,
-            )
-            .await,
-            plugin_home: self.sources.plugin_folder(),
+    ) -> Result<ClaudeMcpSignInSources<'_>, DriverError> {
+        let (person, plugin_home) = self.mcp_config_in(None).await?;
+        Ok(ClaudeMcpSignInSources {
+            person,
+            plugin_home,
             managed_mcp_servers,
             administrator_settings_folder: None,
             data_folder: &self.sources.data_folder,
             account_servers: &self.account_servers,
             credentials: &self.credentials,
-        }
+        })
     }
 
     /// The environment of an MCP sign-in's process on its own `folder`, with the environment rows

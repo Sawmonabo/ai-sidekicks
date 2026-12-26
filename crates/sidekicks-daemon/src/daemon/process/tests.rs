@@ -325,7 +325,7 @@ async fn an_erase_over_a_started_daemon_closes_it_and_the_stop_after_fails_nothi
         sign_out_accounts: Arc::new(|| {
             async {
                 Ok(HomesSignOut {
-                    left_signed_in: Vec::new(),
+                    failures: Vec::new(),
                     has_unnamed_home: false,
                 })
             }

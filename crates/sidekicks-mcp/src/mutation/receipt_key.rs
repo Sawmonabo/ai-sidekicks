@@ -1,8 +1,8 @@
-//! The daemon's receipt key: 32 bytes in the credential store that every receipt digest is keyed
-//! with, read, made and settled under one lock and held for the run after its first good read.
+//! The daemon's receipt key protects request and declaration digests. Those 32 bytes are
+//! read or made under one lock and held for the run after the first good read.
 //! A pin beside the receipts, the keyed hash of a fixed label under the key, tells the key from
 //! another. A key gone while its pin stands, or not matching it, is lost: a new one is made, and
-//! every unfinished receipt, whose digests no key the daemon holds can match again, is answered
+//! every unfinished receipt, whose request digest can no longer be matched, is answered
 //! with that failure. A keychain that cannot be read changes nothing and is asked again next time.
 
 use std::borrow::Cow;
@@ -387,6 +387,7 @@ mod tests {
                     operation: METHOD.to_owned(),
                     binding: project_binding(),
                     request_digest,
+                    selection_digest: Some(request_digest),
                     before_digest: Some(request_digest),
                     after_digest: Some(request_digest),
                     wanted_enabled: None,
@@ -403,7 +404,7 @@ mod tests {
             self.database
                 .reader()
                 .query_row(
-                    "SELECT count(request_digest) + count(before_digest) + count(after_digest),
+                    "SELECT count(request_digest) + count(selection_digest) + count(before_digest) + count(after_digest),
                        status
                      FROM mcp_mutation_receipts WHERE client_idempotency_key = ?1",
                     [idempotency_key.as_str()],

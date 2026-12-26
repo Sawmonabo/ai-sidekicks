@@ -85,6 +85,8 @@ async fn a_former_service_its_record_no_longer_pins_leaves_no_tree_running() {
         return;
     };
     let launch = CodexProcessLaunch {
+        check: None,
+        cancel: None,
         distribution: None,
         program: std::env::current_exe().expect("the test program names itself"),
         arguments: stand_in_arguments(ROOT_STAND_IN),
@@ -182,7 +184,7 @@ async fn every_launch_carries_the_person_s_privacy_choices_last() {
                 codex_home: folder.path().join("capability-read"),
                 kind: CodexHomeKind::CapabilityRead,
             },
-            CodexServiceKind::Account,
+            CodexServiceKind::Transient,
         ),
         (
             CodexServiceHome {

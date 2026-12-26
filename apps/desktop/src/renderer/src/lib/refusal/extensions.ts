@@ -21,7 +21,10 @@ import {
   WORKFLOW_RUN_HANDLE_UNDECLARED_CODE,
   WORKFLOW_CODE_PACKAGES_NOT_LOCKED_CODE,
 } from "@ai-sidekicks/contracts/workflow/run/control";
-import { PROVIDER_ACCOUNT_IN_USE_CODE } from "@ai-sidekicks/contracts/provider/account/methods";
+import {
+  PROVIDER_ACCOUNT_IN_USE_CODE,
+  type ProviderSignOutOutcome,
+} from "@ai-sidekicks/contracts/provider/account/methods";
 import { PROJECT_BRANCH_PATTERN_REFUSED_CODE } from "@ai-sidekicks/contracts/machine/settings";
 import { PROJECT_CLONE_REFUSED_CODE } from "@ai-sidekicks/contracts/repo/clone";
 import { readGuardedProperty } from "../wire/errors.js";
@@ -72,6 +75,8 @@ export interface RefusalFolder {
 
 /** Every member a producer may carry on a refusal beyond the core three; each is optional. */
 export interface RefusalExtensions {
+  /** The outcome of this sign-out when the provider or keychain reported a failure. */
+  readonly signOutOutcome?: ProviderSignOutOutcome;
   /** Holders of an account the registry cannot remove yet. */
   readonly accountHolders?:
     | { readonly heldBy: "sessions"; readonly sessionIds: readonly string[] }
@@ -132,6 +137,7 @@ export function wireDetailsExtension(code: string, source: unknown): RefusalExte
         : "cause";
   const rawCause = readGuardedProperty(source, causeKey);
   const cause = readCause(rawCause);
+  const signOutOutcome = readSignOutOutcome(source);
   const accountHolders = readAccountHolders(code, source);
   const clashingProjectId =
     code === PROJECT_BRANCH_PATTERN_REFUSED_CODE
@@ -174,6 +180,7 @@ export function wireDetailsExtension(code: string, source: unknown): RefusalExte
   return {
     ...(remedy === undefined ? {} : { remedy }),
     ...(cause === undefined ? {} : { cause }),
+    ...(signOutOutcome === undefined ? {} : { signOutOutcome }),
     ...(providerFailureDetail === undefined ? {} : { providerFailureDetail }),
     ...(reason === undefined ? {} : { reason }),
     ...(holder === undefined ? {} : { holder }),
@@ -241,6 +248,13 @@ function sideQuestionRefusal(cause: unknown): string | undefined {
   return sentence && explanation && sentence !== explanation
     ? `${sentence}\n${explanation}`
     : (sentence ?? explanation);
+}
+
+function readSignOutOutcome(source: unknown): ProviderSignOutOutcome | undefined {
+  const outcome = readGuardedProperty(source, "signOutOutcome");
+  return outcome === "confirmed" || outcome === "uncertain" || outcome === "unchanged"
+    ? outcome
+    : undefined;
 }
 
 function readAccountHolders(code: unknown, source: unknown): RefusalExtensions["accountHolders"] {
@@ -406,6 +420,7 @@ const REFUSAL_EXTENSION_READERS: {
     code: unknown,
   ) => Required<RefusalExtensions>[Member] | undefined;
 } = {
+  signOutOutcome: readSignOutOutcome,
   accountHolders: (candidate, code) =>
     readAccountHolders(code, readGuardedProperty(candidate, "accountHolders")),
   clashingProjectId: (candidate, code) =>

@@ -17,7 +17,7 @@ use crate::driver::agent_tools::{
     AgentToolInstructions, AgentToolLoading, AgentToolLongCall, AgentToolWait,
 };
 use crate::driver::contract::ProviderDriver;
-use crate::driver::contract::account::HelperModeAccountLegs;
+use crate::driver::contract::account::{HelperModeAccountLegs, ProviderSignOutProgress};
 use crate::driver::contract::error::DriverError;
 use crate::driver::install_table::{
     InstallKindUpdate, LatestVersionAddress, LatestVersionMarker, ProviderCommand,
@@ -315,11 +315,16 @@ impl HelperModeAccountLegs for StandInHelperModeLegs {
         Ok(None)
     }
 
-    fn sign_out_home(
-        &self,
+    fn sign_out_home<'call>(
+        &'call self,
         _provider_account_id: ProviderAccountId,
         _folders: ProviderAccountFolders,
-    ) -> BoxFuture<'_, Result<(), DriverError>> {
-        async { Ok(()) }.boxed()
+        progress: &'call mut ProviderSignOutProgress,
+    ) -> BoxFuture<'call, Result<(), DriverError>> {
+        async move {
+            progress.confirmed();
+            Ok(())
+        }
+        .boxed()
     }
 }

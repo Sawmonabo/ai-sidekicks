@@ -154,8 +154,7 @@ impl CodexSessionIntake {
         }
     }
 
-    /// Applies what the session's opening released, then drains its queue until every sender is
-    /// gone.
+    /// Applies what the session's opening released, then drains its queue through closure.
     pub(crate) async fn run(
         mut self,
         receiver: CodexSessionInboundReceiver,
@@ -344,6 +343,16 @@ impl CodexSessionIntake {
     // at once, and its bindings, the lead's and the record's own, once every spend metered before
     // is recorded, so that spend stays on the account it left.
     async fn move_account(&mut self, account_move: CodexAccountMove) {
+        if self
+            .record
+            .as_ref()
+            .is_none_or(|record| record.service.id() != account_move.service)
+        {
+            if let Some(waiting) = account_move.moved {
+                let _gone = waiting.send(Err(crate::account::switch::changed_service()));
+            }
+            return;
+        }
         let changed = self
             .record
             .as_ref()
@@ -357,16 +366,7 @@ impl CodexSessionIntake {
             record,
             account_move,
         ));
-        if changed && let Some(record) = self.record.as_mut() {
-            if let Some(proxy) = record.mcp_proxy() {
-                proxy.leave_account();
-            }
-            if record.service.is_coming_back() {
-                record.is_config_fork_owed = true;
-            } else {
-                self.parts.config_forks.owe(record);
-            }
-        }
+        self.refresh_account_tools(changed);
         let unsent = match &self.usage_recorder {
             Some(recorder) => recorder.send(item).await.err().map(|refused| refused.0),
             None => Some(item),
@@ -379,6 +379,26 @@ impl CodexSessionIntake {
                     &self.parts.ports.session_account_moves,
                 )
                 .await;
+        }
+    }
+
+    // A confirmed login on the same account can replace a retired grant. An intervening
+    // fork may already have installed the new grant on this conversation.
+    fn refresh_account_tools(&mut self, account_changed: bool) {
+        let Some(record) = self.record.as_mut() else {
+            return;
+        };
+        if !account_changed && !record.mcp_proxy().is_some_and(|proxy| proxy.is_retired()) {
+            return;
+        }
+        self.parts.views.show(record);
+        if let Some(proxy) = record.mcp_proxy() {
+            proxy.leave_account();
+        }
+        if record.service.is_coming_back() {
+            record.is_config_fork_owed = true;
+        } else {
+            self.parts.config_forks.owe(record);
         }
     }
 
@@ -421,7 +441,9 @@ impl CodexSessionIntake {
                 read_unix_time_ms(),
             );
         }
-        if let Some(diverted) = parts.side_questions.divert(&method, &params) {
+        if let Some(owner) = &self.record
+            && let Some(diverted) = parts.side_questions.divert(owner, &method, &params)
+        {
             if let Some(usage) = diverted.usage {
                 // The copy's turn made the request, so its settle below arms an export check.
                 if let (Some(settled), Some(record)) = (
@@ -538,10 +560,10 @@ impl CodexSessionIntake {
         )
         .await;
         parts.establishment.let_go_service_process(self.session_id);
-        if !parts.is_agent {
-            record.service.detach_session(&self.session_id);
+        if parts.independent_agent.is_none() {
+            record.service.detach_session(&record.inbound);
             for service in parts.registry.services() {
-                service.detach_session(&self.session_id);
+                service.detach_session(&record.inbound);
             }
         }
         // No turn of a record that left will end, so nothing waits on one, nor its compaction.
@@ -603,7 +625,14 @@ impl CodexSessionInboundHandler for CodexSessionIntake {
 
     fn call(&mut self, call: CodexSessionCall) -> BoxFuture<'_, ()> {
         async move {
-            if matches!(call, CodexSessionCall::DropTurns { .. }) {
+            if let CodexSessionCall::DropTurns { service, .. } = &call {
+                if self
+                    .record
+                    .as_ref()
+                    .is_none_or(|record| record.service.id() != *service)
+                {
+                    return;
+                }
                 // The process that ran the session's turns ended, so none of them settles.
                 let ended_at_ms = read_unix_time_ms();
                 let live_turns: Vec<(String, String)> =

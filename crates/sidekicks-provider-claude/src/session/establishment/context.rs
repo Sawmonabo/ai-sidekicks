@@ -20,6 +20,7 @@ use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 
 use super::spawn_sources::ClaudeSpawnSources;
+use crate::account::ClaudeSessionAccount;
 use crate::session::conversation_home::guest_config_folder;
 use crate::spawn::environment::ClaudeAccountFolders;
 use crate::spawn::legs::ClaudeSpawnContext;
@@ -70,6 +71,7 @@ pub(crate) async fn resolve_claude_spawn_context(
     let unavailable =
         || ClaudeSpawnContextError::Place(Box::new(AccountFoldersError::CredentialHomeUnavailable));
     let registered = sources
+        .own_setup
         .registered_folders(&provider_account_id)
         .await
         .map_err(|error| ClaudeSpawnContextError::Place(Box::new(error)))?
@@ -114,7 +116,8 @@ pub(crate) async fn resolve_claude_spawn_context(
     // A relaunch may keep the conversation in its first home. Its sign-in always comes
     // from the selected account, in the spelling of the place running this process.
     let folders = &context.account_folders;
-    if folders.configuration_folder.as_os_str() != registered.configuration_folder.as_os_str()
+    if folders.identity != registered.identity
+        || folders.configuration_folder.as_os_str() != registered.configuration_folder.as_os_str()
         || folders.credential_store_folder.as_os_str()
             != registered.credential_store_folder.as_os_str()
     {
@@ -137,6 +140,7 @@ pub(crate) async fn resolve_claude_spawn_context(
         None => ClaudeAccountFolders::from(&registered),
     };
     Ok(ClaudeSpawnContext {
+        payer: ClaudeSessionAccount::new(provider_account_id, registered),
         guest: context.guest,
         working_directory: context.working_directory,
         git_common_folder: context.git_common_folder,

@@ -10,6 +10,7 @@
 //! of a file there, and the settings copy. Any other file, link or folder at such a name, as a
 //! session or an installer makes one, is left as it stands, and their own folder is never written.
 
+use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write as _};
@@ -18,19 +19,36 @@ use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::{
-    HeldFolder, LeftoverSweep, PathRules, RegularFileChange, ReplacementMode, check_mount_path,
-    create_file_atomically, entry_identity, has_file_mode, is_link_refusal, make_file_link,
-    make_folder_link, open_file_identity, real_path, remove_link,
+    HeldFolder, LeftoverSweep, PathRules, RegularFileChange, ReplacementMode, Spawner,
+    check_mount_path, create_file_atomically, entry_identity, has_file_mode, is_link_refusal,
+    make_file_link, make_folder_link, open_file_identity, real_path, remove_link,
 };
-use sidekicks_provider::account::credential_home::home_account;
-use sidekicks_provider::driver::DriverServices;
+use sidekicks_provider::account::credential_home::marks::{MarkedHome, removed_home};
+use sidekicks_provider::account::credential_home::{home_account, home_path, is_account_home};
+use sidekicks_provider::account::registry::RegisteredAccount;
+use sidekicks_provider::account::registry::record::query_registered_account;
+use sidekicks_provider::account::resolver::credential_home_folders;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::{AccountFoldersError, DriverServices, ProviderAccountFolders};
+use sidekicks_provider::wsl::{GuestHome, GuestTarget, prepare_home};
+use sidekicks_std::file::run_on_blocking_thread;
 use sidekicks_std::missing_entry::MissingEntry as _;
-use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_std::settle_all::settle_all;
+use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 
 use self::watch::SetupCopies;
-use crate::mcp::config::trust::sync_claude_project_trust;
+pub(crate) use self::watch::follow_links;
+use crate::DESCRIPTOR;
+use crate::lifecycle::internal;
+use crate::mcp::config::ConfigProfile;
+use crate::mcp::config::trust::{ProjectChange, ProjectTrust};
+use crate::session::conversation_home::{
+    check_local_home, guest_config_account, guest_config_folder,
+};
+use crate::session::distribution::Request;
 use crate::session::rules::CLAUDE_USER_SETTINGS_FILE;
 use crate::session::settings_file::{SetupFile, read_setup_file, read_setup_file_with_facts};
+use crate::spawn::environment::claude_config_folder;
 
 pub(crate) mod distribution;
 mod watch;
@@ -59,7 +77,27 @@ const IMPORT_LINE_MODE: u32 = 0o600;
 pub(crate) struct ClaudeOwnSetup {
     login: Option<sidekicks_platforms::LoginEnvironment>,
     pool: Arc<DatabaseReadPool>,
+    spawner: Spawner,
+    home: PathBuf,
     copies: Arc<SetupCopies>,
+}
+
+/// The registration or removal record that authorizes a conversation's configuration.
+pub(crate) enum ClaudeConfigAccount {
+    /// Still registered, whether or not it is paying for this turn.
+    Registered(Box<RegisteredAccount>),
+    /// A retained conversation only, never a source of credentials.
+    Removed(Box<MarkedHome>),
+}
+
+impl ClaudeConfigAccount {
+    /// The configuration owner, independent of the active sign-in.
+    pub(crate) fn id(&self) -> &ProviderAccountId {
+        match self {
+            Self::Registered(account) => &account.account_id,
+            Self::Removed(mark) => &mark.account_id,
+        }
+    }
 }
 
 /// Why the person's own setup could not be handed to an account folder.
@@ -101,8 +139,102 @@ impl ClaudeOwnSetup {
         Self {
             login,
             pool: Arc::clone(&services.pool),
+            spawner: services.spawner.clone(),
+            home: services.home_folder.clone(),
             copies: SetupCopies::new(services.data_folder.clone(), None),
         }
+    }
+
+    /// Check the host registry before a guest is asked to open either of an account's homes.
+    /// Only the original configuration may survive removal, never the active sign-in.
+    pub(crate) async fn registered_folders(
+        &self,
+        account: &ProviderAccountId,
+    ) -> Result<Option<ProviderAccountFolders>, DriverError> {
+        Ok(self
+            .registered_account(account)
+            .await?
+            .map(|record| credential_home_folders(Some(&DESCRIPTOR), &record.credential_home)))
+    }
+
+    async fn registered_account(
+        &self,
+        account: &ProviderAccountId,
+    ) -> Result<Option<RegisteredAccount>, DriverError> {
+        let id = account.clone();
+        let record = self
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, Box<dyn Error + Send + Sync>>(query_registered_account(reader, &id)?)
+            })
+            .await
+            .map_err(DriverError::Internal)?;
+        let Some(record) = record else {
+            return Ok(None);
+        };
+        if record.provider != DESCRIPTOR.provider_id() || record.account_id != *account {
+            return Err(AccountFoldersError::NotFound.into());
+        }
+        let data = self.copies.data.clone();
+        let home = record.credential_home.clone();
+        let id = record.account_id.clone();
+        if !run_on_blocking_thread(move || home.verify(&data, &id, Some(&DESCRIPTOR)))
+            .await
+            .map_err(internal)?
+        {
+            return Err(AccountFoldersError::CredentialHomeUnavailable.into());
+        }
+        Ok(Some(record))
+    }
+
+    /// Verify the configuration owner independently of the account supplying the sign-in.
+    /// A retained home needs its original registration or its mark of removal.
+    pub(crate) async fn config_account(
+        &self,
+        home: &Path,
+        guest: Option<&GuestHome>,
+    ) -> Result<ClaudeConfigAccount, DriverError> {
+        let account = if let Some(guest) = guest {
+            guest_config_account(&guest.data, home).map_err(internal)?
+        } else {
+            let account = home_account(home).map_err(internal)?;
+            if home_path(&self.copies.data, &account).as_os_str() != home.as_os_str() {
+                return Err(AccountFoldersError::CredentialHomeUnavailable.into());
+            }
+            account
+        };
+        if let Some(record) = self.registered_account(&account).await? {
+            return Ok(ClaudeConfigAccount::Registered(Box::new(record)));
+        }
+        let removed = removed_home(&self.copies.data, &account, &DESCRIPTOR)
+            .await
+            .map_err(internal)?
+            .ok_or(AccountFoldersError::NotFound)?;
+        check_local_home(&self.copies.data, &home_path(&self.copies.data, &account))
+            .await
+            .map_err(internal)?;
+        Ok(ClaudeConfigAccount::Removed(Box::new(removed)))
+    }
+
+    // Refresh the registration before an update queued from an older list of account homes.
+    async fn check_registration(
+        &self,
+        account: &RegisteredAccount,
+    ) -> Result<(), ClaudeOwnSetupError> {
+        let path = account.credential_home.path();
+        let registered = self
+            .registered_folders(&account.account_id)
+            .await
+            .map_err(|error| failure_at(path)(io::Error::other(error)))?;
+        if account.provider != DESCRIPTOR.provider_id()
+            || registered.is_none_or(|folders| {
+                folders.configuration_folder.as_os_str() != path.as_os_str()
+                    || folders.identity != account.credential_home.identity().ok()
+            })
+        {
+            return Err(failure_at(path)(io::ErrorKind::PermissionDenied.into()));
+        }
+        Ok(())
     }
 
     /// Stops updating this account on sign-out or removal.
@@ -111,24 +243,155 @@ impl ClaudeOwnSetup {
         self.copies.forget(account).await;
     }
 
-    /// Applies the attached folders under the same lock at startup, on project changes and
-    /// before a launch, so a delayed update cannot restore a revoked grant.
+    /// Bind each launch to the actual configuration folder, which can differ from the
+    /// sign-in account. Temporary and personal profiles receive no project edits.
+    pub(crate) fn project_config<'a>(
+        &'a self,
+        environment: &[(String, String)],
+        guest: Option<&'a GuestHome>,
+    ) -> Option<ManagedProjectConfig<'a>> {
+        let rules = guest.map_or(PathRules::NATIVE, |_| PathRules::Posix);
+        let folder = claude_config_folder(environment, rules)?;
+        let data = guest.map_or(&self.copies.data, |guest| &guest.data);
+        is_account_home(data, &folder).then(|| ManagedProjectConfig {
+            setup: self,
+            folder,
+            guest,
+            profile: ConfigProfile::in_environment(environment, rules),
+        })
+    }
+
+    /// Apply the attachment snapshot under the same lock as launches and switches.
+    /// An offline distribution receives the current snapshot on its next launch.
     pub(crate) async fn sync_project_trust(
         &self,
-        account_folder: &Path,
-        environment: &[(String, String)],
+        account: &RegisteredAccount,
     ) -> Result<(), ClaudeOwnSetupError> {
-        let _hold = self.copies.handed_over.lock().await;
-        sync_claude_project_trust(&self.pool, &self.copies.data, account_folder, environment)
+        let held = self.copies.handed_over.lock().await;
+        self.check_registration(account).await?;
+        let folder = account.credential_home.path();
+        let snapshot = ProjectTrust::read(&self.pool)
             .await
-            .map_err(failure_at(account_folder))
+            .map_err(failure_at(folder))?;
+        let id = &account.account_id;
+        let mut homes = held.retained_homes(id);
+        if !homes.iter().any(|home| home == folder) {
+            homes.push(folder.to_owned());
+        }
+        let mut results = Vec::new();
+        for home in homes {
+            results.push(self.apply_trust(&snapshot, &home, None, None).await);
+        }
+        for place in account.distribution_homes.places() {
+            let target = GuestTarget::Running(place);
+            let guest = match prepare_home(&self.spawner, target, &DESCRIPTOR, None).await {
+                Ok(guest) => guest,
+                Err(error) if error.kind() == io::ErrorKind::NotConnected => continue,
+                Err(error) => {
+                    results.push(Err(error));
+                    continue;
+                }
+            };
+            let read = Request::RetainedHomes(id.clone())
+                .send::<Vec<ProviderAccountId>>(&self.spawner, &guest)
+                .await;
+            let mut owners = read.unwrap_or_else(|error| {
+                results.push(Err(io::Error::other(error)));
+                Vec::new()
+            });
+            if !owners.contains(id) {
+                owners.push(id.clone());
+            }
+            for owner in owners {
+                let home = guest_config_folder(&guest.data, &owner);
+                results.push(self.apply_trust(&snapshot, &home, Some(&guest), None).await);
+            }
+        }
+        settle_all(
+            results,
+            "updating Claude Code project trust across accounts",
+        )
+        .map(drop)
+        .map_err(|failure| failure_at(folder)(io::Error::other(failure)))
+    }
+
+    async fn apply_trust(
+        &self,
+        snapshot: &ProjectTrust,
+        folder: &Path,
+        guest: Option<&GuestHome>,
+        profile: Option<ConfigProfile>,
+    ) -> io::Result<()> {
+        let change = snapshot.for_place(guest.map(|guest| &guest.place))?;
+        self.apply_project_change(folder, guest, profile, change)
+            .await
+    }
+
+    async fn apply_project_change(
+        &self,
+        folder: &Path,
+        guest: Option<&GuestHome>,
+        profile: Option<ConfigProfile>,
+        change: ProjectChange,
+    ) -> io::Result<()> {
+        let owner = self
+            .config_account(folder, guest)
+            .await
+            .map_err(io::Error::other)?;
+        let account = owner.id().clone();
+        if let Some(guest) = guest {
+            return Request::ProjectConfig {
+                account,
+                profile,
+                change,
+            }
+            .send(&self.spawner, guest)
+            .await
+            .map_err(io::Error::other);
+        }
+        let login = self.login.as_ref().map(|login| login.snapshot());
+        change
+            .apply(
+                &self.copies.data,
+                &account,
+                profile,
+                login.as_deref().unwrap_or_default(),
+                &self.home,
+            )
+            .await
+    }
+
+    // A retained configuration may belong to a removed account, but its user must
+    // still be registered. Hold this check through the copy to serialize with forget.
+    async fn check_user(&self, user: Option<&ProviderAccountId>) -> io::Result<()> {
+        if let Some(user) = user
+            && self
+                .registered_folders(user)
+                .await
+                .map_err(io::Error::other)?
+                .is_none()
+        {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(())
     }
 
     /// Hand over to an account's own home on registration, startup or a plugin change.
-    pub(crate) async fn hand_over(&self, folder: &Path) -> Result<(), ClaudeOwnSetupError> {
-        let owner = home_account(folder).map_err(failure_at(folder))?;
+    pub(crate) async fn hand_over(
+        &self,
+        account: &RegisteredAccount,
+    ) -> Result<(), ClaudeOwnSetupError> {
+        let held = Arc::clone(&self.copies.handed_over).lock_owned().await;
+        self.check_registration(account).await?;
         if let Some(login) = self.login.clone() {
-            self.copies.hand_over(login, folder, Some(owner)).await?;
+            self.copies
+                .hand_over(
+                    held,
+                    login,
+                    account.credential_home.path(),
+                    Some(account.account_id.clone()),
+                )
+                .await?;
         }
         Ok(())
     }
@@ -143,11 +406,57 @@ impl ClaudeOwnSetup {
         let Some(login) = self.login.clone() else {
             return Ok(());
         };
-        if self.copies.hand_over(login, folder, user).await? {
+        let held = Arc::clone(&self.copies.handed_over).lock_owned().await;
+        self.check_user(user.as_ref())
+            .await
+            .map_err(failure_at(folder))?;
+        self.config_account(folder, None)
+            .await
+            .map_err(|error| failure_at(folder)(io::Error::other(error)))?;
+        if self.copies.hand_over(held, login, folder, user).await? {
             Ok(())
         } else {
             Err(failure_at(folder)(io::ErrorKind::NotFound.into()))
         }
+    }
+}
+
+/// A project config in the managed folder selected by a launch.
+pub(crate) struct ManagedProjectConfig<'a> {
+    setup: &'a ClaudeOwnSetup,
+    folder: PathBuf,
+    guest: Option<&'a GuestHome>,
+    profile: ConfigProfile,
+}
+
+impl ManagedProjectConfig<'_> {
+    /// Check the current owner and the exact file selected by the launch on each use.
+    pub(crate) async fn apply(
+        &self,
+        user: Option<&ProviderAccountId>,
+        change: ProjectChange,
+    ) -> io::Result<()> {
+        let _held = self.setup.copies.handed_over.lock().await;
+        self.setup.check_user(user).await?;
+        self.setup
+            .apply_project_change(&self.folder, self.guest, Some(self.profile), change)
+            .await
+    }
+
+    /// Read fresh attachment decisions before the process starts in this folder.
+    pub(crate) async fn sync_trust(
+        &self,
+        user: Option<&ProviderAccountId>,
+    ) -> io::Result<impl Send + use<>> {
+        let held = Arc::clone(&self.setup.copies.handed_over)
+            .lock_owned()
+            .await;
+        self.setup.check_user(user).await?;
+        let snapshot = ProjectTrust::read(&self.setup.pool).await?;
+        self.setup
+            .apply_trust(&snapshot, &self.folder, self.guest, Some(self.profile))
+            .await?;
+        Ok(held)
     }
 }
 

@@ -3,6 +3,7 @@ use std::time::Duration;
 use secrecy::SecretString;
 use serde_json::json;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 
 use super::hand_resupplied_codex_key;
@@ -28,10 +29,12 @@ async fn a_resupplied_key_reaches_the_running_key_service_and_no_other() {
     let mut on_b = start_scripted_api_key_service_for(account_b);
     let registry = CodexServiceRegistry::holding(&on_a);
     registry.hold(&on_b.service);
+    let home = &on_a.service.home().codex_home;
+    let folders = ProviderAccountFolders::existing(home, home).expect("A's home is identified");
     let new_key = SecretString::from(NEW_KEY);
 
     let (handed, login) = tokio::join!(
-        hand_resupplied_codex_key(&registry, &account_a, &new_key),
+        hand_resupplied_codex_key(&registry, &account_a, &folders, &new_key),
         async {
             let login = tokio::time::timeout(
                 Duration::from_secs(5),
@@ -55,7 +58,7 @@ async fn a_resupplied_key_reaches_the_running_key_service_and_no_other() {
     );
 
     let _set_aside = on_a.publish_crash_loop();
-    hand_resupplied_codex_key(&registry, &account_a, &new_key)
+    hand_resupplied_codex_key(&registry, &account_a, &folders, &new_key)
         .await
         .expect("a stopped service is handed nothing");
 

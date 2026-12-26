@@ -16,7 +16,7 @@ use sidekicks_contracts::provider::settings::rules::{
     ProviderStandingRuleId, ProviderStandingRuleRevokeOutcome,
 };
 use sidekicks_platforms::wsl::{guest_environment, guest_folders};
-use sidekicks_platforms::{DirectoryIdentity, PathRules, distribution_of};
+use sidekicks_platforms::{PathRules, distribution_of};
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::driver::contract::error::{DriverError, read_provider_words};
 use sidekicks_provider::driver::contract::rules::{
@@ -38,11 +38,12 @@ use crate::config_read::permission_profiles::{CodexPermissionConfig, CodexPermis
 use crate::config_read::{CodexConfigRead, read_codex_config, read_codex_requirements};
 use crate::delivery::asks::{CodexProjectRules, save_project_rule};
 use crate::lifecycle::{CodexDriver, internal};
+use crate::mcp::config::distribution::{ProjectReply, ProjectRequest};
 use crate::privacy::{CodexPrivacyReading, read_codex_privacy};
 use crate::service::home::personal_home;
 use crate::service::registry::personal_folder;
 use crate::service::registry::personal_folder::read::{
-    PersonalFolderRead, ReadFolderAction, check_guest_personal_folder,
+    FolderReading, PersonalFolderRead, ReadFolderAction, check_guest_personal_folder,
 };
 use crate::service::supervisor::{CodexService, CodexServiceDependencies};
 use crate::session::errors::{CodexError, read_codex_failure_words};
@@ -64,6 +65,7 @@ struct Files {
 enum Request {
     Privacy(PathBuf),
     Folder(ReadFolderAction),
+    Mcp(ProjectRequest),
     List(Files),
     Revoke(Files, ProviderStandingRuleId),
     Project {
@@ -98,6 +100,30 @@ impl CodexPrivacyReading {
     }
 }
 
+impl ProjectRequest {
+    /// A project edit and its observation use the selected service's live distribution.
+    /// A disconnect during publication leaves the result unknown.
+    pub(crate) async fn send(
+        self,
+        services: &CodexServiceDependencies,
+        guest: &GuestHome,
+    ) -> Result<ProjectReply, CodexError> {
+        RuleFileRequest::send_if_running(
+            &services.spawner,
+            GuestTarget::Selected(guest),
+            DESCRIPTOR.provider_id(),
+            &Request::Mcp(self),
+        )
+        .await
+        .map_err(CodexError::Driver)?
+        .ok_or_else(|| CodexError::Transport {
+            detail: "The distribution disconnected during a project configuration change."
+                .to_owned(),
+            cause: None,
+        })
+    }
+}
+
 impl ReadFolderAction {
     /// Inspect or maintain the service's temporary home through the selected distribution.
     /// Cleanup never wakes it. A later preparation removes anything left after a disconnect.
@@ -105,7 +131,7 @@ impl ReadFolderAction {
         self,
         services: &CodexServiceDependencies,
         guest: Option<&GuestHome>,
-    ) -> Result<Option<DirectoryIdentity>, CodexError> {
+    ) -> Result<Option<FolderReading>, CodexError> {
         let Some(guest) = guest else {
             return self
                 .on_disk(&services.data_folder, None)
@@ -115,7 +141,7 @@ impl ReadFolderAction {
                     cause: Some(Box::new(error)),
                 });
         };
-        if let Self::Present(folder) | Self::Terminal(folder) = &self
+        if let Self::Present(folder) | Self::Selection(folder) | Self::Terminal(folder) = &self
             && !distribution_of(&guest.host_path(folder)).is_some_and(|translated| {
                 translated.distro == guest.place.distro.as_str()
                     && Some(translated.linux_path.as_str()) == folder.to_str()
@@ -452,6 +478,12 @@ pub fn serve_rule_files(
                 Ok(Ok(serde_json::to_value(
                     read_codex_privacy(&personal).await,
                 )?))
+            }
+            Request::Mcp(request) => {
+                let folders = guest_folders(&services.spawner)?;
+                let (personal, _) = guest_personal_home(&services)?;
+                let reply = request.on_disk(&folders.data, Some(&personal)).await;
+                Ok(Ok(serde_json::to_value(reply)?))
             }
             Request::Folder(action) => {
                 let folders = guest_folders(&services.spawner)?;

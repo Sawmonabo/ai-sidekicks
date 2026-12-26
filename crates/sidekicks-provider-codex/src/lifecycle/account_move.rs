@@ -40,8 +40,9 @@ impl CodexBindingMove {
         let mut binding_ids: Vec<_> = account_move.binding_id.iter().cloned().collect();
         let mut is_reported = false;
         if let Some((account, binding_id)) = record {
-            is_reported =
-                account_move.moved.is_none() && *account != account_move.provider_account_id;
+            is_reported = !account_move.is_agent
+                && account_move.moved.is_none()
+                && *account != account_move.provider_account_id;
             account.clone_from(&account_move.provider_account_id);
             if let Some(binding_id) = binding_id
                 && !binding_ids.contains(binding_id)

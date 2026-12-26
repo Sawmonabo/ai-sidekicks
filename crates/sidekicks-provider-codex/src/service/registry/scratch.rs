@@ -1,4 +1,4 @@
-//! Short-lived Codex services that never enter the registry or use an account's home.
+//! Short-lived Codex services that use private folders apart from any account.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -6,23 +6,24 @@ use std::sync::Arc;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::spawn_environment::remove_environment_names;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use sidekicks_provider::wsl::GuestHome;
 
+use super::account_home_read::HeldServiceOnHome;
 use super::{
-    CODEX_MCP_SIGN_IN_FOLDER, CodexServiceRegistry, capability_read_home, home_config_overrides,
-    home_socket_path, own_socket_path, remove_capability_read_home,
+    CODEX_CAPABILITY_READ_FOLDER, CODEX_MCP_SIGN_IN_FOLDER, CodexServiceRegistry,
+    home_config_overrides, home_socket_path,
 };
 use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
+use crate::service::process::LaunchFolders;
 use crate::service::supervisor::{
     CodexProgramResolver, CodexService, CodexServiceDependencies, CodexServiceSocket,
 };
 
 impl CodexServiceRegistry {
-    /// Makes an empty scratch home on the preferred installation's disk. The caller stops
-    /// this service and removes the home even on failure. Fails if the home cannot be prepared.
-    pub(crate) async fn capability_read_service(&self) -> Result<Arc<CodexService>, DriverError> {
+    /// Start the probe on its own disk without waking a distribution. Refuse a changed
+    /// home or failed start. Releasing the hold stops the service before removing its folder.
+    pub(crate) async fn capability_read_service(&self) -> Result<HeldServiceOnHome, DriverError> {
         let guest = sidekicks_provider::account::command::passive_guest(
             &self.dependencies.spawner,
             &self.dependencies.pool,
@@ -32,16 +33,17 @@ impl CodexServiceRegistry {
             None,
         )
         .await?;
-        let data = guest.as_ref().map_or_else(
-            || self.dependencies.data_folder.clone(),
-            |guest| guest.host_path(&guest.data),
-        );
-        let codex_home = capability_read_home(&data);
-        remove_capability_read_home(&codex_home).await?;
-        tokio::fs::create_dir_all(&codex_home)
+        let folder = ReadFolder::create(
+            self.data_folder(),
+            guest
+                .as_deref()
+                .map(|home| (home, &self.dependencies.spawner)),
+            &[CODEX_CAPABILITY_READ_FOLDER],
+        )
+        .await?;
+        self.hold_read_service(folder, guest.as_ref(), CodexHomeKind::CapabilityRead)
             .await
-            .map_err(|error| DriverError::Internal(Box::new(error)))?;
-        self.service_on_own_folder(codex_home, CodexHomeKind::CapabilityRead, guest, None)
+            .map_err(DriverError::from)
     }
 
     /// Starts no process until the caller requests a login. On WSL, keep the private
@@ -52,63 +54,27 @@ impl CodexServiceRegistry {
         codex_home: PathBuf,
         guest: Option<Arc<GuestHome>>,
     ) -> Result<(Arc<CodexService>, Option<ReadFolder>), DriverError> {
-        let sqlite = match guest.as_deref() {
-            Some(guest) => Some(
-                ReadFolder::create(
-                    self.data_folder(),
-                    Some(guest),
-                    &[crate::DESCRIPTOR.id, "mcp"],
-                )
-                .await?,
-            ),
-            None => None,
-        };
-        let service = self.service_on_own_folder(
-            codex_home,
-            CodexHomeKind::McpSignIn,
-            guest,
-            sqlite.as_ref().map(ReadFolder::path),
-        )?;
-        Ok((service, sqlite))
-    }
-
-    /// The folder under the data folder each MCP sign-in's own folder is made in.
-    pub(crate) fn mcp_sign_in_folder(&self) -> PathBuf {
-        self.dependencies.data_folder.join(CODEX_MCP_SIGN_IN_FOLDER)
-    }
-
-    fn service_on_own_folder(
-        &self,
-        codex_home: PathBuf,
-        kind: CodexHomeKind,
-        guest: Option<Arc<GuestHome>>,
-        sqlite: Option<&Path>,
-    ) -> Result<Arc<CodexService>, DriverError> {
-        let (home_socket, dependencies) = if let Some(guest) = guest {
-            let (local, socket) = if sqlite.is_some() {
-                let local = guest
-                    .mounted_path(self.data_folder(), &codex_home)
-                    .map_err(|error| DriverError::Internal(Box::new(error)))?;
-                let socket = own_socket_path(&guest.data)
-                    .map_err(|error| DriverError::Internal(Box::new(error)))?;
-                (local, socket)
-            } else {
-                let local = PathBuf::from(sidekicks_platforms::wsl::process_path(&codex_home));
-                let socket = home_socket_path(&local);
-                (local, socket)
-            };
+        let (dependencies, sqlite) = if let Some(guest) = guest {
+            let local = guest
+                .mounted_path(self.data_folder(), &codex_home)
+                .map_err(|error| DriverError::Internal(Box::new(error)))?;
+            let sqlite = ReadFolder::create(
+                self.data_folder(),
+                Some((&guest, &self.dependencies.spawner)),
+                &[crate::DESCRIPTOR.id, "mcp"],
+            )
+            .await?;
             (
-                PathBuf::from(PathRules::NATIVE.posix_form(&socket)),
-                self.distribution_dependencies(guest, local, sqlite.map(Path::to_owned)),
+                self.distribution_dependencies(guest, local, Some(sqlite.path().to_owned())),
+                Some(sqlite),
             )
         } else {
-            (
-                home_socket_path(&codex_home),
-                Arc::clone(&self.dependencies),
-            )
+            (Arc::clone(&self.dependencies), None)
         };
+        let home_socket = home_socket_path(&codex_home);
+        let kind = CodexHomeKind::McpSignIn;
         let config_overrides = home_config_overrides(&kind);
-        Ok(CodexService::new(
+        let service = CodexService::new(
             CodexServiceHome { codex_home, kind },
             CodexServiceSocket {
                 path: home_socket.clone(),
@@ -117,49 +83,48 @@ impl CodexServiceRegistry {
             CodexServiceKind::Account,
             dependencies,
             config_overrides,
-        ))
+        );
+        if let Some(sqlite) = &sqlite {
+            service.bind_folders(LaunchFolders::Read(sqlite.selection()))?;
+        }
+        Ok((service, sqlite))
+    }
+
+    /// The folder under the data folder each MCP sign-in's own folder is made in.
+    pub(crate) fn mcp_sign_in_folder(&self) -> PathBuf {
+        self.dependencies.data_folder.join(CODEX_MCP_SIGN_IN_FOLDER)
     }
 }
 
 impl CodexServiceDependencies {
-    /// Resolve the same installation on a private home. On WSL keep the database
-    /// on Linux and reach the private Windows home through its mount. Fails on resolution or
-    /// if the distribution cannot see the private home.
+    /// Resolve the same installation on its private local home, including the database.
+    /// Refuse a different home or a lost guest selection.
     pub(crate) async fn hook_read_program(
         &self,
-        codex_home: PathBuf,
-        sqlite: Option<&ReadFolder>,
+        folder: &ReadFolder,
     ) -> Result<ResolvedProviderExecutable, DriverError> {
         let home = CodexServiceHome {
-            codex_home,
+            codex_home: folder.path().to_owned(),
             kind: CodexHomeKind::CapabilityRead,
         };
-        if let Some(guest) = &self.guest {
-            let local = guest
-                .mounted_path(&self.data_folder, &home.codex_home)
-                .map_err(|error| DriverError::Internal(Box::new(error)))?;
-            let database = sqlite
-                .expect("a guest hook read has a local database")
-                .path();
-            let program = self.guest_program(guest, local, Some(database.to_owned()));
-            program.resolve(&home).await
+        let (executable, rules) = if let Some(guest) = &self.guest {
+            let program = self.guest_program(guest, home.codex_home.clone(), None);
+            (program.resolve(&home).await?, PathRules::Posix)
         } else {
-            let mut executable = self.program.resolve(&home).await?;
-            if PathRules::NATIVE
-                .environment_value(&executable.environment, "CODEX_HOME")
-                .map(Path::new)
-                != Some(home.codex_home.as_path())
-            {
-                return Err(DriverError::Internal(
-                    "Codex did not select the private folder for its hook check.".into(),
-                ));
-            }
-            remove_environment_names(
-                &mut executable.environment,
-                &["CODEX_SQLITE_HOME"],
-                PathRules::NATIVE,
-            );
-            Ok(executable)
+            (self.program.resolve(&home).await?, PathRules::NATIVE)
+        };
+        if rules
+            .environment_value(&executable.environment, "CODEX_HOME")
+            .map(Path::new)
+            != Some(folder.path())
+            || rules
+                .environment_value(&executable.environment, "CODEX_SQLITE_HOME")
+                .is_some()
+        {
+            return Err(DriverError::Internal(
+                "Codex did not select the private folder for its hook check.".into(),
+            ));
         }
+        Ok(executable)
     }
 }

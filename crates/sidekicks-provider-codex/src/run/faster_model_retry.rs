@@ -6,8 +6,8 @@
 //! it left is already let go, and sends the turn only when it comes too late to keep it back.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::hash_map::Entry;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
@@ -85,9 +85,25 @@ pub(crate) struct CodexFasterModelRetries {
 // is set.
 struct CodexRetryInFlight {
     inbound: CodexSessionInboundSender,
-    held_thread_id: String,
+    held_thread_id: OnceLock<String>,
     settled: CancellationToken,
-    is_canceled: Arc<AtomicBool>,
+    canceled: CancellationToken,
+}
+
+// Register before the session retires the old turn's route. An interrupt
+// finding this retry waits until it knows which conversation to stop.
+struct RetryRegistration<'a> {
+    retries: &'a CodexFasterModelRetries,
+    run_id: RunId,
+}
+
+impl Drop for RetryRegistration<'_> {
+    fn drop(&mut self) {
+        let retry = lock(&self.retries.in_flight_by_run).remove(&self.run_id);
+        if let Some(retry) = retry {
+            retry.settled.cancel();
+        }
+    }
 }
 
 impl CodexFasterModelRetries {
@@ -112,10 +128,28 @@ impl CodexFasterModelRetries {
         let Some(binding) = self.dependencies.run_routes.binding_for(params.run_id) else {
             return Ok(rejected(NOT_LATEST_REJECTION));
         };
-        let stop = call_codex_session(&inbound, |reply| CodexSessionCall::StopTurnForRetry {
+        let in_flight = Arc::new(CodexRetryInFlight {
+            inbound,
+            held_thread_id: OnceLock::new(),
+            settled: CancellationToken::new(),
+            canceled: CancellationToken::new(),
+        });
+        match lock(&self.in_flight_by_run).entry(params.run_id) {
+            Entry::Occupied(_) => return Ok(rejected(NOT_LATEST_REJECTION)),
+            Entry::Vacant(entry) => {
+                entry.insert(Arc::clone(&in_flight));
+            }
+        }
+        let _registration = RetryRegistration {
+            retries: self,
             run_id: params.run_id,
-            turn_id: params.expected_turn_id.clone(),
-            reply,
+        };
+        let stop = call_codex_session(&in_flight.inbound, |reply| {
+            CodexSessionCall::StopTurnForRetry {
+                run_id: params.run_id,
+                turn_id: params.expected_turn_id.clone(),
+                reply,
+            }
         })
         .await?;
         let stop = match stop {
@@ -123,25 +157,11 @@ impl CodexFasterModelRetries {
             CodexRetryStopAnswer::Rejected(reason) => return Ok(rejected(reason)),
             CodexRetryStopAnswer::Failed(error) => return Err(retry_failure(error)),
         };
-        let in_flight = Arc::new(CodexRetryInFlight {
-            inbound,
-            held_thread_id: stop.thread_id.clone(),
-            settled: CancellationToken::new(),
-            is_canceled: Arc::new(AtomicBool::new(false)),
-        });
-        lock(&self.in_flight_by_run).insert(params.run_id, Arc::clone(&in_flight));
-        let outcome = self.retry_stopped(&params, &in_flight, stop, binding).await;
-        {
-            let mut in_flight_by_run = lock(&self.in_flight_by_run);
-            if in_flight_by_run
-                .get(&params.run_id)
-                .is_some_and(|kept| Arc::ptr_eq(kept, &in_flight))
-            {
-                in_flight_by_run.remove(&params.run_id);
-            }
-        }
-        in_flight.settled.cancel();
-        outcome
+        in_flight
+            .held_thread_id
+            .set(stop.thread_id.clone())
+            .expect("the retry takes one turn");
+        self.retry_stopped(&params, &in_flight, stop, binding).await
     }
 
     /// Stops the retry of `run_id` in flight, answering the session and the conversation its held
@@ -157,8 +177,11 @@ impl CodexFasterModelRetries {
         let Some(in_flight) = lock(&self.in_flight_by_run).get(&run_id).map(Arc::clone) else {
             return Ok(None);
         };
-        in_flight.is_canceled.store(true, Ordering::Release);
+        in_flight.canceled.cancel();
         in_flight.settled.cancelled().await;
+        let Some(held_thread_id) = in_flight.held_thread_id.get() else {
+            return Ok(None);
+        };
         let reading =
             call_codex_session(&in_flight.inbound, |reply| CodexSessionCall::ReadSession {
                 thread_id: None,
@@ -168,7 +191,7 @@ impl CodexFasterModelRetries {
         Ok(
             (!reading.live_turn_runs.contains(&run_id)).then(|| CodexStoppedRetry {
                 session_id: in_flight.inbound.session_id(),
-                held_thread_id: in_flight.held_thread_id.clone(),
+                held_thread_id: held_thread_id.clone(),
             }),
         )
     }
@@ -200,7 +223,7 @@ impl CodexFasterModelRetries {
         let sent = self
             .send_again(params, in_flight, stop.input, &binding.binding_id)
             .await;
-        let is_canceled = in_flight.is_canceled.load(Ordering::Acquire);
+        let is_canceled = in_flight.canceled.is_cancelled();
         match sent {
             Ok(true) => Ok(FasterModelRetryOutcome::Applied {}),
             Ok(false) => {
@@ -245,7 +268,7 @@ impl CodexFasterModelRetries {
             Some(&CodexTurnEndDeadline::for_request()),
         )
         .await?;
-        if in_flight.is_canceled.load(Ordering::Acquire) {
+        if in_flight.canceled.is_cancelled() {
             return Ok(false);
         }
         if !has_ended {
@@ -264,6 +287,9 @@ impl CodexFasterModelRetries {
                 .slots
                 .claim_establishing(params.session_id)
                 .await?;
+            if in_flight.canceled.is_cancelled() {
+                return Ok(false);
+            }
             call_codex_session(inbound, |reply| CodexSessionCall::ForkForRetry {
                 turn_id: turn_id.clone(),
                 model,
@@ -272,7 +298,7 @@ impl CodexFasterModelRetries {
             })
             .await??;
         }
-        if in_flight.is_canceled.load(Ordering::Acquire) {
+        if in_flight.canceled.is_cancelled() {
             return Ok(false);
         }
         self.dependencies
@@ -293,7 +319,7 @@ impl CodexFasterModelRetries {
                     output_schema: self.dependencies.run_routes.output_schema_of(params.run_id),
                     level: None,
                 },
-                Some(Arc::clone(&in_flight.is_canceled)),
+                Some(in_flight.canceled.clone()),
                 &CodexTurnEndDeadline::new(CODEX_TURN_START_TIMEOUT),
             )
             .await?;

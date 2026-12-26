@@ -6,6 +6,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
+use std::future::ready;
 use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -15,7 +16,6 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use process_wrap::tokio::ChildWrapper;
 use secrecy::SecretString;
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -23,12 +23,12 @@ use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAI
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{
-    ChildEnd, ChildExit, PinnedProcess, ProgramStart, Spawner, pin_child_process, read_child_exit,
-    secret_pipe,
+    ChildEnd, ChildExit, PinnedProcess, ProgramStart, Spawner, pin_child_process, secret_pipe,
 };
-use sidekicks_provider::child_ending::{ChildEnding, ChildEnds};
+use sidekicks_provider::child_ending::ChildEnds;
+use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::child_records::{
-    ChildRecord, ChildSecret, DaemonChildRecords, RecordedChild, spawn_recorded_child,
+    ChildSecret, DaemonChildRecords, RecordedChild, spawn_recorded_child,
 };
 use sidekicks_provider::port::raw_provider_messages::RawProviderMessages;
 use sidekicks_provider::pricing::receiver::TelemetryTarget;
@@ -44,8 +44,10 @@ use tokio::sync::watch;
 use tokio::time::{Instant, timeout, timeout_at};
 
 use self::account::ClaudeProcessAccount;
+use self::child::own_child;
 use self::stdin::{ClaudeInputWriter, LineGuard};
 use crate::DESCRIPTOR;
+use crate::account::ClaudeProbeFolders;
 use crate::event_normalizer::is_claude_result_frame_kind;
 use crate::mcp::config::ClaudeProjectToolServers;
 use crate::run::routes::ClaudeRunRoutes;
@@ -68,13 +70,11 @@ use crate::spawn::settings::private_file::ClaudePrivateFile;
 use crate::telemetry::{ClaudeExportRegistration, ClaudeExports};
 
 pub(crate) mod account;
+mod child;
 mod stdin;
 mod stdout;
 
 pub(crate) use self::stdout::{CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeOutputReader};
-
-/// How long a process asked to stop has before it is killed.
-const CLAUDE_STOP_KILL_GRACE: Duration = Duration::from_secs(5);
 
 /// How long `initialize` waits for its answer outside the start-up hooks Claude Code runs.
 const CLAUDE_INITIALIZE_DEADLINE: Duration = Duration::from_secs(60);
@@ -84,6 +84,14 @@ const CLAUDE_INITIALIZE_TOTAL_DEADLINE: Duration = Duration::from_mins(10);
 
 /// How a Claude Code process ended: its exit, or the failure that kept its exit from being read.
 pub(crate) type ClaudeProcessEnd = Result<ProcessExit, Arc<io::Error>>;
+
+/// Retain the selected payer or probe folders even when no token is supplied.
+#[derive(Default)]
+pub(crate) struct ClaudeLaunchToken {
+    /// A pasted token takes precedence over a token read from the account.
+    pub(crate) value: Option<SecretString>,
+    selection: Option<ClaudeProbeFolders>,
+}
 
 /// What one Claude Code process runs and for whom.
 pub(crate) struct ClaudeProcessLaunch {
@@ -108,10 +116,8 @@ pub(crate) struct ClaudeProcessLaunch {
     /// The account whose home it runs on, named in its diagnostics as it is now, a session's
     /// shared with its stream; empty for a short read that names no account.
     pub(crate) account: ClaudeProcessAccount,
-    /// The pasted token the process signs in with, handed on the pipe its environment names and
-    /// never as a variable; the launcher reads the one sealed for a pasted token's account where
-    /// this is `None`.
-    pub(crate) token: Option<SecretString>,
+    /// A probe's selected folders and any token to hand to the process on its private pipe.
+    pub(crate) token: Option<ClaudeLaunchToken>,
     /// Where the process exports its telemetry, under a token of its own minted at its start;
     /// `None` before the target is registered, and every exporter is off.
     pub(crate) telemetry_target: Option<Arc<TelemetryTarget>>,
@@ -265,6 +271,21 @@ struct ProcessExitSettlement {
     listener: Arc<dyn ClaudeProcessListener>,
 }
 
+impl ClaudeLaunchToken {
+    /// Bind the process to its original payer, independently of the configuration home.
+    pub(crate) fn for_account(folders: ProviderAccountFolders) -> Self {
+        Self::for_probe(ClaudeProbeFolders::for_account(folders), None)
+    }
+
+    /// Bind any supplied or subsequently resolved token to the probe's selected folders.
+    pub(crate) fn for_probe(selection: ClaudeProbeFolders, value: Option<SecretString>) -> Self {
+        Self {
+            selection: Some(selection),
+            value,
+        }
+    }
+}
+
 impl ClaudeCodeProcess {
     /// Starts the process on `spawner`'s thread, recorded in `child_records` until its reap and
     /// its spawn counted in `registry`, with its reader handing what it writes to `listener` and
@@ -339,6 +360,7 @@ impl ClaudeCodeProcess {
         };
         let settings_document = settings_document.expect("the settings document always serializes");
         let mut arguments = launch.arguments;
+        let ClaudeLaunchToken { value, selection } = launch.token.unwrap_or_default();
         let child = if let Some(guest) = &launch.guest {
             let mut files = Vec::with_capacity(2);
             if let Some(servers) = &launch.project_tool_servers {
@@ -359,14 +381,20 @@ impl ClaudeCodeProcess {
                 working_folder: launch.working_folder,
                 files,
             };
-            let child = wsl::launch(
+            let check = selection
+                .as_ref()
+                .map(ClaudeProbeFolders::guest_check)
+                .unwrap_or_default();
+            let child = wsl::launch_checked(
                 spawner,
-                wsl::GuestLaunch::Provider(guest),
+                guest,
                 command,
-                launch
-                    .token
+                value
                     .as_ref()
                     .map(|token| (CLAUDE_OAUTH_TOKEN_DESCRIPTOR_VARIABLE, token)),
+                check,
+                ready(Ok(())),
+                std::future::pending(),
             )
             .await
             .map_err(ClaudeLaunchError::Spawn)?;
@@ -416,8 +444,7 @@ impl ClaudeCodeProcess {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            let secret = launch
-                .token
+            let secret = value
                 .map(|token| {
                     let pipe = secret_pipe().ok_or_else(|| {
                         io::Error::new(
@@ -433,15 +460,18 @@ impl ClaudeCodeProcess {
                 })
                 .transpose()
                 .map_err(ClaudeLaunchError::Spawn)?;
-            let RecordedChild { mut child, record } =
-                match spawn_recorded_child(spawner, child_records, command, secret, |_, _| Ok(()))
-                    .await
-                {
-                    Ok(spawned) => spawned,
-                    Err(error) => {
-                        return Err(compose_spawn_failure(error, &launch.working_folder).await);
-                    }
-                };
+            let (_guard, check) = selection.map(ClaudeProbeFolders::recorded_check).unzip();
+            let spawned =
+                spawn_recorded_child(spawner, child_records, command, secret, move |_, intent| {
+                    check.map_or(Ok(()), |verify| verify(intent))
+                })
+                .await;
+            let RecordedChild { mut child, record } = match spawned {
+                Ok(spawned) => spawned,
+                Err(error) => {
+                    return Err(compose_spawn_failure(error, &launch.working_folder).await);
+                }
+            };
             let process_id = child.id().ok_or_else(|| {
                 ClaudeLaunchError::Spawn(io::Error::other(
                     "the Claude Code process started with no id",
@@ -764,46 +794,6 @@ async fn wait_out_startup_deadline(mut running_hooks: watch::Receiver<usize>) {
             return;
         }
     }
-}
-
-// Retires the native child record after its wait. The distribution server owns its own children.
-async fn own_child(
-    mut child: Box<dyn ChildWrapper>,
-    record: ChildRecord,
-    private_files: Vec<ClaudePrivateFile>,
-    mut ends: watch::Receiver<Option<ChildEnd>>,
-) -> io::Result<ChildExit> {
-    let mut ending = ChildEnding::new(CLAUDE_STOP_KILL_GRACE);
-    let mut is_handle_held = true;
-    let status = loop {
-        let end = tokio::select! {
-            biased;
-            status = child.wait() => break status,
-            () = ending.kill_due() => ChildEnd::Kill,
-            changed = ends.changed(), if is_handle_held => {
-                if changed.is_ok() {
-                    let Some(end) = *ends.borrow_and_update() else {
-                        continue;
-                    };
-                    end
-                } else {
-                    is_handle_held = false;
-                    ChildEnd::Kill
-                }
-            }
-        };
-        if let Err(error) = ending.ask(&mut *child, end) {
-            tracing::warn!(
-                error = &error as &(dyn Error + 'static),
-                "the Claude Code process could not be asked to end"
-            );
-        }
-    };
-    drop(private_files);
-    if status.is_ok() {
-        record.retire().await;
-    }
-    status.map(|status| read_child_exit(&status, ending.asked()))
 }
 
 impl ProcessExitSettlement {

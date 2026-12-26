@@ -78,7 +78,7 @@ const INSERT_SESSIONLESS_USAGE_TURN_SQL: &str = "INSERT INTO provider_account_us
    billing_thread_id, billing_turn_id, billing_account_plan, billing_uses_plan, total_tokens)
 SELECT @turn_id, account_id, provider, @occurred_at, @model_id, @input_tokens, @output_tokens,
   @cache_read_tokens, @cache_write_tokens, @reasoning_tokens, @speed, @processing_region,
-  @web_search_requests, credential_generation, @daemon_started_at,
+  @web_search_requests, COALESCE(@generation, credential_generation), @daemon_started_at,
   @billing_thread IS NULL OR @billing_uses_plan IS 0, @billing_thread, @billing_turn,
   CASE WHEN @billing_thread IS NOT NULL THEN observed_account_plan END,
   @billing_uses_plan, @total_tokens
@@ -156,7 +156,8 @@ pub fn mint_sessionless_turn_id() -> FreeFormText<EVENT_FIELD_MAX_LEN> {
 }
 
 /// Writes an account's sessionless request, holding it for list pricing unless it expects
-/// a turn price. A repeated sighting or removed account writes no row.
+/// a turn price. Use the original credential generation when the caller held it for
+/// the request. A repeated sighting or removed account writes no row.
 #[expect(
     clippy::too_many_arguments,
     reason = "each is one column of the row, and a struct for them would be built at its one call"
@@ -164,6 +165,7 @@ pub fn mint_sessionless_turn_id() -> FreeFormText<EVENT_FIELD_MAX_LEN> {
 pub fn sessionless_usage_turn_statement(
     turn_id: &FreeFormText<EVENT_FIELD_MAX_LEN>,
     provider_account_id: &ProviderAccountId,
+    generation: Option<CredentialGeneration>,
     occurred_at: &WireInstant,
     daemon_started_at: &WireInstant,
     spend: &WindowTurnSpend,
@@ -177,6 +179,9 @@ pub fn sessionless_usage_turn_statement(
     let mut bindings = vec![
         text_binding("@turn_id", turn_id.as_str()),
         text_binding("@account_id", provider_account_id.as_str()),
+        generation.map_or((Cow::Borrowed("@generation"), Value::Null), |generation| {
+            credential_generation_binding("@generation", generation)
+        }),
         text_binding("@occurred_at", occurred_at.as_str()),
         model_binding(spend.model_id.as_ref()),
         count_binding("@input_tokens", spend.input_tokens),

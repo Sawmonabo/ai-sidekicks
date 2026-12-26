@@ -22,6 +22,7 @@ use tokio_util::task::TaskTracker;
 use super::CodexWriterLeft;
 use crate::app_server_protocol::TurnItemsView;
 use crate::notification_routing::CodexRoutedFrames;
+use crate::run::turn_end_waiters::CodexRecordExit;
 use crate::service::supervisor::{CodexService, CodexServiceId};
 use crate::session::calls::{CodexSessionCallDependencies, CodexSessionTask};
 use crate::session::establishment::answer_steer::CodexAnswerSteers;
@@ -29,10 +30,59 @@ use crate::session::establishment::continuation::CodexHeldLeadContinue;
 use crate::session::establishment::helpers::{CodexReopenedHelper, order_parents_first};
 use crate::session::establishment::{CodexInPlaceOutcome, CodexSessionEstablishment};
 use crate::session::inbound::{CodexSessionCall, CodexSessionInbound};
+use crate::session::lifecycle_call::{
+    CodexLifecycleCall, call_codex_lifecycle, let_go_codex_session_record,
+};
 use crate::session::owed_turn_ends::{end_owed_codex_helper_turn, end_owed_codex_turns};
+use crate::session::slots::CodexRecoveryGeneration;
 use crate::session::state::CodexSessionRecord;
 use crate::transport::connection::CodexAppServerConnection;
 use crate::transport::diagnostics::CodexTransportDiagnostic;
+
+/// Close admission on each agent's own slot in supervisor event order. The lead's
+/// session directory never owns these queues, bindings or helper subscriptions.
+pub(crate) fn resume_agents(
+    service: &Arc<CodexService>,
+    generation: CodexRecoveryGeneration,
+) -> impl Future<Output = ()> + use<> {
+    let connection = service.connection().ok();
+    let agents: Vec<_> = service
+        .attached_agents()
+        .into_iter()
+        .filter_map(|sender| {
+            let slots = sender.agent_slots.as_ref()?.upgrade()?;
+            slots.owe_resume(sender.session_id(), generation);
+            Some((sender, slots))
+        })
+        .collect();
+    let service = Arc::clone(service);
+    async move {
+        for (sender, slots) in agents {
+            let session = sender.session_id();
+            let claim = slots.claim_establishing(session).await;
+            slots.settle_resume(session, generation);
+            let (Ok(claim), Some(connection)) = (claim, &connection) else {
+                continue;
+            };
+            if !claim.live().is_some_and(|live| live.same_receiver(&sender)) {
+                continue;
+            }
+            let kept = call_codex_lifecycle(&sender, |reply| CodexLifecycleCall::ReopenAgent {
+                connection: Arc::clone(connection),
+                reply,
+            })
+            .await;
+            if matches!(kept, Ok(false))
+                && service
+                    .connection()
+                    .is_ok_and(|live| Arc::ptr_eq(&live, connection))
+            {
+                let_go_codex_session_record(&sender, CodexRecordExit::SessionContinues).await;
+                claim.vacate();
+            }
+        }
+    }
+}
 
 /// One resume in place, as a call carries it to the session's task.
 pub(crate) struct CodexInPlaceResumeCall {
@@ -55,6 +105,28 @@ pub(crate) struct CodexInPlaceResumeCall {
     /// The conversations a move let go on the service it left, `None` for a resume on the service
     /// the conversation already ran on.
     pub(crate) released: Option<CodexReleasedConversations>,
+}
+
+impl CodexInPlaceResumeCall {
+    /// A surviving agent keeps its binding and status sink across a reconnect.
+    pub(crate) fn for_agent(
+        record: &CodexSessionRecord,
+        establishment: &Arc<CodexSessionEstablishment>,
+        answer_steers: &Arc<CodexAnswerSteers>,
+    ) -> Option<Self> {
+        Some(Self {
+            establishment: Arc::clone(establishment),
+            service: Arc::clone(&record.service),
+            binding_id: record.binding_id.clone()?,
+            function_legs: ResumeFunctionLegs {
+                on_mcp_server_status: record.on_mcp_server_status.clone(),
+            },
+            writer_left: super::never_left(),
+            held_lead_continue: None,
+            answer_steers: Arc::clone(answer_steers),
+            released: None,
+        })
+    }
 }
 
 /// The conversations a move let go, each waited for on the service that holds it loaded, off the
@@ -150,7 +222,8 @@ pub(crate) async fn resume_codex_session_in_place(
             writer_left,
         )
         .await;
-    if matches!(&resumed.outcome.result, DriverResumeResult::Resumed { runs, .. } if !runs.is_empty())
+    if task.record.thread_settings.agent.is_none()
+        && matches!(&resumed.outcome.result, DriverResumeResult::Resumed { runs, .. } if !runs.is_empty())
     {
         task.routing
             .resumed_delivery_hold
@@ -167,11 +240,12 @@ pub(crate) async fn resume_codex_session_in_place(
         .await,
     );
     let is_resumed = matches!(resumed.outcome.result, DriverResumeResult::Resumed { .. });
-    if is_resumed
+    if let Some(connection) = resumed.connection.as_deref()
         && let Some(held) = &held_lead_continue
         && let Some(answer_steer) = establishment
             .continue_held_lead_in_place(
                 task.record,
+                connection,
                 resumed.status,
                 &resumed.listed_turns,
                 held,
@@ -181,14 +255,16 @@ pub(crate) async fn resume_codex_session_in_place(
     {
         answer_steers.send(answer_steer, task.record.inbound.clone());
     }
-    match released {
+    match (released, resumed.connection.as_deref()) {
         // A move whose new service was lost keeps the record on the service it was on, so the
         // helpers it let go are reopened there; any other failure lets the record go.
-        Some(released) if is_resumed || resumed.outcome.is_service_lost => {
+        (Some(released), _) if is_resumed || resumed.outcome.is_service_lost => {
             reopen_released_codex_helpers(task, released);
         }
-        None if is_resumed => routed.extend(reopen_bound_codex_helpers(task, dependencies).await),
-        Some(_) | None => {}
+        (None, Some(connection)) => {
+            routed.extend(reopen_bound_codex_helpers(task, dependencies, connection).await);
+        }
+        (Some(_), _) | (None, None) => {}
     }
     (resumed.outcome, routed)
 }
@@ -271,20 +347,16 @@ fn read_session_connection(task: &CodexSessionTask<'_>) -> Option<Arc<CodexAppSe
     }
 }
 
-// Reopens, parents first, each helper whose child run the record still binds on the session's
-// connection, registered on its service, and routes the owed end of each whose newest turn the
-// reopen shows over. A refused reopen is logged and the rest go on. Answers the frames the ends
-// produced.
+// Reopen parents first on the same dial as the resumed conversation. A later recovery
+// owns any replacement connection.
 async fn reopen_bound_codex_helpers(
     task: &mut CodexSessionTask<'_>,
     dependencies: &CodexSessionCallDependencies,
+    connection: &CodexAppServerConnection,
 ) -> CodexRoutedFrames {
     let mut routed = CodexRoutedFrames::default();
-    let Some(connection) = read_session_connection(task) else {
-        return routed;
-    };
     for helper in list_bound_codex_helpers(task) {
-        routed.extend(reopen_bound_codex_helper(task, dependencies, &connection, &helper).await);
+        routed.extend(reopen_bound_codex_helper(task, dependencies, connection, &helper).await);
     }
     routed
 }
@@ -371,6 +443,8 @@ async fn reopen_bound_codex_helper(
 ) -> CodexRoutedFrames {
     let record = &*task.record;
     let session_id = record.session_id;
+    let service = Arc::clone(&record.service);
+    let adoption = service.begin_request_adoption(std::slice::from_ref(&helper.thread_id));
     match record
         .reopen_thread(
             &dependencies.forks.services,
@@ -386,6 +460,8 @@ async fn reopen_bound_codex_helper(
             newest_turn: Some(newest),
             ..
         }) => {
+            adoption.reconcile(&helper.thread_id, &newest);
+            drop(adoption);
             end_owed_codex_helper_turn(
                 &mut *task.routing,
                 &dependencies.forks.delivery,

@@ -56,11 +56,12 @@ impl CodexServiceEvents for CodexDriverServiceEvents {
                 parts.recovery.remember_exit(service, exit.clone());
             }
             parts.voice_calls.service_closed(service, &parts.tasks);
-            parts.recovery.begin_turn_ends(service);
+            parts
+                .tasks
+                .spawn(parts.recovery.end_turns_on_exit(service, exit));
+        } else {
+            log_event_before_any_session(service, "process exited");
         }
-        self.spawn(service, "process exited", |parts, service| async move {
-            parts.recovery.end_turns_on_exit(&service, exit).await;
-        });
     }
 
     fn recovered(&self, service: &Arc<CodexService>, cause: CodexServiceRecoveryCause) {
@@ -71,13 +72,14 @@ impl CodexServiceEvents for CodexDriverServiceEvents {
         // Marked here, in the service's own event order, before the service reads as up.
         let ended = parts.recovery.take_exit(service);
         let generation = parts.recovery.owe_resumes(service);
+        let agents = crate::session::recovery::in_place_resume::resume_agents(service, generation);
         let tasks = parts.tasks.clone();
         let service = Arc::clone(service);
         tasks.spawn(async move {
-            parts
-                .recovery
-                .recover(&service, cause, generation, ended)
-                .await;
+            tokio::join!(
+                parts.recovery.recover(&service, cause, generation, ended),
+                agents
+            );
         });
     }
 
@@ -144,6 +146,9 @@ impl CodexServiceEvents for CodexDriverServiceEvents {
         if let Some(parts) = self.link.parts() {
             parts.voice_calls.service_closed(service, &parts.tasks);
             parts.recovery.forget_retired(service);
+            parts
+                .tasks
+                .spawn(parts.release.forget_service(service.id()));
         }
     }
 }

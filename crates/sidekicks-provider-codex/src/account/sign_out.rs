@@ -6,20 +6,26 @@
 //! through the same code in Codex.
 
 use std::path::Path;
+use std::sync::Mutex;
 
 use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
 use sidekicks_platforms::Spawner;
 use sidekicks_provider::account::errors::ProviderAccountRegistryError;
+use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::ProviderAccountFolders;
+use sidekicks_provider::driver::contract::account::ProviderSignOutProgress;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_std::mutex_lock::lock;
 
 use crate::account::{CodexAccountLegs, account_service_home};
-use crate::app_server_protocol::ACCOUNT_LOGOUT_METHOD;
 use crate::service::command::run_codex_command_to_exit;
 use crate::service::home::{CodexHomeKind, CodexServiceHome};
+use crate::service::process::LaunchFolders;
+use crate::service::registry::account_home_read::HeldServiceOnHome;
 use crate::service::registry::home_exec_switches;
+use crate::service::supervisor::CodexProgramResolver;
 use crate::service::supervisor::start::compose_codex_native_launch;
-use crate::service::supervisor::{CodexProgramResolver, CodexService};
+use crate::session::errors::CodexError;
 
 /// The Codex subcommand that signs the home it runs in out.
 const CODEX_SIGN_OUT_SUBCOMMAND: &str = "logout";
@@ -38,24 +44,36 @@ pub(super) async fn sign_out_codex_home(
     legs: &CodexAccountLegs,
     provider_account_id: ProviderAccountId,
     folders: ProviderAccountFolders,
+    progress: &mut ProviderSignOutProgress,
 ) -> Result<(), DriverError> {
-    let codex_home = folders.configuration_folder;
-    if is_api_key_account(legs, &provider_account_id).await? {
-        let Some(service) = legs.registry.serving_service_on(&codex_home) else {
+    folders
+        .verify()
+        .await
+        .map_err(|error| DriverError::Internal(Box::new(error)))?;
+    let held = if is_api_key_account(legs, &provider_account_id).await? {
+        let Some(held) = legs
+            .registry
+            .hold_api_key_service(&provider_account_id, &folders)
+            .await?
+        else {
+            progress.confirmed();
             return Ok(());
         };
-        service
-            .ensure_started(service.dependencies().startup_timeout)
-            .await?;
-        return log_out(&service).await;
-    }
-    let held = legs
-        .registry
-        .hold_credential_service(account_service_home(provider_account_id, codex_home))
-        .await?;
-    let signed_out = log_out(held.service()).await;
-    held.release().await;
-    signed_out
+        held
+    } else {
+        let home = account_service_home(
+            provider_account_id.clone(),
+            folders.configuration_folder.clone(),
+        );
+        legs.registry
+            .hold_credential_service(home, &folders)
+            .await?
+    };
+    let signed_out = held
+        .access(|_| log_out(&held, &provider_account_id, progress))
+        .await;
+    let retired = held.release().await;
+    signed_out.and(retired).map_err(DriverError::from)
 }
 
 /// Runs `codex logout` in `folders`' Codex home with the account home's own switches, its sign-in
@@ -70,18 +88,21 @@ pub(super) async fn run_codex_sign_out(
     data_folder: &Path,
     provider_account_id: ProviderAccountId,
     folders: ProviderAccountFolders,
+    sqlite: Option<&ReadFolder>,
+    progress: &mut ProviderSignOutProgress,
 ) -> Result<(), DriverError> {
     let home = CodexServiceHome {
-        codex_home: folders.configuration_folder,
-        kind: CodexHomeKind::Account(provider_account_id),
+        codex_home: folders.configuration_folder.clone(),
+        kind: CodexHomeKind::Account(provider_account_id.clone()),
     };
+    let selected = LaunchFolders::account(&folders, sqlite);
     let executable = program.resolve(&home).await?;
     let mut arguments = home_exec_switches(&home.kind);
     arguments.push(CODEX_SIGN_OUT_SUBCOMMAND.to_owned());
     let launch = compose_codex_native_launch(data_folder, &executable, arguments)
         .await?
         .launch;
-    run_codex_command_to_exit(spawner, launch)
+    run_codex_command_to_exit(spawner, launch, &provider_account_id, &selected, progress)
         .await
         .map_err(|error| DriverError::Internal(Box::new(error)))
 }
@@ -104,12 +125,37 @@ async fn is_api_key_account(
     }
 }
 
-// Sends the sign-out on `service`, which is up.
-async fn log_out(service: &CodexService) -> Result<(), DriverError> {
-    service
-        .connection()?
-        .request(ACCOUNT_LOGOUT_METHOD, &())
-        .await?;
+// Record the provider's answer before checking the service again or waiting on
+// retirement. Either can fail or time out after Codex has removed the sign-in.
+async fn log_out(
+    held: &HeldServiceOnHome,
+    account: &ProviderAccountId,
+    progress: &mut ProviderSignOutProgress,
+) -> Result<(), CodexError> {
+    let changed = || CodexError::Transport {
+        detail: "The Codex account or connection changed.".to_owned(),
+        cause: None,
+    };
+    let service = held.service();
+    let connection = service.connection()?;
+    let payment = service
+        .current_payment(account, &connection)
+        .ok_or_else(changed)?;
+    let result = {
+        let progress = Mutex::new(&mut *progress);
+        connection
+            .log_out(&payment, Some((held, &|| lock(&progress).started())))
+            .await
+    };
+    match &result {
+        Ok(()) => progress.confirmed(),
+        Err(CodexError::Unanswered { .. }) => {}
+        Err(_) => progress.refused(),
+    }
+    result?;
+    if payment.is_cancelled() || !service.serves_account_on(account, &connection) {
+        return Err(changed());
+    }
     Ok(())
 }
 
@@ -123,7 +169,7 @@ mod tests {
     use sidekicks_provider::account::registry::open_test_registry;
     use sidekicks_provider::driver::ProviderAccountFolders;
     use sidekicks_provider::driver::contract::account::{
-        HelperModeAccountLegs, ProviderAccountLegs,
+        HelperModeAccountLegs, ProviderAccountLegs, ProviderSignOutProgress,
     };
     use sidekicks_provider::driver::helper_mode_services_over;
     use sidekicks_provider::driver::schema::schema_parts;
@@ -174,8 +220,9 @@ mod tests {
             assert_eq!(request["params"], Value::Null, "{request}");
             scripted.script.answer(&request, &json!({}));
         };
+        let mut progress = ProviderSignOutProgress::default();
         let (signed_out, ()) = tokio::join!(
-            legs.sign_out_home(test_provider_account_id(), named),
+            legs.sign_out_home(test_provider_account_id(), named, &mut progress),
             answered
         );
         signed_out.expect("the named home's service signs out");
@@ -184,9 +231,13 @@ mod tests {
         let other_folders = ProviderAccountFolders::existing(other.path(), other.path())
             .expect("the other account's folders are identified");
         let other_account = ProviderAccountId::new("account-2".to_owned()).expect("a valid id");
-        legs.sign_out_home(other_account, other_folders)
-            .await
-            .expect_err("a home with no Codex of its own starts one, which the test's cannot");
+        legs.sign_out_home(
+            other_account,
+            other_folders,
+            &mut ProviderSignOutProgress::default(),
+        )
+        .await
+        .expect_err("a home with no Codex of its own starts one, which the test's cannot");
         assert!(
             scripted
                 .script
@@ -239,12 +290,20 @@ mod tests {
             .await
             .expect("the refusal is planted");
 
-        legs.sign_out_home(test_provider_account_id(), named.clone())
-            .await
-            .expect("the sign-out exits cleanly");
-        legs.sign_out_home(test_provider_account_id(), refusing.clone())
-            .await
-            .expect_err("a sign-out that exits 1 is no sign-out");
+        legs.sign_out_home(
+            test_provider_account_id(),
+            named.clone(),
+            &mut ProviderSignOutProgress::default(),
+        )
+        .await
+        .expect("the sign-out exits cleanly");
+        legs.sign_out_home(
+            test_provider_account_id(),
+            refusing.clone(),
+            &mut ProviderSignOutProgress::default(),
+        )
+        .await
+        .expect_err("a failed exit does not confirm sign-out");
 
         let recorded = tokio::fs::read_to_string(&record)
             .await

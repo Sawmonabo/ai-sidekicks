@@ -29,6 +29,7 @@ use crate::transport::connection::CodexAppServerConnection;
 
 pub(super) mod attribution;
 pub(super) mod compose;
+pub(crate) mod distribution;
 pub(super) mod observe;
 pub(crate) mod plugins;
 mod project_file;

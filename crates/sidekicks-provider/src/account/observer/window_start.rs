@@ -25,7 +25,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use futures::FutureExt as _;
 use rusqlite::OptionalExtension as _;
@@ -42,6 +42,7 @@ use sidekicks_store::database::statement::{
 };
 use sidekicks_store::database::stored_column::optional_text_column;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::time::{Instant, timeout_at};
 
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::observer::{
@@ -50,12 +51,21 @@ use crate::account::observer::{
 };
 use crate::account::registry::{HealthObserver, RegisteredAccount, refusal_or_failure};
 use crate::account::usage_turns::unpriced::UnpricedUsageKey;
-use crate::account::usage_turns::{mint_sessionless_turn_id, sessionless_usage_turn_statement};
+use crate::account::usage_turns::{
+    credential_generation_binding, mint_sessionless_turn_id, sessionless_usage_turn_statement,
+};
 use crate::account::wake_helper::MachineWakeHelper;
-use crate::driver::contract::account::{ProviderWindowTurnLegs, WindowTurnAnswer, WindowTurnSpend};
+use crate::driver::contract::account::{
+    ProviderWindowTurnLegs, WindowTurnAnswer, WindowTurnReceipt,
+};
+use crate::driver::contract::error::DriverError;
 use crate::driver::ports::HeldRequest;
 
 const WINDOW_START_JOB: &str = "provider account window start";
+
+// A detached turn may take 30 seconds to acknowledge its interrupt. Leave time
+// for the driver to collect the final buffered usage before releasing the home.
+const WINDOW_TURN_SETTLEMENT: Duration = Duration::from_secs(35);
 
 const SELECT_WINDOW_RESETS_SQL: &str = "SELECT COALESCE(windows.resets_at, windows.last_reset_at)
        FROM provider_account_usage_windows AS windows
@@ -71,7 +81,9 @@ const SELECT_WINDOW_START_SENT_SQL: &str = "
 static RECORD_WINDOW_START_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE provider_accounts
-     SET window_start_sent_at = @sent_at, updated_at = {DATABASE_NOW_SQL}
+     SET window_start_sent_at = CASE WHEN credential_generation = @generation THEN @sent_at
+                                      ELSE window_start_sent_at END,
+         updated_at = {DATABASE_NOW_SQL}
    WHERE account_id = @account_id AND removal_intent = 0"
     )
 });
@@ -441,51 +453,90 @@ impl ObserverShared {
             };
             return self.schedule_reset(&account, reset).await;
         }
-        match tokio::time::timeout(
-            READ_BOUND,
+        self.read_window_turn(&account, |receipt| {
             legs.start_window(
                 account.account_id.clone(),
                 folders,
                 account.observed_auth_mode,
-            ),
-        )
+                receipt,
+            )
+        })
         .await
-        {
-            Ok(Ok(WindowTurnAnswer::Spent(spends))) => {
-                self.record_window_turn(&account, &spends).await?;
-            }
-            Ok(Ok(WindowTurnAnswer::Refused)) => {
-                tracing::warn!("the provider refused an account's window-start turn");
-            }
-            Ok(Err(error)) => {
-                tracing::warn!(
-                    error = &error as &(dyn std::error::Error + 'static),
-                    "an account's window-start turn failed"
-                );
-            }
-            Err(_elapsed) => tracing::warn!("an account's window-start turn took too long"),
-        }
-        Ok(())
+        .map(|_| ())
     }
 
-    /// Writes a turn that starts `account`'s closed windows: a usage row for each of its requests'
-    /// `spends`, held and with no session, and its time on the account's row, in one write, then
-    /// hands each row's request to the repricing. Fails with
-    /// [`ProviderAccountRegistryError::NotFound`] for an account not registered, keeping nothing;
-    /// a hand-off that fails leaves its held row to the next start.
-    pub(super) async fn record_window_turn(
+    /// Keep the payer through cancellation of a dispatched turn. Only the receipt
+    /// can outlive the read deadline. Fails if its spend cannot be recorded.
+    pub(super) async fn read_window_turn<T, F>(
         &self,
         account: &RegisteredAccount,
-        spends: &[WindowTurnSpend],
+        start: impl FnOnce(WindowTurnReceipt) -> F,
+    ) -> Result<Option<T>, ProviderAccountObserverError>
+    where
+        F: Future<Output = Result<T, DriverError>>,
+    {
+        let deadline = Instant::now() + READ_BOUND;
+        let clock = Arc::clone(&self.wall_clock);
+        let receipt = WindowTurnReceipt::until(deadline, move || clock.now());
+        let answer = {
+            let mut read = std::pin::pin!(start(receipt.clone()));
+            match timeout_at(deadline, &mut read).await {
+                Ok(Ok(answer)) => (Instant::now() < deadline).then_some(answer),
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "an account's window-start turn failed"
+                    );
+                    None
+                }
+                Err(_elapsed) => {
+                    tracing::warn!("an account's window-start turn took too long");
+                    if receipt.sent_at().is_some()
+                        && receipt.answer().is_none()
+                        && timeout_at(deadline + WINDOW_TURN_SETTLEMENT, read)
+                            .await
+                            .is_err()
+                    {
+                        tracing::warn!("a window-start turn did not settle after its deadline");
+                    }
+                    None
+                }
+            }
+        };
+        self.record_window_turn(account, receipt).await?;
+        Ok(answer)
+    }
+
+    /// Writes a confirmed turn even when the rest of the read failed or expired. One write
+    /// stores each request's held usage row and the turn's time on the original account.
+    /// Fails with [`ProviderAccountRegistryError::NotFound`] for an unregistered account.
+    /// A failed hand-off to repricing leaves its held row for the next start.
+    async fn record_window_turn(
+        &self,
+        account: &RegisteredAccount,
+        receipt: WindowTurnReceipt,
     ) -> Result<(), ProviderAccountObserverError> {
+        let spends = match receipt.answer() {
+            Some(WindowTurnAnswer::Spent(spends)) => spends,
+            Some(WindowTurnAnswer::Refused) => {
+                tracing::warn!("the provider refused an account's window-start turn");
+                return Ok(());
+            }
+            None => return Ok(()),
+        };
         let provider_account_id = &account.account_id;
-        let sent_at = ladder::wire_instant(self.wall_clock.now());
+        let sent_at = ladder::wire_instant(
+            receipt
+                .sent_at()
+                .expect("the driver started the confirmed turn"),
+        );
         let mut statements: Vec<WriteStatement> = spends
             .iter()
             .map(|spend| {
                 sessionless_usage_turn_statement(
                     &mint_sessionless_turn_id(),
                     provider_account_id,
+                    Some(account.credential_generation),
                     &sent_at,
                     &self.daemon_started_at,
                     spend,
@@ -502,6 +553,7 @@ impl ObserverShared {
             sql: std::borrow::Cow::Borrowed(RECORD_WINDOW_START_SQL.as_str()),
             bindings: StatementBindings::Named(vec![
                 text_binding("@account_id", provider_account_id.as_str()),
+                credential_generation_binding("@generation", account.credential_generation),
                 text_binding("@sent_at", sent_at.as_str()),
             ]),
             expected_row_count: Some(1),

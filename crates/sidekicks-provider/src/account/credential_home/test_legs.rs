@@ -9,7 +9,8 @@ use crate::account::registry::ProviderAccountRegistry;
 use crate::driver::ProviderAccountFolders;
 use crate::driver::contract::account::{
     ProviderAccountLegs, ProviderMemoryImportLegs, ProviderObserveLegs, ProviderSignInLegs,
-    ProviderSwitchLegs, ProviderTokenLimitsLegs, ProviderTokenStatusLegs, ProviderWindowTurnLegs,
+    ProviderSignOutProgress, ProviderSwitchLegs, ProviderTokenLimitsLegs, ProviderTokenStatusLegs,
+    ProviderWindowTurnLegs,
 };
 use crate::driver::contract::error::DriverError;
 
@@ -50,26 +51,29 @@ impl RecordedSignOuts {
 }
 
 impl ProviderAccountLegs for RecordedSignOuts {
-    fn sign_out_home(
-        &self,
+    fn sign_out_home<'call>(
+        &'call self,
         provider_account_id: ProviderAccountId,
         folders: ProviderAccountFolders,
-    ) -> BoxFuture<'_, Result<(), DriverError>> {
-        let is_refused = self.refused.contains(&provider_account_id);
-        let is_hanging = self.is_hanging;
-        self.signed_out
-            .lock()
-            .expect("the record is not poisoned")
-            .push((provider_account_id, folders));
+        progress: &'call mut ProviderSignOutProgress,
+    ) -> BoxFuture<'call, Result<(), DriverError>> {
         Box::pin(async move {
-            if is_hanging {
+            let is_refused = self.refused.contains(&provider_account_id);
+            self.signed_out
+                .lock()
+                .expect("the record is not poisoned")
+                .push((provider_account_id, folders));
+            progress.started();
+            if self.is_hanging {
                 std::future::pending::<()>().await;
             }
             if is_refused {
+                progress.refused();
                 return Err(DriverError::Internal(
                     "the provider refused the sign-out".into(),
                 ));
             }
+            progress.confirmed();
             Ok(())
         })
     }

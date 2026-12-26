@@ -404,9 +404,9 @@ refusal_codes! {
     /// from the account; `data.fields` carries the reset time when the provider gives one.
     ProviderAccountAllowanceExhausted = "provider.account.allowanceExhausted"
         (ResourceExhausted, 429);
-    /// The keychain refused to delete a pasted credential. Sign-out leaves the account unchanged,
-    /// while removal keeps it marked until the next start. `data.fields.cause` is `locked` or
-    /// `unavailable`.
+    /// The keychain could not confirm deletion or cleanup. Sign-out reports the login outcome
+    /// in `data.fields.signOutOutcome`. Removal keeps the account marked until the next start.
+    /// `data.fields.cause` is `locked` or `unavailable`.
     ProviderAccountCredentialDestroyRefused = "provider.account.credentialDestroyRefused"
         (Unavailable, 503);
     /// The account's credential home is missing, unreadable, or structurally unusable.
@@ -446,7 +446,7 @@ refusal_codes! {
     ProviderAccountPermissionDenied = "provider.account.permissionDenied" (PermissionDenied, 403);
     /// Only accounts added with a pasted key or token can have a user-supplied name.
     ProviderAccountRenameRefused = "provider.account.renameRefused" (FailedPrecondition, 409);
-    /// A reset or removal cannot begin while another operation holds this account.
+    /// Another operation holds the account or a sign-in may still be using its browser callback.
     ProviderAccountSignInInFlight = "provider.account.signInInFlight" (FailedPrecondition, 409);
     /// Brokered sign-in was requested for a provider whose pinned flow emits neither an
     /// authorization URL nor a device code, so there is nothing the person could act on.

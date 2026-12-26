@@ -1,16 +1,18 @@
-//! A folder's owner and access list on Windows, read through a handle open on it, and the accounts
-//! a private folder of the user's may be owned by or let in.
+//! File and directory access lists on Windows, read and checked through open handles.
 
 use std::fs::File;
 use std::io;
 use std::os::windows::io::AsRawHandle as _;
 
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FALSE, LocalFree};
-use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+use windows_sys::Win32::Security::Authorization::{
+    GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo,
+};
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetAce,
-    GetSecurityDescriptorControl, INHERIT_ONLY_ACE, IsWellKnownSid, OBJECT_INHERIT_ACE,
-    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
+    EqualSid, GetAce, GetSecurityDescriptorControl, INHERIT_ONLY_ACE, IsValidAcl, IsWellKnownSid,
+    OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION,
     WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
@@ -18,17 +20,17 @@ use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS
 
 use crate::windows::process_user::{ProcessUser, sid_text};
 
-/// A folder's owner and access list, which point into the security descriptor it holds and frees
+/// An entry's owner and access list, which point into the security descriptor it holds and frees
 /// on drop.
 pub(crate) struct FolderSecurity {
-    /// The folder's owner, alive as long as this value.
+    /// The entry's owner, alive as long as this value.
     pub(crate) owner: PSID,
     access_list: *mut ACL,
     descriptor: PSECURITY_DESCRIPTOR,
 }
 
 impl FolderSecurity {
-    /// The owner and access list of the folder `opened`, a handle open with `READ_CONTROL`. Fails
+    /// The owner and access list of the entry `opened`, a handle open with `READ_CONTROL`. Fails
     /// with the system's error from the read.
     pub(crate) fn read(opened: &File) -> io::Result<Self> {
         let mut owner: PSID = std::ptr::null_mut();
@@ -61,9 +63,90 @@ impl FolderSecurity {
     /// Whether the directory and its children are protected by exactly one full-access
     /// grant to the owning user. A private service socket requires this stricter policy.
     pub(crate) fn is_user_only(&self, user: &ProcessUser) -> io::Result<bool> {
-        if self.owner.is_null() || !user.has_sid(self.owner) || self.access_list.is_null() {
+        self.sole_grant(user, CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE)
+    }
+
+    /// Require the protected, non-inheriting file grant requested at creation.
+    /// Refuse a volume that ignored the descriptor or an unexpected owner or grant.
+    pub(crate) fn check_private_file(opened: &File) -> io::Result<()> {
+        if !Self::read(opened)?.sole_grant(&ProcessUser::of_this_process()?, 0)? {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
+    /// Apply this original DACL to a new, exclusively held stage. Refuse a null
+    /// DACL, which would grant everyone access, or a failed security operation.
+    pub(crate) fn copy_to_stage(&self, stage: &File) -> io::Result<()> {
+        self.checked_list()?;
+        let inheritance = if self.protected()? {
+            PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            UNPROTECTED_DACL_SECURITY_INFORMATION
+        };
+        // SAFETY: the stage has WRITE_DAC, the DACL lives in self, and no other
+        // descriptor component is selected or passed to the system.
+        let status = unsafe {
+            SetSecurityInfo(
+                stage.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | inheritance,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                self.access_list,
+                std::ptr::null(),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status.cast_signed()));
+        }
+        Ok(())
+    }
+
+    /// Compare the actual owner, inheritance policy and ordered entries by handle.
+    /// Fail on unreadable security or an absent or malformed list.
+    pub(crate) fn matches_file(&self, file: &File) -> io::Result<bool> {
+        let current = Self::read(file)?;
+        let expected = self.checked_list()?;
+        let actual = current.checked_list()?;
+        // SAFETY: both checked owner SIDs live in their respective descriptors.
+        if unsafe { EqualSid(self.owner, current.owner) } == FALSE
+            || self.protected()? != current.protected()?
+            || expected.AceCount != actual.AceCount
+        {
             return Ok(false);
         }
+        for index in 0..expected.AceCount {
+            if self.entry_bytes(index)? != current.entry_bytes(index)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn checked_list(&self) -> io::Result<&ACL> {
+        if self.owner.is_null() || self.access_list.is_null() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        // SAFETY: GetSecurityInfo returned this non-null list in the live descriptor.
+        if unsafe { IsValidAcl(self.access_list) } == FALSE {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // SAFETY: the valid list lives as long as self.
+        Ok(unsafe { &*self.access_list })
+    }
+
+    fn entry_bytes(&self, index: u16) -> io::Result<&[u8]> {
+        let entry = self.entry(index)?;
+        // SAFETY: GetAce located an entry in the validated ACL. Its header gives
+        // the byte length including the header, excluding unused space in the ACL.
+        Ok(unsafe {
+            let size = usize::from((*entry.cast::<ACE_HEADER>()).AceSize);
+            std::slice::from_raw_parts(entry.cast::<u8>(), size)
+        })
+    }
+
+    fn protected(&self) -> io::Result<bool> {
         let mut control = 0;
         let mut revision = 0;
         // SAFETY: the descriptor lives in self and the outputs are writable.
@@ -73,15 +156,21 @@ impl FolderSecurity {
         {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: the non-null list lives in the descriptor.
-        if control & SE_DACL_PROTECTED == 0 || unsafe { (*self.access_list).AceCount } != 1 {
+        Ok(control & SE_DACL_PROTECTED != 0)
+    }
+
+    fn sole_grant(&self, user: &ProcessUser, flags: u32) -> io::Result<bool> {
+        if self.owner.is_null() || !user.has_sid(self.owner) || self.access_list.is_null() {
+            return Ok(false);
+        }
+        if !self.protected()? || self.checked_list()?.AceCount != 1 {
             return Ok(false);
         }
         let entry = self.entry(0)?;
         // SAFETY: each entry starts with the header.
         let header = unsafe { *entry.cast::<ACE_HEADER>() };
         if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE
-            || u32::from(header.AceFlags) != (CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE)
+            || u32::from(header.AceFlags) != flags
         {
             return Ok(false);
         }
@@ -91,7 +180,7 @@ impl FolderSecurity {
         Ok(mask == FILE_ALL_ACCESS && user.has_sid(sid))
     }
 
-    // Both callers check the list and its entry count first.
+    // Callers check the list and its entry count first.
     fn entry(&self, index: u16) -> io::Result<*mut std::ffi::c_void> {
         let mut entry = std::ptr::null_mut();
         // SAFETY: the index is below the count. The call returns a pointer into the list.

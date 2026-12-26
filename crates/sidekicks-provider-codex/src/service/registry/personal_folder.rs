@@ -178,7 +178,7 @@ impl CodexServiceRegistry {
                 return Err(internal(io::ErrorKind::NotADirectory.into()));
             }
         }
-        let service = self.register_home(home, None, socket, Arc::clone(&dependencies))?;
+        let service = self.register_home(home, None, None, socket, Arc::clone(&dependencies))?;
         if !is_terminal_reach_home(service.home()) {
             return Err(internal(io::Error::other(
                 "An account is using the terminal folder.",
@@ -284,19 +284,6 @@ impl CodexServiceRegistry {
             if beside || service.terminal_sessions().await?.is_empty() {
                 return Ok(hold);
             }
-        }
-    }
-
-    /// A late replacement on the home socket may already be serving a terminal client.
-    pub(super) async fn discard_replacement(&self, service: Arc<CodexService>, beside: bool) {
-        if beside {
-            if service.retire().await.is_err() {
-                // A later shutdown must still be able to retry the pinned stop.
-                self.lock().replaced.push(service);
-            }
-        } else {
-            self.lock().replaced.push(Arc::clone(&service));
-            drop(self.retire_once_free(service));
         }
     }
 

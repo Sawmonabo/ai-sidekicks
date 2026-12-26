@@ -5,27 +5,27 @@
 //! no session of the app runs on. A service listens on the home's own control socket, which a
 //! terminal's plain `codex` joins, except for a planned restart's or a build move's second
 //! service, which takes a socket of its own beside it under a name no daemon start reuses, the
-//! terminal home's socket then pointed at it. The capability read and each MCP sign-in run one
-//! short-lived service of their own on a folder of the daemon's own, which the registry never
-//! holds, and a read or an account act no session names, on an account's home with no lasting
+//! terminal home's socket then pointed at it. Each MCP sign-in runs one short-lived service
+//! outside the registry. A capability probe runs a private transient service. A read or an
+//! account act no session names, on an account's home with no lasting
 //! service to run on or on the person's own folder with no fitting service there, runs a transient
 //! one on a socket of its own beside the home's, which the registry holds only until it has
 //! stopped; on an account's home every holder of the same kind shares that one.
 
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::future::{BoxFuture, join_all};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_platforms::{CAN_LINK_A_SOCKET, create_private_folder};
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_platforms::CAN_LINK_A_SOCKET;
+use sidekicks_platforms::wsl::LaunchPolicy;
+use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
 use sidekicks_provider::service_log::provider_service_log_file_of_key;
-use sidekicks_provider::wsl::GuestHome;
-use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::mutex_lock::lock;
 use tokio::runtime::Handle;
 use tokio::time::Instant;
@@ -33,16 +33,15 @@ use tokio::time::Instant;
 use crate::DESCRIPTOR;
 use crate::account::{CODEX_EPHEMERAL_CREDENTIAL_STORE, CODEX_FILE_CREDENTIAL_STORE};
 use crate::mcp::inspection::CodexMcpObservations;
-use crate::service::home::{
-    CodexConversationHome, CodexHomeKind, CodexServiceHome, CodexServiceKind,
-};
+use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
 use crate::service::record::recorded_home_keys;
 use crate::service::registry::personal_folder::stored_turns::StoredTurnWaits;
-use crate::service::registry::retire::{AccountAdmission, HomeLookup, retire_service};
+use crate::service::registry::replacement::PendingReplacement;
+use crate::service::registry::retire::retire_service;
 use crate::service::registry::transient::SharedTransients;
 use crate::service::socket_link::{SocketLinkMove, is_listening, prepare_socket_link};
 use crate::service::start_lock::take_codex_start_lock;
-use crate::service::supervisor::own_record::mark_own_record_replaced;
+use crate::service::supervisor::own_record::prepare_record_replacement;
 use crate::service::supervisor::start::kept_records::read_running_kept_services;
 use crate::service::supervisor::start::kept_records::stop::{
     KeptServicesStop, report_kept_service_unstopped, stop_kept_services,
@@ -57,9 +56,12 @@ use crate::session::errors::CodexError;
 
 pub(crate) mod account_home_read;
 mod distribution;
+mod home;
+mod replacement;
 mod retire;
+pub(super) use retire::AccountAdmissions;
 mod scratch;
-pub(crate) use distribution::personal_folder;
+pub(crate) use distribution::{PurgeSelection, personal_folder};
 mod kept_joins;
 pub(crate) mod personal_folder;
 pub(crate) mod steps;
@@ -72,8 +74,7 @@ const CODEX_CONTROL_SOCKET_FOLDER: &str = "app-server-control";
 /// The home's own control socket's name in that folder.
 const CODEX_HOME_SOCKET_NAME: &str = "app-server-control.sock";
 
-/// The folder under the daemon's data folder the capability read's service runs in as its home,
-/// made empty before each read and removed after it.
+/// The parent of each capability probe's private home under the daemon's data folder.
 pub(crate) const CODEX_CAPABILITY_READ_FOLDER: &str = "codex-capability-read";
 
 /// The folder under the daemon's data folder the switching service runs in as its home, apart
@@ -93,7 +94,7 @@ pub(crate) trait CodexHomeResolver: Send + Sync {
     fn codex_home_for<'call>(
         &'call self,
         provider_account_id: &'call ProviderAccountId,
-    ) -> BoxFuture<'call, Result<CodexServiceHome, DriverError>>;
+    ) -> BoxFuture<'call, Result<(ProviderAccountFolders, CodexHomeKind), DriverError>>;
 
     /// The native terminal's home and whether Codex uses its default, read together so a
     /// login refresh cannot cause an explicit override to be created.
@@ -122,11 +123,13 @@ pub(crate) struct CodexServiceRegistry {
 #[derive(Default)]
 struct RegisteredServices {
     by_home: HashMap<PathBuf, Arc<CodexService>>,
+    // Services starting beside an original, including any still retiring after a failed swap.
+    replacing: HashMap<CodexServiceId, Arc<CodexService>>,
     // Services that left their home and are ending, so a shutdown meanwhile stops them too: those a
     // planned restart took over from until they are retired, and the one the switch-off stops.
     replaced: Vec<Arc<CodexService>>,
     // A lookup may only publish while its account still permits admission.
-    admissions: HashMap<ProviderAccountId, AccountAdmission>,
+    admissions: Arc<AccountAdmissions>,
     // A failed account withdrawal remains retryable even after forgetting its carried login.
     withdrawing: HashMap<CodexServiceId, ProviderAccountId>,
     // Services held by the reads and account acts no session names, on an account's home or the
@@ -163,129 +166,18 @@ impl CodexServiceRegistry {
         homes: Arc<dyn CodexHomeResolver>,
         dependencies: Arc<CodexServiceDependencies>,
     ) -> Self {
+        let services = RegisteredServices {
+            admissions: Arc::clone(&dependencies.switching.admissions),
+            ..RegisteredServices::default()
+        };
         Self {
             homes,
             dependencies,
             mcp_observations: CodexMcpObservations::default(),
-            services: Arc::default(),
+            services: Arc::new(Mutex::new(services)),
             stored_turn_waits: Mutex::default(),
             terminal_changes: Arc::new(sidekicks_std::keyed_lock::KeyedLock::new()),
         }
-    }
-
-    /// The service of `provider_account_id`'s home, made but not started when it is the home's
-    /// first use. Fails as the home's resolve does.
-    pub(crate) async fn service_for(
-        &self,
-        provider_account_id: &ProviderAccountId,
-    ) -> Result<Arc<CodexService>, DriverError> {
-        let lookup = self.lock().begin_lookup(provider_account_id)?;
-        let home = self.homes.codex_home_for(provider_account_id).await?;
-        self.service_on_home(home, Some(lookup))
-            .map_err(DriverError::from)
-    }
-
-    /// The one switching service, on [`CODEX_SWITCHING_HOME_FOLDER`] under the data folder, made
-    /// but not started when it is the home's first use, the home's folder made first. Fails when
-    /// the folder cannot be made.
-    async fn switching_service(
-        &self,
-        account: Option<&ProviderAccountId>,
-    ) -> Result<Arc<CodexService>, DriverError> {
-        let codex_home = switching_home(&self.dependencies.data_folder);
-        let lookup = {
-            let mut services = self.lock();
-            let lookup = account.map(|id| services.begin_lookup(id)).transpose()?;
-            services.check_lookup(lookup.as_ref(), &codex_home)?;
-            if let Some(existing) = services.by_home.get(&codex_home) {
-                return Ok(Arc::clone(existing));
-            }
-            lookup
-        };
-        let folder = codex_home.clone();
-        tokio::task::spawn_blocking(move || create_private_folder(&folder))
-            .await
-            .map_err(io::Error::other)
-            .and_then(|made| made)
-            .map_err(|error| DriverError::Internal(Box::new(error)))?;
-        self.service_on_home(
-            CodexServiceHome {
-                codex_home,
-                kind: CodexHomeKind::Switching,
-            },
-            lookup,
-        )
-        .map_err(DriverError::from)
-    }
-
-    /// The switching service while it serves, never made or started here; `None` while it does
-    /// not.
-    pub(crate) fn serving_switching_service(
-        &self,
-        guest: Option<&GuestHome>,
-    ) -> Option<Arc<CodexService>> {
-        let data = guest.map_or_else(
-            || self.dependencies.data_folder.clone(),
-            |guest| guest.host_path(&guest.data),
-        );
-        self.serving_service_on(&switching_home(&data))
-    }
-
-    /// The service of the home that holds a conversation of `provider_account_id`'s, as `home`
-    /// says: the switching service, or the account's own. Fails as that service's
-    /// [`Self::switching_service`] or [`Self::service_for`] does.
-    pub(crate) async fn service_for_conversation(
-        &self,
-        provider_account_id: &ProviderAccountId,
-        home: CodexConversationHome,
-    ) -> Result<Arc<CodexService>, DriverError> {
-        match home {
-            CodexConversationHome::Account => self.service_for(provider_account_id).await,
-            CodexConversationHome::Switching => {
-                self.switching_service(Some(provider_account_id)).await
-            }
-        }
-    }
-
-    // The service registered on `home`, made when none is: the terminal service on the person's
-    // own folder, the daemon's own lasting one on an account's home or the switching home.
-    fn service_on_home(
-        &self,
-        home: CodexServiceHome,
-        lookup: Option<HomeLookup<'_>>,
-    ) -> Result<Arc<CodexService>, CodexError> {
-        let socket = home_socket_path(&home.codex_home);
-        self.register_home(home, lookup, socket, Arc::clone(&self.dependencies))
-    }
-
-    fn register_home(
-        &self,
-        home: CodexServiceHome,
-        lookup: Option<HomeLookup<'_>>,
-        home_socket: PathBuf,
-        dependencies: Arc<CodexServiceDependencies>,
-    ) -> Result<Arc<CodexService>, CodexError> {
-        let kind = own_service_kind(&home.kind);
-        let config_overrides = home_config_overrides(&home.kind);
-        let mut services = self.lock();
-        services.check_lookup(lookup.as_ref(), &home.codex_home)?;
-        // Another caller may have made it while the home resolved.
-        Ok(match services.by_home.entry(home.codex_home.clone()) {
-            Entry::Occupied(registered) => Arc::clone(registered.get()),
-            Entry::Vacant(slot) => {
-                let service = CodexService::new(
-                    home,
-                    CodexServiceSocket {
-                        path: home_socket.clone(),
-                        home_socket,
-                    },
-                    kind,
-                    dependencies,
-                    config_overrides,
-                );
-                Arc::clone(slot.insert(service))
-            }
-        })
     }
 
     /// The person's own Codex folder, the one home the terminal service runs on.
@@ -298,6 +190,29 @@ impl CodexServiceRegistry {
         self.lock().by_home.values().cloned().collect()
     }
 
+    /// Wait until an earlier login cannot still publish the key we are
+    /// replacing. Later starts read the new sealed key. Never wait for a
+    /// connection or a model request while holding the writer.
+    pub(crate) async fn services_to_rekey(
+        &self,
+        account: &ProviderAccountId,
+    ) -> Vec<Arc<CodexService>> {
+        let _settled = self
+            .dependencies
+            .switching
+            .handing
+            .write(account.clone())
+            .await;
+        let services = self.account_services(account);
+        for service in &services {
+            service
+                .dependencies()
+                .switching
+                .block_previous_key(service, account);
+        }
+        services
+    }
+
     /// Services with an in-memory sign-in for this account, including every place's switching
     /// service. The latter checks its carried account under the lock that hands it a new login.
     pub(crate) fn account_services(&self, account: &ProviderAccountId) -> Vec<Arc<CodexService>> {
@@ -306,6 +221,7 @@ impl CodexServiceRegistry {
             .by_home
             .values()
             .chain(&services.transient)
+            .chain(services.replacing.values())
             .chain(&services.replaced)
             .filter(|service| {
                 service.home().provider_account_id() == Some(account)
@@ -313,6 +229,50 @@ impl CodexServiceRegistry {
             })
             .cloned()
             .collect()
+    }
+
+    /// Hold a new conversation on the current service through attachment.
+    /// Refuse a late start that selected an old service or would split a lead
+    /// and independent agent between two generations during their transfer.
+    pub(crate) fn enroll(
+        &self,
+        service: &Arc<CodexService>,
+        session: SessionId,
+    ) -> Result<tokio::sync::OwnedRwLockReadGuard<()>, CodexError> {
+        let changed = || CodexError::Transport {
+            detail: "The Codex conversation is changing services.".to_owned(),
+            cause: None,
+        };
+        let held = Arc::clone(&service.enrollment)
+            .try_read_owned()
+            .map_err(|_| changed())?;
+        let home = &service.home().codex_home;
+        let earlier: Vec<_> = {
+            let services = self.lock();
+            if !services
+                .by_home
+                .get(home)
+                .is_some_and(|old| Arc::ptr_eq(old, service))
+            {
+                return Err(changed());
+            }
+            services
+                .replaced
+                .iter()
+                .filter(|prior| prior.home().codex_home == *home)
+                .cloned()
+                .collect()
+        };
+        if earlier.into_iter().any(|prior| {
+            prior
+                .attached_sessions()
+                .into_iter()
+                .chain(prior.attached_agents())
+                .any(|inbound| inbound.session_id() == session)
+        }) {
+            return Err(changed());
+        }
+        Ok(held)
     }
 
     /// The service the registry holds as `codex_home`'s, a replaced one left out; `None` when none
@@ -437,25 +397,81 @@ impl CodexServiceRegistry {
                 home_config_overrides(&home.kind)
             },
         );
-        // The terminals joined to the home move with it; the replacement's own clock never stands
-        // for them, since it is registered only once up.
+        replacement.inherit_launch_folders(service)?;
+        let _pending = PendingReplacement::begin(self, service, &replacement, is_beside)?;
+        // The terminals joined to the home move with it. Keep the original's listing clock.
         replacement
             .terminal_conversations()
             .take_listing_from(service.terminal_conversations());
-        if let Err(error) = replacement
-            .ensure_started(self.dependencies.startup_timeout)
-            .await
-        {
-            self.discard_replacement(replacement, is_beside).await;
-            return Err(error);
-        }
-        if !is_terminal
-            && guest.is_none()
-            && let Err(error) = mark_own_record_replaced(service).await
-        {
-            self.discard_replacement(replacement, is_beside).await;
-            return Err(error);
-        }
+        // Native account processes load the home's credentials at launch. Exclude
+        // logins on the original from that read through promotion. Other services
+        // can still start beside an opening conversation.
+        let start = async {
+            let enrollment = Arc::clone(&service.enrollment).write_owned();
+            let startup = async {
+                if home.provider_account_id().is_some() {
+                    service
+                        .verify_launch_folders(LaunchPolicy::AllowBoot)
+                        .await?;
+                }
+                replacement
+                    .ensure_started(self.dependencies.startup_timeout)
+                    .await
+            };
+            if guest.is_none() && matches!(home.kind, CodexHomeKind::Account(_)) {
+                let held = enrollment.await;
+                startup.await?;
+                Ok::<_, CodexError>(held)
+            } else {
+                startup.await?;
+                Ok(enrollment.await)
+            }
+        };
+        // Neither the registry nor a login reservation is held while waiting.
+        let enrollment = tokio::select! {
+            biased;
+            () = service.when_shut_down(), if is_beside => return Err(CodexError::Transport {
+                detail: "The Codex service stopped before replacement.".to_owned(),
+                cause: None,
+            }),
+            () = replacement.when_shut_down() => return Err(CodexError::Transport {
+                detail: "The replacement Codex service stopped.".to_owned(),
+                cause: None,
+            }),
+            held = start => held?,
+        };
+        let mark = if !is_terminal && guest.is_none() {
+            prepare_record_replacement(service).await?
+        } else {
+            None
+        };
+        let account = replacement.provider_account_id();
+        let dial = replacement.connection()?;
+        let _admission = match &account {
+            Some(id) => Some(
+                replacement
+                    .dependencies()
+                    .switching
+                    .reserve_login(id)
+                    .await?,
+            ),
+            None => None,
+        };
+        let payer = account
+            .as_ref()
+            .map(|id| replacement.hold_payer(id, &dial))
+            .transpose()?;
+        // Enrollment, the original's record and login admission can each wait
+        // past a directory replacement. Check the inherited selection again.
+        let folders = if home.provider_account_id().is_some() {
+            Some(
+                replacement
+                    .verify_launch_folders(LaunchPolicy::RunningOnly)
+                    .await?,
+            )
+        } else {
+            None
+        };
         let swap = async {
             let change = if can_move_link {
                 Some(prepare_replacement_link(service, &replacement).await?)
@@ -469,21 +485,41 @@ impl CodexServiceRegistry {
             );
             let cancel = tokio_util::sync::CancellationToken::new();
             let _guard = cancel.clone().drop_guard();
-            tokio::task::spawn_blocking(move || {
+            let publish = move || {
+                let _enrollment = enrollment;
+                let _payer = payer;
                 let mut services = lock(&services);
                 if cancel.is_cancelled()
-                    || services.is_shutting_down
-                    || match services.by_home.get(&home.codex_home) {
-                        Some(current) => !is_beside || !Arc::ptr_eq(current, &original),
-                        None => is_beside,
-                    }
+                    || (is_beside && original.is_shut_down())
+                    || next.is_shut_down()
+                    || !services.may_replace(&original, is_beside)
+                    || !services.replacing.contains_key(&next.id())
+                    || services
+                        .check_admission(
+                            next.provider_account_id().as_ref(),
+                            &next.home().codex_home,
+                        )
+                        .is_err()
+                    || !next.connection().is_ok_and(|live| {
+                        Arc::ptr_eq(&live, &dial)
+                            && !live.is_closed()
+                            && if let Some(account) = &account {
+                                next.serves_account_on(account, &live)
+                            } else {
+                                !next.uses_handed_login()
+                            }
+                    })
                 {
                     return Err(io::Error::other("the Codex folder's service changed"));
+                }
+                if let Some(mark) = mark {
+                    mark(&original)?;
                 }
                 if let Some(change) = change {
                     change.apply(&cancel)?;
                     next.set_holds_home_link(true);
                 }
+                services.replacing.remove(&next.id());
                 services.by_home.insert(home.codex_home, next);
                 original.set_holds_home_link(false);
                 if is_beside {
@@ -491,11 +527,22 @@ impl CodexServiceRegistry {
                     services.replaced.push(original);
                 }
                 Ok(())
-            })
-            .await?
+            };
+            // A guest has no native record or link to move. Publish immediately
+            // after its check. Native entries must still match on the disk worker.
+            if guest.is_some() {
+                publish()
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    if let Some(folders) = folders {
+                        folders.verify_entry()?;
+                    }
+                    publish()
+                })
+                .await?
+            }
         };
         if let Err(error) = swap.await {
-            self.discard_replacement(replacement, is_beside).await;
             return Err(CodexError::Transport {
                 detail: "The Codex folder could not switch to its second service.".to_owned(),
                 cause: Some(Box::new(error)),
@@ -512,26 +559,43 @@ impl CodexServiceRegistry {
     /// joined among them; every drain's wait is called off, its service draining on by itself.
     /// Each service's stop ends by `deadline` and reports its own failure.
     pub(crate) async fn shutdown(&self, intent: DaemonStopIntent, deadline: Instant) {
-        let services: Vec<Arc<CodexService>> = {
+        let (services, unpublished): (Vec<Arc<CodexService>>, HashSet<_>) = {
             let mut services = self.lock();
             services.is_shutting_down = true;
+            let replacing = std::mem::take(&mut services.replacing);
+            let unpublished = replacing
+                .values()
+                .filter(|service| service.socket_path() != service.home_socket_path())
+                .map(|service| service.id())
+                .collect();
             let replaced = std::mem::take(&mut services.replaced);
-            let transient = std::mem::take(&mut services.transient);
-            services
+            // Retain each transient and its folders until its own stop is confirmed.
+            let all = services
                 .by_home
                 .values()
                 .cloned()
+                .chain(replacing.into_values())
                 .chain(replaced)
-                .chain(transient)
-                .collect()
+                .chain(services.transient.iter().cloned())
+                .collect();
+            (all, unpublished)
         };
         // Only after closing admission can a retirement safely leave its marked drain.
         self.dependencies.drains.call_off();
-        let live_stops = join_all(
-            services
-                .iter()
-                .map(|service| service.shutdown(intent, deadline)),
-        );
+        let live_stops = join_all(services.iter().map(|service| {
+            let end = if unpublished.contains(&service.id()) {
+                DaemonStopIntent::Stop
+            } else {
+                intent
+            };
+            async move {
+                if service.shutdown(end, deadline).await.is_ok()
+                    && service.kind() == CodexServiceKind::Transient
+                {
+                    self.finish_transient_shutdown(service);
+                }
+            }
+        }));
         match intent {
             // Beside the live services' stops, so a kept service gets the whole deadline too.
             DaemonStopIntent::Stop => {
@@ -563,6 +627,7 @@ impl CodexServiceRegistry {
             services
                 .by_home
                 .values()
+                .chain(services.replacing.values())
                 .chain(&services.replaced)
                 .filter(|service| service.is_serving())
                 .filter_map(|service| service.lasting_log_file())
@@ -632,9 +697,14 @@ impl CodexHomeResolver for OneHome {
     fn codex_home_for<'call>(
         &'call self,
         _provider_account_id: &'call ProviderAccountId,
-    ) -> BoxFuture<'call, Result<CodexServiceHome, DriverError>> {
+    ) -> BoxFuture<'call, Result<(ProviderAccountFolders, CodexHomeKind), DriverError>> {
         let home = self.0.clone();
-        Box::pin(async move { Ok(home) })
+        Box::pin(async move {
+            let folder = &home.codex_home;
+            let selected = ProviderAccountFolders::existing(folder, folder)
+                .map_err(|error| DriverError::Internal(Box::new(error)))?;
+            Ok((selected, home.kind))
+        })
     }
 
     fn terminal_folder(&self) -> (CodexServiceHome, bool) {
@@ -668,16 +738,6 @@ async fn prepare_replacement_link(
     )
     .await?
     .ok_or_else(|| io::Error::other("another service holds the Codex folder's socket"))
-}
-
-/// Removes a capability read's scratch folder and everything written there. An already absent
-/// folder needs no cleanup. Other removal failures reach the caller.
-pub(crate) async fn remove_capability_read_home(home: &Path) -> Result<(), DriverError> {
-    tokio::fs::remove_dir_all(home)
-        .await
-        .none_if_missing()
-        .map(drop)
-        .map_err(|error| DriverError::Internal(Box::new(error)))
 }
 
 // The kind of the daemon's own service on a home of `kind`: the terminal service on the person's
@@ -741,11 +801,6 @@ pub(crate) fn compose_home_exec_switches(
 /// The switching service's home: its folder under the daemon's `data_folder`.
 pub(crate) fn switching_home(data_folder: &Path) -> PathBuf {
     data_folder.join(CODEX_SWITCHING_HOME_FOLDER)
-}
-
-/// The capability read's home: its folder under the daemon's `data_folder`.
-pub(crate) fn capability_read_home(data_folder: &Path) -> PathBuf {
-    data_folder.join(CODEX_CAPABILITY_READ_FOLDER)
 }
 
 /// Whether the home's socket has no listener. A failed check leaves its log database

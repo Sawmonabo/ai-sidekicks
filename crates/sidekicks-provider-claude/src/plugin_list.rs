@@ -33,7 +33,7 @@ use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::spawn::environment::{ClaudeProcessHome, compose_claude_scratch_folder};
 use crate::spawn::launch::installed_build::resolve_claude_build;
 use crate::spawn::one_shot_command::{
-    ClaudeOneShotError, ClaudeOneShotExit, run_claude_one_shot_reply,
+    ClaudeCommandInput, ClaudeOneShotError, ClaudeOneShotExit, run_claude_one_shot_reply,
 };
 
 // The longest one run of the list may take, its build's resolution included, before it is ended:
@@ -228,6 +228,7 @@ async fn run_claude_plugin_list(
         None,
         &scratch_folder,
         CLAUDE_PLUGIN_LIST_MAX_BYTES,
+        ClaudeCommandInput::KeepErrors,
     )
     .await
     .map_err(ClaudePluginListError::Run)

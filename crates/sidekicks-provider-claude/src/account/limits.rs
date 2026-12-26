@@ -5,8 +5,9 @@
 //! reply's `limits[]` rows classified by their `kind`, never by a label, so an account with no
 //! `session` row has no five-hour window; only a reply without rows is read by its flat keys.
 
-use std::io;
+use std::io::{self, Read as _};
 use std::path::Path;
+use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -16,16 +17,28 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::event::usage::compose_scoped_limit_id;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_platforms::wsl::guest_folders;
+use sidekicks_platforms::{Spawner, check_mount_path, entry_identity, file_facts_of, real_path};
+use sidekicks_provider::account::read_folder::{ReadFolderSelection, compose_reads_folder};
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
     ObservedAccountIdentity, ProviderAccountFigures, ProviderObservation, ProviderObserveLegs,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::rules::RuleFileRequest;
 use sidekicks_provider::port::usage_sink::ProviderQuotaWindow;
+use sidekicks_provider::wsl::{GuestHome, GuestTarget, RegisteredFolder};
+use sidekicks_std::file::bounded_read::read_within_ceiling;
+use uuid::Uuid;
+use zeroize::Zeroizing;
 
+use crate::DESCRIPTOR;
 use crate::account::ClaudeAccountLegs;
+use crate::lifecycle::internal;
 use crate::rate_limit_windows::{SESSION_WINDOW_MINUTES, WEEKLY_WINDOW_MINUTES};
 use crate::session::errors::ClaudeSessionError;
+use crate::session::process::{CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeLaunchToken};
+use crate::session::rules::FileRequest;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::ClaudeControlRequest;
 use crate::spawn::launch::control_only::{
@@ -70,75 +83,82 @@ async fn observe_claude_limits(
     provider_account_id: ProviderAccountId,
     folders: ProviderAccountFolders,
 ) -> Result<ProviderObservation, DriverError> {
-    legs.read_on_account_store(
-        &folders,
-        &CLAUDE_LIMITS_READ_FOLDER,
-        async |executable, folder| {
-            let debug_file = folder.join(DEBUG_FILE_NAME);
-            let (debug_file, debug_argument) = match &executable.guest {
-                Some(guest) => {
-                    let path = sidekicks_platforms::PathRules::NATIVE.posix_form(&debug_file);
-                    (guest.host_path(Path::new(&path)), path)
-                }
-                None => (
-                    debug_file.clone(),
-                    debug_file.to_string_lossy().into_owned(),
-                ),
-            };
-            let mut arguments = compose_claude_control_only_arguments(None);
-            arguments.extend(["--debug-file".to_owned(), debug_argument]);
-            let short = ClaudeShortProcess::start(
-                &legs.launcher,
-                executable,
-                arguments,
-                legs.launcher
-                    .control_folder_for(executable.guest.as_deref())
-                    .await?,
-                Some(provider_account_id.clone()),
-                None,
-                None,
-            )
-            .await?;
-            let answer = read_usage(&short).await;
-            // Closed before its log is read, so every line it wrote is on disk.
-            short.close().await;
-            let reading = read_usage_reply(answer?.as_deref());
-            Ok(match reading {
-                UsageReading::Limits {
-                    windows,
-                    plan,
-                    scoped_model,
-                } => {
-                    if let Some(scoped_model) = scoped_model {
-                        legs.usage_probe_models
-                            .note(provider_account_id.clone(), scoped_model);
+    let mut weekly_model = None;
+    let observation = legs
+        .read_on_account_store(
+            &folders,
+            &CLAUDE_LIMITS_READ_FOLDER,
+            async |executable, selection| {
+                let temporary = selection
+                    .temporary
+                    .clone()
+                    .ok_or_else(|| internal(io::Error::from(io::ErrorKind::InvalidInput)))?;
+                let debug_file = temporary.path().join(DEBUG_FILE_NAME);
+                let debug_argument = match &executable.guest {
+                    Some(_) => sidekicks_platforms::PathRules::NATIVE.posix_form(&debug_file),
+                    None => debug_file.to_string_lossy().into_owned(),
+                };
+                let mut arguments = compose_claude_control_only_arguments(None);
+                arguments.extend(["--debug-file".to_owned(), debug_argument]);
+                let short = ClaudeShortProcess::start(
+                    &legs.launcher,
+                    executable,
+                    arguments,
+                    legs.launcher
+                        .control_folder_for(executable.guest.as_deref())
+                        .await?,
+                    Some(provider_account_id.clone()),
+                    Some(ClaudeLaunchToken::for_probe(selection, None)),
+                    None,
+                )
+                .await?;
+                let answer = read_usage(&short).await;
+                // Closed before its log is read, so every line it wrote is on disk.
+                short.close().await;
+                let reading = read_usage_reply(answer?.as_deref());
+                Ok(match reading {
+                    UsageReading::Limits {
+                        windows,
+                        plan,
+                        scoped_model,
+                    } => {
+                        weekly_model = scoped_model;
+                        if windows.is_empty() {
+                            ProviderObservation::Unanswered
+                        } else {
+                            ProviderObservation::Figures(ProviderAccountFigures {
+                                windows,
+                                identity: ObservedAccountIdentity {
+                                    plan: plan.and_then(|plan| FreeFormText::new(plan).ok()),
+                                    ..ObservedAccountIdentity::default()
+                                },
+                                refreshed_at: None,
+                            })
+                        }
                     }
-                    if windows.is_empty() {
-                        ProviderObservation::Unanswered
-                    } else {
-                        ProviderObservation::Figures(ProviderAccountFigures {
-                            windows,
-                            identity: ObservedAccountIdentity {
-                                plan: plan.and_then(|plan| FreeFormText::new(plan).ok()),
-                                ..ObservedAccountIdentity::default()
-                            },
-                            refreshed_at: None,
-                        })
+                    UsageReading::Fieldless => {
+                        if is_sign_in_refused_in(
+                            &legs.sources.0.spawner,
+                            executable.guest.as_deref(),
+                            temporary,
+                        )
+                        .await?
+                        {
+                            ProviderObservation::SignInRefusedBeforeAnswer
+                        } else {
+                            ProviderObservation::RefusedInBand
+                        }
                     }
-                }
-                UsageReading::Fieldless => {
-                    if is_sign_in_refused_in(&debug_file).await? {
-                        ProviderObservation::SignInRefusedBeforeAnswer
-                    } else {
-                        ProviderObservation::RefusedInBand
-                    }
-                }
-                UsageReading::SignedOut => ProviderObservation::SignInGone { reason: None },
-                UsageReading::Unread => ProviderObservation::Unanswered,
-            })
-        },
-    )
-    .await
+                    UsageReading::SignedOut => ProviderObservation::SignInGone { reason: None },
+                    UsageReading::Unread => ProviderObservation::Unanswered,
+                })
+            },
+        )
+        .await?;
+    if let Some(model) = weekly_model {
+        legs.usage_probe_models.note(provider_account_id, model);
+    }
+    Ok(observation)
 }
 
 impl ProviderObserveLegs for ClaudeAccountLegs {
@@ -296,13 +316,80 @@ fn read_scoped_model(rate_limits: &Map<String, Value>) -> Option<String> {
 // Whether the read's debug log names a 401 from the bootstrap or the profile fetch, a sign-in
 // refused before the fieldless answer; a log never written names none. Fails as the log cannot be
 // read.
-async fn is_sign_in_refused_in(debug_file: &Path) -> Result<bool, DriverError> {
-    let log = match tokio::fs::read(debug_file).await {
-        Ok(log) => log,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(DriverError::Internal(Box::new(error))),
+async fn is_sign_in_refused_in(
+    spawner: &Spawner,
+    guest: Option<&GuestHome>,
+    folder: ReadFolderSelection,
+) -> Result<bool, DriverError> {
+    if let Some(guest) = guest {
+        folder.verify().await.map_err(internal)?;
+        let id = folder
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| Uuid::try_parse(name).ok())
+            .ok_or_else(|| internal(io::Error::from(io::ErrorKind::InvalidData)))?;
+        let refused = RuleFileRequest::send_if_running(
+            spawner,
+            GuestTarget::Selected(guest),
+            DESCRIPTOR.provider_id(),
+            &FileRequest::LimitsSignInRefusal(id),
+        )
+        .await?
+        .ok_or_else(|| internal(io::Error::from(io::ErrorKind::NotConnected)))?;
+        folder.verify().await.map_err(internal)?;
+        return Ok(refused);
+    }
+    read_within_ceiling(&folder.path().join(DEBUG_FILE_NAME), move |_| {
+        read_sign_in_refusal(&folder)
+    })
+    .await
+    .map_err(internal)
+}
+
+/// Only a live Claude limits read can answer. The log stays in its distribution.
+/// Fail if the original registration or its directory changes during the read.
+pub(crate) async fn guest_sign_in_refusal(spawner: &Spawner, id: Uuid) -> io::Result<bool> {
+    let reads = compose_reads_folder(&guest_folders(spawner)?.data, &CLAUDE_LIMITS_READ_FOLDER);
+    let path = reads.join(id.to_string());
+    read_within_ceiling(&path.join(DEBUG_FILE_NAME), move |_| {
+        let run = RegisteredFolder::verify(&path)?;
+        let refused = read_sign_in_refusal(run.selection())?;
+        if !Arc::ptr_eq(&run, &RegisteredFolder::verify(&path)?) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        Ok(refused)
+    })
+    .await
+}
+
+// The same bounded worker opens the fixed child relative to the verified folder on either disk.
+fn read_sign_in_refusal(folder: &ReadFolderSelection) -> io::Result<bool> {
+    folder.verify_entry()?;
+    let path = folder.path();
+    let root = real_path(path)?;
+    check_mount_path(&root, &root)?;
+    let Some((file, facts)) = folder
+        .held()?
+        .open_isolated_file(path, Path::new(DEBUG_FILE_NAME))?
+    else {
+        folder.verify_entry()?;
+        return Ok(false);
     };
-    Ok(String::from_utf8_lossy(&log)
+    if facts.size > CLAUDE_OUTPUT_LINE_MAX_BYTES as u64 {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    folder.verify_entry()?;
+    let mut bytes = Zeroizing::new(Vec::new());
+    (&file).take(facts.size + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != facts.size
+        || file_facts_of(&file)? != facts
+        || entry_identity(&path.join(DEBUG_FILE_NAME))?.identity != facts.identity
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    folder.verify_entry()?;
+    Ok(String::from_utf8_lossy(&bytes)
         .lines()
         .any(is_sign_in_refusal_line))
 }

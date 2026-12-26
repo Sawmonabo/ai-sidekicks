@@ -23,7 +23,7 @@ use sidekicks_store::credential_store::{KeychainRefusal, SecretKeychain, holds_v
 
 use crate::account::credential_home::marks::is_minted_id;
 use crate::account::credential_home::{
-    ACCOUNT_SIGN_OUT_BOUND, complete_sign_out, make_missing_credential_home,
+    SignOutOutcome, complete_sign_out, make_missing_credential_home,
 };
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::observer::READ_BOUND;
@@ -419,9 +419,13 @@ impl ProviderTokenCustody {
         let driver = drivers
             .lookup(&account.provider)
             .map_err(DriverError::from)?;
-        let deadline = tokio::time::Instant::now() + ACCOUNT_SIGN_OUT_BOUND;
-        let (_, cleanup) =
-            complete_sign_out(&self.registry, driver.as_ref(), &account, deadline).await?;
+        let (_, cleanup) = complete_sign_out(
+            &self.registry,
+            driver.as_ref(),
+            &account,
+            SignOutOutcome::Confirmed,
+        )
+        .await?;
         cleanup.map_err(ProviderAccountRemovalError::from)
     }
 
@@ -463,7 +467,10 @@ impl From<TokenCustodyError> for HandlerError {
             TokenCustodyError::Destroying(refusal) => Self::Refused(DomainError::keychain_refused(
                 refusal,
                 RefusalCode::ProviderAccountCredentialDestroyRefused,
-                |cause| ProviderAccountCredentialDestroyRefusedDetails { cause },
+                |cause| ProviderAccountCredentialDestroyRefusedDetails {
+                    cause,
+                    sign_out_outcome: None,
+                },
             )),
             TokenCustodyError::NotAccepted => Self::Refused(DomainError::new(
                 "The provider did not accept that token",

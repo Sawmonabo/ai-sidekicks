@@ -24,8 +24,9 @@ use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
     MemoryImportStore, ProviderAccountLegs, ProviderMemoryImportLegs, ProviderObservation,
     ProviderObserveLegs, ProviderSignInHandle, ProviderSignInLegs, ProviderSignInObservation,
-    ProviderSignInStart, ProviderSwitchLegs, ProviderTokenLimitsLegs, ProviderTokenStatusLegs,
-    ProviderWindowTurnLegs, SessionAccountMove, SessionToMove, SwitchMovesAccepted,
+    ProviderSignInStart, ProviderSignOutProgress, ProviderSwitchLegs, ProviderTokenLimitsLegs,
+    ProviderTokenStatusLegs, ProviderWindowTurnLegs, SessionAccountMove, SessionToMove,
+    SwitchMovesAccepted,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
@@ -149,12 +150,13 @@ impl CodexAccountLegs {
 }
 
 impl ProviderAccountLegs for CodexAccountLegs {
-    fn sign_out_home(
-        &self,
+    fn sign_out_home<'call>(
+        &'call self,
         provider_account_id: ProviderAccountId,
         folders: ProviderAccountFolders,
-    ) -> BoxFuture<'_, Result<(), DriverError>> {
-        sign_out::sign_out_codex_home(self, provider_account_id, folders).boxed()
+        progress: &'call mut ProviderSignOutProgress,
+    ) -> BoxFuture<'call, Result<(), DriverError>> {
+        sign_out::sign_out_codex_home(self, provider_account_id, folders, progress).boxed()
     }
 
     fn forget_account(
@@ -231,11 +233,11 @@ impl ProviderTokenStatusLegs for CodexAccountLegs {
     fn hand_resupplied_token<'call>(
         &'call self,
         provider_account_id: &'call ProviderAccountId,
-        _folders: &'call ProviderAccountFolders,
+        folders: &'call ProviderAccountFolders,
         token: &'call SecretString,
     ) -> BoxFuture<'call, Result<(), DriverError>> {
         async move {
-            api_key::hand_resupplied_codex_key(&self.registry, provider_account_id, token)
+            api_key::hand_resupplied_codex_key(&self.registry, provider_account_id, folders, token)
                 .await
                 .map_err(DriverError::from)
         }

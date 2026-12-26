@@ -6,7 +6,6 @@ use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
 
-pub(crate) use self::person::ClaudePersonConfigFiles;
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::Value;
@@ -18,11 +17,13 @@ use sidekicks_contracts::plugin::PluginToken;
 use sidekicks_provider::driver::mcp_server::address::read_server_address;
 use sidekicks_provider::driver::mcp_server::read::McpServerSignInSettings;
 use sidekicks_provider::inbound_json::decode_inbound_json;
+use sidekicks_std::file::bounded_read::{FileSnapshot, read_within_ceiling};
 use sidekicks_std::missing_entry::is_gone;
 
 use self::root::read_claude_mcp_root;
 use crate::DESCRIPTOR;
-use crate::session::settings_file::ClaudeSettingsReadError;
+use crate::session::process::CLAUDE_OUTPUT_LINE_MAX_BYTES;
+use crate::session::settings_file::{ClaudeSettingsReadError, read_settings_bytes};
 
 mod compose;
 mod edit;
@@ -32,19 +33,21 @@ mod lock;
 mod observe;
 mod person;
 mod project_key;
+pub(crate) mod publication;
 mod root;
 mod session_tool_servers;
 pub(crate) mod trust;
 mod write;
 
 pub(crate) use self::compose::{ENV_MEMBER, HEADERS_MEMBER, compose_claude_mcp_entry};
-pub(crate) use self::edit::{ClaudeSwitchChange, edit_claude_project_switch_offs};
 pub(crate) use self::entry::{ClaudeDeclaredEntry, ClaudePluginFolders, ClaudeServerEntryReader};
 pub(crate) use self::launch_probe::ClaudeLaunchProbe;
-pub(crate) use self::project_key::resolve_claude_config_project_key;
+pub(crate) use self::person::{
+    ClaudePersonConfigFiles, ConfigFile, ConfigProfile, check_person_paths,
+};
 pub(crate) use self::session_tool_servers::{
-    ClaudeProjectToolServers, list_claude_session_config_homes, read_claude_project_switch_offs,
-    read_claude_session_tool_servers, record_unread_switches,
+    ClaudeProjectToolServers, list_claude_session_config_homes, read_claude_session_tool_servers,
+    record_unread_switches,
 };
 
 /// The settings key naming a project's `.mcp.json` servers its sessions refuse.
@@ -129,8 +132,8 @@ pub(crate) struct ClaudeMcpRoot {
 
 /// Where the read finds the person's Claude Code config and the files beside it.
 pub(crate) struct ClaudeMcpConfigSources<'sources> {
-    /// The person's own config files.
-    pub(crate) person: &'sources ClaudePersonConfigFiles,
+    /// The person's own config files, absent if the profile was refused.
+    pub(crate) person: Option<&'sources ClaudePersonConfigFiles>,
     /// Each plugin the terminal's config folder lists as installed, as its roots reader read them.
     pub(crate) installed_plugins: &'sources [InstalledPluginRoot],
     /// The attached project roots.
@@ -287,10 +290,14 @@ pub(crate) async fn read_claude_mcp_config(
     sources: &ClaudeMcpConfigSources<'_>,
 ) -> ClaudeMcpConfigReading {
     let provider = DESCRIPTOR.provider_id();
-    let read_person_config =
-        read_json_file_naming_failure::<ClaudePersonConfigFile>(&sources.person.person_config);
-    let (person_config, is_person_config_refused) = match read_person_config.await {
-        Ok(file) => (file.unwrap_or_default(), false),
+    let person_read = match sources.person {
+        Some(person) => {
+            read_json_file_naming_failure::<ClaudePersonConfigFile>(&person.person_config).await
+        }
+        None => Ok(None),
+    };
+    let (person_config, is_person_config_refused) = match person_read {
+        Ok(file) => (file.unwrap_or_default(), sources.person.is_none()),
         // Logged at `debug`: the list names the refused file, and it is read on each read.
         Err(error) if is_refused(&error) => {
             tracing::debug!(
@@ -401,18 +408,47 @@ pub(super) async fn read_json_file_reporting_refusal<File: DeserializeOwned>(
         .and_then(|bytes| serde_json::from_str(&decode_inbound_json(&bytes)).ok()))
 }
 
-/// A JSON file read whole as a value: `None` where it is absent. Fails where it cannot be read,
-/// a refused read included, or is not JSON, for a read that reports each such file.
-pub(super) async fn read_json_value(path: &Path) -> io::Result<Option<Value>> {
-    read_present_file(path)
-        .await?
-        .map(|bytes| serde_json::from_str(&decode_inbound_json(&bytes)).map_err(io::Error::from))
-        .transpose()
+async fn read_checked_config(file: &ConfigFile) -> io::Result<Option<Value>> {
+    read_checked_file(file, |bytes| {
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+        let config: Value = serde_json::from_slice(bytes)?;
+        if !config.is_object() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Some(config))
+    })
+    .await
+}
+
+/// Open a profile at its checked target, keeping any other account's files out.
+async fn read_checked_file<T: Send + 'static>(
+    file: &ConfigFile,
+    decode: impl FnOnce(&[u8]) -> io::Result<Option<T>> + Send + 'static,
+) -> io::Result<Option<T>> {
+    let checked = file.clone();
+    read_within_ceiling(&file.file, move |path| {
+        checked.verify_now()?;
+        let snapshot =
+            FileSnapshot::read_isolated(&checked.parent, path, CLAUDE_OUTPUT_LINE_MAX_BYTES)?;
+        let config = match snapshot {
+            Some(snapshot) => {
+                let config = decode(&snapshot.bytes)?;
+                if !snapshot.matches_isolated(&checked.parent, path)? {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                config
+            }
+            None => None,
+        };
+        checked.verify_now()?;
+        Ok(config)
+    })
+    .await
 }
 
 // The bytes of the file at `path`, `None` where it is absent; fails on any other read failure.
 async fn read_present_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match tokio::fs::read(path).await {
+    match read_settings_bytes(path).await {
         Ok(bytes) => Ok(Some(bytes)),
         Err(failure) if is_gone(&failure) => Ok(None),
         Err(failure) => Err(failure),

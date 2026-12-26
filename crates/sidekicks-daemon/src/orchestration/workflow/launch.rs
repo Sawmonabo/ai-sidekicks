@@ -390,7 +390,9 @@ impl StepLauncher {
                 input: SandboxInput::Step(launch.input),
             });
             tokio::select! {
-                () = launch.cancel.cancelled() => return Err("The step was canceled before it started.".into()),
+                () = launch.cancel.cancelled() => {
+                    return Err("The step was canceled before it started.".into());
+                }
                 result = wrap => result.map_err(|error| sandbox_failure(error.to_string()))?,
             }
         } else {
@@ -417,9 +419,9 @@ impl StepLauncher {
             &self.records,
             command,
             None,
-            move |command, nonce| {
+            move |command, intent| {
                 if let Some(overlay) = overlay {
-                    overlay(command, nonce);
+                    overlay(command, intent.nonce());
                 }
                 check_start(command, limits).map_err(io::Error::other)
             },

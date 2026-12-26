@@ -1,97 +1,129 @@
-//! The key `.claude.json` files a project's entry under in its `projects` map, found as Claude Code
-//! finds it: the root with every link resolved, then the root of the repository it sits in, the
-//! main checkout's for a linked worktree.
+//! The key Claude Code uses in its projects map. Keep the original filesystem through
+//! link resolution and the worktree walk, before spelling the result for the provider.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
-use sidekicks_platforms::{real_path, resolve_path_against};
+use sidekicks_platforms::wsl::process_path;
+use sidekicks_platforms::{distribution_of, resolve_path_against};
 use sidekicks_std::file::bounded_read::read_within_ceiling;
-use sidekicks_std::file::real_location::resolve_real_location;
+use sidekicks_std::file::real_location::real_location;
 use sidekicks_workspace::git::GIT_ENTRY_NAME;
+use sidekicks_workspace::git::worktree::reads::{
+    LINKED_RECORDS_FOLDER_NAME, RECORD_COMMONDIR_FILE_NAME, RECORD_GITDIR_FILE_NAME,
+    read_pointer_here,
+};
 
 use crate::session::settings_file::ClaudeSettingsReadError;
 
-// The start of a linked worktree's `.git` file, before the path of its own git folder.
 const GIT_FOLDER_LINE_PREFIX: &str = "gitdir:";
-// The file in a worktree's git folder naming the repository's common git folder.
-const COMMON_FOLDER_FILE: &str = "commondir";
-// The file in a worktree's git folder naming the worktree's `.git` file back.
-const WORKTREE_LINK_FILE: &str = "gitdir";
-// The folder of the common git folder holding each linked worktree's git folder.
-const WORKTREES_FOLDER: &str = "worktrees";
 
-/// The key `.claude.json` files the project rooted at `root` under: the root with every link
-/// resolved, the names below its deepest existing folder kept as written, then the nearest folder
-/// at or above it holding a `.git` entry, which for a linked worktree whose git folder names it
-/// back is the main checkout's root. Fails as the resolve does, or when the walk gives no answer
-/// within the bounded read's ceiling.
-pub(crate) async fn resolve_claude_config_project_key(
+/// Resolve the nearest repository, using the main checkout for a linked worktree.
+/// An absent suffix keeps its spelling. Refuse a change of distribution or an
+/// unreadable worktree pointer instead of consulting another profile's project.
+pub(super) async fn resolve_claude_config_project_key(
     root: &str,
 ) -> Result<String, ClaudeSettingsReadError> {
     let root = Path::new(root);
-    let failed = |failure| ClaudeSettingsReadError {
-        path: root.to_path_buf(),
-        failure,
-    };
-    let resolved = resolve_real_location(root).await.map_err(failed)?;
-    let key = read_within_ceiling(&resolved, |folder| Ok(find_project_folder(folder)))
+    read_within_ceiling(root, project_key_on_disk)
         .await
-        .map_err(failed)?;
-    Ok(sidekicks_platforms::wsl::process_path(&key))
+        .map_err(|failure| ClaudeSettingsReadError {
+            path: root.to_owned(),
+            failure,
+        })
 }
 
-// The folder Claude Code files `folder`'s project under: the root of the repository it sits in,
-// the main checkout's for a linked worktree, else `folder` itself. A `.git` entry that cannot be
-// read is passed over, as Claude Code passes it over.
-fn find_project_folder(folder: &Path) -> PathBuf {
-    let Some(repository_root) = folder.ancestors().find(|ancestor| {
-        fs::metadata(ancestor.join(GIT_ENTRY_NAME))
-            .is_ok_and(|entry| entry.is_dir() || entry.is_file())
-    }) else {
-        return folder.to_path_buf();
-    };
-    find_main_checkout(repository_root).unwrap_or_else(|| repository_root.to_path_buf())
-}
-
-// The main checkout of the linked worktree rooted at `worktree_root`: the worktree's `.git` file
-// names its git folder, whose `commondir` names the repository's common git folder, which must
-// hold it under `worktrees/`, and whose `gitdir` names the worktree's `.git` file back. Each path
-// is joined and folded as written, as Claude Code joins it, except the back-link, which is resolved
-// through its links before it is compared. `None` where any of them is missing or
-// does not agree, as for a checkout of its own or a submodule. The main checkout is the common
-// folder's parent where the common folder is a `.git` folder, else the common folder itself.
-fn find_main_checkout(worktree_root: &Path) -> Option<PathBuf> {
-    let git_path = |base: &Path, path: &str| {
-        if path.starts_with('/')
-            && let Some(mut location) = sidekicks_platforms::distribution_of(worktree_root)
-        {
-            location.linux_path = path.to_owned();
-            return Some(location.windows_path());
+/// Resolve from the original working path on the blocking thread that owns the file.
+pub(super) fn project_key_on_disk(root: &Path) -> io::Result<String> {
+    let folder = resolve_on_disk(root, root)?;
+    for ancestor in folder.ancestors() {
+        let git = ancestor.join(GIT_ENTRY_NAME);
+        let Ok(entry) = fs::symlink_metadata(&git) else {
+            continue;
+        };
+        if entry.is_dir() {
+            return Ok(process_path(ancestor));
         }
-        resolve_path_against(base.to_str()?, path)
-            .ok()
-            .map(PathBuf::from)
+        if entry.is_symlink() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if entry.is_file() {
+            let main = find_main_checkout(ancestor)?;
+            return Ok(process_path(main.as_deref().unwrap_or(ancestor)));
+        }
+    }
+    Ok(process_path(&folder))
+}
+
+/// Resolve on a blocking worker, failing if a link crosses into or out of a distribution.
+pub(super) fn resolve_on_disk(original: &Path, path: &Path) -> io::Result<PathBuf> {
+    let owner = distribution_of(original);
+    let check = |path: &Path| match (&owner, distribution_of(path)) {
+        (None, None) => Ok(()),
+        (Some(owner), Some(place)) if owner.distro.eq_ignore_ascii_case(&place.distro) => Ok(()),
+        _ => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
     };
-    let read_line = |file: &Path| Some(fs::read_to_string(file).ok()?.trim().to_owned());
-    let git_line = read_line(&worktree_root.join(GIT_ENTRY_NAME))?;
-    let git_folder = git_path(
-        worktree_root,
-        git_line.strip_prefix(GIT_FOLDER_LINE_PREFIX)?.trim(),
-    )?;
-    let common_line = read_line(&git_folder.join(COMMON_FOLDER_FILE))?;
-    let common_folder = git_path(&git_folder, &common_line)?;
-    if git_folder.parent()? != common_folder.join(WORKTREES_FOLDER) {
-        return None;
-    }
-    let link_line = read_line(&git_folder.join(WORKTREE_LINK_FILE))?;
-    let linked_back = git_path(&git_folder, &link_line)?;
-    if real_path(Path::new(&linked_back)).ok()? != worktree_root.join(GIT_ENTRY_NAME) {
-        return None;
-    }
-    if common_folder.file_name()? == GIT_ENTRY_NAME {
-        common_folder.parent().map(Path::to_path_buf)
+    check(path)?;
+    let resolved = real_location(path)?;
+    check(&resolved)?;
+    resolved.to_str().ok_or(io::ErrorKind::InvalidData)?;
+    Ok(resolved)
+}
+
+// A pointer must remain on this disk before we open any files below it. Resolve
+// relative names as Claude Code does, including guest absolute names in an inventory.
+fn git_path(base: &Path, path: &str) -> io::Result<PathBuf> {
+    let path = if path.starts_with('/')
+        && let Some(mut place) = distribution_of(base)
+    {
+        place.linux_path = path.to_owned();
+        place.windows_path()
     } else {
-        Some(common_folder)
+        let base = base.to_str().ok_or(io::ErrorKind::InvalidData)?;
+        PathBuf::from(resolve_path_against(base, path)?)
+    };
+    resolve_on_disk(base, &path)
+}
+
+fn read_line(path: &Path) -> io::Result<Option<String>> {
+    read_pointer_here(path)?
+        .map(|bytes| String::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData.into()))
+        .transpose()
+}
+
+// Only use a common folder whose record under worktrees names this .git file back.
+fn find_main_checkout(root: &Path) -> io::Result<Option<PathBuf>> {
+    let git = root.join(GIT_ENTRY_NAME);
+    let line = read_line(&git)?;
+    let Some(record) = line
+        .as_deref()
+        .and_then(|s| s.trim().strip_prefix(GIT_FOLDER_LINE_PREFIX))
+    else {
+        return Ok(None);
+    };
+    let record = git_path(root, record.trim())?;
+    let Some(common) = read_line(&record.join(RECORD_COMMONDIR_FILE_NAME))? else {
+        return Ok(None);
+    };
+    let common = git_path(&record, common.trim())?;
+    if record.parent() != Some(common.join(LINKED_RECORDS_FOLDER_NAME).as_path()) {
+        return Ok(None);
     }
+    let Some(link) = read_line(&record.join(RECORD_GITDIR_FILE_NAME))? else {
+        return Ok(None);
+    };
+    if git_path(&record, link.trim())? != git {
+        return Ok(None);
+    }
+    Ok(
+        if common
+            .file_name()
+            .is_some_and(|name| name == GIT_ENTRY_NAME)
+        {
+            common.parent().map(Path::to_path_buf)
+        } else {
+            Some(common)
+        },
+    )
 }

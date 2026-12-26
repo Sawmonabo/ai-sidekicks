@@ -253,9 +253,9 @@ impl StdioSandbox {
         // caller has stopped waiting. Dropping the returned handles then kills the tree.
         let mut server = tokio::spawn(async move {
             let mut recorded =
-                spawn_recorded_child(&spawner, &records, command, None, move |command, nonce| {
+                spawn_recorded_child(&spawner, &records, command, None, move |command, intent| {
                     if let Some(overlay) = overlay {
-                        overlay(command, nonce);
+                        overlay(command, intent.nonce());
                     }
                     Ok(())
                 })

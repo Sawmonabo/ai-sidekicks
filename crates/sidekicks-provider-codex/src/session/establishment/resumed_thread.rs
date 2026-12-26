@@ -10,10 +10,17 @@ use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::driver::session_control::{DriverResumeResult, ResumedRunAnswer};
 use sidekicks_provider::spawned_version::to_binding_version_carriers;
 
-use super::mcp_read::{CodexServerRead, compose_codex_call_table, send_with_stale_name_resend};
+use super::adoption::registration::Reservation;
+use super::mcp_read::{
+    CodexCall, CodexServerRead, compose_codex_call_table, send_with_stale_name_resend,
+};
+use super::{CodexSessionEstablishment, ResumeKind, ResumeReply};
 use crate::app_server_protocol::{THREAD_RESUME_METHOD, ThreadResumeParams, TurnItemsView};
+use crate::capabilities::read_codex_service_model_catalog;
 use crate::mcp::session_table::CodexLoadedServers;
-use crate::output_speed::read_codex_declared_tier;
+use crate::output_speed::{
+    compose_codex_service_tier, read_codex_declared_tier, resolve_codex_output_speed_level,
+};
 use crate::permission_level::{CodexProfileFolders, compose_codex_level_settings};
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
@@ -24,19 +31,118 @@ use crate::session::history::{
     CodexListedTurn, compose_codex_newest_turn_page, read_codex_resumed_newest_turn,
     read_codex_turns,
 };
-use crate::session::level_fallback::CodexProfileFallback;
+use crate::session::level_fallback::{CodexProfileFallback, read_codex_profile_fallback};
+use crate::session::slots::unsubscribe_codex_thread;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::settings::memories::compose_codex_memory_config;
 use crate::thread::settings::tool_servers::CodexDaemonToolServers;
 use crate::thread::settings::{
-    CodexThreadSettings, MCP_SERVERS_KEY, choose_codex_mode_effort,
-    compose_codex_bare_thread_resume_params, compose_codex_level_config, set_codex_project_config,
+    CodexServiceTierChange, CodexThreadSettings, MCP_SERVERS_KEY, choose_codex_mode_effort,
+    compose_codex_bare_thread_resume_params, compose_codex_level_config,
+    compose_codex_thread_resume_params, set_codex_project_config,
 };
 use crate::thread::view::{
     CodexThreadPaths, CodexThreadStatus, read_thread, read_thread_paths,
     read_thread_reasoning_effort,
 };
 use crate::transport::connection::CodexAppServerConnection;
+
+impl CodexSessionEstablishment {
+    /// Resume with the saved settings, checking the returned profile and hooks.
+    /// A failed check releases only a subscription created by this request.
+    pub(super) async fn request_resume_with_settings(
+        services: &CodexServiceRegistry,
+        record: &CodexSessionRecord,
+        settings: &CodexThreadSettings,
+        service: &CodexService,
+        connection: &CodexAppServerConnection,
+        tool_servers: Option<&CodexDaemonToolServers>,
+        kind: ResumeKind,
+    ) -> Result<ResumeReply, CodexError> {
+        let call = CodexCall::new(service, &record.provider_account_id, connection)?;
+        // The level rebuilt from the record; one the model no longer lists resumes at standard.
+        let output_speed = resolve_codex_output_speed_level(
+            || read_codex_service_model_catalog(connection),
+            &settings.model,
+            record.output_speed_request.clone(),
+        )
+        .await
+        .map_err(CodexError::Driver)?;
+        let service_tier =
+            compose_codex_service_tier(output_speed.as_deref()).map(CodexServiceTierChange);
+        let thread_id = record.thread_id.as_str();
+        let retained = tool_servers.is_some_and(CodexDaemonToolServers::has_installed_servers);
+        let newly_claimed = matches!(
+            kind,
+            ResumeKind::Cold | ResumeKind::LoadedAdoption { was_held: false }
+        );
+        let (reply, hooks) = send_with_stale_name_resend(
+            connection,
+            &settings.working_directory,
+            CodexServerRead::Session,
+            move |mut loaded| {
+                let service_tier = service_tier.clone();
+                async move {
+                    let (table, hooks) = compose_codex_call_table(
+                        services,
+                        call,
+                        settings,
+                        tool_servers,
+                        &mut loaded,
+                        retained,
+                    )
+                    .await?;
+                    let mut resume = compose_codex_thread_resume_params(
+                        settings,
+                        table,
+                        loaded.is_legacy_memories_key_set(),
+                        thread_id.to_owned(),
+                    );
+                    // The history is paged afterwards instead of arriving on one reply.
+                    resume.exclude_turns = Some(true);
+                    resume.initial_turns_page = Some(compose_codex_newest_turn_page(match kind {
+                        ResumeKind::LoadedAdoption { .. } => TurnItemsView::Full,
+                        ResumeKind::Cold | ResumeKind::Held => TurnItemsView::NotLoaded,
+                    }));
+                    set_codex_project_config(
+                        &mut resume.config,
+                        &settings.working_directory,
+                        true,
+                        &loaded,
+                        settings.level,
+                    )
+                    .await;
+                    hooks.apply(&mut resume.config);
+                    resume.service_tier = service_tier;
+                    let _payer = call.hold()?;
+                    let resumed = request_thread_resume(connection, thread_id, &resume).await;
+                    if newly_claimed && resumed.as_ref().is_err_and(is_subscription_uncertain) {
+                        unsubscribe_codex_thread(connection, thread_id).await;
+                    }
+                    resumed.map(|reply| (reply, hooks))
+                }
+            },
+        )
+        .await?;
+        let checked = async {
+            let fallback = read_codex_profile_fallback(connection, &reply, settings).await?;
+            if !matches!(kind, ResumeKind::LoadedAdoption { .. }) {
+                hooks.confirm(connection, thread_id, &reply).await?;
+            }
+            call.check()?;
+            Ok(ResumeReply {
+                reply,
+                fallback,
+                hooks,
+            })
+        }
+        .await;
+        if checked.is_err() && newly_claimed {
+            unsubscribe_codex_thread(connection, thread_id).await;
+        }
+        checked
+    }
+}
 
 /// What a resume reads back: the conversation's turns, the newest of them, whether the session
 /// held the conversation on the service before it, where the conversation stands, its declared
@@ -111,20 +217,12 @@ impl CodexSessionRecord {
         items_view: TurnItemsView,
         register_helper: bool,
     ) -> Result<Box<RawValue>, CodexError> {
+        let call = CodexCall::new(&self.service, &self.provider_account_id, connection)?;
         let settings = self.fresh_thread_settings(services).await?;
         let servers = self.daemon_tool_servers.as_ref();
-        let service = &*self.service;
         let page = compose_codex_newest_turn_page(items_view);
         let settings = &settings;
-        let registers = register_helper
-            && !service
-                .threads_of(&self.session_id)
-                .iter()
-                .any(|held| held == thread_id);
-        if registers {
-            service.register_thread(thread_id.to_owned(), self.session_id);
-        }
-        let resumed = send_with_stale_name_resend(
+        send_with_stale_name_resend(
             connection,
             &settings.working_directory,
             CodexServerRead::Session,
@@ -133,9 +231,8 @@ impl CodexSessionRecord {
                 async move {
                     let (table, hooks) = compose_codex_call_table(
                         services,
-                        service,
+                        call,
                         settings,
-                        &self.provider_account_id,
                         servers,
                         &mut loaded,
                         true,
@@ -158,24 +255,46 @@ impl CodexSessionRecord {
                         settings.apply_lead_access(params.config.get_or_insert_with(Map::new));
                     }
                     hooks.apply(&mut params.config);
-                    let reply = request_thread_resume(connection, thread_id, &params).await?;
-                    if let Err(error) = hooks.confirm(connection, thread_id, &reply).await {
-                        if registers {
-                            crate::session::slots::unsubscribe_codex_thread(connection, thread_id)
-                                .await;
-                        }
-                        return Err(error);
+                    let _payer = call.hold()?;
+                    let reservation = if register_helper {
+                        Reservation::restore_helper(self, connection, thread_id)?
+                    } else {
+                        None
+                    };
+                    let reply = request_thread_resume(connection, thread_id, &params).await;
+                    let refused = reply
+                        .as_ref()
+                        .is_err_and(|error| !is_subscription_uncertain(error));
+                    let resumed = async {
+                        let reply = reply?;
+                        hooks.confirm(connection, thread_id, &reply).await?;
+                        call.check()?;
+                        Ok(reply)
                     }
-                    Ok(reply)
+                    .await;
+                    if let Some(reservation) = reservation {
+                        if resumed.is_ok() {
+                            reservation.commit();
+                        } else if refused {
+                            reservation.refused();
+                        } else {
+                            reservation.rollback().await;
+                        }
+                    }
+                    resumed
                 }
             },
         )
-        .await;
-        if resumed.is_err() && registers {
-            service.release_thread(thread_id);
-        }
-        resumed
+        .await
     }
+}
+
+// A lost or malformed reply can leave a subscription even though the resume failed.
+fn is_subscription_uncertain(error: &CodexError) -> bool {
+    matches!(
+        error,
+        CodexError::Unanswered { .. } | CodexError::Transport { .. }
+    )
 }
 
 /// `thread/resume` of `thread_id` with `params`, and the reply. Fails as the request does, and
@@ -234,26 +353,38 @@ pub(super) async fn read_resumed_thread(
     })
 }
 
-/// The resume's settings for a continuation that may need a fork before its turn can start.
+impl CodexResumedThread {
+    /// A held conversation can need a checked fork before its first continuation.
+    pub(super) fn needs_fork(&self, will_continue: bool, changed: bool) -> bool {
+        will_continue
+            && self.status == Some(CodexThreadStatus::Idle)
+            && (changed || (self.was_held && self.profile_fallback.is_some()))
+    }
+}
+
+/// The settings to install on a continuation fork.
 pub(super) struct ContinuationSettings<'a> {
+    /// Tracks the checked fork with its source through the remaining waits.
+    pub(super) reservation: &'a mut Reservation,
     /// Settings prepared for this resume.
     pub(super) settings: &'a CodexThreadSettings,
     /// The services used to compose the fork's tool table.
     pub(super) services: &'a CodexServiceRegistry,
-    /// The daemon servers already open for the binding being resumed.
-    pub(super) tool_servers: Option<&'a CodexDaemonToolServers>,
 }
 
 /// Confirms the session's mode before binding it. If an idle thread ignored fresh settings, a
 /// recovery turn starts on a checked fork whose handle goes into the relaunch write.
 pub(super) async fn prepare_adoption(
     record: &CodexSessionRecord,
-    service: &CodexService,
+    servers: Option<&CodexDaemonToolServers>,
+    call: CodexCall<'_>,
     resumed: &CodexResumedThread,
     binding_id: &RuntimeBindingId,
     runs: Vec<ResumedRunAnswer>,
     continuation: Option<ContinuationSettings<'_>>,
 ) -> Result<(DriverResumeResult, Option<CodexRecoveryFork>), CodexError> {
+    call.check()?;
+    let service = call.service;
     let Some(version) = service.version_reading() else {
         return Err(CodexError::Transport {
             detail: "The Codex service reported no version for the resumed session's binding."
@@ -261,25 +392,24 @@ pub(super) async fn prepare_adoption(
             cause: None,
         });
     };
-    let connection = service.connection()?;
-    let fork = if let Some(continuation) = continuation
-        && resumed.status == Some(CodexThreadStatus::Idle)
-        && (record.is_config_fork_owed || resumed.profile_fallback.is_some())
-    {
+    let connection = call.connection;
+    let fork = if let Some(continuation) = continuation {
         Some(
             CodexRecoveryFork::prepare(
                 record,
                 continuation.settings,
                 continuation.services,
-                continuation.tool_servers,
+                servers,
                 service,
-                &connection,
+                connection,
+                continuation.reservation,
             )
             .await?,
         )
     } else {
+        let _payer = call.hold()?;
         update_codex_session_mode(
-            &connection,
+            connection,
             &record.thread_id,
             record.session_mode,
             &record.thread_settings.model,
@@ -294,6 +424,7 @@ pub(super) async fn prepare_adoption(
     let thread_id = fork
         .as_ref()
         .map_or(record.thread_id.as_str(), CodexRecoveryFork::thread_id);
+    call.check()?;
     let result = DriverResumeResult::Resumed {
         binding_id: binding_id.clone(),
         resume_handle: NonEmptyText::new(thread_id.to_owned())

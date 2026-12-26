@@ -25,11 +25,11 @@ use crate::app_server_protocol::{
     ACCOUNT_CHATGPT_AUTH_TOKENS_REFRESH_METHOD, ACCOUNT_LOGIN_START_METHOD,
 };
 use crate::rate_limits::CodexRateLimitFiling;
+use crate::server_requests::compose_token_refresh_refusal;
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::test_service::{
     ScriptedCodexService, start_scripted_account_service_for, start_scripted_switching_service,
 };
-use crate::service::switching::hand_back::CodexHandBack;
 use crate::service::switching::test_moves::{RecordedMoves, SessionQueue, switching_person};
 use crate::service::switching::test_sign_in::{
     AccountHomes, TEST_PLAN, answer_through_login, compose_access_token, write_sign_in,
@@ -221,7 +221,7 @@ async fn settle(moved: SessionAccountMove) -> FirstRequestAfterMove {
 
 // Killed by settling the watches as run at the check's answer once a hand-back took the window,
 // by reporting the moves back, which would show a second move per session to the daemon, and by
-// refusing the refresh inside the window, which leaves both sessions on the refused login.
+// moving the sessions before Codex confirms that it took the previous credentials.
 #[tokio::test]
 async fn a_refused_login_after_a_switch_hands_the_previous_account_back() {
     let mut fixture = Fixture::new(false).await;
@@ -234,6 +234,7 @@ async fn a_refused_login_after_a_switch_hands_the_previous_account_back() {
     refuse_the_renewal(&mut fixture).await;
     let answer = fixture.switching.script.next_sent().await;
     fixture.switching.script.answer(&check, &signed_in());
+    let handed = answer_through_login(&mut fixture.switching, false).await;
 
     let named = settle(named_move).await;
     fixture.named.wait_until_seen(2).await;
@@ -247,11 +248,18 @@ async fn a_refused_login_after_a_switch_hands_the_previous_account_back() {
         json!({
             "jsonrpc": "2.0",
             "id": "refresh",
-            "result": {
-                "accessToken": fixture.tokens[&left],
-                "chatgptAccountId": WORKSPACE_LEFT,
-                "chatgptPlanType": TEST_PLAN,
-            },
+            "error": compose_token_refresh_refusal(),
+        })
+    );
+    assert_eq!(handed.methods, [ACCOUNT_LOGIN_START_METHOD]);
+    assert_eq!(handed.carried_at_login, Some(to.clone()));
+    assert_eq!(
+        handed.login["params"],
+        json!({
+            "type": "chatgptAuthTokens",
+            "accessToken": fixture.tokens[&left],
+            "chatgptAccountId": WORKSPACE_LEFT,
+            "chatgptPlanType": TEST_PLAN,
         })
     );
     assert_eq!(
@@ -274,7 +282,7 @@ async fn a_refused_login_after_a_switch_hands_the_previous_account_back() {
     assert_eq!(
         fixture.unread_requests(),
         Vec::<Value>::new(),
-        "the hand-back sent a login of its own"
+        "the hand-back sent more than one login"
     );
 }
 
@@ -293,10 +301,18 @@ async fn a_key_hand_back_sends_nothing_once_another_switch_landed() {
 
     // The refresh hands back under the hand, as its answer does, so the key's task waits for it.
     let hand = switching.hands.lock().await;
-    let refreshed = switching.hand_back(&fixture.to).await;
+    let rollback = switching
+        .hand_back(
+            &fixture.to,
+            &connection,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .expect("the refresh opens a key hand-back");
+    rollback();
+    assert_eq!(switching.carried_account(), Some(fixture.to.clone()));
     let (switched, landed) = tokio::join!(
         switching.hand_switch_holding(
-            &hand,
+            crate::service::switching::LoginOrigin::Serving,
             &service,
             &connection,
             other.clone(),
@@ -311,10 +327,6 @@ async fn a_key_hand_back_sends_nothing_once_another_switch_landed() {
         .await
         .expect("the window's watch settles");
 
-    assert!(
-        matches!(refreshed, CodexHandBack::KeyToFollow),
-        "the refresh was answered or no key hand-back was promised"
-    );
     assert_eq!(landed.methods, [ACCOUNT_LOGIN_START_METHOD]);
     assert_eq!(named, FirstRequestAfterMove::Unobserved);
     assert_eq!(switching.carried_account(), Some(other.clone()));

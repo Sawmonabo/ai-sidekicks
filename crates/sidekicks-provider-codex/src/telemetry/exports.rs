@@ -14,8 +14,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::text::is_within_length;
 use sidekicks_provider::driver::ports::RequestHeldListener;
 use sidekicks_provider::pricing::export_status::{ExportStatus, ExportStatusTracker};
 use sidekicks_provider::pricing::live::LivePricing;
@@ -34,8 +36,8 @@ use crate::service::supervisor::{CodexService, CodexServiceId};
 use crate::session::side_questions::copy_turn::SessionUsageFiling;
 use crate::telemetry::completed_response::CodexCompletedResponse;
 use crate::telemetry::drain::{CodexExportDrain, CodexExportItem};
-use crate::telemetry::placement::CodexLaunchPlacement;
 use crate::telemetry::placement::join::CodexReviewWindow;
+use crate::telemetry::placement::{CodexLaunchPlacement, refuse_response};
 use crate::telemetry::rollouts::fallback::CodexLaunchRollouts;
 use crate::telemetry::sessionless_spend::{CodexLaunchCharge, CodexSessionlessSpend};
 
@@ -54,7 +56,7 @@ const EXEC_TAG_KEY: &str = "sidekicks.codex.exec";
 /// account's spend outside any session, and an exec's is refused and counted, as a full
 /// OpenTelemetry Collector exporter queue rejects new data. One export's responses are bounded by
 /// the receiver's body cap.
-pub(super) const CODEX_EXPORT_HAND_OFF_DEPTH: usize = 1_024;
+pub(crate) const CODEX_EXPORT_HAND_OFF_DEPTH: usize = 1_024;
 
 /// What a tag names: a service's launch or a one-shot `codex exec`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +97,37 @@ pub(crate) struct CodexExports {
 
 /// The responses one exec's exports stated, which its caller takes once the exec ended.
 pub(crate) type CodexExecResponses = Arc<Mutex<Vec<CodexCompletedResponse>>>;
+
+/// Collect only after selecting the exec or matching the exact window thread.
+/// Keep the usage even if a billing ID cannot fit the event. Never truncate an
+/// ID into another thread's or retain a whole export body per response.
+pub(super) fn collect_exec_response(
+    collected: &mut Vec<CodexCompletedResponse>,
+    response: &CodexCompletedResponse,
+) -> bool {
+    if collected.len() >= CODEX_EXPORT_HAND_OFF_DEPTH {
+        refuse_response(response, "the collected responses are full");
+        return false;
+    }
+    let billing_id = |id: &str| {
+        if is_within_length(id, 1, EVENT_FIELD_MAX_LEN) {
+            Some(id.to_owned())
+        } else {
+            tracing::warn!("Codex reported a billing ID too long for the usage record");
+            None
+        }
+    };
+    collected.push(CodexCompletedResponse {
+        conversation_id: billing_id(&response.conversation_id).unwrap_or_default(),
+        turn_id: response.turn_id.as_deref().and_then(billing_id),
+        model_id: response.model_id.clone(),
+        service_tier: response.service_tier.clone(),
+        counts: response.counts,
+        observed_at_ms: response.observed_at_ms,
+        provider_account_id: response.provider_account_id.clone(),
+    });
+    true
+}
 
 // Each registered launch and exec by its number, each launch whose service is gone while its tag
 // lives, and the next number to mint, which all share.
@@ -416,12 +449,13 @@ impl CodexExports {
         &self,
         service_id: CodexServiceId,
         thread_id: &str,
+        overflow: &CancellationToken,
     ) -> CodexExecResponses {
         let responses = CodexExecResponses::default();
         if let Some(placement) = self.launch_placement(service_id) {
             lock(&placement)
                 .copies()
-                .register_window(thread_id, &responses);
+                .register_window(thread_id, &responses, overflow);
         }
         responses
     }
@@ -563,7 +597,10 @@ impl CodexExports {
         ));
         let registered = Arc::new(());
         let rollouts = CodexLaunchRollouts::new(&tracker, read_unix_time_ms());
-        let charge = CodexLaunchCharge::new(&self.sessionless, service.account_timeline());
+        let charge = CodexLaunchCharge::new(
+            &self.sessionless,
+            service.launch_timeline(resource_tag.is_some()),
+        );
         let placement = Arc::new(Mutex::new(CodexLaunchPlacement::new(charge.clone())));
         // The launch's task follows its export status from its start, so its fallback reads as
         // the status turns stopped.

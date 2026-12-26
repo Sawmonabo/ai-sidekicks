@@ -23,6 +23,7 @@ use sidekicks_provider::driver::contract::rules::{
 };
 use sidekicks_provider::port::repository_reader::RepositoryReader;
 use sidekicks_provider::standing_rule_id::mint_standing_rule_id;
+use uuid::Uuid;
 
 use super::protected_paths::{SandboxDeny, deny_pattern};
 use super::{
@@ -80,6 +81,7 @@ struct Listing {
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Request {
     Session(crate::session::distribution::Request, Option<String>),
+    LimitsSignInRefusal(Uuid),
     Read(Report, Option<ProviderStandingRuleId>),
     Project(super::project::Edit),
 }
@@ -435,6 +437,11 @@ pub fn serve_rule_files(
     Box::pin(async move {
         match serde_json::from_value(input)? {
             Request::Session(request, command) => request.serve(services, command).await.map(Ok),
+            Request::LimitsSignInRefusal(id) => {
+                let refused =
+                    crate::account::limits::guest_sign_in_refusal(&services.spawner, id).await?;
+                Ok(Ok(Value::Bool(refused)))
+            }
             Request::Read(report, revoke) => {
                 match report.list(&*services.repositories, revoke.as_ref()).await {
                     Ok(listing) => Ok(Ok(serde_json::to_value(listing)?)),

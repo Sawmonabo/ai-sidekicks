@@ -38,27 +38,27 @@ pub(super) async fn selected_name(
     }
     let service = driver.registry.live_account_service(account).await.ok()??;
     let connection = service.connection().ok()?;
-    let reply = {
-        // Keep a switch away and back from attributing the other account's answer to this one.
-        let _read = service.lease_turn();
-        if !service.serves_account(account) {
-            return None;
-        }
-        connection
-            .request_within(
-                ACCOUNT_VOICE_SETTINGS_READ_METHOD,
-                &AccountVoiceSettingsReadParams {
-                    spoken_language: None,
-                },
-                CODEX_ACCOUNT_READ_TIMEOUT,
-            )
-            .await
-            .ok()?
-    };
+    // Keep the same login through the final account and service checks.
+    let _read = service.hold_payer(account, &connection).ok()?;
+    if service.is_coming_back() || service.dependencies().switching.held_login().is_some() {
+        return None;
+    }
+    let reply = connection
+        .request_within(
+            ACCOUNT_VOICE_SETTINGS_READ_METHOD,
+            &AccountVoiceSettingsReadParams {
+                spoken_language: None,
+            },
+            CODEX_ACCOUNT_READ_TIMEOUT,
+        )
+        .await
+        .ok()?;
     let registered = driver.registry.live_account_service(account).await.ok()??;
     if current().await.ok()? != *account
         || !Arc::ptr_eq(&service, &registered)
-        || !Arc::ptr_eq(&connection, &service.connection().ok()?)
+        || !service.serves_account_on(account, &connection)
+        || service.is_coming_back()
+        || service.dependencies().switching.held_login().is_some()
     {
         return None;
     }

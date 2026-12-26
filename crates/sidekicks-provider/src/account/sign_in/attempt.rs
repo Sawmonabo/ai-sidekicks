@@ -24,11 +24,11 @@ use sidekicks_std::mutex_lock::lock;
 
 use super::opening::Opening;
 use super::{
-    AttemptId, AttemptServices, AttemptStage, FailureReason, InFlightGuard, failure_reason_text,
+    AttemptId, AttemptServices, AttemptStage, FailureReason, InFlightGuard, LiveAttempt,
+    failure_reason_text,
 };
 use crate::account::credential_home::{CredentialHome, make_missing_credential_home};
 use crate::account::errors::ProviderAccountRegistryError;
-use crate::account::home_lock::SigningInMark;
 use crate::account::registry::{
     HealthObservation, MintedAccount, ProviderAccountRegistry, RegisteredAccount,
 };
@@ -39,12 +39,9 @@ use crate::driver::contract::account::{
 use crate::driver::contract::error::bound_provider_words;
 
 /// An account's sign-in slot and its listed attempt, held from the start until the attempt
-/// settles. Every path that ends it before a row took its minted home has that home removed
-/// first, signed out before it only where its provider launched, and dropped,
-/// it unlists the attempt and frees the slot, so a failed or abandoned start leaves none of them.
+/// settles. A failed attempt releases a minted home after its writer stops.
+/// An unconfirmed writer keeps the reservation until shutdown and the mark for recovery.
 pub(super) struct Reservation {
-    /// Release the renewal barrier before waking the next account owner, even on errors.
-    pub(super) signing_in: Option<SigningInMark>,
     /// The account held in flight until the attempt settles.
     pub(super) _in_flight_guard: InFlightGuard,
     /// What the attempt reaches beyond its flow.
@@ -113,7 +110,9 @@ impl Reservation {
             }
             hold = home_lock.hold(self.account_id.clone()) => hold,
         };
-        self.signing_in = Some(home_lock.mark_signing_in(self.account_id.clone()));
+        self.with_attempt(|attempt| {
+            attempt.signing_in = Some(home_lock.mark_signing_in(self.account_id.clone()));
+        });
         if self.minted.is_none() {
             let registry = &self.services.registry;
             // Read under the hold, so a removal that took the home first leaves nothing to make,
@@ -178,24 +177,33 @@ impl Reservation {
         } = match started {
             Ok(handle) => handle,
             Err(error) => {
+                if let Some(settlement) = start.settlement {
+                    self.with_attempt(|attempt| attempt.stage = AttemptStage::Settling);
+                    self.invalidate().await;
+                    opening.fail(error.into());
+                    if settlement.await.is_err() {
+                        self.retain_until_shutdown().await;
+                    } else {
+                        self.release(true).await;
+                    }
+                    return;
+                }
                 if start.progress == SignInProgress::Finished {
-                    // The provider saved credentials before we could return a challenge.
+                    // The provider may have saved credentials before returning a challenge.
                     // A new account can never be admitted without its write receipt.
                     if self.minted.is_some() {
                         self.discard_result(legs.as_ref()).await;
                     } else {
-                        let _settled = self.observe(legs.as_ref()).await;
+                        let _settled = self.observe(Some(legs.as_ref())).await;
                     }
                 }
-                self.release(start.progress != SignInProgress::Preparing)
-                    .await;
+                self.release(start.may_have_launched()).await;
                 opening.fail(error.into());
                 return;
             }
         };
         let input: Arc<dyn ProviderSignInInput> = Arc::from(input);
         let (attempt, is_cancel_asked) = self.open(Arc::clone(&input));
-        let publisher = Arc::clone(&attempt.reservation.services.publisher);
         let response = ProviderAccountSignInResponse {
             attempt_id: attempt.reservation.attempt_id.clone(),
             verification_uri,
@@ -212,10 +220,34 @@ impl Reservation {
                 "a sign-in canceled while it started was not canceled"
             );
         }
-        let ended = attempt
+        attempt
             .run(legs, input, code_prompts, completion, unheard)
             .await;
-        publisher.publish(ended);
+    }
+
+    fn with_attempt<T>(&self, update: impl FnOnce(&mut LiveAttempt) -> T) -> T {
+        let mut live = lock(&self.services.attempts);
+        let attempt = live
+            .attempts
+            .get_mut(&self.attempt_id)
+            .expect("a reservation stays listed until released");
+        update(attempt)
+    }
+
+    // No original channel remains to prove the writer stopped. The existing
+    // broker worker keeps the slot and renewal barrier. Leave a minted home's
+    // recovery mark intact instead of racing its writer with a logout.
+    async fn retain_until_shutdown(self) {
+        self.with_attempt(|attempt| {
+            attempt
+                .signing_in
+                .as_ref()
+                .expect("a possible writer still owns the home")
+                .retain_until_shutdown();
+        });
+        self.services.accounts_in_flight.freed.notify_waiters();
+        tracing::warn!("a sign-in could not confirm its writer stopped, retaining the home");
+        self.services.shutdown.cancelled().await;
     }
 
     // A finished login may have waited for the home while a reset changed
@@ -275,14 +307,7 @@ impl Reservation {
             input,
             is_waiting_for_code: false,
         };
-        let started = std::mem::replace(
-            &mut lock(&self.services.attempts)
-                .attempts
-                .get_mut(&self.attempt_id)
-                .expect("an attempt listed at its reservation stays listed until it settles")
-                .stage,
-            stage,
-        );
+        let started = self.with_attempt(|attempt| std::mem::replace(&mut attempt.stage, stage));
         let is_cancel_asked = matches!(
             started,
             AttemptStage::Starting {
@@ -295,7 +320,7 @@ impl Reservation {
 
 impl Attempt {
     // Reports each wait for a code until the flow ends, canceling it through `input` once the
-    // broker stops, then settles the account and answers the end's notification.
+    // broker stops, then settles the account and publishes the end's notification.
     async fn run(
         mut self,
         legs: Arc<dyn ProviderSignInLegs>,
@@ -303,7 +328,7 @@ impl Attempt {
         mut code_prompts: BoxStream<'static, ()>,
         mut completion: BoxFuture<'static, ProviderSignInEnd>,
         unheard: bool,
-    ) -> ProviderAccountNotification {
+    ) {
         let stopping = self.reservation.services.stopping.clone();
         let mut is_stop_sent = false;
         let end = loop {
@@ -322,19 +347,14 @@ impl Attempt {
                 Some(()) = code_prompts.next() => self.mark_waiting_for_code(),
             }
         };
-        // Settling from the flow's end: no code submit or cancel reaches it and it no longer holds
-        // the machine's one slot, while a start on its account waits for it until it settles.
-        let is_replaced = {
-            let mut live = lock(&self.reservation.services.attempts);
-            let attempt = live
-                .attempts
-                .get_mut(&self.reservation.attempt_id)
-                .expect("an attempt listed at its reservation stays listed until it settles");
-            attempt.holds_browser = false;
+        // Only a stopped flow can release the browser slot. No further input can reach it.
+        let retain = matches!(end, ProviderSignInEnd::Unconfirmed { stopped: false });
+        let is_replaced = self.reservation.with_attempt(|attempt| {
+            attempt.holds_browser &= retain;
             attempt.stage = AttemptStage::Settling;
             // The person's own cancel wins over a replacement asked beside it.
             attempt.is_replaced && !attempt.is_canceled_by_person
-        };
+        });
         // A provider may finish before cancel arrives. Keep a registered account's
         // actual state, but never admit a new account whose opening reply failed.
         let end = match end {
@@ -345,18 +365,21 @@ impl Attempt {
             end => end,
         };
         let (outcome, failure_reason) = self.settle(legs.as_ref(), end, is_replaced).await;
-        drop(self.reservation.signing_in.take());
         let Self { reservation } = self;
+        let publisher = Arc::clone(&reservation.services.publisher);
         let attempt_id = reservation.attempt_id.clone();
         let account_id = reservation.account_id.clone();
         // A cancel may arrive before the notification reaches its subscriber.
         lock(&reservation.services.attempts).remember(attempt_id.clone(), outcome);
-        drop(reservation);
-        ProviderAccountNotification::SignInCompleted {
+        let retained = retain.then_some(reservation);
+        publisher.publish(ProviderAccountNotification::SignInCompleted {
             attempt_id,
             account_id,
             outcome,
             failure_reason,
+        });
+        if let Some(reservation) = retained {
+            reservation.retain_until_shutdown().await;
         }
     }
 
@@ -387,7 +410,7 @@ impl Attempt {
     }
 
     // Takes the status read after a finished flow and writes what it found. A new account that
-    // ends any other way has its minted home signed out and removed after provider launch.
+    // ends any other way retains its mark until its writer is confirmed stopped.
     // A failed flow's reason is the provider's own words where it gave any, every address, code
     // and credential in them replaced first. A flow ended by the cancel a newer start sent, where
     // it `is_replaced` and the person asked no cancel of their own, did not finish and carries no
@@ -400,8 +423,15 @@ impl Attempt {
     ) -> (ProviderSignInOutcome, Option<FailureReason>) {
         let settled = match end {
             ProviderSignInEnd::Finished => {
-                let (outcome, reason) = self.reservation.observe(legs).await;
+                let (outcome, reason) = self.reservation.observe(Some(legs)).await;
                 (outcome, reason.map(failure_reason_text))
+            }
+            ProviderSignInEnd::Unconfirmed { stopped } => {
+                self.reservation.invalidate().await;
+                if !stopped {
+                    return (ProviderSignInOutcome::Failed, None);
+                }
+                (ProviderSignInOutcome::Failed, None)
             }
             ProviderSignInEnd::Failed { reason } => (
                 ProviderSignInOutcome::Failed,
@@ -425,6 +455,14 @@ impl Attempt {
 }
 
 impl Reservation {
+    // A possible credential change invalidates a registered identity. No result
+    // can admit a new account or authorize another read while the writer may run.
+    async fn invalidate(&mut self) {
+        if self.minted.is_none() {
+            let _invalidated = self.observe(None).await;
+        }
+    }
+
     // Reads who signed in and stores it under the home's hold: a new account's row only where the
     // provider named it, with billing `unknown` and the kind of sign-in read, and a registered
     // account's reading and kind always, unless its credential generation moved since the flow
@@ -432,7 +470,7 @@ impl Reservation {
     // stays.
     async fn observe(
         &mut self,
-        legs: &dyn ProviderSignInLegs,
+        legs: Option<&dyn ProviderSignInLegs>,
     ) -> (ProviderSignInOutcome, Option<&'static str>) {
         // Record the broker's completion before waiting for the home and the status read.
         let completed_at = WireInstant::now();
@@ -450,16 +488,22 @@ impl Reservation {
             )
         };
         if let Err(error) = reservation.selected_home().await {
-            reservation.discard_result(legs).await;
+            if let Some(legs) = legs {
+                reservation.discard_result(legs).await;
+            }
             return account_changed(error);
         }
-        let (observation, failure_reason) = match legs
-            .finish_sign_in(
-                reservation.account_id.clone(),
-                Some(reservation.home.clone()),
-            )
-            .await
-        {
+        let reading = match legs {
+            Some(legs) => {
+                legs.finish_sign_in(
+                    reservation.account_id.clone(),
+                    Some(reservation.home.clone()),
+                )
+                .await
+            }
+            None => Ok(None),
+        };
+        let (observation, failure_reason) = match reading {
             Ok(Some(observation)) => (observation, "The provider did not name the account"),
             result => {
                 if let Err(error) = result {
@@ -536,9 +580,11 @@ impl Reservation {
             }
             Some(Err(_)) | None => None,
         };
-        // The account now carries this completion. Release the renewal barrier
-        // under the hold so subscribers can read the new generation immediately.
-        drop(reservation.signing_in.take());
+        // A known completion can wake renewal now. During invalidation the
+        // reservation keeps this barrier until the original writer has stopped.
+        if legs.is_some() {
+            reservation.with_attempt(|attempt| drop(attempt.signing_in.take()));
+        }
         drop(hold);
         if let Some(account) = &changed {
             reservation

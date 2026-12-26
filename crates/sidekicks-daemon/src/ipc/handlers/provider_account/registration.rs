@@ -328,9 +328,10 @@ async fn resupply_token(
         .take_when_free(|| {
             sources
                 .accounts_in_flight
-                .begin(resupply.account_id.clone())
+                .begin_or_wait(&resupply.account_id)
+                .transpose()
         })
-        .await;
+        .await?;
     let hold = sources.home_lock.hold(resupply.account_id).await;
     let account = sources.accounts.read(hold.key().clone()).await?;
     if account.provider != resupply.provider {

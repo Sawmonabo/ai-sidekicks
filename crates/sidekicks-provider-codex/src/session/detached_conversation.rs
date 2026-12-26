@@ -13,6 +13,7 @@ use std::time::Duration;
 use serde_json::value::RawValue;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::run::turn_interrupt::{CodexTurnInterrupt, interrupt_codex_turn};
 use crate::service::supervisor::CodexService;
@@ -21,8 +22,10 @@ use crate::session::errors::CodexError;
 use crate::session::side_questions::copy_turn::{
     CopyFrameReading, CopyTurn, CopyTurnMeter, SessionUsageFiling,
 };
+use crate::session::state::CODEX_THREAD_FRAME_ROUTER_CONFIG;
 use crate::transport::connection::{
-    CodexAppServerConnection, CodexConnectionEvents, CodexForgottenRequest,
+    CodexAppServerConnection, CodexConnectionEvents, CodexForgottenRequest, FrameReservation,
+    RequestCapacity,
 };
 
 /// How long a turn the daemon left may take to stop: a throwaway turn left early, the answer that
@@ -33,11 +36,72 @@ pub(crate) const CODEX_DETACHED_INTERRUPT_DEADLINE: Duration = Duration::from_se
 /// One notification of a detached connection: its method and its params.
 pub(crate) type CodexDetachedFrame = (String, Box<RawValue>);
 
-/// A detached connection's notifications, handed in arrival order to the one pass that holds the
-/// connection; where they arrive ends once the connection drops.
+/// The socket reader must stay free to deliver a start or interrupt reply even
+/// when the consumer cannot keep up with notifications.
 pub(crate) struct CodexDetachedFrames {
-    /// `None` once the connection dropped. Never held across an await.
-    frames: Mutex<Option<mpsc::UnboundedSender<CodexDetachedFrame>>>,
+    frames: Mutex<Option<mpsc::Sender<QueuedFrame>>>,
+    capacity: RequestCapacity,
+    overflow: CancellationToken,
+}
+
+struct QueuedFrame {
+    frame: CodexDetachedFrame,
+    _reservation: FrameReservation,
+}
+
+/// The single ordered reader. Overflow ends intake but leaves queued usage readable.
+pub(crate) struct CodexDetachedReceiver {
+    frames: mpsc::Receiver<QueuedFrame>,
+    overflow: CancellationToken,
+}
+
+impl CodexDetachedReceiver {
+    /// Withdraw new starts and wake an accepted turn's interrupt path on overflow.
+    pub(crate) fn overflow(&self) -> CancellationToken {
+        self.overflow.clone()
+    }
+
+    /// A gap in this stream cannot establish a successful end or a disconnected peer.
+    pub(crate) fn check(&self) -> Result<(), CodexError> {
+        if self.overflow.is_cancelled() {
+            return Err(CodexError::Transport {
+                detail: "Codex sent too many notifications for this conversation.".to_owned(),
+                cause: None,
+            });
+        }
+        Ok(())
+    }
+
+    /// A queued start still needs its reply to identify the turn to interrupt.
+    /// Callers retain the payer until they have drained the admitted usage.
+    pub(crate) async fn await_start(
+        &self,
+        connection: &CodexAppServerConnection,
+        thread_id: &str,
+        started: impl Future<Output = Result<String, CodexError>>,
+        stop: impl Future<Output = ()>,
+    ) -> Result<Option<String>, CodexError> {
+        tokio::pin!(started);
+        tokio::select! {
+            biased;
+            result = &mut started => return result.map(Some),
+            () = self.overflow.cancelled() => {}
+            () = stop => {}
+        }
+        stop_detached_turn(connection, thread_id, started).await;
+        self.check()?;
+        Ok(None)
+    }
+
+    /// Return the next admitted notification, releasing its reservation on dequeue.
+    pub(crate) async fn recv(&mut self) -> Option<CodexDetachedFrame> {
+        self.frames.recv().await.map(|queued| queued.frame)
+    }
+
+    /// Stop intake before filing the final usage readings.
+    pub(crate) fn close(&mut self) {
+        self.frames.close();
+    }
 }
 
 /// What a throwaway turn's read came to: its last reply, and how the turn ended, `None` where the
@@ -51,13 +115,17 @@ pub(crate) struct DetachedTurnRead {
 
 impl CodexDetachedFrames {
     /// The connection's events, and where its notifications arrive.
-    pub(crate) fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<CodexDetachedFrame>) {
-        let (sender, frames) = mpsc::unbounded_channel();
+    pub(crate) fn new() -> (Arc<Self>, CodexDetachedReceiver) {
+        let (sender, frames) =
+            mpsc::channel(CODEX_THREAD_FRAME_ROUTER_CONFIG.max_pending_hold_frames);
+        let overflow = CancellationToken::new();
         (
             Arc::new(Self {
                 frames: Mutex::new(Some(sender)),
+                capacity: RequestCapacity::new(),
+                overflow: overflow.clone(),
             }),
-            frames,
+            CodexDetachedReceiver { frames, overflow },
         )
     }
 }
@@ -93,7 +161,7 @@ pub(crate) async fn stop_detached_turn(
 /// checked only while the next frame is awaited, never inside a filing, and answers `None` once it
 /// fired; the readings received by then wait for [`file_received_usage`].
 pub(crate) async fn read_detached_turn(
-    frames: &mut mpsc::UnboundedReceiver<CodexDetachedFrame>,
+    frames: &mut CodexDetachedReceiver,
     meter: &mut CopyTurnMeter,
     filing: &mut SessionUsageFiling,
     service: &CodexService,
@@ -101,14 +169,17 @@ pub(crate) async fn read_detached_turn(
     stop: impl Future<Output = ()>,
 ) -> Option<DetachedTurnRead> {
     tokio::pin!(stop);
+    let overflow = frames.overflow();
     let mut answer = None;
     loop {
         let frame = tokio::select! {
             biased;
             () = &mut stop => return None,
+            () = overflow.cancelled() => return None,
             frame = frames.recv() => frame,
         };
         let Some((method, params)) = frame else {
+            frames.check().ok()?;
             return Some(DetachedTurnRead { answer, turn: None });
         };
         match read_thread_frame(meter, &method, &params) {
@@ -124,13 +195,14 @@ pub(crate) async fn read_detached_turn(
 /// a started turn's [`stop_detached_turn`]: Codex answers the interrupt only once the turn aborted,
 /// after the readings of every request that completed before it.
 pub(crate) async fn file_received_usage(
-    frames: &mut mpsc::UnboundedReceiver<CodexDetachedFrame>,
+    frames: &mut CodexDetachedReceiver,
     meter: &mut CopyTurnMeter,
     filing: &mut SessionUsageFiling,
     service: &CodexService,
     folder: &Path,
 ) {
-    while let Ok((method, params)) = frames.try_recv() {
+    frames.close();
+    while let Some((method, params)) = frames.recv().await {
         if let CopyFrameReading::Usage(delta) = read_thread_frame(meter, &method, &params) {
             filing.file(*delta, service, folder).await;
         }
@@ -140,9 +212,24 @@ pub(crate) async fn file_received_usage(
 impl CodexConnectionEvents for CodexDetachedFrames {
     // A pass that already ended has no use for a late frame.
     fn notification(&self, method: &str, params: Box<RawValue>) {
-        if let Some(frames) = lock(&self.frames).as_ref() {
-            let _unread = frames.send((method.to_owned(), params));
+        let mut intake = lock(&self.frames);
+        let Some(sender) = intake.as_ref().filter(|sender| !sender.is_closed()) else {
+            return;
+        };
+        let bytes = method.len().saturating_add(params.get().len());
+        if let Some(reservation) = self.capacity.reserve(bytes) {
+            let queued = QueuedFrame {
+                frame: (method.to_owned(), params),
+                _reservation: reservation,
+            };
+            match sender.try_send(queued) {
+                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => return,
+                Err(mpsc::error::TrySendError::Full(_)) => {}
+            }
         }
+        self.overflow.cancel();
+        intake.take();
+        tracing::warn!("Codex exceeded the detached conversation notification limit");
     }
 
     // A drop ends the pass's requests and its wait for the next frame.

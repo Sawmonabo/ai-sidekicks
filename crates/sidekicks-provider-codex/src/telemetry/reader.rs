@@ -19,11 +19,12 @@ use sidekicks_std::unix_time::read_unix_time_ms;
 
 use crate::DESCRIPTOR;
 use crate::telemetry::completed_response::{
-    CODEX_EXPORT, CONVERSATION_KEY, SSE_EVENT_NAME, read_codex_completed_responses,
+    CODEX_EXPORT, CONVERSATION_KEY, CodexCompletedResponse, SSE_EVENT_NAME,
+    read_codex_completed_responses, record_time_ms,
 };
 use crate::telemetry::drain::CodexExportItem;
 use crate::telemetry::exports::{
-    CODEX_EXPORT_HAND_OFF_DEPTH, CodexExecResponses, CodexExports, CodexLaunchLookup, CodexTagKind,
+    CodexExecResponses, CodexExports, CodexLaunchLookup, CodexTagKind, collect_exec_response,
 };
 use crate::telemetry::placement::refuse_unplaced;
 use crate::telemetry::sessionless_spend::CodexLaunchCharge;
@@ -84,7 +85,7 @@ impl CodexExports {
                 return;
             }
             CodexLaunchLookup::Ended(charge) => {
-                charge_ended(resource_logs, &charge);
+                charge.charge(read_service_responses(resource_logs, &charge));
                 return;
             }
             CodexLaunchLookup::Gone => {
@@ -92,24 +93,31 @@ impl CodexExports {
                 return;
             }
         };
-        let Some(service) = read.service.upgrade() else {
-            tracker.export_arrived(|_stops| {});
-            charge_ended(resource_logs, &read.charge);
-            return;
-        };
         let arrived_at_ms = read_unix_time_ms();
-        let current_account = service.provider_account_id();
-        let mut responses = read_codex_completed_responses(resource_logs, current_account.as_ref());
-        for response in &mut responses {
-            response.provider_account_id =
-                service.account_at(ran_at_ms(response.observed_at_ms, arrived_at_ms));
-        }
+        let mut responses = read_service_responses(resource_logs, &read.charge);
         if !responses.is_empty()
             && let Some(placement) = read.placement.upgrade()
         {
             let mut placement = lock(&placement);
-            responses.retain(|response| !placement.copies().collect_window(response));
+            let copies = placement.copies();
+            responses.retain_mut(|response| {
+                if copies.collect_window(response) {
+                    return false;
+                }
+                // A registered copy has its own payer even when the launch changed accounts.
+                if response.provider_account_id.is_none()
+                    && let Some(copy) = copies.copy_of(&response.conversation_id)
+                {
+                    response.provider_account_id = Some(copy.filing.provider_account_id);
+                }
+                true
+            });
         }
+        let Some(_service) = read.service.upgrade() else {
+            tracker.export_arrived(|_stops| {});
+            read.charge.charge(responses);
+            return;
+        };
         // The export's responses go over together, so the session prices them in one commit.
         if !responses.is_empty() {
             self.offer(CodexExportItem::Responses {
@@ -163,7 +171,7 @@ fn read_newest_record_ms(resource_logs: &ResourceLogs) -> Option<u64> {
         .scope_logs
         .iter()
         .flat_map(|scope_logs| &scope_logs.log_records)
-        .map(|record| record.observed_time_unix_nano / 1_000_000)
+        .map(record_time_ms)
         .filter(|&at_ms| at_ms != 0)
         .max()
 }
@@ -205,40 +213,23 @@ fn collect_exec_responses(
     let read = read_codex_completed_responses(resource_logs, Some(provider_account_id));
     let mut collected = lock(responses);
     for mut response in read {
-        if collected.len() >= CODEX_EXPORT_HAND_OFF_DEPTH {
-            refuse_unplaced(
-                &response.conversation_id,
-                Some(provider_account_id.clone()),
-                "the exec's collected responses are full",
-            );
-            continue;
-        }
         response.provider_account_id = Some(provider_account_id.clone());
-        collected.push(response);
+        collect_exec_response(&mut collected, &response);
     }
 }
 
-// When a response Codex observed at `observed_at_ms` ran, in Unix milliseconds: that time, else
-// its export's arrival, `arrived_at_ms`, for one carrying no time.
-fn ran_at_ms(observed_at_ms: u64, arrived_at_ms: u64) -> u64 {
-    match observed_at_ms {
-        0 => arrived_at_ms,
-        observed_at_ms => observed_at_ms,
-    }
-}
-
-// Charges each completed response `resource_logs` states outside any session, under the account
-// `charge`'s launch's service ran on at the response's time, since its service is gone and no
-// session takes it.
-fn charge_ended(resource_logs: &ResourceLogs, charge: &CodexLaunchCharge) {
-    let arrived_at_ms = read_unix_time_ms();
-    let latest_account = charge.account_at(arrived_at_ms);
-    let mut responses = read_codex_completed_responses(resource_logs, latest_account.as_ref());
+// A launch keeps the same timeline after its service ends. Arrival time only bounds the
+// rollout fallback, since the export may contain responses from before an account switch.
+fn read_service_responses(
+    resource_logs: &ResourceLogs,
+    charge: &CodexLaunchCharge,
+) -> Vec<CodexCompletedResponse> {
+    let only_account = charge.account_at(0);
+    let mut responses = read_codex_completed_responses(resource_logs, only_account.as_ref());
     for response in &mut responses {
-        response.provider_account_id =
-            charge.account_at(ran_at_ms(response.observed_at_ms, arrived_at_ms));
+        response.provider_account_id = charge.account_at(response.observed_at_ms);
     }
-    charge.charge(responses);
+    responses
 }
 
 // Refuses each completed response `resource_logs` states, naming its thread and `reason`, with no

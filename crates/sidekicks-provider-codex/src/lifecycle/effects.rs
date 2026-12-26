@@ -180,7 +180,7 @@ impl CodexDriverParts {
         let Some(port) = self.ports.session_message_readings.port() else {
             return;
         };
-        if self.is_agent || !port.has_notes(session_id) {
+        if self.independent_agent.is_some() || !port.has_notes(session_id) {
             return;
         }
         let port = Arc::clone(port);

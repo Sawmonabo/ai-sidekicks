@@ -14,7 +14,7 @@ use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::ProcessRecord;
 use sidekicks_provider::driver::session_control::{EndKeptTurnsParams, KeptTurnsEnding};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::app_server_protocol::TURN_INTERRUPT_METHOD;
@@ -31,7 +31,7 @@ use crate::service::supervisor::start::kept_records::{
     RunningKeptService, read_running_kept_services,
 };
 use crate::session::detached_conversation::{
-    CODEX_DETACHED_INTERRUPT_DEADLINE, CodexDetachedFrame, CodexDetachedFrames,
+    CODEX_DETACHED_INTERRUPT_DEADLINE, CodexDetachedFrames, CodexDetachedReceiver,
 };
 use crate::session::errors::{CODEX_INVALID_REQUEST_CODE, CodexError, CodexUnansweredCause};
 use crate::session::slots::CodexSessionSlots;
@@ -70,7 +70,7 @@ pub(crate) struct KeptConnection {
     /// The connection: the daemon's own, or one of its own on a service it only joins.
     pub(crate) connection: Arc<CodexAppServerConnection>,
     /// The notifications of a connection of its own, in arrival order; `None` on the daemon's own.
-    pub(crate) frames: Option<mpsc::UnboundedReceiver<CodexDetachedFrame>>,
+    pub(crate) frames: Option<CodexDetachedReceiver>,
 }
 
 impl CodexDriver {
@@ -353,13 +353,7 @@ async fn join_one_kept_service(
     service: &CodexService,
     kept: &RunningKeptService,
     deadline: Instant,
-) -> Result<
-    Option<(
-        CodexAppServerConnection,
-        mpsc::UnboundedReceiver<CodexDetachedFrame>,
-    )>,
-    CodexError,
-> {
+) -> Result<Option<(CodexAppServerConnection, CodexDetachedReceiver)>, CodexError> {
     let Some(kept_socket) = &kept.physical_socket else {
         return Ok(None);
     };

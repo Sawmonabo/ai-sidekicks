@@ -2,6 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use sidekicks_platforms::{CAN_BIND_A_SOCKET_LISTENER, CAN_LINK_A_SOCKET, short_socket_folder};
+use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::child_records::UnrecordedChildren;
 use sidekicks_provider::driver::test_registry::NothingServed;
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
@@ -77,11 +78,14 @@ async fn an_account_act_s_transient_service_keeps_its_sign_in_in_the_home_s_file
     std::fs::create_dir_all(&codex_home).expect("the home is made");
     let (legs, _script) =
         stand_in_legs(folder.path(), &codex_home, &[], |program| Arc::new(program));
+    let folders = ProviderAccountFolders::existing(&codex_home, &codex_home)
+        .expect("the account folders are identified");
 
     let started = legs
         .registry
         .read_on_home(
             account_service_home(test_provider_account_id(), codex_home),
+            &folders,
             |service| async move { Ok::<_, CodexError>(service.is_serving()) },
         )
         .await;

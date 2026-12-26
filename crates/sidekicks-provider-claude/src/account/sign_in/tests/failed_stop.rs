@@ -31,7 +31,7 @@ async fn a_cancel_ends_the_flow_where_its_stop_fails() {
     let (end, completion) = oneshot::channel();
     let flow = Flow {
         child: SignInChild::Native(Box::new(child)),
-        input: Box::new(input),
+        input: Some(Box::new(input)),
         output: Box::new(output),
         errors: BufReader::new(Box::new(errors) as Output).take(ERROR_LINE_CAP),
         ending: ChildEnding::new(STOP_GRACE),

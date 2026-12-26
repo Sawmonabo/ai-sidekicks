@@ -1,6 +1,6 @@
 //! The data verbs Settings › Runtime and the command line send: `daemon.dataExport.start`,
 //! `.subscribe` and `.cancel` over the service's exports, and `daemon.data.erase`, which answers
-//! naming each provider account it left signed in, refused with `daemon.data.storeUnavailable`
+//! naming each failed sign-out or cleanup, refused with `daemon.data.storeUnavailable`
 //! before anything is erased when the keychain cannot be emptied and with
 //! `daemon.data.eraseRunning` while an erase runs.
 
@@ -280,7 +280,7 @@ mod tests {
                 signed_out.store(true, Ordering::SeqCst);
                 async {
                     Ok(HomesSignOut {
-                        left_signed_in: Vec::new(),
+                        failures: Vec::new(),
                         has_unnamed_home: false,
                     })
                 }

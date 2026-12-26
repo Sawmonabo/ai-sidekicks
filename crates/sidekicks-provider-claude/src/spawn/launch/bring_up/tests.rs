@@ -22,13 +22,13 @@ use sidekicks_provider::command::channel::records::LineCapture;
 use sidekicks_provider::command::channel::test_support::link_command_helpers;
 use sidekicks_provider::command::running_set::unbound_running_command_sets;
 use sidekicks_provider::command::waiting_checks::SystemInputWaitReader;
-use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::child_records::UnrecordedChildren;
 use sidekicks_provider::driver::mcp_server::status::{
     McpServerStatusEmission, McpServerStatusSink,
 };
 use sidekicks_provider::driver::ports::DriverPorts;
 use sidekicks_provider::driver::test_registry::{new_session_id, registered_test_accounts};
+use sidekicks_provider::driver::{CurrentProviderAccount, ProviderAccountFolders};
 use sidekicks_provider::process_registry::ProviderProcessRegistry;
 use sidekicks_provider::run::posture::compose_execution_posture;
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
@@ -143,6 +143,11 @@ async fn a_fork_that_fails_before_adoption_leaves_the_channel_on_its_predecessor
         environment: Vec::new(),
     };
     let legs = ClaudeSpawnBoundLegs {
+        payer: crate::account::ClaudeSessionAccount::new(
+            test_provider_account_id(),
+            ProviderAccountFolders::existing(folder.path(), folder.path())
+                .expect("the stand-in's folder is identified"),
+        ),
         guest: None,
         skill_pack: Arc::default(),
         agent: None,
@@ -325,6 +330,7 @@ async fn a_session_process_starts_with_the_persons_servers_less_every_switched_o
         ],
     };
     let legs = ClaudeSpawnBoundLegs {
+        payer: crate::account::ClaudeSessionAccount::new(account("own"), own.clone()),
         guest: None,
         skill_pack: Arc::default(),
         agent: None,

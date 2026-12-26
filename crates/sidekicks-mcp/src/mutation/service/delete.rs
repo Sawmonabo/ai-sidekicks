@@ -20,12 +20,13 @@ use super::{
     before_digest, bindings_of, observe_before, response_of, response_value,
 };
 use crate::binding::store::{McpBindingKey, remove_binding_statement};
+use crate::errors::McpRefusal;
 use crate::inventory_service::failure_reason_text;
 use crate::mutation::preflight::{McpMutationCheck, check_mutation};
 use crate::mutation::receipts::{McpIntentReceipt, McpMutationReceipts};
 use crate::mutation::reconciler::McpIntentSettlement;
 use crate::mutation::saved_answer::McpSavedAnswer;
-use crate::mutation::settle::{rebuilt_binding, saved_value, store_unavailable};
+use crate::mutation::settle::{observe_entry, rebuilt_binding, saved_value, store_unavailable};
 
 /// A recorded rule and a working folder whose file contained it before the removal.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -181,8 +182,8 @@ impl McpMutationParts {
         response
     }
 
-    /// A delete needs no digest to tell absence from presence. Reconcile its files before
-    /// committing the lost-key refusal, leaving the recovery data intact if observation fails.
+    /// A delete needs only the original selection and presence of the entry.
+    /// Keep the recovery data intact if that selection cannot be verified.
     pub(in crate::mutation) async fn recover_lost_delete(
         &self,
         intent: &McpIntentReceipt,
@@ -190,7 +191,9 @@ impl McpMutationParts {
     ) -> Result<(), DomainError> {
         let binding = rebuilt_binding(intent)?;
         let driver = self.driver(&binding)?;
-        let observed = observe_before(driver, &binding).await?;
+        let Some(observed) = observe_entry(driver, intent).await else {
+            return Err(McpRefusal::ServerConfigUnreadable { binding }.into());
+        };
         let mut removal = self.prepare_removal(McpOperation::Delete, intent).await?;
         if matches!(observed.entry, McpServerObservedEntry::Absent) {
             removal
@@ -297,6 +300,7 @@ impl McpMutationService {
         let intent = McpIntentReceipt {
             idempotency_key: idempotency_key.clone(),
             operation: operation.method().to_owned(),
+            selection_digest: None,
             before_digest: before_digest(&receipt_key, idempotency_key, &key, &before, &binding)?,
             binding: key,
             request_digest,
@@ -309,7 +313,7 @@ impl McpMutationService {
         let write = McpServerWrite::Remove { binding: writable };
         let answer = self
             .parts
-            .write_and_settle(operation, driver, &intent, &receipt_key, write, before)
+            .write_and_settle(operation, driver, intent, &receipt_key, write, before)
             .await;
         drop(owed);
         if let Some(removal_sign_out) = &self.removal_sign_out {

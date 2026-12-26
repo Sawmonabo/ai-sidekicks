@@ -4,10 +4,12 @@ use serde_json::json;
 use sidekicks_contracts::mcp::server::{
     McpServerBindingRef, McpServerName, McpServerStatus, McpToolDescription,
 };
+use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::mcp_server::status::McpServerReading;
 
-use super::{ClaudeMcpProbeProcessRequest, loaded_statuses};
+use super::{ClaudeMcpProbeHome, ClaudeMcpProbeProcessRequest, loaded_statuses};
 use crate::DESCRIPTOR;
+use crate::account::credentials::SECURE_STORAGE_FOLDER_VARIABLE;
 use crate::session::scripted::channel::{ScriptedAnswer, ScriptedChannel};
 use crate::session::scripted::starts::ScriptedStarts;
 use crate::session::transport::control::ClaudeControlRequest;
@@ -42,13 +44,20 @@ async fn a_failed_server_reports_its_error_without_credentials() {
         }]})),
     );
     starts.script_mcp_probe(Arc::clone(&channel));
+    let data = tempfile::tempdir().expect("a data folder");
+    let store = ReadFolder::create(data.path(), None, &[DESCRIPTOR.id])
+        .await
+        .expect("the probe's credential store");
     let process = starts
         .start_mcp_probe(ClaudeMcpProbeProcessRequest {
             guest: None,
-            environment: Vec::new(),
+            environment: vec![(
+                SECURE_STORAGE_FOLDER_VARIABLE.to_owned(),
+                store.path().to_string_lossy().into_owned(),
+            )],
             arguments: Vec::new(),
-            working_folder: None,
-            provider_account_id: None,
+            working_folder: store.path().to_owned(),
+            home: ClaudeMcpProbeHome::Personal(store.selection()),
         })
         .await
         .expect("the process starts");
@@ -66,6 +75,7 @@ async fn a_failed_server_reports_its_error_without_credentials() {
         .await
         .expect("the probe reads");
     process.channel.close().await;
+    store.remove().await;
     let [reading] = readings.as_slice() else {
         panic!("one reading: {readings:?}");
     };

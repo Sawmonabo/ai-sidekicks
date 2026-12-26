@@ -17,6 +17,7 @@ use sidekicks_provider::driver::test_registry::{new_message_id, new_run_id};
 use sidekicks_provider::port::run_host::test_host::EngineCall;
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_provider::run::turn_end::TurnOutcome;
+use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 use sidekicks_std::mutex_lock::lock;
 
@@ -37,7 +38,8 @@ use crate::session::test_fixture::messages::turn_completed;
 // read at the turn's end (either way the frame completes the run).
 #[tokio::test(start_paused = true)]
 async fn a_held_leads_running_continuation_ends_without_ending_the_run() {
-    let mut session = TestCodexSession::start_on(start_scripted_joined_service()).await;
+    let service = start_scripted_joined_service(Some(test_provider_account_id()));
+    let mut session = TestCodexSession::start_on(service).await;
     let folder = tempfile::tempdir().expect("the test makes a folder");
     let run_id = Box::pin(open_held_running_continuation(&mut session, folder.path())).await;
 
@@ -65,7 +67,8 @@ async fn a_held_leads_running_continuation_ends_without_ending_the_run() {
 // no turn), and by the give-back dropped (the answers stay claimed by a lead that never read them).
 #[tokio::test(start_paused = true)]
 async fn an_unechoed_answer_steer_ends_the_lead_and_gives_its_answers_back() {
-    let mut session = TestCodexSession::start_on(start_scripted_joined_service()).await;
+    let service = start_scripted_joined_service(Some(test_provider_account_id()));
+    let mut session = TestCodexSession::start_on(service).await;
     let folder = tempfile::tempdir().expect("the test makes a folder");
     let run_id = Box::pin(open_held_running_continuation(&mut session, folder.path())).await;
     let message_id = new_message_id();

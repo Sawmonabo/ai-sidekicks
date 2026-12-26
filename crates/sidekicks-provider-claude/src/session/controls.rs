@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use futures::future::BoxFuture;
 use serde_json::{Map, Value};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::commands::ProviderCommandListResponse;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -165,8 +164,6 @@ pub(crate) enum ClaudeOneTurnReach {
 pub(crate) struct ClaudeSideQuestionCopy {
     /// The legs the copy starts on.
     pub(crate) legs: ClaudeSpawnBoundLegs,
-    /// The account it runs on.
-    pub(crate) provider_account_id: ProviderAccountId,
     /// The conversation copied, which the copy resumes.
     pub(crate) parent_provider_session_id: String,
     /// How far the copy may act: plan mode for the person, locked down for another session's ask.
@@ -180,10 +177,9 @@ impl ClaudeSideQuestionCopy {
         live: &LiveClaudeSession,
         sources: &ClaudeSpawnSources,
     ) -> Result<Self, ClaudeSpawnContextError> {
-        let auto_memory = sources.resolve_live_spawn_context(live).await?.auto_memory;
+        let context = sources.resolve_live_spawn_context(live).await?;
         Ok(Self {
-            legs: without_credential_prompts(one_turn_legs(live, None, None, auto_memory)),
-            provider_account_id: live.admitted_provider_account_id(),
+            legs: without_credential_prompts(one_turn_legs(live, None, None, context.auto_memory)),
             parent_provider_session_id: live.provider_session_id.clone(),
             reach: ClaudeOneTurnReach::Plan,
         })
@@ -619,7 +615,6 @@ impl ClaudeSessionControls {
             .then(|| stop.clone().drop_guard());
         let turn = self.run_one_turn(
             copy.legs.clone(),
-            copy.provider_account_id.clone(),
             Some(copy.parent_provider_session_id.clone()),
             copy.reach.clone(),
             text,
@@ -629,7 +624,7 @@ impl ClaudeSessionControls {
             session_id: copy.legs.session_id,
             binding_id: binding_id.clone(),
             owner: MeteredUsageOwner::Session,
-            provider_account_id: copy.provider_account_id.clone(),
+            provider_account_id: copy.legs.payer.id.clone(),
         };
         Ok(self.run_recorded_turn(turn, charge).await?)
     }
@@ -640,7 +635,6 @@ impl ClaudeSessionControls {
     fn run_one_turn(
         &self,
         legs: ClaudeSpawnBoundLegs,
-        provider_account_id: ProviderAccountId,
         resume_handle: Option<String>,
         reach: ClaudeOneTurnReach,
         text: String,
@@ -718,7 +712,7 @@ impl ClaudeSessionControls {
                         path_rules: PathRules::NATIVE,
                         config_sources,
                     },
-                    provider_account_id,
+                    provider_account_id: legs.payer.id.clone(),
                     resume_handle,
                     permission_mode,
                     pre_approvals,

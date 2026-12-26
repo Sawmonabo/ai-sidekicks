@@ -5,14 +5,13 @@ use std::path::Path;
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpWritableBindingRef};
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 use sidekicks_provider::driver::mcp_server::write::{
-    McpServerObserved, McpServerWrite, McpServerWriteOutcome, McpServerWriteRefusal,
-    McpWriteFailureWords, provider_words_without_values,
+    ENTRY_SWITCH_MEMBER, McpServerEntry, McpServerObserved, McpServerObservedEntry, McpServerWrite,
+    McpServerWriteOutcome, McpServerWriteRefusal, McpWriteFailureWords,
+    provider_words_without_values,
 };
-use sidekicks_std::file::atomic_write::AtomicWriteError;
 
 use crate::app_server_protocol::{
     CONFIG_BATCH_WRITE_METHOD, CONFIG_MCP_SERVER_RELOAD_METHOD, ConfigBatchWriteParams, ConfigEdit,
@@ -23,11 +22,11 @@ use crate::config_read::{
 };
 use crate::lifecycle::CodexDriver;
 use crate::mcp::config::compose::before_members;
+use crate::mcp::config::distribution::ProjectRequest;
 use crate::mcp::config::observe::observe_codex_mcp_server;
-use crate::mcp::config::project_file::{
-    CodexProjectFile, CodexProjectFileEdit, CodexProjectFileError, CodexProjectServerEdit,
-};
-use crate::service::registry::personal_folder::read::PersonalFolderRead;
+use crate::mcp::config::project_file::CodexProjectServerEdit;
+use crate::service::registry::personal_folder::read::{PersonalFolder, PersonalFolderRead};
+use crate::service::supervisor::{CodexService, CodexServiceDependencies};
 use crate::session::errors::CodexError;
 use crate::thread::settings::MCP_SERVERS_KEY;
 use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
@@ -38,9 +37,8 @@ const CONFIG_VERSION_CONFLICT_CODE: &str = "configVersionConflict";
 /// The batch write's statuses for a write that landed.
 const LANDED_WRITE_STATUSES: [&str; 2] = ["ok", "okOverridden"];
 
-/// The words for a reload that failed with no words of Codex's own.
-const RELOAD_UNANSWERED_WORDS: &str =
-    "The Codex service did not reload its MCP servers; it reads the change at its next start.";
+/// Shown when an edit landed but no reload result is available.
+pub(super) const RELOAD_UNANSWERED_WORDS: &str = "Couldn't confirm that Codex reloaded the change";
 
 /// The words for a switch of a binding whose switch Codex's config does not keep.
 const NO_SWITCH_WORDS: &str = "Codex's config keeps no switch for this server.";
@@ -50,6 +48,13 @@ const NO_SWITCH_WORDS: &str = "Codex's config keeps no switch for this server.";
 struct BatchWriteReply {
     /// Whether the write landed as written or under an override.
     status: String,
+}
+
+/// If settlement later verifies the write, it must still report the skipped reload.
+pub(super) fn unconfirmed() -> McpServerWriteOutcome {
+    McpServerWriteOutcome::Unknown {
+        reload_failure: Some(RELOAD_UNANSWERED_WORDS.to_owned()),
+    }
 }
 
 impl CodexDriver {
@@ -75,15 +80,29 @@ impl CodexDriver {
             .await
             .map_err(CodexError::Driver)?;
         let cwd = self.mcp_folder(binding, guest.as_ref());
-        self.registry
-            .read_on_personal_folder(
-                guest.as_ref(),
-                PersonalFolderRead::Config,
-                |service| async move {
-                    observe_codex_mcp_server(&*service.connection()?, binding, &cwd).await
-                },
-            )
-            .await
+        let mut selected = self.registry.select_personal_folder(guest.as_ref()).await?;
+        let selection = if matches!(binding, McpServerBindingRef::User { .. }) {
+            Some(selected.selection(&self.registry, guest.as_deref()).await?)
+        } else {
+            None
+        };
+        let held = self
+            .registry
+            .hold_selected_personal_service(guest.as_ref(), PersonalFolderRead::Config, &selected)
+            .await?;
+        let service = held.service();
+        let mut observed = observe_codex_mcp_server(
+            &*service.connection()?,
+            binding,
+            &cwd,
+            Some(service.dependencies()),
+        )
+        .await?;
+        if let Some(selection) = selection {
+            selected.verify(service, PersonalFolderRead::Config).await?;
+            observed.selection = Some(selection);
+        }
+        Ok(observed)
     }
 
     /// Writes `write` against `before` on the service on the person's own Codex folder; a service
@@ -110,127 +129,217 @@ impl CodexDriver {
             Err(error) => return McpServerWriteOutcome::refused_in_words(&error.to_string()),
         };
         let cwd = self.mcp_folder(&binding, guest.as_ref());
-        let executed = self
-            .registry
-            .read_on_personal_folder(
-                guest.as_ref(),
-                PersonalFolderRead::Write,
-                |service| async move {
-                    Ok::<_, CodexError>(
-                        write_codex_mcp_server(&*service.connection()?, write, before, &cwd).await,
-                    )
-                },
+        let executed = async {
+            let mut selected = self.registry.select_personal_folder(guest.as_ref()).await?;
+            if matches!(binding, McpServerBindingRef::User { .. })
+                && (before.config_version.is_none()
+                    || before.selection
+                        != Some(selected.selection(&self.registry, guest.as_deref()).await?))
+            {
+                return Ok(McpServerWriteOutcome::Refused(
+                    McpServerWriteRefusal::ConfigFileChanged,
+                ));
+            }
+            let held = self
+                .registry
+                .hold_selected_personal_service(
+                    guest.as_ref(),
+                    PersonalFolderRead::Write,
+                    &selected,
+                )
+                .await?;
+            let service = held.service();
+            let connection = service.connection()?;
+            if matches!(binding, McpServerBindingRef::User { .. }) {
+                selected.verify(service, PersonalFolderRead::Write).await?;
+                match write_user_server(&connection, write, before, &cwd).await {
+                    Ok(()) => {
+                        return Ok(confirm_and_reload(
+                            &connection,
+                            &binding,
+                            write,
+                            before,
+                            &cwd,
+                            Confirmation::User(service, &mut selected),
+                        )
+                        .await);
+                    }
+                    Err(outcome) => return Ok(outcome),
+                }
+            }
+            Ok::<_, CodexError>(
+                write_codex_mcp_server(
+                    &connection,
+                    &binding,
+                    write,
+                    before,
+                    &cwd,
+                    service.dependencies(),
+                )
+                .await,
             )
-            .await;
+        }
+        .await;
         executed.unwrap_or_else(|error| McpServerWriteOutcome::refused_in_words(&error.to_string()))
     }
 }
 
-/// Applies a native edit at the observed version and asks Codex to reload its servers once.
-pub(super) async fn write_codex_mcp_server(
+/// Apply one edit at the observed version. Only a confirmed read in that scope can reload.
+async fn write_codex_mcp_server(
+    connection: &CodexAppServerConnection,
+    binding: &McpServerBindingRef,
+    write: &McpServerWrite,
+    before: &McpServerObserved,
+    cwd: &Path,
+    services: &CodexServiceDependencies,
+) -> McpServerWriteOutcome {
+    match binding {
+        McpServerBindingRef::Project { .. } => {
+            let Some(version) = before.config_version.clone() else {
+                return McpServerWriteOutcome::Refused(McpServerWriteRefusal::ConfigFileChanged);
+            };
+            let current = observe_codex_mcp_server(connection, binding, cwd, Some(services)).await;
+            match current {
+                Ok(row)
+                    if row.entry == before.entry
+                        && row.selection == before.selection
+                        && row.config_version == before.config_version => {}
+                Ok(_) => {
+                    return McpServerWriteOutcome::Refused(
+                        McpServerWriteRefusal::ConfigFileChanged,
+                    );
+                }
+                Err(error) => return McpServerWriteOutcome::refused_in_words(&error.to_string()),
+            }
+            let edit = match write {
+                McpServerWrite::Upsert { entry, .. } => CodexProjectServerEdit::Set(
+                    member_differences(&before_members(&before.entry), entry.members()),
+                ),
+                McpServerWrite::Remove { .. } => CodexProjectServerEdit::Remove,
+                McpServerWrite::SetEnabled { is_enabled, .. } => {
+                    CodexProjectServerEdit::Set(vec![(
+                        ENTRY_SWITCH_MEMBER.to_owned(),
+                        Some(Value::Bool(*is_enabled)),
+                    )])
+                }
+            };
+            let published = match ProjectRequest::publish(services, binding, version, edit).await {
+                Ok(version) => version,
+                Err(outcome) => return outcome,
+            };
+            confirm_and_reload(
+                connection,
+                binding,
+                write,
+                before,
+                cwd,
+                Confirmation::Project(services, published),
+            )
+            .await
+        }
+        McpServerBindingRef::User { .. } => unreachable!("user writes check their selected home"),
+        McpServerBindingRef::Local { .. } => unreachable!("private writes go to the daemon"),
+        McpServerBindingRef::Plugin { .. }
+        | McpServerBindingRef::Connector { .. }
+        | McpServerBindingRef::Managed { .. } => {
+            McpServerWriteOutcome::Refused(McpServerWriteRefusal::Provider {
+                words: McpWriteFailureWords::service(NO_SWITCH_WORDS),
+            })
+        }
+    }
+}
+
+async fn write_user_server(
     connection: &CodexAppServerConnection,
     write: &McpServerWrite,
     before: &McpServerObserved,
     cwd: &Path,
-) -> McpServerWriteOutcome {
-    let landed = match write {
+) -> Result<(), McpServerWriteOutcome> {
+    let (binding, edits) = match write {
         McpServerWrite::Upsert { binding, entry } => {
             let before_entry = before_members(&before.entry);
-            let differences = member_differences(&before_entry, entry.members());
-            match binding {
-                McpWritableBindingRef::Project { .. } => {
-                    write_project_file(
-                        connection,
-                        &binding.binding(),
-                        before,
-                        cwd,
-                        CodexProjectServerEdit::Set(differences),
-                    )
-                    .await
-                }
-                McpWritableBindingRef::Local { .. } => {
-                    unreachable!("private writes go to the daemon")
-                }
-                McpWritableBindingRef::User { server_name, .. } => {
-                    let edits = if before_entry.is_empty() {
-                        vec![(
-                            server_key_path(server_name),
-                            Value::Object(entry.members().clone()),
-                        )]
-                    } else {
-                        differences
-                            .into_iter()
-                            .map(|(member, value)| {
-                                (
-                                    member_key_path(server_name, &member),
-                                    value.unwrap_or(Value::Null),
-                                )
-                            })
-                            .collect()
-                    };
-                    let binding = binding.binding();
-                    write_user_file(connection, edits, &binding, before, cwd).await
-                }
-            }
+            let binding = binding.binding();
+            let server = binding.server_name();
+            let edits = if before_entry.is_empty() {
+                vec![(
+                    server_key_path(server),
+                    Value::Object(entry.members().clone()),
+                )]
+            } else {
+                member_differences(&before_entry, entry.members())
+                    .into_iter()
+                    .map(|(member, value)| {
+                        (
+                            member_key_path(server, &member),
+                            value.unwrap_or(Value::Null),
+                        )
+                    })
+                    .collect()
+            };
+            (binding, edits)
         }
-        McpServerWrite::Remove { binding } => match binding {
-            McpWritableBindingRef::Project { .. } => {
-                write_project_file(
-                    connection,
-                    &binding.binding(),
-                    before,
-                    cwd,
-                    CodexProjectServerEdit::Remove,
-                )
-                .await
-            }
-            McpWritableBindingRef::Local { .. } => unreachable!("private writes go to the daemon"),
-            McpWritableBindingRef::User { server_name, .. } => {
-                let edits = vec![(server_key_path(server_name), Value::Null)];
-                let binding = binding.binding();
-                write_user_file(connection, edits, &binding, before, cwd).await
-            }
-        },
+        McpServerWrite::Remove { binding } => {
+            let binding = binding.binding();
+            let path = server_key_path(binding.server_name());
+            (binding, vec![(path, Value::Null)])
+        }
         McpServerWrite::SetEnabled {
             binding,
             is_enabled,
-        } => match binding {
-            McpServerBindingRef::Project { .. } => {
-                let edit = vec![(
-                    ENTRY_SWITCH_MEMBER.to_owned(),
-                    Some(Value::Bool(*is_enabled)),
-                )];
-                write_project_file(
-                    connection,
-                    binding,
-                    before,
-                    cwd,
-                    CodexProjectServerEdit::Set(edit),
-                )
-                .await
+        } => {
+            let path = member_key_path(binding.server_name(), ENTRY_SWITCH_MEMBER);
+            (binding.clone(), vec![(path, Value::Bool(*is_enabled))])
+        }
+    };
+    write_user_file(connection, edits, &binding, before, cwd).await
+}
+
+enum Confirmation<'a> {
+    User(&'a CodexService, &'a mut PersonalFolder),
+    Project(&'a CodexServiceDependencies, String),
+}
+
+async fn confirm_and_reload(
+    connection: &CodexAppServerConnection,
+    binding: &McpServerBindingRef,
+    write: &McpServerWrite,
+    before: &McpServerObserved,
+    cwd: &Path,
+    confirmation: Confirmation<'_>,
+) -> McpServerWriteOutcome {
+    let expected = match write {
+        McpServerWrite::Upsert { entry, .. } => McpServerObservedEntry::Present(entry.clone()),
+        McpServerWrite::Remove { .. } => McpServerObservedEntry::Absent,
+        McpServerWrite::SetEnabled { is_enabled, .. } => match &before.entry {
+            McpServerObservedEntry::Present(entry) => {
+                let mut members = entry.members().clone();
+                members.insert(ENTRY_SWITCH_MEMBER.to_owned(), Value::Bool(*is_enabled));
+                McpServerObservedEntry::Present(McpServerEntry::from_members(members))
             }
-            McpServerBindingRef::User { server_name, .. } => {
-                let edits = vec![(
-                    member_key_path(server_name, ENTRY_SWITCH_MEMBER),
-                    Value::Bool(*is_enabled),
-                )];
-                write_user_file(connection, edits, binding, before, cwd).await
+            McpServerObservedEntry::Absent | McpServerObservedEntry::Switch(_) => {
+                McpServerObservedEntry::Switch(*is_enabled)
             }
-            McpServerBindingRef::Local { .. }
-            | McpServerBindingRef::Plugin { .. }
-            | McpServerBindingRef::Connector { .. }
-            | McpServerBindingRef::Managed { .. } => Err(McpServerWriteOutcome::Refused(
-                McpServerWriteRefusal::Provider {
-                    words: McpWriteFailureWords::service(NO_SWITCH_WORDS),
-                },
-            )),
         },
     };
-    match landed {
-        Ok(()) => McpServerWriteOutcome::Applied {
-            reload_failure: reload_mcp_servers(connection).await,
-        },
-        Err(outcome) => outcome,
+    let services = match &confirmation {
+        Confirmation::Project(services, _) => Some(*services),
+        Confirmation::User(_, _) => None,
+    };
+    let Ok(row) = observe_codex_mcp_server(connection, binding, cwd, services).await else {
+        return unconfirmed();
+    };
+    let current = match confirmation {
+        Confirmation::Project(_, version) => row.config_version.as_ref() == Some(&version),
+        Confirmation::User(service, selected) => selected
+            .verify(service, PersonalFolderRead::Write)
+            .await
+            .is_ok(),
+    };
+    if !current || row.entry != expected {
+        return unconfirmed();
+    }
+    McpServerWriteOutcome::Applied {
+        reload_failure: reload_mcp_servers(connection).await,
     }
 }
 
@@ -292,7 +401,7 @@ async fn write_user_file(
         Ok(reply) => match read_codex_object::<BatchWriteReply>(reply.get()) {
             Some(reply) if LANDED_WRITE_STATUSES.contains(&reply.status.as_str()) => Ok(()),
             // A reply that does not read as a landed write leaves the write's fate unknown.
-            Some(_) | None => Err(McpServerWriteOutcome::Unknown),
+            Some(_) | None => Err(unconfirmed()),
         },
         Err(error) => {
             Err(
@@ -335,13 +444,13 @@ async fn batch_write_failure(
     cwd: &Path,
 ) -> McpServerWriteOutcome {
     if matches!(error, CodexError::Unanswered { .. }) {
-        return McpServerWriteOutcome::Unknown;
+        return unconfirmed();
     }
     let CodexError::ProviderRequest { code, message, .. } = &error else {
         return McpServerWriteOutcome::refused_in_words(&error.to_string());
     };
     if *code == CODEX_INTERNAL_ERROR_CODE {
-        return McpServerWriteOutcome::Unknown;
+        return unconfirmed();
     }
     let write_error_code = config_write_error_code(&error);
     let words = McpWriteFailureWords::provider(message);
@@ -350,7 +459,7 @@ async fn batch_write_failure(
             let Some(expected_version) = before.config_version.clone() else {
                 return McpServerWriteOutcome::Refused(McpServerWriteRefusal::Provider { words });
             };
-            match observe_codex_mcp_server(connection, binding, cwd).await {
+            match observe_codex_mcp_server(connection, binding, cwd, None).await {
                 Ok(McpServerObserved {
                     config_version: Some(current_version),
                     ..
@@ -393,67 +502,6 @@ fn names_entry(message: &str, server_name: &McpServerName, written_members: &[St
     })
 }
 
-/// Check the observed entry against Codex after opening the file. The file's own version
-/// then guards against changes through the atomic write.
-async fn write_project_file(
-    connection: &CodexAppServerConnection,
-    binding: &McpServerBindingRef,
-    before: &McpServerObserved,
-    cwd: &Path,
-    edit: CodexProjectServerEdit,
-) -> Result<(), McpServerWriteOutcome> {
-    let place = sidekicks_provider::driver::mcp_server::read::binding_distribution(binding);
-    let project_root = sidekicks_platforms::wsl::host_path(place, cwd);
-    let file = CodexProjectFile::read(&project_root)
-        .await
-        .map_err(|error| project_file_failure(&error))?;
-    let current = observe_codex_mcp_server(connection, binding, cwd)
-        .await
-        .map_err(|error| McpServerWriteOutcome::refused_in_words(&error.to_string()))?;
-    if current.entry != before.entry {
-        return Err(McpServerWriteOutcome::Refused(
-            McpServerWriteRefusal::ConfigFileChanged,
-        ));
-    }
-    match file
-        .edit_server(binding.server_name(), edit)
-        .await
-        .map_err(|error| project_file_failure(&error))?
-    {
-        CodexProjectFileEdit::Written | CodexProjectFileEdit::Unchanged => Ok(()),
-        CodexProjectFileEdit::FileChanged => Err(McpServerWriteOutcome::Refused(
-            McpServerWriteRefusal::ConfigFileChanged,
-        )),
-    }
-}
-
-/// The outcome of a project config read or edit that failed with `error`.
-fn project_file_failure(error: &CodexProjectFileError) -> McpServerWriteOutcome {
-    let words = McpWriteFailureWords::service(&error.to_string());
-    McpServerWriteOutcome::Refused(match error {
-        CodexProjectFileError::NotToml { .. }
-        | CodexProjectFileError::ServersNotATable
-        | CodexProjectFileError::ServerEntryNotATable => {
-            McpServerWriteRefusal::ConfigFileInvalid { words }
-        }
-        CodexProjectFileError::UnwritableValue { .. } => {
-            McpServerWriteRefusal::EntryInvalid { words }
-        }
-        // The file may hold the edit: the task ended after it was written, or it was written and
-        // only its folder's flush failed.
-        CodexProjectFileError::Interrupted(_)
-        | CodexProjectFileError::FolderFlush(_)
-        | CodexProjectFileError::Write(
-            AtomicWriteError::FlushFolder { .. } | AtomicWriteError::Interrupted { .. },
-        ) => return McpServerWriteOutcome::Unknown,
-        CodexProjectFileError::Read(_)
-        | CodexProjectFileError::DanglingLink
-        | CodexProjectFileError::Folder(_)
-        | CodexProjectFileError::Write(AtomicWriteError::Write { .. })
-        | CodexProjectFileError::Create(_) => McpServerWriteRefusal::Provider { words },
-    })
-}
-
 /// Has the service read its MCP servers again; `None` where it did, else why it did not, in
 /// Codex's words where it answered with some. Nothing is retried.
 async fn reload_mcp_servers(connection: &CodexAppServerConnection) -> Option<String> {
@@ -461,13 +509,14 @@ async fn reload_mcp_servers(connection: &CodexAppServerConnection) -> Option<Str
         .request(CONFIG_MCP_SERVER_RELOAD_METHOD, &())
         .await
         .err()?;
-    Some(
-        if let CodexError::ProviderRequest { message, .. } = &error {
-            provider_words_without_values(message)
-        } else {
-            RELOAD_UNANSWERED_WORDS.to_owned()
-        },
-    )
+    if let CodexError::ProviderRequest { message, .. } = &error {
+        let words = provider_words_without_values(message);
+        if !words.trim().is_empty() {
+            return Some(words);
+        }
+        return Some("Couldn't reload the saved change".to_owned());
+    }
+    Some(RELOAD_UNANSWERED_WORDS.to_owned())
 }
 
 #[cfg(test)]
@@ -483,7 +532,7 @@ mod tests {
         McpServerWriteOutcome, McpServerWriteRefusal,
     };
 
-    use super::write_codex_mcp_server;
+    use super::write_user_server;
     use crate::transport::connection::scripted_service::scripted_connection;
 
     const HOME: &str = "/home/person";
@@ -525,14 +574,14 @@ mod tests {
         };
         let (outcome, ()) = tokio::time::timeout(SCRIPT_WAIT, async {
             tokio::join!(
-                write_codex_mcp_server(&connection, &write, &before, Path::new(HOME)),
+                write_user_server(&connection, &write, &before, Path::new(HOME)),
                 script_run,
             )
         })
         .await
         .expect("the write and its script settle");
         assert_eq!(
-            outcome,
+            outcome.expect_err("a version conflict refuses the write"),
             McpServerWriteOutcome::Refused(McpServerWriteRefusal::StaleVersion {
                 expected_version: "sha256:old".to_owned(),
                 current_version: "sha256:new".to_owned(),
@@ -586,9 +635,10 @@ mod tests {
             ));
         };
         let (outcome, ()) = tokio::join!(
-            write_codex_mcp_server(&connection, &write, &before, Path::new(HOME)),
+            write_user_server(&connection, &write, &before, Path::new(HOME)),
             script_run,
         );
+        let outcome = outcome.expect_err("an invalid configuration refuses the write");
         let (is_refused_as_file_fault, words) =
             if let McpServerWriteOutcome::Refused(McpServerWriteRefusal::ConfigFileInvalid {
                 words,
@@ -624,6 +674,8 @@ mod tests {
     fn observed(entry: Value) -> McpServerObserved {
         McpServerObserved {
             entry: McpServerObservedEntry::Present(McpServerEntry::from_json(entry)),
+            unconfirmed_reload: None,
+            selection: None,
             config_version: Some("sha256:old".to_owned()),
             config_files: vec![format!("{HOME}/.codex/config.toml")],
         }

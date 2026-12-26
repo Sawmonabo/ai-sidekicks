@@ -14,7 +14,9 @@ use super::{
     KILL_REAP_SHARE, Parked, RunnerInput, SERVICE_STOP_GRACE, ServiceRunner, stop_grace_by,
 };
 use crate::service::home::CodexHomeKind;
-use crate::service::process::{CodexListener, ManagedCodexService};
+use crate::service::process::{
+    CodexListener, LaunchFolders, ManagedCodexService, UnconfirmedLaunch,
+};
 use crate::service::socket_link::clear_ended_socket_link;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::drain::drain_lasting_service;
@@ -64,6 +66,18 @@ impl CodexService {
             .await
     }
 
+    /// Fails closed on a service that lost track of its payer. A later launch
+    /// cannot inherit this stop. Fails as [`Self::stop`] does.
+    pub(in crate::service::supervisor) async fn stop_launch(
+        &self,
+        launch: u64,
+    ) -> Result<(), CodexError> {
+        RunnerInput::event(SupervisorEvent::Stop)
+            .for_launch(launch)
+            .stop_and_wait(self)
+            .await
+    }
+
     /// Closes this supervisor permanently, even to holders that kept a handle
     /// before withdrawal. Fails as [`Self::stop`] does.
     pub(in crate::service) async fn retire(&self) -> Result<(), CodexError> {
@@ -76,20 +90,27 @@ impl CodexService {
 
     /// Shuts down for good with the daemon. A restart leaves a lasting service
     /// running in its record. The same deadline bounds stops already under way.
-    pub(crate) async fn shutdown(&self, intent: DaemonStopIntent, deadline: Instant) {
+    /// Report and return any failed or unconfirmed stop.
+    pub(crate) async fn shutdown(
+        &self,
+        intent: DaemonStopIntent,
+        deadline: Instant,
+    ) -> Result<(), CodexError> {
         let mut input = RunnerInput::event(SupervisorEvent::Shutdown { intent });
         input.deadline = Some(deadline);
-        match timeout_at(deadline, input.stop_and_wait(self)).await {
+        let result = timeout_at(deadline, input.stop_and_wait(self)).await;
+        match &result {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::warn!(
-                error = &error as &(dyn std::error::Error + 'static),
+                error = error as &(dyn std::error::Error + 'static),
                 "the Codex service did not finish shutting down"
             ),
             Err(cut) => tracing::debug!(
-                error = &cut as &(dyn std::error::Error + 'static),
+                error = cut as &(dyn std::error::Error + 'static),
                 "a Codex service's shutdown was cut at the daemon's stop deadline"
             ),
         }
+        result.map_err(stop_error)?
     }
 }
 
@@ -99,12 +120,26 @@ impl RunnerInput {
         self.stop_receipt = Some(send);
         let permanent = matches!(self.event, SupervisorEvent::Shutdown { .. });
         service.send_input(self);
-        let tickets = accepted.await.map_err(stop_error)?;
-        let result = wait_for_tickets(tickets).await;
-        if permanent {
-            service.retire_released_record().await?;
+        let settle = async {
+            let tickets = accepted.await.map_err(stop_error)?;
+            let result = wait_for_tickets(tickets).await;
+            if permanent {
+                service.retire_released_record().await?;
+            }
+            result
+        };
+        if !permanent {
+            return settle.await;
         }
-        result
+        // Close hook admission independently of the runner. A failed service stop
+        // must still give the private read a chance to settle its original child.
+        let (stopped, hooks) = tokio::join!(
+            settle,
+            service
+                .hook_identities
+                .retire(service.dependencies().startup_timeout)
+        );
+        stopped.and(hooks)
     }
 }
 
@@ -169,6 +204,12 @@ impl ServiceRunner {
             });
         }
         let _sent = receipt.send(self.tickets());
+    }
+
+    /// A stop scoped to an earlier launch can only join its own remaining teardown.
+    pub(super) fn acknowledge_old_stop(&self, launch: u64, receipt: StopReceipt) {
+        let pending = self.unsettled.get(&launch).map(watch::Sender::subscribe);
+        let _sent = receipt.send(pending.into_iter().collect());
     }
 
     fn tickets(&self) -> Vec<Ticket> {
@@ -301,6 +342,7 @@ impl Stop {
                 let drain = end == LastingServiceEnd::Drain
                     && match &process {
                         CodexServiceProcess::Lasting { unpublished, .. } => unpublished.is_none(),
+                        CodexServiceProcess::Unconfirmed(_) => false,
                         CodexServiceProcess::Managed(_) => {
                             // A guest terminal starts accepting clients on the fixed
                             // socket as soon as it confirms its own launch.
@@ -338,8 +380,30 @@ impl PendingStop {
             return Ok(());
         };
         match &prior.process {
+            CodexServiceProcess::Unconfirmed(pending) => {
+                settle_launch(pending, deadline.clone()).await?;
+            }
             CodexServiceProcess::Managed(managed) => {
-                stop_managed(service, managed, prior.drain, deadline.clone()).await?;
+                if let Err(error) =
+                    stop_managed(service, managed, prior.drain, deadline.clone()).await
+                {
+                    // An exit reply can be lost after a successful guest launch. Only
+                    // its own private directory can independently confirm that reap.
+                    let Some(folder) = service
+                        .launch_folders
+                        .get()
+                        .and_then(LaunchFolders::private_read)
+                    else {
+                        return Err(error);
+                    };
+                    if !matches!(managed.listener(), CodexListener::Guest(_))
+                        || !matches!(managed.exited().peek(), Some(Err(_)))
+                    {
+                        return Err(error);
+                    }
+                    let pending = UnconfirmedLaunch::Guest(Some(folder.clone()));
+                    settle_launch(&pending, deadline.clone()).await?;
+                }
             }
             CodexServiceProcess::Lasting {
                 service: lasting,
@@ -395,6 +459,23 @@ impl PendingStop {
             earlier.restore(service);
         }
         Ok(())
+    }
+}
+
+// An unanswered dispatch keeps its original receipt across stop attempts.
+async fn settle_launch(
+    pending: &UnconfirmedLaunch,
+    deadline: StopDeadline,
+) -> Result<(), CodexError> {
+    let limit = Instant::now() + SERVICE_STOP_GRACE + KILL_REAP_SHARE;
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(deadline) => {
+            Err(stop_error(io::Error::from(io::ErrorKind::TimedOut)))
+        }
+        result = timeout_at(limit, pending.settle()) => {
+            result.map_err(stop_error)?.map_err(stop_error)
+        }
     }
 }
 

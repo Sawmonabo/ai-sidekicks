@@ -16,7 +16,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_util::task::TaskTracker;
 
 use super::test_copies::{COPY_THREAD, COPY_TURN, accept_copy, resting_question};
-use super::{CodexSideQuestions, wait_for_side_question_answer};
+use super::{CodexSideQuestionStart, CodexSideQuestions, wait_for_side_question_answer};
 use crate::permission_level::compose_codex_profile_name;
 use crate::service::supervisor::test_service::{
     bind_test_listener, next_socket_request, send_on_socket,
@@ -73,11 +73,8 @@ async fn a_resting_copy_whose_session_closes_while_it_opens_leaves_no_turn_runni
         tokio::join!(
             side_questions.ask_at_rest(
                 &establishment,
-                params
-                    .resume
-                    .as_ref()
-                    .expect("the question is asked at rest"),
                 &params,
+                tokio_util::sync::CancellationToken::new(),
                 Arc::new(PortRegistration::new("usage")),
                 Arc::clone(&session.task.pricing),
             ),
@@ -135,7 +132,12 @@ async fn a_live_copy_whose_session_closes_during_its_fork_starts_no_turn() {
 
     let (asked, ()) = tokio::time::timeout(SERVE_WAIT, async {
         tokio::join!(
-            side_questions.ask(&session.task.record, services, &params),
+            side_questions.ask(
+                &session.task.record,
+                services,
+                &params,
+                tokio_util::sync::CancellationToken::new(),
+            ),
             async {
                 answer_personal_permissions_reads(script).await;
                 let read = script.next_sent().await;
@@ -165,7 +167,12 @@ async fn a_live_copy_whose_session_closes_during_its_fork_starts_no_turn() {
     })
     .await
     .expect("the ask ends once its copy is let go");
-    wait_for_side_question_answer(asked.expect("a copy let go before its turn asks nothing more"))
+    let CodexSideQuestionStart::Started(answer) =
+        asked.expect("a copy let go before its turn asks nothing more")
+    else {
+        panic!("no account switch is pending");
+    };
+    wait_for_side_question_answer(answer)
         .await
         .expect("a copy let go delivers nothing");
 

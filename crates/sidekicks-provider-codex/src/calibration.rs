@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
+use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -20,7 +21,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::calibration::measurement::{
     CodexCalibrationError, CodexCalibrationRequest, compose_codex_calibration_catalog,
-    measure_codex_compaction_limit, read_codex_service_catalog, remove_left_calibration_folder,
+    measure_codex_compaction_limit, read_codex_service_catalog,
 };
 use crate::calibration::store::{CodexMeasuredWindow, read_stored_codex_limit, store_codex_limit};
 use crate::model_windows::CodexCatalogReading;
@@ -70,9 +71,9 @@ pub(crate) struct CodexCompactionLimits {
     limits: Mutex<HashMap<CodexLimitKey, CodexLimitState>>,
     // The catalog each build last printed for each account in this daemon run, with its digest.
     catalogs: Mutex<HashMap<CodexCatalogKey, (blake3::Hash, CodexCatalogReading)>>,
-    // The one removal, per daemon run, of the scratch a former run left, done before any run.
+    // Recover abandoned native runs once. A guest sweeps only on active calibration.
     sweep: tokio::sync::OnceCell<()>,
-    // Held through each run, since every run takes the one scratch folder.
+    // Serialize calibration requests through scratch cleanup.
     runs: tokio::sync::Mutex<()>,
 }
 
@@ -232,7 +233,6 @@ impl CodexCompactionLimits {
         let compaction_limits = Arc::clone(self);
         let service = Arc::clone(service);
         self.tasks.spawn(async move {
-            // The first ask of a daemon run clears what a crashed run left.
             compaction_limits.sweep_left_scratch(&service).await;
             loop {
                 let (digest, state) = compaction_limits.read_or_measure(&service, &key).await;
@@ -314,7 +314,6 @@ impl CodexCompactionLimits {
         if let Some(limit) = read_stored_codex_limit(&self.reads, &measured).await? {
             return Ok(limit);
         }
-        self.sweep_left_scratch(service).await;
         let run_turn = self.runs.lock().await;
         let limit =
             measure_codex_compaction_limit(service, &catalog, &key.request.model_id).await?;
@@ -326,7 +325,12 @@ impl CodexCompactionLimits {
 
     async fn sweep_left_scratch(&self, service: &CodexService) {
         self.sweep
-            .get_or_init(|| remove_left_calibration_folder(&service.dependencies().data_folder))
+            .get_or_init(|| async {
+                let data = &service.dependencies().data_folder;
+                if let Err(error) = ReadFolder::recover_calibration(data, &crate::DESCRIPTOR).await {
+                    tracing::warn!(kind = ?error.kind(), "could not recover abandoned calibration runs");
+                }
+            })
             .await;
     }
 }

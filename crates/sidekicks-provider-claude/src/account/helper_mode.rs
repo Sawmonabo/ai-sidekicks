@@ -6,7 +6,9 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::KeychainSignIn;
-use sidekicks_provider::driver::contract::account::HelperModeAccountLegs;
+use sidekicks_provider::driver::contract::account::{
+    HelperModeAccountLegs, ProviderSignOutProgress,
+};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::{HelperModeServices, ProviderAccountFolders};
 
@@ -50,18 +52,19 @@ impl HelperModeAccountLegs for ClaudeHelperModeLegs {
         Ok(Some(claude_keychain_sign_in(&environment, folders)))
     }
 
-    fn sign_out_home(
-        &self,
+    fn sign_out_home<'call>(
+        &'call self,
         provider_account_id: ProviderAccountId,
         folders: ProviderAccountFolders,
-    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        progress: &'call mut ProviderSignOutProgress,
+    ) -> BoxFuture<'call, Result<(), DriverError>> {
         async move {
             let guest = self
                 .sources
                 .0
                 .sign_out_guest(&DESCRIPTOR, &provider_account_id)
                 .await?;
-            self.sources.sign_out(guest, &folders).await
+            self.sources.sign_out(guest, &folders, progress).await
         }
         .boxed()
     }

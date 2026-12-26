@@ -1,22 +1,28 @@
 //! The interactive command and its pipes. A distribution owns its own stop and kill deadlines.
 
+use std::future::ready;
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use process_wrap::tokio::ChildWrapper;
 use sidekicks_contracts::provider::account::sign_in::ProviderSignInArm;
+use sidekicks_platforms::wsl::CALL_DEADLINE;
 use sidekicks_platforms::{
-    ChildEnd, ChildExit, NO_BROWSER_OPENER, can_open_browser, wrap_child_command,
+    ChildEnd, ChildExit, NO_BROWSER_OPENER, can_open_browser, is_native_spawn_refusal,
+    wrap_child_command,
 };
 use sidekicks_provider::child_ending::{ChildEnding, ChildEnds};
 use sidekicks_provider::driver::HelperModeServices;
+use sidekicks_provider::driver::contract::account::ProviderSignInStart;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use sidekicks_provider::wsl::{self, GuestCommand};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::task::AbortOnDropHandle;
 
+use crate::account::{ClaudeAccountCommand, ClaudeProbeFolders};
 use crate::spawn::command::compose_claude_command;
 
 /// The variable naming the program Claude Code opens its sign-in page with.
@@ -57,6 +63,8 @@ impl SignInProcess {
         arguments: Vec<String>,
         working_folder: &Path,
         arm: ProviderSignInArm,
+        selection: ClaudeProbeFolders,
+        start: &mut ProviderSignInStart,
     ) -> io::Result<Self> {
         if let Some(guest) = &executable.guest {
             let mut environment = executable.environment.clone();
@@ -69,11 +77,18 @@ impl SignInProcess {
                 working_folder: working_folder.to_owned(),
                 files: Vec::new(),
             };
-            let child = wsl::launch(
+            let cancellation = start.cancellation.clone();
+            let mut progress = |step| start.guest_dispatch(step);
+            let mut check = selection.guest_check();
+            check.progress = Some(&mut progress);
+            let child = wsl::launch_checked(
                 &sources.spawner,
-                wsl::GuestLaunch::Provider(guest),
+                guest,
                 command,
                 None,
+                check,
+                ready(Ok(())),
+                cancellation.cancelled(),
             )
             .await?;
             return Ok(Self {
@@ -99,18 +114,36 @@ impl SignInProcess {
             .stderr(Stdio::piped());
         let base = sources.base_environment.snapshot();
         let daemon_pid = std::process::id();
+        let (_guard, check) = selection.native_check(start.cancellation.child_token());
+        let (receipt, dispatch) = start.native_dispatch();
         // The browser check reads files and makes a system call, so it runs on the spawner.
-        let (spawned, is_browser_opened_by_provider) = sources
+        let result = sources
             .spawner
             .run(move || {
                 let opens = arm == ProviderSignInArm::Browser && can_open_browser(&base);
                 if !opens {
                     command.env(BROWSER_VARIABLE, NO_BROWSER_OPENER);
                 }
-                (wrap_child_command(command, daemon_pid).spawn(), opens)
+                let mut refused = false;
+                let child = wrap_child_command(command, daemon_pid).spawn_with(|native| {
+                    check()?;
+                    dispatch.send(()).map_err(|()| io::ErrorKind::Interrupted)?;
+                    // A wrapper can fail after the program started. Only classify the
+                    // native spawn itself, before the wrapper handles the child.
+                    native.spawn().inspect_err(|error| {
+                        refused = is_native_spawn_refusal(error);
+                    })
+                });
+                (child, opens, refused)
             })
-            .await?;
-        let mut child = spawned?;
+            .await;
+        // Check the handoff even when the spawner's own reply was lost.
+        drop(receipt);
+        let (child, is_browser_opened_by_provider, refused) = result?;
+        if refused {
+            start.native_spawn_refused();
+        }
+        let mut child = child?;
         Ok(Self {
             input: Box::new(child.stdin().take().expect("the sign-in's input is piped")),
             output: Box::new(
@@ -129,6 +162,31 @@ impl SignInProcess {
             is_browser_opened_by_provider,
         })
     }
+}
+
+/// A lost launch or exit reply leaves only the original folder stream to
+/// confirm that no queued launch or live child can still write credentials.
+/// A busy registration can be checked again. Never reconnect by path.
+pub(super) async fn settle_login(command: ClaudeAccountCommand) -> io::Result<()> {
+    let folder = command.temporary.ok_or(io::ErrorKind::InvalidInput)?;
+    if command.executable.guest.is_none() {
+        folder.leave_unremoved();
+        return Err(io::ErrorKind::NotConnected.into());
+    }
+    let selected = folder.selection();
+    tokio::time::timeout(CALL_DEADLINE, async {
+        loop {
+            match selected.close_launch_admission().await {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                result => return result,
+            }
+        }
+    })
+    .await??;
+    folder.remove().await;
+    Ok(())
 }
 
 impl SignInChild {

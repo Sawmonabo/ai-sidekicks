@@ -40,7 +40,7 @@ use super::{
 use crate::lifecycle::CODEX_SERVICE_STARTUP_TIMEOUT;
 use crate::service::home::{CodexHomeKind, CodexServiceHome};
 use crate::service::registry::{
-    CodexServiceRegistry, OneHome, capability_read_home, home_socket_path,
+    CODEX_CAPABILITY_READ_FOLDER, CodexServiceRegistry, OneHome, home_socket_path,
 };
 #[cfg(test)]
 use crate::service::supervisor::CodexProgramResolver;
@@ -185,7 +185,7 @@ pub(crate) struct StandInLaunches {
 pub struct CodexServiceStandIn {
     codex_home: PathBuf,
     programs_folder: PathBuf,
-    capability_read_home: PathBuf,
+    capability_read_parent: PathBuf,
     // Declared before the folder, so the launches are read before the folder is removed.
     script: CodexServiceScript,
     _folder: TempDir,
@@ -619,7 +619,9 @@ impl CodexServiceStandIn {
             .read()
             .expect("the launches read")
             .into_iter()
-            .filter(|launch| launch.codex_home != self.capability_read_home)
+            .filter(|launch| {
+                launch.codex_home.parent() != Some(self.capability_read_parent.as_path())
+            })
             .map(|launch| launch.process.id())
             .collect()
     }
@@ -700,7 +702,7 @@ pub fn stand_in_codex_service(
     Some(CodexServiceStandIn {
         codex_home,
         programs_folder,
-        capability_read_home: capability_read_home(data_folder),
+        capability_read_parent: data_folder.join(CODEX_CAPABILITY_READ_FOLDER),
         script,
         _folder: folder,
     })

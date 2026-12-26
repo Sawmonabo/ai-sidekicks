@@ -1,5 +1,11 @@
 //! Session control requests that must run on the task that owns the live conversation.
 
+use std::sync::Arc;
+
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_provider::driver::session_control::DriverResumeResult;
+
 use super::CodexSessionIntake;
 use crate::compaction::turn::CodexCompaction;
 use crate::delivery::frames::turns::codex_compaction_wait_key;
@@ -10,11 +16,11 @@ use crate::session::establishment::continuation::settle_owed_codex_continuation;
 use crate::session::lifecycle_call::{
     CodexConversationReading, CodexLifecycleCall, CodexRunningCommandReading,
 };
+use crate::session::recovery::in_place_resume::{
+    CodexInPlaceResumeCall, resume_codex_session_in_place,
+};
 use crate::session::state::CodexSessionRecord;
 use crate::thread::settings::choose_codex_mode_effort;
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::run::id::RunId;
-use std::sync::Arc;
 
 impl CodexSessionIntake {
     /// Applies each driver call in order with this session’s frames.
@@ -25,6 +31,58 @@ impl CodexSessionIntake {
         };
         let parts = Arc::clone(&self.parts);
         match call {
+            CodexLifecycleCall::LoginRestored {
+                account,
+                connection,
+            } => {
+                // Another login may already be pending. Keep the replacement owed on
+                // the original connection and let the fork verify its payer.
+                if record.provider_account_id == account
+                    && !connection.is_closed()
+                    && record
+                        .service
+                        .connection()
+                        .is_ok_and(|live| Arc::ptr_eq(&live, &connection))
+                {
+                    self.refresh_account_tools(false);
+                }
+            }
+            CodexLifecycleCall::ReopenAgent { connection, reply } => {
+                if parts.independent_agent.is_none()
+                    || !record
+                        .service
+                        .connection()
+                        .is_ok_and(|live| Arc::ptr_eq(&live, &connection))
+                {
+                    let _stale = reply.send(true);
+                    return;
+                }
+                let Some(resume) = CodexInPlaceResumeCall::for_agent(
+                    record,
+                    &parts.establishment,
+                    &parts.answer_steers,
+                ) else {
+                    let _unbound = reply.send(false);
+                    return;
+                };
+                let mut task = CodexSessionTask {
+                    record,
+                    routing: &mut self.routing,
+                    waiters: &mut self.waiters,
+                    context_readings: &self.context_readings,
+                };
+                let (outcome, routed) = Box::pin(resume_codex_session_in_place(
+                    &mut task,
+                    &parts.calls,
+                    resume,
+                ))
+                .await;
+                self.apply(routed).await;
+                let _unheard = reply.send(
+                    outcome.is_service_lost
+                        || matches!(outcome.result, DriverResumeResult::Resumed { .. }),
+                );
+            }
             CodexLifecycleCall::BeginClose { reply } => {
                 self.routing.gate().signal_intended_close();
                 let _unheard = reply.send(read_held_runs(record));
@@ -126,9 +184,16 @@ impl CodexSessionIntake {
                 }
                 let _unheard = reply.send(moved);
             }
-            CodexLifecycleCall::AskSideQuestion { params, reply } => {
+            CodexLifecycleCall::AskSideQuestion {
+                params,
+                stop,
+                reply,
+            } => {
                 let services = &parts.calls.forks.services;
-                let asked = parts.side_questions.ask(record, services, &params).await;
+                let asked = parts
+                    .side_questions
+                    .ask(record, services, &params, stop)
+                    .await;
                 let _unheard = reply.send(asked);
             }
             CodexLifecycleCall::BeginCompaction {

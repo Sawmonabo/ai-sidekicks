@@ -2,7 +2,6 @@
 //! diagnostic log relative to the process, including details that must stay out of the checkout.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 use futures::FutureExt;
@@ -13,7 +12,7 @@ use sidekicks_contracts::cloud::{
 };
 use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::account::read_folder::run_in_read_folder;
+use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::cloud::{
     CloudAttempts, CloudEntitlement, CloudPrompt, CloudSubmission, ListedTask, TaskPage, TaskReport,
 };
@@ -21,8 +20,10 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::ProviderFailureWords;
 
 use super::CodexAccountLegs;
-use crate::service::command::{CodexCommandError, run_codex_command};
-use crate::service::home::resolve_codex_account_home;
+use crate::service::command::{
+    CodexCommandError, CommandHome, changed_command_home, run_codex_command,
+};
+use crate::service::home::resolve_codex_account_folders;
 use crate::service::registry::home_exec_switches;
 use crate::service::supervisor::start::compose_codex_native_launch;
 
@@ -185,73 +186,76 @@ impl CodexAccountLegs {
         arguments: Vec<String>,
         submission: Option<(PathBuf, Vec<u8>)>,
     ) -> Result<String, DriverError> {
-        let guest = self.registry.session_guest(session_id, account).await?;
+        let admission = self.dependencies.admit_command(account)?;
         let homes = self
             .account_home_lock
             .require_port()
             .map_err(|error| DriverError::Internal(Box::new(error)))?;
-        let _hold = homes.hold_after_sign_in(account).await;
-        let home =
-            resolve_codex_account_home(&self.dependencies.provider_accounts, account).await?;
-        run_in_read_folder(
+        let _hold = homes
+            .hold_after_sign_in(account)
+            .await
+            .map_err(|_| changed_command_home())?;
+        let (folders, kind) =
+            resolve_codex_account_folders(&self.dependencies.provider_accounts, account).await?;
+        let mut home = CommandHome::selected(folders, kind, admission);
+        let guest = self.registry.session_guest(session_id, account).await?;
+        let folder = ReadFolder::create(
             &self.dependencies.data_folder,
-            guest.as_deref(),
+            guest
+                .as_deref()
+                .map(|home| (home, &self.dependencies.spawner)),
             &[crate::DESCRIPTOR.id, "cloud"],
-            async |folder| {
-                // The command authenticates through the account's only store. Its database
-                // and diagnostic log stay on the disk where the command runs.
-                let dependencies = if let Some(guest) = &guest {
-                    let credentials = guest
-                        .mounted_path(&self.dependencies.data_folder, &home.codex_home)
-                        .map_err(|error| DriverError::Internal(Box::new(error)))?;
-                    self.registry.distribution_dependencies(
-                        Arc::clone(guest),
-                        credentials,
-                        Some(folder.to_owned()),
-                    )
-                } else {
-                    Arc::clone(&self.dependencies)
-                };
-                let executable = dependencies.program.resolve(&home).await?;
-                let mut switches = home_exec_switches(&home.kind);
-                switches.push("cloud".to_owned());
-                switches.extend(arguments);
-                let mut launch =
-                    compose_codex_native_launch(&dependencies.data_folder, &executable, switches)
-                        .await?
-                        .launch;
-                launch.working_folder = folder.to_owned();
-                let input = submission.map(|(git_folder, prompt)| {
-                    launch.environment.push((
-                        "GIT_DIR".to_owned(),
-                        git_folder.to_string_lossy().into_owned(),
-                    ));
-                    prompt
-                });
-                run_codex_command(
-                    &dependencies.spawner,
-                    launch,
-                    Duration::from_secs(120),
-                    input,
-                )
-                .await
-                .map_err(|error| {
-                    DriverError::Internal(match error {
-                        CodexCommandError::Refused { words, exit } => {
-                            ProviderFailureWords::over(&words, exit)
-                        }
-                        other @ (CodexCommandError::Start(_)
-                        | CodexCommandError::Wait(_)
-                        | CodexCommandError::OutputTooLarge { .. }
-                        | CodexCommandError::DeadlinePassed { .. }
-                        | CodexCommandError::End(_)
-                        | CodexCommandError::Failed { .. }
-                        | CodexCommandError::Signaled { .. }
-                        | CodexCommandError::NotText(_)) => Box::new(other),
-                    })
-                })
-            },
         )
-        .await
+        .await?;
+        home.use_folder(&folder)?;
+        let result = async {
+            // The command authenticates through the account's only store. Its database
+            // and diagnostic log stay on the disk where the command runs.
+            let dependencies = &self.dependencies;
+            let executable = home.executable(dependencies, guest.as_ref()).await?;
+            let mut switches = home_exec_switches(&home.target.kind);
+            switches.push("cloud".to_owned());
+            switches.extend(arguments);
+            let mut launch =
+                compose_codex_native_launch(&dependencies.data_folder, &executable, switches)
+                    .await?
+                    .launch;
+            launch.check = home.check.clone();
+            launch.working_folder = folder.path().to_owned();
+            let input = submission.map(|(git_folder, prompt)| {
+                launch.environment.push((
+                    "GIT_DIR".to_owned(),
+                    git_folder.to_string_lossy().into_owned(),
+                ));
+                prompt
+            });
+            run_codex_command(
+                &dependencies.spawner,
+                launch,
+                tokio::time::Instant::now() + Duration::from_secs(120),
+                input,
+            )
+            .await
+            .map_err(|error| {
+                DriverError::Internal(match error {
+                    CodexCommandError::Refused { words, exit } => {
+                        ProviderFailureWords::over(&words, exit)
+                    }
+                    other @ (CodexCommandError::Start(_)
+                    | CodexCommandError::Wait(_)
+                    | CodexCommandError::OutputTooLarge { .. }
+                    | CodexCommandError::DeadlinePassed { .. }
+                    | CodexCommandError::End(_)
+                    | CodexCommandError::Failed { .. }
+                    | CodexCommandError::Signaled { .. }
+                    | CodexCommandError::NotText(_)) => Box::new(other),
+                })
+            })
+        }
+        .await;
+        let verified = home.verify().await;
+        folder.remove().await;
+        verified?;
+        result
     }
 }

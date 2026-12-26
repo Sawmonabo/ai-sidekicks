@@ -82,7 +82,7 @@ enum ServiceWhileWaiting {
 // and one answered with a fixed line instead of the turn's own reply.
 #[tokio::test(start_paused = true)]
 async fn an_unread_turn_end_past_the_window_is_answered_from_the_stored_turn() {
-    let mut scripted = start_scripted_joined_service();
+    let mut scripted = start_scripted_joined_service(None);
     let (recorded, readings) = recorded_readings();
     let registry = CodexServiceRegistry::holding(&scripted);
     let connection = scripted.publish_reconnecting();

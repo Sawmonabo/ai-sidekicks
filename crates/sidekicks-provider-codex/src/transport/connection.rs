@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sidekicks_contracts::app_identity::APP_DISPLAY_NAME;
@@ -27,19 +27,21 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use self::asks::{HeldServerRequest, read_dropped_request};
+pub(crate) use self::asks::{RequestCapacity, Reservation as FrameReservation};
 use crate::DESCRIPTOR;
+use crate::account::login::CodexLoginAccountParams;
 use crate::app_server_protocol::{
-    ACCOUNT_LOGOUT_METHOD, ACCOUNT_READ_METHOD, CONFIG_READ_METHOD,
+    ACCOUNT_LOGIN_START_METHOD, ACCOUNT_LOGOUT_METHOD, ACCOUNT_READ_METHOD, CONFIG_READ_METHOD,
     CONFIG_REQUIREMENTS_READ_METHOD, INITIALIZE_METHOD, INITIALIZED_METHOD,
     MCP_SERVER_OAUTH_LOGIN_COMPLETED_METHOD, MCP_SERVER_OAUTH_LOGIN_METHOD,
 };
 use crate::event_normalizer::CODEX_OPT_OUT_NOTIFICATION_METHODS;
 use crate::server_requests::{CodexAskKind, CodexServerRequestResponder, CodexTokenRefresher};
+use crate::service::process::LaunchFolders;
+use crate::service::registry::account_home_read::HeldServiceOnHome;
 use crate::session::errors::{CodexError, CodexUnansweredCause};
-use crate::transport::connection::asks::{
-    HeldServerRequest, RequestCapacity, read_dropped_request,
-};
-use crate::transport::connection::write::Outgoing;
+use crate::transport::connection::write::{Dispatch, Outgoing, Selection};
 use crate::transport::socket::{
     CodexDial, CodexServiceSocketReceiver, CodexServiceSocketSender, CodexSocketEvent,
 };
@@ -50,6 +52,7 @@ mod receive;
 #[cfg(test)]
 pub(crate) mod scripted_service;
 mod write;
+pub(crate) use write::CodexRequests;
 
 /// How long a request waits for its answer before it fails with `CodexError::Unanswered`.
 pub(crate) const CODEX_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -64,6 +67,11 @@ const JSON_RPC_VERSION: &str = "2.0";
 /// handed on, handed the answer's `result` where the service answered with one, `None` where it
 /// answered with an error. It never runs for a request that went unanswered.
 pub(crate) type CodexAnswerHook = Box<dyn FnOnce(Option<&RawValue>) + Send>;
+
+// The logout receipt is an empty object, never null or a login receipt.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogoutReceipt {}
 
 /// A held ask the connection let go of, so its card is withdrawn.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,7 +94,7 @@ pub(crate) struct CodexConnectionHandlers {
     pub(crate) events: Arc<dyn CodexConnectionEvents>,
     /// Answers or holds each routed ask.
     pub(crate) responder: Option<Arc<dyn CodexServerRequestResponder>>,
-    /// Answers each token refresh; `None` on every service but the switching one.
+    /// Answers refreshes for a service running on a handed login.
     pub(crate) token_refresher: Option<Arc<dyn CodexTokenRefresher>>,
     /// Where ordinary service frames are recorded while recording is on.
     pub(crate) raw_messages: Arc<PortRegistration<Arc<dyn RawProviderMessages>>>,
@@ -395,10 +403,77 @@ impl CodexAppServerConnection {
         params: &Params,
         timeout: Duration,
         run_id: RunId,
-        withdrawn: &AtomicBool,
+        withdrawn: &CancellationToken,
     ) -> Result<Box<RawValue>, CodexError> {
-        self.request_hooked(method, params, timeout, None, Some((run_id, withdrawn)))
+        self.request_hooked(
+            method,
+            params,
+            timeout,
+            None,
+            Some(Dispatch::Run(run_id, withdrawn)),
+        )
+        .await
+    }
+
+    /// Send only while every guard still authorizes the start. After queueing,
+    /// a stop needs the reply to interrupt the actual turn or call.
+    pub(crate) async fn request_guarded_start<Params: Serialize + Sync>(
+        &self,
+        method: &str,
+        params: &Params,
+        guards: &[&CancellationToken],
+    ) -> Result<Box<RawValue>, CodexError> {
+        self.request_guarded_start_within(method, params, CODEX_REQUEST_TIMEOUT, guards, None)
             .await
+    }
+
+    /// Check withdrawal and any held account home before queueing. The deadline covers
+    /// verification, delivery and the reply, with failures as in [`Self::request_within`].
+    pub(crate) async fn request_guarded_start_within<Params: Serialize + Sync>(
+        &self,
+        method: &str,
+        params: &Params,
+        timeout: Duration,
+        guards: &[&CancellationToken],
+        home: Option<&HeldServiceOnHome>,
+    ) -> Result<Box<RawValue>, CodexError> {
+        let dispatch = Dispatch::Guarded {
+            guards,
+            selection: home.map(Selection::Home),
+            on_queued: None,
+        };
+        self.request_hooked(method, params, timeout, None, Some(dispatch))
+            .await
+    }
+
+    /// Account logout checks the held home and records dispatch before the flush.
+    /// Both logout and in-memory switching leave the login unknown on an invalid receipt.
+    pub(crate) async fn log_out(
+        &self,
+        withdrawn: &CancellationToken,
+        account_logout: Option<(&HeldServiceOnHome, &(dyn Fn() + Sync))>,
+    ) -> Result<(), CodexError> {
+        let (home, on_queued) = account_logout.unzip();
+        let guarded = Dispatch::Guarded {
+            guards: &[withdrawn],
+            selection: home.map(Selection::Home),
+            on_queued,
+        };
+        let reply = self
+            .request_hooked(
+                ACCOUNT_LOGOUT_METHOD,
+                &(),
+                CODEX_REQUEST_TIMEOUT,
+                None,
+                Some(guarded),
+            )
+            .await?;
+        read_codex_object::<LogoutReceipt>(reply.get())
+            .map(|_| ())
+            .ok_or_else(|| CodexError::Unanswered {
+                method: ACCOUNT_LOGOUT_METHOD.to_owned(),
+                cause: CodexUnansweredCause::InvalidReply,
+            })
     }
 
     /// Sends a request as [`Self::request`] does, `on_answered` run on the reader at its answer's
@@ -417,6 +492,24 @@ impl CodexAppServerConnection {
             None,
         )
         .await
+    }
+
+    /// Refuse changed folders before sending a credential. Commit on the ordered receipt.
+    pub(crate) async fn request_login(
+        &self,
+        params: &CodexLoginAccountParams,
+        folders: &LaunchFolders,
+        on_answered: CodexAnswerHook,
+    ) -> Result<(), CodexError> {
+        self.request_hooked(
+            ACCOUNT_LOGIN_START_METHOD,
+            params,
+            CODEX_REQUEST_TIMEOUT,
+            Some(on_answered),
+            Some(Dispatch::guard_folders(&[], folders)),
+        )
+        .await
+        .map(drop)
     }
 
     /// Whether the connection has closed, by either end.
@@ -455,7 +548,7 @@ impl CodexAppServerConnection {
         params: &Params,
         timeout: Duration,
         on_answered: Option<CodexAnswerHook>,
-        turn: Option<(RunId, &AtomicBool)>,
+        dispatch: Option<Dispatch<'_>>,
     ) -> Result<Box<RawValue>, CodexError> {
         let deadline = Instant::now() + timeout;
         let (answer_sender, mut answer) = oneshot::channel();
@@ -474,7 +567,7 @@ impl CodexAppServerConnection {
         })?;
         let request = Outgoing::Request {
             id: slot.request_id,
-            turn,
+            dispatch,
         };
         let sent = self
             .shared

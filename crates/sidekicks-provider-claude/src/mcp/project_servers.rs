@@ -26,9 +26,8 @@ use sidekicks_std::keyed_lock::KeyedLock;
 use self::config_switch::{ClaudeConfigSwitch, write_claude_config_switch};
 use crate::DESCRIPTOR;
 use crate::lifecycle::ClaudeSessionParts;
-use crate::mcp::config::{
-    ClaudePersonConfigFiles, read_claude_project_switch_offs, resolve_claude_config_project_key,
-};
+use crate::mcp::config::ClaudePersonConfigFiles;
+use crate::mcp::config::publication::{ConfigAccess, ProjectSwitches};
 use crate::mcp::precedence::claude_reported_server_name;
 use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
@@ -51,7 +50,7 @@ pub(crate) struct ClaudeProjectServers {
 
 struct ProjectConfig {
     person_config: PathBuf,
-    project_key: String,
+    switches: ProjectSwitches,
     guest: Option<Arc<GuestHome>>,
 }
 
@@ -129,14 +128,11 @@ impl ClaudeProjectServers {
                 ));
             }
         };
-        let ProjectConfig {
-            person_config,
-            project_key,
-            ..
-        } = self.project_config(&working_folder).await?;
-        let switched_off = read_claude_project_switch_offs(&person_config, &project_key)
-            .await
-            .map_err(|error| DriverError::Internal(Box::new(error)))?;
+        let switched_off = self
+            .project_config(&working_folder)
+            .await?
+            .switches
+            .disabled;
         Ok(Some(
             kept.into_iter()
                 .map(|server| {
@@ -162,10 +158,10 @@ impl ClaudeProjectServers {
     ) -> Result<(), DriverError> {
         let ProjectConfig {
             person_config,
-            project_key,
+            switches,
             guest,
         } = self.project_config(&working_folder).await?;
-        let _write = self.config_writes.acquire(project_key.clone()).await;
+        let _write = self.config_writes.acquire(switches.key.clone()).await;
         let live = self.live_session(session_id);
         if let Some(live) = &live {
             switch_live_process(live, &server_name, enabled).await?;
@@ -179,7 +175,7 @@ impl ClaudeProjectServers {
                 enabled,
                 working_folder: &working_folder,
                 person_config: &person_config,
-                project_key: &project_key,
+                switches: &switches,
             },
         )
         .await;
@@ -298,16 +294,10 @@ impl ClaudeProjectServers {
                         .map(|guest| &guest.place),
                     &live.spawn_bound_legs.working_directory,
                 );
-                let read = match self.project_config(&working_folder).await {
-                    Ok(ProjectConfig {
-                        person_config,
-                        project_key,
-                        ..
-                    }) => read_claude_project_switch_offs(&person_config, &project_key)
-                        .await
-                        .map_err(|error| DriverError::Internal(Box::new(error))),
-                    Err(error) => Err(error),
-                };
+                let read = self
+                    .project_config(&working_folder)
+                    .await
+                    .map(|config| config.switches.disabled);
                 match read {
                     Ok(names) => names.iter().any(|name| name == server_name.as_str()),
                     Err(error) => {
@@ -333,11 +323,11 @@ impl ClaudeProjectServers {
     ) -> Result<(), DriverError> {
         let ProjectConfig {
             person_config,
-            project_key,
+            switches,
             guest,
         } = self.project_config(&working_folder).await?;
         let server_name = claude_reported_server_name(&binding);
-        let _write = self.config_writes.acquire(project_key.clone()).await;
+        let _write = self.config_writes.acquire(switches.key.clone()).await;
         write_claude_config_switch(
             &self.sources,
             &self.launcher,
@@ -347,7 +337,7 @@ impl ClaudeProjectServers {
                 enabled,
                 working_folder: &working_folder,
                 person_config: &person_config,
-                project_key: &project_key,
+                switches: &switches,
             },
         )
         .await
@@ -359,9 +349,6 @@ impl ClaudeProjectServers {
 
     // The person's config file and the project's key in it for `working_folder`.
     async fn project_config(&self, working_folder: &Path) -> Result<ProjectConfig, DriverError> {
-        let project_key = resolve_claude_config_project_key(&working_folder.to_string_lossy())
-            .await
-            .map_err(|error| DriverError::Internal(Box::new(error)))?;
         let guest = match sidekicks_platforms::distribution_of(working_folder) {
             Some(location) => {
                 let distro = DistroName::new(location.distro).ok_or_else(|| {
@@ -381,10 +368,20 @@ impl ClaudeProjectServers {
             }
             None => None,
         };
-        let person = ClaudePersonConfigFiles::for_process(&self.sources, guest.as_deref()).await;
+        let person = ClaudePersonConfigFiles::for_process(&self.sources, guest.as_deref(), None)
+            .await
+            .map_err(crate::lifecycle::internal)?;
+        let switches = ConfigAccess {
+            sources: &self.sources,
+            guest: guest.as_deref(),
+            person: &person,
+        }
+        .switches(working_folder, None, None)
+        .await
+        .map_err(crate::lifecycle::internal)?;
         Ok(ProjectConfig {
             person_config: person.person_config,
-            project_key,
+            switches,
             guest,
         })
     }

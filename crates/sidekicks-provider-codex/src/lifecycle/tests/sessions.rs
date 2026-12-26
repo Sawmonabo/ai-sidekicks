@@ -2,7 +2,6 @@
 //! service its crash loop left down, through the driver.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -12,6 +11,7 @@ use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
 use sidekicks_provider::driver::session_control::{CloseSessionParams, SessionCloseCause};
 use sidekicks_provider::driver::test_registry::{new_run_id, new_session_id};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use super::{LiveCodexSession, TEST_TURN, answer_stopping_request};
 use crate::run::start::CODEX_TURN_START_TIMEOUT;
@@ -45,10 +45,10 @@ async fn a_close_interrupts_a_turn_whose_start_codex_answers_after_the_close_beg
         .slots
         .require_live(session_id)
         .expect("the session is live");
-    let withdrawn = Arc::new(AtomicBool::new(false));
+    let withdrawn = CancellationToken::new();
     let start = tokio::spawn({
         let parts = Arc::clone(&parts);
-        let withdrawn = Arc::clone(&withdrawn);
+        let withdrawn = withdrawn.clone();
         async move {
             let deadline = CodexTurnEndDeadline::new(CODEX_TURN_START_TIMEOUT);
             parts
@@ -76,13 +76,8 @@ async fn a_close_interrupts_a_turn_whose_start_codex_answers_after_the_close_beg
         cause: SessionCloseCause::Person,
     });
     tokio::pin!(close);
-    // Codex names the turn once the close withdrew the start; nothing announces the withdrawal
-    // but the start's own flag, so the test yields until the close set it.
-    let named = async {
-        while !withdrawn.load(Ordering::Acquire) {
-            tokio::task::yield_now().await;
-        }
-    };
+    // Codex names the turn once the close withdraws the start.
+    let named = withdrawn.cancelled();
     tokio::pin!(named);
     let mut is_named = false;
     let mut methods = Vec::new();

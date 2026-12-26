@@ -6,6 +6,7 @@ use std::path::Path;
 use sidekicks_platforms::Spawner;
 use sidekicks_platforms::wsl::{self, WslStream};
 
+use super::home::HeldLaunchFolders;
 use crate::start_lock::{is_listening, take_start_lock};
 
 /// Holds the guest's own lock across launch. A bare check never changes anything on disk.
@@ -14,6 +15,7 @@ pub(super) async fn inspect(
     socket: &Path,
     lock: Option<(std::path::PathBuf, std::time::Duration)>,
     mut stream: WslStream,
+    folders: HeldLaunchFolders,
 ) -> io::Result<()> {
     let inspect = async {
         let Some((path, bound)) = lock else {
@@ -36,7 +38,14 @@ pub(super) async fn inspect(
         // Local terminal clients can keep the child busy after the host's last dial closes.
         let _serving = wsl::hold_guest_request();
         // Only this stream can use the socket reservation to launch the child.
-        return super::process::serve(spawner, stream, true, Some((socket.to_owned(), held))).await;
+        return super::process::serve(
+            spawner,
+            stream,
+            Some(folders),
+            Some((socket.to_owned(), held)),
+            None,
+        )
+        .await;
     }
     Ok(())
 }

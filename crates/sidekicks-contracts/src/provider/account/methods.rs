@@ -51,10 +51,9 @@ ts_constants! {
     /// A run bound to the account is live, or a workflow step waits on it, so it is not removed;
     /// the refusal names the sessions or the workflow runs.
     PROVIDER_ACCOUNT_IN_USE_CODE = RefusalCode::ProviderAccountInUse;
-    /// A reset or removal cannot begin while another operation holds this account.
+    /// Another operation holds the account or a sign-in may still be using its browser callback.
     PROVIDER_ACCOUNT_SIGN_IN_IN_FLIGHT_CODE = RefusalCode::ProviderAccountSignInInFlight;
-    /// The keychain refused to delete a pasted credential. Sign-out can be retried, and a
-    /// removal already marked in the registry finishes at the next start.
+    /// The keychain could not confirm deletion or cleanup of a pasted credential.
     PROVIDER_ACCOUNT_CREDENTIAL_DESTROY_REFUSED_CODE =
         RefusalCode::ProviderAccountCredentialDestroyRefused;
     /// The named account is not signed in, so it is refused as a switch target before anything
@@ -202,12 +201,32 @@ pub enum ProviderAccountInUseDetails {
     },
 }
 
+/// What this request did to the login, independent of any later account changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ProviderSignOutOutcome {
+    /// This request did not change the login.
+    Unchanged,
+    /// The provider or keychain may have acted but has not confirmed the result.
+    Uncertain,
+    /// The login ended, even if a later step failed.
+    Confirmed,
+}
+
 /// The details of a refused destroy of the account's sealed token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderAccountCredentialDestroyRefusedDetails {
     /// Why the keychain could not be used.
     pub cause: KeychainRefusalCause,
+    /// Present on sign-out, absent on account removal.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ProviderSignOutOutcome")]
+    pub sign_out_outcome: Option<ProviderSignOutOutcome>,
 }
 
 /// Makes this account its provider's current account, the one the default mark sits on. New
@@ -521,8 +540,10 @@ methods! {
                 ProviderAccountNotFound,
                 ProviderAccountCredentialSealRefused,
                 ProviderAccountTokenNotAccepted,
+                ProviderAccountRenameRefused,
                 ProviderAccountDisplayLabelTaken,
                 ProviderAccountCurrentConflict,
+                ProviderAccountSignInInFlight,
                 ProviderAccountCredentialHomeUnavailable,
             ],
         },
@@ -561,6 +582,7 @@ methods! {
                 ProviderAccountNotFound,
                 ProviderAccountNotAuthenticated,
                 ProviderAccountCurrentConflict,
+                ProviderAccountSignInInFlight,
                 ProviderAccountCredentialHomeUnavailable,
             ],
         },
@@ -586,6 +608,9 @@ methods! {
                 ProviderAccountCredentialHomeUnavailable,
                 ProviderAccountCredentialDestroyRefused,
                 ProviderAccountSignInInFlight,
+                ProviderCommandPathNotRunnable,
+                ProviderTimeout,
+                ProviderUnavailable,
             ],
         },
         /// Starts the provider's own interactive sign-in.
@@ -597,7 +622,10 @@ methods! {
                 ProviderAccountPermissionDenied,
                 ProviderAccountNotFound,
                 ProviderAccountSignInUnsupported,
+                ProviderAccountSignInInFlight,
                 ProviderAccountCredentialHomeUnavailable,
+                ProviderCommandPathNotRunnable,
+                ProviderTimeout,
                 ProviderUnavailable,
             ],
         },
@@ -613,7 +641,7 @@ methods! {
             mutating: true,
             params: ProviderAccountSignInAttemptCancelRequest,
             result: ProviderAccountSignInAttemptCancelResponse,
-            refusals: [ProviderAccountPermissionDenied],
+            refusals: [ProviderAccountPermissionDenied, ProviderTimeout, ProviderUnavailable],
         },
         /// Copies the person's provider memory into the account's home, once.
         ProviderAccountMemoryImport = mutation "provider.account.memory.import" {
@@ -623,6 +651,7 @@ methods! {
             refusals: [
                 ProviderAccountPermissionDenied,
                 ProviderAccountNotFound,
+                ProviderAccountSignInInFlight,
                 ProviderAccountMemoryAlreadyImported,
                 ProviderAccountCredentialHomeUnavailable,
             ],
@@ -649,6 +678,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ProviderAccountDeleteRequest>(),
         Definition::read::<ProviderAccountDeleteResponse>(),
         Definition::read::<ProviderAccountInUseDetails>(),
+        Definition::read::<ProviderSignOutOutcome>(),
         Definition::read::<ProviderAccountCredentialDestroyRefusedDetails>(),
         Definition::read::<ProviderAccountCurrentUpdateRequest>(),
         Definition::read::<ProviderAccountMovingSession>(),

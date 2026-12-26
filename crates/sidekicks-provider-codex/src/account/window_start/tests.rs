@@ -16,7 +16,7 @@ use sidekicks_provider::bounded_poll::poll_until;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::child_records::UnrecordedChildren;
 use sidekicks_provider::driver::contract::account::{
-    ProviderWindowTurnLegs, WindowTurnAnswer, WindowTurnSpend,
+    ProviderWindowTurnLegs, WindowTurnAnswer, WindowTurnReceipt, WindowTurnSpend,
 };
 use sidekicks_provider::driver::schema::schema_parts;
 use sidekicks_provider::driver::test_registry::NothingServed;
@@ -109,8 +109,10 @@ async fn one_exec_runs_in_the_account_s_home_and_its_counts_are_the_spend(
     let root = real_path(scratch.path()).expect("the scratch folder resolves");
     let record = root.join("record");
     let program = write_stand_in(&root, &record, exit_code);
+    let app = tempfile::tempdir().expect("a separate app folder is made");
+    let app_root = real_path(app.path()).expect("the app folder resolves");
     let dependencies = test_codex_service_dependencies(
-        &root,
+        &app_root,
         Arc::new(ProgramPerHome {
             program: TestCodexProgram {
                 program,
@@ -184,12 +186,17 @@ async fn one_exec_runs_in_the_account_s_home_and_its_counts_are_the_spend(
         }
         std::fs::write(root.join("record-release"), "").expect("the turn is released");
     };
+    let receipt = WindowTurnReceipt::until(
+        tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+        std::time::SystemTime::now,
+    );
     let (answer, ()) = tokio::join!(
-        legs.start_window(test_provider_account_id(), folders, None),
+        legs.start_window(test_provider_account_id(), folders, None, receipt.clone()),
         exported_turn
     );
 
-    let WindowTurnAnswer::Spent(spends) = answer.expect("the turn answers") else {
+    answer.expect("the turn answers");
+    let Some(WindowTurnAnswer::Spent(spends)) = receipt.answer() else {
         panic!("the turn spends");
     };
     let expected: Vec<ReadSpend> = if exported.is_empty() {
@@ -223,6 +230,10 @@ async fn one_exec_runs_in_the_account_s_home_and_its_counts_are_the_spend(
         !Path::new(&environment[1]).starts_with(&root),
         "the turn runs in an empty folder of its own: {}",
         environment[1]
+    );
+    assert_eq!(
+        Path::new(&environment[1]).parent(),
+        Some(app_root.join("data/codex/window-start").as_path())
     );
     let exec_at = arguments
         .iter()

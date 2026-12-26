@@ -17,14 +17,18 @@ use sidekicks_platforms::{PathRules, PinnedUnixDomainStream, Spawner};
 use tokio::io::AsyncReadExt as _;
 
 use crate::account::credential_home::StagedFolder;
+use crate::account::read_folder::{PrivateSocket, ReadFolderPurpose};
 use crate::driver::{ProviderDescriptor, ProviderDescriptorLookup};
 
 mod command;
 mod home;
 mod loopback;
 mod process;
+mod read_folder;
 mod socket;
 mod watch;
+pub use read_folder::{GuestLaunchFolder, GuestLaunchSource, GuestSocket, RegisteredFolder};
+pub(crate) use read_folder::{GuestReadCheck, GuestReadFolder};
 pub use watch::wait_for_change;
 
 pub use crate::command::channel::guest::guest_child_process;
@@ -35,8 +39,8 @@ pub use home::{
 };
 pub use loopback::ProviderLoopback;
 pub use process::{
-    GuestChild, GuestCommand, GuestFile, GuestLaunch, GuestStart, GuestVacancy, launch,
-    receive_child, serve_sandboxed_stdio,
+    GuestChild, GuestCommand, GuestDispatch, GuestFile, GuestLaunchCheck, GuestStart, GuestVacancy,
+    launch_checked, launch_tool, receive_child, serve_sandboxed_stdio,
 };
 
 /// How a distribution resolves the service behind a provider launcher.
@@ -48,9 +52,14 @@ pub struct GuestProgram {
     pub prepare_folder: fn(&Path) -> io::Result<PathBuf>,
 }
 
-/// Starts a driver-owned loopback endpoint for a local measurement. It lives until the
-/// caller finishes or the private stream closes.
-pub type GuestCalibration = fn(WslStream) -> futures::future::BoxFuture<'static, io::Result<()>>;
+/// The driver's calibration storage and local measurement endpoint.
+#[derive(Clone, Copy)]
+pub struct GuestCalibration {
+    /// The top-level calibration folder declared in the provider's storage.
+    pub folder: &'static str,
+    /// Serve the endpoint until the caller finishes or the private stream closes.
+    pub serve: fn(WslStream) -> futures::future::BoxFuture<'static, io::Result<()>>,
+}
 
 /// Serves one operation on a driver's session inboxes over a private distribution stream.
 pub type GuestInboxes = fn(&Spawner, WslStream) -> futures::future::BoxFuture<'_, io::Result<()>>;
@@ -98,6 +107,22 @@ pub enum Request {
         /// The provider that owns this selection.
         provider: ProviderId,
     },
+    /// Hold a new read folder on the distribution's own disk for the life of this stream.
+    ReadFolder {
+        /// The distribution's selected storage.
+        roots: GuestRoots,
+        /// Individual names under the data folder, before the guest's fresh UUID.
+        parents: Vec<String>,
+        /// Receive a single private hook declaration file before admitting launches.
+        hooks: bool,
+    },
+    /// Hold a calibration run on the guest and recover earlier runs in its registered folder.
+    CalibrationFolder {
+        /// The distribution's selected storage.
+        roots: GuestRoots,
+        /// The registered driver that declares the calibration folder.
+        provider: ProviderId,
+    },
     /// Resolve an account's local home or a short-lived provider read.
     Prepare {
         /// The server's distribution, retained by the launch.
@@ -136,11 +161,22 @@ pub enum Request {
         /// The provider's switches for an update-free version check.
         version_arguments: Vec<String>,
     },
+    /// Reserve a short private socket on the stream of the next provider launch.
+    PrivateSocket {
+        /// The distribution selected by the service.
+        roots: GuestRoots,
+    },
     /// Spawn a provider child whose input, output and lifetime travel on this stream.
     Launch {
-        /// The provider's chosen distribution roots. Absent for a standalone tool.
-        roots: Option<GuestRoots>,
+        /// The provider's chosen distribution roots.
+        roots: GuestRoots,
+        /// A mounted sign-in, independent of the guest configuration home.
+        mounted: Option<(ProviderId, ProviderAccountId)>,
+        /// A private configuration or database in the distribution.
+        temporary: Option<GuestLaunchFolder>,
     },
+    /// Spawn a standalone tool with no provider selection or secret.
+    LaunchTool,
     /// Ask one live child to drain through its registered process pin.
     HangUpChild {
         /// The storage selected for this launch.
@@ -220,7 +256,24 @@ pub async fn serve(
         descriptors(provider.as_str())
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown provider"))
     };
-    match serde_json::from_value(arguments)? {
+    let (request, socket) = match serde_json::from_value(arguments)? {
+        Request::PrivateSocket { roots } => {
+            let folders = roots.checked(spawner).await?;
+            let socket = PrivateSocket::create(&folders.data).await?;
+            let launch = tokio::time::timeout(wsl::CALL_DEADLINE, async {
+                stream.reply(socket.path()).await?;
+                stream.read_reply::<Request>().await
+            })
+            .await??;
+            if !matches!(launch, Request::Launch { .. }) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            (launch, Some(socket))
+        }
+        request => (request, None),
+    };
+    match request {
+        Request::PrivateSocket { .. } => Err(io::ErrorKind::InvalidInput.into()),
         Request::Inspect {
             provider,
             command,
@@ -279,6 +332,23 @@ pub async fn serve(
             roots.confirm(spawner, &provider).await?;
             stream.reply(&()).await
         }
+        Request::ReadFolder {
+            roots,
+            parents,
+            hooks,
+        } => {
+            let names: Vec<_> = parents.iter().map(String::as_str).collect();
+            let purpose = if hooks {
+                ReadFolderPurpose::Hooks(&names)
+            } else {
+                ReadFolderPurpose::Read(&names)
+            };
+            read_folder::serve(spawner, stream, roots, purpose).await
+        }
+        Request::CalibrationFolder { roots, provider } => {
+            let purpose = ReadFolderPurpose::Calibration(descriptor(&provider)?);
+            read_folder::serve(spawner, stream, roots, purpose).await
+        }
         Request::Prepare {
             place,
             scope,
@@ -329,13 +399,19 @@ pub async fn serve(
             .await?;
             stream.reply(&resolved).await
         }
-        Request::Launch { roots } => {
-            let is_provider = roots.is_some();
-            if let Some(roots) = roots {
-                roots.checked(spawner).await?;
-            }
-            process::serve(spawner, stream, is_provider, None).await
+        Request::Launch {
+            roots,
+            mounted,
+            temporary,
+        } => {
+            let account = match mounted {
+                Some((provider, account)) => Some((descriptor(&provider)?, account)),
+                None => None,
+            };
+            let folders = roots.hold_for_launch(spawner, account, temporary).await?;
+            process::serve(spawner, stream, Some(folders), None, socket).await
         }
+        Request::LaunchTool => process::serve(spawner, stream, None, None, None).await,
         Request::HangUpChild { roots, key } => {
             roots.checked(spawner).await?;
             match guest_child_process(key) {
@@ -349,10 +425,10 @@ pub async fn serve(
             stream.reply(&()).await
         }
         Request::Calibration { provider } => {
-            let serve = descriptor(&provider)?
+            let calibration = descriptor(&provider)?
                 .guest_calibration
                 .ok_or(io::ErrorKind::Unsupported)?;
-            serve(stream).await
+            (calibration.serve)(stream).await
         }
         Request::GitFolder => crate::git_folder::distribution::serve(stream).await,
         Request::Commands => crate::command::channel::guest::serve(spawner, stream).await,
@@ -367,8 +443,8 @@ pub async fn serve(
             socket,
             lock,
         } => {
-            roots.checked(spawner).await?;
-            socket::inspect(spawner, &socket, lock, stream).await
+            let folders = roots.hold_for_launch(spawner, None, None).await?;
+            socket::inspect(spawner, &socket, lock, stream, folders).await
         }
         Request::Listen => loopback::listen(stream).await,
         Request::Accept { port } => loopback::accept(stream, port).await,

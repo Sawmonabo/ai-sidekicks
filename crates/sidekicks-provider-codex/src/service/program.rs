@@ -188,7 +188,13 @@ fn compose_environment(
                 rules,
             },
             descriptor: &DESCRIPTOR,
-            deny_env_vars: &[],
+            // A disposable home must also own its database. A guest may set its
+            // own local database explicitly after filtering the login environment.
+            deny_env_vars: if kind.is_temporary_read() {
+                &["CODEX_SQLITE_HOME"]
+            } else {
+                &[]
+            },
             credential_homes: &credential_homes,
         },
         &[],

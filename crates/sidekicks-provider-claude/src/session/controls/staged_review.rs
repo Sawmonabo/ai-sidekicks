@@ -251,11 +251,15 @@ impl ClaudeSessionControls {
                 return Err(ClaudeStagedReviewError::CommandChannel(error));
             }
         };
-        let (session_id, provider_account_id) =
-            (live.session_id, live.admitted_provider_account_id());
+        let session_id = legs.session_id;
+        let charge = ClaudeOneTurnCharge {
+            session_id,
+            binding_id: run.binding_id.clone(),
+            owner: MeteredUsageOwner::Run,
+            provider_account_id: legs.payer.id.clone(),
+        };
         let one_turn = self.run_one_turn(
             legs,
-            provider_account_id.clone(),
             None,
             ClaudeOneTurnReach::Session {
                 permission_mode: None,
@@ -283,12 +287,6 @@ impl ClaudeSessionControls {
             outcome
         };
         // The review's spend is its run's however the turn ended, recorded before its end lands.
-        let charge = ClaudeOneTurnCharge {
-            session_id,
-            binding_id: run.binding_id.clone(),
-            owner: MeteredUsageOwner::Run,
-            provider_account_id,
-        };
         let reply = self.run_recorded_turn(turn, charge).await?;
         if let Some(refusal) = reply.refusal {
             return Ok(ClaudeStagedReviewEnd::Refused(refusal));

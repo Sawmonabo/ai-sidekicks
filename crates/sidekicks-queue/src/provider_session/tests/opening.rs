@@ -15,6 +15,7 @@ use serde_json::{Map, json};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::account::sign_in::{AccountsInFlight, InFlightGuard};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
@@ -528,7 +529,7 @@ impl SessionAccountStarts for SigningIn {
     fn hold_account_free(
         &self,
         account: ProviderAccountId,
-    ) -> BoxFuture<'_, Option<Arc<InFlightGuard>>> {
+    ) -> BoxFuture<'_, Result<Option<Arc<InFlightGuard>>, DomainError>> {
         async move {
             let guard = self
                 .accounts
@@ -540,7 +541,7 @@ impl SessionAccountStarts for SigningIn {
                     held
                 })
                 .await;
-            Some(Arc::new(guard))
+            Ok(Some(Arc::new(guard)))
         }
         .boxed()
     }

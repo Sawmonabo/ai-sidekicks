@@ -1,36 +1,43 @@
 //! A short Codex command the daemon runs to its end, for what it prints or for its exit and, when
 //! it fails, Codex's words for why.
 
-use std::borrow::Cow;
 use std::io;
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_platforms::{
-    ChildTree, ChildTreeOutputError, Spawner, read_bounded_to_end, read_child_exit,
-    read_stderr_left_at_exit, start_child_tree,
+    ChildTreeOutputError, Spawner, read_bounded_to_end, read_child_exit, read_stderr_left_at_exit,
+    read_stdout_left_at_exit,
 };
 use sidekicks_provider::account::read_folder::ReadFolder;
+use sidekicks_provider::driver::ProviderAccountFolders;
+use sidekicks_provider::driver::contract::account::ProviderSignOutProgress;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
-use sidekicks_provider::wsl::{self, GuestHome, GuestLaunch};
+use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::output_tail::{NO_OUTPUT, OutputTail, read_output_chunks};
 use tokio::io::AsyncWriteExt as _;
-use tokio::process::Command;
+use tokio::time::{Instant, timeout_at};
+use tokio_util::sync::CancellationToken;
 
-use crate::service::home::{CodexHomeKind, CodexServiceHome, resolve_codex_account_home};
-use crate::service::process::CodexProcessLaunch;
+use self::child::{CodexChildStart, ScratchFolder, start_codex_child_tree, stop_codex_child_tree};
+use crate::exec_turn::{ExecTurnEnd, read_exec_turn};
+use crate::service::home::{CodexHomeKind, CodexServiceHome, resolve_codex_account_folders};
+use crate::service::process::{CodexProcessLaunch, LaunchFolders, ServiceLaunchCheck};
 use crate::service::registry::home_exec_switches;
 use crate::service::supervisor::start::compose_codex_native_launch;
-use crate::service::supervisor::{CodexService, CodexServiceDependencies};
+use crate::service::supervisor::{CodexProgramResolver, CodexService, CodexServiceDependencies};
 use crate::session::errors::CodexError;
 
+pub(crate) mod child;
+
 /// The most a short command may print; the catalog dump, the largest, measured near 660 KB.
-const CODEX_COMMAND_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const CODEX_COMMAND_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
 /// How long `codex debug models` may run: Codex bounds its models fetch at 5 s, and the command's
 /// own start measured at most 119.5 ms over 20 signed-out runs.
@@ -101,9 +108,9 @@ pub(crate) enum CodexCommandError {
     DeadlinePassed {
         /// The deadline it was given.
         deadline: Duration,
-        /// The timer's end.
+        /// The timer or the spawner's deadline check.
         #[source]
-        elapsed: tokio::time::error::Elapsed,
+        elapsed: Box<dyn std::error::Error + Send + Sync>,
     },
     /// Its tree could not be ended once past its deadline or its cap, or once its read failed.
     #[error("the Codex command could not be ended")]
@@ -135,58 +142,187 @@ pub(crate) enum CodexCommandError {
 }
 
 /// Runs a short Codex command to its end on `spawner`'s thread, leading a tree of its own, and
-/// answers its standard output; its input is optional and a failure carries its error tail. Fails with
-/// [`CodexCommandError`] when it cannot start, prints past 16 MiB, outlives `deadline` (either of
+/// answers its standard output. Queueing, launch and output share one deadline. Fails with
+/// [`CodexCommandError`] when it cannot start, prints past 16 MiB, outlives `until` (either of
 /// which stops its whole tree, within [`CODEX_COMMAND_STOP_GRACE`] more), exits with a failure
 /// code or a signal, or prints anything but UTF-8 text.
 pub(crate) async fn run_codex_command(
     spawner: &Spawner,
     launch: CodexProcessLaunch,
-    deadline: Duration,
+    until: Instant,
     input: Option<Vec<u8>>,
 ) -> Result<String, CodexCommandError> {
     let events = launch.arguments.iter().any(|word| word == "exec")
         && launch.arguments.iter().any(|word| word == "--json");
     if let Some(guest) = launch.distribution.clone() {
-        return tokio::time::timeout(
-            deadline,
+        let deadline = until.saturating_duration_since(Instant::now());
+        return timeout_at(
+            until,
             read_distribution_command(spawner, &guest, launch, input, events),
         )
         .await
-        .map_err(|elapsed| CodexCommandError::DeadlinePassed { deadline, elapsed })?;
+        .map_err(|elapsed| CodexCommandError::DeadlinePassed {
+            deadline,
+            elapsed: Box::new(elapsed),
+        })?;
     }
-    let mut command = launch.into_command();
-    command
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = start_codex_child_tree(spawner, command)
-        .await
-        .map_err(CodexCommandError::Start)?;
-    let ran = tokio::time::timeout(
-        deadline,
-        child.wait_with_output(input, CODEX_COMMAND_MAX_OUTPUT_BYTES),
+    let mut output = CommandOutput::default();
+    let (status, stderr) = run_native_command(
+        spawner,
+        launch,
+        until,
+        NativeInput::Command(input),
+        &mut output,
     )
-    .await;
-    let failure = match ran {
-        Ok(Ok(output)) => {
-            return command_result(
-                read_child_exit(&output.status, None),
-                output.stdout,
-                &output.stderr,
-                events,
-            );
+    .await?;
+    command_result(
+        read_child_exit(&status, None),
+        output.stdout,
+        &stderr,
+        events,
+    )
+}
+
+enum NativeInput<'a> {
+    Command(Option<Vec<u8>>),
+    Window(&'a mut ScratchFolder),
+}
+
+/// A paid command's owner keeps its output through deadline and cancellation.
+#[derive(Default)]
+pub(crate) struct CommandOutput {
+    stdout: Vec<u8>,
+    read_to_exit: bool,
+}
+
+impl CommandOutput {
+    /// A canceled read can end in the middle of a record, even one that parses.
+    pub(crate) fn turn(&self) -> Option<ExecTurnEnd> {
+        let bytes = &self.stdout[..self.stdout.len().min(CODEX_COMMAND_MAX_OUTPUT_BYTES)];
+        let complete = if self.read_to_exit {
+            bytes.len()
+        } else {
+            bytes
+                .iter()
+                .rposition(|&byte| byte == b'\n')
+                .map_or(0, |end| end + 1)
+        };
+        read_exec_turn(&bytes[..complete])
+    }
+}
+
+/// Keep the paid turn's output through stop and reap. Fails as the command does.
+pub(crate) async fn run_codex_window_command(
+    spawner: &Spawner,
+    launch: CodexProcessLaunch,
+    until: Instant,
+    folder: &mut ScratchFolder,
+    output: &mut CommandOutput,
+) -> Result<(), CodexCommandError> {
+    let (status, _) =
+        run_native_command(spawner, launch, until, NativeInput::Window(folder), output).await?;
+    read_exit(read_child_exit(&status, None))
+}
+
+async fn run_native_command(
+    spawner: &Spawner,
+    launch: CodexProcessLaunch,
+    until: Instant,
+    input: NativeInput<'_>,
+    output: &mut CommandOutput,
+) -> Result<(ExitStatus, Vec<u8>), CodexCommandError> {
+    let deadline = until.saturating_duration_since(Instant::now());
+    let (started, input, mut folder) = match input {
+        NativeInput::Window(folder) => {
+            let started = folder.start(spawner, launch, Stdio::piped(), until).await;
+            (started, None, Some(folder))
         }
-        Ok(Err(error)) => error.into(),
-        Err(elapsed) => CodexCommandError::DeadlinePassed { deadline, elapsed },
+        NativeInput::Command(input) => {
+            let stdin = if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            };
+            let starting = start_codex_child_tree(
+                spawner,
+                launch,
+                stdin,
+                Stdio::piped(),
+                CodexChildStart::Until(until),
+            );
+            let started = timeout_at(until, starting).await.map_err(|elapsed| {
+                CodexCommandError::DeadlinePassed {
+                    deadline,
+                    elapsed: Box::new(elapsed),
+                }
+            })?;
+            (started, input, None)
+        }
     };
-    stop_codex_child_tree(&mut child, CODEX_COMMAND_STOP_GRACE)
-        .await
-        .map_err(CodexCommandError::End)?;
+    let mut child = started.map_err(|error| {
+        if error.kind() == io::ErrorKind::TimedOut && Instant::now() >= until {
+            CodexCommandError::DeadlinePassed {
+                deadline,
+                elapsed: Box::new(error),
+            }
+        } else {
+            CodexCommandError::Start(error)
+        }
+    })?;
+    // A spawn can return after the deadline. Never poll the input writer for a late child.
+    let mut pipe = folder.as_ref().and_then(|_| child.take_stdout());
+    let result = tokio::select! {
+        biased;
+        () = tokio::time::sleep_until(until) => Err(CodexCommandError::DeadlinePassed {
+            deadline,
+            elapsed: Box::new(io::Error::from(io::ErrorKind::TimedOut)),
+        }),
+        ran = async {
+            if folder.is_some() {
+                let stderr = child.read_output_into(
+                    input, CODEX_COMMAND_MAX_OUTPUT_BYTES, &mut pipe, &mut output.stdout,
+                ).await?;
+                Ok((None, stderr))
+            } else {
+                let finished = child.wait_with_output(input, CODEX_COMMAND_MAX_OUTPUT_BYTES).await?;
+                output.stdout = finished.stdout;
+                Ok((Some(finished.status), finished.stderr))
+            }
+        }, if Instant::now() < until => ran,
+    };
+    let failure = match result {
+        Ok((Some(status), stderr)) => return Ok((status, stderr)),
+        Ok((None, stderr)) => {
+            output.read_to_exit = true;
+            // Keep the exited leader unreaped until every survivor in the
+            // private tree has been stopped. Reap and read its status once.
+            let status = child
+                .end_tree_with_status()
+                .await
+                .map_err(CodexCommandError::End)?;
+            folder.expect("a window command owns its folder").reaped();
+            return Ok((status, stderr));
+        }
+        Err(error) => error,
+    };
+    let stopped = stop_codex_child_tree(&mut child, CODEX_COMMAND_STOP_GRACE, || {
+        if let Some(folder) = &mut folder {
+            folder.reaped();
+        }
+    })
+    .await;
+    // A late child or one leaving during stop may already have printed its usage.
+    if let Some(pipe) = &mut pipe
+        && output.stdout.len() < CODEX_COMMAND_MAX_OUTPUT_BYTES
+        && let Err(error) =
+            read_stdout_left_at_exit(pipe, &mut output.stdout, CODEX_COMMAND_MAX_OUTPUT_BYTES).await
+    {
+        tracing::warn!(
+            error = &error as &(dyn std::error::Error + 'static),
+            "Codex's window turn output could not be drained"
+        );
+    }
+    stopped.map_err(CodexCommandError::End)?;
     Err(failure)
 }
 
@@ -199,14 +335,10 @@ async fn read_distribution_command(
     input: Option<Vec<u8>>,
     events: bool,
 ) -> Result<String, CodexCommandError> {
-    let mut child = wsl::launch(
-        spawner,
-        GuestLaunch::Provider(guest),
-        launch.into_guest(),
-        None,
-    )
-    .await
-    .map_err(CodexCommandError::Start)?;
+    let mut child = launch
+        .launch_guest(spawner, guest, None)
+        .await
+        .map_err(CodexCommandError::Start)?;
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let write = async {
@@ -267,22 +399,33 @@ fn command_result(
     String::from_utf8(stdout).map_err(CodexCommandError::NotText)
 }
 
-/// Starts a short Codex command on `spawner`'s thread and waits for its own exit, ending its tree
-/// if the caller drops the wait. A failed start, wait or exit returns [`CodexCommandError`], with
-/// Codex's words from its error output when available.
+/// Runs an offline sign-out on the original account folders through exit.
+/// Fails on a changed selection, failed start, wait or unsuccessful exit.
 pub(crate) async fn run_codex_command_to_exit(
     spawner: &Spawner,
-    launch: CodexProcessLaunch,
+    mut launch: CodexProcessLaunch,
+    account: &ProviderAccountId,
+    folders: &LaunchFolders,
+    progress: &mut ProviderSignOutProgress,
 ) -> Result<(), CodexCommandError> {
+    // An offline helper has no running service to withdraw a queued launch.
+    let canceled = CancellationToken::new();
+    let _cancel = canceled.clone().drop_guard();
+    launch.check = Some(ServiceLaunchCheck {
+        folders: folders.clone(),
+        withdrawing: canceled,
+        admission: None,
+    });
     if let Some(guest) = launch.distribution.clone() {
-        let mut child = wsl::launch(
-            spawner,
-            GuestLaunch::Provider(&guest),
-            launch.into_guest(),
-            None,
-        )
-        .await
-        .map_err(CodexCommandError::Start)?;
+        folders
+            .verify_guest(spawner, &guest, account)
+            .await
+            .map_err(CodexCommandError::Start)?;
+        let mut record = |dispatch| progress.guest_dispatch(dispatch);
+        let mut child = launch
+            .launch_guest(spawner, &guest, Some(&mut record))
+            .await
+            .map_err(CodexCommandError::Start)?;
         drop(child.input);
         drop(child.output);
         let mut tail = OutputTail::<PROVIDER_FAILURE_DETAIL_MAX_LEN>::new();
@@ -299,16 +442,32 @@ pub(crate) async fn run_codex_command_to_exit(
             .await
             .map_err(|error| CodexCommandError::Wait(error.into()))?
             .map_err(CodexCommandError::Wait)?;
-        return read_exit(status).map_err(|exit| with_error_output(exit, tail));
+        let result = read_sign_out_exit(status, progress);
+        folders
+            .verify_guest(spawner, &guest, account)
+            .await
+            .map_err(CodexCommandError::Wait)?;
+        return result.map_err(|exit| with_error_output(exit, tail));
     }
-    let mut command = launch.into_command();
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    let mut child = start_codex_child_tree(spawner, command)
-        .await
-        .map_err(CodexCommandError::Start)?;
+    let (pending, dispatch) = progress.native_dispatch();
+    let mut refused = false;
+    let started = start_codex_child_tree(
+        spawner,
+        launch,
+        Stdio::null(),
+        Stdio::null(),
+        CodexChildStart::Tracked {
+            dispatch,
+            deadline: None,
+            refused: &mut refused,
+        },
+    )
+    .await;
+    drop(pending);
+    if refused {
+        progress.refused();
+    }
+    let mut child = started.map_err(CodexCommandError::Start)?;
     let mut error_output = child
         .take_stderr()
         .expect("the command's error output is piped");
@@ -335,7 +494,9 @@ pub(crate) async fn run_codex_command_to_exit(
         }
     }
     let status = child.wait().await.map_err(CodexCommandError::Wait)?;
-    read_command_exit(status).map_err(|exit| with_error_output(exit, tail))
+    let result = read_sign_out_exit(read_child_exit(&status, None), progress);
+    folders.verify().await.map_err(CodexCommandError::Wait)?;
+    result.map_err(|exit| with_error_output(exit, tail))
 }
 
 fn with_error_output(
@@ -368,161 +529,268 @@ pub(crate) async fn read_codex_model_catalog_dump(
     };
     // A catalog miss may renew the account. The Linux command uses its only credential
     // store through the mount, under the same hold as a refresh, and runs no turn.
+    let payment = if service.home().kind == CodexHomeKind::Switching {
+        let account = provider_account_id.ok_or_else(changed_command_home)?;
+        Some(
+            dependencies
+                .switching
+                .current_payment(account)
+                .ok_or_else(changed_command_home)?,
+        )
+    } else {
+        None
+    };
     let mounted = dependencies.guest.as_deref().zip(provider_account_id);
     let _hold = if let Some((_, account)) = mounted {
         let homes = dependencies
             .account_home_lock
             .require_port()
             .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
-        Some(homes.hold_after_sign_in(account).await)
+        Some(
+            homes
+                .hold_after_sign_in(account)
+                .await
+                .map_err(|_| changed_command_home())?,
+        )
     } else {
         None
     };
-    let home = if let Some((_, account)) = mounted {
-        Cow::Owned(
-            resolve_codex_account_home(&dependencies.provider_accounts, account)
-                .await
-                .map_err(CodexError::Driver)?,
-        )
-    } else {
-        resolve_command_home(service, provider_account_id).await?
-    };
-    let executable = dependencies
-        .program
-        .resolve(&home)
+    let home = resolve_command_home(service, provider_account_id).await?;
+    let executable = home
+        .executable(dependencies, dependencies.guest.as_ref())
         .await
         .map_err(CodexError::Driver)?;
-    let text = read_home_model_catalog(dependencies, &executable, &home).await?;
-    Ok(CodexCatalogDump { owner, text })
+    let result = read_home_model_catalog(dependencies, &executable, &home, payment.as_ref()).await;
+    if let Some(database) = home.database {
+        database.remove().await;
+    }
+    if payment.is_some_and(|payment| payment.is_cancelled())
+        || CodexCatalogOwner::of(service) != owner
+    {
+        return Err(changed_command_home());
+    }
+    Ok(CodexCatalogDump {
+        owner,
+        text: result?,
+    })
 }
 
-/// Runs the model dump in the given home. A mounted credential home needs its own guest database.
+/// Runs the model dump on the same selection that supplied the executable.
 pub(crate) async fn read_home_model_catalog(
     dependencies: &CodexServiceDependencies,
     executable: &ResolvedProviderExecutable,
-    home: &CodexServiceHome,
+    home: &CommandHome,
+    payment: Option<&CancellationToken>,
 ) -> Result<String, CodexError> {
-    let mut arguments = home_exec_switches(&home.kind);
+    let mut arguments = home_exec_switches(&home.target.kind);
     arguments.extend(["debug".to_owned(), "models".to_owned()]);
     let mut launch = compose_codex_native_launch(&dependencies.data_folder, executable, arguments)
         .await?
         .launch;
-    let database = if let Some(guest) = dependencies.guest.as_deref()
-        && matches!(home.kind, CodexHomeKind::Account(_))
-    {
-        let credentials = guest
-            .mounted_path(&dependencies.data_folder, &home.codex_home)
-            .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
-        let folder = ReadFolder::create(
-            &dependencies.data_folder,
-            Some(guest),
-            &[crate::DESCRIPTOR.id, "catalog"],
-        )
-        .await
-        .map_err(CodexError::Driver)?;
-        launch
-            .environment
-            .retain(|(name, _)| name != "CODEX_HOME" && name != "CODEX_SQLITE_HOME");
-        launch.environment.extend([
-            (
-                "CODEX_HOME".to_owned(),
-                credentials.to_string_lossy().into_owned(),
-            ),
-            (
-                "CODEX_SQLITE_HOME".to_owned(),
-                folder.path().to_string_lossy().into_owned(),
-            ),
-        ]);
-        Some(folder)
-    } else {
-        None
-    };
+    launch.check = home.check.clone();
+    launch.cancel = payment.cloned();
     let result = run_codex_command(
         &dependencies.spawner,
         launch,
-        CODEX_CATALOG_READ_DEADLINE,
+        Instant::now() + CODEX_CATALOG_READ_DEADLINE,
         None,
     )
     .await;
-    if let Some(database) = database {
-        database.remove().await;
-    }
+    home.verify().await.map_err(CodexError::Driver)?;
     result.map_err(|error| CodexError::Transport {
         detail: "Codex's model catalog could not be read.".to_owned(),
         cause: Some(Box::new(error)),
     })
 }
 
-/// The home a short Codex command for `service` runs on to sign in as `provider_account_id`: on
-/// the switching home, which keeps the sign-in it carries in its memory alone, that account's own
-/// home; else `service`'s home. Fails with `CodexError::Transport` on the switching home with no
-/// account, and with the driver error of the account's home's resolve.
-pub(crate) async fn resolve_command_home<'service>(
-    service: &'service CodexService,
-    provider_account_id: Option<&ProviderAccountId>,
-) -> Result<Cow<'service, CodexServiceHome>, CodexError> {
-    match &service.home().kind {
-        CodexHomeKind::Switching => {
-            let Some(provider_account_id) = provider_account_id else {
-                return Err(CodexError::Transport {
-                    detail: "The switching Codex service carries no account, so a Codex command \
-                             cannot sign in on it."
-                        .to_owned(),
-                    cause: None,
-                });
-            };
-            resolve_codex_account_home(
-                &service.dependencies().provider_accounts,
-                provider_account_id,
-            )
-            .await
-            .map(Cow::Owned)
-            .map_err(CodexError::Driver)
-        }
-        CodexHomeKind::Account(_)
-        | CodexHomeKind::ApiKeyAccount(_)
-        | CodexHomeKind::PersonalFolder
-        | CodexHomeKind::CapabilityRead
-        | CodexHomeKind::McpSignIn
-        | CodexHomeKind::RemovedAccount
-        | CodexHomeKind::TokenStatusRead => Ok(Cow::Borrowed(service.home())),
+/// A short command keeps its original directory identities and withdrawal authority
+/// through executable resolution, including earlier commands on the same home.
+pub(crate) struct CommandHome {
+    /// The home supplying the command's configuration and sign-in.
+    pub(crate) target: CodexServiceHome,
+    /// The same check goes to each child, including a preliminary MCP listing.
+    pub(crate) check: Option<ServiceLaunchCheck>,
+    database: Option<ReadFolder>,
+}
+
+impl CodexServiceDependencies {
+    /// A command independent of a running service belongs to its account's original lookup.
+    pub(crate) fn admit_command(
+        &self,
+        account: &ProviderAccountId,
+    ) -> Result<Arc<CancellationToken>, CodexError> {
+        Ok(self.switching.admissions.begin(account)?.identity)
     }
 }
 
-/// Starts `command` on `spawner`'s thread leading a tree of its own, so its stop, and its drop
-/// before it is reaped, reach everything it started. Fails with the spawn's error.
-pub(crate) async fn start_codex_child_tree(
-    spawner: &Spawner,
-    command: Command,
-) -> io::Result<ChildTree> {
-    let daemon_pid = std::process::id();
-    spawner
-        .run(move || start_child_tree(command, daemon_pid))
+impl CommandHome {
+    /// Select a registered home for a command that has no running supervisor.
+    pub(crate) fn selected(
+        folders: ProviderAccountFolders,
+        kind: CodexHomeKind,
+        admission: Arc<CancellationToken>,
+    ) -> Self {
+        Self {
+            target: CodexServiceHome {
+                codex_home: folders.configuration_folder.clone(),
+                kind,
+            },
+            check: Some(ServiceLaunchCheck {
+                folders: LaunchFolders::Account(folders, None),
+                withdrawing: admission.as_ref().clone(),
+                admission: Some(admission),
+            }),
+            database: None,
+        }
+    }
+
+    /// Keep the supervisor's original binding for commands that read its configuration.
+    pub(crate) fn for_service(service: &CodexService) -> Result<Self, CodexError> {
+        let mut check = service.launch_check();
+        if let Some(account) = service.home().provider_account_id() {
+            let check = check.as_mut().ok_or_else(changed_command_home)?;
+            check.admission = Some(service.dependencies().admit_command(account)?);
+        }
+        if check.is_none()
+            && !matches!(
+                service.home().kind,
+                CodexHomeKind::PersonalFolder | CodexHomeKind::Switching | CodexHomeKind::McpSignIn
+            )
+        {
+            return Err(changed_command_home());
+        }
+        Ok(Self {
+            target: service.home().clone(),
+            check,
+            database: None,
+        })
+    }
+
+    /// Keep the original registration even when the service carries its payer in memory.
+    pub(crate) async fn for_payer(
+        service: &CodexService,
+        account: Option<&ProviderAccountId>,
+    ) -> Result<Self, CodexError> {
+        if service.home().kind != CodexHomeKind::Switching {
+            if let Some(owner) = service.home().provider_account_id()
+                && account != Some(owner)
+            {
+                return Err(changed_command_home());
+            }
+            return Self::for_service(service);
+        }
+        let account = account.ok_or_else(changed_command_home)?;
+        let dependencies = service.dependencies();
+        let admission = dependencies.admit_command(account)?;
+        let (folders, kind) =
+            resolve_codex_account_folders(&dependencies.provider_accounts, account)
+                .await
+                .map_err(CodexError::Driver)?;
+        let mut selected = Self::selected(folders, kind, admission);
+        if let Some(check) = &mut selected.check {
+            check.withdrawing = dependencies.switching.withdrawing.clone();
+        }
+        Ok(selected)
+    }
+
+    /// Carry the command's own working directory or local database to the dispatcher.
+    pub(crate) fn use_folder(&mut self, folder: &ReadFolder) -> Result<(), CodexError> {
+        let Some(ServiceLaunchCheck {
+            folders: LaunchFolders::Account(_, selected),
+            ..
+        }) = &mut self.check
+        else {
+            return Err(changed_command_home());
+        };
+        if selected.is_some() {
+            return Err(changed_command_home());
+        }
+        *selected = Some(folder.selection());
+        Ok(())
+    }
+
+    /// Resolve only after selecting both the account and any guest-local database.
+    pub(crate) async fn executable(
+        &self,
+        dependencies: &CodexServiceDependencies,
+        guest: Option<&Arc<GuestHome>>,
+    ) -> Result<ResolvedProviderExecutable, DriverError> {
+        self.verify().await?;
+        if let Some(guest) = guest
+            && let Some(ServiceLaunchCheck {
+                folders: LaunchFolders::Account(folders, Some(database)),
+                ..
+            }) = &self.check
+        {
+            let credentials = guest
+                .mounted_path(&dependencies.data_folder, &folders.configuration_folder)
+                .map_err(|error| DriverError::Internal(Box::new(error)))?;
+            return dependencies
+                .guest_program(guest, credentials, Some(database.path().to_owned()))
+                .resolve(&self.target)
+                .await;
+        }
+        dependencies.program.resolve(&self.target).await
+    }
+
+    /// Refuse output from an account or temporary directory that changed during the read.
+    pub(crate) async fn verify(&self) -> Result<(), DriverError> {
+        if let Some(check) = &self.check {
+            check
+                .folders
+                .verify()
+                .await
+                .map_err(|error| DriverError::Internal(Box::new(error)))?;
+            if check.is_withdrawn() {
+                return Err(changed_command_home().into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A switching service only carries a login in memory. Resolve the requested payer's
+/// registered folders for the command. Other services keep their own original selection.
+pub(crate) async fn resolve_command_home(
+    service: &CodexService,
+    provider_account_id: Option<&ProviderAccountId>,
+) -> Result<CommandHome, CodexError> {
+    let dependencies = service.dependencies();
+    let mut home = CommandHome::for_payer(service, provider_account_id).await?;
+    if let Some(guest) = &dependencies.guest
+        && (matches!(home.target.kind, CodexHomeKind::Account(_))
+            || service.home().kind == CodexHomeKind::Switching)
+        && !service.uses_mounted_home()
+    {
+        let database = ReadFolder::create(
+            &dependencies.data_folder,
+            Some((guest, &dependencies.spawner)),
+            &[crate::DESCRIPTOR.id, "catalog"],
+        )
         .await
-        .and_then(|spawned| spawned)
+        .map_err(CodexError::Driver)?;
+        home.use_folder(&database)?;
+        home.database = Some(database);
+    }
+    Ok(home)
 }
 
-/// Asks `child` and everything it started to stop, waits up to `grace` for the child's exit, then
-/// kills what is left of its tree and reaps the child. Fails with the ask's, the wait's or the
-/// end's error; the tree is ended whatever the ask or the wait did.
-pub(crate) async fn stop_codex_child_tree(
-    child: &mut ChildTree,
-    grace: Duration,
-) -> io::Result<()> {
-    let asked = child.ask_tree_to_stop().await;
-    let waited = match asked {
-        Ok(()) => tokio::time::timeout(grace, child.wait_for_exit())
-            .await
-            .unwrap_or(Ok(())),
-        Err(error) => Err(error),
-    };
-    let ended = child.end_tree().await;
-    waited.and(ended)
+/// An earlier selection or sign-in prevents use of the account's home.
+pub(crate) fn changed_command_home() -> CodexError {
+    CodexError::Transport {
+        detail: "The selected Codex account or folder is no longer available.".to_owned(),
+        cause: None,
+    }
 }
 
-// A clean exit, or the code or signal that ended the command.
-fn read_command_exit(status: ExitStatus) -> Result<(), CodexCommandError> {
-    read_exit(read_child_exit(&status, None))
+// Retain the receipt even if folder verification or temporary cleanup outlasts the deadline.
+fn read_sign_out_exit(
+    status: sidekicks_platforms::ChildExit,
+    progress: &mut ProviderSignOutProgress,
+) -> Result<(), CodexCommandError> {
+    read_exit(status)?;
+    progress.confirmed();
+    Ok(())
 }
 
 fn read_exit(exit: sidekicks_platforms::ChildExit) -> Result<(), CodexCommandError> {

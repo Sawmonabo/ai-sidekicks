@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::CAN_LINK_A_SOCKET;
 use sidekicks_provider::driver::session_control::{DriverResumeResult, ProviderBuildChange};
 use sidekicks_provider::spawned_version::parse_cli_version_report;
@@ -33,11 +34,11 @@ use crate::run::turn_end_waiters::CodexTurnWait;
 use crate::service::home::CodexServiceKind;
 use crate::service::supervisor::refusals::start_failure;
 use crate::service::supervisor::{CODEX_UNLOAD_TIMEOUT, CodexService, CodexServiceId};
-use crate::session::calls::{call_codex_session, wait_for_codex_turns};
+use crate::session::calls::{CodexSessionReading, call_codex_session, wait_for_codex_turns};
 use crate::session::errors::CodexError;
 use crate::session::establishment::CodexInPlaceOutcome;
 use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
-use crate::session::slots::{CodexSessionClaim, let_go_codex_thread};
+use crate::session::slots::{CodexSessionClaim, let_go_registered_thread};
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 
 /// How a restart of a service runs.
@@ -98,7 +99,7 @@ pub(super) struct MoveToward<'recovery> {
 /// A session's slot as a move found it.
 enum ClaimedIdle<'slots> {
     /// Idle, held in its slot, on the conversation and the service named.
-    Idle(CodexSessionClaim<'slots>, String, Arc<CodexService>),
+    Idle(CodexSessionClaim<'slots>, Box<CodexSessionReading>),
     /// A turn is in flight; the slot is let go.
     Busy,
     /// The session closed or was established anew.
@@ -121,7 +122,9 @@ impl CodexServiceRecovery {
                     .as_ref()
                     .map(|guest| &guest.place)
                     != change.place.as_ref()
-                || service.attached_sessions().is_empty()
+                || service.kind() != CodexServiceKind::Terminal
+                    && service.attached_sessions().is_empty()
+                    && service.attached_agents().is_empty()
                 || !is_behind_build(&service, change.to_version.as_str())
             {
                 continue;
@@ -220,38 +223,26 @@ impl CodexServiceRecovery {
         service: &Arc<CodexService>,
         restart: CodexServiceRestart,
     ) -> Result<(), CodexError> {
+        use CodexServiceKind::{Account, Joined, Terminal, Transient};
+        use CodexServiceRestart::{Beside, InPlace};
+
         match (service.kind(), restart) {
             // The redial's recovery resumes its conversations as a reconnect does.
-            (CodexServiceKind::Joined, _) => service.restart_planned().await,
-            // Only one that serves is replaced; one down runs no turn to wait on.
-            (CodexServiceKind::Account, CodexServiceRestart::Beside(change))
-                if service.is_serving() =>
-            {
-                self.replace_service(service, change).await
-            }
-            (CodexServiceKind::Account, CodexServiceRestart::Beside(change)) => {
+            (Joined, _) => service.restart_planned().await,
+            // A transient service holds no conversation and ends with its last holder.
+            (Transient, _) => Ok(()),
+            (Account | Terminal, InPlace) => self.restart_in_place(service, None).await,
+            // Only a serving service is replaced. A stopped account has no turn to wait on,
+            // and a stopped terminal stays down until the person opens it again.
+            (Account, Beside(change)) if !service.is_serving() => {
                 self.restart_in_place(service, change.as_ref()).await
             }
-            // Only one that serves is replaced, as its own planned restart replaces only one up.
-            (CodexServiceKind::Terminal, CodexServiceRestart::Beside(change))
-                if service.is_serving() && CAN_LINK_A_SOCKET =>
-            {
-                self.replace_service(service, change).await
-            }
-            (CodexServiceKind::Terminal, CodexServiceRestart::Beside(change))
-                if service.is_serving() =>
-            {
+            (Terminal, Beside(_)) if !service.is_serving() => Ok(()),
+            (Terminal, Beside(change)) if !CAN_LINK_A_SOCKET => {
                 self.replace_terminal_service_once_free(service, change);
                 Ok(())
             }
-            // A terminal service down is left as it is; a transient service holds no conversation
-            // and ends with its last holder.
-            (CodexServiceKind::Terminal, CodexServiceRestart::Beside(_))
-            | (CodexServiceKind::Transient, _) => Ok(()),
-            (
-                CodexServiceKind::Account | CodexServiceKind::Terminal,
-                CodexServiceRestart::InPlace,
-            ) => self.restart_in_place(service, None).await,
+            (Account | Terminal, Beside(change)) => self.replace_service(service, change).await,
         }
     }
 
@@ -350,18 +341,18 @@ impl CodexServiceRecovery {
         // Sessions already held stay held while a busy one's turn ends, so none of them starts a
         // turn meanwhile; each round claims only the sessions not held yet.
         let mut held: Vec<(CodexSessionClaim<'_>, CodexSessionInboundSender)> = Vec::new();
-        loop {
+        let enrollment = loop {
             let mut busy = None;
-            for inbound in service.attached_sessions() {
-                let session_id = inbound.session_id();
+            let attached = service.attached_sessions();
+            for inbound in attached.iter().cloned() {
                 if held
                     .iter()
-                    .any(|(_claim, kept)| kept.session_id() == session_id)
+                    .any(|(_claim, kept)| kept.same_receiver(&inbound))
                 {
                     continue;
                 }
                 match self.claim_idle(&inbound).await {
-                    ClaimedIdle::Idle(claim, _, _) => held.push((claim, inbound)),
+                    ClaimedIdle::Idle(claim, _) => held.push((claim, inbound)),
                     ClaimedIdle::Busy => {
                         busy = Some(inbound);
                         break;
@@ -369,27 +360,55 @@ impl CodexServiceRecovery {
                     ClaimedIdle::Gone => {}
                 }
             }
-            let Some(busy) = busy else {
-                break;
+            if let Some(busy) = busy {
+                let _settled = wait_for_codex_turns(&busy, CodexTurnWait::Idle, None).await;
+                continue;
+            }
+            // A new enrollment could have completed during the idle checks.
+            // Let independent agents finish without blocking their own opens.
+            let enrollment = tokio::select! {
+                () = service.when_shut_down() => return Ok(()),
+                held = service.enrollment.write() => held,
             };
-            // A session that closed meanwhile is passed over on the next round.
-            let _settled = wait_for_codex_turns(&busy, CodexTurnWait::Idle, None).await;
-        }
+            if service
+                .attached_sessions()
+                .iter()
+                .any(|sender| !attached.iter().any(|prior| prior.same_receiver(sender)))
+            {
+                continue;
+            }
+            if service
+                .attached_agents()
+                .iter()
+                .all(|sender| sender.closed().now_or_never().is_some())
+            {
+                break enrollment;
+            }
+            drop(enrollment);
+            tokio::select! {
+                () = service.when_shut_down() => return Ok(()),
+                () = wait_for_agents(service, None) => {}
+            }
+        };
+        let cleanup = self.dependencies.release.forget_service(service.id());
         match service.kind() {
             // A terminal service's planned restart is handed back to recovery, which replaces it.
             CodexServiceKind::Terminal => {
+                drop(enrollment);
                 service.stop().await?;
+                cleanup.await;
                 service
                     .ensure_started(service.dependencies().startup_timeout)
                     .await?;
             }
             CodexServiceKind::Account | CodexServiceKind::Joined => {
                 service.restart_planned().await?;
+                cleanup.await;
+                drop(enrollment);
             }
             // A transient service is never restarted.
             CodexServiceKind::Transient => {}
         }
-        self.dependencies.release.forget_service(service.id()).await;
         for (claim, inbound) in held {
             let Some(outcome) = self
                 .resume_claimed(service, &inbound, never_left(), None, None)
@@ -414,23 +433,68 @@ impl CodexServiceRecovery {
         mut change: Option<ProviderBuildChange>,
     ) {
         loop {
+            // Independent agents have separate slots. Keep them on this
+            // service with the lead until their last run releases the queue.
+            tokio::select! {
+                () = from.when_shut_down(), if from.kind() != CodexServiceKind::Terminal => break,
+                () = inbound.closed() => break,
+                () = wait_for_agents(&from, Some(inbound.session_id())) => {}
+            }
             match self.claim_idle(inbound).await {
-                ClaimedIdle::Idle(claim, thread_id, on) => {
+                ClaimedIdle::Idle(claim, reading) => {
                     let to = self
                         .dependencies
                         .services
                         .home_service(&from.home().codex_home);
-                    let Some(to) =
-                        to.filter(|to| Arc::ptr_eq(&on, &from) && !Arc::ptr_eq(to, &from))
-                    else {
+                    let Some(to) = to.filter(|to| {
+                        Arc::ptr_eq(&reading.service, &from) && !Arc::ptr_eq(to, &from)
+                    }) else {
                         break;
                     };
-                    // A target retiring meanwhile left the home; the next round looks it up again.
+                    // Mark the destination before any wait on its login.
                     let Some(toward) = MoveToward::begin(self, &to) else {
                         continue;
                     };
+                    let _payers = if from.kind() == CodexServiceKind::Account {
+                        // Acquire before checking a held switch. If one is
+                        // waiting, let this queue consume its landed move first.
+                        let source = from.lease_turn();
+                        if let Some(mut held) = from.dependencies().switching.held_login() {
+                            drop(source);
+                            drop(toward);
+                            drop(claim);
+                            tokio::select! {
+                                () = inbound.closed() => break,
+                                _ = held.wait_for(|count| *count == 0) => continue,
+                            }
+                        }
+                        let account = &reading.provider_account_id;
+                        if !reading
+                            .connection
+                            .as_ref()
+                            .is_ok_and(|dial| from.serves_account_on(account, dial))
+                        {
+                            break;
+                        }
+                        // No source conversations leave until both accounts
+                        // are confirmed and held through resume and attachment.
+                        match to
+                            .dependencies()
+                            .switching
+                            .hold_for_transfer(&to, account)
+                            .await
+                        {
+                            Ok(target) => Some((source, target)),
+                            Err(error) => {
+                                report_restart_failed(&to, &error);
+                                break;
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let told = self.read_told_change(change.take(), &to);
-                    let resumed = match self.move_claimed(inbound, &from, &to, thread_id).await {
+                    let resumed = match self.move_claimed(inbound, &from, &to, *reading).await {
                         Some(outcome) => {
                             Some(self.settle_resumed(&to, inbound, claim, outcome).await)
                         }
@@ -438,15 +502,16 @@ impl CodexServiceRecovery {
                     };
                     drop(toward);
                     let Some(result) = resumed else {
+                        to.detach_session(inbound);
                         self.retire_if_replaced(&to);
                         break;
                     };
                     let is_resumed = matches!(result, DriverResumeResult::Resumed { .. });
                     // The service the record runs on keeps the session; the other lets it go.
                     if is_resumed {
-                        from.detach_session(&inbound.session_id());
+                        from.detach_session(inbound);
                     } else {
-                        to.detach_session(&inbound.session_id());
+                        to.detach_session(inbound);
                     }
                     self.report_moved(&to, inbound, result, told.as_ref()).await;
                     if !is_resumed {
@@ -516,6 +581,9 @@ impl CodexServiceRecovery {
         else {
             return ClaimedIdle::Gone;
         };
+        if !claim.live().is_some_and(|live| live.same_receiver(inbound)) {
+            return ClaimedIdle::Gone;
+        }
         let reading = call_codex_session(inbound, |reply| CodexSessionCall::ReadSession {
             thread_id: None,
             reply,
@@ -523,7 +591,7 @@ impl CodexServiceRecovery {
         .await;
         match reading {
             Ok(reading) if reading.is_turn_in_flight => ClaimedIdle::Busy,
-            Ok(reading) => ClaimedIdle::Idle(claim, reading.thread_id, reading.service),
+            Ok(reading) => ClaimedIdle::Idle(claim, Box::new(reading)),
             Err(_) => ClaimedIdle::Gone,
         }
     }
@@ -539,9 +607,10 @@ impl CodexServiceRecovery {
         inbound: &CodexSessionInboundSender,
         from: &Arc<CodexService>,
         to: &Arc<CodexService>,
-        thread_id: String,
+        reading: CodexSessionReading,
     ) -> Option<CodexInPlaceOutcome> {
-        let session_id = inbound.session_id();
+        let thread_id = reading.thread_id;
+        let target = to.connection().ok()?;
         let deadline = Instant::now() + CODEX_UNLOAD_TIMEOUT;
         // Taken before the release, so a helper an earlier move reopened on `from` is let go there
         // with the rest, and one it still waits for is waited for where it is loaded.
@@ -550,11 +619,22 @@ impl CodexServiceRecovery {
         })
         .await
         .ok()?;
+        if from.kind() == CodexServiceKind::Account
+            && (!from.serves_account_on(
+                &reading.provider_account_id,
+                reading.connection.as_deref().ok()?,
+            ) || !to.serves_account_on(&reading.provider_account_id, &target))
+        {
+            return None;
+        }
+        if !to.attach_session(inbound.clone()) {
+            return None;
+        }
         let released = self
             .dependencies
             .release
-            .release_session_threads(from, &session_id, |released| {
-                released != thread_id && from.belongs_to(released, None)
+            .release_session_threads(from, inbound, |released| {
+                released != thread_id && !from.is_side_question_thread(released)
             })
             .await;
         loaded_on.extend(
@@ -562,8 +642,7 @@ impl CodexServiceRecovery {
                 .into_iter()
                 .map(|released| (released, Arc::clone(from))),
         );
-        to.attach_session(inbound.clone());
-        let_go_codex_thread(from, &thread_id).await;
+        let_go_registered_thread(from, inbound, &thread_id).await;
         if !from.await_unloaded(&thread_id, deadline).await {
             // Another client, such as a terminal the person joined, still holds it on the old
             // service; the resume goes ahead and Codex decides.
@@ -630,11 +709,25 @@ impl CodexServiceRecovery {
         let services = Arc::clone(&self.dependencies.services);
         self.dependencies.tasks.spawn(async move {
             tokio::select! {
-                () = release.when_none_held_on(retiring.id()) => services.retire(&retiring).await,
+                () = async {
+                    wait_for_agents(&retiring, None).await;
+                    retiring.wait_for_no_model_requests().await;
+                    release.when_none_held_on(retiring.id()).await;
+                } => services.retire(&retiring).await,
                 // A restart can leave the service running without a connection to drain it.
                 () = retiring.when_shut_down() => {}
             }
         });
+    }
+}
+
+// The independent agent's last run closes this receiver. A helper or
+// recovery fork keeps the same receiver, even while its thread id changes.
+async fn wait_for_agents(service: &CodexService, session: Option<SessionId>) {
+    for sender in service.attached_agents() {
+        if session.is_none_or(|id| id == sender.session_id()) {
+            sender.closed().await;
+        }
     }
 }
 

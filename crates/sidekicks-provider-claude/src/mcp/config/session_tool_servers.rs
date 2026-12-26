@@ -1,12 +1,12 @@
 //! Claude Code reads switches from the project entry of its own home. Keep the account copy in
 //! sync without writing the person's config, and let the provider load its own project winners.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -17,27 +17,79 @@ use sidekicks_provider::driver::diagnostics::{
 use sidekicks_provider::driver::mcp_server::status::{
     FAILURE_TEXT_MAX_CODE_POINTS, McpServerStatusProducer, SessionSwitchOffs,
 };
-use sidekicks_provider::driver::mcp_server::write::McpServerWriteOutcome;
+use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::file::real_location::resolve_real_location;
 
-use super::edit::{ClaudeSwitchChange, edit_claude_project_switch_offs};
-use super::launch_probe::ClaudeLaunchProbe;
-use super::project_key::resolve_claude_config_project_key;
+use super::launch_probe::{ClaudeLaunchProbe, inherited_names};
+use super::publication::ConfigAccess;
+use super::trust::{ProjectChange, TRUST_MEMBER};
 use super::{
-    ClaudePersonConfigFiles, DISABLED_MCP_SERVERS_MEMBER, DISABLED_MCPJSON_SERVERS_KEY,
-    MCP_SERVERS_MEMBER, PROJECTS_MEMBER, read_json_value,
+    ClaudePersonConfigFiles, DISABLED_MCPJSON_SERVERS_KEY, MCP_SERVERS_MEMBER, PROJECTS_MEMBER,
 };
 use crate::DESCRIPTOR;
 use crate::mcp::precedence::claude_reported_server_name;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
+use crate::spawn::own_setup::ManagedProjectConfig;
 
 /// The config a session process's start reads beside what Claude Code reads itself: the person's
 /// own files and the account home's the process runs on.
-pub(crate) struct ClaudeSessionConfigHomes {
-    /// The person's own files.
-    pub(crate) person: ClaudePersonConfigFiles,
-    /// The files of the account home the process runs on, the person's own where it runs on none.
-    pub(crate) own: ClaudePersonConfigFiles,
+pub(crate) struct ClaudeSessionConfigHomes<'a> {
+    sources: &'a ClaudeSpawnSources,
+    guest: Option<&'a GuestHome>,
+    managed: Option<ManagedProjectConfig<'a>>,
+    person: ClaudePersonConfigFiles,
+    shared: Option<ClaudePersonConfigFiles>,
+}
+
+/// Just the declarations for this launch, never the person's sign-in or other projects.
+#[derive(Serialize, Deserialize)]
+pub(super) struct LaunchDeclarations {
+    /// The person's server declarations, which can include credentials.
+    pub(super) user: Option<Map<String, Value>>,
+    /// Server declarations specific to this project.
+    pub(super) local: Option<Map<String, Value>>,
+    /// Trust for the shared profile probe.
+    pub(super) trusted: Option<bool>,
+    /// Names that Claude Code must keep out of the launch.
+    pub(super) disabled_mcpjson: Vec<String>,
+    /// Names visible in parent project files when checking for a shared-name collision.
+    pub(super) inherited: BTreeSet<String>,
+}
+
+impl LaunchDeclarations {
+    /// Extract the current project's entries from the same checked read as its switches.
+    pub(super) async fn read(
+        mut config: Option<Value>,
+        key: &str,
+        working: Option<&Path>,
+    ) -> io::Result<Self> {
+        let inherited = match working {
+            Some(folder) => inherited_names(folder).await?,
+            None => BTreeSet::new(),
+        };
+        let disabled_mcpjson = read_names(config.as_ref(), key, DISABLED_MCPJSON_SERVERS_KEY)?;
+        let servers = |entry: &mut Value| {
+            entry
+                .get_mut(MCP_SERVERS_MEMBER)
+                .and_then(Value::as_object_mut)
+                .map(std::mem::take)
+        };
+        let project = config
+            .as_mut()
+            .and_then(|value| value.get_mut(PROJECTS_MEMBER))
+            .and_then(|projects| projects.get_mut(key));
+        let trusted = project
+            .as_ref()
+            .and_then(|entry| entry.get(TRUST_MEMBER))
+            .and_then(Value::as_bool);
+        Ok(Self {
+            local: project.and_then(servers),
+            user: config.as_mut().and_then(servers),
+            trusted,
+            disabled_mcpjson,
+            inherited,
+        })
+    }
 }
 
 /// The files and settings for this start. Server declarations can contain credentials.
@@ -71,36 +123,53 @@ impl ClaudeProjectToolServers {
 
 /// The person's config files, as the daemon's own environment names them, and the files of the
 /// account home a process started in `own_environment` reads.
-pub(crate) async fn list_claude_session_config_homes(
-    sources: &ClaudeSpawnSources,
+pub(crate) async fn list_claude_session_config_homes<'a>(
+    sources: &'a ClaudeSpawnSources,
     own_environment: &[(String, String)],
-    guest: Option<&sidekicks_provider::wsl::GuestHome>,
-) -> ClaudeSessionConfigHomes {
-    if let Some(guest) = guest {
-        return ClaudeSessionConfigHomes {
-            person: ClaudePersonConfigFiles::in_distribution(guest, &guest.environment).await,
-            own: ClaudePersonConfigFiles::in_distribution(guest, own_environment).await,
+    guest: Option<&'a GuestHome>,
+) -> io::Result<ClaudeSessionConfigHomes<'a>> {
+    let managed = sources.own_setup.project_config(own_environment, guest);
+    if let Some(account) = &managed {
+        account.apply(None, ProjectChange::Inspect).await?;
+    }
+    let person = ClaudePersonConfigFiles::for_process(sources, guest, None).await?;
+    // A checked personal file cannot be in a managed home. An unmanaged launch
+    // selects its own profile on the same disk before we compare their names.
+    let shared = if managed.is_some() {
+        None
+    } else {
+        let own =
+            ClaudePersonConfigFiles::for_process(sources, guest, Some(own_environment)).await?;
+        // A guest validates both declared names against the same login. Native
+        // profiles can also name the same file through distinct personal links.
+        let same = if guest.is_some() {
+            person.person_config.as_os_str() == own.person_config.as_os_str()
+        } else {
+            let (personal, own) = tokio::try_join!(
+                resolve_real_location(&person.person_config),
+                resolve_real_location(&own.person_config)
+            )?;
+            personal == own
         };
-    }
-    let home = &sources.home_folder;
-    ClaudeSessionConfigHomes {
-        person: ClaudePersonConfigFiles::resolve(&sources.base_environment.snapshot(), home).await,
-        own: ClaudePersonConfigFiles::resolve(own_environment, home).await,
-    }
+        same.then_some(own)
+    };
+    Ok(ClaudeSessionConfigHomes {
+        sources,
+        guest,
+        person,
+        shared,
+        managed,
+    })
 }
 
 /// Reads every switch before touching the account copy. A failed read leaves it intact and
 /// tells the launcher that it cannot safely load external servers.
 pub(crate) async fn read_claude_session_tool_servers(
-    homes: &ClaudeSessionConfigHomes,
-    working_folder: &Path,
+    homes: &ClaudeSessionConfigHomes<'_>,
     status_sink: Option<&McpServerStatusProducer>,
     managed: bool,
     probe: ClaudeLaunchProbe<'_>,
 ) -> io::Result<ClaudeSessionToolServers> {
-    let project_key = resolve_claude_config_project_key(&working_folder.to_string_lossy())
-        .await
-        .map_err(io::Error::other)?;
     let sink = status_sink.ok_or_else(|| io::Error::other("missing session server switches"))?;
     let mut off = sink
         .read_servers_off_for_runs()
@@ -108,22 +177,23 @@ pub(crate) async fn read_claude_session_tool_servers(
         .map_err(io::Error::other)?;
     let session = sink.read_switch_offs().await;
     let personal = &homes.person.person_config;
-    let own = &homes.own.person_config;
-    let (person_file, account_file) =
-        tokio::try_join!(resolve_real_location(personal), resolve_real_location(own))?;
-    let shares_config = person_file == account_file;
+    let access = ConfigAccess {
+        sources: homes.sources,
+        guest: homes.guest,
+        person: &homes.person,
+    };
+    let root = sink.project_root();
+    let check_project_files = homes.shared.is_some()
+        && off
+            .iter()
+            .any(|binding| matches!(binding, McpServerBindingRef::User { .. }))
+        && root.is_some();
+    let mut switches = access
+        .launch_switches(probe.working_directory, managed, check_project_files)
+        .await?;
     let mut read = ClaudeSessionToolServers::default();
-    // A managed launch accepts no config arguments. A shared home reads its own files.
-    let mut config =
-        if !shares_config && (!managed || matches!(session, SessionSwitchOffs::Project)) {
-            read_json_value(personal).await?
-        } else {
-            None
-        };
     let mut server_names = match session {
-        SessionSwitchOffs::Project => {
-            read_names(config.as_ref(), &project_key, DISABLED_MCP_SERVERS_MEMBER)?
-        }
+        SessionSwitchOffs::Project => switches.disabled.clone(),
         SessionSwitchOffs::Chat(names) => names
             .into_iter()
             .map(|name| name.as_str().to_owned())
@@ -132,16 +202,11 @@ pub(crate) async fn read_claude_session_tool_servers(
     };
     // Reports for this root can belong to another profile or worktree. A shared config
     // cannot withhold just the user declaration, so ask this launch's provider first.
-    let bindings = if shares_config && !managed {
+    let bindings = if let Some(shared) = &homes.shared
+        && !managed
+    {
         probe
-            .shared_bindings(
-                &homes.own,
-                working_folder,
-                &project_key,
-                sink.project_root(),
-                &off,
-                &server_names,
-            )
+            .shared_bindings(&access, shared, &switches, root, &off, &server_names)
             .await?
     } else {
         sink.resolved_server_bindings()
@@ -157,10 +222,10 @@ pub(crate) async fn read_claude_session_tool_servers(
                 .get(server_name)
                 .is_none_or(|current| current == binding)
     });
-    if !managed && let Some(config) = config.as_mut() {
-        read.disabled_mcpjson_server_names =
-            read_names(Some(config), &project_key, DISABLED_MCPJSON_SERVERS_KEY)?;
-        read.take_declarations(config, personal, &project_key, &bindings, &mut off);
+    if homes.shared.is_none()
+        && let Some(config) = switches.declarations.take()
+    {
+        read.take_declarations(*config, personal, &bindings, &mut off);
     }
     for binding in off {
         let name = claude_reported_server_name(&binding);
@@ -168,16 +233,14 @@ pub(crate) async fn read_claude_session_tool_servers(
             server_names.push(name);
         }
     }
-    if shares_config {
-        read.launch_exclusions = Some(server_names);
-    } else {
-        let outcome = edit_claude_project_switch_offs(
-            &account_file,
-            &project_key,
-            ClaudeSwitchChange::Mirror(&server_names),
-        )
-        .await;
-        if !matches!(outcome, McpServerWriteOutcome::Applied { .. }) {
+    if let Some(account) = &homes.managed {
+        let source = switches.into_source(probe.working_directory);
+        let change = ProjectChange::Switches {
+            source: source.clone(),
+            names: server_names.clone(),
+        };
+        if let Err(error) = account.apply(probe.account.as_ref(), change).await {
+            source.verify_fallback(&access).await?;
             emit_driver_diagnostic(&DriverDiagnosticRecord {
                 provider: DESCRIPTOR.provider_id(),
                 provider_account_id: probe.account,
@@ -185,13 +248,15 @@ pub(crate) async fn read_claude_session_tool_servers(
                 raw_wire_type: None,
                 disposition_reason: "the process keeps these servers out in its launch settings"
                     .to_owned(),
-                details: Map::from_iter([
-                    ("file".to_owned(), Value::from(own.to_string_lossy())),
-                    ("outcome".to_owned(), Value::from(format!("{outcome:?}"))),
-                ]),
+                details: Map::from_iter([(
+                    "outcome".to_owned(),
+                    Value::from(sanitize_failure_chain(&error, FAILURE_TEXT_MAX_CODE_POINTS)),
+                )]),
             });
             read.launch_exclusions = Some(server_names);
         }
+    } else {
+        read.launch_exclusions = Some(server_names);
     }
     Ok(read)
 }
@@ -199,25 +264,15 @@ pub(crate) async fn read_claude_session_tool_servers(
 impl ClaudeSessionToolServers {
     fn take_declarations(
         &mut self,
-        config: &mut Value,
+        config: LaunchDeclarations,
         personal: &Path,
-        project_key: &str,
         bindings: &HashMap<McpServerName, McpServerBindingRef>,
         off: &mut Vec<McpServerBindingRef>,
     ) {
-        let take_servers = |entry: &mut Value| {
-            entry
-                .get_mut(MCP_SERVERS_MEMBER)
-                .and_then(Value::as_object_mut)
-                .map(std::mem::take)
-        };
-        let local = config
-            .get_mut(PROJECTS_MEMBER)
-            .and_then(|projects| projects.get_mut(project_key))
-            .and_then(take_servers);
-        let mut servers = local.unwrap_or_default();
+        self.disabled_mcpjson_server_names = config.disabled_mcpjson;
+        let mut servers = config.local.unwrap_or_default();
         self.local_server_names = servers.keys().cloned().collect();
-        if let Some(mut user) = take_servers(config) {
+        if let Some(mut user) = config.user {
             // Command-line entries outrank .mcp.json. Never promote a user entry that
             // Claude Code reported as shadowed when it loaded this folder itself.
             let mut filtered = false;
@@ -255,16 +310,6 @@ impl ClaudeSessionToolServers {
             });
         }
     }
-}
-
-/// Reads only the project's switch list. Missing files switch nothing off. Other failures
-/// leave the caller without a safe list.
-pub(crate) async fn read_claude_project_switch_offs(
-    person_config: &Path,
-    project_key: &str,
-) -> io::Result<Vec<String>> {
-    let config = read_json_value(person_config).await?;
-    read_names(config.as_ref(), project_key, DISABLED_MCP_SERVERS_MEMBER)
 }
 
 /// A missing list means no switches. A malformed list must not erase a previous exclusion.

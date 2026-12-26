@@ -272,6 +272,7 @@ impl TestCodexSession {
         };
         let daemon_turn_bindings = Arc::new(TestDaemonTurnBindings::new(lead_agent_id));
         let run_start = Arc::new(CodexRunStart::new(CodexRunStartDependencies {
+            tasks: scripted.dependencies.tasks.clone(),
             readings: Some(Arc::clone(&ports.session_message_readings)),
             slots: Arc::clone(&slots),
             config_forks,
@@ -407,6 +408,7 @@ impl TestCodexSession {
             Arc::new(PortRegistration::new("provider accounts")),
         );
         CodexSessionEstablishment::new(CodexSessionEstablishmentDependencies {
+            slots: Arc::clone(&self.slots),
             agent: None,
             services,
             spawn_contexts,

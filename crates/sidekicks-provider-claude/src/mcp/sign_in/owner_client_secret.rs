@@ -485,7 +485,11 @@ mod tests {
             every_project_rows: Vec::new(),
             project_rows: Vec::new(),
         };
-        let mut sources = fixture.driver.sign_in_sources_for(None).await;
+        let mut sources = fixture
+            .driver
+            .sign_in_sources_for(None)
+            .await
+            .expect("the personal profile is readable");
         sources.administrator_settings_folder = administrator_settings.map(ToOwned::to_owned);
         let environment = fixture
             .driver

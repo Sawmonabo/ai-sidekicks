@@ -115,7 +115,7 @@ impl ClaudeDriver {
             ..
         } = launch;
         let server_name = binding.server_name();
-        let (person, plugin_home) = self.mcp_config_in(guest.as_deref()).await;
+        let (person, plugin_home) = self.mcp_config_in(guest.as_deref()).await?;
         let declared = ClaudeServerEntryReader::new(&person, &plugin_home)
             .read(&binding)
             .await

@@ -10,10 +10,10 @@
 //! while an account switch waits there for outstanding answers.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
@@ -26,6 +26,8 @@ use sidekicks_provider::port::session_message_reading_publisher::SessionMessageR
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::app_server_protocol::TURN_START_METHOD;
 use crate::attachments::{compose_codex_text_input, resolve_codex_turn_message};
@@ -54,6 +56,8 @@ pub(crate) const CODEX_TURN_START_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// What starting turns acts through.
 pub(crate) struct CodexRunStartDependencies {
+    /// Tracks settlement through shutdown when the caller leaves a start in flight.
+    pub(crate) tasks: TaskTracker,
     /// The sessions' slots, through which a start reaches a session's queue.
     pub(crate) slots: Arc<CodexSessionSlots>,
     /// Only the session lead takes delivery notes.
@@ -76,7 +80,33 @@ pub(crate) struct CodexRunStart {
     /// Each session's turn starts and the requests sent apart from them, one at a time.
     turn_sends: KeyedLock<SessionId>,
     /// The withdrawal of each run's turn start in flight; never held across an await.
-    withdrawals_by_run: Mutex<HashMap<RunId, Arc<AtomicBool>>>,
+    withdrawals_by_run: Mutex<HashMap<RunId, CancellationToken>>,
+}
+
+// Keep polling the same request and reply after cancellation. Only the writer knows
+// whether the request was already queued when its caller left.
+struct PendingStart<'a> {
+    tasks: &'a TaskTracker,
+    withdrawn: CancellationToken,
+    settlement: Option<BoxFuture<'static, Result<(), CodexError>>>,
+}
+
+impl Drop for PendingStart<'_> {
+    fn drop(&mut self) {
+        if let Some(settlement) = self.settlement.take() {
+            self.withdrawn.cancel();
+            self.tasks.spawn(async move {
+                if let Err(error) = settlement.await
+                    && !matches!(error, CodexError::TurnWithdrawn { .. })
+                {
+                    tracing::warn!(
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "could not finish a withdrawn Codex turn start"
+                    );
+                }
+            });
+        }
+    }
 }
 
 impl CodexRunStart {
@@ -89,17 +119,16 @@ impl CodexRunStart {
         }
     }
 
-    /// Withdraws `run_id`'s turn start in flight, for its run's interrupt: a turn not yet sent
-    /// goes unsent, one Codex is starting is interrupted once its answer names it, and the start
-    /// fails with `CodexError::TurnWithdrawn`. `false` when no start of the run is in flight.
+    /// Requests withdrawal of a start in flight, returning false when there is none.
+    /// A turn already accepted stays routed if Codex cannot confirm its interrupt.
     pub(crate) fn withdraw_turn_start(&self, run_id: RunId) -> bool {
-        match self.lock_withdrawals().get(&run_id) {
-            Some(withdrawn) => {
-                withdrawn.store(true, Ordering::Release);
-                true
-            }
-            None => false,
-        }
+        // A successful start removes its token under this lock before reporting success.
+        let starts = lock(&self.withdrawals_by_run);
+        let Some(withdrawn) = starts.get(&run_id) else {
+            return false;
+        };
+        withdrawn.cancel();
+        true
     }
 
     /// Starts one run's turn on the binding the daemon opened for it, with its opening message or
@@ -109,7 +138,10 @@ impl CodexRunStart {
     /// it had. Fails with `CodexError::SessionTurnInFlight` when a stopping turn outlived the
     /// deadline or a turn Codex started runs, with `CodexError::PortFailed` when the message's
     /// files cannot be read, and as the config fork and the request fail.
-    pub(crate) async fn start_run(&self, params: StartRunParams) -> Result<(), CodexError> {
+    pub(crate) async fn start_run(
+        self: &Arc<Self>,
+        params: StartRunParams,
+    ) -> Result<(), CodexError> {
         let (content, attachments, skills) = match &params.opening.item {
             RunOpeningItem::Message {
                 content,
@@ -141,26 +173,12 @@ impl CodexRunStart {
         let deadline = CodexTurnEndDeadline::new(CODEX_TURN_START_TIMEOUT);
         // Before the run's route is recorded: the end of its own interrupted turn forgets it.
         wait_out_stopped_turns(&inbound, &deadline).await?;
-        let run_routes = &self.dependencies.run_routes;
-        run_routes.bind_run_delivery(
-            run_id,
-            CodexRunBinding {
-                session_id,
-                binding_id: opening.binding_id.clone(),
-                agent_id: opening.agent_id,
-                step_bound: params.step_bound,
-            },
-        );
-        let output_speed_for_turn = params
-            .output_speed_for_turn
-            .map(|level| level.as_str().to_owned());
-        if let Some(level) = &output_speed_for_turn {
-            run_routes.keep_output_speed_for_turn(run_id, level.clone());
-        }
-        let output_schema = params.output_schema.map(serde_json::Value::Object);
-        if let Some(schema) = &output_schema {
-            run_routes.keep_output_schema(run_id, schema.clone());
-        }
+        let binding = CodexRunBinding {
+            session_id,
+            binding_id: opening.binding_id.clone(),
+            agent_id: opening.agent_id,
+            step_bound: params.step_bound,
+        };
         let turn = CodexTurnRequest {
             messages: vec![message],
             client_message_ids: vec![opening.message_id.to_string()],
@@ -168,27 +186,23 @@ impl CodexRunStart {
             larger_window: params.larger_window,
             effort: params.effort,
             output_speed: params.output_speed.map(|level| level.as_str().to_owned()),
-            output_speed_for_turn,
-            output_schema,
+            output_speed_for_turn: params
+                .output_speed_for_turn
+                .map(|level| level.as_str().to_owned()),
+            output_schema: params.output_schema.map(serde_json::Value::Object),
             level: params
                 .execution_posture
                 .as_ref()
                 .map(ExecutionPosture::permission_level),
         };
-        let started = self
-            .start_turn(
-                &inbound,
-                run_id,
-                opening.binding_id.clone(),
-                turn,
-                None,
-                &deadline,
-            )
-            .await;
-        if started.is_err() {
-            run_routes.forget_run(run_id);
-        }
-        started
+        let begin = CodexTurnBegin {
+            run_id,
+            binding_id: opening.binding_id.clone(),
+            turn: CodexTurnKind::Message(turn),
+            withdrawn: CancellationToken::new(),
+        };
+        self.withdrawable(inbound, begin, deadline, Some(binding))
+            .await
     }
 
     /// Starts one turn of `run_id` on the session `inbound` reaches and routes it to the run, on
@@ -198,81 +212,25 @@ impl CodexRunStart {
     /// interrupts it and releases the conversation before reporting that failure.
     /// Fails as [`Self::start_run`] does, with `session.message.tooLarge` when the input passes
     /// Codex's limit, and with `CodexError::TurnWithdrawn` once `withdrawn`, or the run's
-    /// interrupt through [`Self::withdraw_turn_start`], withdrew the start: nothing is sent before
-    /// the turn goes, and a turn Codex started meanwhile is interrupted.
+    /// interrupt through [`Self::withdraw_turn_start`], prevented or stopped the turn. A failed
+    /// interrupt leaves an accepted turn running with its route.
     pub(crate) async fn start_turn(
-        &self,
+        self: &Arc<Self>,
         inbound: &CodexSessionInboundSender,
         run_id: RunId,
         binding_id: RuntimeBindingId,
         turn: CodexTurnRequest,
-        withdrawn: Option<Arc<AtomicBool>>,
+        withdrawn: Option<CancellationToken>,
         deadline: &CodexTurnEndDeadline,
     ) -> Result<(), CodexError> {
-        let withdrawn = withdrawn.unwrap_or_default();
-        self.withdrawable(inbound, run_id, Arc::clone(&withdrawn), async {
-            let hold = self.turn_sends.acquire(inbound.session_id()).await;
-            let begin = CodexTurnBegin {
-                run_id,
-                turn: CodexTurnKind::Message(turn),
-                binding_id,
-                withdrawn: Some(Arc::clone(&withdrawn)),
-            };
-            let session_id = inbound.session_id();
-            let readings = self
-                .dependencies
-                .readings
-                .as_ref()
-                .and_then(|port| port.port());
-            let notes = match readings.filter(|port| port.has_notes(session_id)) {
-                Some(port) => port
-                    .take_notes(session_id)
-                    .await
-                    .map_err(CodexError::Driver)?,
-                None => None,
-            };
-            let mut send = self.begin_turn(&hold, inbound, begin, deadline).await?;
-            let params = send
-                .params
-                .as_mut()
-                .expect("a run's own turn carries its params");
-            // The turn's saved opening is the original message, so a retry cannot repeat a note.
-            let receipt = notes.map(|notes| {
-                params.input.insert(0, compose_codex_text_input(notes.text));
-                notes.acknowledge
-            });
-            let replied = send
-                .connection
-                .request_turn_start(
-                    TURN_START_METHOD,
-                    params,
-                    deadline.remaining(),
-                    run_id,
-                    &withdrawn,
-                )
-                .await;
-            let outcome = CodexTurnStartOutcome::of_request(replied, TURN_START_METHOD);
-            let sent = !matches!(outcome, CodexTurnStartOutcome::NotStarted(_));
-            let settled = self
-                .settle_turn(inbound, run_id, send.accepted, outcome)
-                .await;
-            // Retain notes for a retry only if no turn could have started.
-            if sent
-                && let Some(receipt) = receipt
-                && let Err(error) = receipt.await
-            {
-                tracing::error!(
-                    error = &error as &(dyn std::error::Error + 'static),
-                    %session_id,
-                    "could not record the delivery notes sent to Codex"
-                );
-            }
-            settled.map_err(|error| {
-                message_too_large_refusal(&error)
-                    .map_or(error, |refusal| CodexError::Driver(refusal.into()))
-            })
-        })
-        .await
+        let begin = CodexTurnBegin {
+            run_id,
+            turn: CodexTurnKind::Message(turn),
+            binding_id,
+            withdrawn: withdrawn.unwrap_or_default(),
+        };
+        self.withdrawable(inbound.clone(), begin, deadline.clone(), None)
+            .await
     }
 
     /// Runs `send` while no turn of `session_id` is being sent or awaits Codex's answer, holding
@@ -306,35 +264,179 @@ impl CodexRunStart {
         }
     }
 
-    // Runs `run_id`'s turn start `start` where its run's interrupt can withdraw it through
-    // `withdrawn`: once the start routed the turn Codex named, a withdrawal that came meanwhile
-    // interrupts that turn and fails the start with `CodexError::TurnWithdrawn`, or with the
-    // interrupt's failure when the turn runs on.
+    // Poll inline until the start settles or its caller leaves. The same future owns the
+    // session's send lock through any late answer and interrupt.
     async fn withdrawable(
+        self: &Arc<Self>,
+        inbound: CodexSessionInboundSender,
+        begin: CodexTurnBegin,
+        deadline: CodexTurnEndDeadline,
+        opening: Option<CodexRunBinding>,
+    ) -> Result<(), CodexError> {
+        let run_id = begin.run_id;
+        let withdrawn = begin.withdrawn.clone();
+        let is_opening = opening.is_some();
+        // Publish the route with this start so a previous failure cannot retire its replacement.
+        let previous = {
+            let mut starts = lock(&self.withdrawals_by_run);
+            if let Some(binding) = opening {
+                let routes = &self.dependencies.run_routes;
+                routes.bind_run_delivery(run_id, binding);
+                if let CodexTurnKind::Message(turn) = &begin.turn {
+                    if let Some(level) = &turn.output_speed_for_turn {
+                        routes.keep_output_speed_for_turn(run_id, level.clone());
+                    }
+                    if let Some(schema) = &turn.output_schema {
+                        routes.keep_output_schema(run_id, schema.clone());
+                    }
+                }
+            }
+            starts.insert(run_id, withdrawn.clone())
+        };
+        if let Some(previous) = previous {
+            previous.cancel();
+        }
+        let owner = Arc::clone(self);
+        let mut pending = PendingStart {
+            tasks: &self.dependencies.tasks,
+            withdrawn,
+            settlement: Some(Box::pin(async move {
+                owner
+                    .start_held(&inbound, begin, &deadline, is_opening)
+                    .await
+            })),
+        };
+        let result = pending
+            .settlement
+            .as_mut()
+            .expect("the start is pending")
+            .await;
+        pending.settlement = None;
+        result
+    }
+
+    async fn start_held(
         &self,
         inbound: &CodexSessionInboundSender,
-        run_id: RunId,
-        withdrawn: Arc<AtomicBool>,
-        start: impl Future<Output = Result<(), CodexError>>,
+        begin: CodexTurnBegin,
+        deadline: &CodexTurnEndDeadline,
+        is_opening: bool,
     ) -> Result<(), CodexError> {
-        self.lock_withdrawals()
-            .insert(run_id, Arc::clone(&withdrawn));
-        let started = start.await;
+        let run_id = begin.run_id;
+        let withdrawn = begin.withdrawn.clone();
+        let start = async {
+            let hold = self.wait_to_send(inbound, run_id, &withdrawn).await?;
+            self.send_turn(&hold, inbound, begin, deadline).await?;
+            Ok::<_, CodexError>(hold)
+        };
+        let _hold = match start.await {
+            Ok(hold) => hold,
+            Err(error) => {
+                self.release_start(run_id, &withdrawn, is_opening);
+                return Err(error);
+            }
+        };
         {
-            let mut withdrawals = self.lock_withdrawals();
-            if withdrawals
-                .get(&run_id)
-                .is_some_and(|kept| Arc::ptr_eq(kept, &withdrawn))
-            {
-                withdrawals.remove(&run_id);
+            let mut starts = lock(&self.withdrawals_by_run);
+            if starts.get(&run_id) == Some(&withdrawn) && !withdrawn.is_cancelled() {
+                starts.remove(&run_id);
+                return Ok(());
             }
         }
-        if started.is_err() || !withdrawn.load(Ordering::Acquire) {
-            return started;
+        // Once Codex accepted the turn, its final frame owns the binding even if the
+        // interrupt fails or the turn ends before the interrupt's answer.
+        let interrupted = interrupt_codex_run(inbound, run_id).await;
+        self.release_start(run_id, &withdrawn, false);
+        match interrupted {
+            Ok(_) => Err(CodexError::TurnWithdrawn { run_id }),
+            Err(error) => {
+                CodexTransportDiagnostic::ProviderTurnInterruptFailed {
+                    session_id: inbound.session_id(),
+                    error: Box::new(error),
+                }
+                .report();
+                Ok(())
+            }
         }
-        // Its steers, if any reached the fresh turn, go back with the run's end.
-        interrupt_codex_run(inbound, run_id).await?;
-        Err(CodexError::TurnWithdrawn { run_id })
+    }
+
+    fn release_start(&self, run_id: RunId, withdrawn: &CancellationToken, forget_opening: bool) {
+        let mut starts = lock(&self.withdrawals_by_run);
+        if starts.get(&run_id) == Some(withdrawn) {
+            starts.remove(&run_id);
+            if forget_opening {
+                self.dependencies.run_routes.forget_run(run_id);
+            }
+        }
+    }
+
+    async fn send_turn(
+        &self,
+        hold: &KeyHold<'_, SessionId>,
+        inbound: &CodexSessionInboundSender,
+        begin: CodexTurnBegin,
+        deadline: &CodexTurnEndDeadline,
+    ) -> Result<(), CodexError> {
+        if let CodexTurnKind::Review { target, .. } = begin.turn {
+            return self
+                .send_review_turn(hold, inbound, begin, target, deadline)
+                .await;
+        }
+        let run_id = begin.run_id;
+        let withdrawn = begin.withdrawn.clone();
+        let session_id = inbound.session_id();
+        let readings = self
+            .dependencies
+            .readings
+            .as_ref()
+            .and_then(|port| port.port());
+        let notes = match readings.filter(|port| port.has_notes(session_id)) {
+            Some(port) => port
+                .take_notes(session_id)
+                .await
+                .map_err(CodexError::Driver)?,
+            None => None,
+        };
+        let mut send = self.begin_turn(hold, inbound, begin, deadline).await?;
+        let params = send
+            .params
+            .as_mut()
+            .expect("a run's own turn carries its params");
+        // The turn's saved opening is the original message, so a retry cannot repeat a note.
+        let receipt = notes.map(|notes| {
+            params.input.insert(0, compose_codex_text_input(notes.text));
+            notes.acknowledge
+        });
+        let replied = send
+            .connection
+            .request_turn_start(
+                TURN_START_METHOD,
+                params,
+                deadline.remaining(),
+                run_id,
+                &withdrawn,
+            )
+            .await;
+        let outcome = CodexTurnStartOutcome::of_request(replied, TURN_START_METHOD);
+        let sent = !matches!(outcome, CodexTurnStartOutcome::NotStarted(_));
+        let settled = self
+            .settle_turn(inbound, run_id, send.accepted, outcome)
+            .await;
+        // Retain notes for a retry only if no turn could have started.
+        if sent
+            && let Some(receipt) = receipt
+            && let Err(error) = receipt.await
+        {
+            tracing::error!(
+                error = &error as &(dyn std::error::Error + 'static),
+                %session_id,
+                "could not record the delivery notes sent to Codex"
+            );
+        }
+        settled.map_err(|error| {
+            message_too_large_refusal(&error)
+                .map_or(error, |refusal| CodexError::Driver(refusal.into()))
+        })
     }
 
     // Takes the turn's start on the session's task once nothing holds it back: a turn the daemon
@@ -361,9 +463,19 @@ impl CodexRunStart {
                     wait_out_stopped_turns(inbound, deadline).await?;
                 }
                 CodexTurnBeginAnswer::WaitForAccountSwitch(mut is_held) => {
-                    // The sender lives as long as the switching account, so the wait ends only
-                    // once no switch is held.
-                    drop(is_held.wait_for(|is_held| !*is_held).await);
+                    tokio::select! {
+                        biased;
+                        () = begin.withdrawn.cancelled() => {
+                            return Err(CodexError::TurnWithdrawn { run_id: begin.run_id });
+                        }
+                        () = inbound.closed() => {
+                            return Err(CodexError::SessionClosed {
+                                session_id: inbound.session_id(),
+                            });
+                        }
+                        // Re-resolve the service on release or retirement.
+                        _ = is_held.wait_for(|count| *count == 0) => {}
+                    }
                 }
                 CodexTurnBeginAnswer::ForkOwed => self.fork_before_turn(inbound, deadline).await?,
                 CodexTurnBeginAnswer::Refused(error) => return Err(error),
@@ -416,8 +528,21 @@ impl CodexRunStart {
             })
     }
 
-    fn lock_withdrawals(&self) -> MutexGuard<'_, HashMap<RunId, Arc<AtomicBool>>> {
-        lock(&self.withdrawals_by_run)
+    // A preceding start may itself be parked on a login. Later starts can
+    // leave the queue independently without disturbing that request.
+    async fn wait_to_send(
+        &self,
+        inbound: &CodexSessionInboundSender,
+        run_id: RunId,
+        withdrawn: &CancellationToken,
+    ) -> Result<KeyHold<'_, SessionId>, CodexError> {
+        let session_id = inbound.session_id();
+        tokio::select! {
+            biased;
+            () = withdrawn.cancelled() => Err(CodexError::TurnWithdrawn { run_id }),
+            () = inbound.closed() => Err(CodexError::SessionClosed { session_id }),
+            hold = self.turn_sends.acquire(session_id) => Ok(hold),
+        }
     }
 }
 

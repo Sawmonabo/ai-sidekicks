@@ -9,6 +9,8 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
 
 use super::adoption::answer_codex_resumed_turns;
+use super::adoption::registration::{Opening, Reservation};
+use super::mcp_read::CodexCall;
 use super::resumed_thread::{
     CodexResumedThread, ContinuationSettings, prepare_adoption, read_resumed_thread,
 };
@@ -20,14 +22,16 @@ use crate::notification_routing::CodexRoutedFrames;
 use crate::service::supervisor::CodexService;
 use crate::session::calls::CodexSessionTask;
 use crate::session::errors::CodexError;
-use crate::session::slots::let_go_codex_thread;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::settings::CodexThreadSettings;
 use crate::thread::settings::tool_servers::CodexDaemonToolServers;
+use crate::transport::connection::CodexAppServerConnection;
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 
 // Staged across retries. Installation follows the last check that can fail.
 struct PreparedResume {
+    reservation: Reservation,
+    connection: Arc<CodexAppServerConnection>,
     resumed: CodexResumedThread,
     settings: CodexThreadSettings,
     tool_servers: Option<CodexDaemonToolServers>,
@@ -54,13 +58,18 @@ impl CodexSessionEstablishment {
     where
         WriterLeft: Future<Output = bool>,
     {
-        // Stage both once for all writer retries. Frames wait on the session's task until adoption.
+        // Keep the attempted dial even if preparation or adoption fails after a redial.
+        let mut attempted = None;
         let resumed = async {
+            let connection = service.connection()?;
+            attempted = Some(Arc::clone(&connection));
+            let call = CodexCall::new(&service, &task.record.provider_account_id, &connection)?;
             let mut settings = task
                 .record
                 .fresh_thread_settings(&self.dependencies.services)
                 .await?;
             settings.skill_pack = service.load_skill_pack(task.record.session_id).await?;
+            call.check()?;
             let tool_servers = self
                 .open_tool_servers(
                     &service,
@@ -84,12 +93,20 @@ impl CodexSessionEstablishment {
             .await?;
             loop {
                 match self
-                    .resume_thread(task.record, &settings, &service, tool_servers.as_ref())
+                    .resume_thread(
+                        task.record,
+                        &settings,
+                        &service,
+                        &connection,
+                        tool_servers.as_ref(),
+                    )
                     .await
                 {
                     Err(error) if error.is_active_writer_refusal() && writer_left().await => {}
-                    Ok(resumed) => {
+                    Ok((resumed, reservation)) => {
                         break Ok(PreparedResume {
+                            reservation,
+                            connection,
                             resumed,
                             settings,
                             tool_servers,
@@ -118,14 +135,26 @@ impl CodexSessionEstablishment {
         {
             Ok(resumed) => resumed,
             Err(error) => {
-                let is_service_lost = service.connection().is_err() || error.is_connection_closed();
-                let result = compose_failed_resume(Some(&service), &error).await;
+                let still_connected = || {
+                    attempted.as_ref().is_some_and(|dial| {
+                        !dial.is_closed()
+                            && service
+                                .connection()
+                                .is_ok_and(|live| Arc::ptr_eq(&live, dial))
+                    })
+                };
+                let result =
+                    compose_failed_resume(still_connected().then_some(service.as_ref()), &error)
+                        .await;
+                // A refusal can require an account read, during which the dial can change again.
+                let is_service_lost = error.is_connection_closed() || !still_connected();
                 CodexTransportDiagnostic::ConversationResumeFailed {
                     thread_id: task.record.thread_id.clone(),
                     error: Box::new(error),
                 }
                 .report();
                 CodexInPlaceResume {
+                    connection: None,
                     outcome: CodexInPlaceOutcome {
                         result,
                         is_service_lost,
@@ -149,6 +178,8 @@ impl CodexSessionEstablishment {
         prepared: Result<PreparedResume, CodexError>,
     ) -> Result<CodexInPlaceResume, CodexError> {
         let PreparedResume {
+            mut reservation,
+            connection,
             mut resumed,
             settings,
             tool_servers,
@@ -158,26 +189,34 @@ impl CodexSessionEstablishment {
             &resumed.listed_turns,
             group_turns_by_run(&task.record.active_turns),
         );
-        let continuation = (resumed.was_held && should_continue).then_some(ContinuationSettings {
-            settings: &settings,
-            services: &self.dependencies.services,
-            tool_servers: tool_servers.as_ref(),
-        });
-        let adopted = prepare_adoption(
-            task.record,
-            &service,
-            &resumed,
-            &binding_id,
-            runs,
-            continuation,
-        )
+        let adopted = async {
+            let record = &*task.record;
+            let call = CodexCall::new(&service, &record.provider_account_id, &connection)?;
+            let needs_fork = resumed.needs_fork(
+                resumed.was_held && should_continue,
+                record.is_config_fork_owed,
+            );
+            let continuation = needs_fork.then_some(ContinuationSettings {
+                reservation: &mut reservation,
+                settings: &settings,
+                services: &self.dependencies.services,
+            });
+            prepare_adoption(
+                record,
+                tool_servers.as_ref(),
+                call,
+                &resumed,
+                &binding_id,
+                runs,
+                continuation,
+            )
+            .await
+        }
         .await;
         let (result, fork) = match adopted {
             Ok(adopted) => adopted,
             Err(error) => {
-                if !resumed.was_held {
-                    let_go_codex_thread(&service, &task.record.thread_id).await;
-                }
+                reservation.rollback().await;
                 if let Some(tool_servers) = tool_servers {
                     tool_servers.rollback();
                 }
@@ -194,9 +233,13 @@ impl CodexSessionEstablishment {
         record.has_daemon_hook_rows = resumed.has_daemon_hook_rows;
         record.service = service;
         record.daemon_tool_servers = tool_servers;
-        let retired = record.binding_id.replace(binding_id);
-        record.end_mcp_server_status_leg();
-        record.on_mcp_server_status = function_legs.on_mcp_server_status;
+        let retired = if record.binding_id.as_ref() == Some(&binding_id) {
+            None
+        } else {
+            record.end_mcp_server_status_leg();
+            record.on_mcp_server_status = function_legs.on_mcp_server_status;
+            record.binding_id.replace(binding_id)
+        };
         if let Some(proxy) = record.mcp_proxy() {
             proxy.set_status(record.on_mcp_server_status.clone());
             proxy.report_bindings();
@@ -222,7 +265,7 @@ impl CodexSessionEstablishment {
             .discard_listing(record.session_id);
         let delivery = &self.dependencies.delivery;
         let routed = if let Some(fork) = fork {
-            let previous = fork.install(record).await;
+            let previous = fork.install(record, &connection).await;
             let thread_id = record.thread_id.clone();
             task.routing
                 .move_session_thread(delivery, record, thread_id, &previous)
@@ -233,7 +276,9 @@ impl CodexSessionEstablishment {
                 .rebind_session_thread(delivery, record, thread_id)
                 .await
         };
+        reservation.commit();
         Ok(CodexInPlaceResume {
+            connection: Some(connection),
             outcome: CodexInPlaceOutcome {
                 result,
                 is_service_lost: false,
@@ -252,13 +297,14 @@ impl CodexSessionEstablishment {
         &self,
         record: &CodexSessionRecord,
         settings: &CodexThreadSettings,
-        service: &CodexService,
+        service: &Arc<CodexService>,
+        connection: &Arc<CodexAppServerConnection>,
         tool_servers: Option<&CodexDaemonToolServers>,
-    ) -> Result<CodexResumedThread, CodexError> {
-        let connection = service.connection()?;
+    ) -> Result<(CodexResumedThread, Reservation), CodexError> {
+        let call = CodexCall::new(service, &record.provider_account_id, connection)?;
         add_codex_session_environment(
             service,
-            &connection,
+            connection,
             SessionEnvironment::conversation(
                 record.session_id,
                 record.thread_settings.agent.as_deref(),
@@ -266,32 +312,47 @@ impl CodexSessionEstablishment {
         )
         .await?;
         let _claim = service.begin_thread_claim();
-        let was_held = service
-            .threads_of(&record.session_id)
-            .contains(&record.thread_id);
+        let payer = call.hold()?;
+        let reservation = Reservation::new(
+            record,
+            connection,
+            &self.dependencies.hook_tools,
+            Opening::Reopen(service),
+        )?;
+        let was_held = reservation.was_held();
+        let adoption = service.begin_request_adoption(std::slice::from_ref(&record.thread_id));
+        drop(payer);
         let kind = if was_held {
             super::ResumeKind::Held
         } else {
             super::ResumeKind::Cold
         };
-        let accepted = Self::request_resume_with_settings(
+        let accepted = match Self::request_resume_with_settings(
             &self.dependencies.services,
             record,
             settings,
             service,
-            &connection,
+            connection,
             tool_servers,
             kind,
         )
-        .await?;
-        // Registered before the history read, so the thread's frames reach the session from now.
-        service.register_thread(record.thread_id.clone(), record.session_id);
-        match read_resumed_thread(record, &connection, accepted, was_held).await {
-            Ok(resumed) => Ok(resumed),
+        .await
+        {
+            Ok(accepted) => accepted,
             Err(error) => {
-                if !was_held {
-                    let_go_codex_thread(service, &record.thread_id).await;
+                reservation.refused();
+                return Err(error);
+            }
+        };
+        match read_resumed_thread(record, connection, accepted, was_held).await {
+            Ok(resumed) => {
+                for listed in &resumed.listed_turns {
+                    adoption.reconcile(&record.thread_id, listed);
                 }
+                Ok((resumed, reservation))
+            }
+            Err(error) => {
+                reservation.rollback().await;
                 Err(error)
             }
         }

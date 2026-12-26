@@ -30,15 +30,15 @@ impl ServiceRunner {
             let reconnect = async {
                 tokio::time::sleep(reconnect_wait(attempt, draw_jitter_sample())).await;
                 let target = match listener {
-                    Some(listener) => CodexDial::Rejoin(listener),
+                    Some(Some(listener)) => CodexDial::Rejoin(listener),
                     None if dialing.kind() == CodexServiceKind::Joined
                         && matches!(dialing.home().kind, CodexHomeKind::PersonalFolder) =>
                     {
                         CodexDial::Personal
                     }
-                    None => return failed_dial(dial, true),
+                    Some(None) | None => return failed_dial(dial, true),
                 };
-                // The socket of the service's own process, which the home's link may no longer name.
+                // The home's link may no longer name the running process's socket.
                 let socket = dialing
                     .physical_socket()
                     .unwrap_or_else(|| dialing.socket_path().to_owned());

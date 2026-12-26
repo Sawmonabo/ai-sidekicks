@@ -25,10 +25,9 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
 use sidekicks_platforms::{PinnedProcess, Spawner, pin_child_process, wrap_child_command};
-use sidekicks_provider::wsl::{self, GuestLaunch};
+use sidekicks_provider::wsl;
 use sidekicks_std::mutex_lock::lock;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::process::Command;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
@@ -48,6 +47,7 @@ use crate::exec_relay::methods::{
     RelayIdKind,
 };
 use crate::exec_relay::session_environments::SessionEnvironment;
+use crate::service::process::CodexProcessLaunch;
 use crate::session::errors::CodexError;
 
 mod connection_ids;
@@ -172,20 +172,24 @@ pub(super) struct CodexExecutor {
 }
 
 impl CodexExecutor {
-    /// Starts `command`, the executor on standard input and output, as the daemon's child on
+    /// Starts `launch`, the executor on standard input and output, as the daemon's child on
     /// `spawner`, and initializes it. Fails with `CodexError::Transport` when it cannot be started
     /// or does not answer its `initialize`.
     pub(super) async fn start(
         spawner: &Spawner,
-        mut command: Command,
+        launch: CodexProcessLaunch,
     ) -> Result<Arc<Self>, CodexError> {
+        let (mut command, check) = launch.into_command();
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let daemon_pid = std::process::id();
         let mut child = spawner
-            .run(move || wrap_child_command(command, daemon_pid).spawn())
+            .run(move || {
+                check()?;
+                wrap_child_command(command, daemon_pid).spawn()
+            })
             .await
             .and_then(|spawned| spawned)
             .map_err(|error| CodexError::Transport {
@@ -223,9 +227,10 @@ impl CodexExecutor {
     pub(super) async fn start_guest(
         spawner: &Spawner,
         guest: &wsl::GuestHome,
-        command: wsl::GuestCommand,
+        command: CodexProcessLaunch,
     ) -> Result<Arc<Self>, CodexError> {
-        let child = wsl::launch(spawner, GuestLaunch::Provider(guest), command, None)
+        let child = command
+            .launch_guest(spawner, guest, None)
             .await
             .map_err(|error| CodexError::Transport {
                 detail: "The Codex executor could not be started.".to_owned(),

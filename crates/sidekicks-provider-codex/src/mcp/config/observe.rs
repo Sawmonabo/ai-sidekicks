@@ -7,17 +7,18 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
+use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::mcp_server::write::{
-    McpServerEntry, McpServerObserved, McpServerObservedEntry,
+    ENTRY_SWITCH_MEMBER, McpServerEntry, McpServerObserved, McpServerObservedEntry,
 };
-use sidekicks_std::file::real_location::resolve_real_location;
 
+use super::distribution::{ProjectObservation, ProjectRequest};
 use crate::config_read::{
-    CODEX_CONFIG_FILE_NAME, CodexConfigFileError, CodexConfigLayer, CodexConfigLayerSource,
-    read_codex_config,
+    CODEX_CONFIG_FILE_NAME, CodexConfigLayer, CodexConfigLayerSource, read_codex_config,
 };
-use crate::mcp::config::server_entry::{has_transport, read_switch};
+use crate::mcp::config::server_entry::{COMMAND_MEMBER, URL_MEMBER, has_transport, read_switch};
 use crate::rules::CODEX_PROJECT_SETTINGS_FOLDER;
+use crate::service::supervisor::CodexServiceDependencies;
 use crate::session::errors::CodexError;
 use crate::thread::settings::MCP_SERVERS_KEY;
 use crate::transport::connection::CodexAppServerConnection;
@@ -40,37 +41,50 @@ pub(crate) async fn read_codex_config_layers(
     Ok(read.layers.unwrap_or_default())
 }
 
-/// What Codex's config holds for `binding`, read at `cwd`, the binding's folder. Fails as the read
-/// fails and as [`observe_in_codex_layers`] does.
-pub(crate) async fn observe_codex_mcp_server(
+/// Observe a mutation in its original scope, including on recovery. A project
+/// layer must agree with the file read on the service's disk.
+pub(super) async fn observe_codex_mcp_server(
     connection: &CodexAppServerConnection,
     binding: &McpServerBindingRef,
     cwd: &Path,
+    services: Option<&CodexServiceDependencies>,
 ) -> Result<McpServerObserved, CodexError> {
     let layers = read_codex_config_layers(connection, cwd).await?;
-    observe_in_codex_layers(&layers, binding).await
+    observe_layers(&layers, binding, services, true).await
 }
 
-/// What `layers`, Codex's config layers read at `binding`'s folder, hold for `binding`: a `user`
-/// binding from the user layer, a `project` one from the layer of its root's `.codex`
-/// folder, matched through any link, and any other binding as absent, since no layer Codex writes
-/// holds it. Fails with `CodexError::Transport` where `layers` hold no user layer, and with
-/// `CodexError::ConfigUnreadable` where a project's folder cannot be resolved.
+/// The transport declared at a binding's scope. For session construction,
+/// overrides alone never supply a transport. Resolve project aliases on their own disk.
 pub(crate) async fn observe_in_codex_layers(
     layers: &[CodexConfigLayer],
     binding: &McpServerBindingRef,
+    services: &CodexServiceDependencies,
 ) -> Result<McpServerObserved, CodexError> {
-    let user_layer = layers
+    observe_layers(layers, binding, Some(services), false).await
+}
+
+async fn observe_layers(
+    layers: &[CodexConfigLayer],
+    binding: &McpServerBindingRef,
+    services: Option<&CodexServiceDependencies>,
+    mutation: bool,
+) -> Result<McpServerObserved, CodexError> {
+    let disk = if matches!(binding, McpServerBindingRef::Project { .. }) {
+        Some(ProjectRequest::observe(services.ok_or_else(invalid_layer)?, binding).await?)
+    } else {
+        None
+    };
+    let mut user_layers = layers
         .iter()
-        .find(|layer| layer.name.kind == CodexConfigLayerSource::USER_KIND)
-        .ok_or_else(|| CodexError::Transport {
-            detail: "Codex's \"config/read\" reply lists no user layer.".to_owned(),
-            cause: None,
-        })?;
+        .filter(|layer| layer.name.kind == CodexConfigLayerSource::USER_KIND);
+    let user_layer = user_layers.next().ok_or_else(invalid_layer)?;
+    if user_layers.next().is_some() || user_layer.version.is_empty() {
+        return Err(invalid_layer());
+    }
     let server_name = binding.server_name().as_str();
     let (entry, config_files) = match binding {
         McpServerBindingRef::User { .. } => (
-            read_entry(&user_layer.config, server_name),
+            read_entry(&user_layer.config, server_name, None, mutation)?,
             non_project_files(layers),
         ),
         McpServerBindingRef::Project {
@@ -79,11 +93,30 @@ pub(crate) async fn observe_in_codex_layers(
             let folder =
                 sidekicks_platforms::wsl::host_path(place.as_ref(), Path::new(scope_ref.as_str()))
                     .join(CODEX_PROJECT_SETTINGS_FOLDER);
-            let entry = find_project_layer(layers, &folder, place.as_ref())
-                .await?
-                .map_or(McpServerObservedEntry::Absent, |layer| {
-                    read_entry(&layer.config, server_name)
+            let layer = {
+                let disk = disk.as_ref().ok_or_else(invalid_layer)?;
+                let rules = if place.is_some() {
+                    PathRules::Posix
+                } else {
+                    PathRules::NATIVE
+                };
+                let original = rules.join(scope_ref.as_str(), CODEX_PROJECT_SETTINGS_FOLDER);
+                let mut matching = layers.iter().filter(|layer| {
+                    layer.name.kind == CodexConfigLayerSource::PROJECT_KIND
+                        && layer.name.dot_codex_folder.as_deref().is_some_and(|path| {
+                            path == original || Some(path) == disk.folder.to_str()
+                        })
                 });
+                let layer = matching.next();
+                if matching.next().is_some() || (layer.is_none() && disk.has_file) {
+                    return Err(invalid_layer());
+                }
+                layer
+            };
+            let entry = match layer {
+                Some(layer) => read_entry(&layer.config, server_name, disk.as_ref(), mutation)?,
+                None => McpServerObservedEntry::Absent,
+            };
             // The matched layer's folder is this one, so the path is built from the binding.
             let file = folder.join(CODEX_CONFIG_FILE_NAME);
             (entry, vec![file.to_string_lossy().into_owned()])
@@ -97,75 +130,64 @@ pub(crate) async fn observe_in_codex_layers(
     };
     Ok(McpServerObserved {
         entry,
-        config_version: Some(user_layer.version.clone()),
+        unconfirmed_reload: (mutation
+            && matches!(
+                binding,
+                McpServerBindingRef::User { .. } | McpServerBindingRef::Project { .. }
+            ))
+        .then_some(super::write::RELOAD_UNANSWERED_WORDS),
+        selection: disk.as_ref().map(|disk| disk.selection.clone()),
+        config_version: Some(disk.map_or_else(|| user_layer.version.clone(), |disk| disk.version)),
         config_files,
     })
 }
 
-// The project layer of the `.codex` folder `folder`: the one naming it as written, else the one
-// naming the folder it really is, so a project reached through a link finds its layer. Fails as a
-// folder cannot be resolved.
-async fn find_project_layer<'layers>(
-    layers: &'layers [CodexConfigLayer],
-    folder: &Path,
-    place: Option<&sidekicks_contracts::place::WslPlace>,
-) -> Result<Option<&'layers CodexConfigLayer>, CodexError> {
-    let project_layers: Vec<(&'layers CodexConfigLayer, PathBuf)> = layers
-        .iter()
-        .filter(|layer| layer.name.kind == CodexConfigLayerSource::PROJECT_KIND)
-        .filter_map(|layer| {
-            Some((
-                layer,
-                sidekicks_platforms::wsl::host_path(
-                    place,
-                    Path::new(layer.name.dot_codex_folder.as_deref()?),
-                ),
-            ))
-        })
-        .collect();
-    if let Some((layer, _)) = project_layers
-        .iter()
-        .find(|(_, layer_folder)| layer_folder == folder)
-    {
-        return Ok(Some(*layer));
-    }
-    if project_layers.is_empty() {
-        return Ok(None);
-    }
-    let real_folder = resolve_folder(folder).await?;
-    for (layer, layer_folder) in project_layers {
-        if resolve_folder(&layer_folder).await? == real_folder {
-            return Ok(Some(layer));
-        }
-    }
-    Ok(None)
-}
-
-// `folder` with every link in it resolved, the names below its deepest existing folder kept as
-// written. Fails with the resolve's failure, named after the config file in `folder`.
-async fn resolve_folder(folder: &Path) -> Result<PathBuf, CodexError> {
-    resolve_real_location(folder).await.map_err(|failure| {
-        CodexError::ConfigUnreadable(CodexConfigFileError::Read {
-            path: folder.join(CODEX_CONFIG_FILE_NAME),
-            failure,
-        })
-    })
-}
-
-// The entry `layer_config` holds under `server_name`: a declaration where it names a transport,
-// else the switch it sets, switched on where it sets none.
-fn read_entry(layer_config: &Value, server_name: &str) -> McpServerObservedEntry {
-    let Some(entry) = layer_config
-        .get(MCP_SERVERS_KEY)
-        .and_then(|servers| servers.get(server_name))
-    else {
-        return McpServerObservedEntry::Absent;
+// A mutation must preserve transportless overrides exactly. Only an explicit
+// switch with no other keys can be reconstructed from a boolean.
+fn read_entry(
+    layer_config: &Value,
+    server_name: &str,
+    disk: Option<&ProjectObservation>,
+    mutation: bool,
+) -> Result<McpServerObservedEntry, CodexError> {
+    let config = layer_config.as_object().ok_or_else(invalid_layer)?;
+    let entry = match config.get(MCP_SERVERS_KEY) {
+        Some(servers) => servers
+            .as_object()
+            .ok_or_else(invalid_layer)?
+            .get(server_name),
+        None => None,
     };
-    match entry.as_object() {
-        Some(members) if has_transport(entry) => {
+    if disk.is_some_and(|disk| !disk.matches(entry)) {
+        return Err(invalid_layer());
+    }
+    let Some(entry) = entry else {
+        return Ok(McpServerObservedEntry::Absent);
+    };
+    let members = entry.as_object().ok_or_else(invalid_layer)?;
+    if (members.contains_key(ENTRY_SWITCH_MEMBER) && read_switch(entry).is_none())
+        || [COMMAND_MEMBER, URL_MEMBER]
+            .iter()
+            .any(|key| members.get(*key).is_some_and(|value| !value.is_string()))
+        || (members.contains_key(COMMAND_MEMBER) && members.contains_key(URL_MEMBER))
+    {
+        return Err(invalid_layer());
+    }
+    Ok(
+        if has_transport(entry)
+            || (mutation && (members.len() != 1 || read_switch(entry).is_none()))
+        {
             McpServerObservedEntry::Present(McpServerEntry::from_members(members.clone()))
-        }
-        Some(_) | None => McpServerObservedEntry::Switch(read_switch(entry).unwrap_or(true)),
+        } else {
+            McpServerObservedEntry::Switch(read_switch(entry).unwrap_or(true))
+        },
+    )
+}
+
+fn invalid_layer() -> CodexError {
+    CodexError::Transport {
+        detail: "The Codex MCP configuration layer could not be verified.".to_owned(),
+        cause: None,
     }
 }
 

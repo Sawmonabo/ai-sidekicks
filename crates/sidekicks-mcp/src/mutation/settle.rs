@@ -14,7 +14,9 @@ use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::ProviderDriver;
-use sidekicks_provider::driver::mcp_server::write::{McpServerObservedEntry, McpWriteFailureWords};
+use sidekicks_provider::driver::mcp_server::write::{
+    McpServerObserved, McpServerObservedEntry, McpWriteFailureWords,
+};
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::statement::WriteStatement;
 use tokio_util::task::TaskTracker;
@@ -107,13 +109,23 @@ impl McpIntentSettlers {
 /// How `intent` settles against what `driver` observes for its binding, the declaration digested
 /// under `key`. Answers `Unsettled` where the observe fails, the binding does not rebuild from its
 /// stored key, the entry has no canonical form, or a declaration's binding is answered with a
-/// switch.
+/// switch. Only recovery without a write reply needs the provider's reload caveat.
 pub(crate) async fn observe_settlement(
     driver: &dyn ProviderDriver,
     key: &McpReceiptKey,
     intent: &McpIntentReceipt,
-) -> McpIntentSettlement {
+) -> (McpIntentSettlement, Option<&'static str>) {
     let observed = observe_entry(driver, intent).await;
+    let reload = observed.as_ref().and_then(|read| read.unconfirmed_reload);
+    let settlement = settle_entry(key, intent, observed.map(|read| read.entry));
+    (settlement, reload)
+}
+
+fn settle_entry(
+    key: &McpReceiptKey,
+    intent: &McpIntentReceipt,
+    observed: Option<McpServerObservedEntry>,
+) -> McpIntentSettlement {
     if let Some(wanted) = intent.wanted_enabled.filter(|_| intent.is_switch()) {
         let observation = match observed {
             Some(McpServerObservedEntry::Switch(is_enabled)) => {
@@ -404,12 +416,12 @@ impl McpPendingPass {
     }
 }
 
-// What the provider's config holds for `intent`'s binding; `None` where the binding does not
-// rebuild from its stored key or the config cannot be read.
-async fn observe_entry(
+/// Read an entry only at the storage location originally selected for this receipt.
+/// Missing proof, a different location or an unreadable entry leaves it unsettled.
+pub(super) async fn observe_entry(
     driver: &dyn ProviderDriver,
     intent: &McpIntentReceipt,
-) -> Option<McpServerObservedEntry> {
+) -> Option<McpServerObserved> {
     let Some(binding) = intent.binding.binding_ref() else {
         tracing::warn!(
             operation = intent.operation.as_str(),
@@ -418,7 +430,10 @@ async fn observe_entry(
         return None;
     };
     match driver.observe_mcp_server(binding).await {
-        Ok(observed) => Some(observed.entry),
+        Ok(observed) => {
+            let selected = observed.selection.as_ref()?;
+            intent.matches_selection(selected).then_some(observed)
+        }
         Err(error) => {
             tracing::warn!(
                 error = &error as &(dyn std::error::Error + 'static),
@@ -442,7 +457,7 @@ pub(super) mod tests {
     use sidekicks_provider::driver::contract::MockProviderDriver;
     use sidekicks_provider::driver::contract::error::DriverError;
     use sidekicks_provider::driver::mcp_server::write::{
-        McpServerObserved, McpServerObservedEntry,
+        McpConfigSelection, McpServerObserved, McpServerObservedEntry,
     };
     use sidekicks_std::keyed_lock::KeyedLock;
     use sidekicks_store::credential_store::service::KeychainService;
@@ -526,11 +541,12 @@ pub(super) mod tests {
 
         /// Begins a switch's receipt, wanting the binding on.
         async fn begin(&self) -> McpIntentReceipt {
-            let intent = McpIntentReceipt {
+            let mut intent = McpIntentReceipt {
                 idempotency_key: idempotency_key(),
                 operation: OPERATION.to_owned(),
                 binding: project_binding(),
                 request_digest: McpReceiptDigest::from_bytes([1; 32]),
+                selection_digest: None,
                 before_digest: None,
                 after_digest: None,
                 wanted_enabled: Some(true),
@@ -538,6 +554,7 @@ pub(super) mod tests {
                 tool_change: None,
                 has_secret_args: None,
             };
+            intent.selection_digest = Some(intent.digest_selection(&McpConfigSelection::Binding));
             self.receipts
                 .begin(&intent)
                 .await
@@ -575,7 +592,7 @@ pub(super) mod tests {
             key: Arc<McpReceiptKey>,
         ) -> BoxFuture<'_, McpIntentSettlement> {
             Box::pin(async move {
-                let settlement = observe_settlement(&self.driver, &key, &intent).await;
+                let (settlement, _) = observe_settlement(&self.driver, &key, &intent).await;
                 let answer = apply_settlement(
                     &self.receipts,
                     &intent,
@@ -611,6 +628,8 @@ pub(super) mod tests {
                     return Err(DriverError::Internal("the config is unreadable".into()));
                 }
                 Ok(McpServerObserved {
+                    unconfirmed_reload: None,
+                    selection: Some(McpConfigSelection::Binding),
                     entry: McpServerObservedEntry::Switch(true),
                     config_version: None,
                     config_files: Vec::new(),

@@ -2,7 +2,6 @@
 //! An address or argument may carry credentials, so only daemon route URLs go on a command line.
 
 use std::path::Path;
-use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -13,6 +12,8 @@ use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::mcp_server::read::McpServerToolDefaults;
 use sidekicks_provider::driver::mcp_server::write::provider_words_without_values;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use super::config::server_entry::{
     ARGS_MEMBER, BEARER_TOKEN_ENV_VAR_MEMBER, COMMAND_MEMBER, CWD_MEMBER, CodexServerTransport,
@@ -23,8 +24,7 @@ use super::config::server_entry::{
 use crate::config_read::CODEX_CONFIG_FILE_NAME;
 use crate::lifecycle::naming::lockdown::write_exec_overrides;
 use crate::rules::CODEX_PROJECT_SETTINGS_FOLDER;
-use crate::service::command::{resolve_command_home, run_codex_command};
-use crate::service::home::CodexHomeKind;
+use crate::service::command::{CommandHome, resolve_command_home, run_codex_command};
 use crate::service::registry::home_exec_switches;
 use crate::service::supervisor::start::compose_codex_native_launch;
 use crate::service::supervisor::{CodexService, CodexServiceDependencies};
@@ -175,14 +175,16 @@ impl ListedServer {
 pub(crate) async fn list_mcp_server_names(
     dependencies: &CodexServiceDependencies,
     executable: &ResolvedProviderExecutable,
-    home_kind: &CodexHomeKind,
-    deadline: Duration,
+    home: &CommandHome,
+    deadline: Instant,
+    cancel: Option<&CancellationToken>,
 ) -> Result<Vec<String>, CodexError> {
     let output = Command {
         dependencies,
         executable,
-        home_kind,
+        home,
         deadline,
+        cancel,
     }
     .run(None, Vec::new(), LIST)
     .await?;
@@ -195,8 +197,9 @@ pub(crate) async fn list_mcp_server_names(
 struct Command<'command> {
     dependencies: &'command CodexServiceDependencies,
     executable: &'command ResolvedProviderExecutable,
-    home_kind: &'command CodexHomeKind,
-    deadline: Duration,
+    home: &'command CommandHome,
+    deadline: Instant,
+    cancel: Option<&'command CancellationToken>,
 }
 
 impl Command<'_> {
@@ -206,7 +209,7 @@ impl Command<'_> {
         overrides: Vec<(String, Value)>,
         arguments: &[&str],
     ) -> Result<String, CodexError> {
-        let mut switches = home_exec_switches(self.home_kind);
+        let mut switches = home_exec_switches(&self.home.target.kind);
         switches.extend(write_exec_overrides(overrides));
         switches.push("mcp".to_owned());
         switches.extend(arguments.iter().map(|argument| (*argument).to_owned()));
@@ -214,15 +217,19 @@ impl Command<'_> {
             compose_codex_native_launch(&self.dependencies.data_folder, self.executable, switches)
                 .await?
                 .launch;
+        launch.check = self.home.check.clone();
+        launch.cancel = self.cancel.cloned();
         if let Some(folder) = folder {
             launch.working_folder = folder.to_path_buf();
         }
-        run_codex_command(&self.dependencies.spawner, launch, self.deadline, None)
+        let result = run_codex_command(&self.dependencies.spawner, launch, self.deadline, None)
             .await
             .map_err(|error| CodexError::Transport {
                 detail: provider_words_without_values(&error.to_string()),
                 cause: None,
-            })
+            });
+        self.home.verify().await.map_err(CodexError::Driver)?;
+        result
     }
 }
 
@@ -250,18 +257,18 @@ async fn run(
     let home = if arguments.first() == Some(&"logout") {
         resolve_command_home(service, service.provider_account_id().as_ref()).await?
     } else {
-        std::borrow::Cow::Borrowed(service.home())
+        CommandHome::for_service(service)?
     };
-    let executable = dependencies
-        .program
-        .resolve(&home)
+    let executable = home
+        .executable(dependencies, dependencies.guest.as_ref())
         .await
         .map_err(CodexError::Driver)?;
     Command {
         dependencies,
         executable: &executable,
-        home_kind: &home.kind,
-        deadline: dependencies.startup_timeout,
+        home: &home,
+        deadline: Instant::now() + dependencies.startup_timeout,
+        cancel: None,
     }
     .run(folder, overrides, arguments)
     .await
@@ -422,9 +429,13 @@ pub(super) async fn supplemental(
 ) -> Result<Vec<ListedServer>, CodexError> {
     let dependencies = service.dependencies();
     let guest = dependencies.guest.as_deref();
-    let scratch = ReadFolder::create(&dependencies.data_folder, guest, &["codex", "mcp"])
-        .await
-        .map_err(CodexError::Driver)?;
+    let scratch = ReadFolder::create(
+        &dependencies.data_folder,
+        guest.map(|home| (home, &dependencies.spawner)),
+        &["codex", "mcp"],
+    )
+    .await
+    .map_err(CodexError::Driver)?;
     let folder = scratch.path().to_owned();
     let directory = guest
         .map_or_else(|| folder.clone(), |guest| guest.host_path(&folder))

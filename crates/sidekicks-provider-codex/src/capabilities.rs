@@ -25,7 +25,7 @@ use sidekicks_provider::spawned_version::SpawnedProviderVersionReading;
 use super::DESCRIPTOR;
 use super::capability_probe::CAPABILITY_PROBE_RULES;
 use super::tools::codex_tool_metadata;
-use super::transport::connection::{CodexAppServerConnection, CodexPageCursors};
+use super::transport::connection::{CodexAppServerConnection, CodexPageCursors, CodexRequests};
 use crate::app_server_protocol::{MODEL_LIST_METHOD, ModelListParams};
 
 /// The capability contract's version, which the writer compares to see a change; it moves
@@ -96,10 +96,10 @@ pub(crate) async fn read_codex_capabilities(
 }
 
 /// The models this service lists. Fails on a failed request or unreadable page.
-pub(crate) async fn read_codex_service_model_catalog(
-    connection: &CodexAppServerConnection,
+pub(crate) async fn read_codex_service_model_catalog<'a>(
+    connection: impl Into<CodexRequests<'a>>,
 ) -> Result<Vec<ProviderModel>, DriverError> {
-    Ok(read_catalog(connection, None).await?.models)
+    Ok(read_catalog(connection.into(), None).await?.models)
 }
 
 /// The selected model and its default effort, using the catalog's default row only where no
@@ -112,7 +112,7 @@ pub(crate) async fn read_codex_lead_model(
     if let (Some(model), Some(effort)) = (&selected, &effort) {
         return Ok((model.clone(), Some(effort.clone())));
     }
-    let catalog = read_catalog(connection, selected).await?;
+    let catalog = read_catalog(connection.into(), selected).await?;
     let Some(model) = catalog.selected_model else {
         return Err(catalog.unreadable("the catalog names no default model"));
     };
@@ -128,12 +128,12 @@ pub(crate) async fn read_codex_turn_catalog(
     if model.is_some() && selected.is_none() {
         return Ok((Vec::new(), None));
     }
-    let read = read_catalog(connection, selected).await?;
+    let read = read_catalog(connection.into(), selected).await?;
     Ok((read.models, read.programs))
 }
 
 async fn read_catalog(
-    connection: &CodexAppServerConnection,
+    connection: CodexRequests<'_>,
     selected_model: Option<CatalogText>,
 ) -> Result<CodexModelCatalogReader, DriverError> {
     let mut reader = CodexModelCatalogReader {

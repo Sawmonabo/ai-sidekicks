@@ -6,6 +6,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
+use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -13,8 +14,9 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_platforms::ProgramFolder;
+use sidekicks_platforms::{PathRules, ProgramFolder};
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
+use sidekicks_provider::account::read_folder::ReadFolderSelection;
 use sidekicks_provider::capability::probe::CapabilityProbeExchange;
 use sidekicks_provider::command_search::{ProviderCommandSearch, list_command_folders};
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -31,6 +33,7 @@ use sidekicks_provider::spawned_version::{
 use tokio::time::Instant;
 
 use crate::DESCRIPTOR;
+use crate::account::ClaudeProbeFolders;
 use crate::agent_sdk::call::ClaudeAgentSdkCalls;
 use crate::capabilities::read_claude_capabilities;
 use crate::mcp::ClaudeMcpProcess;
@@ -39,7 +42,7 @@ use crate::mcp::machine_probe::ClaudeMcpProbeProcessRequest;
 use crate::mcp::organization::has_readable_managed_mcp_file;
 use crate::mcp::sign_in::ClaudeMcpSignInStart;
 use crate::session::errors::ClaudeSessionError;
-use crate::session::process::ClaudeProcessOutput;
+use crate::session::process::{ClaudeLaunchToken, ClaudeProcessOutput};
 use crate::session::restart::ended_process::ClaudeEndedConversation;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::ClaudeControlRequest;
@@ -48,6 +51,7 @@ use crate::session::transport::readings::{
     ClaudeCatalogRead, ClaudeCommandChoicesReading, ClaudeCreationFiguresReading,
     ClaudeModelCatalogReading, ClaudeReplyReserveReads, ClaudeSessionFolderReadRequest,
 };
+use crate::spawn::environment::claude_config_folder;
 use crate::spawn::launch::bring_up::{
     ClaudeBringUpRequest, ClaudeSettingsReadback, bring_up_claude_process,
 };
@@ -171,11 +175,12 @@ pub(crate) trait ClaudeProcessStarts: Send + Sync {
     ) -> BoxFuture<'_, Result<ClaudeModelCatalogReading, ClaudeLaunchError>>;
 
     /// Reads the installed build's version and probes its capabilities, both from one process
-    /// that keeps nothing, started in `environment`. Fails with the driver's error.
+    /// that runs in `temporary` with no account. Fails with the driver's error.
     fn read_capabilities(
         &self,
         guest: Option<Arc<sidekicks_provider::wsl::GuestHome>>,
         environment: Vec<(String, String)>,
+        temporary: ReadFolderSelection,
     ) -> BoxFuture<'_, Result<GetCapabilitiesResult, DriverError>>;
 
     /// Starts one account's read process, which keeps nothing, as `request` names, its folder made
@@ -248,21 +253,21 @@ impl ClaudeInstalledBuild {
         })
     }
 
-    // Starts `executable` with `arguments` in `working_folder` for `provider_account_id` and sends
-    // its `initialize`, closing the process when `initialize` fails.
+    // Start on the selected account or private probe store. Close on failed initialization.
     async fn start_initialized(
         &self,
         executable: &ResolvedProviderExecutable,
         arguments: Vec<String>,
         working_folder: PathBuf,
         provider_account_id: Option<ProviderAccountId>,
+        token: Option<ClaudeLaunchToken>,
     ) -> Result<ClaudeShortProcess, ClaudeLaunchError> {
         let launch = ClaudeShortProcess::compose_launch(
             executable,
             arguments,
             working_folder,
             provider_account_id,
-            None,
+            token,
             None,
         );
         let short =
@@ -623,6 +628,7 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
         &self,
         guest: Option<Arc<sidekicks_provider::wsl::GuestHome>>,
         environment: Vec<(String, String)>,
+        temporary: ReadFolderSelection,
     ) -> BoxFuture<'_, Result<GetCapabilitiesResult, DriverError>> {
         async move {
             let native = guest.is_none();
@@ -637,6 +643,16 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                     )
                     .await,
             )?;
+            // A passive guest must never create or inspect a working folder through the host.
+            let rules = executable
+                .guest
+                .as_ref()
+                .map_or(PathRules::NATIVE, |_| PathRules::Posix);
+            let working_folder = claude_config_folder(&executable.environment, rules)
+                .filter(|folder| folder.as_os_str() == temporary.path().as_os_str())
+                .ok_or_else(|| {
+                    crate::lifecycle::internal(io::Error::from(io::ErrorKind::InvalidInput))
+                })?;
             let request = ProviderVersionHandshakeRequest {
                 provider: DESCRIPTOR.provider_id(),
                 client_name: DESCRIPTOR.id,
@@ -647,10 +663,13 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                 ClaudeShortProcess::start_control_only(
                     &self.launcher,
                     &request.executable,
+                    Some(working_folder),
                     None,
                     None,
-                    None,
-                    None,
+                    Some(ClaudeLaunchToken::for_probe(
+                        ClaudeProbeFolders::without_account(temporary.clone()),
+                        None,
+                    )),
                 )
                 .await,
             )?;
@@ -671,6 +690,10 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                     .await,
                 )?;
                 if native {
+                    temporary
+                        .verify()
+                        .await
+                        .map_err(crate::lifecycle::internal)?;
                     self.agent_sdk.note_installed_version(&version.report).await;
                 }
                 read_claude_capabilities(
@@ -754,6 +777,7 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                     arguments,
                     start.folder,
                     Some(start.provider_account_id),
+                    None,
                 )
                 .await?;
             Ok(ClaudeMcpProcess::from(short))
@@ -775,20 +799,19 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                     request.environment,
                 )
                 .await?;
-            let working_folder = match request.working_folder {
-                Some(folder) => folder,
-                None => {
-                    self.launcher
-                        .control_folder_for(request.guest.as_deref())
-                        .await?
-                }
-            };
+            let account = request.home.account();
+            let token = request
+                .home
+                .checked_token(&executable.environment, executable.guest.as_deref())
+                .await
+                .map_err(ClaudeLaunchError::Spawn)?;
             let short = self
                 .start_initialized(
                     &executable,
                     request.arguments,
-                    working_folder,
-                    request.provider_account_id,
+                    request.working_folder,
+                    account,
+                    Some(token),
                 )
                 .await?;
             Ok(ClaudeMcpProcess::from(short))

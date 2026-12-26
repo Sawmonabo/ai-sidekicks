@@ -140,6 +140,7 @@ impl McpMutationService {
         let intent = McpIntentReceipt {
             idempotency_key: idempotency_key.clone(),
             operation: operation.method().to_owned(),
+            selection_digest: None,
             before_digest: before_digest(&receipt_key, idempotency_key, &key, &before, &binding)?,
             binding: key,
             request_digest,
@@ -162,7 +163,7 @@ impl McpMutationService {
         };
         let answer = self
             .parts
-            .write_and_settle(operation, driver, &intent, &receipt_key, write, before)
+            .write_and_settle(operation, driver, intent, &receipt_key, write, before)
             .await?;
         response_of(answer)
     }

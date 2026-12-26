@@ -25,7 +25,7 @@ use crate::session::distribution::Request;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::spawn::environment::{
     ClaudeAccountFolders, ClaudeProcessEnvironmentRequest, ClaudeProcessHome,
-    claude_configured_places, compose_claude_process_environment, compose_claude_scratch_folder,
+    claude_profile_places, compose_claude_process_environment, compose_claude_scratch_folder,
 };
 use crate::spawn::launch::control_only::ClaudeShortProcess;
 use crate::spawn::launch::installed_build::resolve_claude_build;
@@ -67,14 +67,7 @@ pub(super) fn argument(id: &PluginToken) -> Result<&str, DriverError> {
 
 /// The terminal user's plugin folder in Linux spelling, independent of any account.
 pub(crate) fn guest_plugin_folder(guest: &GuestHome) -> PathBuf {
-    claude_configured_places(&guest.environment, PathRules::Posix).map_or_else(
-        || {
-            PathRules::Posix
-                .join(&guest.user_home.to_string_lossy(), ".claude")
-                .into()
-        },
-        |places| places.config_folder,
-    )
+    claude_profile_places(&guest.environment, PathRules::Posix, &guest.user_home).config_folder
 }
 
 impl<'sources> Commands<'sources> {
@@ -232,6 +225,7 @@ impl<'sources> Commands<'sources> {
                 self.account_home().await?,
                 &self.scratch,
                 REPLY_LIMIT,
+                ClaudeCommandInput::KeepErrors,
             ),
         )
         .await

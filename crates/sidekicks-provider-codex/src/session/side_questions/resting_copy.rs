@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_provider::driver::session_control::{
@@ -16,7 +17,8 @@ use sidekicks_provider::port::usage_sink::UsageSink;
 use sidekicks_provider::pricing::live::LivePricing;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 use super::{
     CodexCopyStops, CodexSideQuestion, CodexSideQuestionAnswer, CodexSideQuestions,
@@ -32,8 +34,9 @@ use crate::output_speed::read_codex_declared_tier;
 use crate::permission_level::compose_codex_profile_name;
 use crate::pricing::CodexRecorderPricing;
 use crate::service::supervisor::CodexService;
+use crate::service::supervisor::running_turns::CodexTurnLease;
 use crate::session::detached_conversation::{
-    CodexDetachedFrame, CodexDetachedFrames, file_received_usage, read_detached_turn,
+    CodexDetachedFrames, CodexDetachedReceiver, file_received_usage, read_detached_turn,
     stop_detached_turn,
 };
 use crate::session::errors::CodexError;
@@ -53,7 +56,7 @@ pub(crate) struct CodexRestingCopy {
     /// The connection of its own the copy runs on.
     pub(crate) connection: CodexAppServerConnection,
     /// Where that connection's notifications arrive.
-    pub(crate) frames: mpsc::UnboundedReceiver<CodexDetachedFrame>,
+    pub(crate) frames: CodexDetachedReceiver,
     /// The copy's conversation.
     pub(crate) thread_id: String,
     /// The model the copy runs.
@@ -64,6 +67,83 @@ pub(crate) struct CodexRestingCopy {
     pub(crate) working_directory: PathBuf,
     /// The session's copy environment the copy's turn names.
     pub(crate) environment: HeldSessionEnvironment,
+    /// Keep the same login and primary connection from the fork through the last frame.
+    pub(crate) payment: CopyPayment,
+    _lease: CodexTurnLease,
+    _enrollment: tokio::sync::OwnedRwLockReadGuard<()>,
+}
+
+/// The primary dial and actual payer of a live or resting copy.
+pub(crate) struct CopyPayment {
+    /// The account actually running the copy.
+    pub(crate) account: ProviderAccountId,
+    primary: Arc<CodexAppServerConnection>,
+    disconnected: CancellationToken,
+    withdrawn: CancellationToken,
+    admission: Arc<CancellationToken>,
+    key: Option<CancellationToken>,
+}
+
+impl CopyPayment {
+    /// Capture once under the turn lease, before preparing a fork.
+    pub(super) fn capture(
+        service: &CodexService,
+        account: &ProviderAccountId,
+        primary: &Arc<CodexAppServerConnection>,
+    ) -> Result<Self, CodexError> {
+        let dependencies = service.dependencies();
+        let admission = dependencies.admit_command(account)?;
+        let key = dependencies.switching.key_start(service, account);
+        let withdrawn = service
+            .current_payment(account, primary)
+            .ok_or_else(changed_payer)?;
+        Ok(Self {
+            account: account.clone(),
+            primary: Arc::clone(primary),
+            disconnected: primary.disconnected(),
+            withdrawn,
+            admission,
+            key,
+        })
+    }
+
+    /// A queued fork or turn needs the original registration and key. Withdrawing
+    /// a key must not interrupt a turn that Codex already accepted.
+    pub(crate) fn guards<'a>(&'a self, stop: &'a CancellationToken) -> Vec<&'a CancellationToken> {
+        let mut guards = vec![
+            stop,
+            &self.disconnected,
+            &self.withdrawn,
+            self.admission.as_ref(),
+        ];
+        guards.extend(self.key.as_ref());
+        guards
+    }
+
+    /// Wake the copy when its original service or login goes away.
+    pub(crate) async fn ended(&self) {
+        tokio::select! {
+            () = self.disconnected.cancelled() => {}
+            () = self.withdrawn.cancelled() => {}
+        }
+    }
+
+    fn check(&self, service: &CodexService) -> Result<(), CodexError> {
+        if self.admission.is_cancelled()
+            || self.withdrawn.is_cancelled()
+            || !service.serves_account_on(&self.account, &self.primary)
+        {
+            return Err(changed_payer());
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn changed_payer() -> CodexError {
+    CodexError::Transport {
+        detail: "The Codex account or connection changed before the question started.".to_owned(),
+        cause: None,
+    }
 }
 
 impl Drop for CodexRestingCopy {
@@ -86,28 +166,24 @@ impl CodexSideQuestions {
     pub(crate) async fn ask_at_rest(
         &self,
         establishment: &CodexSessionEstablishment,
-        resume: &ResumeSessionParams,
         params: &AskSideQuestionParams,
+        stop: CancellationToken,
         usage: Arc<PortRegistration<Arc<dyn UsageSink>>>,
         pricing: Arc<LivePricing>,
     ) -> Result<CodexSideQuestionAnswer, CodexError> {
         let (answered, reply) = oneshot::channel();
-        let stop = self.enter_copy(params);
+        let resume = params.resume.as_ref().expect("a resting session's resume");
         let mut answer = CodexSideQuestionAnswer {
             reply,
             cancel: None,
         };
-        if params.purpose == SideQuestionPurpose::SessionAsk {
-            let stop = stop.clone();
-            let stops = Arc::clone(&self.copy_stops);
-            let id = params.side_question_id;
-            answer.cancel = Some(Box::new(move || {
-                lock(&stops).copies.remove(&id);
-                stop.cancel();
-            }));
-        }
-        if stop.is_cancelled() {
+        let stop = Arc::new(stop);
+        if !self.enter_copy(params, &stop) {
             return Ok(answer);
+        }
+        if params.purpose == SideQuestionPurpose::SessionAsk {
+            let stop = Arc::clone(&stop);
+            answer.cancel = Some(Box::new(move || stop.cancel()));
         }
         // A stop before the copy's turn is asked for drops the connection, which ends the copy.
         let forked = stop
@@ -115,6 +191,7 @@ impl CodexSideQuestions {
                 establishment,
                 resume,
                 is_project_untrusted_for(params.purpose),
+                Some(&stop),
             ))
             .await;
         let (service, mut copy) = match forked {
@@ -123,23 +200,27 @@ impl CodexSideQuestions {
                 self.remove_copy_stop(params.side_question_id);
                 return Err(error);
             }
-            None => return Ok(answer),
+            None => {
+                self.remove_copy_stop(params.side_question_id);
+                return Ok(answer);
+            }
         };
+        let account = copy.payment.account.clone();
         // Built before the turn is asked for, so a stop during its start files what it received.
         let tier = copy.declared_tier.clone();
         let mut question = CodexSideQuestion::new(
-            service,
-            resume.provider_account_id.clone(),
+            (service, Arc::clone(&copy.payment.primary)),
+            account.clone(),
             params,
             (&copy.thread_id, copy.model.clone(), tier),
-            stop.clone(),
+            Arc::clone(&stop),
             answered,
         );
         let mut filing = SessionUsageFiling {
             usage,
             session_id: params.session_id,
             binding_id: params.binding_id.clone(),
-            provider_account_id: resume.provider_account_id.clone(),
+            provider_account_id: account,
             pricing: CodexRecorderPricing::new(pricing),
         };
         // Each exported response on the copy's thread is filed where its stream files.
@@ -149,12 +230,14 @@ impl CodexSideQuestions {
             &filing,
             &copy.working_directory,
         );
-        let switching = &question.service.dependencies().switching;
-        let lease = switching.lease_copy_turn(&question.service).await;
         if stop.is_cancelled() {
+            self.remove_copy_stop(params.side_question_id);
             return Ok(answer);
         }
         let started = {
+            let overflow = copy.frames.overflow();
+            let mut guards = copy.payment.guards(&stop);
+            guards.push(&overflow);
             let start = start_turn(
                 &copy.connection,
                 &copy.thread_id,
@@ -162,35 +245,33 @@ impl CodexSideQuestions {
                 &copy.working_directory,
                 &copy.skill_pack,
                 &params.question,
+                &guards,
             );
-            tokio::pin!(start);
-            tokio::select! {
-                biased;
-                started = &mut start => started,
-                // Once asked for, the turn starts whatever the stop: wait for its id, then stop it.
-                () = stop.cancelled() => {
-                    stop_detached_turn(&copy.connection, &copy.thread_id, start).await;
-                    file_received_usage(
-                        &mut copy.frames,
-                        &mut question.meter,
-                        &mut filing,
-                        &question.service,
-                        &copy.working_directory,
-                    )
-                    .await;
-                    return Ok(answer);
-                }
-            }
+            copy.frames
+                .await_start(&copy.connection, &copy.thread_id, start, async {
+                    tokio::select! {
+                        () = stop.cancelled() => {}
+                        () = copy.payment.ended() => {}
+                    }
+                })
+                .await
         };
         let turn_id = match started {
-            Ok(turn_id) => turn_id,
-            Err(error) => {
+            Ok(Some(turn_id)) => turn_id,
+            result => {
+                file_received_usage(
+                    &mut copy.frames,
+                    &mut question.meter,
+                    &mut filing,
+                    &question.service,
+                    &copy.working_directory,
+                )
+                .await;
                 self.remove_copy_stop(params.side_question_id);
-                return Err(error);
+                return result.map(|_| answer);
             }
         };
         question.turn_id = Some(turn_id.clone());
-        question.turn_lease = Some(lease);
         self.tasks.spawn(answer_at_rest(
             Arc::clone(&self.dispatch),
             filing,
@@ -212,20 +293,36 @@ pub(crate) async fn fork_resting_copy(
     establishment: &CodexSessionEstablishment,
     resume: &ResumeSessionParams,
     is_project_untrusted: bool,
+    stop: Option<&CancellationToken>,
 ) -> Result<(Arc<CodexService>, CodexRestingCopy), CodexError> {
-    let (service, mut settings) = establishment.compose_resting_conversation(resume).await?;
+    let (service, mut settings, _enrollment) =
+        establishment.compose_resting_conversation(resume).await?;
     settings.level = PermissionLevel::Readonly;
+    let lease = service
+        .dependencies()
+        .switching
+        .lease_copy_turn(&service)
+        .await?;
+    let primary = service.connection()?;
+    let account = service.provider_account_id().ok_or_else(changed_payer)?;
+    let payment = CopyPayment::capture(&service, &account, &primary)?;
+    settings.skill_pack = service.load_skill_pack(resume.session_id).await?;
     let (events, frames) = CodexDetachedFrames::new();
     let connection = service.open_detached_connection(events).await?;
     let claim = service.begin_thread_claim();
     // An error from here drops the connection, which ends the copy.
     let hook = copy_message_hook(&service).await?;
+    payment.check(&service)?;
+    let overflow = frames.overflow();
+    let mut guards = payment.guards(&overflow);
+    guards.extend(stop);
     let reply = request_copy_fork(
         &connection,
         hook.as_ref(),
         &settings,
         &resume.resume_handle,
         is_project_untrusted,
+        &guards,
     )
     .await?;
     let thread_id = read_copy_thread_id(&service, &resume.resume_handle, &reply)?;
@@ -247,7 +344,8 @@ pub(crate) async fn fork_resting_copy(
     )
     .await?;
     // Frames stay on the detached connection. The hook command still needs its owner.
-    service.register_side_question_thread(thread_id.clone(), resume.session_id);
+    payment.check(&service)?;
+    service.register_side_question_thread(thread_id.clone(), resume.session_id)?;
     Ok((
         Arc::clone(&service),
         CodexRestingCopy {
@@ -260,6 +358,9 @@ pub(crate) async fn fork_resting_copy(
             declared_tier,
             working_directory: settings.working_directory,
             environment,
+            payment,
+            _lease: lease,
+            _enrollment,
         },
     ))
 }
@@ -277,14 +378,19 @@ async fn answer_at_rest(
     turn_id: String,
     copy_stops: Arc<Mutex<CodexCopyStops>>,
 ) {
-    let stop = question.stop.clone();
+    let stop = Arc::clone(&question.stop);
     let read = read_detached_turn(
         &mut copy.frames,
         &mut question.meter,
         &mut filing,
         &question.service,
         &copy.working_directory,
-        stop.cancelled(),
+        async {
+            tokio::select! {
+                () = stop.cancelled() => {}
+                () = copy.payment.ended() => {}
+            }
+        },
     )
     .await;
     lock(&copy_stops).copies.remove(&question.side_question_id);
@@ -301,5 +407,8 @@ async fn answer_at_rest(
             &copy.working_directory,
         )
         .await;
+        if let Err(error) = copy.frames.check() {
+            let _unheard = question.answered.send(Err(error));
+        }
     }
 }

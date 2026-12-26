@@ -8,20 +8,97 @@ use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::PathRules;
-use sidekicks_provider::account::credential_home::home_path;
+use sidekicks_platforms::wsl::LaunchPolicy;
 use sidekicks_provider::account::credential_home::marks::removed_home;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::wsl::{GuestHome, account_guest};
+use tokio_util::sync::CancellationToken;
 
-use super::account_home_read::{HeldServiceOnHome, HomeHold};
-use super::{CodexServiceRegistry, home_config_overrides, home_socket_path, switching_home};
-use crate::service::home::{
-    CodexConversationHome, CodexHomeKind, CodexServiceHome, CodexServiceKind, personal_home,
-};
+use super::account_home_read::HeldServiceOnHome;
+use super::transient::withdrawn_refusal;
+use super::{CodexHomeResolver, CodexServiceRegistry, home_socket_path};
+use crate::service::home::{CodexConversationHome, CodexHomeKind, CodexServiceHome, personal_home};
+use crate::service::process::LaunchFolders;
 use crate::service::program::CodexGuestProgram;
-use crate::service::supervisor::{CodexService, CodexServiceDependencies, CodexServiceSocket};
+use crate::service::supervisor::{CodexService, CodexServiceDependencies};
 use crate::session::errors::CodexError;
 use crate::shells::CodexShellKind;
+use crate::transport::connection::CodexAppServerConnection;
+
+/// A switching service may now use a different account. Keep the original payer's
+/// admission until the delete can be queued on the service that unloaded the thread.
+pub(crate) struct PurgeSelection {
+    account: ProviderAccountId,
+    homes: Arc<dyn CodexHomeResolver>,
+    folders: LaunchFolders,
+    // A live switching service may have been selected with a different login.
+    // Check this delete's target in the guest independently of that login.
+    switching_guest: Option<Arc<GuestHome>>,
+    service: Arc<CodexService>,
+    payer: Arc<CancellationToken>,
+}
+
+impl PurgeSelection {
+    /// Either a release of the original payer or a stop of this service cancels dispatch.
+    pub(crate) fn guards(&self) -> [&CancellationToken; 2] {
+        [
+            &self.payer,
+            &self.service.dependencies().switching.withdrawing,
+        ]
+    }
+
+    /// Recheck registration after waiting for the writer. A removal can hide the row
+    /// before its service withdrawal starts. Never follow a replacement connection.
+    pub(crate) async fn verify(
+        &self,
+        connection: &CodexAppServerConnection,
+    ) -> Result<(), CodexError> {
+        self.verify_home().await?;
+        if !std::ptr::eq(self.service.connection()?.as_ref(), connection) {
+            return Err(CodexError::Transport {
+                detail: "The Codex service changed during deletion.".to_owned(),
+                cause: None,
+            });
+        }
+        Ok(())
+    }
+
+    async fn verify_home(&self) -> Result<(), CodexError> {
+        if let LaunchFolders::Account(original, _) = &self.folders {
+            let (current, _) = self
+                .homes
+                .codex_home_for(&self.account)
+                .await
+                .map_err(CodexError::Driver)?;
+            if current != *original {
+                return Err(withdrawn_refusal());
+            }
+        }
+        if self.service.home().provider_account_id().is_none() {
+            self.folders
+                .verify()
+                .await
+                .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
+            if self.service.home().kind == CodexHomeKind::RemovedAccount {
+                return Ok(());
+            }
+            if let Some(guest) = &self.switching_guest {
+                guest
+                    .check_running_account_home(
+                        &self.service.dependencies().spawner,
+                        &crate::DESCRIPTOR,
+                        &self.account,
+                    )
+                    .await
+                    .map_err(CodexError::Driver)?;
+            }
+        }
+        self.service
+            .verify_launch_folders(LaunchPolicy::RunningOnly)
+            .await?;
+        Ok(())
+    }
+}
 
 impl CodexServiceRegistry {
     /// The user's own configuration and command search path in a distribution.
@@ -95,49 +172,71 @@ impl CodexServiceRegistry {
 
     /// A purge on a removed account opens the kept home on a short-lived service with
     /// in-memory credentials. It never loads the old sign-in or makes a new account home.
-    /// Fails if the mark, distribution or service cannot be reached.
+    /// Without a removal mark, even a switching conversation needs a registered payer.
+    /// Fails if the payer, distribution or service cannot be verified.
     pub(crate) async fn purge_service(
         &self,
         place: Option<&Place>,
         account: &ProviderAccountId,
         home: CodexConversationHome,
-    ) -> Result<HeldServiceOnHome, DriverError> {
+    ) -> Result<(HeldServiceOnHome, PurgeSelection), DriverError> {
         let removed = removed_home(self.data_folder(), account, &crate::DESCRIPTOR)
             .await
             .map_err(|error| DriverError::Internal(Box::new(error)))?;
-        let guest = self
-            .account_guest(
-                place,
-                (removed.is_none() && home == CodexConversationHome::Account).then_some(account),
-            )
-            .await?;
-        if let Some(original) = removed {
-            let folders = sidekicks_provider::account::resolver::credential_home_folders(
-                Some(&crate::DESCRIPTOR),
-                &original,
-            );
-            folders
-                .verify()
-                .await
-                .map_err(|error| DriverError::Internal(Box::new(error)))?;
-            let data = guest.as_ref().map_or_else(
-                || self.data_folder().to_owned(),
-                |guest| guest.host_path(&guest.data),
-            );
-            let codex_home = match home {
-                CodexConversationHome::Account => home_path(&data, account),
-                CodexConversationHome::Switching => switching_home(&data),
-            };
-            let home = CodexServiceHome {
-                codex_home,
-                kind: CodexHomeKind::RemovedAccount,
-            };
-            return Ok(self
-                .hold_service(home, None, guest.as_ref(), HomeHold::ServingFirst)
-                .await?);
+        if removed.is_some() {
+            self.retry_account_withdrawal(account).await?;
         }
-        let service = self.conversation_service(account, home, guest).await?;
-        Ok(HeldServiceOnHome::lasting(service))
+        let lookup = self.lock().begin_lookup(account)?;
+        let mut switching_guest = None;
+        let (held, folders) = if let Some(original) = removed {
+            let guest = self.account_guest(place, None).await?;
+            self.hold_removed_home(original, home, guest, &lookup)
+                .await?
+        } else {
+            // Only an account's own service binds that account's folders at registration.
+            let (service, folders) = match home {
+                CodexConversationHome::Switching => {
+                    let (payer, _) = self.homes.codex_home_for(account).await?;
+                    let mut guest = self.account_guest(place, None).await?;
+                    let service = self
+                        .conversation_service(account, home, guest.clone())
+                        .await?;
+                    let Some(LaunchFolders::Switching(target)) =
+                        service.launch_check().map(|check| check.folders)
+                    else {
+                        return Err(withdrawn_refusal().into());
+                    };
+                    if let Some(guest) = guest.as_mut() {
+                        Arc::make_mut(guest)
+                            .retain_conversation_home(&target, None)
+                            .map_err(|error| DriverError::Internal(Box::new(error)))?;
+                    }
+                    switching_guest = guest;
+                    (service, LaunchFolders::Account(payer, None))
+                }
+                CodexConversationHome::Account => {
+                    let guest = self.account_guest(place, Some(account)).await?;
+                    let service = self.conversation_service(account, home, guest).await?;
+                    let check = service.launch_check().ok_or_else(withdrawn_refusal)?;
+                    (service, check.folders)
+                }
+            };
+            self.lock()
+                .check_lookup(Some(&lookup), &service.home().codex_home)?;
+            (HeldServiceOnHome::lasting(self, service), folders)
+        };
+        let selected = PurgeSelection {
+            account: account.clone(),
+            homes: Arc::clone(&self.homes),
+            folders,
+            switching_guest,
+            payer: lookup.identity,
+            service: Arc::clone(held.service()),
+        };
+        if selected.service.home().kind == CodexHomeKind::Switching {
+            selected.verify_home().await?;
+        }
+        Ok((held, selected))
     }
 
     /// The daemon's data folder used for mapping its child files into a guest.
@@ -210,55 +309,27 @@ impl CodexServiceRegistry {
         guest: Arc<GuestHome>,
     ) -> Result<Arc<CodexService>, DriverError> {
         let lookup = self.lock().begin_lookup(account)?;
-        let (linux_home, kind) = match home {
-            CodexConversationHome::Account => (
-                guest
-                    .account
-                    .as_ref()
-                    .expect("a session has an account")
-                    .local
-                    .clone(),
-                self.homes.codex_home_for(account).await?.kind,
-            ),
-            CodexConversationHome::Switching => (
-                PathBuf::from(PathRules::NATIVE.posix_form(&switching_home(&guest.data))),
-                CodexHomeKind::Switching,
-            ),
-        };
+        if home == CodexConversationHome::Switching {
+            return self.switching_service_on(Some(lookup), Some(guest)).await;
+        }
+        let linux_home = guest
+            .account
+            .as_ref()
+            .expect("a session has an account")
+            .local
+            .clone();
+        let (folders, kind) = self.homes.codex_home_for(account).await?;
         let codex_home = guest.host_path(&linux_home);
-        {
-            let services = self.lock();
-            services.check_lookup(Some(&lookup), &codex_home)?;
-            if let Some(existing) = services.by_home.get(&codex_home) {
-                return Ok(Arc::clone(existing));
-            }
-        }
-        if matches!(kind, CodexHomeKind::Switching) {
-            tokio::fs::create_dir_all(&codex_home)
-                .await
-                .map_err(|error| DriverError::Internal(Box::new(error)))?;
-        }
         let socket = PathBuf::from(PathRules::NATIVE.posix_form(&home_socket_path(&linux_home)));
         let dependencies = self.distribution_dependencies(guest, linux_home, None);
-        let mut services = self.lock();
-        services.check_lookup(Some(&lookup), &codex_home)?;
-        Ok(Arc::clone(
-            services
-                .by_home
-                .entry(codex_home.clone())
-                .or_insert_with(|| {
-                    CodexService::new(
-                        CodexServiceHome { codex_home, kind },
-                        CodexServiceSocket {
-                            path: socket.clone(),
-                            home_socket: socket,
-                        },
-                        CodexServiceKind::Account,
-                        dependencies,
-                        home_config_overrides(&CodexHomeKind::Switching),
-                    )
-                }),
-        ))
+        self.register_home(
+            CodexServiceHome { codex_home, kind },
+            Some(&lookup),
+            Some(LaunchFolders::Account(folders, None)),
+            socket,
+            dependencies,
+        )
+        .map_err(DriverError::from)
     }
 
     /// The distribution's resolver and settings, sharing the driver's account refresh locks.
@@ -276,7 +347,6 @@ impl CodexServiceRegistry {
                 .dependencies
                 .guest_program(&guest, codex_home, sqlite_home),
             guest: Some(guest),
-            switching: Arc::new(self.dependencies.switching.in_distribution()),
             ..(*self.dependencies).clone()
         })
     }
@@ -284,7 +354,7 @@ impl CodexServiceRegistry {
 
 impl CodexServiceDependencies {
     /// Resolves a build in the distribution with the home and database of this operation.
-    pub(super) fn guest_program(
+    pub(in crate::service) fn guest_program(
         &self,
         guest: &Arc<GuestHome>,
         codex_home: PathBuf,

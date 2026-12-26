@@ -25,7 +25,7 @@ async fn ending_a_session_terminates_every_listed_command_then_cleans_then_unsub
     let (session_id, _received) = hold_with_a_running_command(&mut scripted, None).await;
 
     let release = Arc::clone(&scripted.dependencies.release);
-    let forgotten = tokio::spawn(async move { release.forget_session(&session_id).await });
+    let forgotten = tokio::spawn(async move { release.forget_session(&session_id, None).await });
     let first_page = next_thread_request(&mut scripted, "thread/backgroundTerminals/list").await;
     scripted.script.answer(
         &first_page,
@@ -81,7 +81,7 @@ async fn a_held_conversations_resume_carries_the_sessions_memory_switch(
     let release = Arc::clone(&scripted.dependencies.release);
     if is_closing {
         let connection = scripted.publish_reconnecting();
-        release.forget_session(&session_id).await;
+        release.forget_session(&session_id, None).await;
         let mut drained = std::pin::pin!(release.when_none_held_on(scripted.service.id()));
         assert!(futures::poll!(drained.as_mut()).is_pending());
         scripted.publish_up(connection);
@@ -183,7 +183,10 @@ async fn hold_with_a_running_command(
 ) -> (SessionId, CodexSessionInboundReceiver) {
     let session_id = new_session_id();
     let (queue, received) = codex_session_inbound(session_id);
-    scripted.service.attach_session(queue);
+    scripted.service.attach_session(queue.clone());
+    scripted
+        .service
+        .register_thread(THREAD.to_owned(), session_id);
     let release = Arc::clone(&scripted.dependencies.release);
     let service = Arc::clone(&scripted.service);
     let held = tokio::spawn(async move {
@@ -193,7 +196,7 @@ async fn hold_with_a_running_command(
             .let_go(
                 &service,
                 THREAD.to_owned(),
-                session_id,
+                &queue,
                 test_provider_account_id(),
                 settings,
             )

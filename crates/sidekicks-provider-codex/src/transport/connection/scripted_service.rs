@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Bytes;
 
 use crate::service::process::CodexListener;
-use crate::session::detached_conversation::{CodexDetachedFrame, CodexDetachedFrames};
+use crate::session::detached_conversation::{CodexDetachedFrames, CodexDetachedReceiver};
 use crate::session::errors::CodexError;
 use crate::transport::connection::{
     CodexAppServerConnection, CodexConnectionHandlers, ServiceMessageReader, ServiceMessageWriter,
@@ -104,7 +104,7 @@ pub(crate) fn connect_scripted_service(
 pub(crate) fn scripted_connection() -> (
     CodexAppServerConnection,
     ScriptedService,
-    mpsc::UnboundedReceiver<CodexDetachedFrame>,
+    CodexDetachedReceiver,
 ) {
     let (events, frames) = CodexDetachedFrames::new();
     let (connection, script) = connect_scripted_service(

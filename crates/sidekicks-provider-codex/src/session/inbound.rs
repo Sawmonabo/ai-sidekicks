@@ -110,6 +110,10 @@ pub(crate) enum CodexSessionInbound {
 /// A session's move onto another account, queued at the place among its frames where the service
 /// acknowledged it.
 pub(crate) struct CodexAccountMove {
+    /// The supervisor whose ordered login acknowledgment this move follows.
+    pub(crate) service: CodexServiceId,
+    /// An agent has its own binding but does not report the lead's switch.
+    pub(crate) is_agent: bool,
     /// The account the session moved onto.
     pub(crate) provider_account_id: ProviderAccountId,
     /// The binding its lead runs on, which moves with it, where a switch named the session; the
@@ -299,13 +303,10 @@ pub(crate) enum CodexSessionCall {
     /// them, ends the status sink's leg that ran there, and answers the runs they belonged to and
     /// the binding they ran under.
     DropTurns {
+        /// Ignore the exit if this queue has already moved to another service.
+        service: CodexServiceId,
         /// Where the dropped runs and the binding go.
         reply: oneshot::Sender<CodexDroppedTurns>,
-    },
-    /// Ends the live safety holds a process exit left on the session's turns.
-    EndSafetyHolds {
-        /// Answered once they ended.
-        reply: oneshot::Sender<()>,
     },
     /// Resumes the session's conversation in place on `service`, once the caller claimed the slot,
     /// and ends the turns the resume lists as ended that the session still owed an end.
@@ -386,6 +387,8 @@ pub(crate) enum CodexSessionCall {
 /// The sending half of one session's queue, which each service the session runs on holds.
 #[derive(Clone, Debug)]
 pub(crate) struct CodexSessionInboundSender {
+    /// An independent conversation owns its own transition queue, even on the lead's service.
+    pub(crate) agent_slots: Option<std::sync::Weak<crate::session::slots::CodexSessionSlots>>,
     session_id: SessionId,
     sender: mpsc::UnboundedSender<CodexSessionInbound>,
     depth: Arc<QueueDepth>,
@@ -459,6 +462,7 @@ pub(crate) fn codex_session_inbound(
     });
     (
         CodexSessionInboundSender {
+            agent_slots: None,
             session_id,
             sender,
             depth: Arc::clone(&depth),
@@ -467,7 +471,7 @@ pub(crate) fn codex_session_inbound(
     )
 }
 
-/// Drains `receiver` into `handler` until every sender is gone, each item and each deadline
+/// Drains `receiver` into `handler` through closure, each item and each deadline
 /// awaited whole before the next.
 pub(crate) async fn drain_codex_session_inbound(
     mut receiver: CodexSessionInboundReceiver,
@@ -503,7 +507,14 @@ pub(crate) async fn drain_codex_session_inbound(
                 handler.side_question_released(thread_id);
             }
             CodexSessionInbound::Call(call) => handler.call(call).await,
-            CodexSessionInbound::Lifecycle(call) => handler.lifecycle(call).await,
+            CodexSessionInbound::Lifecycle(call) => {
+                if matches!(&call, CodexLifecycleCall::LetGo { .. }) {
+                    // A held conversation can keep its sender through teardown. Stop
+                    // admission now and finish exports already queued behind the close.
+                    receiver.receiver.close();
+                }
+                handler.lifecycle(call).await;
+            }
             CodexSessionInbound::AccountMoved(account_move) => {
                 handler.account_moved(account_move).await;
             }
@@ -515,6 +526,11 @@ pub(crate) async fn drain_codex_session_inbound(
 }
 
 impl CodexSessionInboundSender {
+    /// Waits until a parked call can no longer return to this session.
+    pub(crate) async fn closed(&self) {
+        self.sender.closed().await;
+    }
+
     /// The session the queue is for.
     pub(crate) fn session_id(&self) -> SessionId {
         self.session_id

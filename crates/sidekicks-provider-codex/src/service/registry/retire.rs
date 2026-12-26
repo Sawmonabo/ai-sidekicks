@@ -1,6 +1,7 @@
 //! Retire withdrawn services exactly once. Keep failed stops registered under
 //! the original service and account until a later stop can confirm the end.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -8,6 +9,7 @@ use futures::future::join_all;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_std::mutex_lock::lock;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use super::transient::{retire_transient, withdrawn_refusal};
 use super::{CodexServiceRegistry, RegisteredServices, switching_home};
@@ -27,9 +29,9 @@ pub(super) enum Withdrawal {
 }
 
 /// What can publish a service for this account.
-pub(super) enum AccountAdmission {
+enum AccountAdmission {
     /// The identity shared by concurrent lookups until the last one finishes.
-    Resolving(Weak<()>),
+    Resolving(Weak<CancellationToken>),
     /// A withdrawal task is still running.
     Withdrawing,
     /// A failed withdrawal must finish before the home can be used again.
@@ -39,35 +41,74 @@ pub(super) enum AccountAdmission {
     },
 }
 
-/// A home resolution in flight. Withdrawal invalidates it under the registry lock.
-pub(super) struct HomeLookup<'a> {
+/// A home resolution or pending login. Withdrawal invalidates it even if a fresh
+/// login to the same account is permitted by the time the caller resumes.
+pub(in crate::service) struct HomeLookup<'a> {
     account: &'a ProviderAccountId,
-    identity: Arc<()>,
+    // A purge can outlive its lookup, even on a service paid for by another account.
+    pub(in crate::service) identity: Arc<CancellationToken>,
 }
 
-impl RegisteredServices {
-    /// Starts a home lookup, refusing a shutdown or account withdrawal.
-    pub(super) fn begin_lookup<'a>(
-        &mut self,
+/// Shared by registry lookups and pending logins on every service in this registry.
+#[derive(Default)]
+pub(in crate::service) struct AccountAdmissions(
+    Mutex<HashMap<ProviderAccountId, AccountAdmission>>,
+);
+
+impl AccountAdmissions {
+    /// Take the account's current admission identity or refuse a withdrawal.
+    pub(in crate::service) fn begin<'a>(
+        &self,
         account: &'a ProviderAccountId,
     ) -> Result<HomeLookup<'a>, CodexError> {
-        if self.is_shutting_down {
-            return Err(shut_down_refusal());
-        }
-        self.admissions.retain(
+        let mut admissions = lock(&self.0);
+        admissions.retain(
             |_, entry| !matches!(entry, AccountAdmission::Resolving(id) if id.strong_count() == 0),
         );
-        let identity = match self.admissions.get(account) {
+        let identity = match admissions.get(account) {
             Some(AccountAdmission::Resolving(id)) => id.upgrade(),
             Some(_) => return Err(withdrawn_refusal()),
             None => None,
         }
         .unwrap_or_default();
-        self.admissions.insert(
+        admissions.insert(
             account.clone(),
             AccountAdmission::Resolving(Arc::downgrade(&identity)),
         );
         Ok(HomeLookup { account, identity })
+    }
+
+    /// Refuse an earlier identity after withdrawal, even if the account was readmitted.
+    pub(in crate::service) fn check(&self, lookup: &HomeLookup<'_>) -> Result<(), CodexError> {
+        if matches!(
+            lock(&self.0).get(lookup.account),
+            Some(AccountAdmission::Resolving(id)) if id.ptr_eq(&Arc::downgrade(&lookup.identity))
+        ) {
+            Ok(())
+        } else {
+            Err(withdrawn_refusal())
+        }
+    }
+
+    /// Whether a withdrawal has claimed this account and has yet to confirm every stop.
+    pub(in crate::service) fn withdrawing(&self, account: &ProviderAccountId) -> bool {
+        matches!(
+            lock(&self.0).get(account),
+            Some(AccountAdmission::Withdrawing | AccountAdmission::Unconfirmed { .. })
+        )
+    }
+}
+
+impl RegisteredServices {
+    /// Starts a home lookup, refusing a shutdown or account withdrawal.
+    pub(super) fn begin_lookup<'a>(
+        &self,
+        account: &'a ProviderAccountId,
+    ) -> Result<HomeLookup<'a>, CodexError> {
+        if self.is_shutting_down {
+            return Err(shut_down_refusal());
+        }
+        self.admissions.begin(account)
     }
 
     /// A withdrawal can finish while an earlier lookup is awaiting disk access.
@@ -77,14 +118,8 @@ impl RegisteredServices {
         lookup: Option<&HomeLookup<'_>>,
         home: &Path,
     ) -> Result<(), CodexError> {
-        if let Some(lookup) = lookup
-            && !matches!(
-                self.admissions.get(lookup.account),
-                Some(AccountAdmission::Resolving(id))
-                    if id.ptr_eq(&Arc::downgrade(&lookup.identity))
-            )
-        {
-            return Err(withdrawn_refusal());
+        if let Some(lookup) = lookup {
+            self.admissions.check(lookup)?;
         }
         self.check_admission(lookup.map(|lookup| lookup.account), home)
     }
@@ -103,10 +138,8 @@ impl RegisteredServices {
         if self.replaced.iter().any(|service| {
             service.home().codex_home == home && self.withdrawing.contains_key(&service.id())
         }) || account.is_some_and(|account| {
-            matches!(
-                self.admissions.get(account),
-                Some(AccountAdmission::Withdrawing | AccountAdmission::Unconfirmed { .. })
-            ) || self.withdrawing.values().any(|id| id == account)
+            self.admissions.withdrawing(account)
+                || self.withdrawing.values().any(|id| id == account)
         }) {
             return Err(withdrawn_refusal());
         }
@@ -140,92 +173,122 @@ impl CodexServiceRegistry {
         account: &ProviderAccountId,
         scope: Withdrawal,
     ) -> Result<Option<JoinHandle<Result<(), CodexError>>>, CodexError> {
-        let mut holders = Vec::new();
-        let (lasting, transients, retained) = {
-            let mut registered = self.lock();
+        let retained = {
+            let registered = self.lock();
             if registered.is_shutting_down {
                 return Err(shut_down_refusal());
             }
-            let retained = match registered.admissions.get(account) {
+            let mut admissions = lock(&registered.admissions.0);
+            let retained = match admissions.get(account) {
                 Some(AccountAdmission::Unconfirmed { retained }) => {
                     *retained || matches!(scope, Withdrawal::Registered)
                 }
                 _ if matches!(scope, Withdrawal::Retry) => return Ok(None),
                 _ => matches!(scope, Withdrawal::Registered),
             };
-            if matches!(
-                registered
-                    .admissions
-                    .insert(account.clone(), AccountAdmission::Withdrawing),
-                Some(AccountAdmission::Withdrawing)
-            ) {
-                return Err(withdrawn_refusal());
+            match admissions.insert(account.clone(), AccountAdmission::Withdrawing) {
+                Some(AccountAdmission::Withdrawing) => return Err(withdrawn_refusal()),
+                Some(AccountAdmission::Resolving(identity)) => {
+                    if let Some(active) = identity.upgrade() {
+                        active.cancel();
+                    }
+                }
+                Some(AccountAdmission::Unconfirmed { .. }) | None => {}
             }
-            let removed: Vec<_> = registered
-                .by_home
-                .extract_if(|_, service| service.provider_account_id().as_ref() == Some(account))
-                .map(|(_, service)| service)
-                .collect();
-            for service in &removed {
-                registered.withdrawing.insert(service.id(), account.clone());
-            }
-            registered.replaced.extend(removed);
-            let lasting = registered
-                .replaced
-                .iter()
-                .filter(|service| {
-                    registered.withdrawing.get(&service.id()).map_or_else(
-                        || service.provider_account_id().as_ref() == Some(account),
-                        |withdrawing| withdrawing == account,
-                    )
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            let transients = registered.withdraw_account_transients(account, &mut holders);
-            for service in lasting.iter().chain(&transients) {
-                registered.withdrawing.insert(service.id(), account.clone());
-            }
-            (lasting, transients, retained)
+            retained
         };
-        // Dropping the last holder registers its cleanup under the same lock.
-        drop(holders);
         self.mcp_observations.forget_account(account);
-        // Native launches reuse this sign-in holder even after the service has stopped.
-        self.dependencies.switching.forget_account(account);
-        for service in lasting.iter().chain(&transients) {
-            if service.dependencies().guest.is_some() {
-                service.dependencies().switching.forget_account(account);
-            }
-        }
         let services = Arc::clone(&self.services);
-        let data = self.dependencies.data_folder.clone();
-        let drains = self.dependencies.drains.clone();
+        let dependencies = Arc::clone(&self.dependencies);
         let withdrawing = account.clone();
         Ok(Some(self.dependencies.tasks.spawn(async move {
+            // A startup may already be handing this login to a retained service.
+            // Wait for that receipt before claiming the exact supervisors using
+            // it. Never await a process, record or account home under this hold.
+            let account = &withdrawing;
+            let switching = &dependencies.switching;
+            let settled = switching.handing.write(withdrawing.clone()).await;
+            let mut holders = Vec::new();
+            let (lasting, transients) = {
+                let mut registered = lock(&services);
+                if registered.is_shutting_down {
+                    return Err(shut_down_refusal());
+                }
+                let mut removed: Vec<_> = registered
+                    .by_home
+                    .extract_if(|_, service| {
+                        service.provider_account_id().as_ref() == Some(account)
+                    })
+                    .map(|(_, service)| service)
+                    .collect();
+                removed.extend(
+                    registered
+                        .replacing
+                        .extract_if(|_, service| {
+                            service.provider_account_id().as_ref() == Some(account)
+                        })
+                        .map(|(_, service)| service),
+                );
+                for service in &removed {
+                    registered.withdrawing.insert(service.id(), account.clone());
+                }
+                registered.replaced.extend(removed);
+                let lasting = registered
+                    .replaced
+                    .iter()
+                    .filter(|service| {
+                        registered.withdrawing.get(&service.id()).map_or_else(
+                            || service.provider_account_id().as_ref() == Some(account),
+                            |withdrawing| withdrawing == account,
+                        )
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let transients = registered.withdraw_account_transients(account, &mut holders);
+                for service in lasting.iter().chain(&transients) {
+                    registered.withdrawing.insert(service.id(), account.clone());
+                }
+                (lasting, transients)
+            };
+            for service in lasting.iter().chain(&transients) {
+                service.dependencies().switching.withdraw();
+            }
+            switching.forget_account(account);
+            drop(settled);
+            // Dropping the last holder registers its cleanup under the same lock.
+            drop(holders);
+            let services = &services;
             let (lasting, transient) = tokio::join!(
-                join_all(
-                    lasting
-                        .iter()
-                        .map(|service| retire_service(&services, service))
-                ),
+                join_all(lasting.iter().map(|service| async move {
+                    // A confirmed login may still be waiting for its Start
+                    // event. Let the supervisor adopt that listener first.
+                    if service.uses_handed_login() && service.is_coming_back() {
+                        let _ready = service
+                            .join_start(service.dependencies().startup_timeout)
+                            .await;
+                    }
+                    retire_service(services, service).await
+                })),
                 join_all(
                     transients
                         .iter()
-                        .map(|service| retire_transient(&services, service))
+                        .map(|service| retire_transient(services, service))
                 ),
             );
             let confirmed = if retained {
-                let home = switching_home(&data);
-                confirm_account_stop(&data, &withdrawing, &drains, || {
-                    let registered = lock(&services);
+                let data = &dependencies.data_folder;
+                let home = switching_home(data);
+                confirm_account_stop(data, account, &dependencies.drains, || {
+                    let registered = lock(services);
                     registered
                         .by_home
                         .get(&home)
                         .into_iter()
                         .chain(
                             registered
-                                .replaced
-                                .iter()
+                                .replacing
+                                .values()
+                                .chain(&registered.replaced)
                                 .filter(|s| s.home().codex_home == home),
                         )
                         .cloned()
@@ -240,13 +303,11 @@ impl CodexServiceRegistry {
                 .chain(transient)
                 .chain([confirmed])
                 .collect();
-            let mut registered = lock(&services);
+            let mut admissions = lock(&switching.admissions.0);
             if result.is_ok() {
-                registered.admissions.remove(&withdrawing);
+                admissions.remove(&withdrawing);
             } else {
-                registered
-                    .admissions
-                    .insert(withdrawing, AccountAdmission::Unconfirmed { retained });
+                admissions.insert(withdrawing, AccountAdmission::Unconfirmed { retained });
             }
             result
         })))
@@ -337,11 +398,12 @@ pub(super) async fn retire_service(
             return Err(shut_down_refusal());
         }
         registered.withdrawing.remove(&service.id());
+        let unpublished = registered.replacing.remove(&service.id()).is_some();
         let before = registered.replaced.len();
         registered
             .replaced
             .retain(|item| !Arc::ptr_eq(item, service));
-        registered.replaced.len() != before
+        unpublished || registered.replaced.len() != before
     };
     if retired {
         service.dependencies().events.retired(service);
@@ -349,7 +411,8 @@ pub(super) async fn retire_service(
     Ok(())
 }
 
-fn report_retirement(result: Result<(), CodexError>) {
+/// Reports an incomplete retirement while leaving the service with its stop owner.
+pub(super) fn report_retirement(result: Result<(), CodexError>) {
     if let Err(error) = result {
         tracing::warn!(
             error = &error as &(dyn std::error::Error + 'static),

@@ -7,7 +7,6 @@
 //! refresh's answer, which carries the tokens.
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -15,9 +14,9 @@ use futures::FutureExt as _;
 use secrecy::SecretString;
 use serde::Serialize;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_provider::account::home_lock::AccountHomeFlights;
+use sidekicks_provider::account::home_lock::{AccountHomeFlights, AccountHomeLock};
+use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_std::mutex_lock::lock;
 use tokio_util::sync::CancellationToken;
 
@@ -26,7 +25,8 @@ use crate::account::auth_file::{
     CodexAuthTokens, is_same_token, read_codex_auth_tokens, serialize_secret,
 };
 use crate::auth_status::renew_codex_sign_in;
-use crate::service::home::{CodexHomeKind, resolve_codex_account_home};
+use crate::service::command::changed_command_home;
+use crate::service::home::{CodexHomeKind, CodexServiceHome, resolve_codex_account_folders};
 use crate::session::errors::CodexError;
 
 /// How long the renewing read waits, Codex's own bound on an `account/read`: its refresh and the
@@ -56,6 +56,8 @@ pub(crate) struct CodexRenewal {
 /// Shared by all readers of one exact credential and its renewal outcome.
 pub(crate) struct CredentialObservation {
     token: SecretString,
+    /// The directories selected under the home's hold, checked again before delivery.
+    pub(crate) folders: ProviderAccountFolders,
     /// A different credential, a failed renewal or removal invalidates an unsent answer.
     pub(crate) superseded: CancellationToken,
 }
@@ -119,6 +121,27 @@ impl CodexTokenRenewer {
         }
     }
 
+    /// Cancel outstanding deliveries under the home's sign-in hold. A refused
+    /// sign-in can leave the same rejected credential on disk.
+    pub(super) fn supersede_for_sign_in(&self, account: &ProviderAccountId) {
+        let mut observed = lock(&self.observed);
+        let Some(previous) = observed.remove(account) else {
+            return;
+        };
+        if let HomeCredential::Rejected(rejected) = &previous {
+            let current = Arc::new(CredentialObservation {
+                token: rejected.token.clone(),
+                folders: rejected.folders.clone(),
+                superseded: CancellationToken::new(),
+            });
+            observed.insert(account.clone(), HomeCredential::Rejected(current));
+        }
+        drop(observed);
+        if let Some(observation) = previous.active() {
+            observation.superseded.cancel();
+        }
+    }
+
     /// A new launch cannot rely on its remembered token if another service
     /// has since rejected a different token in the same account's home.
     pub(crate) fn has_rejected_login(&self, account: &ProviderAccountId) -> bool {
@@ -177,32 +200,29 @@ impl CodexTokenRenewer {
     fn observe(
         &self,
         account: &ProviderAccountId,
+        folders: ProviderAccountFolders,
         tokens: CodexAuthTokens,
-        rejected: bool,
+        mut rejected: bool,
     ) -> CodexRenewal {
         let mut observed = lock(&self.observed);
         if let Some(known) = observed.get(account)
             && let Some(observation) = known.active()
             && is_same_token(&observation.token, &tokens.access_token)
         {
-            match known {
-                HomeCredential::Rejected(_) => {
-                    return CodexRenewal {
-                        tokens: None,
-                        observation,
-                    };
-                }
-                HomeCredential::Usable(_) if !rejected => {
-                    return CodexRenewal {
-                        tokens: Some(tokens),
-                        observation,
-                    };
-                }
-                HomeCredential::Usable(_) => {}
+            // A new selection supersedes deliveries even for an unchanged token.
+            // Reusing the same refused token cannot clear its rejection.
+            let was_rejected = matches!(known, HomeCredential::Rejected(_));
+            rejected |= was_rejected;
+            if observation.folders == folders && rejected == was_rejected {
+                return CodexRenewal {
+                    tokens: (!rejected).then_some(tokens),
+                    observation,
+                };
             }
         }
         let observation = Arc::new(CredentialObservation {
             token: tokens.access_token.clone(),
+            folders,
             superseded: CancellationToken::new(),
         });
         let current = if rejected {
@@ -221,10 +241,14 @@ impl CodexTokenRenewer {
         }
     }
 
-    /// The binding store a hand-back moves a session's lead binding in where its queue took no
-    /// move; `None` once the legs are gone.
-    pub(crate) fn bindings(&self) -> Option<Arc<dyn RuntimeBindingWriter>> {
-        self.legs.upgrade().map(|legs| Arc::clone(&legs.bindings))
+    /// Serializes a hand-back's credential read and login with the home's account acts.
+    pub(crate) fn home_lock(&self) -> Option<Arc<AccountHomeLock>> {
+        self.legs.upgrade()?.account_home_lock.port().cloned()
+    }
+
+    /// The owner of service registrations and binding moves for a hand-back.
+    pub(crate) fn account_legs(&self) -> Option<Arc<CodexAccountLegs>> {
+        self.legs.upgrade()
     }
 
     /// Judges `refused`, the access token Codex refused for `provider_account_id`, against that
@@ -250,7 +274,10 @@ impl CodexTokenRenewer {
             .token_renewals
             .get_or_init(|| AccountHomeFlights::new(Arc::clone(home_lock)));
         loop {
-            home_lock.wait_out_sign_in(&provider_account_id).await;
+            home_lock
+                .wait_out_sign_in(&provider_account_id)
+                .await
+                .map_err(|_| changed_command_home())?;
             let renewing = Arc::clone(&legs);
             let marks = Arc::clone(home_lock);
             let renewer = self.clone();
@@ -301,24 +328,27 @@ impl CodexAccountLegs {
     ) -> Result<CodexRenewal, CodexRenewalFailed> {
         // The flight can outlive its caller and wait behind a removal or sign-in.
         // Resolve registration only after the flight owns the home.
-        let home =
-            resolve_codex_account_home(&self.dependencies.provider_accounts, account).await?;
-        if !matches!(home.kind, CodexHomeKind::Account(_)) {
+        let (folders, kind) =
+            resolve_codex_account_folders(&self.dependencies.provider_accounts, account).await?;
+        if !matches!(kind, CodexHomeKind::Account(_)) {
             return Err(DriverError::Internal("The account no longer uses ChatGPT.".into()).into());
         }
-        let before = read_home_sign_in(&home.codex_home).await?;
+        let before = read_home_sign_in(&folders).await?;
         if !is_same_token(&before.access_token, refused) || renewer.is_dead(account, refused) {
-            return Ok(renewer.observe(account, before, false));
+            return Ok(renewer.observe(account, folders, before, false));
         }
-        let folder = home.codex_home.clone();
+        let home = CodexServiceHome {
+            codex_home: folders.configuration_folder.clone(),
+            kind,
+        };
         self.registry
-            .read_on_home(home, |service| async move {
+            .read_on_home(home, &folders, |service| async move {
                 renew_codex_sign_in(&*service.connection()?, CODEX_RENEWING_READ_TIMEOUT).await
             })
             .await?;
-        let after = read_home_sign_in(&folder).await?;
+        let after = read_home_sign_in(&folders).await?;
         let rejected = is_same_token(&after.access_token, refused);
-        Ok(renewer.observe(account, after, rejected))
+        Ok(renewer.observe(account, folders, after, rejected))
     }
 }
 
@@ -344,10 +374,11 @@ impl From<CodexError> for CodexRenewalFailed {
     }
 }
 
-// The `ChatGPT` sign-in's tokens in `codex_home`'s `auth.json`. Fails where it cannot be read or
-// holds none.
-async fn read_home_sign_in(codex_home: &Path) -> Result<CodexAuthTokens, CodexRenewalFailed> {
-    read_codex_auth_tokens(codex_home)
+// A renewal needs a ChatGPT sign-in in the selected home.
+async fn read_home_sign_in(
+    folders: &ProviderAccountFolders,
+) -> Result<CodexAuthTokens, CodexRenewalFailed> {
+    read_codex_auth_tokens(folders)
         .await
         .map_err(|error| DriverError::Internal(Box::new(error)))?
         .ok_or_else(|| {

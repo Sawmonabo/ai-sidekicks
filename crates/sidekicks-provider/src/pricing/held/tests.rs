@@ -217,6 +217,7 @@ impl Bench {
             &[sessionless_usage_turn_statement(
                 &turn_id,
                 &account("account-a"),
+                None,
                 &instant(THIS_START),
                 &instant(THIS_START),
                 &spend,

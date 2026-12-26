@@ -12,8 +12,8 @@
 //!   stored, never across the person's round trip. A new account's id and home are minted at the
 //!   start and held in memory; its row is written only once the status read after the flow names
 //!   who signed in, with billing `unknown` and the kind of sign-in the read reports. Any other end
-//!   has the minted home removed, signed out first where its flow launched, and writes no
-//!   row. A sign-in on a registered account makes its home again first where it went missing, and
+//!   writes no row. The broker removes the minted home after signing out a launched flow only
+//!   once its writer has stopped. A sign-in on a registered account restores a missing home and
 //!   keeps its row whatever the end, storing the status read it took and its kind of sign-in,
 //!   unless the home's sign-in changed since the flow started (a reset or another credential),
 //!   which fails the attempt with nothing written. A row written goes out as `accountChanged`
@@ -56,7 +56,7 @@ use self::attempt::{Reservation, abandon};
 use self::opening::Opening;
 use crate::account::credential_home::CredentialHome;
 use crate::account::errors::ProviderAccountRegistryError;
-use crate::account::home_lock::AccountHomeLock;
+use crate::account::home_lock::{AccountHomeLock, SigningInMark};
 use crate::account::registry::{MintedAccount, ProviderAccountRegistry, RegisteredAccount};
 use crate::driver::contract::account::{
     ProviderAccountLegs, ProviderSignInInput, ProviderSignInLegs,
@@ -105,11 +105,14 @@ pub trait SignedInAccountWatcher: Send + Sync {
 /// in flight from start through settlement, one act per account at a time but for switches
 /// and starts, which share one hold: each begins in the same step that finds the account free, so
 /// none of them starts in a home another is using, and the observer reads none of them.
-/// A reset or removal is refused while the account is held. Other operations wait.
+/// A reset or removal is refused while the account is held. Other operations wait
+/// unless the sign-in could not confirm its writer stopped.
 #[derive(Default)]
 pub struct AccountsInFlight {
     // The accounts held.
     accounts: Mutex<HashSet<ProviderAccountId>>,
+    // The broker's original attempts distinguish a temporary hold from a retained writer.
+    attempts: Arc<Mutex<LiveAttempts>>,
     // Signaled each time an account is let go, so every wait for one tries again.
     freed: Notify,
 }
@@ -121,13 +124,16 @@ pub struct InFlightGuard {
     account_id: ProviderAccountId,
 }
 
-/// Why a sign-in start, a code submit or a cancel failed; a failed start leaves no attempt, no
-/// row and no minted home behind.
+/// Why a sign-in start, code submission or cancellation failed. A failed start admits
+/// no new account. A possible writer keeps its reservation and any recovery mark.
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderSignInError {
     /// The account is in use, so a reset or removal cannot begin.
     #[error("another operation is using this account")]
     InFlight,
+    /// The previous attempt failed without proof that its writer stopped.
+    #[error(transparent)]
+    Unconfirmed(#[from] DomainError),
     /// No sign-in legs are registered for the provider.
     #[error("the provider's sign-in cannot be brokered")]
     Unsupported,
@@ -178,6 +184,8 @@ struct AttemptServices {
     accounts_in_flight: Arc<AccountsInFlight>,
     attempts: Arc<Mutex<LiveAttempts>>,
     tasks: TaskTracker,
+    // The permanent broker stop. An aborted erase must not release a possible writer.
+    shutdown: CancellationToken,
     stopping: CancellationToken,
 }
 
@@ -207,6 +215,8 @@ struct StartPlace {
 /// An attempt listed until settlement. A device-code attempt occupies only its account.
 struct LiveAttempt {
     account_id: ProviderAccountId,
+    // Removing this attempt drops the renewal barrier before the account guard wakes waiters.
+    signing_in: Option<SigningInMark>,
     holds_browser: bool,
     is_replaced: bool,
     is_canceled_by_person: bool,
@@ -247,8 +257,8 @@ enum AttemptStage {
         /// Whether the flow waits for a pasted code.
         is_waiting_for_code: bool,
     },
-    /// Its flow has ended and its status read is being stored; a start on its account waits for it
-    /// to settle, and nothing else reaches it.
+    /// The flow accepts no more input. Its home mark tells waiters when settlement
+    /// cannot release the account or browser slot.
     Settling,
 }
 
@@ -276,9 +286,10 @@ impl ProviderSignInBroker {
                 publisher,
                 watcher,
                 home_lock,
+                attempts: Arc::clone(&accounts_in_flight.attempts),
                 accounts_in_flight,
-                attempts: Arc::new(Mutex::new(LiveAttempts::default())),
                 tasks: TaskTracker::new(),
+                shutdown: stopping.clone(),
                 stopping,
             },
             legs: Arc::new(legs),
@@ -356,10 +367,10 @@ impl ProviderSignInBroker {
 
     /// Stop accepting starts, cancel open flows and wait up to `bound` for settlement.
     /// A provider that already finished supplies the result even if Stop raced it.
-    /// Unadmitted homes are removed after any launched provider has signed out.
+    /// Unadmitted homes with unconfirmed writers retain their recovery marks.
     /// Returns whether all attempts settled.
     pub async fn stop(&self, bound: Duration) -> bool {
-        self.attempt.stopping.cancel();
+        self.attempt.shutdown.cancel();
         self.wait_for_accounts(bound).await
     }
 
@@ -411,9 +422,21 @@ impl AccountsInFlight {
         })
     }
 
-    /// Waits until `take` answers, trying it now and again each time any account is let go, with
-    /// no timer: `take` is where the caller puts its account in flight through [`Self::begin`],
-    /// under its own lock, once nothing holds it. Dropping the wait leaves nothing behind.
+    /// Try to take the account, returning `None` only for a hold worth waiting on.
+    /// A sign-in retained until shutdown refuses the operation instead.
+    pub fn begin_or_wait(
+        self: &Arc<Self>,
+        account_id: &ProviderAccountId,
+    ) -> Result<Option<InFlightGuard>, DomainError> {
+        let guard = self.begin(account_id.clone());
+        if guard.is_none() {
+            lock(&self.attempts).check_available(Some(account_id), false)?;
+        }
+        Ok(guard)
+    }
+
+    /// Retry `take` on release or a retained writer. Return a refusal as soon as
+    /// [`Self::begin_or_wait`] reports one. Dropping the wait leaves nothing behind.
     pub async fn take_when_free<Taken>(&self, mut take: impl FnMut() -> Option<Taken>) -> Taken {
         loop {
             let mut freed = std::pin::pin!(self.freed.notified());
@@ -446,6 +469,7 @@ impl From<ProviderSignInError> for HandlerError {
                 "Another operation is using this account",
                 RefusalCode::ProviderAccountSignInInFlight,
             )),
+            ProviderSignInError::Unconfirmed(refusal) => Self::Refused(refusal),
             ProviderSignInError::Unsupported => Self::Refused(DomainError::new(
                 "The provider's sign-in cannot be brokered",
                 RefusalCode::ProviderAccountSignInUnsupported,
@@ -473,22 +497,22 @@ impl AttemptServices {
     // fails, once nothing is in its way: a switch onto the account or its home's reset is waited
     // out first, ending nothing, then each open attempt in the way is ended as replaced and waited
     // out until it has settled, and the account is taken in one hold of the live attempts, again
-    // where another start took it first. `None`, the minted home removed, where the broker stops or
-    // the caller stops waiting first.
+    // where another start took it first. Remove this request's minted home if its caller
+    // leaves, the broker stops or a previous writer cannot be confirmed stopped.
     async fn reserve(
         &self,
         starting: StartingAttempt,
         opening: &mut Opening,
-    ) -> Option<Reservation> {
+    ) -> Result<Reservation, ProviderSignInError> {
         let reserved = self
             .accounts_in_flight
             .take_when_free(|| self.reserve_or_replace(&starting));
         // The stop is checked first, so a start waiting as the broker stops starts nothing.
         let in_flight_guard = tokio::select! {
             biased;
-            () = self.stopping.cancelled() => None,
-            () = opening.closed() => None,
-            in_flight_guard = reserved => Some(in_flight_guard),
+            () = self.stopping.cancelled() => Err(ProviderSignInError::StartEnded),
+            () = opening.closed() => Err(ProviderSignInError::StartEnded),
+            in_flight_guard = reserved => in_flight_guard,
         };
         let StartingAttempt {
             attempt_id,
@@ -498,15 +522,17 @@ impl AttemptServices {
             minted,
             ..
         } = starting;
-        let Some(in_flight_guard) = in_flight_guard else {
-            if let Some(minted) = minted {
-                abandon(&self.registry, minted, None).await;
+        let in_flight_guard = match in_flight_guard {
+            Ok(guard) => guard,
+            Err(error) => {
+                if let Some(minted) = minted {
+                    abandon(&self.registry, minted, None).await;
+                }
+                return Err(error);
             }
-            return None;
         };
-        Some(Reservation {
+        Ok(Reservation {
             _in_flight_guard: in_flight_guard,
-            signing_in: None,
             services: self.clone(),
             attempt_id,
             provider,
@@ -522,8 +548,16 @@ impl AttemptServices {
     // as replaced, the cancel sent on a task of its own, and answers `None`. While a switch onto
     // the account or its home's reset holds it, it answers `None` and ends nothing, so no attempt
     // is ended for a start that cannot yet take its account.
-    fn reserve_or_replace(&self, starting: &StartingAttempt) -> Option<InFlightGuard> {
+    fn reserve_or_replace(
+        &self,
+        starting: &StartingAttempt,
+    ) -> Option<Result<InFlightGuard, ProviderSignInError>> {
         let mut live = lock(&self.attempts);
+        // Check before canceling another flow, even while an earlier start is queued.
+        if let Err(error) = live.check_available(Some(&starting.account_id), starting.holds_browser)
+        {
+            return Some(Err(error.into()));
+        }
         // Two starts woken by the same release must reserve in request order.
         // Device-code starts on unrelated accounts proceed independently.
         for earlier in &live.waiting {
@@ -566,6 +600,7 @@ impl AttemptServices {
             starting.attempt_id.clone(),
             LiveAttempt {
                 account_id: starting.account_id.clone(),
+                signing_in: None,
                 holds_browser: starting.holds_browser,
                 is_replaced: false,
                 is_canceled_by_person: false,
@@ -574,7 +609,7 @@ impl AttemptServices {
                 },
             },
         );
-        Some(in_flight_guard)
+        Some(Ok(in_flight_guard))
     }
 }
 
@@ -588,6 +623,21 @@ impl Drop for StartPlace {
 }
 
 impl LiveAttempts {
+    fn check_available(
+        &self,
+        account: Option<&ProviderAccountId>,
+        browser: bool,
+    ) -> Result<(), DomainError> {
+        for attempt in self.attempts.values() {
+            if attempt.conflicts(account, browser)
+                && let Some(mark) = &attempt.signing_in
+            {
+                mark.check_available()?;
+            }
+        }
+        Ok(())
+    }
+
     // Retain a full connection's worth of outcomes for racing requests. The
     // broker can forget older attempts without anyone inferring that they failed.
     fn remember(&mut self, id: AttemptId, outcome: ProviderSignInOutcome) {
@@ -604,8 +654,7 @@ impl LiveAttempts {
         let mut is_in_the_way = false;
         let mut cancels = Vec::new();
         for attempt in self.attempts.values_mut() {
-            let is_on_machine = holds_browser && attempt.holds_browser;
-            if attempt.account_id != *account_id && !is_on_machine {
+            if !attempt.conflicts(Some(account_id), holds_browser) {
                 continue;
             }
             is_in_the_way = true;
@@ -622,6 +671,10 @@ impl LiveAttempts {
 }
 
 impl LiveAttempt {
+    fn conflicts(&self, account: Option<&ProviderAccountId>, browser: bool) -> bool {
+        account == Some(&self.account_id) || (browser && self.holds_browser)
+    }
+
     // Asks the attempt to end for the person's own cancel, noted where it takes one, so its end
     // reads canceled even where a newer start replaced it meanwhile.
     fn ask_cancel_for_person(&mut self) -> CancelAsk {

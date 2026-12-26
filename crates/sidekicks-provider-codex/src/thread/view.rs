@@ -316,7 +316,8 @@ pub(crate) fn read_thread(reply: &RawValue, method: &str) -> Result<CodexThreadV
             ),
             cause: None,
         })?;
-    let (Some(id), Some(session_id)) = (thread.id.filter(|id| !id.is_empty()), thread.session_id)
+    let valid = |id: &String| !id.is_empty() && id.trim() == id;
+    let (Some(id), Some(session_id)) = (thread.id.filter(valid), thread.session_id.filter(valid))
     else {
         return Err(CodexError::Transport {
             detail: format!(

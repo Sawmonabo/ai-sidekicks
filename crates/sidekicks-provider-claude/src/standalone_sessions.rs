@@ -43,7 +43,7 @@ use crate::spawn::environment::compose_claude_scratch_folder;
 use crate::spawn::launch::ClaudeProcessLauncher;
 use crate::spawn::launch::installed_build::resolve_claude_build;
 use crate::spawn::one_shot_command::{
-    ClaudeOneShotError, ClaudeOneShotExit, run_claude_one_shot_reply,
+    ClaudeCommandInput, ClaudeOneShotError, ClaudeOneShotExit, run_claude_one_shot_reply,
 };
 
 impl ClaudeDriver {
@@ -236,6 +236,7 @@ async fn run_claude_agents(
         account_home,
         &working_folder,
         CLAUDE_AGENTS_LIST_MAX_BYTES,
+        ClaudeCommandInput::KeepErrors,
     )
     .await
     .map_err(ClaudeAgentsListError::Run)?;

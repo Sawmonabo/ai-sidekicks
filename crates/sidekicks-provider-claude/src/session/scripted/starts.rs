@@ -21,6 +21,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::{
     ProgramStart, StandInKeychain, harness_test_name, run_keychain_tool_stand_in,
 };
+use sidekicks_provider::account::read_folder::ReadFolderSelection;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::GetCapabilitiesResult;
 use sidekicks_provider::driver::session_control::SubagentDefinition;
@@ -494,6 +495,7 @@ impl ClaudeProcessStarts for ScriptedStarts {
         &self,
         _guest: Option<Arc<sidekicks_provider::wsl::GuestHome>>,
         _environment: Vec<(String, String)>,
+        _temporary: ReadFolderSelection,
     ) -> BoxFuture<'_, Result<GetCapabilitiesResult, DriverError>> {
         async { Err(DriverError::Internal("no capabilities scripted".into())) }.boxed()
     }
@@ -576,10 +578,15 @@ impl ClaudeProcessStarts for ScriptedStarts {
 
     fn start_mcp_probe(
         &self,
-        _request: ClaudeMcpProbeProcessRequest,
+        request: ClaudeMcpProbeProcessRequest,
     ) -> BoxFuture<'_, Result<ClaudeMcpProcess, ClaudeLaunchError>> {
-        let probe = self.lock().mcp_probes.pop_front();
         async move {
+            request
+                .home
+                .checked_token(&request.environment, request.guest.as_deref())
+                .await
+                .map_err(ClaudeLaunchError::Spawn)?;
+            let probe = self.lock().mcp_probes.pop_front();
             let channel = probe.ok_or_else(|| spawn_failure("no probe scripted"))?;
             let channel: Arc<dyn ClaudeProcessChannel> = channel;
             Ok(ClaudeMcpProcess {

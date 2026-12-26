@@ -1,9 +1,6 @@
-//! One calibration run: the installed Codex started on a throwaway home in the one scratch folder
-//! runs take in turn, pointed at a loopback stand-in for the model endpoint and at the catalog its
-//! own service printed, asked one turn on the model and window measured, and the compaction limit
-//! it logs for that turn read off its JSON trace. The scratch folder goes when the run ends, failed
-//! or not; one a crash left goes before the next daemon run's first. One path keeps Codex's own
-//! socket and lock for the throwaway home to one pair.
+//! Each calibration runs the installed Codex in a private home against a loopback model endpoint
+//! and its service's own catalog. The run reads the compaction limit from one turn's JSON trace.
+//! A late launch cannot reach the next run's home, catalog or socket.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -12,9 +9,12 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sidekicks_platforms::{PathRules, create_private_folder};
+use sidekicks_platforms::{PathRules, Spawner};
+use sidekicks_provider::account::read_folder::{CALIBRATION_CATALOG, CALIBRATION_HOME, ReadFolder};
+use sidekicks_provider::wsl::GuestHome;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::oneshot;
+use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use crate::app_server_protocol::{THREAD_START_METHOD, TURN_START_METHOD};
@@ -23,10 +23,10 @@ use crate::calibration::process::CalibrationChild;
 use crate::calibration::stand_in::ModelEndpointStandIn;
 use crate::lifecycle::naming::lockdown::write_exec_overrides;
 use crate::model_windows::{CodexCatalogReading, read_codex_service_model_windows};
+use crate::service::command::child::ScratchFolder;
 use crate::service::command::read_codex_model_catalog_dump;
 use crate::service::command_line::{CodexServiceCommandLineInput, compose_codex_service_arguments};
 use crate::service::home::CodexServiceKind;
-use crate::service::registry::home_socket_path;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::start::compose_codex_native_launch;
 use crate::service::telemetry_switches::exporters_off_overrides;
@@ -40,9 +40,6 @@ use crate::version::CODEX_CLIENT_NAME;
 
 /// The folder under the daemon's data folder that holds the runs' scratch folder.
 pub(crate) const CALIBRATION_FOLDER_NAME: &str = "codex-calibration";
-
-/// The scratch folder every run takes in turn, inside the calibration folder.
-const SCRATCH_FOLDER_NAME: &str = "run";
 
 /// How long one run may take, from Codex's start to its limit line: a start, a handshake and one
 /// turn against a loopback endpoint.
@@ -191,84 +188,56 @@ pub(super) fn compose_codex_calibration_catalog(
 }
 
 /// Measures where `service`'s Codex build compacts `model_id` on `catalog`'s window: the limit it
-/// logs for one turn plus the fallback buffer the model's token budget adds. The caller holds the
-/// runs' turn, since every run takes the one scratch folder. Fails as [`CodexCalibrationError`]
-/// says.
+/// logs for one turn plus the fallback buffer the model's token budget adds. The caller serializes
+/// runs through cleanup. Fails as [`CodexCalibrationError`] says.
 pub(super) async fn measure_codex_compaction_limit(
     service: &CodexService,
     catalog: &CodexCalibrationCatalog,
     model_id: &str,
 ) -> Result<u64, CodexCalibrationError> {
     let dependencies = service.dependencies();
-    let root = dependencies
+    let guest = dependencies
         .guest
-        .as_ref()
-        .map_or(&dependencies.data_folder, |guest| &guest.data);
-    let scratch = root.join(CALIBRATION_FOLDER_NAME).join(SCRATCH_FOLDER_NAME);
-    let (host, local) = if let Some(guest) = &dependencies.guest {
-        let local = PathBuf::from(PathRules::NATIVE.posix_form(&scratch));
-        let host = guest.host_path(&local);
-        // Startup never wakes a distribution to sweep scratch left by a crash.
-        if let Err(error) = tokio::fs::remove_dir_all(&host).await
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            return Err(CodexCalibrationError::FolderRemoval(error));
-        }
-        (host, local)
-    } else {
-        (scratch.clone(), scratch)
-    };
-    let limit = run_in_scratch_folder(host, async |_folder| {
-        tokio::time::timeout(
-            CALIBRATION_RUN_DEADLINE,
-            run_calibration_turn(
-                service,
-                &local,
-                &catalog.dump,
-                model_id,
-                catalog.window_tokens,
-            ),
+        .as_deref()
+        .map(|home| (home, &dependencies.spawner));
+    let limit = run_in_scratch_folder(&dependencies.data_folder, guest, async |folder| {
+        let deadline = Instant::now() + CALIBRATION_RUN_DEADLINE;
+        run_calibration_turn(
+            service,
+            folder,
+            &catalog.dump,
+            model_id,
+            catalog.window_tokens,
+            deadline,
         )
         .await
-        .map_err(CodexCalibrationError::DeadlinePassed)?
     })
     .await?;
     Ok(limit.saturating_add(catalog.fallback_buffer_tokens))
 }
 
-/// Removes the calibration folder under `data_folder` and whatever scratch a crashed run left in
-/// it; a folder that cannot be removed is logged and left, since the next daemon run tries again.
-pub(super) async fn remove_left_calibration_folder(data_folder: &Path) {
-    let folder = data_folder.join(CALIBRATION_FOLDER_NAME);
-    if let Err(error) = tokio::fs::remove_dir_all(&folder).await
-        && error.kind() != io::ErrorKind::NotFound
-    {
-        tracing::warn!(
-            error = &error as &(dyn std::error::Error + 'static),
-            folder = %folder.display(),
-            "the codex calibration folder a former run left could not be removed"
-        );
-    }
-}
-
-/// Runs `run` in the scratch folder `folder`, made first, and removes the folder after it, failed
-/// or not. Fails with the run's own failure, else when the folder could not be made or removed.
+/// Remove the original folder after a confirmed stop or a start refused before dispatch.
 async fn run_in_scratch_folder<Output>(
-    folder: PathBuf,
-    run: impl AsyncFnOnce(&Path) -> Result<Output, CodexCalibrationError>,
+    data: &Path,
+    guest: Option<(&GuestHome, &Spawner)>,
+    run: impl AsyncFnOnce(&mut ScratchFolder) -> Result<Output, CodexCalibrationError>,
 ) -> Result<Output, CodexCalibrationError> {
-    create_private_folder(&folder).map_err(CodexCalibrationError::Folder)?;
-    let ran = run(&folder).await;
-    let removed = tokio::fs::remove_dir_all(&folder).await;
+    let folder = ReadFolder::create_calibration(data, guest, &crate::DESCRIPTOR)
+        .await
+        .map_err(|error| CodexCalibrationError::Folder(io::Error::other(error)))?;
+    let mut scratch = ScratchFolder::new(folder);
+    let ran = run(&mut scratch).await;
+    let removed = match scratch.take_if_vacant() {
+        Some(folder) => folder.try_remove().await.map_err(io::Error::other),
+        None => Err(io::Error::other("calibration child exit is unconfirmed")),
+    };
     match (ran, removed) {
         (Ok(output), Ok(())) => Ok(output),
         (Ok(_output), Err(error)) => Err(CodexCalibrationError::FolderRemoval(error)),
         (Err(error), Ok(())) => Err(error),
         (Err(error), Err(removal)) => {
-            // The run's own failure is the one returned; the folder it left is named here.
             tracing::warn!(
                 error = &removal as &(dyn std::error::Error + 'static),
-                folder = %folder.display(),
                 "a failed codex calibration run's scratch folder could not be removed"
             );
             Err(error)
@@ -280,82 +249,91 @@ async fn run_in_scratch_folder<Output>(
 // and its logged limit read; the process and the stand-in end with the run.
 async fn run_calibration_turn(
     service: &CodexService,
-    folder: &Path,
-    dump: &str,
+    run: &mut ScratchFolder,
+    dump: &Arc<str>,
     model_id: &str,
     window_tokens: u64,
+    deadline: Instant,
 ) -> Result<u64, CodexCalibrationError> {
-    let dependencies = service.dependencies();
-    let paths = |name: &str| {
-        let path = folder.join(name);
-        if let Some(guest) = &dependencies.guest {
-            let local = PathBuf::from(PathRules::NATIVE.posix_form(&path));
-            (guest.host_path(&local), local)
-        } else {
-            (path.clone(), path)
+    let (stand_in, selected, socket, mut child, standard_error) = timeout_at(deadline, async {
+        let dependencies = service.dependencies();
+        let selected = run
+            .folder()
+            .prepare_calibration(Arc::clone(dump))
+            .await
+            .map_err(CodexCalibrationError::Folder)?;
+        let local_path = |name: &str| {
+            let path = selected.path().join(name);
+            if dependencies.guest.is_some() {
+                PathBuf::from(PathRules::NATIVE.posix_form(&path))
+            } else {
+                path
+            }
+        };
+        let home = local_path(CALIBRATION_HOME);
+        // Keep the socket short under the unique run name. Codex creates its private parent.
+        let socket = local_path("c/s");
+        let catalog = local_path(CALIBRATION_CATALOG);
+        let stand_in = ModelEndpointStandIn::for_service(service)
+            .await
+            .map_err(CodexCalibrationError::StandIn)?;
+        let executable = dependencies
+            .program
+            .resolve(service.home())
+            .await
+            .map_err(CodexError::Driver)?;
+        let mut arguments = compose_codex_service_arguments(&CodexServiceCommandLineInput {
+            // The run's own scratch home, which the daemon manages.
+            kind: CodexServiceKind::Account,
+            listen_address: format!("unix://{}", socket.display()),
+            additional_config_overrides: exporters_off_overrides(),
+        });
+        let provider_entry = format!("model_providers.{STAND_IN_PROVIDER_ID}");
+        arguments.extend(write_exec_overrides(vec![
+            // The throwaway home syncs no plugin catalog and snapshots no shell: neither sets the
+            // limit, and each would start processes, the plugin sync a fetch over the network.
+            ("features.plugins".to_owned(), Value::from(false)),
+            ("features.shell_snapshot".to_owned(), Value::from(false)),
+            (
+                "model_provider".to_owned(),
+                Value::from(STAND_IN_PROVIDER_ID),
+            ),
+            (
+                format!("{provider_entry}.name"),
+                Value::from(STAND_IN_PROVIDER_ID),
+            ),
+            (
+                format!("{provider_entry}.base_url"),
+                Value::from(stand_in.base_url.clone()),
+            ),
+            (
+                "model_catalog_json".to_owned(),
+                Value::from(catalog.display().to_string()),
+            ),
+        ]));
+        let mut launch =
+            compose_codex_native_launch(&dependencies.data_folder, &executable, arguments)
+                .await?
+                .launch;
+        launch
+            .environment
+            .retain(|(name, _)| name != "CODEX_SQLITE_HOME");
+        for (name, value) in [
+            ("CODEX_HOME", home.display().to_string()),
+            ("RUST_LOG", LIMIT_TRACE_FILTER.to_owned()),
+            ("LOG_FORMAT", "json".to_owned()),
+        ] {
+            launch.environment.retain(|(held, _)| held != name);
+            launch.environment.push((name.to_owned(), value));
         }
-    };
-    let (host_home, home) = paths("home");
-    create_private_folder(&host_home).map_err(CodexCalibrationError::Folder)?;
-    let (host_catalog, catalog) = paths("catalog.json");
-    tokio::fs::write(&host_catalog, dump)
-        .await
-        .map_err(CodexCalibrationError::Folder)?;
-    let stand_in = ModelEndpointStandIn::for_service(service)
-        .await
-        .map_err(CodexCalibrationError::StandIn)?;
-    let executable = dependencies
-        .program
-        .resolve(service.home())
-        .await
-        .map_err(CodexError::Driver)?;
-    let mut arguments = compose_codex_service_arguments(&CodexServiceCommandLineInput {
-        // The run's own scratch home, which the daemon manages.
-        kind: CodexServiceKind::Account,
-        listen_address: "unix://".to_owned(),
-        additional_config_overrides: exporters_off_overrides(),
-    });
-    let provider_entry = format!("model_providers.{STAND_IN_PROVIDER_ID}");
-    arguments.extend(write_exec_overrides(vec![
-        // The throwaway home syncs no plugin catalog and snapshots no shell: neither sets the
-        // limit, and each would start processes, the plugin sync a fetch over the network.
-        ("features.plugins".to_owned(), Value::from(false)),
-        ("features.shell_snapshot".to_owned(), Value::from(false)),
-        (
-            "model_provider".to_owned(),
-            Value::from(STAND_IN_PROVIDER_ID),
-        ),
-        (
-            format!("{provider_entry}.name"),
-            Value::from(STAND_IN_PROVIDER_ID),
-        ),
-        (
-            format!("{provider_entry}.base_url"),
-            Value::from(stand_in.base_url.clone()),
-        ),
-        (
-            "model_catalog_json".to_owned(),
-            Value::from(catalog.display().to_string()),
-        ),
-    ]));
-    let mut launch = compose_codex_native_launch(&dependencies.data_folder, &executable, arguments)
-        .await?
-        .launch;
-    launch
-        .environment
-        .retain(|(name, _)| name != "CODEX_SQLITE_HOME");
-    for (name, value) in [
-        ("CODEX_HOME", home.display().to_string()),
-        ("RUST_LOG", LIMIT_TRACE_FILTER.to_owned()),
-        ("LOG_FORMAT", "json".to_owned()),
-    ] {
-        launch.environment.retain(|(held, _)| held != name);
-        launch.environment.push((name.to_owned(), value));
-    }
-    launch.working_folder = folder.to_owned();
-    let (mut child, standard_error) = CalibrationChild::start(service, launch)
-        .await
-        .map_err(CodexCalibrationError::Process)?;
+        let (child, standard_error) =
+            CalibrationChild::start(service, launch, selected.clone(), deadline, run)
+                .await
+                .map_err(CodexCalibrationError::Process)?;
+        Ok::<_, CodexCalibrationError>((stand_in, selected, socket, child, standard_error))
+    })
+    .await
+    .map_err(CodexCalibrationError::DeadlinePassed)??;
     let (limit_logged, logged_limit) = oneshot::channel();
     // Read to the end, so Codex never blocks on a full pipe; the first limit line is handed on.
     let reading = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
@@ -371,58 +349,70 @@ async fn run_calibration_turn(
         }
         io::Result::Ok(())
     }));
-    let asked = ask_one_turn(service, &mut child, &home, model_id, window_tokens, folder).await;
-    let measured = match asked {
-        Ok(turn_id) => match logged_limit.await {
-            Ok(CodexTurnLimit {
-                turn_id: logged_turn,
-                limit_tokens,
-            }) if logged_turn == turn_id => Ok(limit_tokens),
-            Ok(_) | Err(_) => Err(CodexCalibrationError::NoLimitLogged),
-        },
-        Err(error) => Err(error),
-    };
-    child
-        .stop(CALIBRATION_STOP_GRACE)
+    let measured = timeout_at(deadline, async {
+        let asked = ask_one_turn(
+            service,
+            &mut child,
+            &socket,
+            model_id,
+            window_tokens,
+            selected.path(),
+        )
+        .await;
+        match asked {
+            Ok(turn_id) => match logged_limit.await {
+                Ok(CodexTurnLimit {
+                    turn_id: logged_turn,
+                    limit_tokens,
+                }) if logged_turn == turn_id => Ok(limit_tokens),
+                Ok(_) | Err(_) => Err(CodexCalibrationError::NoLimitLogged),
+            },
+            Err(error) => Err(error),
+        }
+    })
+    .await;
+    // Give a timed-out measurement a bounded forced stop on this same task.
+    let grace = CALIBRATION_STOP_GRACE.min(deadline.saturating_duration_since(Instant::now()));
+    let cleanup = deadline + CALIBRATION_STOP_GRACE;
+    timeout_at(cleanup, child.stop(grace, run))
         .await
+        .map_err(CodexCalibrationError::DeadlinePassed)?
         .map_err(CodexCalibrationError::Process)?;
-    reading
-        .await
-        .map_err(io::Error::other)
-        .and_then(|read| read)
-        .map_err(CodexCalibrationError::Process)?;
-    stand_in
-        .stop()
-        .await
-        .map_err(CodexCalibrationError::StandIn)?;
-    measured
+    let measured = measured.map_err(CodexCalibrationError::DeadlinePassed)?;
+    timeout_at(cleanup, async {
+        reading
+            .await
+            .map_err(io::Error::other)
+            .and_then(|read| read)
+            .map_err(CodexCalibrationError::Process)?;
+        stand_in
+            .stop()
+            .await
+            .map_err(CodexCalibrationError::StandIn)?;
+        measured
+    })
+    .await
+    .map_err(CodexCalibrationError::DeadlinePassed)?
 }
 
-// Dials the run's Codex once it listens on its home's socket, starts an ephemeral conversation on
-// the model and window, and sends its one turn, answering the turn's id.
+// Dial the run's private socket and ask one ephemeral turn on the requested model and window.
 async fn ask_one_turn(
     service: &CodexService,
     child: &mut CalibrationChild,
-    home: &Path,
+    socket: &Path,
     model_id: &str,
     window_tokens: u64,
     folder: &Path,
 ) -> Result<String, CodexCalibrationError> {
     let dependencies = service.dependencies();
-    let socket = home_socket_path(home);
-    let socket = if dependencies.guest.is_some() {
-        PathBuf::from(PathRules::NATIVE.posix_form(&socket))
-    } else {
-        socket
-    };
     let (sender, receiver) = dial_service(
-        &socket,
+        socket,
         CodexDial::Start(child.listener().map_err(CodexCalibrationError::Process)?),
         dependencies,
         &CancellationToken::new(),
     )
     .await?;
-    let (events, _frames) = CodexDetachedFrames::new();
+    let (events, _) = CodexDetachedFrames::new();
     let (connection, _reply) = open_codex_connection(
         sender,
         receiver,
@@ -495,13 +485,19 @@ mod tests {
     #[tokio::test]
     async fn removes_the_scratch_folder_after_a_failed_run() {
         let parent = tempfile::tempdir().expect("the test makes a folder");
-        let scratch = parent.path().join("run");
-        let ran: Result<(), _> = run_in_scratch_folder(scratch.clone(), async |folder| {
-            std::fs::write(folder.join("catalog.json"), "{}").expect("the run writes its file");
+        let mut scratch = None;
+        let ran: Result<(), _> = run_in_scratch_folder(parent.path(), None, async |folder| {
+            let selected = folder
+                .folder()
+                .prepare_calibration("{}".into())
+                .await
+                .expect("the run writes its file");
+            scratch = Some(selected.path().to_owned());
             Err(CodexCalibrationError::NoLimitLogged)
         })
         .await;
         assert!(matches!(ran, Err(CodexCalibrationError::NoLimitLogged)));
+        let scratch = scratch.expect("the run used a scratch folder");
         assert!(!scratch.exists(), "the failed run's folder is gone");
     }
 }

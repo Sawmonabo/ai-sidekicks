@@ -207,21 +207,20 @@ impl KeychainRefusal {
     }
 
     /// Whether the refused removal nevertheless made the credential unavailable.
-    /// Report the keychain failure promptly while a removal is still pending
-    /// or its confirmed result needs further cleanup by the caller. The
-    /// owner must retain its reservation until that work is settled.
-    pub async fn removal_confirmed(&mut self, pending: impl FnOnce(Self)) -> bool {
+    /// Report the failure promptly with whether deletion is already confirmed.
+    /// The owner retains its reservation until the outstanding work settles.
+    pub async fn removal_confirmed(&mut self, report: impl FnOnce(Self, bool)) -> bool {
         let Some(mut receipt) = self.removal.take() else {
             return false;
         };
         match receipt.try_recv() {
             Ok(()) => {
-                pending(Self::new(self.cause, self.reason.clone()));
+                report(Self::new(self.cause, self.reason.clone()), true);
                 true
             }
             Err(oneshot::error::TryRecvError::Closed) => false,
             Err(oneshot::error::TryRecvError::Empty) => {
-                pending(Self::new(self.cause, self.reason.clone()));
+                report(Self::new(self.cause, self.reason.clone()), false);
                 receipt.await.is_ok()
             }
         }

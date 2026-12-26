@@ -9,7 +9,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,20 +18,20 @@ use futures::{FutureExt as _, SinkExt, StreamExt};
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_platforms::{
-    CAN_SIGNAL_A_STOP, ChildEnd, ChildExit, ChildTree, LastingChild, LastingCommand, PinnedProcess,
+    CAN_SIGNAL_A_STOP, ChildEnd, ChildExit, LastingChild, LastingCommand, PinnedProcess,
     PinnedUnixDomainStream, ProcessRecord, Spawner, UnixDomainStream, lasting_child_asked_end,
     leave_daemon_scope, read_child_exit, spawn_lasting_child,
 };
+use sidekicks_provider::account::read_folder::{PrivateSocket, ReadFolderSelection};
 use sidekicks_provider::child_ending::ChildEnds;
-use sidekicks_provider::driver::child_records::{
-    ChildRecord, DaemonChildRecords, RecordedChild, spawn_recorded_child,
-};
+use sidekicks_provider::driver::child_records::UnconfirmedChild;
 use sidekicks_provider::process_exit::compose_process_exit;
 use sidekicks_provider::service_log::{open_provider_service_log, read_provider_service_log_tail};
+use sidekicks_provider::wsl::{self, GuestChild, GuestHome};
 use sidekicks_std::output_tail::{OUTPUT_CHUNK_BYTES, OutputTail};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout_at};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{self, Message};
@@ -39,6 +39,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::service::record::{KeptLaunchTelemetry, LockedServiceRecord};
 use crate::service::telemetry_switches::CodexLaunchTelemetry;
+
+mod folders;
+mod managed;
+
+pub(in crate::service) use managed::start_managed_codex_service;
+
+pub(crate) use folders::{LaunchFolders, ServiceLaunchCheck};
 
 /// The variable that opens a lasting service's shutdown socket; Codex reads it only on Windows.
 const CODEX_DAEMON_SHUTDOWN_SOCKET_ENVIRONMENT_NAME: &str = "CODEX_DAEMON_SHUTDOWN_SOCKET";
@@ -57,10 +64,13 @@ const OUTPUT_DRAIN: Duration = Duration::from_millis(250);
 
 /// What one Codex process runs: a service start or a short command. Its debug form names each
 /// environment variable but never its value, which may be a token.
-#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct CodexProcessLaunch {
     /// The distribution that resolved the executable. None runs on the daemon's machine.
-    pub(crate) distribution: Option<Arc<sidekicks_provider::wsl::GuestHome>>,
+    pub(crate) distribution: Option<Arc<GuestHome>>,
+    /// A supervised account launch keeps its original selection through dispatch.
+    pub(crate) check: Option<ServiceLaunchCheck>,
+    /// The supervisor's pending start, even when no account folders are selected.
+    pub(crate) cancel: Option<CancellationToken>,
     /// The native Codex program, absolute, never the npm launcher, which would leave its native
     /// child unpinned: `resolve_codex_native_program` gives it.
     pub(crate) program: PathBuf,
@@ -75,7 +85,7 @@ pub(crate) struct CodexProcessLaunch {
 
 /// How a Codex service the daemon started ended, answered once it has: its code or signal and the
 /// tail of what it printed. Every clone answers the same exit, so the supervisor's exit watch and
-/// a stop's wait both read it. Fails when the wait or a read failed.
+/// a stop's wait both read it. Fails only if the exit cannot be established.
 pub(crate) type CodexServiceExit = Shared<BoxFuture<'static, Result<ProcessExit, Arc<io::Error>>>>;
 
 /// The launched service, verified on the machine that owns its listener.
@@ -94,6 +104,49 @@ pub(crate) struct ManagedCodexService {
     listener: CodexListener,
     ends: Arc<ChildEnds>,
     exit: CodexServiceExit,
+}
+
+/// A dispatched child whose exit the supervisor must still establish before cleanup.
+pub(crate) enum UnconfirmedLaunch {
+    /// A failed pin still has the child owner's original reap receipt.
+    Native(CodexServiceExit),
+    /// A failed child record write left the original tree awaiting reap.
+    Unrecorded(UnconfirmedChild, Arc<PrivateSocket>),
+    /// A lost reply leaves only the guest's private directory reservation, if any.
+    Guest(Option<ReadFolderSelection>),
+}
+
+/// A failed start keeps any unresolved dispatch with its error.
+pub(in crate::service) struct ChildLaunchFailure {
+    /// The start error reported to the caller.
+    pub(in crate::service) error: io::Error,
+    /// Evidence retained until a stop can establish that the child is gone.
+    pub(in crate::service) pending: Option<UnconfirmedLaunch>,
+}
+
+impl From<io::Error> for ChildLaunchFailure {
+    fn from(error: io::Error) -> Self {
+        Self {
+            error,
+            pending: None,
+        }
+    }
+}
+
+impl UnconfirmedLaunch {
+    /// Retry the original receipt. A lost guest reply without a private hold proves no exit.
+    pub(in crate::service) async fn settle(&self) -> io::Result<()> {
+        match self {
+            Self::Native(exit) => exit.clone().await.map(drop).map_err(io::Error::other),
+            Self::Unrecorded(child, socket) => {
+                child.retry().await?;
+                socket.confirm_end();
+                Ok(())
+            }
+            Self::Guest(Some(folder)) => folder.close_launch_admission().await,
+            Self::Guest(None) => Err(io::Error::other("the guest launch was not confirmed")),
+        }
+    }
 }
 
 /// A lasting Codex service, on the person's own Codex folder or an account home: a process that
@@ -160,6 +213,58 @@ pub(crate) fn codex_lasting_service_environment_entry() -> String {
 }
 
 impl CodexProcessLaunch {
+    /// Launch a service or its executor only after the guest confirms the selected program.
+    pub(crate) async fn launch_guest<'a>(
+        mut self,
+        source: impl Into<wsl::GuestLaunchSource<'a>>,
+        guest: &GuestHome,
+        mut progress: Option<&mut (dyn FnMut(wsl::GuestDispatch) + Send)>,
+    ) -> io::Result<GuestChild> {
+        let check = self.check.take();
+        let cancel = self.cancel.take();
+        let selection = check
+            .as_ref()
+            .map(|check| check.folders.guest_check())
+            .unwrap_or_default();
+        // Borrow the reporter for the same lifetime as the local selection.
+        let progress = progress
+            .as_mut()
+            .map(|report| report as &mut (dyn FnMut(wsl::GuestDispatch) + Send));
+        let selection = wsl::GuestLaunchCheck {
+            progress,
+            ..selection
+        };
+        let before_dispatch = async {
+            if let Some(check) = &check
+                && matches!(
+                    check.folders,
+                    LaunchFolders::Account(_, None) | LaunchFolders::Removed(_)
+                )
+            {
+                check.folders.verify().await?;
+            }
+            check_admission(check.as_ref(), cancel.as_ref())
+        };
+        let cancelled = async {
+            let admission = check.as_ref().and_then(|check| check.admission.as_deref());
+            tokio::select! {
+                () = cancelled_by(cancel.as_ref()) => (),
+                () = cancelled_by(check.as_ref().map(|check| &check.withdrawing)) => (),
+                () = cancelled_by(admission) => (),
+            }
+        };
+        wsl::launch_checked(
+            source,
+            guest,
+            self.into_guest(),
+            None,
+            selection,
+            before_dispatch,
+            cancelled,
+        )
+        .await
+    }
+
     /// A distribution runs the same command and complete environment as the native service.
     pub(crate) fn into_guest(self) -> sidekicks_provider::wsl::GuestCommand {
         sidekicks_provider::wsl::GuestCommand {
@@ -171,16 +276,47 @@ impl CodexProcessLaunch {
         }
     }
 
-    /// The command that runs the launch, on its own environment alone.
-    pub(crate) fn into_command(self) -> Command {
+    /// The native command and the check to run on the spawner immediately before dispatch.
+    pub(crate) fn into_command(self) -> (Command, impl FnOnce() -> io::Result<()>) {
         let mut command = Command::new(self.program);
         command
             .args(self.arguments)
             .env_clear()
             .envs(self.environment)
             .current_dir(self.working_folder);
-        command
+        (command, move || {
+            verify_native_launch(self.check.as_ref(), self.cancel.as_ref())
+        })
     }
+}
+
+async fn cancelled_by(signal: Option<&CancellationToken>) {
+    match signal {
+        Some(signal) => signal.cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn verify_native_launch(
+    check: Option<&ServiceLaunchCheck>,
+    cancel: Option<&CancellationToken>,
+) -> io::Result<()> {
+    if let Some(check) = check {
+        check.folders.verify_entry()?;
+    }
+    check_admission(check, cancel)
+}
+
+fn check_admission(
+    check: Option<&ServiceLaunchCheck>,
+    cancel: Option<&CancellationToken>,
+) -> io::Result<()> {
+    if check.is_some_and(ServiceLaunchCheck::is_withdrawn)
+        || cancel.is_some_and(CancellationToken::is_cancelled)
+    {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    Ok(())
 }
 
 impl ManagedCodexService {
@@ -232,38 +368,6 @@ impl ManagedCodexService {
     pub(crate) fn exited(&self) -> CodexServiceExit {
         self.exit.clone()
     }
-}
-
-/// Starts a Codex service of the daemon's own that no session runs on, on `spawner`'s thread,
-/// prepared as every child of the daemon is and recorded in `child_records` until its reap, its
-/// standard input closed and both outputs kept in one tail. Fails with the record's error, the
-/// spawn's, or the spawner's when its thread has ended.
-pub(crate) async fn start_managed_codex_service(
-    spawner: &Spawner,
-    child_records: &Arc<dyn DaemonChildRecords>,
-    launch: CodexProcessLaunch,
-) -> io::Result<ManagedCodexService> {
-    let mut command = launch.into_command();
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let RecordedChild { child, record } =
-        spawn_recorded_child(spawner, child_records, command, None, |_, _| Ok(())).await?;
-    // Pin before the owner can reap it. Even a failed pin hands the child to its owner
-    // so dropping the request kills it, reaps it and retires the record.
-    let mut child = ChildTree::from_process(child);
-    let pinned = child.pin_leader().and_then(|pinned| {
-        pinned.ok_or_else(|| io::Error::other("the Codex service has already ended"))
-    });
-    let (ends, ends_received) = ChildEnds::new();
-    let (exit, exit_received) = oneshot::channel();
-    tokio::spawn(own_managed_child(child, record, ends_received, exit));
-    Ok(ManagedCodexService {
-        listener: CodexListener::Native(pinned?),
-        ends: Arc::new(ends),
-        exit: share_service_exit(exit_received),
-    })
 }
 
 impl LastingCodexService {
@@ -524,9 +628,7 @@ pub(crate) async fn start_lasting_codex_service(
     let cancel = cancel.clone();
     let started = spawner
         .run(move || {
-            if cancel.is_cancelled() {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
+            verify_native_launch(launch.check.as_ref(), Some(&cancel))?;
             spawn_lasting_child(command)
         })
         .await
@@ -624,55 +726,6 @@ fn share_service_exit(answer: oneshot::Receiver<io::Result<ProcessExit>>) -> Cod
     .shared()
 }
 
-// The leader remains pinned and unreaped until the tree has been ended. Retire
-// its record only after both the end and reap succeed.
-async fn own_managed_child(
-    mut child: ChildTree,
-    record: ChildRecord,
-    mut ends: watch::Receiver<Option<ChildEnd>>,
-    exit: oneshot::Sender<io::Result<ProcessExit>>,
-) {
-    let output = child
-        .take_stdout()
-        .expect("the service's standard output is piped");
-    let error = child
-        .take_stderr()
-        .expect("the service's standard error is piped");
-    let waiting = async {
-        let mut asked_end = None;
-        loop {
-            tokio::select! {
-                biased;
-                ended = child.wait_for_exit() => {
-                    ended?;
-                    break;
-                }
-                changed = ends.changed() => {
-                    if changed.is_err() || *ends.borrow_and_update() == Some(ChildEnd::Kill) {
-                        asked_end = Some(ChildEnd::Kill);
-                        break;
-                    }
-                    if let Err(error) = child.ask_tree_to_stop().await {
-                        tracing::warn!(
-                            error = &error as &(dyn Error + 'static),
-                            "the Codex service could not be asked to stop"
-                        );
-                    }
-                    asked_end = Some(ChildEnd::Stop);
-                }
-            }
-        }
-        child.end_tree().await?;
-        let status = child.wait().await?;
-        record.retire().await;
-        Ok(read_child_exit(&status, asked_end))
-    };
-    let composed = wait_with_output_tail(waiting, output, error).await;
-    if exit.send(composed).is_err() {
-        tracing::debug!("the Codex service's handle dropped before its exit");
-    }
-}
-
 // A failed read must not release a running process. A child that exited can
 // leave a descriptor open elsewhere, so bound the last read and keep its tail.
 async fn wait_with_output_tail(
@@ -681,25 +734,27 @@ async fn wait_with_output_tail(
     standard_error: impl AsyncRead + Unpin,
 ) -> io::Result<ProcessExit> {
     let mut tail = OutputTail::<PROVIDER_FAILURE_DETAIL_MAX_LEN>::new();
-    let status = {
+    let (status, read) = {
         let reading = read_output_tail(standard_output, standard_error, &mut tail);
         tokio::pin!(reading, waiting);
         tokio::select! {
             status = &mut waiting => {
-                let status = status?;
-                if let Ok(read) = tokio::time::timeout(OUTPUT_DRAIN, reading).await {
-                    read?;
-                }
-                status
+                (status, tokio::time::timeout(OUTPUT_DRAIN, reading).await.ok())
             }
-            read = &mut reading => {
-                let status = waiting.await?;
-                read?;
-                status
-            }
+            read = &mut reading => (waiting.await, Some(read)),
         }
     };
-    Ok(compose_process_exit(status, tail))
+    if let Some(Err(error)) = read {
+        report_unread_output(&error);
+    }
+    Ok(compose_process_exit(status?, tail))
+}
+
+fn report_unread_output(error: &io::Error) {
+    tracing::warn!(
+        error = error as &(dyn Error + 'static),
+        "the Codex service's final output could not be read"
+    );
 }
 
 // Reads both outputs to their ends into one tail, chunk by chunk as each arrives.
@@ -736,7 +791,12 @@ async fn wait_for_lasting_child(
 ) {
     let composed = async {
         let status = exit.await?;
-        let tail = read_provider_service_log_tail(&log_file).await?;
+        let tail = read_provider_service_log_tail(&log_file)
+            .await
+            .unwrap_or_else(|error| {
+                report_unread_output(&error);
+                OutputTail::new()
+            });
         Ok::<_, io::Error>(compose_process_exit(
             read_child_exit(&status, lasting_child_asked_end(&status)),
             tail,

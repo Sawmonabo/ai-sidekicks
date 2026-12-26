@@ -90,7 +90,10 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         prepare_folder: crate::service::supervisor::start::prepare_service_folder,
     }),
     guest_inboxes: None,
-    guest_calibration: Some(crate::calibration::serve_endpoint),
+    guest_calibration: Some(sidekicks_provider::wsl::GuestCalibration {
+        folder: crate::calibration::measurement::CALIBRATION_FOLDER_NAME,
+        serve: crate::calibration::serve_endpoint,
+    }),
     guest_log_expiry: Some(crate::account_home_logs::expire_guest_logs),
     id: "codex",
     name: "Codex",

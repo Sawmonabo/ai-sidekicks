@@ -143,7 +143,7 @@ async fn compose_resting_side_question_copy(
         &sources,
         None,
         resume.session_id,
-        resume.provider_account_id.clone(),
+        resume.provider_account_id,
         &resume.row_values,
     )
     .await?
@@ -175,7 +175,7 @@ async fn compose_resting_side_question_copy(
         .read_model_catalog(
             legs.guest.clone(),
             legs.spawn_environment.clone(),
-            resume.provider_account_id.clone(),
+            legs.payer.id.clone(),
             ClaudeCatalogRead::Initialize,
         )
         .await?;
@@ -185,7 +185,6 @@ async fn compose_resting_side_question_copy(
             model: claude_full_model_id(&declaration, &legs.model),
             ..without_credential_prompts(legs)
         },
-        provider_account_id: resume.provider_account_id,
         parent_provider_session_id: resume.resume_handle,
         reach: ClaudeOneTurnReach::Plan,
     })

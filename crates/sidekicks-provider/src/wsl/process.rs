@@ -1,6 +1,7 @@
 //! A provider process attached to one stream of the distribution server. A stream end owns
 //! the whole child tree, even while startup is blocked or the host is canceled.
 
+use std::future::{pending, ready};
 use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -13,8 +14,8 @@ use sidekicks_contracts::place::WslPlace;
 use sidekicks_platforms::wsl::{self, WslReceiver, WslSender, WslStream};
 use sidekicks_platforms::{
     ChildEnd, ChildExit, ChildTree, Spawner, check_private_run_folder,
-    create_missing_private_folders, read_child_exit, read_stderr_left_at_exit,
-    read_stdout_left_at_exit, secret_pipe, wrap_leading_child_command,
+    create_missing_private_folders, is_native_spawn_refusal, read_child_exit,
+    read_stderr_left_at_exit, read_stdout_left_at_exit, secret_pipe, wrap_leading_child_command,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
@@ -24,12 +25,17 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::command::GuestExecutable;
+use super::home::HeldLaunchFolders;
+use super::read_folder::{GuestLaunchSource, RegisteredFolder};
 use super::{GuestHome, Request};
+use crate::account::credential_home::home_account;
+use crate::account::read_folder::{PrivateSocket, ReadFolderSelection};
 use crate::child_ending::ChildEnds;
 use crate::command::channel::guest::ChildRegistration;
 use crate::driver::child_records::DaemonChildRecords;
 use crate::driver::command_sandbox::StepCommands;
 use crate::driver::command_sandbox::stdio::StdioSandbox;
+use crate::driver::{ProviderAccountFolders, ProviderDescriptor};
 use crate::start_lock::{ServiceStartLock, check_and_clear_socket};
 
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -45,12 +51,23 @@ pub struct GuestFile {
     pub document: String,
 }
 
-/// How the host selected a command's distribution.
-pub enum GuestLaunch<'a> {
-    /// A provider selected on this home, with its own private environment.
-    Provider(&'a GuestHome),
-    /// An independently configured tool, resolved on the distribution's search path.
-    Tool(&'a WslPlace),
+/// Evidence retained by the host even if the launch is canceled before the child replies.
+pub enum GuestDispatch {
+    /// The guest can now start the command.
+    Sent,
+    /// The guest confirmed that it did not start a child.
+    Refused,
+}
+
+/// The host's original directory selections, checked after the guest holds its own entries.
+#[derive(Default)]
+pub struct GuestLaunchCheck<'a> {
+    /// A shared credential home and its provider's store layout.
+    pub account: Option<(&'a ProviderDescriptor, &'a ProviderAccountFolders)>,
+    /// A temporary home or SQLite directory, held from its creation.
+    pub temporary: Option<&'a ReadFolderSelection>,
+    /// Called synchronously on dispatch and on a definite prelaunch refusal.
+    pub progress: Option<&'a mut (dyn FnMut(GuestDispatch) + Send)>,
 }
 
 /// A child with a complete environment built by its driver. No host variables are inherited.
@@ -97,9 +114,49 @@ pub struct GuestStart(CancellationToken);
 // Drop the tree before releasing the reservation, including on failed delivery from the
 // spawner. The guest can release early only after the host has confirmed startup.
 struct GuestProcess {
-    tree: ChildTree,
+    tree: Option<ChildTree>,
+    folder: Option<Arc<RegisteredFolder>>,
+    socket: Option<Arc<PrivateSocket>>,
     start_lock: Option<ServiceStartLock>,
     _files: Vec<tempfile::NamedTempFile>,
+}
+
+impl Drop for GuestProcess {
+    fn drop(&mut self) {
+        if self.folder.is_none() && self.socket.is_none() {
+            return;
+        }
+        let folder = self.folder.take();
+        let socket = self.socket.take();
+        // A lost reply or a canceled relay can drop the only owner before its
+        // wait. Hand the same tree to cleanup and release the folder only on reap.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            // The tree still kills on drop. Without a wait the folder stays on disk.
+            return;
+        };
+        let mut tree = self.tree.take().expect("the guest owns its child");
+        drop(runtime.spawn(async move {
+            if tree.end_tree().await.is_ok() {
+                release_folders(folder, socket);
+            }
+        }));
+    }
+}
+
+// Balance dispatch only after a definite refusal or a successful tree reap.
+fn release_folders(folder: Option<Arc<RegisteredFolder>>, socket: Option<Arc<PrivateSocket>>) {
+    if let Some(folder) = folder {
+        folder.reaped();
+    }
+    if let Some(socket) = socket {
+        socket.confirm_end();
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum LaunchReply {
+    Started(u32, uuid::Uuid),
+    Refused(String),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -124,8 +181,25 @@ enum Output {
 
 impl GuestVacancy {
     /// Launches only through the stream that observed the vacancy.
-    pub async fn launch(self, command: GuestCommand) -> io::Result<(GuestChild, GuestStart)> {
-        let child = launch_on_stream(self.0, Some(self.1), command, None).await?;
+    pub async fn launch(
+        self,
+        command: GuestCommand,
+        progress: Option<&mut (dyn FnMut(GuestDispatch) + Send)>,
+        cancelled: impl Future<Output = ()>,
+    ) -> io::Result<(GuestChild, GuestStart)> {
+        let child = launch_on_stream(
+            self.0,
+            Some(self.1),
+            command,
+            None,
+            GuestLaunchCheck {
+                progress,
+                ..GuestLaunchCheck::default()
+            },
+            ready(Ok(())),
+            cancelled,
+        )
+        .await?;
         let started = GuestStart(child.release_start_lock.clone());
         Ok((child, started))
     }
@@ -138,27 +212,74 @@ impl GuestStart {
     }
 }
 
-/// Starts a child. A pasted token travels on the open private channel to an inherited pipe in
-/// the distribution, never in arguments, in a stored request or as an environment value.
-pub async fn launch(
+/// Start an independently configured tool on the distribution's search path.
+pub async fn launch_tool(
     spawner: &Spawner,
-    target: GuestLaunch<'_>,
+    place: &WslPlace,
+    command: GuestCommand,
+) -> io::Result<GuestChild> {
+    let stream = super::GuestTarget::Current(place)
+        .open(spawner, &Request::LaunchTool)
+        .await?;
+    launch_on_stream(
+        stream,
+        None,
+        command,
+        None,
+        GuestLaunchCheck::default(),
+        ready(Ok(())),
+        pending(),
+    )
+    .await
+}
+
+/// Starts a provider after the guest confirms the home and executable and the caller's
+/// final account check succeeds. A pasted token travels on the private channel to an
+/// inherited pipe in the distribution. Cancellation wins until the last frame is sent.
+/// After dispatch, wait for the launch receipt even if cancellation arrives.
+pub async fn launch_checked<'a>(
+    source: impl Into<GuestLaunchSource<'a>>,
+    home: &GuestHome,
     command: GuestCommand,
     secret: Option<(&str, &SecretString)>,
+    check: GuestLaunchCheck<'_>,
+    before_dispatch: impl Future<Output = io::Result<()>>,
+    cancelled: impl Future<Output = ()>,
 ) -> io::Result<GuestChild> {
-    let (target, roots, selected) = match target {
-        GuestLaunch::Provider(home) => (
-            super::GuestTarget::Selected(home),
-            Some(home.roots()),
-            Some(home.selected_program()?),
-        ),
-        GuestLaunch::Tool(place) if secret.is_none() => {
-            (super::GuestTarget::Current(place), None, None)
-        }
-        GuestLaunch::Tool(_) => return Err(io::ErrorKind::InvalidInput.into()),
+    let selected = home.selected_program()?;
+    let mounted = match check.account {
+        Some((provider, folders)) => Some((
+            provider.provider_id(),
+            home_account(&folders.configuration_folder)?,
+        )),
+        None => None,
     };
-    let stream = target.open(spawner, &Request::Launch { roots }).await?;
-    launch_on_stream(stream, selected, command, secret).await
+    if let Some(folder) = check.temporary
+        && home.host_path(folder.path()) != folder.host_path()
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let request = Request::Launch {
+        roots: home.roots(),
+        mounted,
+        temporary: check.temporary.map(Into::into),
+    };
+    tokio::pin!(cancelled);
+    let stream = tokio::select! {
+        biased;
+        () = &mut cancelled => return Err(io::ErrorKind::Interrupted.into()),
+        result = source.into().open(home, &request) => result?,
+    };
+    launch_on_stream(
+        stream,
+        Some(selected),
+        command,
+        secret,
+        check,
+        before_dispatch,
+        cancelled,
+    )
+    .await
 }
 
 async fn launch_on_stream(
@@ -166,22 +287,56 @@ async fn launch_on_stream(
     selected: Option<GuestExecutable>,
     command: GuestCommand,
     secret: Option<(&str, &SecretString)>,
+    mut check: GuestLaunchCheck<'_>,
+    before_dispatch: impl Future<Output = io::Result<()>>,
+    cancelled: impl Future<Output = ()>,
 ) -> io::Result<GuestChild> {
     tokio::time::timeout(LAUNCH_TIMEOUT, async {
-        // Send no environment, settings or sign-in data until this guest confirms
-        // the original roots and selected program on this same stream.
-        if let Some(selected) = selected {
-            if selected.program.as_os_str() != command.program.as_os_str() {
-                return Err(io::ErrorKind::InvalidInput.into());
+        tokio::pin!(cancelled);
+        let prepare = async {
+            // Confirm the original roots and selected program before sending
+            // the environment, settings or sign-in data.
+            if let Some(selected) = selected {
+                if selected.program.as_os_str() != command.program.as_os_str() {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                stream.reply(&selected).await?;
+                stream.read_reply::<()>().await?;
             }
-            stream.reply(&selected).await?;
-            stream.read_reply::<()>().await?;
+            if let Some(temporary) = check.temporary {
+                temporary.verify().await?;
+            }
+            if let Some((_, account)) = check.account {
+                account.verify().await.map_err(io::Error::from)?;
+            }
+            before_dispatch.await?;
+            stream.reply(&command).await
+        };
+        tokio::select! {
+            biased;
+            () = &mut cancelled => return Err(io::ErrorKind::Interrupted.into()),
+            result = prepare => result?,
         }
-        stream.reply(&command).await?;
-        stream
-            .reply(&secret.map(|(variable, value)| (variable, value.expose_secret())))
-            .await?;
-        receive_child(stream).await
+        let secret = secret.map(|(variable, value)| (variable, value.expose_secret()));
+        tokio::select! {
+            biased;
+            () = &mut cancelled => return Err(io::ErrorKind::Interrupted.into()),
+            result = stream.reply(&secret) => result?,
+        }
+        // The guest requires the entire final frame, including an explicit absent secret.
+        // Record its handoff before the next wait, even if the caller then times out.
+        if let Some(progress) = &mut check.progress {
+            progress(GuestDispatch::Sent);
+        }
+        match stream.read_reply().await? {
+            LaunchReply::Started(process_id, key) => Ok(attach_child(stream, process_id, key)),
+            LaunchReply::Refused(reason) => {
+                if let Some(progress) = check.progress {
+                    progress(GuestDispatch::Refused);
+                }
+                Err(io::Error::other(reason))
+            }
+        }
     })
     .await?
 }
@@ -190,6 +345,10 @@ async fn launch_on_stream(
 /// disconnected before it returned the process identity.
 pub async fn receive_child(mut stream: WslStream) -> io::Result<GuestChild> {
     let (process_id, key) = stream.read_reply::<(u32, uuid::Uuid)>().await?;
+    Ok(attach_child(stream, process_id, key))
+}
+
+fn attach_child(stream: WslStream, process_id: u32, key: uuid::Uuid) -> GuestChild {
     let (receiver, sender) = stream.split();
     let (input, to_child) = tokio::io::duplex(CHUNK);
     let (output, from_child) = tokio::io::duplex(CHUNK);
@@ -217,7 +376,7 @@ pub async fn receive_child(mut stream: WslStream) -> io::Result<GuestChild> {
             () = shutdown => Err(io::ErrorKind::TimedOut.into()),
         }
     }));
-    Ok(GuestChild {
+    GuestChild {
         process_id,
         key,
         input,
@@ -226,7 +385,7 @@ pub async fn receive_child(mut stream: WslStream) -> io::Result<GuestChild> {
         ends: Arc::new(ends),
         exit,
         release_start_lock,
-    })
+    }
 }
 
 /// Starts a protected helper using this distribution's driver. A closed stream ends
@@ -342,45 +501,54 @@ async fn read_output(
 pub(super) async fn serve(
     spawner: &Spawner,
     mut stream: WslStream,
-    is_provider: bool,
+    folders: Option<HeldLaunchFolders>,
     reservation: Option<(PathBuf, ServiceStartLock)>,
+    socket: Option<Arc<PrivateSocket>>,
 ) -> io::Result<()> {
-    let expected = if is_provider {
+    let expected = if let Some(folders) = folders {
         let selected = stream.read_reply::<GuestExecutable>().await?;
-        let selected = tokio::task::spawn_blocking(move || {
+        let selection = tokio::task::spawn_blocking(move || {
+            drop(folders.verify()?);
             selected.check()?;
-            Ok::<_, io::Error>(selected)
+            Ok::<_, io::Error>((folders, selected))
         })
         .await??;
         stream.reply(&()).await?;
-        Some(selected)
+        Some(selection)
     } else {
         None
     };
+    let private = wsl::guest_folders(spawner)?.data.join("private");
     let launch = stream.read_reply::<GuestCommand>().await?;
-    if let Some(selected) = &expected
-        && launch.program.as_os_str() != selected.program.as_os_str()
-    {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
     let secret = stream
         .read_reply::<Option<(String, String)>>()
         .await?
         .map(|(name, value)| (name, SecretString::from(value)));
-    let private = wsl::guest_folders(spawner)?.data.join("private");
     let cancel = CancellationToken::new();
     let _guard = cancel.clone().drop_guard();
     let spawning = async {
-        if let Some((socket, held)) = &reservation
-            && check_and_clear_socket(socket, held, None).await?
-        {
-            return Err(io::ErrorKind::AddrInUse.into());
+        if let Some((socket, held)) = &reservation {
+            match check_and_clear_socket(socket, held, None).await {
+                Ok(false) => {}
+                Ok(true) => return Ok(Err(io::ErrorKind::AddrInUse.into())),
+                Err(error) => return Ok(Err(error)),
+            }
         }
         let hold = reservation.as_ref().map(|(_, held)| Arc::downgrade(held));
         spawner
             .run(move || {
                 if cancel.is_cancelled() {
                     return Err(io::ErrorKind::Interrupted.into());
+                }
+                if let Some((folders, selected)) = &expected {
+                    if launch.program.as_os_str() != selected.program.as_os_str() {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    if !launch.files.is_empty() {
+                        drop(folders.verify()?);
+                    }
+                } else if secret.is_some() {
+                    return Err(io::ErrorKind::InvalidInput.into());
                 }
                 let program = if launch.program.is_absolute() {
                     launch.program
@@ -416,18 +584,46 @@ pub(super) async fn serve(
                     files.push(stored);
                 }
                 let spawn = |command| {
-                    if let Some(selected) = &expected {
+                    let folder = if let Some((folders, selected)) = &expected {
+                        let folder = folders.verify()?;
                         selected.check()?;
+                        folder
+                    } else {
+                        None
+                    };
+                    if let Some(socket) = &socket {
+                        socket.dispatch()?;
                     }
                     if cancel.is_cancelled() {
+                        if let Some(socket) = &socket {
+                            socket.confirm_end();
+                        }
                         return Err(io::ErrorKind::Interrupted.into());
                     }
-                    wrap_leading_child_command(command, std::process::id()).spawn()
+                    if let Some(folder) = &folder {
+                        folder.dispatch();
+                    }
+                    // Only the direct spawn can prove an exec refusal. A wrapper
+                    // or pipe setup failure can follow a successful launch.
+                    let mut refused = false;
+                    let started = wrap_leading_child_command(command, std::process::id())
+                        .spawn_with(|native| {
+                            native.spawn().inspect_err(|error| {
+                                refused = is_native_spawn_refusal(error);
+                            })
+                        });
+                    match started {
+                        Err(error) if refused => {
+                            release_folders(folder, socket);
+                            Err(error)
+                        }
+                        attempted => Ok(attempted.map(|child| (child, folder, socket))),
+                    }
                 };
                 let start_lock = hold
                     .map(|lock| lock.upgrade().ok_or(io::ErrorKind::Interrupted))
                     .transpose()?;
-                let mut child = match secret {
+                let attempted = match secret {
                     Some((name, value)) => secret_pipe()
                         .ok_or(io::ErrorKind::Unsupported)?
                         .spawn_with_secret(
@@ -438,31 +634,41 @@ pub(super) async fn serve(
                         )?,
                     None => spawn(command)?,
                 };
-                let process_id = child.id();
-                let stdin = child.stdin().take().expect("piped input");
-                let stdout = child.stdout().take().expect("piped output");
-                let stderr = child.stderr().take().expect("piped errors");
-                // A canceled spawner request drops the whole tree, including descendants.
-                let tree = ChildTree::from_process(child);
-                let id =
-                    process_id.ok_or_else(|| io::Error::other("provider exited at startup"))?;
-                let child = GuestProcess {
-                    tree,
-                    start_lock,
-                    _files: files,
-                };
-                Ok::<_, io::Error>((child, id, stdin, stdout, stderr))
+                Ok::<_, io::Error>(attempted.map(|(mut child, folder, socket)| {
+                    let process_id = child.id();
+                    let stdin = child.stdin().take().expect("piped input");
+                    let stdout = child.stdout().take().expect("piped output");
+                    let stderr = child.stderr().take().expect("piped errors");
+                    // A canceled spawner request drops the whole tree, including descendants.
+                    let child = GuestProcess {
+                        tree: Some(ChildTree::from_process(child)),
+                        folder,
+                        socket,
+                        start_lock,
+                        _files: files,
+                    };
+                    (child, process_id, stdin, stdout, stderr)
+                }))
             })
-            .await?
+            .await
     };
-    let (child, process_id, stdin, stdout, stderr) = tokio::select! {
+    // A lost spawner reply or missing process id cannot establish that spawn failed.
+    // Only the job's own checks or a definite native refusal prove no child ran.
+    let spawned = tokio::select! {
         biased;
         ended = super::wait_for_end(&mut stream) => return ended,
         spawned = spawning => spawned?,
     };
     drop(reservation);
+    let (child, process_id, stdin, stdout, stderr) = match spawned {
+        Ok(attempted) => attempted?,
+        Err(error) => return stream.reply(&LaunchReply::Refused(error.to_string())).await,
+    };
+    let process_id = process_id.ok_or_else(|| io::Error::other("provider exited at startup"))?;
     let provider = ChildRegistration::new(process_id)?;
-    stream.reply(&(process_id, provider.key())).await?;
+    stream
+        .reply(&LaunchReply::Started(process_id, provider.key()))
+        .await?;
     let (receiver, sender) = stream.split();
     write_output(
         sender,
@@ -479,7 +685,7 @@ async fn own_child(
     mut receiver: WslReceiver,
     stdin: ChildStdin,
 ) -> io::Result<ChildExit> {
-    let tree = &mut child.tree;
+    let tree = child.tree.as_mut().expect("the guest owns its child");
     let mut stdin = Some(stdin);
     let mut bytes = vec![0; CHUNK];
     let mut kill_at = None;
@@ -509,6 +715,7 @@ async fn own_child(
         }
     }
     tree.end_tree().await?;
+    release_folders(child.folder.take(), child.socket.take());
     Ok(read_child_exit(&tree.wait().await?, None))
 }
 

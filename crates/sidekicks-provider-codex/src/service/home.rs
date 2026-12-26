@@ -1,8 +1,6 @@
-//! The Codex home one service runs on, and the four kinds of service the daemon keeps there: its
-//! own on an account home, the switching home, the capability read's, an MCP sign-in's or a pasted
-//! key's status read's, one held by the reads and account acts no session names, the lasting one on
-//! the person's own Codex folder that terminals join, and one already there that is not the
-//! daemon's, which it only joins; and how the driver resolves the home an account runs in.
+//! Each Codex supervisor owns or joins a service on one home. Account and switching
+//! services can outlive the daemon. Capability probes and key checks each hold a
+//! transient service on a private home. Terminal clients use the person's own folder.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,10 +10,10 @@ use futures::future::BoxFuture;
 use serde_json::{Map, Value};
 use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
 use sidekicks_platforms::{LoginEnvironment, PathRules};
-use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::SessionAccountPin;
 use sidekicks_provider::driver::session_inspector::InspectedSession;
+use sidekicks_provider::driver::{ProviderAccountFolders, ProviderAccountReader};
 use sidekicks_std::port_registration::PortRegistration;
 
 use crate::DESCRIPTOR;
@@ -78,15 +76,13 @@ pub(crate) enum CodexConversationHome {
 /// who may stop it. A session's recovery and a conversation's purge read it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CodexServiceKind {
-    /// The daemon's own service with no hook switch: on an account home or the switching home a
-    /// lasting service kept in its record, which a daemon restart keeps running and the next start
-    /// joins, and on the capability read's home, an MCP sign-in's and a pasted key's status read's
-    /// the daemon's own child, which the daemon's stop ends.
+    /// The daemon's own service with no hook switch. An account or switching home keeps a
+    /// lasting service in its record across daemon restarts. An MCP sign-in runs a child
+    /// only for that sign-in.
     Account,
-    /// A service held by the reads and account acts no session names, on an account's home or the
-    /// person's own Codex folder: the daemon's own child on a socket of its own beside the home's,
-    /// with no record, relay or export, which no session runs on, nothing restarts and its last
-    /// holder stops.
+    /// A child on its own socket for reads and account operations outside sessions. Readers
+    /// can share one on an account or personal folder. Capability probes and pasted key checks
+    /// each hold a private home. The last holder stops the child.
     Transient,
     /// The lasting service on the person's own Codex folder that terminals join: started by the
     /// daemon in a session of its own with the daemon's two hooks, kept in its record, outliving a
@@ -228,8 +224,8 @@ impl CodexHomeResolver for CodexHomes {
     fn codex_home_for<'call>(
         &'call self,
         provider_account_id: &'call ProviderAccountId,
-    ) -> BoxFuture<'call, Result<CodexServiceHome, DriverError>> {
-        resolve_codex_account_home(&self.provider_accounts, provider_account_id).boxed()
+    ) -> BoxFuture<'call, Result<(ProviderAccountFolders, CodexHomeKind), DriverError>> {
+        resolve_codex_account_folders(&self.provider_accounts, provider_account_id).boxed()
     }
 
     fn terminal_folder(&self) -> (CodexServiceHome, bool) {
@@ -248,13 +244,12 @@ impl CodexHomeResolver for CodexHomes {
     }
 }
 
-/// The home of `provider_account_id`'s account, read through `provider_accounts`: of the API-key
-/// kind where the account signs in with a pasted key. Fails as
-/// [`CodexHomeResolver::codex_home_for`] fails.
-pub(crate) async fn resolve_codex_account_home(
+/// Resolve the registered directories and login kind together. Credential operations
+/// keep this selection through use, rejecting a missing or replaced directory.
+pub(crate) async fn resolve_codex_account_folders(
     provider_accounts: &PortRegistration<Arc<dyn ProviderAccountReader>>,
     provider_account_id: &ProviderAccountId,
-) -> Result<CodexServiceHome, DriverError> {
+) -> Result<(ProviderAccountFolders, CodexHomeKind), DriverError> {
     let accounts = provider_accounts
         .require_port()
         .map_err(|error| DriverError::Internal(Box::new(error)))?;
@@ -265,10 +260,10 @@ pub(crate) async fn resolve_codex_account_home(
         .read_observed_auth_mode(provider_account_id.clone())
         .await
         .map_err(DriverError::Internal)?;
-    Ok(CodexServiceHome {
-        codex_home: folders.configuration_folder,
-        kind: codex_account_home_kind(provider_account_id.clone(), mode),
-    })
+    Ok((
+        folders,
+        codex_account_home_kind(provider_account_id.clone(), mode),
+    ))
 }
 
 /// The kind of the home the app manages for `provider_account_id`'s account, which signs in as

@@ -7,18 +7,21 @@
 use std::error::Error;
 use std::fmt;
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
 use process_wrap::tokio::ChildWrapper;
 use secrecy::{ExposeSecret as _, SecretString};
 use sidekicks_platforms::{
-    ChildTree, SecretPipe, Spawner, end_processes, wrap_leading_child_command,
+    ChildTree, SecretPipe, Spawner, end_processes, is_native_spawn_refusal,
+    wrap_leading_child_command,
 };
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
+
+use crate::account::read_folder::ReadFolderSelection;
 
 pub mod nonce_search;
 
@@ -59,7 +62,32 @@ pub struct RecordedChild {
 /// One child's entry in the daemon's child records.
 pub struct ChildRecord {
     records: Arc<dyn DaemonChildRecords>,
+    intent: Arc<ChildIntent>,
+}
+
+/// The durable intent being prepared on the spawner thread.
+pub struct ChildIntent {
     nonce: String,
+    dispatched: AtomicBool,
+    temporary: OnceLock<ReadFolderSelection>,
+}
+
+impl ChildIntent {
+    /// The nonce the child inherits.
+    pub fn nonce(&self) -> &str {
+        &self.nonce
+    }
+
+    /// Keep a private native read folder until this record retires. Refuse a late
+    /// launch, another selection, or a folder managed by a different owner.
+    pub fn hold_read_folder(&self, folder: ReadFolderSelection) -> io::Result<()> {
+        folder.hold_for_child()?;
+        if let Err(extra) = self.temporary.set(folder) {
+            extra.release_child();
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        Ok(())
+    }
 }
 
 // The caller can disappear even after the worker has returned a recorded child.
@@ -105,7 +133,7 @@ pub async fn spawn_recorded_child(
     records: &Arc<dyn DaemonChildRecords>,
     command: Command,
     secret: Option<ChildSecret>,
-    prepare: impl FnOnce(&mut Command, &str) -> io::Result<()> + Send + 'static,
+    prepare: impl FnOnce(&mut Command, &ChildIntent) -> io::Result<()> + Send + 'static,
 ) -> io::Result<RecordedChild> {
     // The intent write, queued dispatch and recording have one owner even if
     // the waiter leaves. Only the waiter can claim the completed handoff.
@@ -130,18 +158,23 @@ async fn record_child(
     records: Arc<dyn DaemonChildRecords>,
     mut command: Command,
     secret: Option<ChildSecret>,
-    prepare: impl FnOnce(&mut Command, &str) -> io::Result<()> + Send + 'static,
+    prepare: impl FnOnce(&mut Command, &ChildIntent) -> io::Result<()> + Send + 'static,
     cancel: CancellationToken,
 ) -> io::Result<Handoff> {
     let nonce = records.prepare_spawn().await.map_err(io::Error::other)?;
-    let record = ChildRecord { records, nonce };
+    let intent = Arc::new(ChildIntent {
+        nonce,
+        dispatched: AtomicBool::new(false),
+        temporary: OnceLock::new(),
+    });
+    let record = ChildRecord {
+        records,
+        intent: Arc::clone(&intent),
+    };
     // Set last, so no variable the command already carries replaces it.
-    command.env(SPAWN_NONCE_ENVIRONMENT_NAME, &record.nonce);
-    let nonce = record.nonce.clone();
+    command.env(SPAWN_NONCE_ENVIRONMENT_NAME, intent.nonce());
     let daemon_pid = std::process::id();
     // A wrapper can fail after the child starts, losing the only handle.
-    let started = Arc::new(AtomicBool::new(false));
-    let dispatched = Arc::clone(&started);
     let spawned = spawner
         .run(move || {
             // A pending job can outlive the requesting future. Run its gate
@@ -149,15 +182,20 @@ async fn record_child(
             if cancel.is_cancelled() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            prepare(&mut command, &nonce)?;
+            prepare(&mut command, &intent)?;
             let spawn = |command| {
                 wrap_leading_child_command(command, daemon_pid).spawn_with(|native| {
                     if cancel.is_cancelled() {
                         return Err(io::ErrorKind::Interrupted.into());
                     }
-                    let child = native.spawn()?;
-                    dispatched.store(true, Ordering::Release);
-                    Ok(child)
+                    // Pipe setup can fail after the OS created a child. A private
+                    // folder needs positive refusal evidence before it can be released.
+                    intent.dispatched.store(true, Ordering::Release);
+                    native.spawn().inspect_err(|error| {
+                        if intent.temporary.get().is_none() || is_native_spawn_refusal(error) {
+                            intent.dispatched.store(false, Ordering::Release);
+                        }
+                    })
                 })
             };
             match secret {
@@ -175,7 +213,7 @@ async fn record_child(
         .and_then(|spawned| spawned);
     let mut handoff = match spawned {
         Ok(child) => Handoff(Some(RecordedChild { child, record })),
-        Err(error) if started.load(Ordering::Acquire) => {
+        Err(error) if record.intent.dispatched.load(Ordering::Acquire) => {
             return Err(UnconfirmedChild::failure(error, None));
         }
         Err(error) => {
@@ -187,7 +225,7 @@ async fn record_child(
     let recorded = match child.id() {
         Some(process_id) => record
             .records
-            .complete_spawn(&record.nonce, process_id)
+            .complete_spawn(record.intent.nonce(), process_id)
             .await
             .map_err(io::Error::other),
         None => Err(io::Error::other("the child started with no process id")),
@@ -206,19 +244,25 @@ async fn record_child(
 }
 
 impl ChildRecord {
+    /// Whether the child and its descendants share a private read folder that
+    /// must stay in place until the whole tree has ended.
+    pub fn holds_read_folder(&self) -> bool {
+        self.intent.temporary.get().is_some()
+    }
+
     /// Ends jobs that left the launcher's process tree. Wait for this before retiring a
     /// protected terminal so a failed sweep still leaves its record for recovery.
     pub(crate) async fn end_detached_jobs(&self) -> io::Result<()> {
         // Check once more after the kills for a child forked during the first pass.
         for _ in 0..2 {
-            let ids = nonce_search::carriers(self.nonce.clone()).await?;
+            let ids = nonce_search::carriers(self.intent.nonce.clone()).await?;
             if ids.is_empty() {
                 return Ok(());
             }
-            let nonce = self.nonce.clone();
+            let nonce = self.intent.nonce.clone();
             end_processes(ids, move |id| nonce_search::pin_carrier(id, &nonce)).await?;
         }
-        if nonce_search::is_carried(self.nonce.clone()).await? {
+        if nonce_search::is_carried(self.intent.nonce.clone()).await? {
             return Err(io::Error::other(
                 "a protected terminal left a running process",
             ));
@@ -228,7 +272,10 @@ impl ChildRecord {
 
     /// Forgets the child, once its reap saw it end.
     pub async fn retire(self) {
-        self.records.retire(&self.nonce).await;
+        if let Some(folder) = self.intent.temporary.get() {
+            folder.release_child();
+        }
+        self.records.retire(self.intent.nonce()).await;
     }
 }
 

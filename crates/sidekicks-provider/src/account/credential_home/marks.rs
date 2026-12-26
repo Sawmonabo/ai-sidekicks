@@ -5,23 +5,27 @@
 //! even if the minted mark survived. It also tells erase which homes to sign out.
 
 use std::fs;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Write as _};
 use std::path::Path;
 use std::sync::Arc;
 
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_platforms::{
     DirectoryIdentity, HeldFolder, RegularFileChange, RegularFileOpen, ReplacementMode,
-    check_mount_path, create_missing_private_folders, file_facts_of, flush_folder,
-    is_regular_write_stage, open_regular_file, real_path, remove_regular_file,
-    replace_regular_file_while,
+    check_mount_path, create_missing_private_folders, is_regular_write_stage, open_regular_file,
+    real_path,
 };
+use sidekicks_std::file::bounded_read::FileSnapshot;
 use sidekicks_std::missing_entry::MissingEntry as _;
 
 use super::identity::HomePresence;
 use super::provision::StagedFolder;
-use super::{CredentialHome, CredentialHomeIdentity, check_managed_home, has_folder, home_path};
+use super::{
+    CredentialHome, CredentialHomeIdentity, account_homes_folder, check_managed_home, has_folder,
+    home_path,
+};
 use crate::account::registry::HomePlacements;
 use crate::driver::ProviderDescriptor;
 
@@ -29,7 +33,7 @@ use crate::driver::ProviderDescriptor;
 pub(in crate::account) const ACCOUNT_ID_BYTES: usize = 16;
 
 // Include the bounded names of distributions that hold retained conversations.
-const MAX_MARK_BYTES: u64 = 1024 * 1024;
+const MAX_MARK_BYTES: usize = 1024 * 1024;
 
 /// The folder of minted marks under the data folder, one file per minted account.
 pub const MINTED_MARKS_FOLDER_NAME: &str = "minted-accounts";
@@ -52,9 +56,12 @@ struct Record {
 enum State {
     // Only the service has used this folder. Cleanup cannot launch the provider.
     Publishing(StagedFolder),
-    Preparing(DirectoryIdentity),
-    Installing(StagedFolder),
-    Minted(CredentialHomeIdentity),
+    // Keep the original accounts folder when a store stage names the home as its parent.
+    Preparing(DirectoryIdentity, DirectoryIdentity),
+    Installing(StagedFolder, DirectoryIdentity),
+    Minted(CredentialHomeIdentity, DirectoryIdentity),
+    // The provider has been released. Only deletion of these original folders remains.
+    Cleaning(CredentialHomeIdentity, DirectoryIdentity),
     Removed(Option<CredentialHomeIdentity>),
 }
 
@@ -73,13 +80,15 @@ pub struct MarkedHome {
     previous: Option<CredentialHomeIdentity>,
     state: State,
     held: Option<Arc<HeldFolder>>,
+    // Only abandonment requires absence before the mark can be cleared.
+    pub(super) cleanup_parent: Option<Arc<HeldFolder>>,
 }
 
 impl State {
     fn identity(self) -> Option<CredentialHomeIdentity> {
         match self {
-            Self::Publishing(_) | Self::Preparing(_) | Self::Installing(_) => None,
-            Self::Minted(identity) => Some(identity),
+            Self::Publishing(_) | Self::Preparing(..) | Self::Installing(..) => None,
+            Self::Minted(identity, _) | Self::Cleaning(identity, _) => Some(identity),
             Self::Removed(identity) => identity,
         }
     }
@@ -88,7 +97,7 @@ impl State {
 impl Record {
     // A permanent removal can supersede only a completed mint of this exact home.
     fn check_removal(&self, removed: &Self) -> io::Result<()> {
-        let State::Minted(identity) = self.state else {
+        let State::Minted(identity, _) = self.state else {
             return Err(io::ErrorKind::InvalidData.into());
         };
         if self.account != removed.account
@@ -112,6 +121,18 @@ impl std::fmt::Debug for MarkedHome {
 }
 
 impl MarkedHome {
+    /// The original parent of a pending home, preserved across every provisioning step.
+    pub(super) fn accounts_folder(&self) -> Option<DirectoryIdentity> {
+        match self.state {
+            State::Publishing(stage) => Some(stage.parent),
+            State::Preparing(_, accounts)
+            | State::Installing(_, accounts)
+            | State::Minted(_, accounts)
+            | State::Cleaning(_, accounts) => Some(accounts),
+            State::Removed(_) => None,
+        }
+    }
+
     /// Record a new configuration before giving it its final name. When only
     /// the store is missing, the registered configuration stays in place.
     pub(super) fn begin(
@@ -127,7 +148,7 @@ impl MarkedHome {
             marked.require_mint(data, descriptor)?;
             stage.publish(marked.home.path(), &held)?;
             let before = marked.state;
-            marked.state = State::Preparing(stage.entry);
+            marked.state = State::Preparing(stage.entry, stage.parent);
             write_mark(data, &marked, Some(before), descriptor)?;
         }
         Ok((marked, held))
@@ -142,10 +163,11 @@ impl MarkedHome {
         descriptor: Option<&ProviderDescriptor>,
     ) -> io::Result<(Self, Arc<HeldFolder>)> {
         let (state, held) = match home.1.take() {
-            Some(original) if Some(original) == previous => (
-                State::Preparing(original.home),
-                HeldFolder::open(home.path())?,
-            ),
+            Some(original) if Some(original) == previous => {
+                let accounts = DirectoryIdentity::read(&account_homes_folder(data))?;
+                let held = HeldFolder::open(home.path())?;
+                (State::Preparing(original.home, accounts), held)
+            }
             Some(_) => return Err(io::ErrorKind::InvalidData.into()),
             None => {
                 let (stage, held) = StagedFolder::create(home.path(), None)?;
@@ -161,6 +183,7 @@ impl MarkedHome {
             previous,
             state,
             held: Some(Arc::clone(&held)),
+            cleanup_parent: None,
         };
         if let Err(error) = write_mark(data, &marked, None, descriptor) {
             if let State::Publishing(stage) = state
@@ -220,14 +243,14 @@ impl MarkedHome {
         data: &Path,
         descriptor: Option<&ProviderDescriptor>,
     ) -> io::Result<()> {
-        let State::Preparing(root) = self.state else {
+        let State::Preparing(root, accounts) = self.state else {
             return Err(io::ErrorKind::InvalidData.into());
         };
         self.require_mint(data, descriptor)?;
         let identity = if let Some(target) = self.home.separate_store(descriptor) {
             let (stage, held) = StagedFolder::create(&target, Some(root))?;
             let previous = self.state;
-            self.state = State::Installing(stage);
+            self.state = State::Installing(stage, accounts);
             write_mark(data, self, Some(previous), descriptor)?;
             self.require_mint(data, descriptor)?;
             stage.publish(&target, &held)?;
@@ -244,7 +267,7 @@ impl MarkedHome {
         }
         let previous = self.state;
         self.home.1 = Some(identity);
-        self.state = State::Minted(identity);
+        self.state = State::Minted(identity, accounts);
         write_mark(data, self, Some(previous), descriptor)
     }
 
@@ -252,6 +275,73 @@ impl MarkedHome {
         self.home
             .separate_store(descriptor)
             .ok_or_else(|| io::ErrorKind::InvalidData.into())
+    }
+
+    /// After release, persist the cleanup decision before deleting either folder. An
+    /// interrupted cleanup can resume without another provider launch. Return the exact
+    /// record the caller may clear once both folders are gone.
+    pub(super) fn retire_unadmitted(
+        mut self,
+        data: &Path,
+        descriptor: Option<&ProviderDescriptor>,
+        held: &Arc<HeldFolder>,
+    ) -> io::Result<Self> {
+        if self.previous.is_some() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.held = Some(Arc::clone(held));
+        self.prepare_cleanup(data)?;
+        if let State::Minted(identity, accounts) = self.state {
+            let previous = self.state;
+            self.state = State::Cleaning(identity, accounts);
+            write_mark(data, &self, Some(previous), descriptor)?;
+        }
+        if matches!(self.state, State::Cleaning(..)) {
+            self.remove_home(data, descriptor, held)?;
+        } else {
+            self.retire_preparation(data, descriptor, held)?;
+        }
+        self.held = None;
+        Ok(self)
+    }
+
+    // A separate store owns a distinct identity. Never let the recursive walk of
+    // the configuration remove a replacement that appears at the store's name.
+    fn remove_home(
+        &self,
+        data: &Path,
+        descriptor: Option<&ProviderDescriptor>,
+        held: &HeldFolder,
+    ) -> io::Result<()> {
+        self.require_mint(data, descriptor)?;
+        let home = self.home.path();
+        let store = self.home.separate_store(descriptor);
+        let reserved = if let Some(path) = &store {
+            if path.parent() != Some(home) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let name = path.file_name().ok_or(io::ErrorKind::InvalidData)?;
+            if has_folder(path)? {
+                let State::Cleaning(identity, _) = self.state else {
+                    return Err(io::ErrorKind::InvalidData.into());
+                };
+                let expected = identity.store.ok_or(io::ErrorKind::InvalidData)?;
+                if expected.is_ambiguous() {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                let child = HeldFolder::open(path)?;
+                self.require_mint(data, descriptor)?;
+                held.require_named_entry(home)?;
+                child.require_identity(path, expected)?;
+                child.remove_tree(path, None)?;
+                drop(child);
+                self.require_mint(data, descriptor)?;
+            }
+            Some(name)
+        } else {
+            None
+        };
+        held.remove_tree(home, reserved)
     }
 
     /// A pending store repair owns only its new store. Never remove the retained
@@ -265,17 +355,19 @@ impl MarkedHome {
         self.require_mint(data, descriptor)?;
         let root = match self.state {
             State::Publishing(stage) => return stage.retire(self.home.path()),
-            State::Preparing(root) => root,
-            State::Installing(stage) => {
+            State::Preparing(root, _) => root,
+            State::Installing(stage, _) => {
                 stage.retire(&self.store(descriptor)?)?;
                 stage.parent
             }
-            _ => return Err(io::ErrorKind::InvalidData.into()),
+            State::Minted(..) | State::Cleaning(..) | State::Removed(_) => {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
         };
         if self.previous.is_some_and(|previous| previous.home == root) {
             return Ok(());
         }
-        super::remove_held_home(data, self, descriptor, held)
+        self.remove_home(data, descriptor, held)
     }
 
     /// A live setup requires the original folder at every effect.
@@ -305,9 +397,33 @@ impl MarkedHome {
         self.previous
     }
 
-    /// Whether a provider could have run in this folder.
+    /// The exact local conversation directory retained in this distribution.
+    /// An absent placement cannot authorize opening a new home.
+    pub fn retained_folder(&self, place: &WslPlace) -> io::Result<StagedFolder> {
+        if !matches!(self.state, State::Removed(Some(_))) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.distribution_homes
+            .selection(place)
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+
+    /// Require the same removal record and the native home held when it was selected.
+    /// Blocks on disk. Fails if either has changed or disappeared.
+    pub fn verify_removed(&self, data: &Path, descriptor: &ProviderDescriptor) -> io::Result<()> {
+        if self.provider != descriptor.provider_id()
+            || self.held.is_none()
+            || read_mark(data, REMOVED_MARKS_FOLDER_NAME, &self.account_id)? != Some(self.record())
+            || self.hold(data, Some(descriptor))?.is_none()
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    /// Whether the provider might still need to sign out of this folder.
     pub(in crate::account) fn needs_sign_out(&self) -> bool {
-        matches!(self.state, State::Minted(_) | State::Removed(_))
+        matches!(self.state, State::Minted(..) | State::Removed(_))
     }
 
     /// Hold the selected directory, checking the original name and disk evidence.
@@ -319,6 +435,7 @@ impl MarkedHome {
     ) -> io::Result<Option<Arc<HeldFolder>>> {
         let path = self.home.path();
         let present = check_managed_home(data, &self.account_id, path, descriptor)?;
+        self.check_parent(data)?;
         if let State::Publishing(stage) = self.state {
             return stage
                 .locate(path)?
@@ -329,7 +446,7 @@ impl MarkedHome {
             return Ok(None);
         }
         let expected = match self.state {
-            State::Preparing(identity) => {
+            State::Preparing(identity, _) => {
                 if let Some(store) = self.home.separate_store(descriptor)
                     && has_folder(&store)?
                 {
@@ -337,18 +454,24 @@ impl MarkedHome {
                 }
                 identity
             }
-            State::Installing(stage) => {
+            State::Installing(stage, _) => {
                 let _location = stage.locate(&self.store(descriptor)?)?;
                 stage.parent
             }
-            State::Minted(identity) | State::Removed(Some(identity)) => {
+            State::Minted(identity, _)
+            | State::Cleaning(identity, _)
+            | State::Removed(Some(identity)) => {
                 match self.home.presence(data, &self.account_id, descriptor)? {
                     HomePresence::Complete => {}
                     HomePresence::Missing => return Ok(None),
-                    HomePresence::ConfigurationOnly if matches!(self.state, State::Removed(_)) => {
-                        return Ok(None);
+                    HomePresence::ConfigurationOnly => {
+                        if matches!(self.state, State::Removed(_)) {
+                            return Ok(None);
+                        }
+                        if !matches!(self.state, State::Cleaning(..)) {
+                            return Err(io::ErrorKind::NotFound.into());
+                        }
                     }
-                    HomePresence::ConfigurationOnly => return Err(io::ErrorKind::NotFound.into()),
                 }
                 identity.home
             }
@@ -365,10 +488,7 @@ impl MarkedHome {
             None if expected.is_ambiguous() => return Err(io::ErrorKind::InvalidData.into()),
             None => Arc::new(HeldFolder::open(path)?),
         };
-        if DirectoryIdentity::read(path)? != expected {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        held.require_named_entry(path)?;
+        held.require_identity(path, expected)?;
         Ok(held)
     }
 
@@ -400,10 +520,14 @@ impl MarkedHome {
         descriptor: Option<&ProviderDescriptor>,
     ) -> io::Result<Option<Arc<HeldFolder>>> {
         self.require_record(data)?;
-        if let State::Minted(pair) = self.state
+        if matches!(self.state, State::Cleaning(..)) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if let State::Minted(pair, _) = self.state
             && self.home.presence(data, &self.account_id, descriptor)?
                 == HomePresence::ConfigurationOnly
         {
+            self.check_parent(data)?;
             return self.pin(self.home.path(), pair.home).map(Some);
         }
         self.hold(data, descriptor)
@@ -429,6 +553,7 @@ pub fn mark_minted(
     descriptor: Option<&ProviderDescriptor>,
 ) -> io::Result<()> {
     let mut home = CredentialHome(home_path(data, account), None);
+    let accounts = DirectoryIdentity::read(&account_homes_folder(data))?;
     let held = Arc::new(HeldFolder::open(home.path())?);
     let identity = home.furnished(descriptor)?;
     home.1 = Some(identity);
@@ -438,8 +563,9 @@ pub fn mark_minted(
         home,
         distribution_homes: HomePlacements::default(),
         previous: None,
-        state: State::Minted(identity),
+        state: State::Minted(identity, accounts),
         held: Some(held),
+        cleanup_parent: None,
     };
     write_mark(data, &marked, None, descriptor)
 }
@@ -470,6 +596,7 @@ pub fn mark_removed(
         previous: None,
         state: State::Removed(identity),
         held,
+        cleanup_parent: None,
     };
     write_mark(data, &marked, None, descriptor)?;
     // An interrupted admission can leave its original minted record. Only
@@ -485,17 +612,43 @@ pub fn mark_removed(
 pub fn clear_minted_mark(data_folder: &Path, selected: &MarkedHome) -> io::Result<()> {
     let account_id = &selected.account_id;
     selected.check_retained(data_folder)?;
-    let Some(record) = read_mark(data_folder, MINTED_MARKS_FOLDER_NAME, account_id)? else {
+    if let Some(accounts) = &selected.cleanup_parent {
+        // A retry may find the home gone after a failed flush.
+        selected.check_parent(data_folder)?;
+        accounts.flush(&account_homes_folder(data_folder))?;
+    }
+    if !check_marks_folder(data_folder, MINTED_MARKS_FOLDER_NAME)? {
+        return Ok(());
+    }
+    let root = data_folder.join(MINTED_MARKS_FOLDER_NAME);
+    let parent = HeldFolder::open(&root)?;
+    let read = || read_mark_snapshot(data_folder, MINTED_MARKS_FOLDER_NAME, account_id);
+    let Some((record, file)) = read()? else {
         return Ok(());
     };
     if record != selected.record() {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let mark = Path::new(MINTED_MARKS_FOLDER_NAME).join(mark_name(account_id)?);
-    remove_regular_file(data_folder, &mark)
-        .none_if_missing()
-        .map(drop)?;
-    flush_folder(&data_folder.join(MINTED_MARKS_FOLDER_NAME))
+    let name = Path::new(mark_name(account_id)?);
+    let removed = parent.remove_regular_file_while(&root, name, file.file(), || {
+        let (_, current) = read()?.ok_or(io::ErrorKind::NotFound)?;
+        if selected.cleanup_parent.is_some() {
+            if has_removed_mark(data_folder, account_id)?
+                || selected.hold(data_folder, None)?.is_some()
+            {
+                return Ok(false);
+            }
+            selected.check_parent(data_folder)?;
+        } else {
+            selected.check_retained(data_folder)?;
+        }
+        file.still_matches(&current)
+    })?;
+    if !removed {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    drop(file);
+    parent.flush(&root)
 }
 
 /// Whether removal has left a mark on disk. Even an unreadable mark means that the
@@ -541,7 +694,7 @@ pub async fn removed_home(
     data_folder: &Path,
     account_id: &ProviderAccountId,
     descriptor: &'static ProviderDescriptor,
-) -> io::Result<Option<CredentialHome>> {
+) -> io::Result<Option<MarkedHome>> {
     if !is_minted_id(account_id) {
         return Ok(None);
     }
@@ -554,13 +707,16 @@ pub async fn removed_home(
         let Some(record) = read_mark(&data, REMOVED_MARKS_FOLDER_NAME, &account)? else {
             return Ok(None);
         };
-        let marked = marked_home(&data, record);
-        if marked.provider != descriptor.provider_id()
-            || marked.hold(&data, Some(descriptor))?.is_none()
-        {
+        let mut marked = marked_home(&data, record);
+        if marked.provider != descriptor.provider_id() {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok(Some(marked.home))
+        marked.held = Some(
+            marked
+                .hold(&data, Some(descriptor))?
+                .ok_or(io::ErrorKind::NotFound)?,
+        );
+        Ok(Some(marked))
     })
     .await?
 }
@@ -624,17 +780,23 @@ fn write_mark(
             return Err(io::ErrorKind::NotFound.into());
         }
         held.require_named_entry(&root)?;
-        if marked.hold(data, descriptor)?.is_some() != marked.held.is_some() {
+        if let State::Cleaning(identity, _) = record.state {
+            // A displaced store must not undo the provider's receipt. Record release
+            // against the original home, then verify both entries before any deletion.
+            marked.check_parent(data)?;
+            let original = marked.held.as_ref().ok_or(io::ErrorKind::NotFound)?;
+            original.require_identity(marked.home.path(), identity.home)?;
+        } else if marked.hold(data, descriptor)?.is_some() != marked.held.is_some() {
             return Err(io::ErrorKind::NotFound.into());
         }
         Ok(())
     };
     check()?;
     let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
-    if bytes.len() as u64 > MAX_MARK_BYTES {
+    if bytes.len() > MAX_MARK_BYTES {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let published = replace_regular_file_while(
+    let published = held.write_regular_file_while(
         &root,
         mark,
         ReplacementMode::Exact(0o600),
@@ -660,42 +822,41 @@ fn write_mark(
     {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
-    flush_folder(&root)
+    held.flush(&root)
 }
 
 fn read_mark(data: &Path, folder: &str, account: &ProviderAccountId) -> io::Result<Option<Record>> {
+    Ok(read_mark_snapshot(data, folder, account)?.map(|(record, _)| record))
+}
+
+fn read_mark_snapshot(
+    data: &Path,
+    folder: &str,
+    account: &ProviderAccountId,
+) -> io::Result<Option<(Record, FileSnapshot)>> {
     if !check_marks_folder(data, folder)? {
         return Ok(None);
     }
-    let mark = Path::new(folder).join(mark_name(account)?);
-    match open_regular_file(data, &mark)? {
-        RegularFileOpen::Opened(file) => {
-            let facts = file_facts_of(&file)?;
-            if facts.link_count != 1 {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            let mut bytes = Vec::new();
-            (&file).take(MAX_MARK_BYTES).read_to_end(&mut bytes)?;
-            if file_facts_of(&file)? != facts || facts.size != bytes.len() as u64 {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            let record: Record = serde_json::from_slice(&bytes)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            let removed = matches!(record.state, State::Removed(_));
-            if record.account != *account
-                || removed != (folder == REMOVED_MARKS_FOLDER_NAME)
-                || (!removed && !record.distribution_homes.is_empty())
-            {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            Ok(Some(record))
+    let mark = data.join(folder).join(mark_name(account)?);
+    let file = FileSnapshot::read(&mark, MAX_MARK_BYTES, |facts| {
+        if facts.link_count != 1 {
+            return Err(io::ErrorKind::InvalidData.into());
         }
-        RegularFileOpen::Gone => Ok(None),
-        RegularFileOpen::Link | RegularFileOpen::SpecialFile => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "an account mark is a link or special file",
-        )),
+        Ok(())
+    })
+    .none_if_missing()?;
+    let Some(file) = file else { return Ok(None) };
+    let record: Record = serde_json::from_slice(&file.bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let removed = matches!(record.state, State::Removed(_));
+    if record.account != *account
+        || removed != (folder == REMOVED_MARKS_FOLDER_NAME)
+        || (!removed && !record.distribution_homes.is_empty())
+        || (matches!(record.state, State::Cleaning(..)) && record.previous.is_some())
+    {
+        return Err(io::ErrorKind::InvalidData.into());
     }
+    Ok(Some((record, file)))
 }
 
 fn marked_home(data: &Path, record: Record) -> MarkedHome {
@@ -707,6 +868,7 @@ fn marked_home(data: &Path, record: Record) -> MarkedHome {
         previous: record.previous,
         state: record.state,
         held: None,
+        cleanup_parent: None,
     }
 }
 

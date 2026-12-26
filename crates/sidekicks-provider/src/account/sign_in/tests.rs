@@ -30,9 +30,9 @@ use super::{
     AccountsInFlight, AttemptId, ProviderAccountNotificationPublisher, ProviderSignInBroker,
     ProviderSignInError, SignInOrigin, SignedInAccountWatcher,
 };
-use crate::account::credential_home::CredentialHome;
 use crate::account::credential_home::marks::read_minted_homes;
 use crate::account::credential_home::test_legs::RecordedSignOuts;
+use crate::account::credential_home::{CredentialHome, SignOutOutcome};
 use crate::account::home_lock::AccountHomeLock;
 use crate::account::registry::tests::register;
 use crate::account::registry::{
@@ -675,7 +675,11 @@ async fn a_sign_in_whose_home_changed_under_it_writes_nothing() {
     // A reset holds the home while the flow finishes, so the attempt's store waits behind it.
     let reset_hold = home_lock.hold(account.account_id.clone()).await;
     registry
-        .record_home_reset(&account.account_id, &WireInstant::now())
+        .record_home_reset(
+            &account.account_id,
+            &WireInstant::now(),
+            SignOutOutcome::Confirmed,
+        )
         .await
         .expect("the home is reset");
     let after_reset = registry

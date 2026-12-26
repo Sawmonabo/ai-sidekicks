@@ -3,22 +3,19 @@
 //! the sign-in, so after one the conversation stays in a home that is not the account's own, and
 //! every later start resumes it there.
 
-use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::{Map, Value};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::PathRules;
-use sidekicks_provider::account::credential_home::marks::removed_home;
 use sidekicks_provider::account::credential_home::{home_account, home_path, prepare_setup_home};
-use sidekicks_provider::account::registry::record::query_registered_account;
-use sidekicks_provider::account::resolver::credential_home_folders;
+use sidekicks_provider::account::read_folder::ReadFolderSelection;
+use sidekicks_provider::driver::AccountFoldersError;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::{AccountFoldersError, ProviderAccountFolders};
 use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::file::run_on_blocking_thread;
-use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use crate::DESCRIPTOR;
 use crate::lifecycle::internal;
@@ -26,6 +23,7 @@ use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::restart::ended_process::ClaudeEndedConversation;
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::spawn::environment::claude_config_folder;
+use crate::spawn::own_setup::ClaudeConfigAccount;
 
 // The key of a binding's recovery data that names the home holding its conversation.
 const CONVERSATION_HOME_KEY: &str = "conversationHome";
@@ -75,73 +73,19 @@ pub(crate) fn guest_config_account(data: &Path, folder: &Path) -> io::Result<Pro
 }
 
 impl ClaudeSpawnSources {
-    /// Check the host registry before a guest is asked to open either of an account's homes.
-    /// Only the original configuration may survive removal, never the active sign-in.
-    pub(crate) async fn registered_folders(
-        &self,
-        account: &ProviderAccountId,
-    ) -> Result<Option<ProviderAccountFolders>, DriverError> {
-        let id = account.clone();
-        let record = self
-            .pool
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, Box<dyn Error + Send + Sync>>(query_registered_account(reader, &id)?)
-            })
-            .await
-            .map_err(DriverError::Internal)?;
-        let Some(record) = record else {
-            return Ok(None);
-        };
-        if record.provider != DESCRIPTOR.provider_id() || record.account_id != *account {
-            return Err(AccountFoldersError::NotFound.into());
-        }
-        let folders = credential_home_folders(Some(&DESCRIPTOR), &record.credential_home);
-        let data = self.data_folder.clone();
-        if !run_on_blocking_thread(move || {
-            record
-                .credential_home
-                .verify(&data, &record.account_id, Some(&DESCRIPTOR))
-        })
-        .await
-        .map_err(internal)?
-        {
-            return Err(AccountFoldersError::CredentialHomeUnavailable.into());
-        }
-        Ok(Some(folders))
-    }
-
     /// A binding can retain another sign-in's configuration, only on its original disk.
     pub(crate) async fn check_conversation_home(
         &self,
         home: &Path,
         guest: Option<&GuestHome>,
-    ) -> Result<(), DriverError> {
-        let account = if let Some(guest) = guest {
-            guest_config_account(&guest.data, home).map_err(internal)?
-        } else {
-            let account = home_account(home).map_err(internal)?;
-            if home_path(&self.data_folder, &account).as_os_str() != home.as_os_str() {
-                return Err(AccountFoldersError::CredentialHomeUnavailable.into());
-            }
-            account
-        };
-        if self.registered_folders(&account).await?.is_none() {
-            let removed = removed_home(&self.data_folder, &account, &DESCRIPTOR)
-                .await
-                .map_err(internal)?;
-            if removed.is_none() {
-                return Err(AccountFoldersError::NotFound.into());
-            }
-            check_local_home(&self.data_folder, &home_path(&self.data_folder, &account))
-                .await
-                .map_err(internal)?;
-        }
+    ) -> Result<ClaudeConfigAccount, DriverError> {
+        let account = self.own_setup.config_account(home, guest).await?;
         if let Some(guest) = guest {
             guest
-                .check_account_home(&self.spawner, &DESCRIPTOR, &account)
+                .check_account_home(&self.spawner, &DESCRIPTOR, account.id())
                 .await?;
         }
-        Ok(())
+        Ok(account)
     }
 
     /// An absent recovery location uses the bound account. A malformed account id cannot
@@ -159,6 +103,45 @@ impl ClaudeSpawnSources {
             return Err(AccountFoldersError::CredentialHomeUnavailable.into());
         }
         Ok(home)
+    }
+}
+
+impl ClaudeConfigAccount {
+    /// Keep the configuration selected by this record through dispatch. Linux checks
+    /// its own original placement. Native launches keep the matching directory open.
+    pub(crate) async fn retain(
+        self,
+        data: &Path,
+        guest: Option<&mut Arc<GuestHome>>,
+    ) -> Result<Option<ReadFolderSelection>, DriverError> {
+        if let Some(guest) = guest {
+            let placement = match &self {
+                Self::Registered(record) => record
+                    .distribution_homes
+                    .selection(&guest.place)
+                    .ok_or(AccountFoldersError::CredentialHomeUnavailable)?,
+                Self::Removed(mark) => mark.retained_folder(&guest.place).map_err(internal)?,
+            };
+            Arc::make_mut(guest)
+                .retain_account_configuration(self.id().clone(), placement)
+                .map_err(internal)?;
+            return Ok(None);
+        }
+        let home = match self {
+            Self::Registered(record) => record.credential_home,
+            Self::Removed(mark) => mark.home,
+        };
+        let data = data.to_owned();
+        run_on_blocking_thread(move || {
+            let selected = ReadFolderSelection::open_existing(&data, None, home.path().to_owned())?;
+            selected
+                .held()?
+                .require_identity(selected.path(), home.identity()?.configuration())?;
+            selected.verify_entry()?;
+            Ok(Some(selected))
+        })
+        .await
+        .map_err(internal)
     }
 }
 

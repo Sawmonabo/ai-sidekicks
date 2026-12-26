@@ -2,17 +2,12 @@
 //! A conversation could start servers and run start or end hooks, even without a turn.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
-use sidekicks_platforms::{
-    PathRules, check_unix_domain_socket_path, create_new_private_folder, short_socket_folder,
-};
 use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::spawned_version::SpawnedProviderVersionReading;
-use sidekicks_provider::wsl::GuestHome;
-use sidekicks_std::file::atomic_write::write_file_atomically;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::Mutex;
 use tokio::time::{Instant, timeout};
@@ -28,9 +23,12 @@ use crate::service::home::CodexServiceKind;
 use crate::service::hook_listing::{
     CodexHookListTarget, HooksListReply, SESSION_FLAGS_HOOK_SOURCE, list_hooks,
 };
+use crate::service::process::{
+    CodexListener, LaunchFolders, ManagedCodexService, ServiceLaunchCheck, UnconfirmedLaunch,
+};
 use crate::service::supervisor::connection_events::DetachedConnectionEvents;
 use crate::service::supervisor::start::{
-    compose_codex_native_launch, launch_child, read_service_version,
+    ManagedSocket, compose_codex_native_launch, launch_child, read_service_version,
 };
 use crate::service::supervisor::{CodexService, CodexServiceDependencies, SERVICE_STOP_GRACE};
 use crate::service::telemetry_switches::exporters_off_overrides;
@@ -43,19 +41,48 @@ use crate::version::CODEX_CLIENT_NAME;
 /// Keep the ordinary set warm alongside a few recent side questions and agent definitions.
 const CACHE_SIZE: usize = 8;
 
-/// Only this file in the disposable home carries private hook arguments.
-const HOOK_FILE_MODE: u32 = 0o600;
-
 /// No other caller can reuse a result until the scratch child and its home are gone.
 #[derive(Default)]
 pub(in crate::service) struct HookCache {
-    sets: Arc<Mutex<VecDeque<Arc<HookRows>>>>,
+    state: Arc<Mutex<HookReads>>,
+    retiring: CancellationToken,
+}
+
+#[derive(Default)]
+struct HookReads {
+    sets: VecDeque<Arc<HookRows>>,
+    pending: Option<PrivateRead>,
+}
+
+// A later read must retry the same receipt before starting a new child.
+struct PrivateRead {
+    home: Option<ReadFolder>,
+    process: Option<HookProcess>,
+    retiring: CancellationToken,
+}
+
+enum HookProcess {
+    Unconfirmed(UnconfirmedLaunch),
+    Started(ManagedCodexService),
 }
 
 impl HookCache {
     /// A new launch can resolve a different build at the same command.
     pub(in crate::service) async fn clear(&self) {
-        self.sets.lock().await.clear();
+        self.state.lock().await.sets.clear();
+    }
+
+    /// Stop admission and wait for any active read, retrying its exact receipt even
+    /// if the caller left. A timed-out or unconfirmed stop remains pending.
+    pub(in crate::service) async fn retire(&self, bound: Duration) -> Result<(), CodexError> {
+        self.retiring.cancel();
+        timeout(bound, async {
+            let mut reads = self.state.lock().await;
+            reads.sets.clear();
+            reads.finish(bound).await
+        })
+        .await
+        .map_err(|error| failed("The private Codex hook read did not stop.", error))?
     }
 
     /// The scripted connection's answers come from the test service in place of a real build.
@@ -64,9 +91,10 @@ impl HookCache {
         let rows = crate::thread::settings::hook_rows::codex_daemon_hook_rows();
         let identities =
             read_identities(reply, SESSION_FLAGS_HOOK_SOURCE, &rows).expect("scripted identities");
-        self.sets
+        self.state
             .try_lock()
             .expect("a new service")
+            .sets
             .push_back(Arc::new(HookRows { rows, identities }));
     }
 }
@@ -82,24 +110,40 @@ pub(super) async fn discover(
     }
     let dependencies = service.dependencies();
     // Canceled waiters must not leave work queued behind another read.
-    let mut sets = timeout(
+    let mut reads = timeout(
         dependencies.startup_timeout,
-        Arc::clone(&service.hook_identities.sets).lock_owned(),
+        Arc::clone(&service.hook_identities.state).lock_owned(),
     )
     .await
     .map_err(|error| failed("Codex is still checking the previous hooks.", error))?;
-    if let Some(found) = sets.iter().find(|set| set.rows == rows) {
+    reads.finish(dependencies.startup_timeout).await?;
+    let retiring = service.hook_identities.retiring.clone();
+    if retiring.is_cancelled() {
+        return Err(refusal("The Codex service is shutting down."));
+    }
+    if let Some(found) = reads.sets.iter().find(|set| set.rows == rows) {
         return Ok(Arc::clone(found));
     }
     let build = service.version_reading();
-    let source = dependencies.clone();
+    let mut source = dependencies.clone();
+    if let Some(guest) = &mut source.guest {
+        Arc::make_mut(guest).require_running();
+    }
     // Keep ownership across cancellation. A dropped start must neither race another child
     // nor delete its working files before the child stops.
     let worker = dependencies.tasks.spawn(async move {
-        let identities = read(&source, build.as_ref(), &rows, private).await?;
+        let identities = read(
+            &mut reads,
+            &source,
+            build.as_ref(),
+            &rows,
+            private,
+            retiring,
+        )
+        .await?;
         let set = Arc::new(HookRows { rows, identities });
-        sets.truncate(CACHE_SIZE - 1);
-        sets.push_front(Arc::clone(&set));
+        reads.sets.truncate(CACHE_SIZE - 1);
+        reads.sets.push_front(Arc::clone(&set));
         Ok(set)
     });
     timeout(dependencies.startup_timeout, worker)
@@ -108,30 +152,108 @@ pub(super) async fn discover(
         .map_err(|error| failed("The Codex hook read ended early.", error))?
 }
 
+impl HookReads {
+    async fn finish(&mut self, bound: Duration) -> Result<(), CodexError> {
+        let Some(read) = &self.pending else {
+            return Ok(());
+        };
+        let home = read.home.as_ref().expect("the read owns its private home");
+        // Keep the original owner in the cache on any unconfirmed stop.
+        if let Some(process) = &read.process {
+            process.stop(home, bound).await?;
+        }
+        // Recheck the declared inputs after the child's last chance to change them.
+        let verified = home.verify().await;
+        let mut read = self
+            .pending
+            .take()
+            .expect("the read held its home through stop");
+        let home = read
+            .home
+            .take()
+            .expect("only a confirmed stop removes the home");
+        home.try_remove().await.map_err(CodexError::Driver)?;
+        verified.map_err(CodexError::Driver)
+    }
+}
+
+impl HookProcess {
+    async fn stop(&self, home: &ReadFolder, bound: Duration) -> Result<(), CodexError> {
+        let receipt = match self {
+            Self::Unconfirmed(pending) => timeout(bound, pending.settle()).await,
+            Self::Started(child) => {
+                let ended = match child.stop_until(Instant::now() + SERVICE_STOP_GRACE).await {
+                    Some(ended) => ended,
+                    None => timeout(bound, child.exited()).await.map_err(|error| {
+                        failed("The private Codex hook read did not stop.", error)
+                    })?,
+                };
+                let Err(error) = ended else {
+                    return Ok(());
+                };
+                // Only the original guest owner can confirm reap after a lost exit stream.
+                if !matches!(child.listener(), CodexListener::Guest(_)) {
+                    return Err(failed(
+                        "The private Codex hook read could not finish.",
+                        error,
+                    ));
+                };
+                tracing::warn!(
+                    kind = ?error.kind(),
+                    "the guest hook read lost its exit reply"
+                );
+                let pending = UnconfirmedLaunch::Guest(Some(home.selection()));
+                timeout(bound, pending.settle()).await
+            }
+        };
+        receipt
+            .map_err(|error| failed("The private Codex hook read did not stop.", error))?
+            .map_err(|error| failed("The private Codex hook read could not finish.", error))
+    }
+}
+
+impl Drop for PrivateRead {
+    fn drop(&mut self) {
+        // Dropping the service without a receipt is never authority to remove its home.
+        if let Some(home) = self.home.take() {
+            home.leave_unremoved();
+        }
+    }
+}
+
 async fn read(
+    reads: &mut HookReads,
     dependencies: &CodexServiceDependencies,
     build: Option<&SpawnedProviderVersionReading>,
     rows: &[CodexHookRow],
     private: bool,
+    retiring: CancellationToken,
 ) -> Result<Vec<HookIdentity>, CodexError> {
     let folders = &[DESCRIPTOR.id, "hooks"];
     let data = &dependencies.data_folder;
-    let folder = ReadFolder::create(data, None, folders)
-        .await
-        .map_err(CodexError::Driver)?;
-    let sqlite = match dependencies.guest.as_deref() {
-        Some(guest) => Some(
-            ReadFolder::create(data, Some(guest), folders)
-                .await
-                .map_err(CodexError::Driver)?,
-        ),
-        None => None,
-    };
-    let result = read_on_folder(dependencies, build, rows, private, &folder, sqlite.as_ref()).await;
-    if let Some(sqlite) = sqlite {
-        sqlite.remove().await;
+    let guest = dependencies
+        .guest
+        .as_deref()
+        .map(|home| (home, &dependencies.spawner));
+    let folder = if private {
+        for row in rows {
+            let _matcher = effective_matcher(row)?;
+        }
+        let file = serde_json::to_vec(&json!({"hooks": compose_codex_hooks_config(rows)}))
+            .expect("a hook declaration is JSON");
+        ReadFolder::create_with_hooks(data, guest, folders, file).await
+    } else {
+        ReadFolder::create(data, guest, folders).await
     }
-    folder.remove().await;
+    .map_err(CodexError::Driver)?;
+    let mut scratch = PrivateRead {
+        home: Some(folder),
+        process: None,
+        retiring,
+    };
+    let result = read_on_folder(dependencies, build, rows, private, &mut scratch).await;
+    reads.pending = Some(scratch);
+    reads.finish(dependencies.startup_timeout).await?;
     result
 }
 
@@ -144,25 +266,10 @@ async fn read_on_folder(
     build: Option<&SpawnedProviderVersionReading>,
     rows: &[CodexHookRow],
     private: bool,
-    folder: &ReadFolder,
-    sqlite: Option<&ReadFolder>,
+    scratch: &mut PrivateRead,
 ) -> Result<Vec<HookIdentity>, CodexError> {
-    let home = folder.path().join("home");
-    let path = home.clone();
-    tokio::task::spawn_blocking(move || create_new_private_folder(&path))
-        .await
-        .map_err(|error| failed("The private Codex folder could not be made.", error))?
-        .map_err(|error| failed("The private Codex folder could not be made.", error))?;
     let markers;
     let flags = if private {
-        for row in rows {
-            let _matcher = effective_matcher(row)?;
-        }
-        let file = serde_json::to_vec(&json!({"hooks": compose_codex_hooks_config(rows)}))
-            .expect("a hook declaration is JSON");
-        write_file_atomically(&home.join("hooks.json"), file, HOOK_FILE_MODE)
-            .await
-            .map_err(|error| failed("The private Codex hooks could not be written.", error))?;
         markers = rows
             .iter()
             .enumerate()
@@ -190,15 +297,7 @@ async fn read_on_folder(
         "features.memories=false".to_owned(),
         write_config_override("hooks", &compose_codex_hooks_config(flags)),
     ]);
-    let listed = list_privately(dependencies, build, home.clone(), sqlite, overrides).await;
-    if private {
-        tokio::fs::remove_file(home.join("hooks.json"))
-            .await
-            .map_err(|error| {
-                failed("The private hook declarations could not be removed.", error)
-            })?;
-    }
-    let reply = listed?;
+    let reply = list_privately(dependencies, build, scratch, overrides).await?;
     let mut identities = read_identities(&reply, SESSION_FLAGS_HOOK_SOURCE, flags)?;
     if private {
         let declarations = read_identities(&reply, "user", rows)?;
@@ -210,49 +309,31 @@ async fn read_on_folder(
     Ok(identities)
 }
 
-// Keep the socket short even when the private home lives under a long profile path.
-// Codex creates the immediate parent itself with its required user-only permissions.
-fn socket_folder(guest: Option<&GuestHome>) -> std::io::Result<(tempfile::TempDir, PathBuf)> {
-    if let Some(guest) = guest {
-        let scratch = guest.host_path(&guest.scratch);
-        std::fs::create_dir_all(&scratch)?;
-        let folder = tempfile::tempdir_in(scratch)?;
-        let name = folder
-            .path()
-            .file_name()
-            .expect("a new temporary folder has a name");
-        let socket = guest.scratch.join(name).join("c").join("s");
-        Ok((folder, PathBuf::from(PathRules::NATIVE.posix_form(&socket))))
-    } else {
-        let folder = short_socket_folder()?;
-        let socket = folder.path().join("c").join("s");
-        Ok((folder, socket))
-    }
-}
-
 // Own the child through its reap, including when the handshake or request fails. This
 // connection admits no callbacks, token refreshes or recording of commands in the reply.
 async fn list_privately(
     dependencies: &CodexServiceDependencies,
     build: Option<&SpawnedProviderVersionReading>,
-    home: PathBuf,
-    sqlite: Option<&ReadFolder>,
+    scratch: &mut PrivateRead,
     overrides: Vec<String>,
 ) -> Result<HooksListReply, CodexError> {
+    let home = scratch
+        .home
+        .as_ref()
+        .expect("the read owns its private home");
     let bound = dependencies.startup_timeout;
-    let guest = dependencies.guest.clone();
-    let (socket_folder, socket) =
-        tokio::task::spawn_blocking(move || socket_folder(guest.as_deref()))
-            .await
-            .map_err(|error| failed("The Codex hook socket could not be prepared.", error))?
-            .map_err(|error| failed("The Codex hook socket could not be prepared.", error))?;
-    check_unix_domain_socket_path(&socket)
-        .map_err(|error| failed("The Codex hook socket address is invalid.", error))?;
     let prepare = async {
         let executable = dependencies
-            .hook_read_program(home, sqlite)
+            .hook_read_program(home)
             .await
             .map_err(CodexError::Driver)?;
+        let reservation = ManagedSocket::private(dependencies, &executable)
+            .await
+            .map_err(|error| failed("The Codex hook socket could not be prepared.", error))?;
+        let socket = reservation
+            .path()
+            .expect("a private socket has an address")
+            .to_owned();
         let arguments = compose_codex_service_arguments(&CodexServiceCommandLineInput {
             kind: CodexServiceKind::Transient,
             listen_address: format!("unix://{}", socket.display()),
@@ -260,22 +341,27 @@ async fn list_privately(
         });
         let command =
             compose_codex_native_launch(&dependencies.data_folder, &executable, arguments).await?;
-        Ok::<_, CodexError>((command.launch, executable, socket))
+        Ok::<_, CodexError>((command.launch, executable, socket, reservation))
     };
-    let (launch, executable, socket) = timeout(bound, prepare)
+    let (mut launch, executable, socket, reservation) = timeout(bound, prepare)
         .await
         .map_err(|error| failed("Codex took too long to prepare its hook list.", error))??;
-    // Closing the guest stream ends its launch. A dispatched native spawn, by contrast,
-    // must finish recording its child and reap it even if the caller already timed out.
-    let guest = launch.distribution.is_some();
-    let launch = launch_child(dependencies, launch, None);
+    launch.cancel = Some(scratch.retiring.clone());
+    launch.check = Some(ServiceLaunchCheck {
+        folders: LaunchFolders::Read(home.selection()),
+        withdrawing: dependencies.switching.withdrawing.clone(),
+        admission: None,
+    });
     let deadline = Instant::now() + bound;
-    let child = if guest {
-        timeout(bound, launch)
-            .await
-            .map_err(|error| failed("The private Codex hook read did not start.", error))??
-    } else {
-        launch.await?
+    let child = match launch_child(dependencies, launch, None, reservation, deadline).await {
+        Ok((child, _)) => child,
+        Err(failure) => {
+            scratch.process = failure.pending.map(HookProcess::Unconfirmed);
+            return Err(failed(
+                "The private Codex hook read did not start.",
+                failure.error,
+            ));
+        }
     };
     let request = async {
         if Instant::now() >= deadline {
@@ -285,7 +371,7 @@ async fn list_privately(
             &socket,
             CodexDial::Start(child.listener()),
             dependencies,
-            &CancellationToken::new(),
+            &scratch.retiring,
         )
         .await?;
         let handlers = CodexConnectionHandlers {
@@ -310,22 +396,13 @@ async fn list_privately(
             .map_err(list_failure)
     };
     let answer = tokio::select! {
+        () = scratch.retiring.cancelled() => Err(refusal("The Codex service is shutting down.")),
         listed = timeout(bound, request) => listed
             .map_err(|error| failed("Codex took too long to list its hooks.", error))
             .and_then(std::convert::identity),
         _exit = child.exited() => Err(refusal("Codex closed before it could list its hooks.")),
     };
-    let ended = match child.stop_until(Instant::now() + SERVICE_STOP_GRACE).await {
-        Some(ended) => ended,
-        None => timeout(bound, child.exited())
-            .await
-            .map_err(|error| failed("The private Codex hook read did not stop.", error))?,
-    };
-    ended.map_err(|error| failed("The private Codex hook read could not finish.", error))?;
-    tokio::task::spawn_blocking(move || socket_folder.close())
-        .await
-        .map_err(|error| failed("The Codex hook socket could not be removed.", error))?
-        .map_err(|error| failed("The Codex hook socket could not be removed.", error))?;
+    scratch.process = Some(HookProcess::Started(child));
     answer
 }
 

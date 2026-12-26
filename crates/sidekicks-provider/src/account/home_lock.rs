@@ -8,15 +8,17 @@
 //!   home until it ends even after every asker stops waiting, and leaves no act behind that would
 //!   hold the home for ever.
 //! - A sign-in holds the home only while its flow starts, never across the person's browser step,
-//!   so it marks the home as signing in for the flow's life; a renewal waits for the mark to go
-//!   rather than run the provider there beside the flow.
+//!   so it marks the home as signing in for the flow's life. A renewal waits for the mark to go
+//!   or fails if the provider cannot confirm its writer stopped.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, Shared};
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::Notify;
@@ -32,8 +34,28 @@ pub struct AccountHomeLock {
 // The homes a sign-in's flow runs in, and the wake of every wait for one of them to end.
 #[derive(Default)]
 struct SigningIn {
-    homes: Mutex<HashSet<ProviderAccountId>>,
-    ended: Notify,
+    homes: Mutex<HashMap<ProviderAccountId, SignInState>>,
+    changed: Notify,
+}
+
+enum SignInState {
+    Active,
+    Retained,
+}
+
+impl SigningIn {
+    // Both the broker and the home waiters consult this mark. A retained home
+    // stays occupied even though a new operation can no longer wait for it.
+    fn pending(&self, account: &ProviderAccountId) -> Result<bool, DomainError> {
+        match lock(&self.homes).get(account) {
+            Some(SignInState::Active) => Ok(true),
+            None => Ok(false),
+            Some(SignInState::Retained) => Err(DomainError::new(
+                "The provider could not confirm that an earlier sign-in stopped",
+                RefusalCode::ProviderAccountSignInInFlight,
+            )),
+        }
+    }
 }
 
 /// A home's mark as one a sign-in's flow runs in, let go when dropped.
@@ -77,15 +99,16 @@ impl AccountHomeLock {
 
     /// Holds the account for a command that may refresh its sign-in. A sign-in starting as
     /// the command wakes wins the race only if it marked the home before this hold.
+    /// Refuses a home whose last writer could not be confirmed stopped.
     pub async fn hold_after_sign_in(
         &self,
         account: &ProviderAccountId,
-    ) -> KeyHold<'_, ProviderAccountId> {
+    ) -> Result<KeyHold<'_, ProviderAccountId>, DomainError> {
         loop {
-            self.wait_out_sign_in(account).await;
+            self.wait_out_sign_in(account).await?;
             let hold = self.hold(account.clone()).await;
-            if !self.is_signing_in(account) {
-                return hold;
+            if !self.signing_in.pending(account)? {
+                return Ok(hold);
             }
         }
     }
@@ -93,29 +116,32 @@ impl AccountHomeLock {
     /// Marks `provider_account_id`'s home as one a sign-in's flow runs in until the answered mark
     /// drops. Taken under the home's hold, so a renewal running there has ended first.
     pub fn mark_signing_in(&self, provider_account_id: ProviderAccountId) -> SigningInMark {
-        lock(&self.signing_in.homes).insert(provider_account_id.clone());
+        lock(&self.signing_in.homes).insert(provider_account_id.clone(), SignInState::Active);
         SigningInMark {
             signing_in: Arc::clone(&self.signing_in),
             provider_account_id,
         }
     }
 
-    /// Whether a sign-in's flow runs in `provider_account_id`'s home; read under the home's hold.
+    /// Whether a sign-in still owns this home, including a retained writer.
     pub fn is_signing_in(&self, provider_account_id: &ProviderAccountId) -> bool {
-        lock(&self.signing_in.homes).contains(provider_account_id)
+        lock(&self.signing_in.homes).contains_key(provider_account_id)
     }
 
     /// Waits until no sign-in's flow runs in `provider_account_id`'s home, at once where none
     /// does. A sign-in may mark the home again right after, so a caller checks again under the
-    /// home's hold.
-    pub async fn wait_out_sign_in(&self, provider_account_id: &ProviderAccountId) {
+    /// home's hold. Fails if a writer retains the home until shutdown.
+    pub async fn wait_out_sign_in(
+        &self,
+        provider_account_id: &ProviderAccountId,
+    ) -> Result<(), DomainError> {
         loop {
-            // Made before the check, so a mark let go between the two still wakes it.
-            let ended = self.signing_in.ended.notified();
-            if !self.is_signing_in(provider_account_id) {
-                return;
+            // Subscribe before checking so neither release nor retention can be missed.
+            let changed = self.signing_in.changed.notified();
+            if !self.signing_in.pending(provider_account_id)? {
+                return Ok(());
             }
-            ended.await;
+            changed.await;
         }
     }
 }
@@ -222,9 +248,26 @@ impl<Answer: Clone + Send + Sync + 'static> AccountHomeFlights<Answer> {
     }
 }
 
+impl SigningInMark {
+    /// Keep the writer's protection and wake everyone waiting to use this home.
+    pub(super) fn retain_until_shutdown(&self) {
+        *lock(&self.signing_in.homes)
+            .get_mut(&self.provider_account_id)
+            .expect("a sign-in owns its home mark until drop") = SignInState::Retained;
+        self.signing_in.changed.notify_waiters();
+    }
+
+    /// Fail a conflicting broker request when this home cannot be released.
+    pub(super) fn check_available(&self) -> Result<(), DomainError> {
+        self.signing_in
+            .pending(&self.provider_account_id)
+            .map(|_| ())
+    }
+}
+
 impl Drop for SigningInMark {
     fn drop(&mut self) {
         lock(&self.signing_in.homes).remove(&self.provider_account_id);
-        self.signing_in.ended.notify_waiters();
+        self.signing_in.changed.notify_waiters();
     }
 }

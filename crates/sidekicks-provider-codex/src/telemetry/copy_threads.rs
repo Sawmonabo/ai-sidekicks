@@ -7,11 +7,12 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 
-use crate::telemetry::completed_response::CodexCompletedResponse;
-use crate::telemetry::exports::CodexExecResponses;
 use sidekicks_std::mutex_lock::lock;
+use tokio_util::sync::CancellationToken;
 
 use crate::session::side_questions::copy_turn::SessionUsageFiling;
+use crate::telemetry::completed_response::CodexCompletedResponse;
+use crate::telemetry::exports::{CodexExecResponses, collect_exec_response};
 
 /// How many copy threads one launch keeps the filing of; past it the oldest is let go.
 const COPY_THREADS_KEPT: usize = 64;
@@ -28,6 +29,7 @@ pub(crate) struct CodexCopyThreads {
 struct WindowThread {
     thread_id: String,
     responses: Weak<Mutex<Vec<CodexCompletedResponse>>>,
+    overflow: CancellationToken,
 }
 
 /// Where one copy's spend is filed: the session's filing and the folder its region is read for.
@@ -43,13 +45,19 @@ pub(crate) struct CodexCopyThread {
 
 impl CodexCopyThreads {
     /// Reserves a window turn's exports for the account operation that started it.
-    pub(super) fn register_window(&mut self, thread_id: &str, responses: &CodexExecResponses) {
+    pub(super) fn register_window(
+        &mut self,
+        thread_id: &str,
+        responses: &CodexExecResponses,
+        overflow: &CancellationToken,
+    ) {
         if self.windows.len() == COPY_THREADS_KEPT {
             self.windows.pop_front();
         }
         self.windows.push_back(WindowThread {
             thread_id: thread_id.to_owned(),
             responses: Arc::downgrade(responses),
+            overflow: overflow.clone(),
         });
     }
 
@@ -62,8 +70,10 @@ impl CodexCopyThreads {
         else {
             return false;
         };
-        if let Some(responses) = window.responses.upgrade() {
-            lock(&responses).push(response.clone());
+        if let Some(responses) = window.responses.upgrade()
+            && !collect_exec_response(&mut lock(&responses), response)
+        {
+            window.overflow.cancel();
         }
         true
     }

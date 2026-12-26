@@ -23,7 +23,6 @@ use sidekicks_provider::output_validation::check_cli_version_report;
 use sidekicks_provider::spawned_version::{
     ResolvedProviderExecutable, SpawnedProviderVersionReading, parse_cli_version_report,
 };
-use sidekicks_provider::wsl::{GuestLaunch, GuestVacancy};
 use tokio_util::sync::CancellationToken;
 
 use crate::DESCRIPTOR;
@@ -38,23 +37,27 @@ use crate::service::command_line::{CodexServiceCommandLineInput, compose_codex_s
 use crate::service::home::{CodexHomeKind, CodexServiceKind};
 use crate::service::process::{
     CodexListener, CodexProcessLaunch, CodexServiceExit, LastingCodexService, ManagedCodexService,
-    start_managed_codex_service,
+    UnconfirmedLaunch,
 };
 use crate::service::record::{KeptLaunchTelemetry, LastingServiceRecordFile, LockedServiceRecord};
 use crate::service::registry::own_socket_path;
 use crate::service::start_lock::{CodexStartLock, take_codex_start_lock};
+use crate::service::supervisor::CodexService;
 use crate::service::supervisor::own_record::{
     EarlierRecordFile, PublishedRecordFile, socket_record_file,
 };
 use crate::service::supervisor::start::account::start_relayed_service;
-use crate::service::supervisor::start::lasting_launch::{connect, read_physical_socket};
+use crate::service::supervisor::start::lasting_launch::connect;
+use crate::service::supervisor::start::managed::start_own_child_service;
+pub(in crate::service) use crate::service::supervisor::start::managed::{
+    ManagedSocket, launch_child,
+};
 pub(super) use crate::service::supervisor::start::terminal::TerminalVacancy;
 use crate::service::supervisor::start::terminal::{start_terminal_service, while_starting};
-use crate::service::supervisor::{CodexService, CodexServiceDependencies};
 use crate::service::telemetry_switches::{
     CodexLaunchTelemetry, compose_telemetry_switches, restore_daemon_export,
 };
-use crate::service::trust::{TerminalHooks, TerminalVerification, verify_retained_terminal};
+use crate::service::trust::{TerminalVerification, verify_retained_terminal};
 use crate::session::errors::CodexError;
 use crate::transport::connection::{CodexAppServerConnection, CodexPageCursors, read_codex_object};
 use crate::transport::diagnostics::CodexTransportDiagnostic;
@@ -64,6 +67,7 @@ use crate::version::{CODEX_CLIENT_NAME, CodexInitializeReply, read_reported_vers
 mod account;
 pub(crate) mod kept_records;
 pub(super) mod lasting_launch;
+mod managed;
 mod terminal;
 mod unreadable_record;
 
@@ -81,6 +85,8 @@ const LOADED_THREADS_PAGE_BOUND: usize = 20;
 pub(crate) enum CodexServiceProcess {
     /// The daemon's own child: a service of the daemon's own that no session runs on.
     Managed(ManagedCodexService),
+    /// A failed dispatch still held for teardown and never eligible for a dial.
+    Unconfirmed(UnconfirmedLaunch),
     /// A lasting service, on the person's own Codex folder or an account home, with the file its
     /// record is kept in.
     Lasting {
@@ -157,10 +163,11 @@ impl From<CodexError> for StartFailure {
 
 impl CodexServiceProcess {
     /// The original process to verify when reconnecting after a drop.
-    pub(super) fn listener(&self) -> CodexListener {
+    pub(super) fn listener(&self) -> Option<CodexListener> {
         match self {
-            Self::Managed(managed) => managed.listener(),
-            Self::Lasting { service, .. } => service.listener(),
+            Self::Managed(managed) => Some(managed.listener()),
+            Self::Lasting { service, .. } => Some(service.listener()),
+            Self::Unconfirmed(_) => None,
         }
     }
 
@@ -169,6 +176,7 @@ impl CodexServiceProcess {
     pub(super) fn exited(&self) -> Option<CodexServiceExit> {
         match self {
             Self::Managed(managed) => Some(managed.exited()),
+            Self::Unconfirmed(_) => None,
             Self::Lasting { service, .. } => service.exited(),
         }
     }
@@ -176,7 +184,7 @@ impl CodexServiceProcess {
     /// The owned process recorded through a restart, if any.
     pub(super) fn lasting_process(&self) -> Option<&ProcessRecord> {
         match self {
-            Self::Managed(_) => None,
+            Self::Managed(_) | Self::Unconfirmed(_) => None,
             Self::Lasting { service, .. } => Some(service.record()),
         }
     }
@@ -185,6 +193,7 @@ impl CodexServiceProcess {
     pub(super) fn process_id(&self) -> Option<u32> {
         match self {
             Self::Managed(managed) => managed.process_id(),
+            Self::Unconfirmed(_) => None,
             Self::Lasting { service, .. } => Some(service.record().id()),
         }
     }
@@ -199,6 +208,13 @@ pub(super) async fn start_codex_service(
     cancel: CancellationToken,
     vacancy: Option<TerminalVacancy>,
 ) -> Result<StartedService, StartFailure> {
+    if (service.home().provider_account_id().is_some()
+        || service.home().kind.is_temporary_read()
+        || service.home().kind == CodexHomeKind::RemovedAccount)
+        && service.launch_folders.get().is_none()
+    {
+        return Err(start_stood_down());
+    }
     let prepare = async {
         service.hook_identities.clear().await;
         service
@@ -271,12 +287,26 @@ async fn hand_api_key(
     connection: &CodexAppServerConnection,
     provider_account_id: &ProviderAccountId,
 ) -> Result<(), CodexError> {
+    let _registration = service
+        .dependencies()
+        .switching
+        .reserve_login(provider_account_id)
+        .await?;
     let api_key = read_codex_api_key(
         &service.dependencies().provider_accounts,
         provider_account_id,
     )
     .await?;
-    log_in_with_api_key(connection, api_key).await
+    let folders = service
+        .launch_folders
+        .get()
+        .ok_or_else(|| start_stood_down().error)?;
+    log_in_with_api_key(connection, folders, api_key).await?;
+    service
+        .dependencies()
+        .switching
+        .confirm_key(provider_account_id);
+    Ok(())
 }
 
 /// The relay of `service`, reading its conversations' sessions and telling the service's events
@@ -323,146 +353,6 @@ pub(crate) fn compose_exec_relay(service: &Arc<CodexService>) -> Arc<CodexExecRe
             }
         }),
     )
-}
-
-/// A supervised child or a single private read on the same host or distribution.
-/// Fails when the program cannot be spawned or recorded.
-pub(in crate::service) async fn launch_child(
-    dependencies: &CodexServiceDependencies,
-    launch: CodexProcessLaunch,
-    telemetry: Option<CodexLaunchTelemetry>,
-) -> Result<ManagedCodexService, CodexError> {
-    let failed = |error| CodexError::Transport {
-        detail: "The Codex service could not be started.".to_owned(),
-        cause: Some(Box::new(error)),
-    };
-    if let Some(guest) = launch.distribution.clone() {
-        let child = sidekicks_provider::wsl::launch(
-            &dependencies.spawner,
-            GuestLaunch::Provider(&guest),
-            launch.into_guest(),
-            None,
-        )
-        .await
-        .map_err(failed)?;
-        Ok(ManagedCodexService::from_guest(child, telemetry))
-    } else {
-        start_managed_codex_service(&dependencies.spawner, &dependencies.child_records, launch)
-            .await
-            .map_err(failed)
-    }
-}
-
-// A service that is the daemon's own child, the capability read's or a transient one:
-// launched with the shared switches and the service's own, dialed once it listens, and on an
-// API-key account's home handed the account's key before it answers.
-async fn start_own_child_service(
-    service: &Arc<CodexService>,
-    launch: u64,
-    cancel: &CancellationToken,
-    executable: &ResolvedProviderExecutable,
-    vacancy: Option<GuestVacancy>,
-) -> Result<StartedService, StartFailure> {
-    let dependencies = service.dependencies();
-    let deadline = tokio::time::Instant::now() + dependencies.startup_timeout;
-    let terminal = vacancy.is_some();
-    let prepare = async {
-        let mut overrides = service.launch_config_overrides();
-        let hooks = if terminal {
-            Some(TerminalHooks::prepare(service, &mut overrides).await?)
-        } else {
-            None
-        };
-        let command = compose_launch(service, executable, overrides, service.socket_path()).await?;
-        Ok((command, hooks))
-    };
-    let ((process_launch, telemetry), hooks) = while_starting(cancel, deadline, prepare).await?;
-    if cancel.is_cancelled() {
-        return Err(start_stood_down());
-    }
-    let launching = async {
-        if let Some(vacancy) = vacancy {
-            let (child, reserved) = vacancy
-                .launch(process_launch.into_guest())
-                .await
-                .map_err(|error| start_failed("The Codex service could not be started.", error))?;
-            Ok((
-                ManagedCodexService::from_guest(child, telemetry),
-                Some(reserved),
-            ))
-        } else {
-            let child = launch_child(dependencies, process_launch, telemetry).await?;
-            Ok((child, None))
-        }
-    };
-    let (managed, reserved) = if executable.guest.is_some() {
-        while_starting(cancel, deadline, launching).await?
-    } else {
-        // A dispatched native launch must finish recording its child for teardown.
-        launching.await?
-    };
-    let opening = connect(
-        service,
-        service.socket_path(),
-        launch,
-        CodexDial::Start(managed.listener()),
-        Some(managed.exited()),
-        cancel,
-    );
-    let process = Some(CodexServiceProcess::Managed(managed));
-    let started = async {
-        let (connection, reply) = opening.await?;
-        let version = read_service_version(&reply, &executable.resolved_executable_path)?;
-        let verification = match hooks {
-            Some(hooks) => hooks.confirm(&connection).await?,
-            None => TerminalVerification::default(),
-        };
-        let physical_socket = if executable.guest.is_some() {
-            service.socket_path().to_owned()
-        } else {
-            read_physical_socket(service.socket_path()).await?
-        };
-        if executable.guest.is_some()
-            && service.kind() == CodexServiceKind::Transient
-            && !service.uses_mounted_home()
-            && matches!(service.home().kind, CodexHomeKind::Account(_))
-        {
-            dependencies
-                .switching
-                .hand_at_start(service, &connection)
-                .await?;
-        }
-        if (executable.guest.is_none() || service.kind() == CodexServiceKind::Transient)
-            && let CodexHomeKind::ApiKeyAccount(provider_account_id) = &service.home().kind
-        {
-            hand_api_key(service, &connection, provider_account_id).await?;
-        }
-        if let Some(reserved) = reserved {
-            reserved.confirm();
-        }
-        Ok::<_, StartFailure>((connection, version, physical_socket, verification))
-    };
-    match while_starting(cancel, deadline, started).await {
-        Ok((connection, version, physical_socket, verification)) => Ok(StartedService {
-            kind: if terminal {
-                CodexServiceKind::Terminal
-            } else {
-                service.kind()
-            },
-            process,
-            connection,
-            version,
-            physical_socket,
-            terminal: verification,
-            telemetry_moved: false,
-            earlier_record_file: None,
-        }),
-        Err(failure) => Err(StartFailure {
-            error: failure.error,
-            process: process.map(Box::new),
-            earlier_record_file: None,
-        }),
-    }
 }
 
 /// A socket of its own beside the home's for a launch next to a service still holding the home's
@@ -738,6 +628,7 @@ async fn compose_launch(
     } = compose_codex_native_launch(&service.dependencies().data_folder, executable, arguments)
         .await?;
     launch.environment.extend(switches.environment);
+    launch.check = service.launch_check();
     service.set_native_command(Some(command));
     Ok((launch, switches.launch))
 }
@@ -791,6 +682,8 @@ pub(crate) async fn compose_codex_native_launch(
     launch_arguments.extend(arguments);
     Ok(CodexNativeLaunch {
         launch: CodexProcessLaunch {
+            check: None,
+            cancel: None,
             distribution: executable.guest.clone(),
             program,
             arguments: launch_arguments,

@@ -182,9 +182,9 @@ pub mod wsl;
 
 pub use address_opening::{NO_BROWSER_OPENER, can_open_browser, can_open_browser_here};
 pub use atomic_write::{
-    AtomicWriteError, LeftoverSweep, atomic_write_target_of, create_file_atomically,
-    remove_atomic_write_leftovers, replace_file_atomically, replace_file_atomically_while,
-    replace_file_atomically_without_flush,
+    AtomicWriteError, ConditionalWrite, LeftoverSweep, atomic_write_target_of,
+    create_file_atomically, remove_atomic_write_leftovers, replace_file_atomically,
+    replace_file_atomically_without_flush, write_file_atomically_while,
 };
 pub use base_environment::{
     BaseEnvironmentSource, LoginEnvironment, LoginEnvironmentSender, base_environment_source,

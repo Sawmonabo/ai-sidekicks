@@ -3,6 +3,8 @@
 //! that keeps no conversation. It starts the account's closed usage windows, and on a pasted token,
 //! whose scope has no limits read, its `rate_limit_event` is the account's reading.
 
+use std::sync::{Arc, Mutex};
+
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use secrecy::SecretString;
@@ -13,25 +15,31 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
     ProviderAccountFigures, ProviderObservation, ProviderTokenLimitsLegs, ProviderWindowTurnLegs,
-    TokenLimitsReading, WindowTurnAnswer, WindowTurnSpend,
+    WindowTurnAnswer, WindowTurnReceipt,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::lenient_json::read_lenient;
-use sidekicks_provider::usage_delta_accountant::{UsageAxisCounts, compose_one_turn_spend};
-use tokio::sync::mpsc;
+use sidekicks_provider::port::usage_sink::ProviderQuotaWindow;
+use sidekicks_provider::usage_delta_accountant::compose_window_turn_spend;
+use sidekicks_std::mutex_lock::lock;
+use tokio_util::sync::CancellationToken;
 
 use crate::DESCRIPTOR;
 use crate::account::ClaudeAccountLegs;
 use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::mcp::organization::has_readable_managed_mcp_file;
 use crate::rate_limit_windows::{ClaudeUsageProbeModels, read_claude_quota_windows};
-use crate::session::process::ClaudeProcessOutput;
-use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
+use crate::session::process::{
+    CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeLaunchToken, ClaudeProcessEnd, ClaudeProcessListener,
+    ClaudeProcessOutput, ClaudeStreamFrame,
+};
+use crate::session::state::CLAUDE_THREAD_FRAME_ROUTER_CONFIG;
+use crate::session::transport::channel::ClaudeProcessChannel;
+use crate::session::transport::inbound::ClaudeInboundRequestEvent;
 use crate::spawn::arguments::CLAUDE_NO_MCP_SERVERS;
 use crate::spawn::launch::ClaudeLaunchError;
-use crate::spawn::launch::control_only::{
-    ClaudeShortProcess, ClaudeShortProcessArrival, ClaudeShortProcessMessage,
-};
+use crate::spawn::launch::control_only::ClaudeShortProcess;
+use crate::spawn::launch::one_turn::ClaudeOneTurnSpend;
 
 /// The smallest turn's command line before its MCP flag and its line: the stream written as frames
 /// so its `rate_limit_event` and `result` can be read, the model's lowest effort, no conversation
@@ -62,13 +70,48 @@ pub(super) const CLAUDE_WINDOW_TURN_LINE: &str = "ok";
 /// The data folder's folder of the smallest turns' own configuration folders, one per turn.
 const CLAUDE_WINDOW_TURN_FOLDER: [&str; 2] = ["claude", "window-start"];
 
-// What the smallest turn wrote: the model its start named, each `rate_limit_event`'s members, and
-// its lead `result`.
+// Read the one turn directly on the output reader. A confirmed result belongs to
+// the original payer even when later verification rejects the reported windows.
 struct SmallestTurn {
-    model_id: Option<String>,
-    rate_limit_events: Vec<Map<String, Value>>,
-    is_error: bool,
-    usage: Option<UsageAxisCounts>,
+    receipt: WindowTurnReceipt,
+    model_id: Mutex<Option<String>>,
+    token_account: Option<ProviderAccountId>,
+    windows: Mutex<Vec<ProviderQuotaWindow>>,
+    messages: Mutex<ClaudeOneTurnSpend>,
+    overflow: CancellationToken,
+}
+
+// A disconnected reader or a canceled reap may leave only the lead's message
+// counts. Publish them before the observer samples the receipt.
+struct MessageFallback<'a>(&'a SmallestTurn);
+
+impl Drop for MessageFallback<'_> {
+    fn drop(&mut self) {
+        if self.0.receipt.answer().is_none() {
+            self.0.confirm_messages();
+        }
+    }
+}
+
+impl SmallestTurn {
+    fn confirm_messages(&self) {
+        let messages = std::mem::take(&mut lock(&self.messages).messages);
+        let spend: Vec<_> = messages
+            .into_iter()
+            .filter(|message| message.counts.has_usage())
+            .map(|message| {
+                compose_window_turn_spend(
+                    DESCRIPTOR.provider_id(),
+                    message.request.model_id,
+                    message.request.speed,
+                    message.counts,
+                )
+            })
+            .collect();
+        if !spend.is_empty() {
+            self.receipt.confirm(WindowTurnAnswer::Spent(spend));
+        }
+    }
 }
 
 // The members of the `system/init` frame the turn reads.
@@ -85,61 +128,20 @@ struct ResultFrame {
     is_error: Option<bool>,
 }
 
-// Sends the smallest turn on `provider_account_id`'s credential store and answers what it spent,
-// or the refusal of a turn that ended in an error. Fails as the folder cannot be made, the build
-// cannot be resolved, the process cannot start or it ends with no `result`.
-async fn start_claude_window(
-    legs: &ClaudeAccountLegs,
-    provider_account_id: ProviderAccountId,
-    folders: ProviderAccountFolders,
-) -> Result<WindowTurnAnswer, DriverError> {
-    let turn = run_claude_smallest_turn(legs, &provider_account_id, &folders, None).await?;
-    match turn.spend()? {
-        Some(spend) => Ok(WindowTurnAnswer::Spent(vec![spend])),
-        None => Ok(WindowTurnAnswer::Refused),
-    }
-}
-
-// Reads the limits of `provider_account_id`'s pasted `token` by the smallest turn, the token
-// handed on its pipe: the windows its last `rate_limit_event` names, `Unanswered` where it named
-// none, beside what the turn spent where it ended without an error. Fails as
-// `start_claude_window` does.
-async fn read_claude_token_limits(
-    legs: &ClaudeAccountLegs,
-    provider_account_id: &ProviderAccountId,
-    folders: &ProviderAccountFolders,
-    token: &SecretString,
-) -> Result<TokenLimitsReading, DriverError> {
-    let turn =
-        run_claude_smallest_turn(legs, provider_account_id, folders, Some(token.clone())).await?;
-    // A pasted token has no limits read, so no read ever named its weekly window's model.
-    let probe_models = ClaudeUsageProbeModels::default();
-    let windows = turn
-        .rate_limit_events
-        .iter()
-        .rev()
-        .map(|members| read_claude_quota_windows(members, &probe_models, provider_account_id))
-        .find(|windows| !windows.is_empty());
-    Ok(TokenLimitsReading {
-        observation: match windows {
-            Some(windows) => ProviderObservation::Figures(ProviderAccountFigures {
-                windows,
-                ..ProviderAccountFigures::default()
-            }),
-            None => ProviderObservation::Unanswered,
-        },
-        spend: turn.spend()?,
-    })
-}
-
 impl ProviderWindowTurnLegs for ClaudeAccountLegs {
     fn start_window(
         &self,
         provider_account_id: ProviderAccountId,
         folders: ProviderAccountFolders,
         _auth_mode: Option<ProviderAuthMode>,
-    ) -> BoxFuture<'_, Result<WindowTurnAnswer, DriverError>> {
-        start_claude_window(self, provider_account_id, folders).boxed()
+        receipt: WindowTurnReceipt,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        async move {
+            run_claude_smallest_turn(self, &provider_account_id, &folders, None, receipt)
+                .await
+                .map(|_| ())
+        }
+        .boxed()
     }
 }
 
@@ -149,32 +151,16 @@ impl ProviderTokenLimitsLegs for ClaudeAccountLegs {
         provider_account_id: &'call ProviderAccountId,
         folders: &'call ProviderAccountFolders,
         token: &'call SecretString,
-    ) -> BoxFuture<'call, Result<TokenLimitsReading, DriverError>> {
-        read_claude_token_limits(self, provider_account_id, folders, token).boxed()
-    }
-}
-
-impl SmallestTurn {
-    // What the turn spent; `None` for a turn that ended in an error, which counts as no turn.
-    fn spend(&self) -> Result<Option<WindowTurnSpend>, DriverError> {
-        if self.is_error {
-            return Ok(None);
-        }
-        let model_id = self
-            .model_id
-            .clone()
-            .and_then(|model_id| FreeFormText::new(model_id).ok());
-        // Claude Code's `result` names no tier, so the turn is at the standard rates.
-        compose_one_turn_spend(
-            DESCRIPTOR.provider_id(),
-            model_id,
-            None,
-            self.usage.unwrap_or_default(),
+        receipt: WindowTurnReceipt,
+    ) -> BoxFuture<'call, Result<ProviderObservation, DriverError>> {
+        run_claude_smallest_turn(
+            self,
+            provider_account_id,
+            folders,
+            Some(token.clone()),
+            receipt,
         )
-        .map(Some)
-        .ok_or_else(|| {
-            DriverError::Internal("the smallest turn's counts are past the wire's range".into())
-        })
+        .boxed()
     }
 }
 
@@ -186,11 +172,12 @@ async fn run_claude_smallest_turn(
     provider_account_id: &ProviderAccountId,
     folders: &ProviderAccountFolders,
     token: Option<SecretString>,
-) -> Result<SmallestTurn, DriverError> {
+    receipt: WindowTurnReceipt,
+) -> Result<ProviderObservation, DriverError> {
     legs.read_on_account_store(
         folders,
         &CLAUDE_WINDOW_TURN_FOLDER,
-        async |executable, _folder| {
+        async |executable, selection| {
             let working_folder = legs
                 .launcher
                 .control_folder_for(executable.guest.as_deref())
@@ -212,62 +199,117 @@ async fn run_claude_smallest_turn(
                 arguments.push(CLAUDE_NO_MCP_SERVERS.to_owned());
             }
             arguments.push(CLAUDE_WINDOW_TURN_LINE.to_owned());
+            let turn = Arc::new(SmallestTurn {
+                receipt,
+                model_id: Mutex::default(),
+                token_account: token.as_ref().map(|_| provider_account_id.clone()),
+                windows: Mutex::default(),
+                messages: Mutex::default(),
+                overflow: CancellationToken::new(),
+            });
             let launch = ClaudeShortProcess::compose_launch(
                 executable,
                 arguments,
                 working_folder,
                 Some(provider_account_id.clone()),
-                token,
+                Some(ClaudeLaunchToken::for_probe(selection, token)),
                 None,
             );
-            let ClaudeShortProcess { process, arrivals } =
-                ClaudeShortProcess::open(&legs.launcher, launch, ClaudeProcessOutput::Frames)
-                    .await?;
-            let mut arrivals = arrivals.into_inner();
-            // Its input is closed at once, since a line given on the command line beside a piped
-            // input waits for the input's end; it then exits after its `result`.
-            let ((), turn) = tokio::join!(
-                process.stop(CLAUDE_REQUEST_DEADLINE, None),
-                read_smallest_turn(&mut arrivals)
-            );
-            turn
+            let deadline = turn.receipt.deadline();
+            turn.receipt.begin_turn()?;
+            let _fallback = MessageFallback(&turn);
+            let process =
+                tokio::time::timeout_at(deadline, legs.launcher.start(launch, turn.clone(), None))
+                    .await
+                    .map_err(crate::lifecycle::internal)??;
+            // The line given on the command line waits for the end of piped input.
+            // Exit is published only after the output reader has finished.
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::select! {
+                () = process.stop(remaining, None) => {}
+                () = turn.overflow.cancelled() => process.terminate().await,
+            }
+            if turn.overflow.is_cancelled() {
+                return Err(DriverError::Internal(
+                    "the smallest turn exceeded its message usage limit".into(),
+                ));
+            }
+            if turn.receipt.answer().is_none() {
+                return Err(ClaudeLaunchError::Unanswered {
+                    what: "the smallest turn".to_owned(),
+                }
+                .into());
+            }
+            let windows = std::mem::take(&mut *lock(&turn.windows));
+            Ok(if windows.is_empty() {
+                ProviderObservation::Unanswered
+            } else {
+                ProviderObservation::Figures(ProviderAccountFigures {
+                    windows,
+                    ..ProviderAccountFigures::default()
+                })
+            })
         },
     )
     .await
 }
 
-// Reads the lead's frames until the process exits. Fails with `Unanswered` when it wrote no
-// `result`.
-async fn read_smallest_turn(
-    arrivals: &mut mpsc::Receiver<ClaudeShortProcessMessage>,
-) -> Result<SmallestTurn, DriverError> {
-    let mut model_id = None;
-    let mut rate_limit_events = Vec::new();
-    let mut result = None;
-    while let Some((arrival, _)) = arrivals.recv().await {
-        let frame = match arrival {
-            ClaudeShortProcessArrival::Frame(frame) => frame,
-            // A process given its line on the command line asks nothing on its input.
-            ClaudeShortProcessArrival::Request(_) => continue,
-            ClaudeShortProcessArrival::Overflow(error) => return Err(error.into()),
-            ClaudeShortProcessArrival::Exit => break,
-        };
+impl ClaudeProcessListener for SmallestTurn {
+    fn output(&self) -> ClaudeProcessOutput {
+        ClaudeProcessOutput::Frames
+    }
+
+    fn take_frame(&self, frame: ClaudeStreamFrame) {
         if frame.observation.subagent_id.is_some() {
-            continue;
+            return;
+        }
+        if let Some(message) = &frame.observation.message_usage {
+            // Repeated blocks raise a message's counts. Bound both the number
+            // of distinct messages and the bytes retained for their IDs.
+            let mut usage = lock(&self.messages);
+            let kept = &usage.messages;
+            if !kept
+                .iter()
+                .any(|entry| entry.message_id == message.message_id)
+                && (kept.len() >= CLAUDE_THREAD_FRAME_ROUTER_CONFIG.max_pending_hold_frames
+                    || kept
+                        .iter()
+                        .map(|entry| entry.message_id.len())
+                        .sum::<usize>()
+                        + message.message_id.len()
+                        > CLAUDE_OUTPUT_LINE_MAX_BYTES)
+            {
+                self.overflow.cancel();
+            } else {
+                usage.read_frame(&frame.observation);
+            }
+            return;
         }
         match ClaudeWireFrameKind::read(&frame.observation.frame_kind) {
             Some(ClaudeWireFrameKind::SystemInit) => {
-                model_id = serde_json::from_str::<InitFrame>(&frame.text)
+                *lock(&self.model_id) = serde_json::from_str::<InitFrame>(&frame.text)
                     .ok()
                     .and_then(|init| init.model)
                     .filter(|model| !model.is_empty());
             }
             Some(ClaudeWireFrameKind::RateLimitEvent) => {
-                if let Ok(members) = serde_json::from_str::<Map<String, Value>>(&frame.text) {
-                    rate_limit_events.push(members);
+                let Some(account) = &self.token_account else {
+                    return;
+                };
+                let Ok(members) = serde_json::from_str::<Map<String, Value>>(&frame.text) else {
+                    return;
+                };
+                // A pasted token has no direct limits read to name a weekly model.
+                let windows = read_claude_quota_windows(
+                    &members,
+                    &ClaudeUsageProbeModels::default(),
+                    account,
+                );
+                if !windows.is_empty() {
+                    *lock(&self.windows) = windows;
                 }
             }
-            Some(kind) if kind.is_result() => {
+            Some(kind) if kind.is_result() && self.receipt.answer().is_none() => {
                 let is_error = serde_json::from_str::<ResultFrame>(&frame.text)
                     .ok()
                     .and_then(|result| result.is_error)
@@ -276,23 +318,38 @@ async fn read_smallest_turn(
                     .observation
                     .cumulative_usage
                     .as_ref()
-                    .map(|usage| usage.cumulative);
-                result = Some((is_error, usage));
+                    .map_or_default(|usage| usage.cumulative);
+                // Failed turns can still report usage. With no counts, only an
+                // explicit success confirms a turn.
+                if !usage.has_usage() {
+                    self.confirm_messages();
+                    if self.receipt.answer().is_some() {
+                        return;
+                    }
+                    if is_error || !matches!(kind, ClaudeWireFrameKind::ResultSuccess) {
+                        self.receipt.confirm(WindowTurnAnswer::Refused);
+                        return;
+                    }
+                }
+                let model_id = lock(&self.model_id)
+                    .take()
+                    .and_then(|model_id| FreeFormText::new(model_id).ok());
+                let spend =
+                    compose_window_turn_spend(DESCRIPTOR.provider_id(), model_id, None, usage);
+                self.receipt.confirm(WindowTurnAnswer::Spent(vec![spend]));
             }
             Some(_) | None => {}
         }
     }
-    let (is_error, usage) = result.ok_or_else(|| {
-        DriverError::from(ClaudeLaunchError::Unanswered {
-            what: "the smallest turn".to_owned(),
-        })
-    })?;
-    Ok(SmallestTurn {
-        model_id,
-        rate_limit_events,
-        is_error,
-        usage,
-    })
+
+    // A process given its line on the command line asks nothing on its input.
+    fn take_request(&self, _event: ClaudeInboundRequestEvent) {}
+
+    fn take_exit(&self, _end: ClaudeProcessEnd) {}
+
+    fn is_turn_ending(&self, _frame: &ClaudeStreamFrame) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

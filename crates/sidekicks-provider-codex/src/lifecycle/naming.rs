@@ -1,11 +1,10 @@
 //! A Codex session's name: drawn from its first exchange in one short pass of Codex's own, on a
 //! throwaway, read-only conversation with no tool, MCP server or hook, on the session's service
-//! where its conversation is live, else in a one-shot `codex exec`; and told to Codex with
-//! `thread/name/set`, so its own session list shows it. A conversation the person's own terminal
+//! where its conversation is live, else in a separate pass on the original payer. Codex receives
+//! it through `thread/name/set`, so its session list shows it. A conversation the person's terminal
 //! already named keeps that name. What a pass spends is recorded and priced as the session's own,
 //! counted toward no run, on the binding of its first completed run.
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,49 +19,37 @@ use sidekicks_provider::driver::session_control::{
     NameSessionParams, NamingFirstMessage, run_naming_pass_until,
 };
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
-use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::{CodexDriver, internal};
-use crate::app_server_protocol::{
-    AskForApproval, SandboxMode, THREAD_NAME_SET_METHOD, THREAD_START_METHOD, TURN_START_METHOD,
-    ThreadSetNameParams, ThreadSource, ThreadStartParams,
-};
-use crate::attachments::compose_codex_text_input;
-use crate::capabilities::read_codex_service_model_catalog;
-use crate::config_read::read_codex_config;
+use crate::app_server_protocol::{THREAD_NAME_SET_METHOD, TURN_START_METHOD, ThreadSetNameParams};
 use crate::output_speed::read_codex_declared_tier;
 use crate::pricing::CodexRecorderPricing;
-use crate::service::command_line::compose_own_thread_unload;
-use crate::service::home::{CodexConversationHome, CodexServiceKind};
+use crate::service::home::{CodexConversationHome, CodexHomeKind, CodexServiceKind};
 use crate::service::supervisor::CodexService;
 use crate::session::detached_conversation::{
-    CodexDetachedFrame, CodexDetachedFrames, file_received_usage, read_detached_turn,
+    CodexDetachedFrames, CodexDetachedReceiver, file_received_usage, read_detached_turn,
     stop_detached_turn,
 };
 use crate::session::errors::CodexError;
 use crate::session::side_questions::copy_turn::{
     CopyTurn, CopyTurnFailure, CopyTurnMeter, SessionUsageFiling,
 };
-use crate::thread::settings::CodexTurnStartParams;
-use crate::thread::view::{
-    read_thread, read_thread_sandbox_type, read_turn_id, request_thread_reading,
-};
+use crate::thread::view::{read_turn_id, request_thread_reading};
 use crate::transport::connection::{
-    CODEX_REQUEST_TIMEOUT, CodexAppServerConnection, read_codex_object,
+    CODEX_REQUEST_TIMEOUT, CodexAppServerConnection, CodexRequests, read_codex_object,
 };
 
 pub(crate) mod lockdown;
 
 pub(crate) use crate::mcp::inspection::list_mcp_server_names;
 mod one_shot;
-
-/// What a title conversation is started from, as Codex names its own title pass's.
-const TITLE_THREAD_SOURCE: &str = "thread_title";
-
-/// The sandbox a title conversation's start must answer it runs under.
-const READ_ONLY_SANDBOX_TYPE: &str = "readOnly";
+mod quiet;
+use quiet::{PassFolder, choose_title_model};
+pub(crate) use quiet::{
+    QuietPayer, compose_quiet_thread_config, compose_quiet_turn, start_quiet_thread,
+};
 
 /// The longest answer a pass reads a title from, in UTF-8 bytes; a longer one names nothing.
 const TITLE_ANSWER_MAX_BYTES: usize = 8 * 1024;
@@ -107,8 +94,6 @@ pub(crate) enum Pass {
     Prompt,
     /// A decision with read access.
     Agent,
-    /// The account's first request in a usage window.
-    Window,
     /// Structured text outside the project, using the selected model's own window and effort.
     Generate {
         /// The output the caller expects.
@@ -130,7 +115,7 @@ struct PassRequest {
     thread_id: Option<String>,
     /// The folder whose config the title conversation is read and started under: the session's
     /// own where it is live, else a scratch folder of the pass's.
-    working_directory: PathBuf,
+    folder: PassFolder,
     /// The session's model, which the title turn runs on where the small title model is not
     /// offered; `None` at rest, where the home's default runs.
     session_model: Option<String>,
@@ -152,14 +137,6 @@ enum TitleThread {
     },
 }
 
-/// The model and effort a title turn runs on.
-pub(crate) struct TitleModel {
-    /// The model, `None` for the home's default.
-    pub(crate) model: Option<String>,
-    /// The effort, `None` for the model's own.
-    pub(crate) effort: Option<&'static str>,
-}
-
 // The model a title conversation's start answers it runs.
 #[derive(Deserialize)]
 struct StartedTitleThread {
@@ -175,9 +152,15 @@ impl CodexDriver {
     ) -> Result<String, DriverError> {
         let parts = self.parts()?;
         let service = tokio::select! {
-            () = request.cancel.cancelled() => return Err(DriverError::Internal("The hook was canceled.".into())),
+            () = request.cancel.cancelled() => {
+                return Err(DriverError::Internal("The hook was canceled.".into()));
+            }
             started = async {
-                let service = self.registry.session_service(request.session_id,&request.account,CodexConversationHome::Account).await?;
+                let service = self.registry.session_service(
+                    request.session_id,
+                    &request.account,
+                    CodexConversationHome::Account,
+                ).await?;
                 service.ensure_started(service.dependencies().startup_timeout).await?;
                 Ok::<_, DriverError>(service)
             } => started?,
@@ -198,7 +181,7 @@ impl CodexDriver {
             session_id: request.session_id,
             service,
             thread_id: None,
-            working_directory: request.working_folder,
+            folder: PassFolder::Session(request.working_folder),
             session_model: Some(request.model),
             prompt: request.prompt,
         };
@@ -246,7 +229,7 @@ impl CodexDriver {
                 session_id,
                 service: Arc::clone(&conversation.service),
                 thread_id: Some(conversation.thread_id),
-                working_directory: conversation.working_directory,
+                folder: PassFolder::Session(conversation.working_directory),
                 session_model: Some(conversation.model.clone()),
                 prompt: prompt.clone(),
             };
@@ -288,7 +271,10 @@ impl CodexDriver {
                         let dependencies = service.dependencies();
                         let scratch = ReadFolder::create(
                             &dependencies.data_folder,
-                            dependencies.guest.as_deref(),
+                            dependencies
+                                .guest
+                                .as_deref()
+                                .map(|home| (home, &dependencies.spawner)),
                             &[crate::DESCRIPTOR.id, "naming"],
                         )
                         .await
@@ -298,13 +284,11 @@ impl CodexDriver {
                             session_id,
                             service,
                             thread_id,
-                            working_directory: scratch.path().to_owned(),
+                            folder: PassFolder::Private(scratch),
                             session_model: None,
                             prompt,
                         };
-                        let result = run_on_service(request, filing, cancel, deadline).await;
-                        scratch.remove().await;
-                        result
+                        run_on_service(request, filing, cancel, deadline).await
                     };
                     if let Some(name) = self.draw_on_service(session_id, pass).await {
                         return Ok(Some(name));
@@ -318,9 +302,8 @@ impl CodexDriver {
             }
             (service, None, account)
         };
-        // A guest service keeps its login in memory. Running codex exec there would have no
-        // sign-in, and a credential read on the mounted home must never run a turn.
-        let service = if service.dependencies().guest.is_some() {
+        // The shared service may have switched. Its fallback always belongs to the original payer.
+        let service = if service.home().kind == CodexHomeKind::Switching {
             let selected =
                 self.registry
                     .session_service(session_id, &account, CodexConversationHome::Account);
@@ -453,14 +436,6 @@ fn read_title(answer: &str) -> Option<String> {
     (!title.is_empty()).then(|| title.to_owned())
 }
 
-// An empty folder of a pass's own, gone once dropped. Fails as it cannot be made.
-fn make_pass_folder() -> Result<tempfile::TempDir, CodexError> {
-    tempfile::tempdir().map_err(|error| CodexError::Transport {
-        detail: "The folder of Codex's naming pass could not be made.".to_owned(),
-        cause: Some(Box::new(error)),
-    })
-}
-
 // Only the person's own service may hold a name their terminal gave.
 async fn terminal_name(
     service: &CodexService,
@@ -487,13 +462,26 @@ async fn run_on_service(
     deadline: Instant,
 ) -> Result<Option<String>, CodexError> {
     let (events, frames) = CodexDetachedFrames::new();
-    let connection = tokio::select! {
+    let (payer, connection) = tokio::select! {
         biased;
         () = cancel.cancelled() => return Ok(None),
         () = tokio::time::sleep_until(deadline) => return Ok(None),
-        connection = request.service.open_detached_connection(events) => connection?,
+        ready = async {
+            let payer = QuietPayer::prepare(&request.service, &filing.provider_account_id, &request.folder).await?;
+            let connection = request.service.open_detached_connection(events).await?;
+            Ok::<_, CodexError>((payer, connection))
+        } => ready?,
     };
-    run_pass(connection, frames, &request, filing, &cancel, deadline).await
+    let result = run_pass(
+        connection, frames, &request, &payer, filing, &cancel, deadline,
+    )
+    .await;
+    if let PassFolder::Private(folder) = request.folder {
+        let verified = folder.verify().await;
+        folder.remove().await;
+        verified.map_err(CodexError::Driver)?;
+    }
+    result
 }
 
 // The answer from `request`'s conversation over `connection`, whose notifications arrive on
@@ -503,15 +491,16 @@ async fn run_on_service(
 // conversation, so the service can unload it.
 async fn run_pass(
     connection: CodexAppServerConnection,
-    mut frames: mpsc::UnboundedReceiver<CodexDetachedFrame>,
+    mut frames: CodexDetachedReceiver,
     request: &PassRequest,
+    payer: &QuietPayer,
     mut filing: SessionUsageFiling,
     cancel: &CancellationToken,
     deadline: Instant,
 ) -> Result<Option<String>, CodexError> {
     let (connection, frames, filing) = (&connection, &mut frames, &mut filing);
     run_naming_pass_until(cancel, deadline, |stop| async move {
-        run_pass_until_stopped(connection, frames, request, filing, &stop).await
+        run_pass_until_stopped(connection, frames, request, payer, filing, &stop, deadline).await
     })
     .await
 }
@@ -520,22 +509,28 @@ async fn run_pass(
 // stopped during its start once the start named it, and the readings it received are filed.
 async fn run_pass_until_stopped(
     connection: &CodexAppServerConnection,
-    frames: &mut mpsc::UnboundedReceiver<CodexDetachedFrame>,
+    frames: &mut CodexDetachedReceiver,
     request: &PassRequest,
+    payer: &QuietPayer,
     filing: &mut SessionUsageFiling,
     stop: &CancellationToken,
+    deadline: Instant,
 ) -> Result<Option<String>, CodexError> {
+    let overflow = frames.overflow();
+    let mut guards = payer.start_guards(stop);
+    guards.push(&overflow);
+    let requests = payer.requests(connection, &guards, deadline);
     let started = tokio::select! {
         biased;
         () = stop.cancelled() => return Ok(None),
-        started = start_pass_thread(connection, request) => started?,
+        started = start_pass_thread(connection, request, requests) => started?,
     };
     let (mut meter, effort) = match started {
         TitleThread::Named(name) => return Ok(Some(name)),
         TitleThread::Started { meter, effort } => (meter, effort),
     };
     let title_thread_id = meter.thread_id.clone();
-    let (service, folder) = (&*request.service, request.working_directory.as_path());
+    let (service, folder) = (&*request.service, request.folder.path());
     // Each exported response on the pass's thread is filed where its stream files.
     service
         .dependencies()
@@ -549,24 +544,22 @@ async fn run_pass_until_stopped(
             Pass::Title => Some(title_schema()),
             Pass::Generate { schema, .. } => Some(Value::Object(schema.clone())),
             Pass::Prompt | Pass::Agent => Some(Value::Object(hook_decision_schema())),
-            Pass::Window => None,
         },
     );
-    let start = connection.request(TURN_START_METHOD, &turn);
-    tokio::pin!(start);
-    let reply = tokio::select! {
-        biased;
-        reply = &mut start => reply?,
-        () = stop.cancelled() => {
-            stop_detached_turn(connection, &title_thread_id, async {
-                read_turn_id(&(&mut start).await?, TURN_START_METHOD)
-            })
-            .await;
+    let start = async {
+        let reply = requests.request(TURN_START_METHOD, &turn).await?;
+        read_turn_id(&reply, TURN_START_METHOD)
+    };
+    let started = frames
+        .await_start(connection, &title_thread_id, start, stop.cancelled())
+        .await;
+    let turn_id = match started {
+        Ok(Some(id)) => id,
+        result => {
             file_received_usage(frames, &mut meter, filing, service, folder).await;
-            return Ok(None);
+            return result;
         }
     };
-    let turn_id = read_turn_id(&reply, TURN_START_METHOD)?;
     let read = read_detached_turn(
         frames,
         &mut meter,
@@ -578,11 +571,10 @@ async fn run_pass_until_stopped(
     let Some(read) = read.await else {
         stop_detached_turn(connection, &title_thread_id, async { Ok(turn_id) }).await;
         file_received_usage(frames, &mut meter, filing, service, folder).await;
+        frames.check()?;
         return Ok(None);
     };
-    if matches!(request.purpose, Pass::Generate { .. })
-        && !CopyTurn::is_completed(read.turn.as_ref())
-    {
+    if request.purpose != Pass::Title && !CopyTurn::is_completed(read.turn.as_ref()) {
         let failure = CopyTurnFailure::of(read.turn.as_ref().and_then(|turn| turn.error.as_ref()));
         return Err(CodexError::Transport {
             detail: failure.to_string(),
@@ -596,19 +588,6 @@ async fn run_pass_until_stopped(
     })
 }
 
-/// Turns off hooks and tool servers for a short-lived thread that must unload on unsubscribe.
-/// Fails if Codex cannot list its configuration in this folder.
-pub(crate) async fn compose_quiet_thread_config(
-    connection: &CodexAppServerConnection,
-    folder: &Path,
-) -> Result<Map<String, Value>, CodexError> {
-    let config = read_codex_config::<Map<String, Value>>(connection, Some(folder), false).await?;
-    let server_names = lockdown::read_config_server_names(&config.config);
-    let mut overrides = lockdown::compose_lockdown_overrides(&server_names);
-    overrides.push(compose_own_thread_unload());
-    Ok(overrides.into_iter().collect())
-}
-
 // A name a joined service's conversation already has, else a throwaway conversation started over
 // `connection` that runs read-only on the small title model where the account's catalog offers
 // it, with no environment, tool, MCP server, hook or feature, unloaded as soon as its connection
@@ -618,27 +597,19 @@ pub(crate) async fn compose_quiet_thread_config(
 async fn start_pass_thread(
     connection: &CodexAppServerConnection,
     request: &PassRequest,
+    requests: CodexRequests<'_>,
 ) -> Result<TitleThread, CodexError> {
     if let Some(thread_id) = &request.thread_id
         && let Some(given) = terminal_name(&request.service, connection, thread_id).await?
     {
         return Ok(TitleThread::Named(given));
     }
-    let folder = &request.working_directory;
-    let title_model = if request.purpose == Pass::Title {
-        choose_title_model(Some(connection), request.session_model.as_deref()).await
-    } else {
-        TitleModel {
-            model: request.session_model.clone(),
-            effort: None,
-        }
-    };
-    let (thread_id, reply) = start_quiet_thread(
-        connection,
+    let (thread_id, reply, title_model) = start_quiet_thread(
+        requests,
         &request.service,
-        folder,
-        title_model.model.clone(),
-        &request.purpose,
+        request.folder.path(),
+        request.session_model.as_deref(),
+        Some(&request.purpose),
     )
     .await?;
     // Codex resolves the model from the conversation's config, so its start names what it runs.
@@ -654,117 +625,6 @@ async fn start_pass_thread(
         )),
         effort: title_model.effort,
     })
-}
-
-/// Starts an isolated ephemeral conversation and checks Codex's sandbox choice before any input.
-pub(crate) async fn start_quiet_thread(
-    connection: &CodexAppServerConnection,
-    service: &CodexService,
-    folder: &Path,
-    model: Option<String>,
-    purpose: &Pass,
-) -> Result<(String, Box<serde_json::value::RawValue>), CodexError> {
-    let mut config = compose_quiet_thread_config(connection, folder).await?;
-    if let Pass::Generate { overrides, .. } = purpose {
-        config.extend(overrides.clone());
-    }
-    let agent = *purpose == Pass::Agent;
-    if agent {
-        config.insert(
-            crate::thread::settings::SHELL_TOOL_FEATURE_KEY.to_owned(),
-            Value::Bool(true),
-        );
-    }
-    // Its frames reach the service's own connection too, held until it is marked.
-    let claim = service.begin_thread_claim();
-    let reply = connection
-        .request(
-            THREAD_START_METHOD,
-            &ThreadStartParams {
-                model,
-                cwd: Some(folder.to_string_lossy().into_owned()),
-                ephemeral: Some(true),
-                sandbox: Some(SandboxMode::ReadOnly),
-                approval_policy: Some(AskForApproval::Never),
-                runtime_workspace_roots: (!agent).then(Vec::new),
-                environments: (!agent).then(Vec::new),
-                dynamic_tools: Some(Vec::new()),
-                selected_capability_roots: Some(Vec::new()),
-                thread_source: (*purpose == Pass::Title)
-                    .then(|| ThreadSource(TITLE_THREAD_SOURCE.to_owned())),
-                config: Some(config),
-                ..ThreadStartParams::default()
-            },
-        )
-        .await?;
-    let thread_id = read_thread(&reply, THREAD_START_METHOD)?.id;
-    claim.mark_own(thread_id.clone());
-    if read_thread_sandbox_type(&reply).as_deref() != Some(READ_ONLY_SANDBOX_TYPE) {
-        return Err(CodexError::Transport {
-            detail: "Codex did not start the temporary conversation read-only.".to_owned(),
-            cause: None,
-        });
-    }
-    Ok((thread_id, reply))
-}
-
-/// A single text turn under the temporary thread's lockdown.
-pub(crate) fn compose_quiet_turn(
-    thread_id: String,
-    prompt: String,
-    effort: Option<&str>,
-    output_schema: Option<Value>,
-) -> CodexTurnStartParams {
-    CodexTurnStartParams {
-        cyber_access_program: None,
-        skill_pack: Arc::default(),
-        thread_id,
-        input: vec![compose_codex_text_input(prompt)],
-        approvals_reviewer: None,
-        collaboration_mode: None,
-        model: None,
-        client_user_message_id: None,
-        turn_trigger: None,
-        root_turn_id: None,
-        output_schema,
-        effort: effort.map(|effort| effort.parse().expect("a built-in effort")),
-        service_tier: None,
-        service_tier_for_turn: None,
-        // The turn keeps the thread's original environment.
-        environments: None,
-    }
-}
-
-/// Picks Codex's small model when listed, otherwise the supplied model or its own default.
-pub(crate) async fn choose_title_model(
-    connection: Option<&CodexAppServerConnection>,
-    session_model: Option<&str>,
-) -> TitleModel {
-    let is_offered = match connection {
-        Some(connection) => match read_codex_service_model_catalog(connection).await {
-            Ok(models) => models
-                .iter()
-                .any(|model| model.id.as_str() == CODEX_SMALL_MODEL),
-            Err(error) => {
-                tracing::info!(
-                    error = &error as &(dyn std::error::Error + 'static),
-                    "Codex’s model catalog could not be read for a short turn"
-                );
-                false
-            }
-        },
-        None => false,
-    };
-    if is_offered {
-        return TitleModel {
-            model: Some(CODEX_SMALL_MODEL.to_owned()),
-            effort: Some(CODEX_SMALL_MODEL_EFFORT),
-        };
-    }
-    TitleModel {
-        model: session_model.map(str::to_owned),
-        effort: None,
-    }
 }
 
 #[cfg(test)]

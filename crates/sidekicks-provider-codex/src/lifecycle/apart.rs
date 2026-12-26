@@ -62,6 +62,7 @@ impl CodexDriver {
     ) -> Result<ProviderSessionHandle, DriverError> {
         // The service reports connection and process changes through the shared driver link.
         self.parts()?;
+        let binding = params.binding_id.clone();
         self.agents
             .open(params, |agent, start, existing| async move {
                 // The thread accepts the new schema on turn/start.
@@ -90,7 +91,8 @@ impl CodexDriver {
                 link.set(&parts);
                 let handle = match start {
                     AgentConversationStart::Create(params) => {
-                        self.create_conversation(&parts, *params).await?
+                        self.create_conversation(&parts, *params, Some(binding))
+                            .await?
                     }
                     AgentConversationStart::Resume(resume) => {
                         let (params, handle) = *resume;
@@ -138,11 +140,22 @@ impl CodexDriver {
             .agents
             .live(agent_id)
             .ok_or_else(|| DriverError::Internal("The agent has no open conversation.".into()))?;
-        parts.slots.settle(session_id).await;
-        if let Some(service) = parts.views.service(session_id)
-            && service.is_serving()
-        {
-            return Ok(());
+        while let Some(service) = parts.views.service(session_id) {
+            service.when_back().await;
+            parts.slots.settle(session_id).await;
+            if service.is_coming_back() {
+                continue;
+            }
+            if service.is_serving()
+                && let Ok(queue) = parts.slots.require_live(session_id)
+                && service
+                    .attached_agents()
+                    .iter()
+                    .any(|agent| agent.same_receiver(&queue))
+            {
+                return Ok(());
+            }
+            break;
         }
         Err(session_process_unavailable(session_id).into())
     }

@@ -26,6 +26,8 @@ pub(super) async fn observe_claude_mcp_server(
         .await?;
     Ok(McpServerObserved {
         entry: observed_entry(declared.as_ref().map(|declared| &declared.entry)),
+        unconfirmed_reload: None,
+        selection: None,
         config_version: None,
         config_files: Vec::new(),
     })

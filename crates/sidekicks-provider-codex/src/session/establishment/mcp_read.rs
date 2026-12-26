@@ -29,6 +29,7 @@ use crate::permission_level::codex_repository_root;
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::service::supervisor::CodexService;
+use crate::service::supervisor::running_turns::CodexTurnLease;
 use crate::service::trust::ThreadHooks;
 use crate::session::errors::CodexError;
 use crate::thread::settings::CodexThreadSettings;
@@ -87,6 +88,54 @@ pub(crate) async fn read_codex_loaded_servers(
     Ok(loaded.with_home_approvals(&without_project.config))
 }
 
+/// The service, payer and primary connection for one conversation request.
+#[derive(Clone, Copy)]
+pub(crate) struct CodexCall<'a> {
+    /// The session's original home.
+    pub(super) service: &'a CodexService,
+    account: &'a ProviderAccountId,
+    /// The primary connection on which the conversation was requested.
+    pub(super) connection: &'a CodexAppServerConnection,
+}
+
+impl<'a> CodexCall<'a> {
+    /// Capture a confirmed payer before preparing a launch. Reject a stale binding.
+    pub(crate) fn new(
+        service: &'a CodexService,
+        account: &'a ProviderAccountId,
+        connection: &'a CodexAppServerConnection,
+    ) -> Result<Self, CodexError> {
+        let call = Self {
+            service,
+            account,
+            connection,
+        };
+        call.check()?;
+        Ok(call)
+    }
+
+    /// Keep the payer through the transport queue and the provider's reply.
+    /// Refuse a previous dial or a different account.
+    pub(crate) fn hold(&self) -> Result<CodexTurnLease, CodexError> {
+        self.service.hold_payer(self.account, self.connection)
+    }
+
+    /// Recheck after waits, before asking the provider to act or admitting its reply.
+    pub(crate) fn check(&self) -> Result<(), CodexError> {
+        if self
+            .service
+            .serves_account_on(self.account, self.connection)
+        {
+            Ok(())
+        } else {
+            Err(CodexError::Transport {
+                detail: "The Codex account or connection changed.".to_owned(),
+                cause: None,
+            })
+        }
+    }
+}
+
 /// The `mcp_servers` table one start, resume or fork of `settings`' session carries over
 /// `loaded`, the call's own read, with the daemon's entries the spawn opened on `route` and each
 /// stdio server in the sandbox of `service`, the session's own, where the session runs sandboxed:
@@ -98,13 +147,18 @@ pub(crate) async fn read_codex_loaded_servers(
 /// service, configuration or hook identities cannot be prepared.
 pub(crate) async fn compose_codex_call_table(
     services: &CodexServiceRegistry,
-    service: &CodexService,
+    call: CodexCall<'_>,
     settings: &CodexThreadSettings,
-    account: &ProviderAccountId,
     opened: Option<&CodexDaemonToolServers>,
     loaded: &mut CodexLoadedServers,
     retained: bool,
 ) -> Result<(Map<String, Value>, ThreadHooks), CodexError> {
+    call.check()?;
+    let CodexCall {
+        service,
+        account,
+        connection,
+    } = call;
     let mut effective = settings.clone();
     let grants = if let Some(opened) = opened {
         opened
@@ -160,7 +214,6 @@ pub(crate) async fn compose_codex_call_table(
         service.home().codex_home.clone(),
     )?;
     let worktree = settings.working_directory.as_path();
-    let repository_root = codex_repository_root(&settings.profile_folders);
     let mut unloaded_by_folder: BTreeMap<PathBuf, Vec<&McpServerBindingRef>> = BTreeMap::new();
     let mut isolated = Vec::new();
     for binding in codex_unloaded_bindings(&settings.tool_servers, loaded, repository_root) {
@@ -196,8 +249,10 @@ pub(crate) async fn compose_codex_call_table(
                     for (folder, bindings) in unloaded_by_folder {
                         let layers = read_codex_config_layers(&connection, &folder).await?;
                         for binding in bindings {
-                            let observed = observe_in_codex_layers(&layers, binding).await?;
-                            // A binding whose folder declares no transport for it has nothing to send.
+                            let observed =
+                                observe_in_codex_layers(&layers, binding, service.dependencies())
+                                    .await?;
+                            // Only send a transport declared in this folder.
                             if let McpServerObservedEntry::Present(entry) = observed.entry {
                                 entries.push((binding.clone(), entry));
                             }
@@ -238,7 +293,7 @@ pub(crate) async fn compose_codex_call_table(
         )
         .await?;
     loaded
-        .switch_apps(service.connection()?.as_ref(), account, settings, overrides)
+        .switch_apps(connection, account, settings, overrides)
         .await?;
     for (name, changes) in overrides {
         let Some(selected) = settings
@@ -314,7 +369,7 @@ pub(crate) async fn compose_codex_call_table(
         opened
             .callback_tools
             .proxy
-            .bind_source(&serving, account, worktree)?;
+            .bind_source(&serving, account, worktree, connection)?;
     }
     let rows = policy.front(
         opened,
@@ -326,6 +381,7 @@ pub(crate) async fn compose_codex_call_table(
     )?;
     let verify_empty = opened.is_some() || settings.agent_hooks.is_some();
     let hooks = ThreadHooks::prepare(service, &servers, rows, verify_empty).await?;
+    call.check()?;
     Ok((servers, hooks))
 }
 

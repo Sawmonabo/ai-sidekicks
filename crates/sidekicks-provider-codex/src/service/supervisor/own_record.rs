@@ -14,7 +14,7 @@ use sidekicks_std::mutex_lock::lock;
 use crate::service::record::{LastingServiceRecordFile, LockedServiceRecord};
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::start::kept_records::{
-    lock_record, on_record, retire_drained_service, retire_kept_record,
+    lock_record, retire_drained_service, retire_kept_record,
 };
 use crate::service::supervisor::start::{StartFailure, start_failed};
 use crate::session::errors::CodexError;
@@ -193,18 +193,22 @@ pub(super) async fn retire_own_record(service: &CodexService) -> Result<(), Code
         .map_err(|failure| failure.error)
 }
 
-/// Marks the record of `service`'s lasting process replaced, as a service started beside it on
-/// an account's home takes its place, so a daemon restarted before it is retired joins that one
-/// and drains this one; a missing record is left missing. Fails as the record's name, lock, read
-/// or write does.
-pub(crate) async fn mark_own_record_replaced(service: &CodexService) -> Result<(), CodexError> {
+/// Hold the original's record until the registry commits its replacement.
+/// Returns no operation for an unrecorded process. Fails if ownership changed
+/// or the record cannot be locked, read or updated at the swap.
+pub(crate) async fn prepare_record_replacement(
+    service: &CodexService,
+) -> Result<Option<impl FnOnce(&CodexService) -> io::Result<()> + Send + use<>>, CodexError> {
     let Some(owned) = lock(&service.owned_record).clone() else {
-        return Ok(());
+        return Ok(None);
     };
     let locked = lock_record(owned.file.clone())
         .await
         .map_err(|failure| failure.error)?;
-    on_record(&locked, move |locked| {
+    Ok(Some(move |current: &CodexService| {
+        if !current.owns_record(&owned.file, &owned.process) {
+            return Err(io::Error::other("the original Codex service changed"));
+        }
         let Some(mut record) = locked.read()? else {
             return Ok(());
         };
@@ -215,12 +219,7 @@ pub(crate) async fn mark_own_record_replaced(service: &CodexService) -> Result<(
         }
         record.is_replaced = true;
         locked.write(&record)
-    })
-    .await
-    .map_err(|error| CodexError::Transport {
-        detail: "The replaced Codex service's record could not be marked.".to_owned(),
-        cause: Some(Box::new(error)),
-    })
+    }))
 }
 
 /// Retires the record `service`'s last process was kept in, under the start's hold `locked` of
