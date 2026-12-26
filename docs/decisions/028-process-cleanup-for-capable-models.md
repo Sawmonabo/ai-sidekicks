@@ -98,7 +98,7 @@ The clearest signal is that most of the harness was tests of the harness — wor
 
 ### Negative (accepted trade-offs)
 
-- A red check can land on `develop`. It is fixed forward, and the nightly full run catches what slips. This is the deliberate trade: the develop branch becomes a place where work lands and is corrected, and `main` keeps its protection.
+- Work lands on `develop` with local hooks and independent review. GitHub CI runs on pushes and pull requests to `main`, with the nightly sweep on `main`.
 - Status words on existing documents are left as they are. One check still reads them: the retained preflight refuses to dispatch a plan whose `**Status**` is not `ready`, `approved`, or `completed`. Nothing else does, and a plan that is genuinely not ready should refuse to dispatch. Sweeping the rest would be a large diff bought with no check.
 - Backticked `Spec-NNN §Heading` citations are markdown links. Un-backticked prose mentions of the same form stay prose: they have no closing delimiter, so nothing can parse them reliably, and rewriting them would be a large diff bought with no check.
 

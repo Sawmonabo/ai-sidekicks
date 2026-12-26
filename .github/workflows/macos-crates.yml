@@ -1,9 +1,6 @@
 # The Rust crates' tests on macOS, called by `ci.yml` as its `macos-crates` job, which `ci-gate`
 # needs: the operating-system crate, whose macOS caller read rests on a private system call, so a
 # macOS that changes or drops it fails here.
-#
-# A called workflow reads the caller's `github` context, so the event check below is `ci.yml`'s
-# event.
 
 name: macOS crates
 
@@ -12,11 +9,6 @@ on:
 
 permissions:
   contents: read
-
-env:
-  # As in `ci.yml`: empty except on `schedule`, where checkout would otherwise test the default
-  # branch instead of `develop`.
-  SWEEP_REF: ${{ github.event_name == 'schedule' && 'refs/heads/develop' || '' }}
 
 jobs:
   platforms-macos:
@@ -30,8 +22,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-        with:
-          ref: ${{ env.SWEEP_REF }}
 
       # The same Rust set-up as `ci.yml`'s `test` job, cargo-nextest included.
       - name: Set up Rust

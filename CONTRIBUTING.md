@@ -74,13 +74,13 @@ Format the files you own before review. Give each command explicit paths. For a 
 - JavaScript, TypeScript, data, styles and documentation use `pnpm exec prettier --write --`.
 - TOML uses `pnpm exec tombi format --`.
 
-Stage only reviewed changes. [Pre-commit](lefthook.yml) checks formatting and ESLint in parallel with the staged Gitleaks scan. Commitlint checks the message. A failure leaves corrections to the writer. Review the corrections before staging them. Never bypass hooks. Install [Gitleaks](https://github.com/gitleaks/gitleaks) for local scanning. Its absence produces a warning locally and CI runs a separate scan.
+Stage only reviewed changes. [Pre-commit](lefthook.yml) checks formatting and ESLint in parallel with the staged Gitleaks scan. Commitlint checks the message. A failure leaves corrections to the writer. Review the corrections before staging them. Never bypass hooks. Install [Gitleaks](https://github.com/gitleaks/gitleaks) for local scanning. Its absence produces a local warning. GitHub scans pushes and pull requests to `main` only.
 
 The worktree hook needs `jq` and `python3`. `lychee` is optional locally and CI installs its own. Claude Code's TypeScript code intelligence runs the workspace's own TypeScript 7 server after `pnpm install`. Rust code intelligence needs the `rust-analyzer` rustup component.
 
 ## Pull requests
 
-Open the PR with the whole description in the first `gh pr create` call. The summary checks are `ci-gate` and `docs-corpus-gate`. The squash subject becomes permanent history, so keep it commitlint-valid including the ` (#NNN)` suffix. Merge with `gh pr merge <n> --squash --delete-branch`; auto-merge is off, so `--auto` errors. Retarget stacked pull requests to `develop` before deleting their base, or GitHub closes them for good. After a merge, remove the finished worktree and fast-forward local `develop`.
+Open the PR with the whole description in the first `gh pr create` call. Pull requests targeting `main` have two summary checks, `ci-gate` and `docs-corpus-gate`. GitHub CI skips pull requests targeting `develop`. The squash subject becomes permanent history, so keep it commitlint-valid including the ` (#NNN)` suffix. Merge with `gh pr merge <n> --squash --delete-branch`; auto-merge is off, so `--auto` errors. Retarget stacked pull requests to `develop` before deleting their base, or GitHub closes them for good. After a merge, remove the finished worktree and fast-forward local `develop`.
 
 ## Two kinds of work
 

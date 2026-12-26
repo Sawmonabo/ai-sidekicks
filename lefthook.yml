@@ -38,13 +38,12 @@ pre-commit:
 
     - name: gitleaks
       # `gitleaks git --pre-commit --staged` scans what is about to be committed. A machine
-      # without gitleaks gets a warning, not a failure: the CI scan in
-      # `.github/workflows/gitleaks.yml` is the gate that holds.
+      # without Gitleaks gets a warning. Only main has a separate CI scan.
       run: |
         if command -v gitleaks >/dev/null 2>&1; then
           gitleaks git --pre-commit --staged --no-banner --redact
         else
-          echo "WARNING: gitleaks not installed locally; CI gitleaks job is the authoritative gate." >&2
+          echo "WARNING: Gitleaks is missing. Only pushes and pull requests to main get a CI scan." >&2
           echo "WARNING: Install per CONTRIBUTING.md §Hooks or https://github.com/gitleaks/gitleaks" >&2
         fi
 

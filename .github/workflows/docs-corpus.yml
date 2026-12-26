@@ -8,9 +8,7 @@
 #      files an issue when it finds rot. The split follows the error model: an outbound failure is a
 #      third-party server misbehaving; an inbound failure is a broken anchor the PR introduced.
 #
-# Branch protection on main requires only the `docs-corpus-gate` job; develop requires no check.
-# Individual jobs are not stable required-check targets; the aggregator is. The gate treats a
-# skipped job as success, so a path filter never leaves it pending.
+# The required docs-corpus-gate accepts path-filtered skips.
 #
 # The lychee install is duplicated across the two jobs (inline curl plus a sha256 check against the
 # musl-static asset). Keep the two `LYCHEE_VERSION` constants in sync.
@@ -19,9 +17,9 @@ name: docs-corpus
 
 on:
   pull_request:
-    branches: [develop, main]
+    branches: [main]
   push:
-    branches: [develop, main]
+    branches: [main]
   schedule:
     # Weekly outbound link-rot sweep. Nothing else in this workflow runs on it.
     - cron: "0 6 * * 1"
@@ -115,7 +113,7 @@ jobs:
     name: lychee — outbound HTTP (weekly)
     # Weekly only: a third-party 502 is not caused by the PR it appears on and its author cannot fix
     # it. On a schedule the finding becomes an issue with an owner and a log.
-    if: github.event_name == 'schedule'
+    if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -202,7 +200,7 @@ jobs:
     name: docs-corpus-gate
     runs-on: ubuntu-latest
     needs: [changes, lychee-inbound]
-    if: always()
+    if: always() && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
     steps:
       - name: Aggregate required-checks status
         # One predicate for every job: `skipped` counts as success, so a path-filtered job that did

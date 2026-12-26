@@ -1,17 +1,6 @@
-# Default permissions are read-only; a job opts up only where it needs to. Pull-request runs cancel
-# in progress; runs on develop and main do not.
-#
-# Branch protection on main requires only the `ci-gate` job; develop requires no check. Matrix leg
-# names embed strategy values, so they are not stable required-check targets.
-#
-# Most jobs are path-filtered by `changes` and report `skipped` when their paths are untouched;
-# `ci-gate` treats `skipped` as success. The nightly schedule runs everything unfiltered so red that
-# a filter let through is found within a day.
-#
-# A pull request into `develop` runs only the fast jobs, so its checks finish within about ten
-# minutes. The slow jobs (mutation testing and the desktop end-to-end tier) run on the nightly
-# schedule, on pull requests into `main`, and on a manual run; `changes` sets `slow-jobs` for those
-# events.
+# Pushes and pull requests target main. Pull requests cancel superseded runs.
+# The required ci-gate aggregates the matrix jobs and accepts path-filtered skips.
+# Pull requests, the nightly sweep and manual runs include the slow jobs.
 #
 # The full-repo `eslint .` and `prettier --check .` steps close the `git commit --no-verify` bypass.
 # Run them directly because a clean CI checkout has no staged files.
@@ -20,16 +9,13 @@ name: CI
 
 on:
   pull_request:
-    branches: [develop, main]
+    branches: [main]
   push:
-    branches: [develop, main]
+    branches: [main]
   schedule:
-    # Nightly full run over `develop`, at 2:00 AM Eastern in daylight time. A scheduled run is
-    # dispatched against the default branch (`main`), so every checkout pins `ref` to `SWEEP_REF`;
-    # otherwise it would re-test the already protected branch instead of the integration tree it
-    # sweeps.
+    # Run on the default branch (main) at the scheduled commit.
     - cron: "0 6 * * *"
-  # A manual run tests the ref it is started on, with every job and no path filter.
+  # Dispatch has no branch filter. The independent jobs and gate check the ref.
   workflow_dispatch:
 
 permissions:
@@ -40,9 +26,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # Empty except on `schedule`: checkout reads an empty `ref` as the event's own ref, which for a
-  # scheduled run would be the default branch.
-  SWEEP_REF: ${{ github.event_name == 'schedule' && 'refs/heads/develop' || '' }}
   TURBO_TELEMETRY_DISABLED: 1
   DO_NOT_TRACK: 1
 
@@ -52,6 +35,7 @@ jobs:
   # required check on `main` reads as permanently pending rather than skipped.
   changes:
     name: changed paths
+    if: &main-event github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -61,11 +45,9 @@ jobs:
       # scheduled run reports every filter changed and runs unfiltered.
       desktop: ${{ steps.filter.outputs.desktop || 'true' }}
       structure: ${{ steps.filter.outputs.structure || 'true' }}
-      slow-jobs: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.base_ref == 'main') }}
+      slow-jobs: ${{ github.event_name != 'push' }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          ref: ${{ env.SWEEP_REF }}
       # SHA-pinned like every third-party action here; Renovate keeps the pin current.
       - id: filter
         if: github.event_name == 'pull_request'
@@ -129,6 +111,7 @@ jobs:
   # the value, and `.nvmrc` whole would rename the check. Checks out `.nvmrc` alone.
   node-version:
     name: node version
+    if: *main-event
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -137,7 +120,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ env.SWEEP_REF }}
           persist-credentials: false
           sparse-checkout: .nvmrc
           sparse-checkout-cone-mode: false
@@ -179,8 +161,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-        with:
-          ref: ${{ env.SWEEP_REF }}
 
       - name: Setup pnpm
         # SHA-pinned; Renovate's pinGitHubActionDigests preset (renovate.json5) keeps it current.
@@ -422,8 +402,6 @@ jobs:
     steps: &desktop-tier-steps
       - name: Checkout
         uses: actions/checkout@v7
-        with:
-          ref: ${{ env.SWEEP_REF }}
 
       - name: Setup pnpm
         # SHA-pinned; Renovate's pinGitHubActionDigests preset (renovate.json5) keeps it current.
@@ -523,8 +501,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-        with:
-          ref: ${{ env.SWEEP_REF }}
 
       - name: Setup pnpm
         # SHA-pinned; Renovate's pinGitHubActionDigests preset (renovate.json5) keeps it current.
@@ -587,8 +563,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-        with:
-          ref: ${{ env.SWEEP_REF }}
 
       - name: Setup pnpm
         # SHA-pinned; Renovate's pinGitHubActionDigests preset (renovate.json5) keeps it current.
@@ -629,10 +603,8 @@ jobs:
   # in the same workspace.
   coverage:
     name: coverage (informational)
-    # Informational measurement, so it runs where the measurement is read — the
-    # integration branch — rather than on every pull request, where it is a full
-    # second install and test sweep nothing gates on.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    # Measure coverage once per push to main.
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     # Job-scoped for the Turborepo remote cache, as in `test`: the signature key is read by the
     # `pnpm turbo run` step.
@@ -645,8 +617,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-        with:
-          ref: ${{ env.SWEEP_REF }}
 
       - name: Setup pnpm
         # SHA-pinned; Renovate's pinGitHubActionDigests preset (renovate.json5) keeps it current.
@@ -736,17 +706,13 @@ jobs:
     runs-on: ubuntu-latest
     needs:
       [changes, node-version, test, desktop, desktop-slow, desktop-macos, structure, macos-crates]
-    if: always()
+    if: always() && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
     steps:
       - name: Aggregate required-checks status
         # Aggregator-job pattern: branch protection on `main` requires this one job, so renaming or
         # adding matrix legs cannot silently bypass it.
         #
-        # One predicate for every job: `skipped` counts as success. A path-filtered job that did not
-        # need to run must not hold the gate pending, and a job skipped by its filter carries as
-        # much signal as a green one; so does a slow job on a pull request into develop, where it
-        # does not run. `test` is never skipped. A dependency whose result is
-        # `cancelled` or `failure` still fails, since neither result is accepted.
+        # A path filter may skip an unchanged job. Failures and cancellations fail the gate.
         #
         # `node-version` is checked for the same reason: `test` needs it, so its failure skips
         # `test`, which this gate would otherwise read as success.
@@ -754,7 +720,7 @@ jobs:
         # `changes` is checked too, and that is load-bearing: a path filter that errors (a transient
         # files-API failure, a bad expression) skips every job that needs it, the same result a
         # filter miss gives. Without this line the gate would read those skips as success and go
-        # green having run nothing. `changes` is unconditional, so it is never legitimately skipped.
+        # green having run nothing.
         run: |
           fail=0
           check() {

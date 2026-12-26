@@ -55,4 +55,4 @@ On a `develop` PR this reports the Codex verdict and open threads. Read them; fi
 
 ## Done when
 
-CI has reported, Codex has been read, the PR is merged by the user (or by you when told), the branch is deleted.
+Read the review and resolve its findings. Require CI for PRs targeting `main` only. Once the user merges the PR or authorizes you to merge it, verify the merge and delete the finished branch.

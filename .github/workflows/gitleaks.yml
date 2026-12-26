@@ -6,15 +6,14 @@ name: Secret Scan
 
 on:
   pull_request:
-    branches: [develop, main]
+    branches: [main]
   push:
-    branches: [develop, main]
+    branches: [main]
 
 permissions:
   contents: read
 
-# Same event-split concurrency as ci.yml: pull-request runs cancel superseded pushes; runs on
-# develop and main queue serially.
+# Superseded pull requests cancel. Pushes to main queue serially.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.head_ref || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}

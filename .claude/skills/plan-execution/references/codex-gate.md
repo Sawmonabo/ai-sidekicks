@@ -68,4 +68,4 @@ Which checks count as CI: when any check on the branch is marked required, only 
 
 `advisory=1` on the `GATE` line means the flag was passed, not that it excused anything; `advisory=0` means it was not.
 
-Use `--advisory` on a `develop` PR, where a red check lands and is fixed forward. Omit it on a `main` PR and merge only on `merge_ok=1`.
+Use `--advisory` on a `develop` PR to read the review and open threads. GitHub CI skips this target, so missing checks can leave `merge_ok=0`. Do not poll for a check suite on `develop`. Verify the review against the current head and resolve all findings. On a `main` PR omit `--advisory` and merge only on `merge_ok=1`.

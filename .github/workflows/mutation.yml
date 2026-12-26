@@ -22,11 +22,6 @@ on:
 permissions:
   contents: read
 
-env:
-  # As in `ci.yml`: empty except on `schedule`, where checkout would otherwise test the default
-  # branch instead of `develop`.
-  SWEEP_REF: ${{ github.event_name == 'schedule' && 'refs/heads/develop' || '' }}
-
 jobs:
   mutation-plan:
     name: mutation plan
@@ -43,7 +38,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          ref: ${{ env.SWEEP_REF }}
           # A pull request's changed files are read against its base commit.
           fetch-depth: 0
 
@@ -81,8 +75,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-        with:
-          ref: ${{ env.SWEEP_REF }}
 
       - name: Setup pnpm
         # SHA-pinned; Renovate's pinGitHubActionDigests preset (renovate.json5) keeps it current.
@@ -160,8 +152,7 @@ jobs:
 
   # Folds every shard's results over the saved ones and saves them for the next
   # run. A shard that failed or timed out leaves its files' earlier results in
-  # place. A scheduled run's cache scope is the default branch, which every
-  # branch reads; a manual run saves into the scope of the ref it ran on.
+  # place. Both full runs save the results in main's cache scope.
   mutation-merge:
     name: mutation merge
     needs: [mutation]
@@ -172,8 +163,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-        with:
-          ref: ${{ env.SWEEP_REF }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v7

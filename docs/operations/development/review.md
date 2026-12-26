@@ -33,7 +33,7 @@ Report every finding with severity and evidence. Fix every confirmed finding, in
 
 For a user-directed integration branch, commit coherent reviewed changes there as they become ready. Keep unrelated edits out. Compare the exact staged content with the reviewed selection. Pause concurrent writes briefly during the required check-only hooks. Verify the committed tree against that selection and confirm that pending edits survived. On failure, correct the intended files and review the delta before staging again. Push to the matching branch as authorized and check the remote tip. A pushed checkpoint may still await its combined build and live checks.
 
-For an ordinary [pull request](../../../CONTRIBUTING.md#pull-requests), branch off `develop` as `<type>/<topic>`, open a PR and squash-merge. Each PR gets a fresh reviewer subagent and CI results. CI is advisory on `develop`. Only the release branch `main` has required checks. Follow the [commit conventions](../../../CONTRIBUTING.md#commits) in both workflows.
+For an ordinary [pull request](../../../CONTRIBUTING.md#pull-requests), branch off `develop` as `<type>/<topic>`, open a PR and squash-merge. Each PR gets a fresh reviewer subagent. GitHub CI runs on pushes to `main` and pull requests targeting `main`. Scheduled and manual checks also run only on `main`. Follow the [commit conventions](../../../CONTRIBUTING.md#commits) in both workflows.
 
 Compare the base, both inputs and the combined result after merges, rebases, cherry-picks, conflict resolutions and hook rewrites. Even a clean merge needs a fresh comparison of the actual flows across assignments. Look for restored dead code, stale exports, duplicate rules or tests, broken registrations, oversized files and misplaced modules. Repeat after repairs. Record evidence in the owning report before closing the affected claim.
 
@@ -59,7 +59,7 @@ Fix ordinary compiler, formatting and lint failures directly. No new cases for r
 
 ## Repository safeguards
 
-1. **No secrets in the tree.** The pre-commit scan and the CI scan both run; a leaked key cannot be un-pushed.
+1. **No secrets in the tree.** The pre-commit hook scans staged files on every branch when Gitleaks is installed. GitHub scans pushes and pull requests to `main`.
 2. **Never `git commit --no-verify`.** The hook is the secret scan.
 3. **Product code (`crates/`, `apps/`) carries no governance identifiers** — no `Spec-NNN`, `Plan-NNN`, `ADR-NNN`, `BL-NNN`, invariant or task ids, links into `docs/`, PR numbers, review history — and no reference-app branding. No tracked file, code or doc, names a reference app. Applied by reading; there is no lint rule and none is to be added.
 4. **Git worktrees live under `.worktrees/<name>/`.** Removing one another session is using breaks that session (2026-07-07 incident), so harness removals refuse while it is occupied. `python3 .claude/hooks/worktree-occupancy.py --occupancy <path>` prints the occupants; empty means free. Never bypass occupancy protection during cleanup.
