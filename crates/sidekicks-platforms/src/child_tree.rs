@@ -64,6 +64,8 @@ pub enum ChildTreeOutputError {
     Io(#[source] io::Error),
 }
 
+type OutputConsumer<'a> = dyn FnMut(&[u8]) -> Result<(), ChildTreeOutputError> + Send + 'a;
+
 /// A child's output pipe as each system's read at its exit takes it.
 #[cfg(unix)]
 trait ChildPipe: AsyncRead + std::os::fd::AsFd + Unpin {}
@@ -155,6 +157,36 @@ impl ChildTree {
         stdout: &mut Option<ChildStdout>,
         stdout_bytes: &mut Vec<u8>,
     ) -> Result<Vec<u8>, ChildTreeOutputError> {
+        self.exchange(input, bound, stdout, stdout_bytes, None)
+            .await
+    }
+
+    /// Deliver chunks from piped standard output through the leader's exit. The consumer
+    /// owns any partial records and their limits. Standard error and the output still in the
+    /// pipe at exit each keep to `bound`. Fails on a missing pipe, I/O, wait or consumer error.
+    pub async fn stream_output_until_exit(
+        &mut self,
+        input: Option<Vec<u8>>,
+        bound: usize,
+        mut consume: impl FnMut(&[u8]) -> Result<(), ChildTreeOutputError> + Send,
+    ) -> Result<Vec<u8>, ChildTreeOutputError> {
+        let mut stdout = self.take_stdout();
+        if stdout.is_none() {
+            return Err(ChildTreeOutputError::Io(io::ErrorKind::InvalidInput.into()));
+        }
+        let mut bytes = Vec::new();
+        self.exchange(input, bound, &mut stdout, &mut bytes, Some(&mut consume))
+            .await
+    }
+
+    async fn exchange(
+        &mut self,
+        input: Option<Vec<u8>>,
+        bound: usize,
+        stdout: &mut Option<ChildStdout>,
+        stdout_bytes: &mut Vec<u8>,
+        mut consume: Option<&mut OutputConsumer<'_>>,
+    ) -> Result<Vec<u8>, ChildTreeOutputError> {
         let process = self.process();
         let stdin = process.stdin().take();
         let mut stderr = process.stderr().take();
@@ -168,7 +200,7 @@ impl ChildTree {
                             .await
                             .map_err(ChildTreeOutputError::Io)
                     },
-                    read_bounded_to_end(stdout.as_mut(), stdout_bytes, bound),
+                    read_chunks(stdout.as_mut(), stdout_bytes, bound, consume.as_deref_mut()),
                     read_bounded_to_end(stderr.as_mut(), &mut stderr_bytes, bound),
                 )
             };
@@ -191,6 +223,11 @@ impl ChildTree {
         // an end of file a process it left behind can hold off.
         if !is_output_read_to_end {
             read_left_at_exit(stdout.as_mut(), stdout_bytes, bound).await?;
+            if let Some(consume) = consume
+                && !stdout_bytes.is_empty()
+            {
+                consume(stdout_bytes)?;
+            }
             read_left_at_exit(stderr.as_mut(), &mut stderr_bytes, bound).await?;
         }
         Ok(stderr_bytes)
@@ -403,6 +440,15 @@ pub async fn read_bounded_to_end(
     into: &mut Vec<u8>,
     bound: usize,
 ) -> Result<(), ChildTreeOutputError> {
+    read_chunks(stream, into, bound, None).await
+}
+
+async fn read_chunks(
+    stream: Option<&mut (impl AsyncRead + Unpin)>,
+    into: &mut Vec<u8>,
+    bound: usize,
+    mut consume: Option<&mut OutputConsumer<'_>>,
+) -> Result<(), ChildTreeOutputError> {
     let Some(stream) = stream else {
         return Ok(());
     };
@@ -416,7 +462,13 @@ pub async fn read_bounded_to_end(
         if count == 0 {
             return Ok(());
         }
-        check_output_bound(into, bound)?;
+        if let Some(consume) = consume.as_mut() {
+            // Finish each read synchronously so the exit branch cannot lose a partial record.
+            consume(into)?;
+            into.clear();
+        } else {
+            check_output_bound(into, bound)?;
+        }
     }
 }
 

@@ -82,6 +82,21 @@ pub enum DiffError {
     Read(#[from] std::io::Error),
 }
 
+struct Summary {
+    files: u64,
+    additions: u64,
+    deletions: u64,
+    paths: Option<Vec<GitDiffPath>>,
+    next: StatField,
+}
+
+// A rename has an empty path followed by two separate NUL-terminated names.
+enum StatField {
+    Counts,
+    Source(u64, u64),
+    Destination(u64, u64),
+}
+
 /// One path's change, with Git's own patch including binary contents.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct FilePatch {
@@ -289,62 +304,104 @@ fn field<'a>(remaining: &mut &'a [u8]) -> Result<&'a str, DiffError> {
     Ok(value)
 }
 
-fn summary(
-    mut remaining: &[u8],
-    unreadable: Vec<FilePatch>,
-    include_paths: bool,
-) -> Result<GitDiffSummaryResponse, DiffError> {
-    let mut files = unreadable.len();
-    let mut paths = include_paths.then(Vec::new);
-    let mut additions = 0_u64;
-    let mut deletions = 0_u64;
-    while !remaining.is_empty() {
-        let record = field(&mut remaining)?;
-        let (added, rest) = record.split_once('\t').ok_or(DiffError::Incomplete)?;
-        let (deleted, path) = rest.split_once('\t').ok_or(DiffError::Incomplete)?;
-        // A rename has an empty path followed by two separate NUL-terminated names.
-        let path = if path.is_empty() {
-            field(&mut remaining)?;
-            field(&mut remaining)?
-        } else {
-            path
-        };
-        files += 1;
-        let previous = (additions, deletions);
-        if (added, deleted) != ("-", "-") {
-            additions = add_lines(additions, added)?;
-            deletions = add_lines(deletions, deleted)?;
+impl Summary {
+    fn new(include_paths: bool) -> Self {
+        Self {
+            files: 0,
+            additions: 0,
+            deletions: 0,
+            paths: include_paths.then(Vec::new),
+            next: StatField::Counts,
         }
-        if let Some(paths) = &mut paths {
+    }
+
+    // Drain even after a bad field. Git's exit decides whether to retry without unreadable paths.
+    fn consume(state: &mut Result<Self, DiffError>, bytes: Option<&[u8]>) {
+        if let Ok(summary) = state
+            && let Err(error) = summary.push(bytes)
+        {
+            *state = Err(error);
+        }
+    }
+
+    fn push(&mut self, bytes: Option<&[u8]>) -> Result<(), DiffError> {
+        let record = std::str::from_utf8(bytes.ok_or(DiffError::Incomplete)?)?;
+        // Only the path inside the counts field may be empty. Whitespace is path data.
+        if record.is_empty() {
+            return Err(DiffError::Incomplete);
+        }
+        let (added, deleted, path) = match self.next {
+            StatField::Counts => {
+                let (added, rest) = record.split_once('\t').ok_or(DiffError::Incomplete)?;
+                let (deleted, path) = rest.split_once('\t').ok_or(DiffError::Incomplete)?;
+                let (added, deleted) = if (added, deleted) == ("-", "-") {
+                    (0, 0)
+                } else {
+                    (
+                        canonical_index(added).ok_or(DiffError::Incomplete)?,
+                        canonical_index(deleted).ok_or(DiffError::Incomplete)?,
+                    )
+                };
+                if path.is_empty() {
+                    self.next = StatField::Source(added, deleted);
+                    return Ok(());
+                }
+                (added, deleted, path)
+            }
+            StatField::Source(added, deleted) => {
+                self.next = StatField::Destination(added, deleted);
+                return Ok(());
+            }
+            StatField::Destination(added, deleted) => {
+                self.next = StatField::Counts;
+                (added, deleted, record)
+            }
+        };
+        self.files = self.files.checked_add(1).ok_or(DiffError::Incomplete)?;
+        self.additions = self
+            .additions
+            .checked_add(added)
+            .ok_or(DiffError::Incomplete)?;
+        self.deletions = self
+            .deletions
+            .checked_add(deleted)
+            .ok_or(DiffError::Incomplete)?;
+        if let Some(paths) = &mut self.paths {
             paths.push(GitDiffPath {
                 path: FilesystemPath::new(path.to_owned())?,
-                additions: SafeInt::new(additions - previous.0).ok_or(DiffError::Incomplete)?,
-                deletions: SafeInt::new(deletions - previous.1).ok_or(DiffError::Incomplete)?,
+                additions: SafeInt::new(added).ok_or(DiffError::Incomplete)?,
+                deletions: SafeInt::new(deleted).ok_or(DiffError::Incomplete)?,
             });
         }
+        Ok(())
     }
-    if let Some(paths) = &mut paths {
-        for file in unreadable {
-            paths.push(GitDiffPath {
-                path: FilesystemPath::new(file.path)?,
-                additions: SafeInt::from_usize(0),
-                deletions: SafeInt::from_usize(0),
-            });
-        }
-    }
-    Ok(GitDiffSummaryResponse {
-        checkout: None,
-        paths,
-        additions: SafeInt::new(additions).ok_or(DiffError::Incomplete)?,
-        deletions: SafeInt::new(deletions).ok_or(DiffError::Incomplete)?,
-        files: SafeInt::from_usize(files),
-    })
-}
 
-fn add_lines(total: u64, count: &str) -> Result<u64, DiffError> {
-    canonical_index(count)
-        .and_then(|lines| total.checked_add(lines))
-        .ok_or(DiffError::Incomplete)
+    fn finish(mut self, unreadable: Vec<FilePatch>) -> Result<GitDiffSummaryResponse, DiffError> {
+        if !matches!(self.next, StatField::Counts) {
+            return Err(DiffError::Incomplete);
+        }
+        let files = self
+            .files
+            .checked_add(SafeInt::from_usize(unreadable.len()).get())
+            .and_then(SafeInt::new)
+            .ok_or(DiffError::Incomplete)?;
+        if let Some(paths) = &mut self.paths {
+            for file in unreadable {
+                paths.push(GitDiffPath {
+                    path: FilesystemPath::new(file.path)?,
+                    additions: SafeInt::ZERO,
+                    deletions: SafeInt::ZERO,
+                });
+            }
+        }
+        Ok(GitDiffSummaryResponse {
+            checkout: None,
+            paths: self.paths,
+            additions: SafeInt::new(self.additions).ok_or(DiffError::Incomplete)?,
+            deletions: SafeInt::new(self.deletions).ok_or(DiffError::Incomplete)?,
+            files,
+        })
+    }
 }
 
 fn take_patch<'a>(remaining: &mut &'a [u8]) -> Result<&'a [u8], DiffError> {

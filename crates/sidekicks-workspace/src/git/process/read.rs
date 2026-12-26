@@ -10,7 +10,9 @@ use sidekicks_std::child_run::{
     ChildCheck, ChildCommand, ChildRunError, run_child_to_end, run_child_to_reap,
 };
 
-use super::{GitCall, GitError, GitLaunch, GitOutput, GitRunner, PreparedCall, exited_failure};
+use super::{
+    GitCall, GitError, GitLaunch, GitOutput, GitRead, GitRunner, PreparedCall, exited_failure,
+};
 
 impl PreparedCall {
     fn command(self, executable: &GitLaunch) -> ChildCommand {
@@ -59,27 +61,31 @@ impl GitRunner {
     /// Read on this disk, checking a private resource after queueing and retaining
     /// it through teardown. An unconfirmed start or exit requires leaving it intact.
     /// Fails as a Git read, including an expired deadline or a failed ownership check.
-    pub(crate) async fn run_private_read<R: Send + 'static>(
+    pub(crate) async fn run_checked_read<R: Send + 'static, T: Send + 'static>(
         &self,
         call: GitCall,
         resource: R,
         check: impl Future<Output = io::Result<()>> + Send + 'static,
         unconfirmed: impl FnOnce(R) + Send + 'static,
-    ) -> Result<GitOutput, GitError> {
+        state: T,
+        read: GitRead<T>,
+    ) -> Result<(GitOutput, T), GitError> {
         let timeout = call
             .timeout
             .unwrap_or(self.limits.timeout)
             .min(self.limits.timeout);
         let executable = self.local_executable().await?;
         let command = self.prepare(&executable, call).await?.command(&executable);
-        let (output, _resource) = run_child_to_reap(
+        // A timeout or a dropped reader can leave the owner finishing the tree.
+        // Keep shutdown waiting on that owner through the last reap.
+        let (output, (_, state)) = run_child_to_reap(
             &self.spawner,
             command,
             ChildCheck::AfterQueue(Box::pin(check)),
             timeout,
-            self.limits.output_bytes,
-            resource,
-            unconfirmed,
+            read.output(self.limits.output_bytes),
+            ((resource, self.tree_ends.token()), state),
+            |((resource, _tree), _)| unconfirmed(resource),
         )
         .await
         .map_err(|error| match error.downcast::<ChildTreeOutputError>() {
@@ -87,7 +93,7 @@ impl GitRunner {
             Err(error) if error.kind() == io::ErrorKind::TimedOut => GitError::TimedOut { timeout },
             Err(error) => GitError::Start(error),
         })?;
-        answer(output)
+        Ok((answer(output)?, state))
     }
 }
 

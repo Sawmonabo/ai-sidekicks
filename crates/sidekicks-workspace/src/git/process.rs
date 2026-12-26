@@ -39,8 +39,10 @@ pub mod test_repository;
 pub(crate) mod transport;
 pub(crate) mod version;
 
-/// The most one stream of a git call may print, sized for the largest: a `-z` listing of a whole
-/// worktree's paths. Passing it fails the call; nothing is cut.
+pub(crate) use entries::GitRead;
+
+/// The most bytes buffered from a Git stream or one entry in a streamed listing.
+/// Passing the bound fails the call without cutting its output.
 pub const GIT_OUTPUT_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// How long one git call may run, but for one run under a bound of its own (`run_within`):
@@ -354,7 +356,7 @@ pub struct GitRunner {
     login_environment: LoginEnvironment,
     limits: GitLimits,
     lookup: Arc<Mutex<Option<GitLookup>>>,
-    // The ends of the trees of calls that failed, run after the failure is answered.
+    // Checked reads retain a token through reap. Failed calls also track deferred teardown.
     tree_ends: TaskTracker,
 }
 
@@ -395,9 +397,8 @@ impl GitRunner {
         }
     }
 
-    /// Waits up to `SHUTDOWN_STOP_GRACE` for the end of every tree a failed call left, since a
-    /// git the kernel holds may never be reaped, and logs how many are still ending past it. A call
-    /// failing after this still ends its tree on a task of its own, which nothing waits for.
+    /// Waits up to `SHUTDOWN_STOP_GRACE` for checked reads and deferred tree cleanup.
+    /// Reports any still pending, since a Git process the kernel holds may never be reaped.
     pub async fn wait_for_tree_ends(&self) {
         self.tree_ends.close();
         if tokio::time::timeout(SHUTDOWN_STOP_GRACE, self.tree_ends.wait())
@@ -407,7 +408,7 @@ impl GitRunner {
             tracing::warn!(
                 trees = self.tree_ends.len(),
                 grace = ?SHUTDOWN_STOP_GRACE,
-                "git trees of failed calls were still ending when the stop's grace ran out"
+                "git trees were still ending when the stop's grace ran out"
             );
         }
     }

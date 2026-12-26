@@ -5,14 +5,62 @@ use std::io;
 use std::process::Stdio;
 
 use sidekicks_contracts::place::Place;
-use sidekicks_platforms::read_bounded_to_end;
 use sidekicks_platforms::wsl::WslStream;
-use sidekicks_std::child_run::end_failed_tree;
+use sidekicks_platforms::{ChildTreeOutputError, read_bounded_to_end};
+use sidekicks_std::child_run::{ChildRead, end_failed_tree};
 use tokio::io::{
     AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader,
 };
 
 use super::{GitCall, GitError, GitRunner, exited_failure};
+
+/// The result a checked local read retains. Both modes bound standard error.
+pub(crate) enum GitRead<T> {
+    /// Retain standard output within the runner's limit.
+    Buffered,
+    /// Fold NUL-delimited fields into the caller's state.
+    Records {
+        /// Apply the output limit to the whole stream when retaining all records.
+        bound_total: bool,
+        /// A missing final separator supplies `None` instead of a complete field.
+        consume: fn(&mut T, Option<&[u8]>),
+    },
+}
+
+impl<T: Send + 'static> GitRead<T> {
+    pub(super) fn output<R: Send + 'static>(self, bound: usize) -> ChildRead<(R, T)> {
+        let Self::Records {
+            bound_total,
+            consume,
+        } = self
+        else {
+            return ChildRead::Buffered(bound);
+        };
+        let mut entry = Vec::new();
+        let mut remaining = bound;
+        ChildRead::Streamed {
+            bound,
+            drain: Box::new(move |(_, state), chunk| {
+                let Some(mut bytes) = chunk else {
+                    if !entry.is_empty() {
+                        consume(state, None);
+                    }
+                    return Ok(());
+                };
+                if bound_total {
+                    remaining = remaining
+                        .checked_sub(bytes.len())
+                        .ok_or(ChildTreeOutputError::TooLarge { bound })?;
+                }
+                while take_entry(&mut bytes, &mut entry, 0, bound)? {
+                    consume(state, Some(&entry));
+                    entry.clear();
+                }
+                Ok(())
+            }),
+        }
+    }
+}
 
 impl GitRunner {
     /// Runs `call` for a project at `place` as [`run`](Self::run) does, but hands each entry of its
@@ -120,7 +168,9 @@ impl Output<'_> {
     async fn read(self, mut stream: impl AsyncRead + Unpin, bound: usize) -> Result<(), GitError> {
         match self {
             Self::Entries(separator, mut target) => {
-                read_entries(stream, separator, bound, &mut target).await
+                read_entries(stream, separator, bound, &mut target)
+                    .await
+                    .map_err(GitError::from)
             }
             Self::Blob(file, block_size, consume) => {
                 let mut buffer = vec![0; block_size];
@@ -152,42 +202,66 @@ pub(super) enum EntryTarget<'a> {
     Distribution(&'a mut WslStream),
 }
 
-// Hands each `separator`-ended entry of `stream` to `on_entry`, the last one also when git ends it
-// with no separator. Fails with `OutputTooLarge` for an entry past `bound`, else the read's error.
+impl EntryTarget<'_> {
+    async fn deliver(&mut self, entry: &[u8]) -> Result<(), ChildTreeOutputError> {
+        match self {
+            Self::Local(consume) => consume(entry),
+            Self::Distribution(stream) => {
+                stream
+                    .write_u64(entry.len() as u64)
+                    .await
+                    .map_err(ChildTreeOutputError::Io)?;
+                stream
+                    .write_all(entry)
+                    .await
+                    .map_err(ChildTreeOutputError::Io)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+// Listings accept a last entry without a separator. Record consumers require the terminator.
 async fn read_entries(
     stream: impl AsyncRead + Unpin,
     separator: u8,
     bound: usize,
     on_entry: &mut EntryTarget<'_>,
-) -> Result<(), GitError> {
+) -> Result<(), ChildTreeOutputError> {
     let mut reader = BufReader::new(stream);
     let mut entry = Vec::new();
     loop {
-        entry.clear();
-        let read = (&mut reader)
-            .take(past_bound(bound))
-            .read_until(separator, &mut entry)
-            .await
-            .map_err(GitError::Read)?;
-        if read == 0 {
+        let mut bytes = reader.fill_buf().await.map_err(ChildTreeOutputError::Io)?;
+        if bytes.is_empty() {
+            if !entry.is_empty() {
+                on_entry.deliver(&entry).await?;
+            }
             return Ok(());
         }
-        if entry.last() == Some(&separator) {
-            entry.pop();
-        } else if entry.len() > bound {
-            return Err(GitError::OutputTooLarge { bound });
+        let length = bytes.len();
+        while take_entry(&mut bytes, &mut entry, separator, bound)? {
+            on_entry.deliver(&entry).await?;
+            entry.clear();
         }
-        match on_entry {
-            EntryTarget::Local(consume) => consume(&entry),
-            EntryTarget::Distribution(stream) => {
-                stream
-                    .write_u64(entry.len() as u64)
-                    .await
-                    .map_err(GitError::Read)?;
-                stream.write_all(&entry).await.map_err(GitError::Read)?;
-            }
-        }
+        reader.consume(length);
     }
+}
+
+// Only the unfinished entry survives between chunks, including the final drain at exit.
+fn take_entry(
+    bytes: &mut &[u8],
+    entry: &mut Vec<u8>,
+    separator: u8,
+    bound: usize,
+) -> Result<bool, ChildTreeOutputError> {
+    let end = memchr::memchr(separator, bytes);
+    let length = end.unwrap_or(bytes.len());
+    if length > bound - entry.len() {
+        return Err(ChildTreeOutputError::TooLarge { bound });
+    }
+    entry.extend_from_slice(&bytes[..length]);
+    *bytes = &bytes[length + usize::from(end.is_some())..];
+    Ok(end.is_some())
 }
 
 // `stream` read to its end as UTF-8, any other byte replaced. Fails with `OutputTooLarge` past
@@ -196,9 +270,4 @@ async fn read_stderr(mut stream: impl AsyncRead + Unpin, bound: usize) -> Result
     let mut bytes = Vec::new();
     read_bounded_to_end(Some(&mut stream), &mut bytes, bound).await?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-// How many bytes a read takes to tell a stream that passed `bound` from one that did not.
-fn past_bound(bound: usize) -> u64 {
-    u64::try_from(bound).map_or(u64::MAX, |bound| bound.saturating_add(1))
 }

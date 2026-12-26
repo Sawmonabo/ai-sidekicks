@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use futures::TryFutureExt as _;
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::artifacts::ingest::ARTIFACT_CHUNK_MAX_BYTES;
 use sidekicks_contracts::git::local::DiffFileUnreadableReason;
@@ -28,12 +29,12 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    DiffError, FilePatch, NAME_STATUS_OPTIONS, OPTIONS, SUMMARY_OPTIONS, files, pinned_read,
-    summary,
+    DiffError, FilePatch, NAME_STATUS_OPTIONS, OPTIONS, SUMMARY_OPTIONS, Summary, files,
+    pinned_read,
 };
 use crate::git::index_objects::{open_index_file, read_stage_entry};
 use crate::git::process::{
-    GIT_COMMAND_TIMEOUT, GIT_OUTPUT_MAX_BYTES, GitCall, GitError, GitOutput, GitRunner,
+    GIT_COMMAND_TIMEOUT, GIT_OUTPUT_MAX_BYTES, GitCall, GitError, GitOutput, GitRead, GitRunner,
     background_read, strip_line_end,
 };
 use crate::git::turn_snapshot::capture_folder::plain_capture_folder;
@@ -82,10 +83,11 @@ pub(crate) struct Query {
     summary_paths: Option<bool>,
 }
 
-struct Comparison {
+struct Comparison<T> {
     head: Option<GitObjectId>,
     base_commit_id: GitObjectId,
     output: Vec<u8>,
+    state: T,
     unreadable: Vec<FilePatch>,
 }
 
@@ -233,7 +235,10 @@ async fn local_read_changes(
             .await?
             .unwrap_or_else(|| "HEAD".to_owned())
     };
-    let comparison = compare(git, place, root, checkout, plain, OPTIONS).await?;
+    let comparison = compare(git, place, root, checkout, plain, OPTIONS, || {
+        ((), GitRead::Buffered)
+    })
+    .await?;
     let mut changes = files(&comparison.output)?;
     if !comparison.unreadable.is_empty() {
         changes.extend(comparison.unreadable);
@@ -255,8 +260,17 @@ async fn local_summary(
     include_paths: bool,
 ) -> Result<GitDiffSummaryResponse, DiffError> {
     let checkout = selected_checkout(root).await?;
-    let comparison = compare(git, place, root, checkout, plain, SUMMARY_OPTIONS).await?;
-    summary(&comparison.output, comparison.unreadable, include_paths)
+    let comparison = compare(git, place, root, checkout, plain, SUMMARY_OPTIONS, || {
+        (
+            Ok(Summary::new(include_paths)),
+            GitRead::Records {
+                bound_total: include_paths,
+                consume: Summary::consume,
+            },
+        )
+    })
+    .await?;
+    comparison.state?.finish(comparison.unreadable)
 }
 
 fn require_active(stop: &CancellationToken) -> io::Result<()> {
@@ -321,24 +335,37 @@ impl Drop for Scratch {
     }
 }
 
-async fn run_comparison(
+async fn run_comparison<T: Send + 'static>(
     git: &GitRunner,
     place: Option<&Place>,
     scratch: Option<&Arc<Scratch>>,
-    call: GitCall,
-) -> Result<GitOutput, GitError> {
-    let Some(scratch) = scratch else {
-        return git.run(place, call).await;
-    };
-    let selected = Arc::clone(scratch);
-    git.run_private_read(
-        call.with_environment("GIT_INDEX_FILE", scratch.path.join("index")),
-        Arc::clone(scratch),
+    mut call: GitCall,
+    (state, read): (T, GitRead<T>),
+) -> Result<(GitOutput, T), GitError> {
+    if let Some(folder) = scratch {
+        call = call.with_environment("GIT_INDEX_FILE", folder.path.join("index"));
+    } else if matches!(read, GitRead::Buffered) {
+        return Ok((git.run(place, call).await?, state));
+    }
+    // WSL enters here in the guest. Both kinds of index use the same local record reader.
+    let selected = scratch.cloned();
+    git.run_checked_read(
+        call,
+        scratch.cloned(),
         async move {
+            let Some(selected) = selected else {
+                return Ok(());
+            };
             let path = selected.path.clone();
             read_within_ceiling(&path, move |_| selected.verify()).await
         },
-        |pending| pending.retained.store(true, Ordering::Release),
+        |pending| {
+            if let Some(folder) = pending {
+                folder.retained.store(true, Ordering::Release);
+            }
+        },
+        state,
+        read,
     )
     .await
 }
@@ -415,14 +442,15 @@ fn changed_index() -> io::Error {
     io::Error::other("Git's index changed during the comparison")
 }
 
-async fn compare(
+async fn compare<T: Send + 'static>(
     git: &GitRunner,
     place: Option<&Place>,
     root: &Path,
     checkout: HeldFolder,
     plain: Option<&Path>,
     options: &[&str],
-) -> Result<Comparison, DiffError> {
+    reader: impl Fn() -> (T, GitRead<T>),
+) -> Result<Comparison<T>, DiffError> {
     // A tracked-only comparison never writes an index, so it needs no scratch copy.
     let mut excludes = Vec::new();
     let (live, untracked) = if plain.is_none() {
@@ -450,7 +478,10 @@ async fn compare(
         }
         Some(folder)
     };
-    let run = |call| run_comparison(git, place, scratch.as_ref(), call);
+    let run = |call| {
+        run_comparison(git, place, scratch.as_ref(), call, ((), GitRead::Buffered))
+            .map_ok(|(output, ())| output)
+    };
     let configured = |mut call: GitCall| {
         if let Some(folder) = plain {
             call = call
@@ -513,7 +544,17 @@ async fn compare(
         arguments.extend(skip.iter().map(String::as_str));
         command(&arguments)
     };
-    let output = match run(comparison(options, &excludes)).await {
+    // A failed attempt may have already printed records. Retry with fresh state.
+    let attempt = |skip: &[String]| {
+        run_comparison(
+            git,
+            place,
+            scratch.as_ref(),
+            comparison(options, skip),
+            reader(),
+        )
+    };
+    let (output, state) = match attempt(&excludes).await {
         Ok(output) => output,
         Err(error) if error.exit_code().is_some() => {
             let names = run(comparison(NAME_STATUS_OPTIONS, &excludes)).await?;
@@ -528,7 +569,7 @@ async fn compare(
             if held == excludes.len() {
                 return Err(error.into());
             }
-            run(comparison(options, &excludes)).await?
+            attempt(&excludes).await?
         }
         Err(error) => return Err(error.into()),
     };
@@ -540,6 +581,7 @@ async fn compare(
         head,
         base_commit_id: GitObjectId::new(revision).ok_or(DiffError::Incomplete)?,
         output: output.stdout,
+        state,
         unreadable,
     })
 }

@@ -10,7 +10,7 @@ use sidekicks_platforms::{
     FileFacts, PathRules, ProgramStart, Spawner, check_private_run_folder, file_facts,
     isolated_service_environment, wsl,
 };
-use sidekicks_std::child_run::{ChildCheck, ChildCommand, run_child_to_reap};
+use sidekicks_std::child_run::{ChildCheck, ChildCommand, ChildRead, run_child_to_reap};
 
 use super::{CommandScope, VERSION_OUTPUT_BOUND, VERSION_READ_DEADLINE};
 use crate::account::read_folder::{ReadFolder, ReadFolderPurpose, ReadFolderSite};
@@ -258,7 +258,7 @@ impl VersionRead {
                 check_private_run_folder(selected.path()).map_err(io::Error::other)
             })),
             VERSION_READ_DEADLINE,
-            VERSION_OUTPUT_BOUND,
+            ChildRead::Buffered(VERSION_OUTPUT_BOUND),
             folder,
             ReadFolder::leave_unremoved,
         )
