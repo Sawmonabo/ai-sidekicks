@@ -439,6 +439,13 @@ impl UsageDeltaAccountant {
 }
 
 impl UsageAxisCounts {
+    /// Whether the provider reported any positive usage, even on a failed turn.
+    pub fn has_usage(&self) -> bool {
+        UsageTokenAxis::VARIANTS
+            .iter()
+            .any(|&axis| self.get(axis).is_some_and(|value| value > 0))
+    }
+
     /// The count on `axis`, if carried.
     pub(crate) const fn get(&self, axis: UsageTokenAxis) -> Option<u64> {
         match axis {
@@ -504,19 +511,9 @@ impl MeteredUsageDelta {
     /// Whether every count the row would carry is zero or absent: the axes, the longer-lifetime
     /// cache write and the searches, since a change of either of the last two alone is still spend.
     pub fn is_unchanged(&self) -> bool {
-        let axes = &self.axis_deltas;
-        [
-            axes.input,
-            axes.cached_input,
-            axes.cache_write_input,
-            axes.output,
-            axes.reasoning_output,
-            axes.total,
-            self.request.cache_write_extended_tokens,
-            self.request.web_search_requests,
-        ]
-        .into_iter()
-        .all(|count| count.unwrap_or(0) == 0)
+        !self.axis_deltas.has_usage()
+            && self.request.cache_write_extended_tokens.unwrap_or(0) == 0
+            && self.request.web_search_requests.unwrap_or(0) == 0
     }
 
     /// The delta's counts as a usage row carries them, each absent where the reading carried none;
@@ -560,6 +557,28 @@ pub fn meter_from_zero(
             request,
         })
         .expect("the thread was just established")
+}
+
+/// Keep a confirmed window-start request even when one of its counts cannot be stored.
+/// Leave only those counts absent and report the malformed reading.
+pub fn compose_window_turn_spend(
+    provider: ProviderId,
+    model_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+    speed: Option<BoundedText<1, EVENT_FIELD_MAX_LEN>>,
+    counts: UsageAxisCounts,
+) -> WindowTurnSpend {
+    let mut bounded = UsageAxisCounts::default();
+    for &axis in UsageTokenAxis::VARIANTS {
+        if let Some(count) = counts.get(axis) {
+            if SafeInt::<0>::new(count).is_some() {
+                bounded.set(axis, count);
+            } else {
+                tracing::warn!(?axis, "a window-start count exceeded the wire's range");
+            }
+        }
+    }
+    compose_one_turn_spend(provider, model_id, speed, bounded)
+        .expect("the window-start counts fit the wire")
 }
 
 /// What one request of a process that ran one turn and nothing else spent on `provider`: its

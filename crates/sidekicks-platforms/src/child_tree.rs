@@ -53,7 +53,7 @@ pub struct ChildTreeOutput {
 /// Why a child's output could not be read to its exit.
 #[derive(Debug, thiserror::Error)]
 pub enum ChildTreeOutputError {
-    /// One stream went past the bound the caller set; nothing read is kept.
+    /// One stream went past the bound the caller set.
     #[error("the child's output went past {bound} bytes")]
     TooLarge {
         /// The bound, in bytes, one stream may reach.
@@ -110,13 +110,30 @@ impl ChildTree {
         input: Option<Vec<u8>>,
         bound: usize,
     ) -> Result<ChildTreeOutput, ChildTreeOutputError> {
-        let (stdout, stderr) = self.read_output_until_exit(input, bound).await?;
-        let status = self.wait().await.map_err(ChildTreeOutputError::Io)?;
+        let mut stdout = Vec::new();
+        let (status, stderr) = self.wait_with_stdout(input, bound, &mut stdout).await?;
         Ok(ChildTreeOutput {
             status,
             stdout,
             stderr,
         })
+    }
+
+    /// As [`Self::wait_with_output`], keeping the standard output already read in
+    /// `stdout` even on cancellation or failure. A final line may be incomplete.
+    /// Returns the child's status and bounded standard error.
+    pub async fn wait_with_stdout(
+        &mut self,
+        input: Option<Vec<u8>>,
+        bound: usize,
+        stdout: &mut Vec<u8>,
+    ) -> Result<(ExitStatus, Vec<u8>), ChildTreeOutputError> {
+        stdout.clear();
+        let read = self.read_output_into(input, bound, stdout).await;
+        stdout.truncate(bound);
+        let stderr = read?;
+        let status = self.wait().await.map_err(ChildTreeOutputError::Io)?;
+        Ok((status, stderr))
     }
 
     /// Exchanges the child's input and bounded output and waits for its exit without reaping it.
@@ -126,11 +143,21 @@ impl ChildTree {
         input: Option<Vec<u8>>,
         bound: usize,
     ) -> Result<(Vec<u8>, Vec<u8>), ChildTreeOutputError> {
+        let mut stdout = Vec::new();
+        let stderr = self.read_output_into(input, bound, &mut stdout).await?;
+        Ok((stdout, stderr))
+    }
+
+    async fn read_output_into(
+        &mut self,
+        input: Option<Vec<u8>>,
+        bound: usize,
+        stdout_bytes: &mut Vec<u8>,
+    ) -> Result<Vec<u8>, ChildTreeOutputError> {
         let process = self.process();
         let stdin = process.stdin().take();
         let mut stdout = process.stdout().take();
         let mut stderr = process.stderr().take();
-        let mut stdout_bytes = Vec::new();
         let mut stderr_bytes = Vec::new();
         let is_output_read_to_end = {
             let output = async {
@@ -141,7 +168,7 @@ impl ChildTree {
                             .await
                             .map_err(ChildTreeOutputError::Io)
                     },
-                    read_bounded_to_end(stdout.as_mut(), &mut stdout_bytes, bound),
+                    read_bounded_to_end(stdout.as_mut(), stdout_bytes, bound),
                     read_bounded_to_end(stderr.as_mut(), &mut stderr_bytes, bound),
                 )
             };
@@ -163,10 +190,10 @@ impl ChildTree {
         // What the child wrote before its exit is in the pipes now; read it without waiting for
         // an end of file a process it left behind can hold off.
         if !is_output_read_to_end {
-            read_left_at_exit(stdout.as_mut(), &mut stdout_bytes, bound).await?;
+            read_left_at_exit(stdout.as_mut(), stdout_bytes, bound).await?;
             read_left_at_exit(stderr.as_mut(), &mut stderr_bytes, bound).await?;
         }
-        Ok((stdout_bytes, stderr_bytes))
+        Ok(stderr_bytes)
     }
 
     /// Takes the child's standard output, if the command piped it and it was not taken before, so

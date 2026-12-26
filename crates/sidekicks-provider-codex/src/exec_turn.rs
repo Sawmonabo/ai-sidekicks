@@ -73,10 +73,10 @@ struct ExecUsage {
 /// The turn's end in what `codex exec --json` printed: `turn.completed` on the thread the
 /// `thread.started` before it named, or `turn.failed`; `None` where it printed no end, a
 /// `turn.completed` before any thread's start among them. A line that is no event is passed over.
-pub(crate) fn read_exec_turn(printed: &str) -> Option<ExecTurnEnd> {
+pub(crate) fn read_exec_turn(printed: impl AsRef<[u8]>) -> Option<ExecTurnEnd> {
     let mut thread_id = None;
-    for line in printed.lines() {
-        let Ok(event) = serde_json::from_str::<ExecEvent>(line) else {
+    for line in printed.as_ref().split(|byte| *byte == b'\n') {
+        let Ok(event) = serde_json::from_slice::<ExecEvent>(line) else {
             continue;
         };
         match event.event_type.as_str() {
