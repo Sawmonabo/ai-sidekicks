@@ -61,7 +61,7 @@ use tokio_util::sync::CancellationToken;
 use crate::agent_switch::RunTarget;
 use crate::provider_session::account_starts::{SessionAccountStarts, StartAccountHold};
 use crate::provider_session::errors::ProviderSessionError;
-use crate::provider_session::held_run_continue::{HandedContinue, OrphanedAnswerSource};
+use crate::provider_session::held_run_continue::{ContinueHands, OrphanedAnswerSource};
 use crate::provider_session::resume::Relaunch;
 use crate::provider_session::resumed_runs::ResumedRunsIngress;
 
@@ -200,7 +200,8 @@ struct StoredConversation {
 pub struct ProviderSessions {
     deps: ProviderSessionsDeps,
     opened: Mutex<HashMap<SessionId, OpenedSession>>,
-    handed_continues: Mutex<HashMap<SessionId, HandedContinue>>,
+    /// The answers handed to a driver and the writes the queue drains on stop.
+    pub(crate) continues: ContinueHands,
     // The driver of each session's unrecorded fork whose close failed, which runs until a close
     // of it succeeds.
     unclosed_forks: Mutex<HashMap<SessionId, Arc<dyn ProviderDriver>>>,
@@ -214,7 +215,7 @@ impl ProviderSessions {
         Self {
             deps,
             opened: Mutex::new(HashMap::new()),
-            handed_continues: Mutex::new(HashMap::new()),
+            continues: ContinueHands::default(),
             unclosed_forks: Mutex::new(HashMap::new()),
             account_starts: PortRegistration::new("session account starts"),
         }
@@ -384,7 +385,7 @@ impl ProviderSessions {
     /// posture service kept for it, and has the idle sleep forget it too.
     pub(crate) fn forget(&self, session_id: SessionId) {
         self.lock_opened().remove(&session_id);
-        lock(&self.handed_continues).remove(&session_id);
+        self.continues.forget(session_id);
         lock(&self.unclosed_forks).remove(&session_id);
         self.deps.execution_postures.forget_session(&session_id);
         self.deps.process_follower.forget_closed(session_id);

@@ -19,6 +19,15 @@ struct ClaudeResultTextBlock {
 lenient_object!(ClaudeResultTextBlock);
 
 impl ClaudeMessageFrame {
+    /// Only a new lead metadata message can acknowledge an interrupted turn.
+    pub(crate) fn is_resume_prompt(&self, prompt: &str) -> bool {
+        self.is_meta()
+            && self.is_replay != Some(true)
+            && self.parent_tool_use_id.is_none()
+            && self.is_sidechain != Some(true)
+            && self.prompt_text() == prompt
+    }
+
     /// The message's text: its whole content where Claude Code wrote it as one string, else its
     /// first non-empty text block.
     pub(crate) fn text(&self) -> Option<&str> {

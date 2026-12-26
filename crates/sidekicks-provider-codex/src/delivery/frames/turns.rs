@@ -228,28 +228,33 @@ impl CodexFrameDelivery {
             }
             Some(turn_run) => {
                 let answer_steer = record.answer_steer_by_turn_id.remove(&turn_id);
-                let is_answer_steer_unechoed = answer_steer.is_some_and(|message_id| {
-                    record
+                if let Some(answer) = &answer_steer
+                    && (answer.submitted() || answer.confirmed())
+                    && record
                         .unechoed_steers_by_turn_id
                         .get(&turn_id)
-                        .is_some_and(|unechoed| unechoed.holds(message_id))
-                });
+                        .is_some_and(|unechoed| unechoed.holds(answer.message_id))
+                {
+                    // A pause or interruption can also discard a submitted answer.
+                    record.held_continuation_turn_ids.remove(&turn_id);
+                    if !answer.confirmed() {
+                        dispatch
+                            .continues_given_back
+                            .push((turn_run.run_id, answer.hand.clone()));
+                    }
+                }
                 if turn_run.ending == CodexTurnEnding::Live
-                    && !is_answer_steer_unechoed
                     && record.held_continuation_turn_ids.remove(&turn_id)
                 {
                     // Ended before the answers' steer was sent: they go in a turn of their own.
-                    if answer_steer.is_some() {
-                        record.answer_turn_owed_run_ids.insert(turn_run.run_id);
+                    if let Some(answer) = answer_steer {
+                        record
+                            .answer_turn_owed_run_ids
+                            .insert(turn_run.run_id, answer.hand.clone());
                     }
                     self.end_held_continuation(record, &turn_id, &turn_run)
                         .await;
                 } else if turn_run.ending == CodexTurnEnding::Live {
-                    // Codex was handed the answers' steer and ended the turn without taking it.
-                    if is_answer_steer_unechoed {
-                        record.held_continuation_turn_ids.remove(&turn_id);
-                        dispatch.continues_given_back.push(turn_run.run_id);
-                    }
                     self.deliver_terminal(record, gate, &frame, &turn_id, &turn_run, dispatch)
                         .await;
                 } else if turn_run.ending == CodexTurnEnding::Interrupted {
@@ -544,7 +549,13 @@ impl CodexFrameDelivery {
                 );
             }
         }
-        self.dependencies.run_routes.forget_run(turn_run.run_id);
+        // A fallback may already own the route when this buffered end lands.
+        if record
+            .newest_active_turn_for_run(turn_run.run_id)
+            .is_none_or(|turn| turn == turn_id)
+        {
+            self.dependencies.run_routes.forget_run(turn_run.run_id);
+        }
     }
 
     async fn deliver_terminal(

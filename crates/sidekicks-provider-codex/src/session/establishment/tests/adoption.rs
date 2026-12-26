@@ -455,7 +455,17 @@ pub(super) async fn adopt_continuing(
                         Some(refusal) if refusal.get("error").is_some() => {
                             send_refusal(script, &sent, refusal);
                         }
-                        Some(answer) => script.answer(&sent, answer),
+                        Some(answer) => {
+                            let mut reply = answer.clone();
+                            if let Some(client) = sent["params"]["clientUserMessageId"].as_str()
+                                && reply["turn"]["id"].is_string()
+                            {
+                                reply["turn"]["items"] = json!([{
+                                    "type": "userMessage", "id": "answer", "clientId": client,
+                                }]);
+                            }
+                            script.answer(&sent, &reply);
+                        }
                         // Left unanswered, so the start's deadline passes.
                         None => {}
                     }

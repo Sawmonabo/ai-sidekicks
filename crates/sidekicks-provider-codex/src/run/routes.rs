@@ -259,6 +259,27 @@ impl CodexRunRoutes {
         self.hook_ready.notify_waiters();
     }
 
+    /// Reopen a held lead's delivery only if no other owner replaced it.
+    pub(crate) fn resume_run(&self, run_id: RunId, expected: &CodexRunBinding) -> bool {
+        let mut routes = self.lock();
+        if routes
+            .sessions
+            .get(&run_id)
+            .is_some_and(|id| *id != expected.session_id)
+            || routes
+                .bindings
+                .get(&run_id)
+                .is_some_and(|binding| binding != expected)
+        {
+            return false;
+        }
+        routes.sessions.insert(run_id, expected.session_id);
+        routes.bindings.insert(run_id, expected.clone());
+        drop(routes);
+        self.hook_ready.notify_waiters();
+        true
+    }
+
     /// The binding a run's deliveries go on, or `None` once the run ended.
     pub(crate) fn binding_for(&self, run_id: RunId) -> Option<CodexRunBinding> {
         self.lock().bindings.get(&run_id).cloned()
@@ -288,8 +309,16 @@ impl CodexRunRoutes {
 
     /// Forgets a run that ended, so nothing more is delivered for it.
     pub(crate) fn forget_run(&self, run_id: RunId) {
-        self.background_tasks.end_run(run_id);
+        self.forget_delivery(run_id, None);
+    }
+
+    /// A delayed failure may settle only its own still-current delivery.
+    pub(crate) fn forget_delivery(&self, run_id: RunId, expected: Option<&CodexRunBinding>) {
         let mut routes = self.lock();
+        if expected.is_some_and(|binding| routes.bindings.get(&run_id) != Some(binding)) {
+            return;
+        }
+        self.background_tasks.end_run(run_id);
         routes.bindings.remove(&run_id);
         routes.output_speeds_for_turn.remove(&run_id);
         routes.output_schemas.remove(&run_id);

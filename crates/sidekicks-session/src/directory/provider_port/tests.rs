@@ -164,6 +164,7 @@ async fn a_relaunch_that_records_nothing_forgets_its_opened_cursor(#[case] is_an
         resumed_on(leg_id.clone(), "conversation-1")
     } else {
         DriverResumeResult::Failed {
+            carried_continue: None,
             recovery_condition: RecoveryCondition::RecoveryNeeded,
             failure: "the test's resume fails".to_owned(),
             provider_failure_detail: None,
@@ -435,6 +436,8 @@ async fn port_over_a_leg(
 // A relaunch's `Resumed` on `binding_id`, running conversation `resume_handle`, naming no runs.
 fn resumed_on(binding_id: RuntimeBindingId, resume_handle: &str) -> DriverResumeResult {
     DriverResumeResult::Resumed {
+        runs_settled: false,
+        carried_continue: None,
         live_route: Default::default(),
         binding_id,
         resume_handle: NonEmptyText::new(resume_handle.to_owned()).expect("a resume handle"),

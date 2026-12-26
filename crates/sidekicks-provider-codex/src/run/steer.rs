@@ -29,6 +29,8 @@ use crate::delivery::frames::{CodexPromptHookRun, CodexTurnEnding};
 use crate::input_limit::message_too_large_refusal;
 use crate::intervention::CodexSteerAcknowledgment;
 use crate::session::errors::CodexError;
+use crate::session::establishment::answer_steer::CodexAnswerTarget;
+use crate::session::establishment::continuation::receipt;
 use crate::session::inbound::{CodexSessionCall, CodexSessionInbound, CodexSessionInboundSender};
 use crate::session::state::{CodexSessionRecord, CodexSteerContent};
 use crate::thread::view::read_steered_turn_id;
@@ -54,18 +56,21 @@ const CODEX_STEER_TURN_GONE_MESSAGES: [&str; 4] = [
 
 /// One steer registered on its record and waiting to be written, off the session's task.
 pub(crate) struct CodexSteerSend {
+    /// Recheck the held answer's original payer after the preceding send.
+    pub(crate) held: Option<Arc<CodexAnswerTarget>>,
     connection: Arc<CodexAppServerConnection>,
     /// The run whose turn it goes into, which a refusal for its turn names.
     run_id: RunId,
     thread_id: String,
-    turn_id: String,
+    /// Registered turn to withdraw if the sender leaves before taking the reply.
+    pub(crate) turn_id: String,
     targeted_turn_id: String,
     message_id: QueueItemId,
     /// The conversation's steer before this one, which this one waits for.
     previous: Option<Shared<BoxFuture<'static, ()>>>,
     /// Dropped once this steer is answered, which lets the next one go.
     answered: oneshot::Sender<()>,
-    /// A delivery note waits for the prompt hook to let it through.
+    /// A delivery note waits for the exact prompt's echo.
     note_echo: Option<oneshot::Receiver<()>>,
 }
 
@@ -167,6 +172,7 @@ pub(crate) fn register_codex_steer_on_turn(
     .boxed();
     record.last_steer_send = Some(settled.shared());
     Ok(CodexSteerSend {
+        held: None,
         connection,
         run_id,
         thread_id,
@@ -201,6 +207,7 @@ pub(crate) async fn steer_codex_run(
         .push(CodexSessionInbound::Call(CodexSessionCall::RegisterSteer {
             run_id,
             expected_turn_id,
+            held: None,
             message_id,
             content,
             reply,
@@ -240,7 +247,7 @@ pub(crate) async fn send_registered_codex_steer(
     let (run_id, turn_id, message_id) = (send.run_id, send.turn_id.clone(), send.message_id);
     // A steer whose input failed is dropped unsent, which lets the next one go.
     let (error, is_untaken) = match input.await {
-        Ok(input) => match send_codex_steer(send, input).await {
+        Ok(input) => match send_codex_steer(inbound, send, input).await {
             Ok(acknowledged) => return Ok(acknowledged),
             // One whose answer never came may have been taken, its prompt hook run, so it keeps
             // its place among the turn's steers.
@@ -296,7 +303,9 @@ pub(crate) fn take_echoed_codex_steer(
         .get_mut(turn_id)?
         .take_echoed(echoed)?;
     match content {
-        CodexSteerContent::Message | CodexSteerContent::DeclineFollowUp => {
+        CodexSteerContent::Message
+        | CodexSteerContent::HeldAnswer
+        | CodexSteerContent::DeclineFollowUp => {
             record.held_continuation_turn_ids.remove(turn_id);
         }
         CodexSteerContent::HelperMoveNote | CodexSteerContent::DeliveryNote => {}
@@ -358,6 +367,7 @@ pub(crate) fn take_blocked_codex_steers(
             CodexSteerContent::Message => {
                 refused.push((steer.message_id, read_provider_words(words)));
             }
+            CodexSteerContent::HeldAnswer => {}
             CodexSteerContent::DeclineFollowUp
             | CodexSteerContent::HelperMoveNote
             | CodexSteerContent::DeliveryNote => {
@@ -387,32 +397,68 @@ pub(crate) fn take_blocked_codex_steers(
 
 // Writes a registered steer with `input` once the steer before it was answered.
 async fn send_codex_steer(
+    inbound: &CodexSessionInboundSender,
     send: CodexSteerSend,
     input: Vec<UserInput>,
 ) -> Result<CodexSteerAcknowledgment, CodexError> {
     if let Some(previous) = send.previous {
         previous.await;
     }
-    let reply = send
-        .connection
-        .request(
-            TURN_STEER_METHOD,
-            &TurnSteerParams {
-                thread_id: send.thread_id,
-                input,
-                expected_turn_id: send.targeted_turn_id.clone(),
-                // The message's own id, never re-minted, so its echo names it.
-                client_user_message_id: Some(send.message_id.to_string()),
-                additional_context: None,
-                responsesapi_client_metadata: None,
-                responsesapi_client_metadata_patch: None,
-            },
-        )
-        .await;
+    let params = TurnSteerParams {
+        thread_id: send.thread_id.clone(),
+        input,
+        expected_turn_id: send.targeted_turn_id.clone(),
+        client_user_message_id: Some(send.message_id.to_string()),
+        additional_context: None,
+        responsesapi_client_metadata: None,
+        responsesapi_client_metadata_patch: None,
+    };
+    if let Some(held) = &send.held {
+        let _payer = held.hold(&send.connection)?;
+        let pending = inbound.answer_echo.expect(
+            &send.thread_id,
+            Some((&send.targeted_turn_id, &held.answer)),
+            send.message_id,
+            send.run_id,
+            &held.answer.hand,
+        );
+        let reply = send
+            .connection
+            .request_held_input(
+                TURN_STEER_METHOD,
+                &params,
+                pending.remaining(),
+                &held.cancel.clone().unwrap_or_default(),
+                send.run_id,
+                held.dispatch.as_ref(),
+            )
+            .await;
+        if let Err(error) = reply
+            && !matches!(error, CodexError::Unanswered { .. })
+        {
+            return Err(error);
+        }
+        // A hook can still refuse a steer after the RPC named the right turn.
+        let turn = pending
+            .confirm(
+                &send.connection,
+                &send.thread_id,
+                Some(&send.targeted_turn_id),
+            )
+            .await
+            .ok_or_else(|| receipt::unconfirmed(TURN_STEER_METHOD))?;
+        return Ok(CodexSteerAcknowledgment {
+            targeted_turn_id: send.targeted_turn_id,
+            acknowledged_turn_id: Some(turn),
+        });
+    }
+    let reply = send.connection.request(TURN_STEER_METHOD, &params).await;
+    let acknowledged = reply.as_deref().ok().and_then(read_steered_turn_id);
     drop(send.answered);
+    drop(reply?);
     Ok(CodexSteerAcknowledgment {
         targeted_turn_id: send.targeted_turn_id,
-        acknowledged_turn_id: read_steered_turn_id(&reply?),
+        acknowledged_turn_id: acknowledged,
     })
 }
 

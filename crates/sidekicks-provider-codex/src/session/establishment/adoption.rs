@@ -392,7 +392,7 @@ impl CodexSessionEstablishment {
             &params.live_runs,
             &resumed.listed_turns,
             &binding,
-            &continued,
+            &continued.runs,
             &result,
         );
         let mut restored = Vec::new();

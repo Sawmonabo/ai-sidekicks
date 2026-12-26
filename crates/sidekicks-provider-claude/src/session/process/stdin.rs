@@ -17,7 +17,9 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::session::transport::user_message::{ClaudeWriteAttempt, ClaudeWriteDelivery};
+use crate::session::transport::user_message::{
+    ClaudeContinueWrite, ClaudeWriteAttempt, ClaudeWriteDelivery,
+};
 
 // A line's place: waiting in the queue, being written, or given up by its caller before the
 // writer took it, which the writer then skips.
@@ -27,6 +29,8 @@ const ABANDONED: u8 = 2;
 
 /// A request may be withdrawn while queued or while the pipe is full.
 pub(super) enum LineGuard {
+    /// Held answers retain their original hand beyond caller cancellation.
+    Continue(ClaudeContinueWrite, tokio::time::Instant),
     /// The provider withdrew its control request. Even a partial reply must stop.
     Inbound(CancellationToken),
     /// A private model check needs the original actor until its prompt is sent.
@@ -36,6 +40,10 @@ pub(super) enum LineGuard {
 impl LineGuard {
     fn refusal(&self) -> Option<io::Error> {
         match self {
+            Self::Continue(hand, _) if !hand.is_current() => Some(input_closed()),
+            Self::Continue(_, deadline) => {
+                (tokio::time::Instant::now() >= *deadline).then(|| io::ErrorKind::TimedOut.into())
+            }
             Self::Inbound(token) => token.is_cancelled().then(input_closed),
             Self::Hook(dispatch) => dispatch.check().err().map(io::Error::other),
         }
@@ -56,6 +64,19 @@ struct PendingLine {
     done: Option<oneshot::Sender<ClaudeWriteAttempt>>,
 }
 
+impl Drop for PendingLine {
+    fn drop(&mut self) {
+        // A terminated writer must release the frame barrier even if its
+        // caller also left. Once writing began only an exact echo can settle.
+        if self.done.is_some()
+            && let Some(LineGuard::Continue(hand, _)) = &self.guard
+            && let Some(state) = &self.state
+        {
+            hand.finish(Err(delivery_of(state)));
+        }
+    }
+}
+
 /// The ordered input queue of one Claude Code process; cloned handles share the queue.
 #[derive(Clone)]
 pub(crate) struct ClaudeInputWriter {
@@ -64,7 +85,10 @@ pub(crate) struct ClaudeInputWriter {
 }
 
 // Takes a caller's line back when its future is dropped while the line still waits.
-struct TakeBackOnDrop(Arc<AtomicU8>);
+struct TakeBackOnDrop {
+    state: Arc<AtomicU8>,
+    continuation: Option<ClaudeContinueWrite>,
+}
 
 impl ClaudeInputWriter {
     /// Starts the one task that writes `input`, which it closes once the queue is closed or a
@@ -103,7 +127,13 @@ impl ClaudeInputWriter {
         guard: Option<LineGuard>,
     ) -> ClaudeWriteAttempt {
         let state = Arc::new(AtomicU8::new(QUEUED));
-        let _taken_back_on_drop = TakeBackOnDrop(Arc::clone(&state));
+        let _taken_back_on_drop = TakeBackOnDrop {
+            state: Arc::clone(&state),
+            continuation: match &guard {
+                Some(LineGuard::Continue(hand, _)) => Some(hand.clone()),
+                _ => None,
+            },
+        };
         let (done, answered) = oneshot::channel();
         let line = PendingLine {
             bytes,
@@ -141,7 +171,14 @@ impl ClaudeInputWriter {
 
 impl Drop for TakeBackOnDrop {
     fn drop(&mut self) {
-        take_back(&self.0);
+        let unsent = take_back(&self.state) || self.state.load(Ordering::Acquire) == ABANDONED;
+        if let Some(hand) = &self.continuation {
+            if unsent {
+                hand.finish(Err(ClaudeWriteDelivery::Unsent));
+            } else {
+                hand.withdraw();
+            }
+        }
     }
 }
 
@@ -178,7 +215,7 @@ async fn write_lines<Input>(
                 None => break,
             },
         };
-        let guard = line.guard.take();
+        let guard = &line.guard;
         if let Some(cause) = guard.as_ref().and_then(LineGuard::refusal) {
             answer(&mut line, failed(ClaudeWriteDelivery::Unsent, cause));
             continue;
@@ -190,15 +227,22 @@ async fn write_lines<Input>(
         {
             continue;
         }
+        if let Some(LineGuard::Continue(hand, _)) = guard {
+            hand.queued();
+        }
         // A withdrawn write can still be waiting for room for its first byte. Only
         // a partial answer requires ending input to protect the following request.
         let mut accepted = 0;
         let lost = async {
-            match &guard {
+            match guard {
                 Some(LineGuard::Inbound(token)) => token.cancelled().await,
                 Some(LineGuard::Hook(dispatch)) => tokio::select! {
                     () = dispatch.cancel.cancelled() => {},
                     () = tokio::time::sleep_until(dispatch.deadline) => {},
+                },
+                Some(LineGuard::Continue(hand, deadline)) => tokio::select! {
+                    () = hand.withdrawn() => {},
+                    () = tokio::time::sleep_until(*deadline) => {},
                 },
                 None => std::future::pending().await,
             }
@@ -206,7 +250,12 @@ async fn write_lines<Input>(
         let written = tokio::select! {
             biased;
             () = closed.cancelled() => {
-                answer(&mut line, failed(ClaudeWriteDelivery::Indeterminate, input_closed()));
+                let delivery = if matches!(guard, Some(LineGuard::Continue(..))) {
+                    delivery_after(accepted)
+                } else {
+                    ClaudeWriteDelivery::Indeterminate
+                };
+                answer(&mut line, failed(delivery, input_closed()));
                 break;
             },
             () = lost => Err(LineFailure::Withdrawn(
@@ -297,6 +346,12 @@ fn delivery_after(written: usize) -> ClaudeWriteDelivery {
 }
 
 fn answer(line: &mut PendingLine, attempt: ClaudeWriteAttempt) {
+    if let Some(LineGuard::Continue(hand, _)) = &line.guard {
+        hand.finish(match &attempt {
+            ClaudeWriteAttempt::Written => Ok(()),
+            ClaudeWriteAttempt::Failed { delivery, .. } => Err(*delivery),
+        });
+    }
     if let Some(done) = line.done.take()
         && done.send(attempt).is_err()
     {

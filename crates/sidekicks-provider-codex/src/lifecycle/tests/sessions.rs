@@ -322,6 +322,7 @@ fn assert_interrupted_before_let_go(methods: &[Value], turn_id: &str) {
 /// A one-message turn.
 pub(super) fn turn_request() -> CodexTurnRequest {
     CodexTurnRequest {
+        held_target: None,
         messages: vec![CodexTurnMessage {
             text: "Go on.".to_owned(),
             skills: Vec::new(),

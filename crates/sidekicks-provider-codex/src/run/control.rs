@@ -407,6 +407,7 @@ impl CodexRunControl {
             client_message_ids.push(message.id.to_string());
         }
         let turn = CodexTurnRequest {
+            held_target: None,
             messages,
             client_message_ids,
             model: None,

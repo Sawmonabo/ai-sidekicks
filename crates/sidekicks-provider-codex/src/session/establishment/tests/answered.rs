@@ -1,6 +1,6 @@
 //! A lead the restart held, continued once the person answered: the turn the adoption starts for
 //! it holds Codex's continuation words and the answers, and a continuation Codex still runs for it
-//! is held and owed a steer of the answers under the answered card's id.
+//! is held and owed a steer of the answers under this delivery attempt's own id.
 
 use serde_json::{Value, json};
 use sidekicks_contracts::approval::{ApprovalDecision, ApprovalRequestId};
@@ -28,8 +28,8 @@ const ANSWER_LINE: &str = "You asked to approve Bash: npm publish. The person ap
 
 // A running lead whose continuation Codex still runs on a joined service is sent no turn: the
 // continuation is held, so its end leaves the lead live, and the adoption owes it a steer of the
-// answer under the answered card's id, the lead answered still running. Killed by the key minted
-// afresh, by the hold left off (the continuation's end would end the run before the answer
+// answer with a fresh client id, the lead answered still running. Killed by reusing the
+// card key, by the hold left off (the continuation's end would end the run before the answer
 // reached it), and by the lead answered not still running (the queue gives the answer back while
 // the steer carries it, so it goes twice).
 #[tokio::test(start_paused = true)]
@@ -70,8 +70,8 @@ async fn an_answer_reaches_a_running_continuation_as_a_keyed_steer() {
         .expect("the continuation is owed the answer");
     assert_eq!(steer.run_id, run_id);
     assert_eq!(steer.turn_id, CONTINUATION_TURN);
-    assert_eq!(
-        steer.message_id,
+    assert_ne!(
+        steer.target.answer.message_id,
         QueueItemId::new(card.text().as_str()).expect("a card's id is a UUID")
     );
     assert!(steer.answer_text.ends_with(ANSWER_LINE));
@@ -80,6 +80,7 @@ async fn an_answer_reaches_a_running_continuation_as_a_keyed_steer() {
 // The continue of lead `run_id` the person's approval of its `npm publish` card `card` owes.
 fn approved_publish(run_id: RunId, card: ApprovalRequestId) -> HeldRunContinue {
     HeldRunContinue {
+        dispatch: None,
         lead_run_id: run_id,
         entries: vec![ContinueEntry {
             run_id,

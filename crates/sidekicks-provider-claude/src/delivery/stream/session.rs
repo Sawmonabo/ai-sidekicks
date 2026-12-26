@@ -62,7 +62,7 @@ pub(crate) struct ClaudeTurnBeforeContinue {
     // lands once the continue has reached the process.
     taken: Vec<ClaudeTakenMessage>,
     // Holds the stream's frames back until the continue is confirmed or put back.
-    _frames_hold: ClaudeContinueFramesHold,
+    frames_hold: Option<ClaudeContinueFramesHold>,
 }
 
 // Holds a session's frames back while its continue's write is under way, so the messages the
@@ -116,6 +116,8 @@ pub(crate) struct ClaudeSessionStream {
     pub(super) compaction: Mutex<ClaudeCompactionReading>,
     // The conversation a resume brought the process up on, until a lead frame names its session.
     pub(super) resumed_conversation: Mutex<Option<String>>,
+    /// Evidence still owed for the original interrupted turn of a resume.
+    pub(super) resume_prompt: Mutex<Option<super::resumed_conversation::ClaudeResumePrompt>>,
     // Whether that frame named another conversation, after which nothing of the process reaches
     // the session.
     pub(super) is_answering_other_conversation: AtomicBool,
@@ -184,6 +186,7 @@ impl ClaudeSessionStream {
             file_tool_writes,
             compaction: Mutex::default(),
             resumed_conversation: Mutex::new(None),
+            resume_prompt: Mutex::new(None),
             is_answering_other_conversation: AtomicBool::new(false),
         }
     }
@@ -199,6 +202,7 @@ impl ClaudeSessionStream {
     /// Counts a lead turn's end taken, its `result` or its process's end, waking a stop that waits
     /// for it.
     pub(super) fn note_lead_turn_end(&self) {
+        lock(&self.resume_prompt).take();
         self.lead_turn_ends.send_modify(|count| *count += 1);
     }
 
@@ -246,7 +250,9 @@ impl ClaudeSessionStream {
             has_turn_message: readings.has_turn_message,
             turn_readings: readings.turn_readings.clone(),
             taken,
-            _frames_hold: ClaudeContinueFramesHold(Arc::clone(&self.is_continue_pending)),
+            frames_hold: Some(ClaudeContinueFramesHold(Arc::clone(
+                &self.is_continue_pending,
+            ))),
         };
         readings.turn_readings.open(run.run_id, provider_turn_id);
         // The resumed turn is under way, so a message it takes in joins it.
@@ -262,17 +268,30 @@ impl ClaudeSessionStream {
         before
     }
 
-    /// Takes the continue `before` names as reached by the process: the messages it answered with
-    /// land in the continued turn ahead of the next frame read.
-    pub(crate) fn confirm_continued_turn(&self, before: ClaudeTurnBeforeContinue) {
-        self.lock().continued_landings.extend(before.taken);
+    /// Release frames on transport submission, retaining the previous turn until
+    /// the input is accepted or refused. Already landed messages are never replayed.
+    pub(crate) fn confirm_continued_turn(&self, before: &mut ClaudeTurnBeforeContinue) {
+        self.lock().continued_landings.append(&mut before.taken);
+        before.frames_hold.take();
     }
 
     /// Puts back the turn the stream read before a continue whose message never reached the
     /// process, with the messages it answered with back among those taken while no turn of their
     /// run was open, ahead of any taken since.
-    pub(crate) fn restore_turn(&self, before: ClaudeTurnBeforeContinue) {
+    pub(crate) fn restore_turn(
+        &self,
+        run: &ClaudeBoundRun,
+        number: SafeInt<1>,
+        before: ClaudeTurnBeforeContinue,
+    ) {
         let mut readings = self.lock();
+        if !readings.turn.as_ref().is_some_and(|turn| {
+            turn.run_id == run.run_id
+                && turn.binding_id == run.binding_id
+                && turn.turn_number == Some(number)
+        }) {
+            return;
+        }
         readings.turn = before.turn;
         readings.has_turn_message = before.has_turn_message;
         readings.turn_readings = before.turn_readings;
@@ -574,9 +593,7 @@ impl ClaudeSessionStream {
 
     /// The session's turn now, which the reader stamps on each frame as it reads it.
     pub(crate) fn turn_at_read(&self) -> ClaudeTurnAtRead {
-        ClaudeTurnAtRead {
-            lead: self.routes.lead_run_on(self.session_id),
-        }
+        self.routes.turn_at_read(self.session_id)
     }
 
     /// Records a steer written with Claude Code's `now` mark, whose turn's own `result` alone ends

@@ -579,6 +579,7 @@ impl SessionDirectoryProviderPort {
                 recovery_condition,
                 failure,
                 provider_failure_detail,
+                ..
             } => {
                 tracing::warn!(
                     session_id = %session_id,
@@ -606,6 +607,7 @@ impl SessionDirectoryProviderPort {
                 spawned_version,
                 runs,
                 live_route,
+                ..
             } => (binding_id, resume_handle, spawned_version, runs, live_route),
         };
         // The leg the opening continued, read again only for a relaunch that opened nothing.

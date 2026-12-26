@@ -30,6 +30,7 @@ use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::child_records::{
     ChildSecret, DaemonChildRecords, RecordedChild, spawn_recorded_child,
 };
+use sidekicks_provider::driver::session_control::held_run_continue::ContinueDispatch;
 use sidekicks_provider::port::agent_hook::HookDispatch;
 use sidekicks_provider::port::raw_provider_messages::RawProviderMessages;
 use sidekicks_provider::pricing::receiver::TelemetryTarget;
@@ -180,6 +181,10 @@ pub(crate) trait ClaudeProcessListener: Send + Sync {
 /// The session turn the reader releases when it reads a lead `result` that ends it, and the
 /// register the process's export is read for price through.
 pub(crate) struct ClaudeTurnHolds {
+    /// A single interrupted turn's validated settings, taken before spawning.
+    pub(crate) resume_environment: Vec<(String, String)>,
+    /// The queued answer included in this process's resume prompt.
+    pub(crate) continuation: Option<ContinueDispatch>,
     /// The routes holding the turn.
     pub(crate) routes: Arc<ClaudeRunRoutes>,
     /// The session whose turn it is.
@@ -309,10 +314,10 @@ impl ClaudeCodeProcess {
         spawner: &Spawner,
         child_records: &Arc<dyn DaemonChildRecords>,
         registry: &ProviderProcessRegistry,
-        launch: ClaudeProcessLaunch,
+        mut launch: ClaudeProcessLaunch,
         private_files_folder: &Path,
         listener: Arc<dyn ClaudeProcessListener>,
-        turn_holds: Option<ClaudeTurnHolds>,
+        mut turn_holds: Option<ClaudeTurnHolds>,
         raw_messages: Arc<PortRegistration<Arc<dyn RawProviderMessages>>>,
     ) -> Result<Self, ClaudeLaunchError> {
         // Drawn before the settings file, so the token names the process the registry maps.
@@ -362,6 +367,10 @@ impl ClaudeCodeProcess {
         let settings_document = settings_document.expect("the settings document always serializes");
         let mut arguments = launch.arguments;
         let ClaudeLaunchToken { value, selection } = launch.token.unwrap_or_default();
+        let continuation = turn_holds.as_mut().and_then(|holds| {
+            launch.environment.append(&mut holds.resume_environment);
+            holds.continuation.take()
+        });
         let child = if let Some(guest) = &launch.guest {
             let mut files = Vec::with_capacity(2);
             if let Some(servers) = &launch.project_tool_servers {
@@ -382,10 +391,19 @@ impl ClaudeCodeProcess {
                 working_folder: launch.working_folder,
                 files,
             };
-            let check = selection
+            let mut check = selection
                 .as_ref()
                 .map(ClaudeProbeFolders::guest_check)
                 .unwrap_or_default();
+            let mut progress = |event| {
+                if let Some(dispatch) = &continuation {
+                    match event {
+                        wsl::GuestDispatch::Sent => dispatch.queued(),
+                        wsl::GuestDispatch::Refused => dispatch.refused(),
+                    }
+                }
+            };
+            check.progress = Some(&mut progress);
             let child = wsl::launch_checked(
                 spawner,
                 guest,
@@ -468,7 +486,15 @@ impl ClaudeCodeProcess {
                 command,
                 secret,
                 None,
-                move |_, intent| check.map_or(Ok(()), |verify| verify(intent)),
+                move |_, intent| {
+                    if let Some(verify) = check {
+                        verify(intent)?;
+                    }
+                    if let Some(dispatch) = continuation {
+                        intent.carry_continue(dispatch)?;
+                    }
+                    Ok(())
+                },
             )
             .await;
             let RecordedChild { mut child, record } = match spawned {
@@ -669,12 +695,14 @@ impl ClaudeCodeProcess {
         frame: ClaudeUserFrame,
         hook: Option<HookDispatch>,
     ) -> BoxFuture<'_, ClaudeWriteAttempt> {
+        let bytes = compose_line(&frame);
+        let guard = hook.map(LineGuard::Hook).or_else(|| {
+            frame
+                .continuation
+                .map(|hand| LineGuard::Continue(hand, Instant::now() + CLAUDE_REQUEST_DEADLINE))
+        });
         self.input
-            .write_line(
-                compose_line(&frame),
-                CLAUDE_REQUEST_DEADLINE,
-                hook.map(LineGuard::Hook),
-            )
+            .write_line(bytes, CLAUDE_REQUEST_DEADLINE, guard)
             .boxed()
     }
 

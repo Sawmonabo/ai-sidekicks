@@ -27,6 +27,7 @@ use super::adoption::{
 };
 use crate::run::steer::register_codex_steer;
 use crate::service::supervisor::test_service::start_scripted_joined_service;
+use crate::session::establishment::answer_steer::HeldAnswer;
 use crate::session::inbound::CodexSessionInbound;
 use crate::session::state::CodexSteerContent;
 use crate::session::test_fixture::TestCodexSession;
@@ -72,17 +73,20 @@ async fn an_unechoed_answer_steer_ends_the_lead_and_gives_its_answers_back() {
     let folder = tempfile::tempdir().expect("the test makes a folder");
     let run_id = Box::pin(open_held_running_continuation(&mut session, folder.path())).await;
     let message_id = new_message_id();
-    session
-        .task
-        .record
-        .answer_steer_by_turn_id
-        .insert(CONTINUATION_TURN.to_owned(), message_id);
+    session.task.record.answer_steer_by_turn_id.insert(
+        CONTINUATION_TURN.to_owned(),
+        HeldAnswer::new(
+            sidekicks_provider::runtime_binding::store::mint_runtime_binding_id(),
+            message_id,
+            None,
+        ),
+    );
     let _registered = register_codex_steer(
         &mut session.task.record,
         run_id,
         None,
         message_id,
-        CodexSteerContent::Message,
+        CodexSteerContent::HeldAnswer,
     )
     .expect("the continuation takes a steer");
 

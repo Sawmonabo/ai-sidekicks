@@ -31,6 +31,7 @@ use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
+use crate::app_server_protocol::ITEM_COMPLETED_METHOD;
 use crate::output_speed::CodexSettledOutputSpeed;
 use crate::run::control::record::CodexRunControlCall;
 use crate::run::faster_model_retry::CodexRetryStopAnswer;
@@ -45,6 +46,8 @@ use crate::service::supervisor::{CodexService, CodexServiceId};
 use crate::session::calls::CodexSessionReading;
 use crate::session::errors::CodexError;
 use crate::session::establishment::CodexInPlaceOutcome;
+use crate::session::establishment::answer_steer::CodexAnswerTarget;
+use crate::session::establishment::continuation::receipt::AnswerEcho;
 use crate::session::establishment::helpers::CodexReopenedHelper;
 use crate::session::lifecycle_call::CodexLifecycleCall;
 use crate::session::recovery::dropped_turns::CodexDroppedTurns;
@@ -138,6 +141,8 @@ pub(crate) enum CodexSessionCall {
         run_id: RunId,
         /// The turn the steer names to Codex, where the caller pins one.
         expected_turn_id: Option<String>,
+        /// The original owner of a held answer. Ordinary steers have no adoption.
+        held: Option<Arc<CodexAnswerTarget>>,
         /// The steered message's id.
         message_id: QueueItemId,
         /// What the steer carries.
@@ -187,6 +192,10 @@ pub(crate) enum CodexSessionCall {
     /// Takes the mark that the lead's held continuation ended before the steer of the person's
     /// answers was sent, so the answers are owed a turn of their own.
     TakeAnswerTurnOwed {
+        /// The original steer target, including when its end remains buffered.
+        turn_id: String,
+        /// The binding that accepted the conversation.
+        target: Arc<CodexAnswerTarget>,
         /// The lead.
         run_id: RunId,
         /// Whether the mark was there.
@@ -387,6 +396,8 @@ pub(crate) enum CodexSessionCall {
 /// The sending half of one session's queue, which each service the session runs on holds.
 #[derive(Clone, Debug)]
 pub(crate) struct CodexSessionInboundSender {
+    /// Observe a held answer before the resume compare can buffer its notification.
+    pub(crate) answer_echo: Arc<AnswerEcho>,
     /// An independent conversation owns its own transition queue, even on the lead's service.
     pub(crate) agent_slots: Option<std::sync::Weak<crate::session::slots::CodexSessionSlots>>,
     session_id: SessionId,
@@ -462,6 +473,7 @@ pub(crate) fn codex_session_inbound(
     });
     (
         CodexSessionInboundSender {
+            answer_echo: Arc::default(),
             agent_slots: None,
             session_id,
             sender,
@@ -538,6 +550,11 @@ impl CodexSessionInboundSender {
 
     /// Queues `item`; hands it back when the session's task has ended, so nothing reads it.
     pub(crate) fn push(&self, item: CodexSessionInbound) -> Result<(), Box<CodexSessionInbound>> {
+        if let CodexSessionInbound::Frame { method, params } = &item
+            && method == ITEM_COMPLETED_METHOD
+        {
+            self.answer_echo.observe(params);
+        }
         // Counted before the send, so the task's count of the item taken never comes first.
         let depth = self.depth.items.fetch_add(1, Ordering::Relaxed) + 1;
         if let Err(refused) = self.sender.send(item) {

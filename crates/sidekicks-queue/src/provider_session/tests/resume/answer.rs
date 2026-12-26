@@ -91,7 +91,7 @@ async fn an_orphaned_answer_continues_the_lead_once() {
 
     assert_eq!(
         opening.resumed_runs.continued(),
-        [(opening.earlier_run_id, RunState::WaitingForApproval)]
+        [(opening.earlier_run_id, RunState::WaitingForApproval, 1)]
     );
     let continued = lock(&carried).clone();
     let [Some(held_run_continue), None] = continued.as_slice() else {
@@ -201,13 +201,20 @@ async fn two_paused_helpers_continue_their_lead_once_both_are_continued() {
         QueueItemId::new(&mint_uuid_v7().to_string()).expect("a minted UUID is an item id");
     let delivered = DeliveredMessages::default();
     let continued_words = ContinuedWords {
-        kept: HashMap::from([(
-            first,
-            KeptWords {
-                message_ids: vec![message_id],
-                words: "check the tests first".to_owned(),
-            },
-        )]),
+        trigger: None,
+        waits: Default::default(),
+        hand: Default::default(),
+        kept: Box::new(move || {
+            Box::pin(async move {
+                Ok(HashMap::from([(
+                    first,
+                    KeptWords {
+                        message_ids: vec![message_id],
+                        words: "check the tests first".to_owned(),
+                    },
+                )]))
+            })
+        }),
         messages: &delivered,
     };
 
@@ -310,13 +317,20 @@ async fn a_continue_of_a_lead_held_behind_a_waiting_helper_goes_once_the_helper_
         QueueItemId::new(&mint_uuid_v7().to_string()).expect("a minted UUID is an item id");
     let delivered = DeliveredMessages::default();
     let continued_words = ContinuedWords {
-        kept: HashMap::from([(
-            lead,
-            KeptWords {
-                message_ids: vec![message_id],
-                words: "check the logs".to_owned(),
-            },
-        )]),
+        trigger: None,
+        waits: Default::default(),
+        hand: Default::default(),
+        kept: Box::new(move || {
+            Box::pin(async move {
+                Ok(HashMap::from([(
+                    lead,
+                    KeptWords {
+                        message_ids: vec![message_id],
+                        words: "check the logs".to_owned(),
+                    },
+                )]))
+            })
+        }),
         messages: &delivered,
     };
 
@@ -332,7 +346,10 @@ async fn a_continue_of_a_lead_held_behind_a_waiting_helper_goes_once_the_helper_
         .await
         .expect("the helper's answer continues the lead");
     let nothing_kept = ContinuedWords {
-        kept: HashMap::new(),
+        trigger: None,
+        waits: Default::default(),
+        hand: Default::default(),
+        kept: Box::new(|| Box::pin(async { Ok(HashMap::new()) })),
         messages: &delivered,
     };
     resume_with_words(&opening, &nothing_kept)
@@ -418,7 +435,10 @@ fn set_run_state(opening: &Opening, run_id: RunId, state: &str) {
 async fn resume_after_answer(opening: &Opening) -> Result<(), ProviderSessionError> {
     let no_messages = DeliveredMessages::default();
     let continued_words = ContinuedWords {
-        kept: HashMap::new(),
+        trigger: None,
+        waits: Default::default(),
+        hand: Default::default(),
+        kept: Box::new(|| Box::pin(async { Ok(HashMap::new()) })),
         messages: &no_messages,
     };
     resume_with_words(opening, &continued_words).await
@@ -437,6 +457,7 @@ async fn resume_with_words(
     )
     .await
     .expect("the continue takes its own lock once")
+    .map(|_| ())
 }
 
 impl KeptMessages for DeliveredMessages {

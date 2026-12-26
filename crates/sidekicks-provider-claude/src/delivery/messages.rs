@@ -73,7 +73,8 @@ pub(crate) struct ClaudeMessageFrame {
     is_synthetic: Option<bool>,
     #[serde(rename = "isMeta", default, deserialize_with = "read_lenient")]
     is_meta: Option<bool>,
-    // Only whether it is set, and not `null`, is read.
+    #[serde(rename = "isSidechain", default, deserialize_with = "read_lenient")]
+    is_sidechain: Option<bool>,
     #[serde(default)]
     parent_tool_use_id: Option<IgnoredAny>,
     // Boxed, so a frame that is no peer message stays small.

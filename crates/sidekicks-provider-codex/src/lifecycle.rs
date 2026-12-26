@@ -610,6 +610,7 @@ impl CodexDriver {
         }));
         let establishment = Arc::new(CodexSessionEstablishment::new(
             CodexSessionEstablishmentDependencies {
+                continue_given_back: Arc::clone(&ports.continue_given_back),
                 slots: Arc::clone(&sessions.slots),
                 agent,
                 services: Arc::clone(&self.registry),
@@ -647,7 +648,6 @@ impl CodexDriver {
             run_start: Arc::clone(&run_start),
             dispatch: Arc::clone(&dispatch),
             continue_given_back: Arc::clone(&ports.continue_given_back),
-            tasks: self.tasks.clone(),
         }));
         let recovery = Arc::new(CodexServiceRecovery::new(
             CodexServiceRecoveryDependencies {

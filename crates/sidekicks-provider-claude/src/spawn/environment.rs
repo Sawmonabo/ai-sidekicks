@@ -571,6 +571,17 @@ pub(crate) fn interrupted_turn_resume_environment(prompt: Option<&str>) -> Vec<(
     .collect()
 }
 
+/// Separate one launch's validated continuation from all shared process settings.
+pub(crate) fn take_interrupted_turn_resume(
+    environment: &mut Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let (resume, shared) = std::mem::take(environment)
+        .into_iter()
+        .partition(|(name, _)| CLAUDE_RESUME_INTERRUPTED_TURN_KEYS.contains(&name.as_str()));
+    *environment = shared;
+    resume
+}
+
 /// `environment` without the keys that continue an interrupted turn, which a resume sets on the one
 /// process it starts, so no later process started from the same environment continues it.
 pub(crate) fn without_interrupted_turn_resume(

@@ -564,6 +564,7 @@ impl ClaudeInterventions {
         receipt: ClaudeInterruptReceipt,
     ) -> Vec<QueueItemId> {
         let mut carried_runs = Vec::new();
+        let mut rollbacks = Vec::new();
         let canceled = {
             let mut prompts = lock(&self.writer.start.prompts);
             receipt
@@ -571,11 +572,16 @@ impl ClaudeInterventions {
                 .map_or_default(|canceled| canceled.0)
                 .into_iter()
                 .filter_map(|uuid| {
-                    carried_runs.extend(prompts.record_dropped(session_id, &uuid));
+                    let (run, rollback) = prompts.drop_input(session_id, &uuid);
+                    carried_runs.extend(run);
+                    rollbacks.extend(rollback);
                     prompts.take_canceled(session_id, &uuid)
                 })
                 .collect()
         };
+        for rollback in rollbacks {
+            rollback();
+        }
         if let Some(stream) = self.writer.start.streams.get(session_id) {
             for run_id in carried_runs {
                 stream.release_carried_turn(run_id);

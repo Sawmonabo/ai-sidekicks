@@ -44,6 +44,7 @@ use sidekicks_provider::driver::test_registry::{
 };
 use sidekicks_provider::runtime_binding::store::RuntimeBindingStore;
 use sidekicks_provider::runtime_binding::test_store::{bind_resumable, test_provider_account_id};
+use sidekicks_queue::delivery::QueueDelivery;
 use sidekicks_queue::delivery::test_fixture::test_delivery;
 use sidekicks_queue::provider_session::ProviderSessions;
 use sidekicks_queue::provider_session::resumed_runs::ResumedRunsIngress;
@@ -241,6 +242,8 @@ pub(crate) struct PassFixture {
     pub(crate) followers: Arc<SessionEventFollowers>,
     /// The resume of each session's conversation through the fixture's drivers.
     provider_sessions: Arc<ProviderSessions>,
+    /// The same message hands at resume and at stop.
+    delivery: QueueDelivery,
     /// The fixture's drivers, by the providers the table lists first.
     providers: Arc<ProviderRegistry>,
     /// The runtime bindings a test records a session's conversation in.
@@ -355,7 +358,8 @@ impl PassFixture {
             Arc::clone(&store.writer),
         ));
         let providers = Arc::new(registry_of_first_providers(drivers));
-        let provider_sessions = resuming_provider_sessions(&store, &engine, &providers, &status);
+        let (provider_sessions, delivery) =
+            resuming_provider_sessions(&store, &engine, &providers, &status);
         Self {
             store,
             engine,
@@ -365,6 +369,7 @@ impl PassFixture {
             purges: Arc::new(RecordedPurges::default()),
             followers,
             provider_sessions,
+            delivery,
             providers,
             bindings,
             is_directory_rebuilt: false,
@@ -475,6 +480,7 @@ impl PassFixture {
             approvals,
             plans: Arc::new(self.plans()),
             providers: Arc::clone(&self.providers),
+            delivery: self.delivery.clone(),
         }));
         let stop_intent = Arc::new(StopIntentFile::new(&store.database.path()));
         let damaged_history = Arc::new(DamagedHistory::new(DamagedHistoryDeps {
@@ -778,7 +784,7 @@ fn resuming_provider_sessions(
     engine: &Arc<RunEngine>,
     providers: &Arc<ProviderRegistry>,
     status: &Arc<RecoveryStatusTracker>,
-) -> Arc<ProviderSessions> {
+) -> (Arc<ProviderSessions>, QueueDelivery) {
     let resumed_runs = Arc::new(PortRegistration::new("resumed runs"));
     let provider_sessions = test_provider_sessions(
         Arc::clone(&store.reads),
@@ -787,6 +793,13 @@ fn resuming_provider_sessions(
         Arc::clone(providers),
         Arc::clone(&resumed_runs),
         Arc::new(OrphanedAnswersStandIn::<ApprovalRequestId>::default()),
+    );
+    let delivery = test_delivery(
+        Arc::clone(&store.reads),
+        Arc::clone(&store.event_log),
+        Arc::clone(&store.writer),
+        Arc::clone(providers),
+        &provider_sessions,
     );
     resumed_runs
         .register(Arc::new(ResumedRunsFinalize::new(ResumedRunsFinalizeDeps {
@@ -798,13 +811,7 @@ fn resuming_provider_sessions(
                 std::sync::Weak::new(),
                 std::sync::Weak::new(),
             )),
-            delivery: test_delivery(
-                Arc::clone(&store.reads),
-                Arc::clone(&store.event_log),
-                Arc::clone(&store.writer),
-                Arc::clone(providers),
-                &provider_sessions,
-            ),
+            delivery: delivery.clone(),
             interventions: test_intervention_service(
                 Arc::clone(&store.reads),
                 engine,
@@ -812,7 +819,7 @@ fn resuming_provider_sessions(
             ),
         })) as Arc<dyn ResumedRunsIngress>)
         .expect("a new port holds no ingress yet");
-    provider_sessions
+    (provider_sessions, delivery)
 }
 
 // The services the pass and damaged history share.

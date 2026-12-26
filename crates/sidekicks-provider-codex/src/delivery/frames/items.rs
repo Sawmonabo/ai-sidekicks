@@ -233,19 +233,27 @@ impl CodexFrameDelivery {
                 read_non_empty_string(&item, "clientId").zip(turn_id.as_deref())
         {
             // The answers' steer reached its held continuation, whose end is now its run's own.
-            if record
-                .answer_steer_by_turn_id
-                .get(turn_id)
-                .is_some_and(|message_id| {
-                    QueueItemId::new(client_message_id).is_ok_and(|echoed| echoed == *message_id)
-                })
+            if thread_id == record.thread_id
+                && record
+                    .answer_steer_by_turn_id
+                    .get(turn_id)
+                    .is_some_and(|answer| {
+                        QueueItemId::new(client_message_id)
+                            .is_ok_and(|echoed| echoed == answer.message_id)
+                    })
             {
                 record.answer_steer_by_turn_id.remove(turn_id);
                 record.held_continuation_turn_ids.remove(turn_id);
             }
             // Only a registered steer answers, once; a start's own echo names its opening.
             let echoed = QueueItemId::new(client_message_id).ok();
-            let steered = take_echoed_codex_steer(record, turn_id, client_message_id);
+            let steered = if thread_id != record.thread_id
+                && record.answer_steer_by_turn_id.contains_key(turn_id)
+            {
+                None
+            } else {
+                take_echoed_codex_steer(record, turn_id, client_message_id)
+            };
             match (echoed, steered) {
                 // The app's note, told by its id even where a restart forgot its steer: it is no
                 // message, so it lands nowhere and no queue hears of it, and Codex taking it
@@ -272,7 +280,12 @@ impl CodexFrameDelivery {
                 }
                 (
                     _,
-                    Some((_, CodexSteerContent::HelperMoveNote | CodexSteerContent::DeliveryNote))
+                    Some((
+                        _,
+                        CodexSteerContent::HeldAnswer
+                        | CodexSteerContent::HelperMoveNote
+                        | CodexSteerContent::DeliveryNote,
+                    ))
                     | None,
                 ) => {}
             }

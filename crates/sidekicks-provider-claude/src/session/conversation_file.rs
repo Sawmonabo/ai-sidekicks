@@ -459,6 +459,8 @@ pub(crate) async fn conversation_file_of(
 pub(crate) struct ClaudeResumeState {
     /// Whether the file holds a turn that the process can inherit.
     pub(crate) has_turns: bool,
+    /// A retained handle for evidence appended by this resume, if available.
+    pub(crate) checkpoint: Option<ClaudePromptCheckpoint>,
     /// The last name Claude Code wrote, which it can repeat before or after init.
     pub(crate) title: Option<String>,
     /// A fork with no turns of its own yet.
@@ -473,6 +475,7 @@ pub(crate) async fn read_resume_state(
 ) -> io::Result<ClaudeResumeState> {
     let mut state = ClaudeResumeState {
         has_turns: false,
+        checkpoint: None,
         title: None,
         is_copy: false,
     };
@@ -481,7 +484,10 @@ pub(crate) async fn read_resume_state(
     };
     let mut is_uuid_seen = false;
     let mut is_prompt_seen = false;
-    read_entries(&file, |mut entry| {
+    let opened = tokio::fs::File::open(&file).await?;
+    let checkpoint = opened.try_clone().await.ok();
+    let end = read_conversation_lines::<ConversationEntry>(opened, &file, 0, |line| {
+        let mut entry = line.entry;
         if let Some(title) = entry.take_title() {
             state.title = Some(title);
         }
@@ -495,8 +501,49 @@ pub(crate) async fn read_resume_state(
         ControlFlow::Continue(())
     })
     .await?;
+    // Never join a partial old line to a new write as proof of this launch.
+    if let Some(input) = checkpoint
+        && input
+            .metadata()
+            .await
+            .is_ok_and(|metadata| metadata.len() == end)
+    {
+        state.checkpoint = Some(ClaudePromptCheckpoint { input, file, end });
+    }
     state.has_turns = is_prompt_seen && is_uuid_seen;
     Ok(state)
+}
+
+/// The exact conversation and end of its complete lines before a resume.
+pub(crate) struct ClaudePromptCheckpoint {
+    input: tokio::fs::File,
+    file: PathBuf,
+    end: u64,
+}
+
+impl ClaudePromptCheckpoint {
+    /// Only new, complete user metadata in the originally opened file can prove the prompt.
+    pub(crate) async fn contains(&mut self, prompt: &str) -> io::Result<bool> {
+        let mut seen = false;
+        let input = self.input.try_clone().await?;
+        self.end =
+            read_conversation_lines::<ConversationEntry>(input, &self.file, self.end, |line| {
+                if line.is_terminated
+                    && line.entry.entry_type.as_deref() == Some("user")
+                    && line.entry.is_meta == Some(true)
+                    && let Ok(frame) = serde_json::from_str::<
+                        crate::delivery::messages::ClaudeMessageFrame,
+                    >(line.text)
+                    && frame.is_resume_prompt(prompt)
+                {
+                    seen = true;
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            })
+            .await?;
+        Ok(seen)
+    }
 }
 
 // Refuses an id that is not one plain path component, `[A-Za-z0-9_-]+`, since the purge joins it

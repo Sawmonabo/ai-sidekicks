@@ -22,6 +22,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::account::read_folder::ReadFolderSelection;
+use crate::driver::session_control::held_run_continue::ContinueDispatch;
 
 pub mod nonce_search;
 
@@ -70,9 +71,18 @@ pub struct ChildIntent {
     nonce: String,
     dispatched: AtomicBool,
     temporary: OnceLock<ReadFolderSelection>,
+    continuation: OnceLock<ContinueDispatch>,
 }
 
 impl ChildIntent {
+    /// This child receives a held answer in its launch environment. A cancelled
+    /// waiter cannot decide whether the native spawn actually ran.
+    pub fn carry_continue(&self, dispatch: ContinueDispatch) -> io::Result<()> {
+        self.continuation
+            .set(dispatch)
+            .map_err(|_| io::ErrorKind::AlreadyExists.into())
+    }
+
     /// The nonce the child inherits.
     pub fn nonce(&self) -> &str {
         &self.nonce
@@ -170,6 +180,7 @@ async fn record_child(
         nonce,
         dispatched: AtomicBool::new(false),
         temporary: OnceLock::new(),
+        continuation: OnceLock::new(),
     });
     let record = ChildRecord {
         records,
@@ -204,9 +215,18 @@ async fn record_child(
                     // Pipe setup can fail after the OS created a child. A private
                     // folder needs positive refusal evidence before it can be released.
                     intent.dispatched.store(true, Ordering::Release);
+                    let continuation = intent.continuation.get();
+                    if let Some(dispatch) = continuation {
+                        dispatch.queued();
+                    }
                     native.spawn().inspect_err(|error| {
-                        if intent.temporary.get().is_none() || is_native_spawn_refusal(error) {
+                        if (intent.temporary.get().is_none() && continuation.is_none())
+                            || is_native_spawn_refusal(error)
+                        {
                             intent.dispatched.store(false, Ordering::Release);
+                            if let Some(dispatch) = continuation {
+                                dispatch.refused();
+                            }
                         }
                     })
                 })

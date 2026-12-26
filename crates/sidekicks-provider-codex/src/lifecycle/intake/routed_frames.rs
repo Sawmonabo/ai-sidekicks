@@ -125,6 +125,11 @@ pub(crate) async fn apply_codex_routed_frames(
         for hook_run in dispatch.prompt_hook_runs {
             remember_codex_prompt_hook_run(record, hook_run);
         }
+        if let Some(listener) = intake.ports.continue_given_back.port() {
+            for (lead_run_id, hand) in dispatch.continues_given_back {
+                listener.continue_given_back(session_id, lead_run_id, &hand);
+            }
+        }
         for ended in dispatch.turns_ended {
             // Before the queue registers its intake there is no queue to tell.
             let steers = take_blocked_codex_steers(record, &ended.turn_id, ended.ending);
@@ -159,11 +164,6 @@ pub(crate) async fn apply_codex_routed_frames(
                     );
                 } else if let Some(listener) = give_backs {
                     listener.message_given_back(session_id, &message_id.to_string());
-                }
-            }
-            if let Some(listener) = intake.ports.continue_given_back.port() {
-                for lead_run_id in dispatch.continues_given_back.iter().copied() {
-                    listener.continue_given_back(session_id, lead_run_id);
                 }
             }
             if let Some(turn_end) = ended.turn_end {

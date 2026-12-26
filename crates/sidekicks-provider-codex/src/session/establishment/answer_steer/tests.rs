@@ -8,7 +8,7 @@ use sidekicks_provider::driver::test_registry::{new_message_id, new_run_id};
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_std::mutex_lock::lock;
 
-use super::CodexAnswerSteer;
+use super::{CodexAnswerSteer, CodexAnswerTarget};
 use crate::run::routes::CodexRunBinding;
 use crate::session::establishment::continuation::CODEX_CONTINUATION_TEXT;
 use crate::session::test_fixture::TestCodexSession;
@@ -29,19 +29,38 @@ async fn a_refused_answer_turn_fails_the_lead_and_gives_its_answers_back() {
     let binding_id = session.record_binding().await;
     let run_id = new_run_id();
     let session_id = session.task.record.session_id;
-    session.task.record.answer_turn_owed_run_ids.insert(run_id);
+    let hand = sidekicks_provider::runtime_binding::store::mint_runtime_binding_id();
+    session
+        .task
+        .record
+        .answer_turn_owed_run_ids
+        .insert(run_id, hand.clone());
     let steers = session.answer_steers();
-    let steer = CodexAnswerSteer {
-        run_id,
-        turn_id: "turn-1".to_owned(),
-        message_id: new_message_id(),
-        answer_text: ANSWER_TEXT.to_owned(),
-        binding: CodexRunBinding {
+    session.task.record.binding_id = Some(binding_id.clone());
+    let target = CodexAnswerTarget::capture(
+        &session.task.record,
+        &session
+            .scripted
+            .service
+            .connection()
+            .expect("the scripted dial"),
+        CodexRunBinding {
             session_id,
             binding_id,
             agent_id: session.daemon_turn_bindings.agent_id,
             step_bound: None,
         },
+        hand,
+        new_message_id(),
+        None,
+        None,
+    )
+    .expect("the held conversation owns the answer");
+    let steer = CodexAnswerSteer {
+        run_id,
+        turn_id: "turn-1".to_owned(),
+        answer_text: ANSWER_TEXT.to_owned(),
+        target,
     };
     let inbound = session.task.record.inbound.clone();
     let script = &mut session.scripted.script;
@@ -56,7 +75,7 @@ async fn a_refused_answer_turn_fails_the_lead_and_gives_its_answers_back() {
         sent
     };
 
-    let ((), sent) = tokio::time::timeout(
+    let (carried, sent) = tokio::time::timeout(
         DEADLOCK_BOUND,
         session
             .task
@@ -65,6 +84,7 @@ async fn a_refused_answer_turn_fails_the_lead_and_gives_its_answers_back() {
     .await
     .expect("the answers' turn is refused");
 
+    assert!(carried.is_none());
     let text = sent["params"]["input"][0]["text"]
         .as_str()
         .expect("the turn holds words");

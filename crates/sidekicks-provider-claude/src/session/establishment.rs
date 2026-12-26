@@ -138,9 +138,8 @@ pub(crate) struct ClaudeResumeAnswer {
     pub(crate) has_started_process: bool,
     /// Whether the resume failed because the process it brought up ended before it answered.
     pub(crate) has_process_ended: bool,
-    /// The held lead's turn the session's live process continues and the person's answers it
-    /// continues with, which the caller sends before it answers; `None` with nothing to send.
-    pub(crate) live_turn_to_continue: Option<(ClaudeContinuedTurn, String)>,
+    /// The held input or fresh binding the caller must settle before it answers.
+    pub(crate) live_turn_to_continue: Option<resume::ClaudeHeldResume>,
 }
 
 impl ClaudeSessionEstablishment {
@@ -314,6 +313,14 @@ impl ClaudeSessionEstablishment {
         )
         .await
         .map_err(|error| legs_failure(error, session_id))?;
+        // Composition validates all mandated pairs. Only the intended lead may
+        // receive these keys, never memory, settings, catalog or tool probes.
+        let mut continued_turn = request.continued_turn;
+        if let Some(turn) = &mut continued_turn {
+            turn.environment = crate::spawn::environment::take_interrupted_turn_resume(
+                &mut legs.spawn_environment,
+            );
+        }
         legs.agent = sources.agent.clone();
         legs.agent_settings = request.agent_settings;
         self.prepare_agent_memory(&mut legs).await?;
@@ -359,7 +366,7 @@ impl ClaudeSessionEstablishment {
             resumed_binding_id: None,
             restart_fence: None,
             requested_spawn,
-            continued_turn: request.continued_turn,
+            continued_turn,
             began_at: request.began_at,
         })
     }
@@ -411,7 +418,7 @@ impl ClaudeSessionEstablishment {
         before_install: BeforeInstall,
     ) -> Result<SpawnedVersionBindingCarriers, ClaudeEstablishmentError>
     where
-        BeforeInstall: AsyncFnOnce(&LiveClaudeSession) -> Result<(), ClaudeEstablishmentError>,
+        BeforeInstall: AsyncFnOnce(&Arc<LiveClaudeSession>) -> Result<(), ClaudeEstablishmentError>,
     {
         let session_id = start.legs.session_id;
         let brought_up = self.install_brought_up(start, before_install).await;

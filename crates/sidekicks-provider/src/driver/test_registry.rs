@@ -113,6 +113,8 @@ pub struct RecordedQueue {
     pub given_back: Mutex<Vec<String>>,
     /// The leads whose continue was told given back, in order.
     pub continues_given_back: Mutex<Vec<RunId>>,
+    /// The exact hands a late provider receipt confirmed.
+    pub continues_taken: Mutex<Vec<(SessionId, RunId, RuntimeBindingId)>>,
     /// The session message readings published, in order.
     pub readings: Mutex<Vec<SessionMessageReading>>,
     /// Tells a waiter at each.
@@ -570,7 +572,17 @@ impl SessionMessageReadingPublisher for RecordedQueue {
 }
 
 impl ContinueGivenBackListener for RecordedQueue {
-    fn continue_given_back(&self, _session_id: SessionId, lead_run_id: RunId) {
+    fn continue_taken(&self, session_id: SessionId, lead_run_id: RunId, hand: &RuntimeBindingId) {
+        lock(&self.continues_taken).push((session_id, lead_run_id, hand.clone()));
+        self.changed.notify_one();
+    }
+
+    fn continue_given_back(
+        &self,
+        _session_id: SessionId,
+        lead_run_id: RunId,
+        _hand: &RuntimeBindingId,
+    ) {
         lock(&self.continues_given_back).push(lead_run_id);
         self.changed.notify_one();
     }

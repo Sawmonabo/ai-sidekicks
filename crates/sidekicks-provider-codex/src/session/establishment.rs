@@ -107,6 +107,10 @@ struct ResumeReply {
 
 /// What the establishment reads and composes through, shared by every session of the driver.
 pub(crate) struct CodexSessionEstablishmentDependencies {
+    /// The continuation owner receives late provider echoes even during the resume hold.
+    pub(crate) continue_given_back: Arc<
+        PortRegistration<Arc<dyn sidekicks_provider::driver::ports::ContinueGivenBackListener>>,
+    >,
     /// The transition queue for this driver, distinct for each independent agent.
     pub(crate) slots: Arc<CodexSessionSlots>,
     /// The fixed configuration of an agent working apart from the session's lead.
@@ -190,6 +194,8 @@ pub(crate) struct CodexHandleResume {
 
 /// A resume in place's result, and whether it failed because its service went down under it.
 pub(crate) struct CodexInPlaceOutcome {
+    /// Delivery must wait for the session worker to return to its queue.
+    pub(crate) answer_steer: Option<CodexAnswerSteer>,
     /// The result.
     pub(crate) result: DriverResumeResult,
     /// Whether the resume failed because its service went down under it: the service held no
@@ -688,9 +694,7 @@ impl CodexSessionEstablishment {
         let mut routing = CodexSessionRouting::new();
         // Even a turn completed offline routes its owed end through this hold.
         if compare && record.thread_settings.agent.is_none() {
-            routing
-                .resumed_delivery_hold
-                .open(tokio::time::Instant::now());
+            routing.resumed_delivery_hold.open_for(&record);
         }
         let thread_id = record.thread_id.clone();
         let delivery = &self.dependencies.delivery;
@@ -856,6 +860,7 @@ pub(crate) async fn compose_failed_resume(
         None => RecoveryCondition::RecoveryNeeded,
     };
     DriverResumeResult::Failed {
+        carried_continue: None,
         recovery_condition,
         failure: describe_error(error),
         provider_failure_detail: read_codex_failure_words(error),

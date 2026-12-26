@@ -26,6 +26,7 @@ use crate::delivery::stream::{ClaudeSessionStream, ClaudeSessionStreams};
 use crate::event_normalizer::is_claude_result_frame_kind;
 use crate::frame_routing::{ClaudeFrameRouting, ClaudeRoutedFrames, ClaudeRoutedObservation};
 use crate::run::routes::ClaudeBoundRun;
+use crate::run::routes::continuation::ClaudeContinuationOpening;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{ClaudeProcessEnd, ClaudeProcessListener, ClaudeStreamFrame};
 use crate::session::state::ClaudeSessionRoutingBand;
@@ -75,6 +76,8 @@ pub(crate) struct ClaudeRoutedFrame {
 pub(crate) struct ClaudeTurnAtRead {
     /// The run holding it, if a run did.
     pub(crate) lead: Option<ClaudeBoundRun>,
+    /// The same reservation even if the writer has since withdrawn the input.
+    pub(crate) opening: Option<Arc<ClaudeContinuationOpening>>,
 }
 
 /// A delivery a caller off a session's task hands the task.

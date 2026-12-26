@@ -429,6 +429,8 @@ pub(super) async fn prepare_adoption(
     // configuration still applies. Only the new fork can have accepted them.
     let active = servers.filter(|_| fork.is_some() || !record.needs_hook_fork);
     let result = DriverResumeResult::Resumed {
+        runs_settled: false,
+        carried_continue: None,
         live_route: live_route(record, thread_id, active),
         binding_id: binding_id.clone(),
         resume_handle: NonEmptyText::new(thread_id.to_owned())

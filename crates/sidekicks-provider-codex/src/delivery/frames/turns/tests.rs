@@ -135,6 +135,7 @@ async fn a_turn_too_long_for_the_window_is_reverted_before_its_failure() {
         run_id,
         binding_id,
         CodexTurnRequest {
+            held_target: None,
             messages: vec![CodexTurnMessage {
                 text: "Read every file.".to_owned(),
                 skills: Vec::new(),

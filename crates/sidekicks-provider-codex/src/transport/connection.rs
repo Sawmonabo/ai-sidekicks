@@ -14,7 +14,6 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sidekicks_contracts::app_identity::APP_DISPLAY_NAME;
 use sidekicks_contracts::jsonrpc::message::JsonRpcId;
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_provider::driver::contract::params_and_results::DriverCliVersionReport;
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_provider::port::raw_provider_messages::{
@@ -52,6 +51,7 @@ mod origin;
 mod receive;
 #[cfg(test)]
 pub(crate) mod scripted_service;
+mod turns;
 mod write;
 pub(crate) use write::CodexRequests;
 
@@ -392,27 +392,6 @@ impl CodexAppServerConnection {
     ) -> Result<Box<RawValue>, CodexError> {
         self.request_hooked(method, params, timeout, None, None)
             .await
-    }
-
-    /// Sends a turn or review start as [`Self::request_within`] does. If a stop
-    /// wins before the writer queues it, returns [`CodexError::TurnWithdrawn`].
-    /// Once queued, the run needs the answer to interrupt the actual turn.
-    pub(crate) async fn request_turn_start<Params: Serialize + Sync>(
-        &self,
-        method: &str,
-        params: &Params,
-        timeout: Duration,
-        run_id: RunId,
-        withdrawn: &CancellationToken,
-    ) -> Result<Box<RawValue>, CodexError> {
-        self.request_hooked(
-            method,
-            params,
-            timeout,
-            None,
-            Some(Dispatch::Run(run_id, withdrawn)),
-        )
-        .await
     }
 
     /// Send only while every guard still authorizes the start. After queueing,

@@ -19,25 +19,62 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use super::CodexWriterLeft;
+use super::{CodexServiceRecovery, CodexWriterLeft};
 use crate::app_server_protocol::TurnItemsView;
 use crate::notification_routing::CodexRoutedFrames;
 use crate::run::turn_end_waiters::CodexRecordExit;
 use crate::service::supervisor::{CodexService, CodexServiceId};
 use crate::session::calls::{CodexSessionCallDependencies, CodexSessionTask};
-use crate::session::establishment::answer_steer::CodexAnswerSteers;
 use crate::session::establishment::continuation::CodexHeldLeadContinue;
 use crate::session::establishment::helpers::{CodexReopenedHelper, order_parents_first};
 use crate::session::establishment::{CodexInPlaceOutcome, CodexSessionEstablishment};
-use crate::session::inbound::{CodexSessionCall, CodexSessionInbound};
+use crate::session::inbound::{CodexSessionCall, CodexSessionInbound, CodexSessionInboundSender};
 use crate::session::lifecycle_call::{
     CodexLifecycleCall, call_codex_lifecycle, let_go_codex_session_record,
 };
 use crate::session::owed_turn_ends::{end_owed_codex_helper_turn, end_owed_codex_turns};
-use crate::session::slots::CodexRecoveryGeneration;
+use crate::session::slots::{CodexRecoveryGeneration, CodexSessionClaim};
 use crate::session::state::CodexSessionRecord;
 use crate::transport::connection::CodexAppServerConnection;
 use crate::transport::diagnostics::CodexTransportDiagnostic;
+
+impl CodexServiceRecovery {
+    // What follows a resume run under `claim` on `service`, one rule for a recovery's resume and a
+    // build move's: a conversation the live service refused, or whose binding could not be
+    // opened, lets the session's record go, so it reads down, while one the service went down
+    // under keeps it for that service's next recovery; the relaunch is reported under the claim;
+    // and once the claim is let go, a failed resume tells the queue once that the session's
+    // process is gone, so its next run opens it again. Answers the resume's result.
+    pub(super) async fn settle_resumed(
+        &self,
+        service: &CodexService,
+        inbound: &CodexSessionInboundSender,
+        claim: CodexSessionClaim<'_>,
+        outcome: CodexInPlaceOutcome,
+    ) -> DriverResumeResult {
+        let session_id = inbound.session_id();
+        let mut result = outcome.result;
+        if let Some(steer) = outcome.answer_steer {
+            self.dependencies
+                .answer_steers
+                .send(steer, inbound, &mut result)
+                .await;
+        }
+        let is_failed = matches!(result, DriverResumeResult::Failed { .. });
+        if is_failed && !outcome.is_service_lost {
+            let_go_codex_session_record(inbound, CodexRecordExit::SessionContinues).await;
+            claim.vacate();
+        }
+        let result = self
+            .report_relaunch(service, &claim, session_id, result)
+            .await;
+        drop(claim);
+        if is_failed && let Some(listener) = self.dependencies.process_gone.port() {
+            listener.process_gone(session_id);
+        }
+        result
+    }
+}
 
 /// Close admission on each agent's own slot in supervisor event order. The lead's
 /// session directory never owns these queues, bindings or helper subscriptions.
@@ -100,8 +137,6 @@ pub(crate) struct CodexInPlaceResumeCall {
     /// The person's answers the session's held lead is owed, where a restart by the person or a
     /// send carries them.
     pub(crate) held_lead_continue: Option<CodexHeldLeadContinue>,
-    /// Sends the answers' steer to a held lead whose continuation Codex still runs.
-    pub(crate) answer_steers: Arc<CodexAnswerSteers>,
     /// The conversations a move let go on the service it left, `None` for a resume on the service
     /// the conversation already ran on.
     pub(crate) released: Option<CodexReleasedConversations>,
@@ -112,7 +147,6 @@ impl CodexInPlaceResumeCall {
     pub(crate) fn for_agent(
         record: &CodexSessionRecord,
         establishment: &Arc<CodexSessionEstablishment>,
-        answer_steers: &Arc<CodexAnswerSteers>,
     ) -> Option<Self> {
         Some(Self {
             establishment: Arc::clone(establishment),
@@ -123,7 +157,6 @@ impl CodexInPlaceResumeCall {
             },
             writer_left: super::never_left(),
             held_lead_continue: None,
-            answer_steers: Arc::clone(answer_steers),
             released: None,
         })
     }
@@ -202,7 +235,6 @@ pub(crate) async fn resume_codex_session_in_place(
         function_legs,
         writer_left,
         held_lead_continue,
-        answer_steers,
         released,
     } = resume;
     let held_lead_continue = held_lead_continue.filter(|held| {
@@ -222,12 +254,11 @@ pub(crate) async fn resume_codex_session_in_place(
             writer_left,
         )
         .await;
-    if task.record.thread_settings.agent.is_none()
-        && matches!(&resumed.outcome.result, DriverResumeResult::Resumed { runs, .. } if !runs.is_empty())
-    {
-        task.routing
-            .resumed_delivery_hold
-            .open(tokio::time::Instant::now());
+    let compares = |result: &DriverResumeResult| matches!(result, DriverResumeResult::Resumed { runs, .. } if !runs.is_empty());
+    let comparing =
+        task.record.thread_settings.agent.is_none() && compares(&resumed.outcome.result);
+    if comparing {
+        task.routing.resumed_delivery_hold.open_for(task.record);
     }
     let mut routed = resumed.routed;
     routed.extend(
@@ -242,7 +273,8 @@ pub(crate) async fn resume_codex_session_in_place(
     let is_resumed = matches!(resumed.outcome.result, DriverResumeResult::Resumed { .. });
     if let Some(connection) = resumed.connection.as_deref()
         && let Some(held) = &held_lead_continue
-        && let Some(answer_steer) = establishment
+    {
+        resumed.outcome.answer_steer = establishment
             .continue_held_lead_in_place(
                 task.record,
                 connection,
@@ -251,9 +283,16 @@ pub(crate) async fn resume_codex_session_in_place(
                 held,
                 &mut resumed.outcome.result,
             )
-            .await
-    {
-        answer_steers.send(answer_steer, task.record.inbound.clone());
+            .await;
+        // An idle conversation can gain its first named run here. Open
+        // before the actor reads its next queued frame, without restarting
+        // a comparison already in progress.
+        if !comparing
+            && task.record.thread_settings.agent.is_none()
+            && compares(&resumed.outcome.result)
+        {
+            task.routing.resumed_delivery_hold.open_for(task.record);
+        }
     }
     match (released, resumed.connection.as_deref()) {
         // A move whose new service was lost keeps the record on the service it was on, so the

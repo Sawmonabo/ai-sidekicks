@@ -322,6 +322,7 @@ impl RunQueue {
                 pauses,
                 engine,
                 providers,
+                releases: provider_sessions.continues.writes.clone(),
                 provider_sessions,
                 read_damaged_from_sequence,
                 recorder,
@@ -332,7 +333,6 @@ impl RunQueue {
                 sends,
                 session_lock,
                 this: this.clone(),
-                releases: TaskTracker::new(),
                 continuing_children: Mutex::default(),
                 #[cfg(test)]
                 resume_pause: sidekicks_std::pause_point::PausePoint::default(),
@@ -375,13 +375,18 @@ impl RunQueue {
         Arc::new(QueueLeadFreeRunner(self.this.clone()))
     }
 
-    /// The listener a driver tells of a held lead's continue it did not carry, which gives each
-    /// answer's continue mark back for the next relaunch; it holds the provider sessions weakly.
+    /// The queue settles a late receipt under the original hand after relaunch.
     pub fn continue_given_back_listener(&self) -> Arc<dyn ContinueGivenBackListener> {
-        Arc::new(ContinueGivenBack {
-            sessions: Arc::downgrade(&self.provider_sessions),
-            releases: self.releases.clone(),
-        })
+        self.provider_sessions
+            .continues
+            .listener
+            .get_or_init(|| {
+                Arc::new(ContinueGivenBack {
+                    queue: self.this.clone(),
+                    releases: self.releases.clone(),
+                })
+            })
+            .clone()
     }
 
     /// Checks all mentioned sessions in one read before admission or any delivery.

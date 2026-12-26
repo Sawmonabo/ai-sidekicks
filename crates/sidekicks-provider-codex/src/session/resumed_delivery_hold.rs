@@ -6,8 +6,13 @@
 //! a hold past its count or byte bound or release deadline fails the resume.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::Duration;
 
+use crate::app_server_protocol::{TURN_COMPLETED_METHOD, TURN_STARTED_METHOD};
+use crate::transport::connection::read_codex_object;
+use crate::turn_evidence::CodexTurnStatus;
+use serde::Deserialize;
 use serde_json::value::RawValue;
 use sidekicks_provider::driver::record_reading::WrittenItems;
 use tokio::time::Instant;
@@ -46,7 +51,7 @@ pub(crate) struct CodexResumedDeliveryHold {
     max_held_bytes: usize,
     release_deadline: Duration,
     /// When the open hold must be released by, `None` while it is closed.
-    deadline: Option<Instant>,
+    deadline: Option<Arc<Instant>>,
     /// The held notifications, in arrival order.
     held_frames: VecDeque<CodexResumedNotification>,
     /// The bytes of the held notifications' params.
@@ -80,9 +85,17 @@ impl CodexResumedDeliveryHold {
         }
     }
 
+    /// Open for the original queue so a held input shares this hold's deadline.
+    pub(crate) fn open_for(&mut self, record: &CodexSessionRecord) {
+        self.open(Instant::now());
+        if let Some(deadline) = &self.deadline {
+            record.inbound.answer_echo.during(deadline);
+        }
+    }
+
     /// Opens the hold at `now`, as `thread/resume` is sent.
     pub(crate) fn open(&mut self, now: Instant) {
-        self.deadline = Some(now + self.release_deadline);
+        self.deadline = Some(Arc::new(now + self.release_deadline));
         self.held_frames.clear();
         self.held_bytes = 0;
         self.failure = None;
@@ -97,7 +110,7 @@ impl CodexResumedDeliveryHold {
         params: Box<RawValue>,
         now: Instant,
     ) -> Option<CodexResumedNotification> {
-        let Some(deadline) = self.deadline else {
+        let Some(&deadline) = self.deadline.as_deref() else {
             return Some((method, params));
         };
         if self.failure.is_some() {
@@ -117,6 +130,41 @@ impl CodexResumedDeliveryHold {
         None
     }
 
+    /// A refused steer may need a fresh turn while the compare still
+    /// buffers the terminal frame. Do not consume or reorder any frame.
+    pub(crate) fn ended(&self, thread: &str, turn: &str) -> bool {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Frame {
+            thread_id: String,
+            turn: Turn,
+        }
+        #[derive(Deserialize)]
+        struct Turn {
+            id: String,
+            status: Option<String>,
+        }
+        for (method, params) in self.held_frames.iter().rev() {
+            if !matches!(method.as_str(), TURN_STARTED_METHOD | TURN_COMPLETED_METHOD) {
+                continue;
+            }
+            let Some(frame) = read_codex_object::<Frame>(params.get()) else {
+                return false;
+            };
+            if frame.thread_id == thread {
+                return method == TURN_COMPLETED_METHOD
+                    && frame.turn.id == turn
+                    && frame
+                        .turn
+                        .status
+                        .as_deref()
+                        .and_then(CodexTurnStatus::read)
+                        .is_some_and(CodexTurnStatus::is_terminal);
+            }
+        }
+        false
+    }
+
     /// Releases notifications in order at `now` after delivery learns which rows were written.
     /// Fails if the hold passed its bounds or deadline.
     pub(crate) fn release(
@@ -131,7 +179,7 @@ impl CodexResumedDeliveryHold {
         if let Some(failure) = self.failure.take() {
             return Err(failure);
         }
-        if deadline.is_some_and(|deadline| now >= deadline) {
+        if deadline.is_some_and(|deadline| now >= *deadline) {
             return Err(CodexResumedDeliveryHoldFailure::DeadlineExpired);
         }
         delivery.restore_written_items(written_items);

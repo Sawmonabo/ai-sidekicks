@@ -51,7 +51,7 @@ impl ClaudeSessionEstablishment {
         before_install: BeforeInstall,
     ) -> Result<SpawnedVersionBindingCarriers, ClaudeEstablishmentError>
     where
-        BeforeInstall: AsyncFnOnce(&LiveClaudeSession) -> Result<(), ClaudeEstablishmentError>,
+        BeforeInstall: AsyncFnOnce(&Arc<LiveClaudeSession>) -> Result<(), ClaudeEstablishmentError>,
     {
         let ClaudeSessionStart {
             claim,
@@ -150,11 +150,34 @@ impl ClaudeSessionEstablishment {
             ToolCallArgumentStore::new(&sources.data_folder, session_id),
             ClaudeFileToolWrites::start(Arc::clone(&sources.ports.file_tool_writes)),
         ));
-        if let Some(turn) = continued_turn {
+        // Reserve before any frame is read. Cancellation at any await before
+        // installation drops exactly this reservation, even without an error return.
+        let hold = if let Some(turn) = &continued_turn {
+            match self.routes.hold_continue(session_id, &turn.run, None) {
+                Ok(hold) => Some(hold),
+                Err(_) => {
+                    callback_tools.roll_back();
+                    return Err(crate::run::start::claude_session_unavailable(
+                        crate::session::errors::ClaudeSessionUnavailableReason::SessionTurnInFlight,
+                        session_id,
+                        Some(turn.run.run_id),
+                    )
+                    .into());
+                }
+            }
+        } else {
+            None
+        };
+        let (resume_environment, continuation) = continued_turn.map_or_default(|mut turn| {
             // The resumed process continues the turn itself, with no message to wait on.
-            let before = stream.continue_turn(&turn.run, turn.turn_number, turn.provider_turn_id);
-            stream.confirm_continued_turn(before);
-        }
+            let mut before =
+                stream.continue_turn(&turn.run, turn.turn_number, turn.provider_turn_id.take());
+            stream.confirm_continued_turn(&mut before);
+            (
+                std::mem::take(&mut turn.environment),
+                stream.expect_resume_prompt(turn),
+            )
+        });
         if let ClaudeConversationStart::Resume { resume_handle, .. } = &conversation {
             stream.expect_resumed_conversation(resume_handle.clone());
         }
@@ -239,6 +262,8 @@ impl ClaudeSessionEstablishment {
                 conversation,
                 listener,
                 turn_holds: Some(ClaudeTurnHolds {
+                    resume_environment,
+                    continuation,
                     routes: Arc::clone(&self.routes),
                     session_id,
                     exports: Arc::clone(&self.task_services.exports),
@@ -384,6 +409,9 @@ impl ClaudeSessionEstablishment {
         if let Err(live) = claim.install(Arc::clone(&live)) {
             self.end_unadopted_live(&started, &live).await;
             return Err(ClaudeEstablishmentError::Closed);
+        }
+        if let Some(mut hold) = hold {
+            hold.installed();
         }
         self.task_services
             .idle_sleep

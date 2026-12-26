@@ -41,10 +41,12 @@ async fn a_persons_restart_carries_the_held_leads_answers_in_place() {
     let run_id = new_run_id();
     let card = ApprovalRequestId::try_from(mint_uuid_v7()).expect("a minted UUID is an ask's id");
     let held_lead_continue = CodexHeldLeadContinue {
+        hand: mint_runtime_binding_id(),
         thread: TEST_THREAD.to_owned(),
         account: session.task.record.provider_account_id.clone(),
         cancel: tokio_util::sync::CancellationToken::new(),
         held_run_continue: HeldRunContinue {
+            dispatch: None,
             lead_run_id: run_id,
             entries: vec![ContinueEntry {
                 run_id,
@@ -79,7 +81,6 @@ async fn a_persons_restart_carries_the_held_leads_answers_in_place() {
         function_legs: ResumeFunctionLegs::default(),
         writer_left: never_left(),
         held_lead_continue: Some(held_lead_continue),
-        answer_steers: session.answer_steers(),
         released: None,
     };
     let mut turn_starts: Vec<Value> = Vec::new();
@@ -100,7 +101,12 @@ async fn a_persons_restart_carries_the_held_leads_answers_in_place() {
                 Some("thread/settings/update") => json!({}),
                 Some("turn/start") => {
                     turn_starts.push(sent.clone());
-                    turn_reply("turn-answers")
+                    let mut started = turn_reply("turn-answers");
+                    started["turn"]["items"] = json!([{
+                        "type": "userMessage", "id": "answer",
+                        "clientId": sent["params"]["clientUserMessageId"],
+                    }]);
+                    started
                 }
                 Some("account/read") => json!({"account": null}),
                 Some("account/rateLimits/read") => json!({"rateLimits": null}),

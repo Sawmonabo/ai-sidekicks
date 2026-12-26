@@ -501,6 +501,7 @@ async fn a_turn_start_racing_a_rewind_waits_until_the_revert_is_done() {
                 run_id,
                 binding_id,
                 CodexTurnRequest {
+                    held_target: None,
                     messages: vec![CodexTurnMessage {
                         text: "Go on.".to_owned(),
                         skills: Vec::new(),

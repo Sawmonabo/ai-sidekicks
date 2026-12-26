@@ -560,38 +560,6 @@ impl CodexServiceRecovery {
         Some(self.settle_resumed(service, inbound, claim, outcome).await)
     }
 
-    // What follows a resume run under `claim` on `service`, one rule for a recovery's resume and a
-    // build move's: a conversation the live service refused, or whose binding could not be
-    // opened, lets the session's record go, so it reads down, while one the service went down
-    // under keeps it for that service's next recovery; the relaunch is reported under the claim;
-    // and once the claim is let go, a failed resume tells the queue once that the session's
-    // process is gone, so its next run opens it again. Answers the resume's result.
-    async fn settle_resumed(
-        &self,
-        service: &CodexService,
-        inbound: &CodexSessionInboundSender,
-        claim: CodexSessionClaim<'_>,
-        outcome: CodexInPlaceOutcome,
-    ) -> DriverResumeResult {
-        let session_id = inbound.session_id();
-        let CodexInPlaceOutcome {
-            result,
-            is_service_lost,
-        } = outcome;
-        let is_failed = matches!(result, DriverResumeResult::Failed { .. });
-        if is_failed && !is_service_lost {
-            let_go_codex_session_record(inbound, CodexRecordExit::SessionContinues).await;
-            claim.vacate();
-        }
-        self.report_relaunch(service, &claim, session_id, result.clone())
-            .await;
-        drop(claim);
-        if is_failed && let Some(listener) = self.dependencies.process_gone.port() {
-            listener.process_gone(session_id);
-        }
-        result
-    }
-
     // Open this provider's cursor first so even immediate deliveries reach the right run.
     // A session closed or replaced while resuming answers `None` and forgets the cursor.
     async fn resume_claimed(
@@ -621,6 +589,7 @@ impl CodexServiceRecovery {
                     cause,
                 };
                 return Some(CodexInPlaceOutcome {
+                    answer_steer: None,
                     result: compose_failed_resume(None, &error).await,
                     is_service_lost: false,
                 });
@@ -633,7 +602,6 @@ impl CodexServiceRecovery {
             function_legs,
             writer_left,
             held_lead_continue,
-            answer_steers: Arc::clone(&self.dependencies.answer_steers),
             released,
         };
         let resumed = call_codex_session(inbound, |reply| CodexSessionCall::ResumeInPlace {
@@ -644,6 +612,7 @@ impl CodexServiceRecovery {
         .ok();
         if resumed.is_none() {
             let gone = DriverResumeResult::Failed {
+                carried_continue: None,
                 recovery_condition: RecoveryCondition::RecoveryNeeded,
                 failure: "The session closed or opened anew while its conversation resumed."
                     .to_owned(),
@@ -661,9 +630,8 @@ impl CodexServiceRecovery {
         service: &CodexService,
         claim: &CodexSessionClaim<'_>,
         session_id: SessionId,
-        result: DriverResumeResult,
-    ) {
-        let is_resumed = matches!(result, DriverResumeResult::Resumed { .. });
+        mut result: DriverResumeResult,
+    ) -> DriverResumeResult {
         if let DriverResumeResult::Failed {
             failure,
             provider_failure_detail,
@@ -677,9 +645,28 @@ impl CodexServiceRecovery {
                 "a codex conversation could not be resumed after its service came back"
             );
         }
-        if !self.record_relaunch(service, session_id, result).await && is_resumed {
+        let recorded = self
+            .record_relaunch(service, session_id, result.clone())
+            .await;
+        let DriverResumeResult::Resumed {
+            carried_continue,
+            runs_settled,
+            ..
+        } = &mut result
+        else {
+            return result;
+        };
+        if !recorded {
             self.let_go_unrecorded(claim, session_id).await;
+            return DriverResumeResult::Failed {
+                carried_continue: *carried_continue,
+                recovery_condition: RecoveryCondition::RecoveryNeeded,
+                failure: "The resumed Codex session could not be recorded.".to_owned(),
+                provider_failure_detail: None,
+            };
         }
+        *runs_settled = true;
+        result
     }
 
     // Whether the session directory recorded the relaunch; a failure, an unregistered directory

@@ -57,11 +57,8 @@ impl CodexSessionIntake {
                     let _stale = reply.send(true);
                     return;
                 }
-                let Some(resume) = CodexInPlaceResumeCall::for_agent(
-                    record,
-                    &parts.establishment,
-                    &parts.answer_steers,
-                ) else {
+                let Some(resume) = CodexInPlaceResumeCall::for_agent(record, &parts.establishment)
+                else {
                     let _unbound = reply.send(false);
                     return;
                 };

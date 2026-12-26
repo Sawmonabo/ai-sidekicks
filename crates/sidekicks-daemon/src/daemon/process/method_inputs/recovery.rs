@@ -144,6 +144,7 @@ pub(super) fn build_recovery_services(
         approvals: Arc::clone(&session.approvals.service),
         plans: Arc::clone(&session.plans),
         providers: Arc::clone(registry),
+        delivery: session.queue.delivery(),
     }));
     let decisions = Arc::new(RecoveryDecisions::new(
         Arc::clone(reads),

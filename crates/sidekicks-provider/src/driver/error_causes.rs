@@ -147,6 +147,7 @@ pub fn failed_resume(
     error: &(dyn Error + 'static),
 ) -> DriverResumeResult {
     DriverResumeResult::Failed {
+        carried_continue: None,
         recovery_condition,
         failure: describe_error(error),
         provider_failure_detail: read_provider_failure_words(error).cloned(),

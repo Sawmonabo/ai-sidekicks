@@ -58,12 +58,15 @@ impl ClaudeDeliveryStream {
                     return;
                 }
                 session.unmark_now_steer(command_uuid);
-                let (message, written_run_id) = {
+                let (message, written_run_id, rollback) = {
                     let mut prompts = session.lock_prompts();
                     let message = prompts.pending_message(session.session_id, command_uuid);
-                    let run = prompts.record_dropped(session.session_id, command_uuid);
-                    (message, run)
+                    let (run, rollback) = prompts.drop_input(session.session_id, command_uuid);
+                    (message, run, rollback)
                 };
+                if let Some(rollback) = rollback {
+                    rollback();
+                }
                 if let (Some(message), Some(listener)) =
                     (message, self.dependencies.message_taken.port())
                 {
@@ -91,9 +94,16 @@ impl ClaudeDeliveryStream {
             .routes
             .lead_run_on(session.session_id)
             .map(|lead| lead.run_id);
-        let taken = session
-            .lock_prompts()
-            .record_taken(session.session_id, uuid, lead);
+        let taken = {
+            let unnamed = sidekicks_std::mutex_lock::lock(&session.resumed_conversation).is_some();
+            let mut prompts = session.lock_prompts();
+            // Unnamed arrivals are drained on exit. The original transcript
+            // can still prove these exact ids before their process is forgotten.
+            if unnamed && prompts.defer_unnamed_continue(session.session_id, uuid) {
+                return;
+            }
+            prompts.record_taken(session.session_id, uuid, lead)
+        };
         let Some(taken) = taken else {
             return;
         };

@@ -308,6 +308,7 @@ impl CodexFasterModelRetries {
                 params.run_id,
                 binding_id.clone(),
                 CodexTurnRequest {
+                    held_target: None,
                     messages: input.messages,
                     client_message_ids: input.client_message_ids,
                     // The fork already selected the faster model and kept the session's effort.

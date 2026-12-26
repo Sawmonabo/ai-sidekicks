@@ -282,6 +282,9 @@ impl ClaudeProcessChannel for ScriptedChannel {
     }
 
     fn write_user_frame(&self, frame: ClaudeUserFrame) -> BoxFuture<'_, ClaudeWriteAttempt> {
+        if let Some(hand) = &frame.continuation {
+            hand.queued();
+        }
         self.record(ScriptedWrite::User(
             serde_json::to_value(&frame).expect("a user frame serializes"),
         ));
@@ -291,6 +294,9 @@ impl ClaudeProcessChannel for ScriptedChannel {
             if let Some(hold) = hold {
                 // A dropped sender releases the write too.
                 hold.await.unwrap_or(());
+            }
+            if let Some(hand) = frame.continuation {
+                hand.finish(failure.map_or(Ok(()), Err));
             }
             match failure {
                 None => ClaudeWriteAttempt::Written,
@@ -337,5 +343,3 @@ impl ScriptedChannel {
         }
     }
 }
-
-impl ScriptedWrite {}

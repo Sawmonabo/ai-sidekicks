@@ -381,7 +381,6 @@ impl TestCodexSession {
             run_start: Arc::clone(&self.run_start),
             dispatch: Arc::clone(&self.engine) as _,
             continue_given_back: Arc::clone(&self.task.ports.continue_given_back),
-            tasks: TaskTracker::new(),
         }))
     }
 }
@@ -408,6 +407,7 @@ impl TestCodexSession {
             Arc::new(PortRegistration::new("provider accounts")),
         );
         CodexSessionEstablishment::new(CodexSessionEstablishmentDependencies {
+            continue_given_back: Arc::clone(&self.task.ports.continue_given_back),
             slots: Arc::clone(&self.slots),
             agent: None,
             services,

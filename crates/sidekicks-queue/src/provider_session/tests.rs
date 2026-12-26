@@ -32,8 +32,8 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
 use sidekicks_provider::driver::error_causes::ExecutableUnresolvable;
 use sidekicks_provider::driver::session_control::{
-    DriverResumeResult, ProviderTurnAnswer, ResumeSessionParams, SessionToolServer,
-    answer_every_run_gone,
+    ContinueReceipt, DriverResumeResult, ProviderTurnAnswer, ResumeSessionParams,
+    SessionToolServer, answer_every_run_gone,
 };
 use sidekicks_provider::driver::test_registry::{
     first_provider, new_run_id, registry_of_first_providers, second_provider,
@@ -287,6 +287,7 @@ impl Opening {
                 if is_refused.load(Ordering::SeqCst) {
                     return async {
                         Ok(DriverResumeResult::Failed {
+                            carried_continue: None,
                             recovery_condition: RecoveryCondition::RecoveryNeeded,
                             failure: "the provider refused the resume".to_owned(),
                             provider_failure_detail: FreeFormText::new(
@@ -305,6 +306,10 @@ impl Opening {
                     .then(|| params.binding_id.clone());
                 let store = Arc::clone(&store);
                 let mut runs = answer_every_run_gone(&params.live_runs);
+                let carried_continue = params
+                    .held_run_continue
+                    .as_ref()
+                    .map(|held| ContinueReceipt::Delivered(held.lead_run_id));
                 if let Some(held_run_continue) = &params.held_run_continue {
                     for answer in &mut runs {
                         if answer.run_id == held_run_continue.lead_run_id {
@@ -317,6 +322,8 @@ impl Opening {
                         take_row(&store, taken, earlier_run_id).await;
                     }
                     Ok(DriverResumeResult::Resumed {
+                        runs_settled: false,
+                        carried_continue,
                         live_route: Default::default(),
                         binding_id,
                         resume_handle: NonEmptyText::new("conversation-1".to_owned())

@@ -140,7 +140,7 @@ impl ClaudeDriver {
         if answer.has_started_process {
             parts.restarts.forget_crash_marks(session_id);
         }
-        self.send_held_lead_answers(session_id, answer).await
+        self.send_held_lead_answers(answer).await
     }
 
     /// The restart of a session whose process stayed down, by the person or by the next send
@@ -176,23 +176,48 @@ impl ClaudeDriver {
         if is_failed && !answer.has_process_ended {
             parts.restarts.forget_crash_marks(session_id);
         }
-        self.send_held_lead_answers(session_id, answer).await
+        self.send_held_lead_answers(answer).await
     }
 
     // `answer`'s result, once the live process it answered on is sent the person's answers on the
     // held lead's turn it names, where it names one. Fails as that send fails.
     async fn send_held_lead_answers(
         &self,
-        session_id: SessionId,
         answer: ClaudeResumeAnswer,
     ) -> Result<DriverResumeResult, DriverError> {
-        if let Some((turn, answers)) = answer.live_turn_to_continue {
-            self.parts()?
-                .run_controls
-                .continue_held_lead(session_id, turn, answers)
-                .await?;
+        use crate::session::establishment::resume::ClaudeHeldResume;
+        let mut result = answer.result;
+        let (input, pending) = match answer.live_turn_to_continue {
+            Some(ClaudeHeldResume::Live(input)) => (Some(input), None),
+            Some(ClaudeHeldResume::Started(pending, input)) => (input, Some(pending)),
+            None => return Ok(result),
+        };
+        if let Some(turn) = input {
+            let session_id = turn.live.session_id;
+            let receipt = match self.parts()?.run_controls.continue_held_lead(turn).await {
+                Ok(receipt) => receipt,
+                Err(error) if pending.as_ref().is_some_and(|owner| owner.is_live()) => {
+                    record_unheard_claude_failure(
+                        DriverDiagnosticKind::ProcessReportFailed,
+                        session_id,
+                        "the held answer after Claude Code resumed",
+                        &error,
+                    );
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            if let DriverResumeResult::Resumed {
+                carried_continue, ..
+            } = &mut result
+            {
+                *carried_continue = receipt;
+            }
         }
-        Ok(answer.result)
+        if let Some(owner) = pending {
+            owner.answered();
+        }
+        Ok(result)
     }
 
     /// Where the session's process stands: a live process is `Live`; a restart waiting out its

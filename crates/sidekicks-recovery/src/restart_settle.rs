@@ -29,6 +29,7 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::run_control::{FindTakenMessagesParams, TakenMessages};
 use sidekicks_provider::run::state_entry::RunStateEntry;
+use sidekicks_queue::delivery::QueueDelivery;
 use sidekicks_queue::delivery::run_end::stop_message_ends_with_taken;
 use sidekicks_session::driver_resolution::{LiveRunDriverError, read_run_driver};
 use sidekicks_session::interventions::store::{
@@ -81,6 +82,8 @@ pub struct RestartSettleDeps {
     /// The drivers, found by the provider each run is bound to, whose record of a run's
     /// conversation says which of its waiting messages it took before the person's Stop.
     pub providers: Arc<ProviderRegistry>,
+    /// Identifies messages awaiting a held continuation's own receipt at stop.
+    pub delivery: QueueDelivery,
 }
 
 /// Settles what a restart left in one session.
@@ -473,14 +476,16 @@ impl RestartSettle {
             return Ok(Vec::new());
         }
         let (session_id, run_id) = (live_run.run.session_id, live_run.run_id);
-        let message_ids = self
+        let waiting = self
             .deps
             .reads
             .read(ReadLength::Short, move |reader| {
-                let waiting = QueueItemReader::new(reader).list_waiting_for_run(&run_id)?;
-                Ok::<_, RunEngineError>(waiting_message_ids(waiting))
+                QueueItemReader::new(reader)
+                    .list_waiting_for_run(&run_id)
+                    .map_err(RunEngineError::from)
             })
             .await?;
+        let message_ids = waiting_message_ids(&self.deps.delivery, session_id, waiting);
         if message_ids.is_empty() {
             return Ok(Vec::new());
         }

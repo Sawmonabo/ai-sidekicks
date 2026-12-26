@@ -38,6 +38,7 @@ use crate::service::supervisor::running_turns::CodexTurnLease;
 use crate::session::calls::CodexSessionTask;
 use crate::session::controls::update_codex_session_mode;
 use crate::session::errors::CodexError;
+use crate::session::establishment::answer_steer::CodexAnswerTarget;
 use crate::session::fork::bind_codex_first_run;
 use crate::session::fork::config_change::CodexConfigForks;
 use crate::session::slots::no_live_session_refusal;
@@ -54,6 +55,8 @@ use crate::transport::diagnostics::{CodexTeardownStep, CodexTransportDiagnostic}
 /// what the turn carries.
 #[derive(Clone, Debug)]
 pub(crate) struct CodexTurnRequest {
+    /// The original owner when this turn carries a held answer after the steer ended.
+    pub(crate) held_target: Option<Arc<CodexAnswerTarget>>,
     /// The messages.
     pub(crate) messages: Vec<CodexTurnMessage>,
     /// The ids the messages went under, which an undo's cut later names.
@@ -122,6 +125,8 @@ pub(crate) enum CodexTurnBeginAnswer {
 
 /// A turn's start the record took, to send off the task.
 pub(crate) struct CodexTurnSend {
+    /// A held fallback must open a new turn, never reuse a named or active one.
+    pub(crate) excluded_turns: Vec<String>,
     /// The connection the turn goes on.
     pub(crate) connection: Arc<CodexAppServerConnection>,
     /// The conversation it starts on.
@@ -225,6 +230,16 @@ pub(crate) async fn begin_codex_turn_start(
             run_id: begin.run_id,
         });
     }
+    let held_target = match &begin.turn {
+        CodexTurnKind::Message(turn) => turn.held_target.clone(),
+        CodexTurnKind::Review { .. } => None,
+    };
+    if held_target
+        .as_ref()
+        .is_some_and(|target| !target.matches(record))
+    {
+        return CodexTurnBeginAnswer::Refused(no_live_session_refusal(session_id));
+    }
     if dependencies
         .run_routes
         .binding_for(begin.run_id)
@@ -268,15 +283,22 @@ pub(crate) async fn begin_codex_turn_start(
     };
     record.stage_model_change(model.as_deref(), larger_window);
     if record.is_config_fork_owed || record.needs_browser_reopen() {
+        // An answer accepted for the prior thread cannot start its replacement.
+        if held_target.is_some() {
+            return CodexTurnBeginAnswer::Refused(no_live_session_refusal(session_id));
+        }
         return CodexTurnBeginAnswer::ForkOwed;
     }
     let connection = match record.service.connection() {
         Ok(connection) => connection,
         Err(error) => return CodexTurnBeginAnswer::Refused(error),
     };
-    let payer = record
-        .service
-        .hold_payer(&record.provider_account_id, &connection);
+    let payer = match &held_target {
+        Some(target) => target.hold(&connection),
+        None => record
+            .service
+            .hold_payer(&record.provider_account_id, &connection),
+    };
     // A switch may have won the race with admission. Let the session process
     // its AccountMoved message before preparing another start.
     if let Some(held) = record.service.dependencies().switching.held_login() {
@@ -302,6 +324,11 @@ pub(crate) async fn begin_codex_turn_start(
         return CodexTurnBeginAnswer::Refused(CodexError::TurnWithdrawn {
             run_id: begin.run_id,
         });
+    }
+    if held_target.as_ref().is_some_and(|target| {
+        !target.matches(record) || !target.resume_run(&dependencies.run_routes, begin.run_id)
+    }) {
+        return CodexTurnBeginAnswer::Refused(no_live_session_refusal(session_id));
     }
     let adoption = dependencies
         .adoptions
@@ -340,7 +367,13 @@ pub(crate) async fn begin_codex_turn_start(
         opening,
     });
     let params = run_turn.as_ref().map(|(params, _)| params.clone());
+    let excluded_turns = held_target.map_or_default(|_| {
+        let mut turns = record.turn_boundaries.clone();
+        turns.extend(record.active_turns.iter().map(|(id, _)| id.clone()));
+        turns
+    });
     CodexTurnBeginAnswer::Ready(Box::new(CodexTurnSend {
+        excluded_turns,
         connection,
         thread_id: record.thread_id.clone(),
         params,

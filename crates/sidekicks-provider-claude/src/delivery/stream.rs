@@ -336,13 +336,12 @@ impl ClaudeDeliveryStream {
                 run_id: turn.run_id,
                 binding_id: turn.binding_id,
             });
-        let lead = if is_command_turn {
-            None
+        let turn = if turn_at_read.lead.is_some() {
+            turn_at_read
         } else {
-            open_turn
-                .or(turn_at_read.lead)
-                .or_else(|| self.dependencies.routes.lead_run_on(session.session_id))
+            session.turn_at_read()
         };
+        let lead = open_turn.or(turn.lead).filter(|_| !is_command_turn);
         let compaction = ClaudeCompactionFrame {
             kind: &kind,
             frame_kind,
@@ -402,13 +401,34 @@ impl ClaudeDeliveryStream {
                  a failure with Claude Code's own words",
             );
         }
+        if is_result
+            || matches!(
+                kind,
+                ClaudeWireFrameKind::Assistant | ClaudeWireFrameKind::User
+            )
+        {
+            session
+                .observe_resume_prompt(&lead, &kind, message.as_ref())
+                .await;
+        }
         let is_model_frame = is_result
             || matches!(
                 kind,
                 ClaudeWireFrameKind::StreamEvent | ClaudeWireFrameKind::Assistant
             );
-        self.open_turn(session, &lead, is_model_frame).await;
-        if self.dependencies.dialogs.observe_turn_frame(lead.run_id) {
+        let may_open = is_model_frame
+            || turn.opening.as_ref().is_none_or(|opening| {
+                opening.permits(
+                    message
+                        .as_ref()
+                        .filter(|frame| frame.is_taken_echo())
+                        .and_then(ClaudeMessageFrame::uuid),
+                )
+            });
+        if may_open {
+            self.open_turn(session, &lead, is_model_frame).await;
+        }
+        if may_open && self.dependencies.dialogs.observe_turn_frame(lead.run_id) {
             // An answer no write or check settled reached Claude Code, which runs the turn again.
             let running = RunStateReport {
                 expected_state: Some(RunState::WaitingForInput),

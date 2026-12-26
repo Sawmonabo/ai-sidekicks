@@ -1,7 +1,5 @@
-//! The provider's answer for each live run a session's resume named, handed on before the resumed
-//! binding is recorded, so each run is settled before it goes live on the resumed process; a run
-//! the resume's continue carries on from a wait whose asks are all answered is moved to running
-//! first.
+//! The provider reports each live run before the resumed binding is recorded.
+//! Confirmation of a held answer can arrive with that report or later.
 
 use std::error::Error;
 use std::sync::Arc;
@@ -25,23 +23,21 @@ pub struct ResumedRuns {
     pub runs: Vec<ResumedRunAnswer>,
 }
 
-/// Takes the runs a resume found, after the provider answered and before the resumed binding is
-/// recorded; the caller holds the session's transition lock, so an implementation takes no lock
-/// of its own on the session. An error leaves the resumed binding unrecorded.
+/// Settles resumed runs and confirmed answers under the caller's session transition lock.
+/// Implementations must not take the session lock again.
 pub trait ResumedRunsIngress: Send + Sync {
     /// Settles each run of `resumed` as the provider's answer for it says, reading what the
-    /// provider holds of the session's conversation through `driver`, the driver that resumed it.
+    /// provider holds through `driver`. An error leaves the resumed binding unrecorded.
     fn take_resumed_runs(
         &self,
         driver: Arc<dyn ProviderDriver>,
         resumed: ResumedRuns,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>>;
 
-    /// Moves each of `runs`, waiting on the person in the state named beside it with every ask
-    /// answered, to `running`, as the resume's continue carries its answers on; a run that moved
-    /// since is left as it is. Called before the runs are taken. Fails as a move's write fails.
+    /// Moves each answered run to running only at the waiting state and version captured
+    /// before dispatch. A retry skips runs that moved and returns any other write failure.
     fn continue_answered_runs(
         &self,
-        runs: Vec<(RunId, RunState)>,
+        runs: Vec<(RunId, RunState, i64)>,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>>;
 }

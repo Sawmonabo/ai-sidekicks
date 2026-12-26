@@ -6,7 +6,6 @@
 use std::error::Error;
 use std::sync::Arc;
 
-use crate::divergence::{RecoveryDecisionError, RecoveryDecisions};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::run::id::RunId;
@@ -22,13 +21,16 @@ use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_queue::delivery::{DeliveryError, QueueDelivery};
 use sidekicks_queue::provider_session::resumed_runs::{ResumedRuns, ResumedRunsIngress};
 use sidekicks_session::interventions::service::{InterventionError, InterventionService};
+use sidekicks_session::interventions::store::run_at_version_statement;
 use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord};
 use sidekicks_session::run::engine::errors::RunEngineError;
 use sidekicks_session::run::read::{RunStateReader, read_run_provider};
 use sidekicks_session::run::refusals::RunRefusal;
 use sidekicks_session::run::restart::ResumedRunMove;
-use sidekicks_session::run::state_change::{RunStateChange, RunWriteCompanions};
+use sidekicks_session::run::state_change::{RunStateChange, RunWriteCompanions, RunWriteError};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
+
+use crate::divergence::{RecoveryDecisionError, RecoveryDecisions};
 
 /// The run, queue and recovery history statements the resumed runs share.
 pub const RESUMED_RUNS_STATEMENT_CAPACITY: usize = 6;
@@ -202,11 +204,8 @@ impl ResumedRunsFinalize {
             .await
     }
 
-    // Looks the session's waiting messages up by their ids in the record `driver` keeps of the
-    // session's conversation, admitting each it holds into lead run `run_id`; answers the turn the
-    // run is finalized from: `answered`, or gone where the record is unreadable, since what the
-    // provider holds is unknown, beside the messages still waiting for the run and the companions
-    // that end them not delivered in its write. A read with no answer back leaves both.
+    // A held continuation has its own receipt. Only ordinary messages can be admitted
+    // by this lookup or ended by an unreadable record.
     async fn settle_sent(
         &self,
         driver: &dyn ProviderDriver,
@@ -214,7 +213,18 @@ impl ResumedRunsFinalize {
         run_id: RunId,
         answered: ProviderTurnAnswer,
     ) -> Result<SentSettle, ResumedRunsFinalizeError> {
-        let message_ids = self.read_waiting_messages(session_id).await?;
+        let delivery = &self.deps.delivery;
+        let waiting = self
+            .deps
+            .decisions
+            .reads
+            .read(ReadLength::Short, move |reader| {
+                QueueItemReader::new(reader)
+                    .list(&session_id, None, Some(QueueItemState::Queued))
+                    .map_err(ResumedRunsFinalizeError::from)
+            })
+            .await?;
+        let message_ids = waiting_message_ids(delivery, session_id, waiting);
         if message_ids.is_empty() {
             return Ok((answered, None));
         }
@@ -227,10 +237,7 @@ impl ResumedRunsFinalize {
             .await;
         match found {
             Ok(TakenMessages { taken }) => {
-                self.deps
-                    .delivery
-                    .admit_taken_after_restart(run_id, &taken)
-                    .await?;
+                delivery.admit_taken_after_restart(run_id, &taken).await?;
                 Ok((answered, None))
             }
             Err(unanswered @ DriverError::Unanswered(_)) => {
@@ -238,8 +245,7 @@ impl ResumedRunsFinalize {
                     session_id = %session_id,
                     run_id = %run_id,
                     error = &unanswered as &(dyn Error + 'static),
-                    "the provider's record of a resumed run gave no answer; its waiting messages \
-                     go again under their own ids"
+                    "the provider gave no answer for the queried messages of a resumed run"
                 );
                 Ok((answered, None))
             }
@@ -248,32 +254,12 @@ impl ResumedRunsFinalize {
                     session_id = %session_id,
                     run_id = %run_id,
                     error = &unreadable as &(dyn Error + 'static),
-                    "the provider's record of a resumed run could not be read; its waiting \
-                     messages end not delivered and the run ends"
+                    "the resumed run's provider record was unreadable for the queried messages"
                 );
-                let unread = self.deps.delivery.read_unread_ends(run_id).await?;
+                let unread = delivery.read_unread_ends(run_id, &message_ids).await?;
                 Ok((ProviderTurnAnswer::Gone, Some(unread)))
             }
         }
-    }
-
-    // The ids of the session's lead messages still waiting, in the queue's order.
-    async fn read_waiting_messages(
-        &self,
-        session_id: SessionId,
-    ) -> Result<Vec<QueueItemId>, ResumedRunsFinalizeError> {
-        self.deps
-            .decisions
-            .reads
-            .read(ReadLength::Short, move |reader| {
-                let waiting = QueueItemReader::new(reader).list(
-                    &session_id,
-                    None,
-                    Some(QueueItemState::Queued),
-                )?;
-                Ok::<_, ResumedRunsFinalizeError>(waiting_message_ids(waiting))
-            })
-            .await
     }
 }
 
@@ -293,30 +279,34 @@ impl ResumedRunsIngress for ResumedRunsFinalize {
 
     fn continue_answered_runs(
         &self,
-        runs: Vec<(RunId, RunState)>,
+        runs: Vec<(RunId, RunState, i64)>,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
         async move {
-            for (run_id, waiting) in runs {
-                let moved = self
-                    .deps
-                    .decisions
-                    .engine
-                    .transition(
-                        RunStateChange {
-                            expected_state: Some(waiting),
-                            ..RunStateChange::new(
-                                run_id,
-                                RunStateEntry::Running {
-                                    execution_posture: None,
-                                },
-                            )
+            let engine = &self.deps.decisions.engine;
+            for (run_id, waiting, version) in runs {
+                let change = RunStateChange {
+                    expected_state: Some(waiting),
+                    ..RunStateChange::new(
+                        run_id,
+                        RunStateEntry::Running {
+                            execution_posture: None,
                         },
-                        RunWriteCompanions::default(),
                     )
-                    .await;
-                match moved {
-                    // A run that moved since is left as it now is.
-                    Ok(_) | Err(RunEngineError::Refused(RunRefusal::InvalidTransition { .. })) => {}
+                };
+                // The swap advances the version before this guard runs in the same write.
+                let mut companions = RunWriteCompanions::default();
+                companions
+                    .statements
+                    .push(run_at_version_statement(&run_id, version + 1));
+                match engine.transition(change, companions).await {
+                    Ok(_)
+                    | Err(
+                        RunEngineError::Refused(RunRefusal::InvalidTransition { .. })
+                        | RunEngineError::Change(RunWriteError::CompanionRefused {
+                            companion_index: 0,
+                            ..
+                        }),
+                    ) => {}
                     Err(failure) => return Err(failure.into()),
                 }
             }
@@ -326,12 +316,16 @@ impl ResumedRunsIngress for ResumedRunsFinalize {
     }
 }
 
-/// The ids of the messages among `waiting`, in its order: the only items a provider's record of a
-/// conversation can hold, since a review is never handed.
-pub(crate) fn waiting_message_ids(waiting: Vec<QueueItemRecord>) -> Vec<QueueItemId> {
+/// The messages whose queue ids can prove delivery at resume or stop, in queue order.
+pub(crate) fn waiting_message_ids(
+    delivery: &QueueDelivery,
+    session_id: SessionId,
+    waiting: Vec<QueueItemRecord>,
+) -> Vec<QueueItemId> {
+    let held = delivery.held_continue_messages(session_id);
     waiting
         .into_iter()
-        .filter(|item| item.body.as_message().is_some())
+        .filter(|item| item.body.as_message().is_some() && !held.contains(&item.id))
         .map(|item| item.id)
         .collect()
 }

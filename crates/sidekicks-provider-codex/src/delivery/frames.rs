@@ -207,7 +207,7 @@ pub(crate) struct CodexFrameDispatch {
     pub(crate) turn_tasks: Vec<TurnTasksUpdate>,
     /// The leads whose held continuation ended without carrying the person's answers, whose
     /// continue the queue gives back.
-    pub(crate) continues_given_back: Vec<RunId>,
+    pub(crate) continues_given_back: Vec<(RunId, RuntimeBindingId)>,
 }
 
 /// How a turn's run stands when one of its frames arrives.

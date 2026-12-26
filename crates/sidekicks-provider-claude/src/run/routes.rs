@@ -31,6 +31,7 @@ use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 mod children;
+pub(crate) mod continuation;
 
 /// How many changes of one session's turn holder the routes keep for the export's time join; past
 /// it the oldest goes, and a request that began before every kept change counts on no run.
@@ -147,6 +148,9 @@ enum TurnHolder {
 struct TurnState {
     holder: Option<TurnHolder>,
     changes: u64,
+    // A completed delivery can wake waiters without changing the holder.
+    holder_generation: u64,
+    opening: Option<Arc<continuation::ClaudeContinuationOpening>>,
 }
 
 // One change of who holds a session's turn: the run that took it with its binding, or none, from
@@ -204,6 +208,8 @@ impl RouteTables {
                     answer = Some(outcome);
                     if is_changed {
                         state.changes += 1;
+                        state.holder_generation += 1;
+                        state.opening = None;
                     }
                     is_changed
                 });
@@ -214,6 +220,7 @@ impl RouteTables {
                 let (is_changed, outcome) = change(&mut state);
                 if is_changed {
                     state.changes += 1;
+                    state.holder_generation += 1;
                     turn.insert(watch::Sender::new(state));
                 }
                 outcome
@@ -414,19 +421,8 @@ impl ClaudeRunRoutes {
         binding_id: RuntimeBindingId,
         opener: ClaudeTurnOpener,
     ) -> Result<(), TurnHeld> {
-        let mut tables = self.lock();
-        tables.change_turn(session_id, |state| {
-            take_turn(state, run_id, opener)
-                .map_or((false, Err(TurnHeld)), |is_changed| (is_changed, Ok(())))
-        })?;
-        // A rebind onto another session leaves the turn it held there.
-        if let Some((bound_session, _)) = tables.bindings.insert(run_id, (session_id, binding_id))
-            && bound_session != session_id
-        {
-            tables.release_run(bound_session, run_id);
-        }
-        tables.note_holder(session_id);
-        Ok(())
+        self.lock()
+            .bind_turn(run_id, session_id, binding_id, opener)
     }
 
     /// Gives a run the session's turn again on the binding it already holds, as a paused run's
@@ -605,13 +601,14 @@ impl ClaudeRunRoutes {
 
     /// The run holding this session's turn with its binding, or `None` when none holds it.
     pub(crate) fn lead_run_on(&self, session_id: SessionId) -> Option<ClaudeBoundRun> {
-        self.run_holding_turn(session_id, |_opener| true)
+        self.turn_at_read(session_id).lead
     }
 
     /// The run holding this session's turn on a turn Claude Code started by itself, with its
     /// binding, or `None` when none holds it or the daemon opened the turn it holds.
     pub(crate) fn claude_code_turn_run(&self, session_id: SessionId) -> Option<ClaudeBoundRun> {
         self.run_holding_turn(session_id, |opener| opener == ClaudeTurnOpener::ClaudeCode)
+            .and_then(|turn| turn.lead)
     }
 
     /// The run that held the session's turn at `at_ms`, in Unix milliseconds by the wall clock,
@@ -810,24 +807,6 @@ impl ClaudeRunRoutes {
         run_id: RunId,
     ) -> Option<(SessionId, watch::Receiver<bool>)> {
         self.lock().compaction_runs.get(&run_id).cloned()
-    }
-
-    // The run holding the session's turn with its binding, where `is_wanted` takes its opener.
-    fn run_holding_turn(
-        &self,
-        session_id: SessionId,
-        is_wanted: impl FnOnce(ClaudeTurnOpener) -> bool,
-    ) -> Option<ClaudeBoundRun> {
-        let tables = self.lock();
-        let holder = tables.turns.get(&session_id)?.borrow().holder;
-        let Some(TurnHolder::Run { run_id, opener, .. }) = holder else {
-            return None;
-        };
-        let (_, binding_id) = tables.bindings.get(&run_id).filter(|_| is_wanted(opener))?;
-        Some(ClaudeBoundRun {
-            run_id,
-            binding_id: binding_id.clone(),
-        })
     }
 
     fn lock(&self) -> MutexGuard<'_, RouteTables> {

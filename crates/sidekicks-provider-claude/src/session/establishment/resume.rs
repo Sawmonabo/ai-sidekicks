@@ -22,10 +22,12 @@ use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
 use sidekicks_provider::driver::error_causes::failed_resume;
-use sidekicks_provider::driver::session_control::held_run_continue::compose_continuation_text;
+use sidekicks_provider::driver::session_control::held_run_continue::{
+    ContinueAdmission, ContinueDispatch, compose_continuation_text,
+};
 use sidekicks_provider::driver::session_control::{
-    DriverResumeResult, LiveRunResume, OpenTurnResume, ProviderTurnAnswer, ResumeSessionParams,
-    ResumedRunAnswer, answer_every_run_gone,
+    ContinueReceipt, DriverResumeResult, LiveRunResume, OpenTurnResume, ProviderTurnAnswer,
+    ResumeSessionParams, ResumedRunAnswer, answer_every_run_gone,
 };
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistrationError;
@@ -36,14 +38,11 @@ use super::{
     ClaudeResumeAnswer, ClaudeSessionEstablishment, ClaudeSessionStart, ClaudeSpawnRequest,
 };
 use crate::output_speed::resolve_claude_output_speed;
-use crate::run::routes::{ClaudeBoundRun, ClaudeRunRoute, ClaudeRunRoutes, ClaudeTurnOpener};
-use crate::run::start::claude_session_unavailable;
+use crate::run::routes::{ClaudeBoundRun, ClaudeRunRoute, ClaudeRunRoutes};
 use crate::session::controls::claude_full_model_id;
 use crate::session::conversation_file::read_resume_state;
 use crate::session::conversation_home::read_claude_conversation_home;
-use crate::session::errors::{
-    ClaudeSessionError, ClaudeSessionSlotState, ClaudeSessionUnavailableReason,
-};
+use crate::session::errors::{ClaudeSessionError, ClaudeSessionSlotState};
 use crate::session::slots::ClaudeResumeSlot;
 use crate::session::state::{ClaudeUsageEstablishment, LiveClaudeSession};
 use crate::session::ultracode::requested_claude_ultracode;
@@ -53,6 +52,10 @@ use crate::spawn::arguments::ClaudeConversationStart;
 /// The turn a resumed process continues: the run in progress on the binding the resume answers,
 /// at its newest open turn.
 pub(crate) struct ClaudeContinuedTurn {
+    /// Validated keys withheld from every other process.
+    pub(crate) environment: Vec<(String, String)>,
+    /// The queue's proposed hand, even if this turn uses an existing binding.
+    pub(crate) dispatch: Option<ContinueDispatch>,
     /// The run and the binding its frames are attributed on.
     pub(crate) run: ClaudeBoundRun,
     /// The turn's number within its run.
@@ -62,6 +65,70 @@ pub(crate) struct ClaudeContinuedTurn {
     /// The words the turn continues with, naming the person's answers to a lead the restart held
     /// on them; `None` keeps Claude Code's own.
     pub(crate) prompt: Option<String>,
+    /// The conversation file as it stood before launch, for a fresh prompt receipt.
+    pub(crate) checkpoint: Option<crate::session::conversation_file::ClaudePromptCheckpoint>,
+}
+
+/// Ownership through the final report and input of a held resume.
+pub(crate) enum ClaudeHeldResume {
+    /// A process whose binding was already recorded.
+    Live(ClaudeHeldLead),
+    /// A newly installed process, with a pending input if the last turn had ended.
+    Started(ClaudeUnansweredResume, Option<ClaudeHeldLead>),
+}
+
+/// Only a cancelled caller can leave this exact new binding unrecorded.
+pub(crate) struct ClaudeUnansweredResume {
+    live: Arc<LiveClaudeSession>,
+    slots: crate::session::slots::ClaudeSessionSlots,
+    routes: Arc<ClaudeRunRoutes>,
+    ports: Arc<sidekicks_provider::driver::ports::DriverPorts>,
+    answered: bool,
+}
+
+impl ClaudeUnansweredResume {
+    /// Return the adopted binding even when its later input was refused.
+    pub(crate) fn answered(mut self) {
+        self.answered = true;
+    }
+
+    /// A replaced or exited process cannot answer for a new binding.
+    pub(crate) fn is_live(&self) -> bool {
+        self.slots
+            .live_session(self.live.session_id)
+            .is_some_and(|session| Arc::ptr_eq(&session, &self.live))
+    }
+}
+
+impl Drop for ClaudeUnansweredResume {
+    fn drop(&mut self) {
+        if !self.answered
+            && let Some(close) = self.slots.begin_close_of(&self.live)
+        {
+            let routes = Arc::clone(&self.routes);
+            let ports = Arc::clone(&self.ports);
+            tokio::spawn(async move {
+                close.retire_terminated_for_bring_up(&routes, &ports).await;
+            });
+        }
+    }
+}
+
+/// A held answer for this exact process. With no interrupted turn the answer
+/// opens the lead's next turn on the same conversation.
+pub(crate) struct ClaudeHeldLead {
+    /// The process checked by the resume.
+    pub(crate) live: Arc<LiveClaudeSession>,
+    /// The uninterrupted account admission at that check.
+    pub(crate) account: std::sync::Weak<()>,
+    /// The lead on the binding the resume answers.
+    pub(crate) run: ClaudeBoundRun,
+    /// The lead's turn to reopen, if it has one.
+    pub(crate) open: Option<OpenTurnResume>,
+    /// The answer and queued hand for this exact lead.
+    pub(crate) answers: String,
+    /// The queue owns the hand even when the process reuses its binding.
+    pub(crate) dispatch: Option<ContinueDispatch>,
 }
 
 /// How a resume's fresh process starts the conversation the resume names.
@@ -117,22 +184,37 @@ impl ClaudeSessionEstablishment {
     ) -> Result<ClaudeResumeAnswer, DriverError> {
         let session_id = params.session_id;
         let schedules = std::mem::take(&mut params.kept_schedules);
+        let hand = params
+            .held_run_continue
+            .as_ref()
+            .and_then(|held| held.dispatch.clone().map(|guard| (held.lead_run_id, guard)));
         // One instant for the process's start and the schedules, read before the resume, so a job
         // expiring during it is kept rather than dropped where Claude Code restored it.
         let began_at = Timestamp::now();
         let answer = match self.try_resume(params, began_at, conversation).await {
             Ok(answer) => answer,
-            Err(
-                error @ ClaudeEstablishmentError::Port(PortRegistrationError::NotRegistered(_)),
-            ) => {
-                return Err(error.into());
+            Err(error) => {
+                let mut result = failed_resume(RecoveryCondition::RecoveryNeeded, &error);
+                if let Some((run, dispatch)) = hand
+                    && dispatch.is_queued()
+                    && let DriverResumeResult::Failed {
+                        carried_continue, ..
+                    } = &mut result
+                {
+                    *carried_continue = Some(ContinueReceipt::Unconfirmed(run));
+                } else if matches!(
+                    error,
+                    ClaudeEstablishmentError::Port(PortRegistrationError::NotRegistered(_))
+                ) {
+                    return Err(error.into());
+                }
+                ClaudeResumeAnswer {
+                    result,
+                    has_started_process: false,
+                    has_process_ended: error.has_process_ended(),
+                    live_turn_to_continue: None,
+                }
             }
-            Err(error) => ClaudeResumeAnswer {
-                result: failed_resume(RecoveryCondition::RecoveryNeeded, &error),
-                has_started_process: false,
-                has_process_ended: error.has_process_ended(),
-                live_turn_to_continue: None,
-            },
         };
         // The timed fires stored for the session, which a fresh process does not keep, go to a
         // session whose process came up; a failed resume leaves none to fire.
@@ -154,24 +236,38 @@ impl ClaudeSessionEstablishment {
     ) -> Result<ClaudeResumeAnswer, ClaudeEstablishmentError> {
         let session_id = params.session_id;
         let binding_id = params.binding_id.clone();
-        let in_progress = find_run_in_progress(&params.live_runs);
+        let lead = resumed_lead(&params);
+        let held = lead.and_then(|lead| {
+            params
+                .held_run_continue
+                .as_ref()
+                .filter(|held| held.lead_run_id == lead.run_id)
+        });
+        let in_progress = lead.and_then(|run| run.open_turns.last().map(|turn| (run, turn)));
         let continued_run_id = in_progress.map(|(run, _)| run.run_id);
         let continued_turn = in_progress.map(|(run, turn)| ClaudeContinuedTurn {
+            environment: Vec::new(),
+            checkpoint: None,
+            dispatch: held.and_then(|held| held.dispatch.clone()),
             run: ClaudeBoundRun {
                 run_id: run.run_id,
                 binding_id: binding_id.clone(),
             },
             turn_number: turn.turn_number,
             provider_turn_id: turn.provider_turn_id.clone(),
-            prompt: params
-                .held_run_continue
-                .as_ref()
-                .filter(|held_run_continue| held_run_continue.lead_run_id == run.run_id)
-                .map(|held_run_continue| {
-                    compose_continuation_text(held_run_continue, ask_helper_again)
-                }),
+            prompt: held.map(|held| compose_continuation_text(held, ask_helper_again)),
         });
-        let runs = answer_fresh_process(&params.live_runs, continued_run_id);
+        let carried = continued_turn
+            .as_ref()
+            .filter(|turn| turn.prompt.is_some())
+            .map(|turn| {
+                (
+                    turn.run.run_id,
+                    turn.dispatch.as_ref().map(ContinueDispatch::admission),
+                )
+            });
+        let closed_lead = lead.filter(|lead| lead.open_turns.is_empty()).zip(held);
+        let runs = answer_fresh_process(&params.live_runs, lead.map(|lead| lead.run_id));
         let unreadable = |source| ClaudeEstablishmentError::ConversationUnreadable {
             resume_handle: params.resume_handle.clone(),
             source,
@@ -212,15 +308,27 @@ impl ClaudeSessionEstablishment {
                         }
                         checked.map_err(|error| unreadable(std::io::Error::other(error)))?;
                     }
-                    if !runs_as_asked(&live, &params) {
+                    let Some((_, admission)) = live.account.admission().filter(|(id, _)| {
+                        id == &params.provider_account_id && runs_as_asked(&live, &params)
+                    }) else {
                         self.end_came_up(&live).await;
                         continue;
-                    }
+                    };
                     let binding_id = live.resumed_binding_id.clone().unwrap_or(binding_id);
                     let mut runs = answer_held_turns(&self.routes, session_id, &params.live_runs);
                     // A held lead the live process is told to continue runs again on it.
-                    let live_turn_to_continue = find_held_lead_turn(&params, &binding_id);
-                    if let Some((turn, _)) = &live_turn_to_continue {
+                    let live_turn_to_continue = lead.zip(held).map(|(lead, held)| ClaudeHeldLead {
+                        live: Arc::clone(&live),
+                        account: admission,
+                        run: ClaudeBoundRun {
+                            run_id: lead.run_id,
+                            binding_id: binding_id.clone(),
+                        },
+                        open: lead.open_turns.last().cloned(),
+                        answers: compose_continuation_text(held, ask_helper_again),
+                        dispatch: held.dispatch.clone(),
+                    });
+                    if let Some(turn) = &live_turn_to_continue {
                         for answer in &mut runs {
                             if answer.run_id == turn.run.run_id {
                                 answer.turn = ProviderTurnAnswer::StillRunning;
@@ -231,7 +339,7 @@ impl ClaudeSessionEstablishment {
                         result: answer_came_up(&live, binding_id, runs),
                         has_started_process: false,
                         has_process_ended: false,
-                        live_turn_to_continue,
+                        live_turn_to_continue: live_turn_to_continue.map(ClaudeHeldResume::Live),
                     });
                 }
             }
@@ -246,6 +354,13 @@ impl ClaudeSessionEstablishment {
                 live_turn_to_continue: None,
             });
         }
+        let closed_lead = closed_lead.map(|(lead, held)| {
+            (
+                lead.run_id,
+                compose_continuation_text(held, ask_helper_again),
+                held.dispatch.clone(),
+            )
+        });
         let conversation_home = read_home()?;
         let resume_handle = params.resume_handle.clone();
         let request = ClaudeSpawnRequest {
@@ -270,6 +385,7 @@ impl ClaudeSessionEstablishment {
             began_at,
         };
         let output_speed = params.output_speed.map(FreeFormText::into_string);
+        let mut live_turn_to_continue = None;
         let started = self
             .spawn_on_command_channel(request, async |request, context, command_channel| {
                 let mut start = ClaudeSessionStart {
@@ -310,54 +426,62 @@ impl ClaudeSessionEstablishment {
                     }
                 };
                 start.saved_title = saved.title;
+                if let Some(turn) = &mut start.continued_turn {
+                    turn.checkpoint = saved.checkpoint;
+                }
                 if saved.is_copy
                     && continued_run_id.is_none()
                     && let ClaudeConversationStart::Resume { is_copy, .. } = &mut start.conversation
                 {
                     *is_copy = true;
                 }
-                // Held before the process is read, so its first frames, the `system/init` among
-                // them, go to the run whose turn it continues and open no run of their own.
-                if let Some(run_id) = continued_run_id
-                    && self
-                        .routes
-                        .hold_turn(
-                            run_id,
-                            session_id,
-                            binding_id.clone(),
-                            ClaudeTurnOpener::Daemon,
-                        )
-                        .is_err()
-                {
-                    start.callback_tools.roll_back();
-                    return Err(claude_session_unavailable(
-                        ClaudeSessionUnavailableReason::SessionTurnInFlight,
-                        session_id,
-                        Some(run_id),
-                    )
-                    .into());
-                }
-                let brought_up = self
-                    .bring_up_and(start, async |live| {
-                        if continued_run_id.is_some() {
-                            live.record_served_binding(binding_id.clone());
-                        }
-                        Ok(())
-                    })
-                    .await;
-                if brought_up.is_err()
-                    && let Some(run_id) = continued_run_id
-                {
-                    self.routes.unbind_run(run_id);
-                }
-                brought_up
+                self.bring_up_and(start, async |live| {
+                    if continued_run_id.is_some() || closed_lead.is_some() {
+                        live.record_served_binding(binding_id.clone());
+                    }
+                    if carried.is_some() || closed_lead.is_some() {
+                        let input = closed_lead.map(|(run_id, answers, dispatch)| ClaudeHeldLead {
+                            live: Arc::clone(live),
+                            account: live
+                                .account
+                                .admission()
+                                .expect("a live session has an account")
+                                .1,
+                            run: ClaudeBoundRun {
+                                run_id,
+                                binding_id: binding_id.clone(),
+                            },
+                            open: None,
+                            answers,
+                            dispatch,
+                        });
+                        live_turn_to_continue = Some(ClaudeHeldResume::Started(
+                            ClaudeUnansweredResume {
+                                live: Arc::clone(live),
+                                slots: self.slots.clone(),
+                                routes: Arc::clone(&self.routes),
+                                ports: Arc::clone(&self.sources.ports),
+                                answered: false,
+                            },
+                            input,
+                        ));
+                    }
+                    Ok(())
+                })
+                .await
             })
             .await?;
         Ok(ClaudeResumeAnswer {
-            result: resumed(binding_id, resume_handle, started, runs),
+            result: resumed(
+                binding_id,
+                resume_handle,
+                started,
+                runs,
+                carried.and_then(|(run, evidence)| submitted_continue(run, evidence.as_ref())),
+            ),
             has_started_process: true,
             has_process_ended: false,
-            live_turn_to_continue: None,
+            live_turn_to_continue,
         })
     }
 
@@ -426,48 +550,19 @@ fn matches_requested_agents(live: &LiveClaudeSession, params: &ResumeSessionPara
     policy == params.subagent_policy
 }
 
-// The run in progress among `live_runs` and its newest open turn, which a fresh process continues:
-// a lead run, started on its own and no helper, starting or running with a turn started and not
-// ended, with no stop it waits on, which wins over continuing it, and not held on the person, whose
-// answer continues it instead.
-fn find_run_in_progress(live_runs: &[LiveRunResume]) -> Option<(&LiveRunResume, &OpenTurnResume)> {
-    live_runs
-        .iter()
-        .filter(|run| {
-            run.is_lead()
-                && !run.is_stopping
-                && matches!(run.run_state, RunState::Starting | RunState::Running)
-                && !run.is_held(live_runs)
-        })
-        .find_map(|run| run.open_turns.last().map(|turn| (run, turn)))
-}
-
-// The newest open turn of the lead `params`' held continue names, on `binding_id`, with the
-// person's answers it continues with; `None` with no continue or no such turn.
-fn find_held_lead_turn(
-    params: &ResumeSessionParams,
-    binding_id: &RuntimeBindingId,
-) -> Option<(ClaudeContinuedTurn, String)> {
-    let held_run_continue = params.held_run_continue.as_ref()?;
-    let lead_run_id = held_run_continue.lead_run_id;
-    let turn = params
-        .live_runs
-        .iter()
-        .find(|run| run.run_id == lead_run_id)?
-        .open_turns
-        .last()?;
-    Some((
-        ClaudeContinuedTurn {
-            run: ClaudeBoundRun {
-                run_id: lead_run_id,
-                binding_id: binding_id.clone(),
-            },
-            turn_number: turn.turn_number,
-            provider_turn_id: turn.provider_turn_id.clone(),
-            prompt: None,
-        },
-        compose_continuation_text(held_run_continue, ask_helper_again),
-    ))
+// The queue's exact answered lead may need its next turn opened after a
+// pause. With no answer, only a lead with an interrupted open turn continues.
+fn resumed_lead(params: &ResumeSessionParams) -> Option<&LiveRunResume> {
+    params.live_runs.iter().find(|run| {
+        run.is_lead()
+            && !run.is_stopping
+            && matches!(run.run_state, RunState::Starting | RunState::Running)
+            && !run.is_held(&params.live_runs)
+            && params.held_run_continue.as_ref().map_or_else(
+                || !run.open_turns.is_empty(),
+                |held| run.run_id == held.lead_run_id,
+            )
+    })
 }
 
 /// Asks the lead to continue its helper by id, keeping the helper's existing context.
@@ -558,7 +653,21 @@ fn answer_came_up(
         live.provider_session_id.clone(),
         live.spawned_version.clone(),
         runs,
+        None,
     )
+}
+
+/// A single observation of this hand after dispatch. The listener owns any
+/// later proof, including a terminal drop after a successful write.
+pub(crate) fn submitted_continue(
+    run: RunId,
+    admission: Option<&ContinueAdmission>,
+) -> Option<ContinueReceipt> {
+    match admission.and_then(ContinueAdmission::settled) {
+        Some(true) => Some(ContinueReceipt::Delivered(run)),
+        Some(false) => None,
+        None => Some(ContinueReceipt::Unconfirmed(run)),
+    }
 }
 
 // The `Resumed` arm for a process running conversation `resume_handle`, on `binding_id`, with
@@ -568,8 +677,11 @@ fn resumed(
     resume_handle: String,
     spawned_version: SpawnedVersionBindingCarriers,
     runs: Vec<ResumedRunAnswer>,
+    carried_continue: Option<ContinueReceipt>,
 ) -> DriverResumeResult {
     DriverResumeResult::Resumed {
+        runs_settled: false,
+        carried_continue,
         live_route: Default::default(),
         binding_id,
         resume_handle: NonEmptyText::new(resume_handle)

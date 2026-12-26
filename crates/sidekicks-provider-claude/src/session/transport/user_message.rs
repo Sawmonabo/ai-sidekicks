@@ -3,12 +3,15 @@
 //! it by; the reset words refused before one is written; and how far a failed write of one got.
 
 use std::io;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::wire::text::is_blank;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_provider::driver::session_control::held_run_continue::ContinueDispatch;
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
+use sidekicks_std::mutex_lock::lock;
 
 /// The first tokens Claude Code runs as its own command that clears the conversation, matched
 /// whole and in this case.
@@ -19,8 +22,11 @@ pub(crate) const CLAUDE_RESET_REFUSAL_SENTENCE: &str =
     "A session is not reset in place. Start a new session instead.";
 
 /// One user message line as Claude Code's stream-json input reads it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Serialize)]
 pub(crate) struct ClaudeUserFrame {
+    /// Local evidence for a held answer. Never sent in the provider's message.
+    #[serde(skip)]
+    pub(crate) continuation: Option<ClaudeContinueWrite>,
     /// Always `user`.
     #[serde(rename = "type")]
     frame_type: ClaudeUserFrameType,
@@ -151,6 +157,78 @@ pub(crate) enum ClaudeWriteAttempt {
         cause: io::Error,
     },
 }
+
+/// The queued caller and the writer can each finish this hand. Only the one
+/// that took the line decides whether to keep the continued turn.
+#[derive(Clone)]
+pub(crate) struct ClaudeContinueWrite {
+    owner: Arc<Mutex<Option<ContinueOwner>>>,
+    withdrawn: tokio_util::sync::CancellationToken,
+}
+
+struct ContinueOwner {
+    current: Box<dyn Fn() -> bool + Send>,
+    dispatch: Option<ContinueDispatch>,
+    settle: Box<dyn FnOnce(bool) + Send>,
+}
+
+impl ClaudeContinueWrite {
+    /// Keep the stream's previous turn until the line leaves or is withdrawn.
+    pub(crate) fn new(
+        dispatch: Option<ContinueDispatch>,
+        current: impl Fn() -> bool + Send + 'static,
+        settle: impl FnOnce(bool) + Send + 'static,
+    ) -> Self {
+        Self {
+            owner: Arc::new(Mutex::new(Some(ContinueOwner {
+                current: Box::new(current),
+                dispatch,
+                settle: Box::new(settle),
+            }))),
+            withdrawn: tokio_util::sync::CancellationToken::new(),
+        }
+    }
+
+    /// A blocked writer must check the original process, account and route on wake.
+    pub(crate) fn is_current(&self) -> bool {
+        !self.withdrawn.is_cancelled()
+            && lock(&self.owner)
+                .as_ref()
+                .is_some_and(|owner| (owner.current)())
+    }
+
+    /// The caller left while the pipe could still be blocked.
+    pub(crate) fn withdraw(&self) {
+        self.withdrawn.cancel();
+    }
+
+    /// Wake the pending pipe write on withdrawal.
+    pub(crate) async fn withdrawn(&self) {
+        self.withdrawn.cancelled().await;
+    }
+
+    /// Only the writer can now tell whether any input left.
+    pub(crate) fn queued(&self) {
+        if let Some(dispatch) = lock(&self.owner)
+            .as_ref()
+            .and_then(|owner| owner.dispatch.as_ref())
+        {
+            dispatch.queued();
+        }
+    }
+
+    /// Settle the stream and release only an input that definitely never left.
+    pub(crate) fn finish(&self, result: Result<(), ClaudeWriteDelivery>) {
+        let owner = lock(&self.owner).take();
+        let Some(owner) = owner else { return };
+        let submitted = result != Err(ClaudeWriteDelivery::Unsent);
+        if !submitted && let Some(dispatch) = owner.dispatch.as_ref() {
+            dispatch.refused();
+        }
+        (owner.settle)(submitted);
+    }
+}
+
 /// The user message for one piece of provider-bound text, its words unchanged, followed by its
 /// files' blocks in staging order; a message of files alone carries no words block. Only text the
 /// daemon composed to tell the agent what happened is marked composed: the person's text and a
@@ -174,6 +252,7 @@ pub(crate) fn compose_claude_user_frame(
         ClaudeUserContent::Blocks(blocks)
     };
     ClaudeUserFrame {
+        continuation: None,
         frame_type: ClaudeUserFrameType::User,
         uuid: message_uuid,
         message: ClaudeUserMessage {

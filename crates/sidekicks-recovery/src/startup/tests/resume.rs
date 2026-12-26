@@ -23,8 +23,8 @@ use sidekicks_provider::driver::run_control::{
     ApplyInterventionParams, ApplyInterventionResponse, InterventionResultStatus, TakenMessages,
 };
 use sidekicks_provider::driver::session_control::{
-    DriverResumeResult, EndKeptTurnsParams, KeptRunTurns, KeptTurnsEnding, ProviderTurnAnswer,
-    ResumeSessionParams, ResumedRunAnswer,
+    ContinueReceipt, DriverResumeResult, EndKeptTurnsParams, KeptRunTurns, KeptTurnsEnding,
+    ProviderTurnAnswer, ResumeSessionParams, ResumedRunAnswer,
 };
 use sidekicks_provider::runtime_binding::test_store::spawned_build;
 use sidekicks_session::queue_store::{QueueItemReader, RecordedQueueItemState};
@@ -455,6 +455,7 @@ async fn a_pass_ends_each_stopping_run_by_its_stop_and_hands_the_persons_interru
 #[tokio::test]
 async fn a_refused_resume_fails_its_run_and_lists_it_until_the_sessions_next_run() {
     let mut refusing = resuming_driver(1, |_params| DriverResumeResult::Failed {
+        carried_continue: None,
         recovery_condition: RecoveryCondition::RecoveryNeeded,
         failure: "the provider refused the resume".to_owned(),
         provider_failure_detail: FreeFormText::new(REFUSED_DETAIL.to_owned()).ok(),
@@ -557,6 +558,11 @@ pub(super) fn resumed_on(
     turn_of: impl Fn(RunId) -> ProviderTurnAnswer,
 ) -> DriverResumeResult {
     DriverResumeResult::Resumed {
+        runs_settled: false,
+        carried_continue: params
+            .held_run_continue
+            .as_ref()
+            .map(|held| ContinueReceipt::Delivered(held.lead_run_id)),
         live_route: Default::default(),
         binding_id,
         resume_handle: NonEmptyText::new(params.resume_handle.clone()).expect("a resume handle"),

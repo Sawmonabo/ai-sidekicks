@@ -210,6 +210,7 @@ impl ClaudeSessionRestarts {
 // run needs recovered.
 fn relaunch_failure(failure: &str) -> ClaudeResumeAnswer {
     relaunch_answer(DriverResumeResult::Failed {
+        carried_continue: None,
         recovery_condition: RecoveryCondition::RecoveryNeeded,
         failure: failure.to_owned(),
         provider_failure_detail: None,

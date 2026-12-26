@@ -3,6 +3,7 @@
 //! through any interrupt receipt that follows a terminal command frame.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Weak};
 
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::id::RunId;
@@ -12,8 +13,11 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::{RequestUnanswered, provider_failure_refusal};
 use sidekicks_provider::driver::ports::{MessageDispatch, MessageReceipt};
+use sidekicks_provider::driver::session_control::held_run_continue::ContinueDispatch;
 
 use crate::DESCRIPTOR;
+use crate::delivery::stream::ClaudeSessionStream;
+use crate::run::routes::continuation::ClaudeContinuationOpening;
 use crate::run::start::ClaudeRunStart;
 
 /// An indeterminate frame or an interrupted batch still needs the provider's
@@ -64,11 +68,24 @@ pub(crate) struct ClaudeTakenPrompt {
     pub(crate) message: Option<MessageDispatch>,
 }
 
+/// Restore a provisional turn outside the prompt lock, on definite refusal only.
+pub(crate) type ClaudeContinueRollback = Box<dyn FnOnce() + Send>;
+
+struct ContinuedPrompt {
+    stream: Weak<ClaudeSessionStream>,
+    receipt: Box<dyn FnOnce(bool) + Send>,
+    // An unnamed acceptance spends the undo but still needs the original
+    // conversation file to confirm delivery to this session.
+    rollback: Option<ClaudeContinueRollback>,
+}
+
 #[derive(Default)]
 struct SessionPrompts {
     // None means this message opens its own turn. Removing it spends the only
     // receipt the write authorizes, even if later frames repeat its uuid.
     unreported: HashMap<String, Option<RunId>>,
+    // A held answer has its own hand. Its physical uuid is never a queue item.
+    continues: HashMap<String, ContinuedPrompt>,
     // Only a replacement write needs a different physical id.
     aliases: HashMap<String, QueueItemId>,
     // Since the most recent acceptance, oldest first, including commands.
@@ -89,6 +106,9 @@ struct SessionPrompts {
 
 impl SessionPrompts {
     fn message(&self, uuid: &str) -> Option<MessageDispatch> {
+        if self.continues.contains_key(uuid) {
+            return None;
+        }
         let provider_id = QueueItemId::new(uuid).ok()?;
         let item_id = self.aliases.get(uuid).copied().unwrap_or(provider_id);
         Some(MessageDispatch {
@@ -122,6 +142,90 @@ pub(crate) struct ClaudeSentPrompts {
 }
 
 impl ClaudeSentPrompts {
+    /// A late user echo can confirm even a cut write. The receipt does not
+    /// keep the pre-send guard alive while a line waits behind another.
+    pub(crate) fn bind_continue(
+        &mut self,
+        stream: &Arc<ClaudeSessionStream>,
+        uuid: &str,
+        dispatch: Option<&ContinueDispatch>,
+        opening: Option<Arc<ClaudeContinuationOpening>>,
+        rollback: ClaudeContinueRollback,
+    ) {
+        let session_id = stream.session_id();
+        let receipt = dispatch.map(ContinueDispatch::receipt);
+        self.sessions
+            .entry(session_id)
+            .or_default()
+            .continues
+            .insert(
+                uuid.to_owned(),
+                ContinuedPrompt {
+                    stream: Arc::downgrade(stream),
+                    receipt: Box::new(move |taken| {
+                        if let Some(receipt) = receipt {
+                            receipt(taken);
+                        } else if let Some(opening) = opening {
+                            opening.settle_direct(taken);
+                        }
+                    }),
+                    rollback: Some(rollback),
+                },
+            );
+    }
+
+    /// A later cancellation can stop a command already started. It cannot
+    /// prove that this exact input was never taken.
+    pub(crate) fn defer_unnamed_continue(&mut self, session_id: SessionId, uuid: &str) -> bool {
+        let Some(prompt) = self
+            .sessions
+            .get_mut(&session_id)
+            .and_then(|session| session.continues.get_mut(uuid))
+        else {
+            return false;
+        };
+        prompt.rollback = None;
+        true
+    }
+
+    /// Exact input ids owned by this stream when its process exited.
+    pub(crate) fn pending_continues(&self, stream: &Arc<ClaudeSessionStream>) -> Vec<String> {
+        let Some(session) = self.sessions.get(&stream.session_id()) else {
+            return Vec::new();
+        };
+        let owner = Arc::downgrade(stream);
+        session
+            .continues
+            .iter()
+            .filter(|(uuid, prompt)| {
+                prompt.stream.ptr_eq(&owner) && session.unreported.contains_key(*uuid)
+            })
+            .map(|(uuid, _)| uuid.clone())
+            .collect()
+    }
+
+    /// Take the undo together with this exact UUID's terminal drop.
+    pub(crate) fn drop_input(
+        &mut self,
+        session_id: SessionId,
+        uuid: &str,
+    ) -> (Option<RunId>, Option<ClaudeContinueRollback>) {
+        let rollback = if let Some(prompt) = self
+            .sessions
+            .get_mut(&session_id)
+            .and_then(|session| session.continues.get_mut(uuid))
+        {
+            let Some(undo) = prompt.rollback.take() else {
+                // Started or echoed first. Keep the id for the exit read.
+                return (None, None);
+            };
+            Some(undo)
+        } else {
+            None
+        };
+        (self.record_dropped(session_id, uuid), rollback)
+    }
+
     /// Bind a replacement write before registering its prompt. The provider
     /// keeps the physical id for conversation cuts and cancellation.
     pub(crate) fn bind_dispatch(&mut self, session_id: SessionId, message: MessageDispatch) {
@@ -265,6 +369,9 @@ impl ClaudeSentPrompts {
         }
         let run_id = (*session.unreported.get(uuid)?).or(lead_run)?;
         let message = session.message(uuid);
+        if let Some(receipt) = session.continues.remove(uuid) {
+            (receipt.receipt)(true);
+        }
         session.unreported.remove(uuid);
         session.waiting.retain(|id| id != uuid);
         session.forget_alias_if_opened(uuid);
@@ -298,6 +405,9 @@ impl ClaudeSentPrompts {
         if prompt.is_some() {
             if let Some(message) = session.message(uuid) {
                 session.dropped.insert(uuid.to_owned(), message.item_id);
+            }
+            if let Some(receipt) = session.continues.remove(uuid) {
+                (receipt.receipt)(false);
             }
             session.written.retain(|written| written != uuid);
             session.waiting.retain(|id| id != uuid);
@@ -342,7 +452,8 @@ impl ClaudeSentPrompts {
         })
     }
 
-    /// Physical ids a conversation cut can still remove.
+    /// Physical ids a conversation cut can still remove. A cut by itself
+    /// cannot say the provider took a held answer.
     pub(crate) fn untaken_for(
         &self,
         session_id: SessionId,
@@ -351,7 +462,12 @@ impl ClaudeSentPrompts {
         self.sessions
             .get(&session_id)
             .into_iter()
-            .flat_map(|session| &session.unreported)
+            .flat_map(|session| {
+                session
+                    .unreported
+                    .iter()
+                    .filter(move |(uuid, _)| !session.continues.contains_key(*uuid))
+            })
             .filter(move |(_, owner)| **owner == Some(run_id))
             .map(|(uuid, _)| uuid.as_str())
     }
@@ -378,7 +494,11 @@ impl ClaudeSentPrompts {
         let session = self.sessions.get_mut(&session_id)?;
         let mut openings = std::mem::take(&mut session.unopened).into_iter();
         let uuid = openings.next()?;
-        let item = session.message(&uuid).map(|message| message.item_id);
+        let item = if session.daemon_openings.contains(&uuid) {
+            QueueItemId::new(&uuid).ok()
+        } else {
+            session.message(&uuid).map(|message| message.item_id)
+        };
         session.forget_alias_if_opened(&uuid);
         for member in openings {
             session.forget_alias_if_opened(&member);

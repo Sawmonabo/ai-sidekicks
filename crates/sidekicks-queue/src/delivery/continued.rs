@@ -14,7 +14,7 @@
 //! its messages for the lead's continue, which carries them as that run's words and has them
 //! delivered with it once the provider took it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 
 use futures::future::BoxFuture;
@@ -347,18 +347,29 @@ impl QueueDelivery {
         Ok(())
     }
 
-    /// The messages still waiting for `run_id`, in the queue's order, with the companions that end
-    /// each not delivered in the run's own write, for a resume whose provider record is unreadable.
+    /// Queue keys owned by an outstanding continuation, including held
+    /// helpers. Only the original hand can settle them.
+    pub fn held_continue_messages(&self, session_id: SessionId) -> HashSet<QueueItemId> {
+        self.shared
+            .deps
+            .provider_sessions
+            .upgrade()
+            .map_or_default(|sessions| sessions.held_continue_messages(session_id))
+    }
+
+    /// The queried messages still waiting for `run_id`, in queue order, and the companions
+    /// that end each as not delivered when the provider record is unreadable.
     /// Called under the session's transition lock alone; fails as the read or an event draft fails.
     pub async fn read_unread_ends(
         &self,
         run_id: RunId,
+        queried: &[QueueItemId],
     ) -> Result<(Vec<QueueItemRecord>, RunWriteCompanions), DeliveryError> {
         let waiting: Vec<QueueItemRecord> = self
             .read_waiting(run_id)
             .await?
             .into_iter()
-            .filter(|item| item.body.as_message().is_some())
+            .filter(|item| item.body.as_message().is_some() && queried.contains(&item.id))
             .collect();
         let companions =
             not_delivered_ends(&waiting, &WireInstant::now()).map_err(QueueRecordError::from)?;
@@ -561,18 +572,22 @@ impl ContinuedMessages for QueueDelivery {
     }
 
     fn kept(&self, hold: &KeyHold<'_, SessionId>, run_id: RunId) -> Vec<QueueItemId> {
-        self.lock_state().continued_of(*hold.key(), run_id, true)
+        let held = self.held_continue_messages(*hold.key());
+        let mut kept = self.lock_state().continued_of(*hold.key(), run_id, true);
+        kept.retain(|id| !held.contains(id));
+        kept
     }
 
     fn kept_writes(&self, hold: &KeyHold<'_, SessionId>, run_id: RunId) -> Vec<Vec<QueueItemId>> {
         let live_process = self.shared.deps.processes.process_identity(hold.key());
+        let held = self.held_continue_messages(*hold.key());
         let state = self.lock_state();
         let mut writes: Vec<Vec<QueueItemId>> = Vec::new();
         for id in state.awaiting_record(*hold.key(), run_id) {
             let Some(hand) = state.hand_of(&id) else {
                 continue;
             };
-            if is_kept_by_process(hand, live_process) {
+            if held.contains(&id) || is_kept_by_process(hand, live_process) {
                 continue;
             }
             // Hands are in dispatch order. A partially recorded continue still

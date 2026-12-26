@@ -8,6 +8,7 @@ use std::sync::Arc;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_provider::driver::run_control::SteerTurnEndedError;
 use tokio::sync::oneshot;
 
 use crate::app_server_protocol::TurnItemsView;
@@ -98,18 +99,35 @@ pub(crate) async fn run_codex_session_call(
         CodexSessionCall::RegisterSteer {
             run_id,
             expected_turn_id,
+            held,
             message_id,
             content,
             reply,
         } => {
-            // A caller that stopped waiting needs no answer.
-            let _unheard = reply.send(register_codex_steer(
-                task.record,
-                run_id,
-                expected_turn_id,
-                message_id,
-                content,
-            ));
+            let untaken = held.as_ref().is_some_and(|target| {
+                !target.matches(task.record)
+                    || !expected_turn_id
+                        .as_ref()
+                        .and_then(|turn| task.record.answer_steer_by_turn_id.get(turn))
+                        .is_some_and(|answer| {
+                            Arc::ptr_eq(answer, &target.answer) && answer.message_id == message_id
+                        })
+                    || task.record.newest_active_turn_for_run(run_id) != expected_turn_id.as_deref()
+            });
+            let registered = if untaken {
+                Err(SteerTurnEndedError { run_id }.into())
+            } else {
+                register_codex_steer(task.record, run_id, expected_turn_id, message_id, content)
+                    .map(|mut send| {
+                        send.held = held;
+                        send
+                    })
+            };
+            if let Err(Ok(send)) = reply.send(registered)
+                && send.held.is_some()
+            {
+                withdraw_codex_steer(task.record, &send.turn_id, message_id);
+            }
         }
         CodexSessionCall::BeginHelperMove { params, reply } => {
             let _unheard = reply.send(begin_codex_helper_move(task.record, &params));
@@ -149,8 +167,37 @@ pub(crate) async fn run_codex_session_call(
             turn_id,
             message_id,
         } => withdraw_codex_steer(task.record, &turn_id, message_id),
-        CodexSessionCall::TakeAnswerTurnOwed { run_id, reply } => {
-            let _unheard = reply.send(task.record.answer_turn_owed_run_ids.remove(&run_id));
+        CodexSessionCall::TakeAnswerTurnOwed {
+            run_id,
+            turn_id,
+            target,
+            reply,
+        } => {
+            let record = &mut *task.record;
+            let owed = if !target.matches(record) || target.answer.confirmed() {
+                false
+            } else if record.answer_turn_owed_run_ids.get(&run_id) == Some(&target.answer.hand) {
+                record.answer_turn_owed_run_ids.remove(&run_id);
+                true
+            } else if record.newest_active_turn_for_run(run_id) == Some(turn_id.as_str())
+                && record
+                    .answer_steer_by_turn_id
+                    .get(&turn_id)
+                    .is_some_and(|held| Arc::ptr_eq(held, &target.answer))
+                && !record.interrupting_turn_ids.contains(&turn_id)
+                && task
+                    .routing
+                    .resumed_delivery_hold
+                    .ended(&record.thread_id, &turn_id)
+            {
+                // The terminal frame will still end the old held turn once.
+                // Its answer is already starting, so it owes no further turn.
+                record.answer_steer_by_turn_id.remove(&turn_id);
+                true
+            } else {
+                false
+            };
+            let _unheard = reply.send(owed);
         }
         CodexSessionCall::WaitForTurns { wait, reply } => {
             let _unheard = reply.send(task.waiters.wait(task.record, wait));

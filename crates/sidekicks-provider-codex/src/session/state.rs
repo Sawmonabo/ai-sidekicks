@@ -97,6 +97,8 @@ pub(crate) struct CodexUnsettledOutputSpeedRun {
 pub(crate) enum CodexSteerContent {
     /// A message.
     Message,
+    /// The answers to a held continuation. Never a queued message.
+    HeldAnswer,
     /// The reason or correction a declined approval is followed by.
     DeclineFollowUp,
     /// The person's move of the helpers to the background.
@@ -230,10 +232,11 @@ pub(crate) struct CodexSessionRecord {
     /// The steer of the person's answers owed each held continuation, by that turn's id: its echo
     /// lets the hold go, and the turn's end with it sent and unechoed ends the run as the turn
     /// ended, the answers given back.
-    pub(crate) answer_steer_by_turn_id: HashMap<String, QueueItemId>,
+    pub(crate) answer_steer_by_turn_id:
+        HashMap<String, Arc<super::establishment::answer_steer::HeldAnswer>>,
     /// Leads whose held continuation ended before the steer of the person's answers was sent, so
     /// the answers go in a turn of their own instead.
-    pub(crate) answer_turn_owed_run_ids: HashSet<RunId>,
+    pub(crate) answer_turn_owed_run_ids: HashMap<RunId, RuntimeBindingId>,
     /// Runs whose turn was interrupted to pause them, by that turn's id: its interrupted end is
     /// the pause taking effect, never the run's end.
     pub(crate) paused_run_id_by_interrupted_turn_id: HashMap<String, RunId>,
@@ -372,7 +375,7 @@ impl CodexSessionRecord {
             held_lead_run_id: None,
             owed_continuation: None,
             answer_steer_by_turn_id: HashMap::new(),
-            answer_turn_owed_run_ids: HashSet::new(),
+            answer_turn_owed_run_ids: HashMap::new(),
             paused_run_id_by_interrupted_turn_id: HashMap::new(),
             continues_awaiting_pause: HashMap::new(),
             turn_input_by_turn_id: HashMap::new(),
@@ -562,8 +565,8 @@ impl CodexSessionRecord {
 }
 
 impl CodexUnechoedSteers {
-    /// Register the steer at the turn's next place. A delivery note gets a receipt that
-    /// resolves on echo and closes if the steer leaves the turn unread.
+    /// A delivery note gets an exact receipt that resolves
+    /// on echo and closes if the steer leaves the turn unread.
     pub(crate) fn register(
         &mut self,
         message_id: QueueItemId,

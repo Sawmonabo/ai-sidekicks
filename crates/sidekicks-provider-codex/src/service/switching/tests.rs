@@ -525,6 +525,7 @@ impl TurnFixture {
         let run_start = Arc::clone(&self.session.run_start);
         let inbound = self.session.task.record.inbound.clone();
         let turn = CodexTurnRequest {
+            held_target: None,
             messages: vec![CodexTurnMessage {
                 text: "Go on.".to_owned(),
                 skills: Vec::new(),

@@ -225,7 +225,7 @@ pub type ResumedRunsHook = Box<dyn Fn(&ResumedRuns) + Send + Sync>;
 /// was asked to move on from an answered wait; while refused, it fails each take instead.
 pub struct RecordedResumedRuns {
     taken: Mutex<Vec<ResumedRuns>>,
-    continued: Mutex<Vec<(RunId, RunState)>>,
+    continued: Mutex<Vec<(RunId, RunState, i64)>>,
     on_take: ResumedRunsHook,
     is_refused: AtomicBool,
 }
@@ -251,8 +251,8 @@ impl RecordedResumedRuns {
         lock(&self.taken).clone()
     }
 
-    /// Each run it was asked to move on from an answered wait, with the wait, in order.
-    pub fn continued(&self) -> Vec<(RunId, RunState)> {
+    /// Each answered run with its original waiting state and version, in order.
+    pub fn continued(&self) -> Vec<(RunId, RunState, i64)> {
         lock(&self.continued).clone()
     }
 
@@ -287,7 +287,7 @@ impl ResumedRunsIngress for RecordedResumedRuns {
 
     fn continue_answered_runs(
         &self,
-        runs: Vec<(RunId, RunState)>,
+        runs: Vec<(RunId, RunState, i64)>,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
         lock(&self.continued).extend(runs);
         async { Ok(()) }.boxed()

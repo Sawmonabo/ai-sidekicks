@@ -139,7 +139,7 @@ impl CodexDriver {
         params: ResumeSessionParams,
     ) -> Result<DriverResumeResult, DriverError> {
         let session_id = params.session_id;
-        let resumed = parts.establishment.resume_by_handle(&params).await;
+        let mut resumed = parts.establishment.resume_by_handle(&params).await;
         let Some(mut established) = resumed.established else {
             return Ok(resumed.result);
         };
@@ -173,7 +173,10 @@ impl CodexDriver {
         claim.install(inbound.clone());
         self.spawn_session_task(parts, opened);
         if let Some(answer_steer) = answer_steer {
-            parts.answer_steers.send(answer_steer, inbound);
+            parts
+                .answer_steers
+                .send(answer_steer, &inbound, &mut resumed.result)
+                .await;
         }
         Ok(resumed.result)
     }
@@ -201,6 +204,7 @@ impl CodexDriver {
                 .held_run_continue
                 .clone()
                 .map(|held_run_continue| CodexHeldLeadContinue {
+                    hand: params.binding_id.clone(),
                     held_run_continue,
                     thread: params.resume_handle.clone(),
                     account: params.provider_account_id.clone(),

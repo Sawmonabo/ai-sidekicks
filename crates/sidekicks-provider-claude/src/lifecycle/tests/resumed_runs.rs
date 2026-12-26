@@ -84,6 +84,7 @@ async fn an_uncertain_continue_write_keeps_the_lead_s_turn_and_its_answers() {
         .resume_session(ResumeSessionParams {
             live_runs: vec![lead_run(lead, vec![open_turn(2)])],
             held_run_continue: Some(HeldRunContinue {
+                dispatch: None,
                 lead_run_id: lead,
                 entries: vec![ContinueEntry {
                     run_id: lead,

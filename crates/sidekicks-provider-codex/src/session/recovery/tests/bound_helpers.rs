@@ -43,7 +43,6 @@ async fn a_reconnect_reopens_bound_helpers_and_ends_the_finished_one() {
         function_legs: ResumeFunctionLegs::default(),
         writer_left: never_left(),
         held_lead_continue: None,
-        answer_steers: session.answer_steers(),
         released: None,
     };
     let mut helper_resumes: Vec<Value> = Vec::new();

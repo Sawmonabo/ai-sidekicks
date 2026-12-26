@@ -17,17 +17,21 @@ use std::sync::Weak;
 
 use sidekicks_contracts::daemon::recovery::DaemonRecoveryHaltedRun;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::control::RunFailureCategory;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::session_control::ContinueReceipt;
 use sidekicks_provider::run::state_entry::RunStateEntry;
+use sidekicks_session::interventions::store::run_at_version_statement;
 use sidekicks_session::run::state_change::{RunStateChange, RunWriteCompanions};
 
 use super::RunQueue;
 use crate::delivery::HeldLeadContinuation;
 use crate::error::QueueError;
-use crate::provider_session::held_run_continue::ContinuedWords;
+use crate::provider_session::held_run_continue::{ContinuedWait, ContinuedWords};
+use crate::provider_session::resume::ContinueOutcome;
 
 // The lead a person's continue moved to `running` that a failed continue was to carry: read before
 // the resume, `None` with none, or unread where that read failed.
@@ -88,62 +92,71 @@ impl RunQueue {
                     return;
                 }
             };
-            let continued_words = match queue.delivery.kept_words(session_id).await {
-                Ok(kept) => ContinuedWords {
-                    kept,
-                    messages: &queue.delivery,
-                },
-                Err(failure) => {
-                    tracing::warn!(
-                        session_id = %session_id,
-                        run_id = %run_id,
-                        error = &*failure as &(dyn Error + 'static),
-                        "the words continued helpers kept could not be read"
-                    );
-                    queue.halt(
-                        session_id,
-                        run_id,
-                        RunFailureCategory::LocalPersistenceFailure,
-                    );
-                    queue
-                        .restore_continue(session_id, run_id, waiting, held_lead)
-                        .await;
-                    return;
-                }
+            let delivery = &queue.delivery;
+            let continued_words = ContinuedWords {
+                trigger: Some((run_id, waiting.clone())),
+                waits: Default::default(),
+                hand: Default::default(),
+                kept: Box::new(move || Box::pin(delivery.kept_words(session_id))),
+                messages: delivery,
             };
-            if let Err(failure) = queue
+            let receipt = queue
                 .provider_sessions
                 .resume_after_answer(session_id, &continued_words)
-                .await
-            {
-                // The provider runs the lead on with its answers, so the run stays running.
-                if failure.is_after_carried_continue() {
+                .await;
+            let outcome = match receipt {
+                Ok(outcome) => outcome,
+                Err(failure) => {
+                    // The provider runs the lead on with its answers, so the run stays running.
+                    if failure.is_after_carried_continue() {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            run_id = %run_id,
+                            error = &failure as &(dyn Error + 'static),
+                            "a continued lead's runs were not settled"
+                        );
+                        queue.halt(
+                            session_id,
+                            run_id,
+                            RunFailureCategory::LocalPersistenceFailure,
+                        );
+                        return;
+                    }
                     tracing::warn!(
                         session_id = %session_id,
                         run_id = %run_id,
                         error = &failure as &(dyn Error + 'static),
-                        "a continued lead's runs were not settled"
+                        "the continue after an orphaned answer failed"
                     );
-                    queue.halt(
-                        session_id,
-                        run_id,
-                        RunFailureCategory::LocalPersistenceFailure,
-                    );
+                    if let Some(failure_category) = failure.continue_halt_category() {
+                        queue.halt(session_id, run_id, failure_category);
+                    }
+                    if let Some(waits) = continued_words.waits.into_inner() {
+                        queue.restore_handed_waits(session_id, waits).await;
+                    } else {
+                        queue
+                            .restore_continue(session_id, run_id, waiting, held_lead)
+                            .await;
+                    }
                     return;
                 }
-                tracing::warn!(
-                    session_id = %session_id,
-                    run_id = %run_id,
-                    error = &failure as &(dyn Error + 'static),
-                    "the continue after an orphaned answer failed"
-                );
-                if let Some(failure_category) = failure.continue_halt_category() {
-                    queue.halt(session_id, run_id, failure_category);
+            };
+            match outcome {
+                ContinueOutcome::Waiting => return,
+                ContinueOutcome::Submitted(ContinueReceipt::Delivered(_)) => {}
+                // The exact late receipt owns this hand. Restoring a paused
+                // run now would offer the same kept words a second time.
+                ContinueOutcome::Submitted(ContinueReceipt::Unconfirmed(_)) => return,
+                ContinueOutcome::Returned => {
+                    if let Some(waits) = continued_words.waits.into_inner() {
+                        queue.restore_handed_waits(session_id, waits).await;
+                    } else {
+                        queue
+                            .restore_continue(session_id, run_id, waiting, held_lead)
+                            .await;
+                    }
+                    return;
                 }
-                queue
-                    .restore_continue(session_id, run_id, waiting, held_lead)
-                    .await;
-                return;
             }
             let reconciled = match queue.lifecycle.reconcile(session_id).await {
                 Ok(reconciled) => reconciled,
@@ -164,6 +177,57 @@ impl RunQueue {
                 );
             }
         });
+    }
+
+    /// Apply a late provider receipt once the transition that handed it off
+    /// has ended. Only confirmed delivery can move a waiting run forward.
+    pub(crate) async fn settle_late_continue(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        hand: &RuntimeBindingId,
+        taken: bool,
+    ) {
+        match self
+            .provider_sessions
+            .settle_late_continue(session_id, run_id, hand, taken, &self.delivery)
+            .await
+        {
+            Ok(None) => return,
+            Ok(Some(waits)) if !taken => {
+                self.restore_handed_waits(session_id, waits).await;
+                return;
+            }
+            Ok(Some(_)) => {
+                if matches!(self.lifecycle.reconcile(session_id).await, Ok(Ok(()))) {
+                    return;
+                }
+            }
+            Err(error) => tracing::error!(
+                %session_id, %run_id,
+                error = &*error as &(dyn Error + 'static),
+                "a held continuation's late receipt could not be settled"
+            ),
+        }
+        self.halt(
+            session_id,
+            run_id,
+            RunFailureCategory::LocalPersistenceFailure,
+        );
+    }
+
+    // The captured revision guards each individual return, including earlier helpers.
+    async fn restore_handed_waits(&self, session_id: SessionId, waits: Vec<ContinuedWait>) {
+        for wait in waits {
+            let paused = matches!(wait.waiting, RunStateEntry::Paused);
+            let restored = self
+                .restore_wait(wait.run_id, wait.waiting, Some(wait.version))
+                .await;
+            if paused && restored && !self.delivery.has_live_process(session_id) {
+                let _hold = self.session_lock.hold_session(session_id).await;
+                self.delivery.forget_kept_words(wait.run_id);
+            }
+        }
     }
 
     // Marks `run_id` halted in the recovery status, failed under `failure_category`.
@@ -191,13 +255,13 @@ impl RunQueue {
         held_lead: HeldLead,
     ) {
         let is_paused = matches!(waiting, RunStateEntry::Paused);
-        let is_restored = self.restore_wait(run_id, waiting).await;
+        let is_restored = self.restore_wait(run_id, waiting, None).await;
         if self.delivery.has_live_process(session_id) {
             return;
         }
         let restored_leads = match held_lead {
             HeldLead::Read(Some(lead_run_id)) => self
-                .restore_wait(lead_run_id, RunStateEntry::Paused)
+                .restore_wait(lead_run_id, RunStateEntry::Paused, None)
                 .await
                 .then_some(lead_run_id)
                 .into_iter()
@@ -228,7 +292,19 @@ impl RunQueue {
 
     // Moves `run_id` from `running` back to `waiting`, answering whether it moved; a run that
     // moved on since is left as it is, and a move that fails is logged.
-    async fn restore_wait(&self, run_id: RunId, waiting: RunStateEntry) -> bool {
+    async fn restore_wait(
+        &self,
+        run_id: RunId,
+        waiting: RunStateEntry,
+        version: Option<i64>,
+    ) -> bool {
+        let mut companions = RunWriteCompanions::default();
+        if let Some(version) = version {
+            // The companion runs after this transition advances the version.
+            companions
+                .statements
+                .push(run_at_version_statement(&run_id, version + 1));
+        }
         let restored = self
             .engine
             .transition(
@@ -236,7 +312,7 @@ impl RunQueue {
                     expected_state: Some(RunState::Running),
                     ..RunStateChange::new(run_id, waiting)
                 },
-                RunWriteCompanions::default(),
+                companions,
             )
             .await;
         match restored {

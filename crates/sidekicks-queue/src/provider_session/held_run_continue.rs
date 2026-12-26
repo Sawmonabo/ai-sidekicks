@@ -8,13 +8,14 @@
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
-use std::sync::Weak;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use jiff::Timestamp;
 use sidekicks_approval::service::ApprovalService;
 use sidekicks_contracts::approval::ApprovalRequestId;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::question::QuestionId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
@@ -22,11 +23,11 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::idle_sleep::KeptSchedule;
-use sidekicks_provider::driver::ports::ContinueGivenBackListener;
 use sidekicks_provider::driver::session_control::LiveRunResume;
 use sidekicks_provider::driver::session_control::held_run_continue::{
     ContinueAnswer, ContinueEntry, HeldRunContinue,
 };
+use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_session::questions::service::QuestionsService;
 use sidekicks_session::run::pause::owes_continuation;
 use sidekicks_session::run::read::RunStateReader;
@@ -36,6 +37,9 @@ use tokio_util::task::TaskTracker;
 
 use crate::provider_session::ProviderSessions;
 use crate::provider_session::errors::ProviderSessionError;
+use crate::service::RunQueue;
+
+mod settlement;
 
 /// What an orphaned answers' read or write answers, or the error it failed with.
 pub type OrphanedAnswerFuture<'a, T> = BoxFuture<'a, Result<T, Box<dyn Error + Send + Sync>>>;
@@ -106,10 +110,25 @@ pub(crate) trait KeptMessages: Send + Sync {
 /// helper beneath it: each run's kept words, as the queue read them before the continue, and where
 /// their messages are delivered once it carried them.
 pub(crate) struct ContinuedWords<'a> {
+    /// The wait this request provisionally ended before resuming the lead.
+    pub(crate) trigger: Option<(RunId, RunStateEntry)>,
+    /// The same rollback is used for a prompt refusal and a late one.
+    pub(crate) waits: OnceLock<Vec<ContinuedWait>>,
+    /// The exact attempt whose timeout this request can report.
+    pub(crate) hand: OnceLock<RuntimeBindingId>,
     /// Each paused run's kept words, by its run; a run with none waiting has no entry.
-    pub(crate) kept: HashMap<RunId, KeptWords>,
+    pub(crate) kept:
+        Box<dyn Fn() -> OrphanedAnswerFuture<'a, HashMap<RunId, KeptWords>> + Send + Sync + 'a>,
     /// Delivers the kept messages of the runs a continue carried.
     pub(crate) messages: &'a dyn KeptMessages,
+}
+
+/// Only this revision of a provisionally resumed run can return to its wait.
+#[derive(Clone)]
+pub(crate) struct ContinuedWait {
+    pub(crate) run_id: RunId,
+    pub(crate) waiting: RunStateEntry,
+    pub(crate) version: i64,
 }
 
 // One continue mark a relaunch claimed.
@@ -119,30 +138,79 @@ pub(super) enum ClaimedMark {
     Question(QuestionId),
 }
 
+/// A held answer stays under its original hand through dispatch and late delivery.
+#[derive(Default)]
+pub(crate) struct ContinueHands {
+    handed: Mutex<HashMap<RuntimeBindingId, HandedContinue>>,
+    /// The same listener receives late evidence and abandoned submissions.
+    pub(crate) listener: OnceLock<Arc<ContinueGivenBack>>,
+    delivered: Mutex<HashMap<SessionId, HashMap<RunId, i64>>>,
+    backlog: ReleaseBacklog,
+    /// The queue waits for outstanding writes at shutdown.
+    pub(crate) writes: TaskTracker,
+}
+
+impl ContinueHands {
+    /// Closing a session ends any remaining wait for a provider receipt.
+    pub(super) fn forget(&self, session_id: SessionId) {
+        lock(&self.handed).retain(|_, held| held.session_id != session_id);
+        lock(&self.backlog).remove(&session_id);
+        lock(&self.delivered).remove(&session_id);
+    }
+}
+
+/// Marks whose previous release was interrupted or could not be persisted.
+pub(super) type ReleaseBacklog = Arc<Mutex<HashMap<SessionId, Vec<ClaimedMark>>>>;
+
+/// Before dispatch an abandoned claim is safe to release. After dispatch only
+/// an exact refusal can put it back here.
+#[derive(Default)]
+pub(super) struct PendingMarks {
+    owner: Option<(SessionId, ReleaseBacklog)>,
+    marks: Vec<ClaimedMark>,
+}
+
+impl Drop for PendingMarks {
+    fn drop(&mut self) {
+        if !self.marks.is_empty()
+            && let Some((session, backlog)) = &self.owner
+        {
+            lock(backlog)
+                .entry(*session)
+                .or_default()
+                .append(&mut self.marks);
+        }
+    }
+}
+
 /// The continue a relaunch claimed for the held lead, the marks it claimed, the runs waiting on
 /// the person, every ask of theirs answered, that it continues, each beside the wait it leaves,
 /// and the kept messages of each continued run whose words it carries.
 #[derive(Default)]
 pub(super) struct ClaimedContinue {
     pub(super) held_run_continue: Option<HeldRunContinue>,
-    pub(super) claims: Vec<ClaimedMark>,
-    pub(super) answered_runs: Vec<(RunId, RunState)>,
+    pub(super) claims: PendingMarks,
+    waits: Vec<ContinuedWait>,
+    pub(super) answered_runs: Vec<(RunId, RunState, i64)>,
     pub(super) continued_messages: Vec<(RunId, Vec<QueueItemId>)>,
 }
 
 // The marks of the continue a relaunch handed its driver for the lead `lead_run_id`, kept until
 // the driver's answer settles them or the driver gives the continue back.
 pub(super) struct HandedContinue {
+    pub(super) session_id: SessionId,
     lead_run_id: RunId,
     claims: Vec<ClaimedMark>,
+    waits: Vec<ContinuedWait>,
+    taken: bool,
+    answered_runs: Vec<(RunId, RunState, i64)>,
+    continued_messages: Vec<(RunId, Vec<QueueItemId>)>,
 }
 
-/// The intake of a continue a driver gave back, as the drivers' port holds it: the provider
-/// sessions weakly, since the port outlives no queue, each give-back settled on a task of the
-/// queue's own.
+/// Late evidence for a hand, serialized with the relaunch that submitted it.
 pub(crate) struct ContinueGivenBack {
-    /// The provider sessions, which hold each handed continue's marks.
-    pub(crate) sessions: Weak<ProviderSessions>,
+    /// The queue owns the preserved messages as well as the run transitions.
+    pub(crate) queue: Weak<RunQueue>,
     /// The queue's tracked release tasks, which each give-back runs on.
     pub(crate) releases: TaskTracker,
 }
@@ -153,57 +221,11 @@ pub(crate) struct ContinueGivenBack {
 struct UnreleasedMarks(Vec<(ClaimedMark, Box<dyn Error + Send + Sync>)>);
 
 impl ProviderSessions {
-    // Keeps the marks `claims` of the continue this relaunch hands `session_id`'s lead
-    // `lead_run_id` in place of any an earlier relaunch handed, so the driver's give-back finds
-    // them; a relaunch handing none keeps none.
-    pub(super) fn hand_continue(
-        &self,
-        session_id: SessionId,
-        lead_run_id: Option<RunId>,
-        claims: Vec<ClaimedMark>,
-    ) {
-        let mut handed = lock(&self.handed_continues);
-        match lead_run_id {
-            Some(lead_run_id) => {
-                handed.insert(
-                    session_id,
-                    HandedContinue {
-                        lead_run_id,
-                        claims,
-                    },
-                );
-            }
-            None => {
-                handed.remove(&session_id);
-            }
+    fn pending_marks(&self, session_id: SessionId, marks: Vec<ClaimedMark>) -> PendingMarks {
+        PendingMarks {
+            owner: Some((session_id, Arc::clone(&self.continues.backlog))),
+            marks,
         }
-    }
-
-    // Takes the marks of the continue handed `session_id`'s driver, none once it gave them back.
-    pub(super) fn take_handed_continue(&self, session_id: SessionId) -> Vec<ClaimedMark> {
-        lock(&self.handed_continues)
-            .remove(&session_id)
-            .map_or_default(|handed| handed.claims)
-    }
-
-    /// Gives back each mark of the continue handed `session_id`'s lead `lead_run_id`, which its
-    /// driver did not carry, so the next relaunch carries the answers again; a continue already
-    /// settled or handed another lead is left. Fails naming every mark not given back.
-    pub(crate) async fn give_back_continue(
-        &self,
-        session_id: SessionId,
-        lead_run_id: RunId,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let claims = {
-            let mut handed = lock(&self.handed_continues);
-            match handed.get(&session_id) {
-                Some(continue_handed) if continue_handed.lead_run_id == lead_run_id => handed
-                    .remove(&session_id)
-                    .map_or_default(|handed| handed.claims),
-                Some(_) | None => return Ok(()),
-            }
-        };
-        self.release_marks(claims).await
     }
 
     // The continue `live_runs`' lead is owed, every answer's mark claimed for this relaunch: none
@@ -222,6 +244,12 @@ impl ProviderSessions {
         kept_schedules: &[KeptSchedule],
         continued_words: Option<&ContinuedWords<'_>>,
     ) -> Result<ClaimedContinue, ProviderSessionError> {
+        let prior = lock(&self.continues.backlog)
+            .remove(&session_id)
+            .unwrap_or_default();
+        self.release_marks(self.pending_marks(session_id, prior))
+            .await
+            .map_err(|cause| ProviderSessionError::OrphanedAnswers { session_id, cause })?;
         let may_continue = |run: &LiveRunResume| {
             run.is_lead()
                 && !run.is_stopping
@@ -233,7 +261,21 @@ impl ProviderSessions {
                         | RunState::WaitingForInput
                 )
         };
-        if !live_runs.iter().any(may_continue) {
+        let Some(lead) = live_runs.iter().find(|run| may_continue(run)) else {
+            return Ok(ClaimedContinue::default());
+        };
+        if self
+            .settle_prior_continue(
+                session_id,
+                lead.run_id,
+                continued_words.map(|words| words.messages),
+            )
+            .await
+            .map_err(|cause| ProviderSessionError::AfterCarriedContinue {
+                session_id,
+                failed: Box::new(ProviderSessionError::OrphanedAnswers { session_id, cause }),
+            })?
+        {
             return Ok(ClaimedContinue::default());
         }
         let orphaned_answers = |cause| ProviderSessionError::OrphanedAnswers { session_id, cause };
@@ -297,7 +339,7 @@ impl ProviderSessions {
                     .map(|owed| (ClaimedMark::Question(owed.id), owed.run_id, owed.answer)),
             );
         let mut entries = Vec::new();
-        let mut claims = Vec::new();
+        let mut claims = self.pending_marks(session_id, Vec::new());
         for (mark, run_id, answer) in owed {
             // The lead's own answer, or a helper's beneath it; a workflow step's or another
             // agent's run beneath it is no helper the lead can continue.
@@ -306,6 +348,7 @@ impl ProviderSessions {
             } else {
                 let Some(helper) = continued_runs.iter().find(|run| {
                     run.run_id == run_id
+                        && !run.is_stopping
                         && run.subagent_id.is_some()
                         && lead.is_above(run, &continued_runs)
                 }) else {
@@ -313,15 +356,21 @@ impl ProviderSessions {
                 };
                 helper.subagent_id.clone()
             };
-            match self.claim_mark(mark).await {
-                Ok(true) => {}
-                Ok(false) => continue,
+            match self.claim_mark(session_id, mark).await {
+                Ok(mut claimed) if !claimed.marks.is_empty() => {
+                    claims.marks.append(&mut claimed.marks)
+                }
+                Ok(_) => {
+                    // A sibling or a repeated call won a claim. Never mark a
+                    // whole waiting group running on a partial set of answers.
+                    self.release_marks(claims).await.map_err(orphaned_answers)?;
+                    return Ok(ClaimedContinue::default());
+                }
                 Err(cause) => {
                     let failed = ProviderSessionError::OrphanedAnswers { session_id, cause };
                     return Err(self.release_marks_after(session_id, claims, failed).await);
                 }
             }
-            claims.push(mark);
             entries.push(ContinueEntry {
                 run_id,
                 subagent_id,
@@ -330,8 +379,11 @@ impl ProviderSessions {
         }
         let mut continued_messages = Vec::new();
         if let Some(continued_words) = continued_words {
+            // Another helper may have delivered these words while we waited
+            // for the session transition. Read them only once we hold it.
+            let kept = (continued_words.kept)().await.map_err(orphaned_answers)?;
             let continued = match self
-                .continued_paused_runs(lead, &continued_runs, &answered_runs, &continued_words.kept)
+                .continued_paused_runs(session_id, lead, &continued_runs, &answered_runs, &kept)
                 .await
             {
                 Ok(runs) => runs,
@@ -340,7 +392,7 @@ impl ProviderSessions {
                 }
             };
             for (run_id, subagent_id) in continued {
-                let kept = continued_words.kept.get(&run_id);
+                let kept = kept.get(&run_id);
                 if let Some(kept) = kept {
                     continued_messages.push((run_id, kept.message_ids.clone()));
                 }
@@ -359,17 +411,57 @@ impl ProviderSessions {
                 ..ClaimedContinue::default()
             });
         }
-        // Only the lead and the runs beneath it go on with the continue.
-        answered_runs.retain(|(run_id, _)| {
-            *run_id == lead.run_id
-                || continued_runs
-                    .iter()
-                    .any(|run| run.run_id == *run_id && lead.is_above(run, &continued_runs))
-        });
+        answered_runs.retain(|(id, _)| entries.iter().any(|entry| entry.run_id == *id));
+        let mut provisional = HashMap::new();
+        if let Some(words) = continued_words {
+            for entry in &entries {
+                if matches!(entry.answer, ContinueAnswer::Continued { .. }) {
+                    provisional.insert(entry.run_id, RunStateEntry::Paused);
+                }
+            }
+            if let Some((trigger, waiting)) = &words.trigger
+                && entries.iter().any(|entry| entry.run_id == *trigger)
+            {
+                provisional.insert(*trigger, waiting.clone());
+            }
+        }
+        let (waits, answered_runs) = self
+            .deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let reader = RunStateReader::new(reader);
+                let mut waits = Vec::new();
+                let mut answered = Vec::new();
+                for (run_id, waiting) in provisional {
+                    if let Some(run) = reader.read_run(&run_id)?
+                        && run.session_id == session_id
+                        && run.state == RunState::Running
+                    {
+                        waits.push(ContinuedWait {
+                            run_id,
+                            waiting,
+                            version: run.version,
+                        });
+                    }
+                }
+                for (run_id, waiting) in answered_runs {
+                    if let Some(run) = reader.read_run(&run_id)?
+                        && run.session_id == session_id
+                        && run.state == waiting
+                    {
+                        answered.push((run_id, waiting, run.version));
+                    }
+                }
+                Ok::<_, ProviderSessionError>((waits, answered))
+            })
+            .await?;
+        if let Some(words) = continued_words {
+            words.waits.get_or_init(|| waits.clone());
+        }
         for run in live_runs.iter_mut() {
             if answered_runs
                 .iter()
-                .any(|(run_id, _)| *run_id == run.run_id)
+                .any(|(run_id, _, _)| *run_id == run.run_id)
             {
                 run.run_state = RunState::Running;
             }
@@ -382,6 +474,7 @@ impl ProviderSessions {
                 Timestamp::now(),
             )),
             claims,
+            waits,
             answered_runs,
             continued_messages,
         })
@@ -394,6 +487,7 @@ impl ProviderSessions {
     // fails.
     async fn continued_paused_runs(
         &self,
+        session_id: SessionId,
         lead: &LiveRunResume,
         live_runs: &[LiveRunResume],
         answered_runs: &[(RunId, RunState)],
@@ -425,11 +519,22 @@ impl ProviderSessions {
         }
         // The helpers' words first, then the lead's own.
         candidates.sort_by_key(|(_, subagent_id, _)| subagent_id.is_none());
+        let delivered = lock(&self.continues.delivered)
+            .get(&session_id)
+            .cloned()
+            .unwrap_or_default();
         self.deps
             .pool
             .read(ReadLength::Short, move |reader| {
                 let mut continued = Vec::new();
                 for (run_id, subagent_id, is_kept) in candidates {
+                    if let Some(version) = delivered.get(&run_id)
+                        && RunStateReader::new(reader)
+                            .read_run(&run_id)?
+                            .is_some_and(|run| run.version == *version)
+                    {
+                        continue;
+                    }
                     if is_kept || owes_continuation(reader, &run_id)? {
                         continued.push((run_id, subagent_id));
                     }
@@ -492,7 +597,7 @@ impl ProviderSessions {
     pub(super) async fn release_marks_after(
         &self,
         session_id: SessionId,
-        claims: Vec<ClaimedMark>,
+        claims: PendingMarks,
         failed: ProviderSessionError,
     ) -> ProviderSessionError {
         match self.release_marks(claims).await {
@@ -505,25 +610,39 @@ impl ProviderSessions {
         }
     }
 
-    // Gives back every mark of `claims`, each tried; fails naming every mark not given back.
+    // Finish each write even if the caller leaves. Failed marks stay in the
+    // backlog and are retried before the next claim for the same session.
     pub(super) async fn release_marks(
         &self,
-        claims: Vec<ClaimedMark>,
+        mut claims: PendingMarks,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let mut unreleased = Vec::new();
-        for mark in claims {
-            let released = match mark {
-                ClaimedMark::Approval(id) => {
-                    self.deps.orphaned_approvals.release_continue(id).await
-                }
-                ClaimedMark::Question(id) => {
-                    self.deps.orphaned_questions.release_continue(id).await
-                }
-            };
-            if let Err(error) = released {
-                unreleased.push((mark, error));
-            }
+        if claims.marks.is_empty() {
+            return Ok(());
         }
+        let approvals = Arc::clone(&self.deps.orphaned_approvals);
+        let questions = Arc::clone(&self.deps.orphaned_questions);
+        let unreleased = self
+            .continues
+            .writes
+            .spawn(async move {
+                let mut failed = Vec::new();
+                let mut index = 0;
+                while let Some(&mark) = claims.marks.get(index) {
+                    let released = match mark {
+                        ClaimedMark::Approval(id) => approvals.release_continue(id).await,
+                        ClaimedMark::Question(id) => questions.release_continue(id).await,
+                    };
+                    if let Err(error) = released {
+                        failed.push((mark, error));
+                        index += 1;
+                    } else {
+                        claims.marks.swap_remove(index);
+                    }
+                }
+                drop(claims);
+                failed
+            })
+            .await?;
         if unreleased.is_empty() {
             Ok(())
         } else {
@@ -531,29 +650,29 @@ impl ProviderSessions {
         }
     }
 
-    async fn claim_mark(&self, mark: ClaimedMark) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        match mark {
-            ClaimedMark::Approval(id) => self.deps.orphaned_approvals.claim_continue(id).await,
-            ClaimedMark::Question(id) => self.deps.orphaned_questions.claim_continue(id).await,
-        }
-    }
-}
-
-impl ContinueGivenBackListener for ContinueGivenBack {
-    fn continue_given_back(&self, session_id: SessionId, lead_run_id: RunId) {
-        let Some(sessions) = self.sessions.upgrade() else {
-            return;
-        };
-        self.releases.spawn(async move {
-            if let Err(released) = sessions.give_back_continue(session_id, lead_run_id).await {
-                tracing::error!(
-                    session_id = %session_id,
-                    run_id = %lead_run_id,
-                    error = &*released as &(dyn Error + 'static),
-                    "the person's answers a provider did not carry could not be given back"
-                );
-            }
-        });
+    // If cancellation wins during persistence, dropping the task's successful
+    // result still records the mark as due for release.
+    async fn claim_mark(
+        &self,
+        session_id: SessionId,
+        mark: ClaimedMark,
+    ) -> Result<PendingMarks, Box<dyn Error + Send + Sync>> {
+        let approvals = Arc::clone(&self.deps.orphaned_approvals);
+        let questions = Arc::clone(&self.deps.orphaned_questions);
+        let mut pending = self.pending_marks(session_id, Vec::new());
+        self.continues
+            .writes
+            .spawn(async move {
+                let claimed = match mark {
+                    ClaimedMark::Approval(id) => approvals.claim_continue(id).await?,
+                    ClaimedMark::Question(id) => questions.claim_continue(id).await?,
+                };
+                if claimed {
+                    pending.marks.push(mark);
+                }
+                Ok(pending)
+            })
+            .await?
     }
 }
 

@@ -770,14 +770,14 @@ impl ClaudeSessionTask {
         let services = &self.services;
         let session_id = self.live.session_id;
         let slots = &services.self_started.start.slots;
-        // Every process end ends its leg, a superseded one's included, and clears the changes it
-        // had yet to take.
+        // End even a superseded process's leg and clear pending changes.
         self.live.end_mcp_server_leg();
         services
             .restarts
             .waiting_changes()
             .clear_ended(&self.live)
             .await;
+        self.stream.confirm_exit(&self.live, self.is_bound()).await;
         let held = services
             .delivery
             .end_session(&self.stream, self.live.process_identity)

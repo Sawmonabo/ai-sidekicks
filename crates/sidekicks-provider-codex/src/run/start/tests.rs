@@ -256,6 +256,7 @@ async fn a_start_withdrawn_in_flight_interrupts_the_turn_codex_named() {
 
 fn turn_request() -> CodexTurnRequest {
     CodexTurnRequest {
+        held_target: None,
         messages: vec![CodexTurnMessage {
             text: "Go on.".to_owned(),
             skills: Vec::new(),

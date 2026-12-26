@@ -159,12 +159,20 @@ pub trait MessageGivenBackListener: Send + Sync {
     fn message_given_back(&self, session_id: SessionId, message_id: &str);
 }
 
-/// The run queue's intake of a held lead's continue its provider did not carry: the steer that
-/// held the person's answers went unechoed to its turn's end, or the turn meant to carry them
-/// failed, so each answer's continue mark is given back for the next relaunch.
+/// The run queue's intake of late evidence for a held lead's continue.
+/// Ordinary message delivery has its own, separate listener.
 pub trait ContinueGivenBackListener: Send + Sync {
-    /// The continue a relaunch handed `session_id`'s lead `lead_run_id` did not reach it.
-    fn continue_given_back(&self, session_id: SessionId, lead_run_id: RunId);
+    /// Settle only the original hand after its exact provider echo arrives.
+    fn continue_taken(&self, session_id: SessionId, lead_run_id: RunId, hand: &RuntimeBindingId);
+
+    /// Give back just the answers from this relaunch. Its proposed binding
+    /// identifies the hand even when the provider reused a running process.
+    fn continue_given_back(
+        &self,
+        session_id: SessionId,
+        lead_run_id: RunId,
+        hand: &RuntimeBindingId,
+    );
 }
 
 /// The run queue's run of a driver's own write that can open a session's lead turn, outside every

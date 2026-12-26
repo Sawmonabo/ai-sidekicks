@@ -48,7 +48,6 @@ async fn a_helper_held_through_two_moves_reopens_on_the_last_service_alone() {
     let folder = tempfile::tempdir().expect("the test makes a folder");
     let establishment = Arc::new(session.establishment(folder.path()));
     let tasks = TaskTracker::new();
-    let answer_steers = session.answer_steers();
     let resume_on = |service, loaded_on| CodexInPlaceResumeCall {
         establishment: Arc::clone(&establishment),
         service,
@@ -56,7 +55,6 @@ async fn a_helper_held_through_two_moves_reopens_on_the_last_service_alone() {
         function_legs: ResumeFunctionLegs::default(),
         writer_left: never_left(),
         held_lead_continue: None,
-        answer_steers: Arc::clone(&answer_steers),
         released: Some(CodexReleasedConversations {
             loaded_on,
             deadline: Instant::now() + CODEX_UNLOAD_TIMEOUT,

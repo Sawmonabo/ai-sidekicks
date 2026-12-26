@@ -180,6 +180,7 @@ impl CodexSessionEstablishment {
                 CodexInPlaceResume {
                     connection: None,
                     outcome: CodexInPlaceOutcome {
+                        answer_steer: None,
                         result,
                         is_service_lost,
                     },
@@ -341,6 +342,7 @@ impl CodexSessionEstablishment {
         Ok(CodexInPlaceResume {
             connection: Some(connection),
             outcome: CodexInPlaceOutcome {
+                answer_steer: None,
                 result,
                 is_service_lost: false,
             },

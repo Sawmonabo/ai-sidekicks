@@ -12,26 +12,26 @@
 //!
 //! Once the person answered, the lead's continue carries the answers: a turn the daemon starts
 //! for the lead holds them after Codex's continuation words, and a continuation Codex still runs
-//! for it is held and the answers steered into it under the first answered card's or question's
+//! for it is held and the answers steered into it under this attempt's own client
 //! id, a turn holding them started instead where that continuation ended first. The person's
 //! restart of a session whose conversation resumes in place carries them the same way.
 
 use std::error::Error;
+use std::sync::Arc;
 
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::events::TurnEndCause;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::turn::ProviderTurnId;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::session_control::held_run_continue::{
-    ContinueAnswer, HeldRunContinue, compose_continuation_text,
+    HeldRunContinue, compose_continuation_text,
 };
 use sidekicks_provider::driver::session_control::{
-    DriverResumeResult, LiveRunResume, ProviderTurnAnswer, ResumedRunAnswer,
+    ContinueReceipt, DriverResumeResult, LiveRunResume, ProviderTurnAnswer, ResumedRunAnswer,
 };
 use sidekicks_provider::port::run_host::RunHost;
 use sidekicks_provider::run::turn_end::TurnOutcome;
@@ -40,13 +40,13 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::CodexSessionEstablishment;
-use super::answer_steer::CodexAnswerSteer;
+use super::answer_steer::{CodexAnswerSteer, CodexAnswerTarget};
 use super::resumed_thread::CodexResumedThread;
 use crate::app_server_protocol::{TURN_START_METHOD, TurnItemsView};
 use crate::run::routes::{CodexRunBinding, CodexRunRoutes};
 use crate::run::start::record::{
-    CodexAcceptedRunTurn, CodexTurnRequest, apply_run_turn_acceptance, compose_run_turn,
-    route_accepted_turn,
+    CodexAcceptedRunTurn, CodexTurnRequest, CodexTurnStartOutcome, apply_run_turn_acceptance,
+    compose_run_turn, route_accepted_turn,
 };
 use crate::service::registry::CodexServiceRegistry;
 use crate::session::calls::CodexSessionCallDependencies;
@@ -56,9 +56,11 @@ use crate::session::inbound::CodexSessionInbound;
 use crate::session::lifecycle_call::CodexLifecycleCall;
 use crate::session::owed_turn_ends::{is_codex_turn_in_progress, read_codex_listed_turn};
 use crate::session::state::{CodexSessionRecord, CodexTurnMessage};
-use crate::thread::view::{CodexThreadStatus, read_turn_id};
+use crate::thread::view::CodexThreadStatus;
 use crate::transport::connection::{CODEX_REQUEST_TIMEOUT, CodexAppServerConnection};
 use crate::turn_evidence::CodexTurnStatus;
+
+pub(crate) mod receipt;
 
 /// Codex's own words for the turn that continues work its server's restart interrupted.
 pub(crate) const CODEX_CONTINUATION_TEXT: &str = "The server restarted and \
@@ -72,6 +74,8 @@ const DAEMON_RECOVERY_TURN_TRIGGER: &str = "daemon_recovery";
 /// The person's answers a restart carries to the session's held lead: its continue, the session's
 /// live runs it reads, and the lead's agent, whose deliveries a turn carrying them goes to.
 pub(crate) struct CodexHeldLeadContinue {
+    /// The queue's proposed binding for this hand, even on a reused process.
+    pub(crate) hand: RuntimeBindingId,
     /// The continue the queue composed.
     pub(crate) held_run_continue: HeldRunContinue,
     /// The session's live runs, the lead among them.
@@ -91,6 +95,7 @@ pub(crate) struct CodexHeldLeadContinue {
 struct ContinuationTurn {
     root_turn_id: Option<String>,
     words: String,
+    answer: Option<Arc<CodexAnswerTarget>>,
 }
 
 /// The turns of a lead run the service's end cut, and the first turn of the newest one's chain.
@@ -99,6 +104,43 @@ pub(super) struct CutTurns {
     turn_numbers: Vec<SafeInt<1>>,
     // The newest cut turn's root as Codex lists it; `None` where it is not listed or names none.
     root_turn_id: Option<String>,
+}
+
+/// An adopted turn is observable. Only a new turn started with the answers
+/// or the exact steer echo confirms that the provider received them.
+#[derive(Default)]
+pub(super) struct Continuations {
+    /// Outcomes for runs continued by Codex or by the driver.
+    pub(super) runs: Vec<ResumedRunAnswer>,
+    carried: Option<ContinueReceipt>,
+    hand: Option<RuntimeBindingId>,
+    cancel: Option<CancellationToken>,
+}
+
+impl Continuations {
+    fn started(&mut self, run_id: RunId, start: Result<(), CodexError>, with_answers: bool) {
+        let turn = match start {
+            Ok(()) => {
+                if with_answers {
+                    self.carried = Some(ContinueReceipt::Delivered(run_id));
+                }
+                ProviderTurnAnswer::StillRunning
+            }
+            Err(CodexError::Unanswered { .. }) if with_answers => {
+                self.carried = Some(ContinueReceipt::Unconfirmed(run_id));
+                ProviderTurnAnswer::Waiting
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %run_id,
+                    error = &error as &(dyn Error + 'static),
+                    "codex could not start a continuation"
+                );
+                ProviderTurnAnswer::Gone
+            }
+        };
+        self.runs.push(ResumedRunAnswer { run_id, turn });
+    }
 }
 
 impl CodexSessionEstablishment {
@@ -119,18 +161,23 @@ impl CodexSessionEstablishment {
         resumed: &CodexResumedThread,
         binding: &CodexRunBinding,
         held_run_continue: Option<&HeldRunContinue>,
-    ) -> Vec<ResumedRunAnswer> {
+    ) -> Continuations {
+        record.inbound.answer_echo.listen(
+            record.session_id,
+            self.dependencies.continue_given_back.port(),
+        );
+        let mut continued = Continuations::default();
         if !record.service.kind().is_daemons_own() {
-            return self
+            continued.runs = self
                 .adopt_continued_turns(record, live_runs, resumed, binding)
                 .await;
+            return continued;
         }
         // A thread not idle would fold the turn into the one it runs.
-        if resumed.status != Some(CodexThreadStatus::Idle) {
-            return Vec::new();
+        if resumed.status != Some(CodexThreadStatus::Idle) || record.needs_hook_fork {
+            return continued;
         }
         let listed_turns = &resumed.listed_turns;
-        let mut continued = Vec::new();
         for run in live_runs {
             let Some(cut) = find_cut_turns(run, live_runs, listed_turns) else {
                 continue;
@@ -138,19 +185,31 @@ impl CodexSessionEstablishment {
             if !self.end_cut_turns(record, run, &cut.turn_numbers).await {
                 continue;
             }
+            let held = held_run_continue.filter(|held| held.lead_run_id == run.run_id);
             let continuation = ContinuationTurn {
                 root_turn_id: cut.root_turn_id,
-                words: compose_continuation_words(
-                    held_run_continue.filter(|held| held.lead_run_id == run.run_id),
-                ),
+                words: compose_continuation_words(held),
+                answer: if let Some(held) = held {
+                    let Some(target) = CodexAnswerTarget::capture(
+                        record,
+                        connection,
+                        binding.clone(),
+                        binding.binding_id.clone(),
+                        receipt::new_turn_key(&binding.binding_id),
+                        None,
+                        held.dispatch.clone(),
+                    ) else {
+                        continue;
+                    };
+                    Some(target)
+                } else {
+                    None
+                },
             };
             let turn = self
-                .answer_continuation(record, connection, run, continuation, listed_turns, binding)
+                .start_continuation(record, connection, run, continuation, listed_turns, binding)
                 .await;
-            continued.push(ResumedRunAnswer {
-                run_id: run.run_id,
-                turn,
-            });
+            continued.started(run.run_id, turn, held.is_some());
         }
         continued
     }
@@ -175,7 +234,7 @@ impl CodexSessionEstablishment {
         listed_turns: &[CodexListedTurn],
         binding: &CodexRunBinding,
         held_run_continue: Option<&HeldRunContinue>,
-        continued: &mut Vec<ResumedRunAnswer>,
+        continued: &mut Continuations,
     ) -> Option<CodexAnswerSteer> {
         // An active turn can still be using the previous hook address. Leave its answers
         // with the caller until the checked fork, without steering that turn.
@@ -186,7 +245,11 @@ impl CodexSessionEstablishment {
         let run = live_runs
             .iter()
             .find(|run| run.run_id == held.lead_run_id)?;
-        let running_turn_id = match continued.iter().find(|taken| taken.run_id == run.run_id) {
+        let existing = continued
+            .runs
+            .iter()
+            .find(|taken| taken.run_id == run.run_id);
+        let running_turn_id = match existing {
             Some(_) if record.service.kind().is_daemons_own() => return None,
             Some(taken) if matches!(taken.turn, ProviderTurnAnswer::StillRunning) => {
                 Some(record.newest_active_turn_for_run(run.run_id)?.to_owned())
@@ -203,18 +266,31 @@ impl CodexSessionEstablishment {
                 })
                 .map(str::to_owned),
         };
+        let message_id =
+            receipt::new_turn_key(continued.hand.as_ref().unwrap_or(&binding.binding_id));
+        let target = CodexAnswerTarget::capture(
+            record,
+            connection,
+            binding.clone(),
+            continued
+                .hand
+                .as_ref()
+                .unwrap_or(&binding.binding_id)
+                .clone(),
+            message_id,
+            continued.cancel.clone(),
+            held.dispatch.clone(),
+        )?;
         if let Some(turn_id) = running_turn_id {
-            let message_id = read_answer_steer_key(held);
             record.held_continuation_turn_ids.insert(turn_id.clone());
             record
                 .answer_steer_by_turn_id
-                .insert(turn_id.clone(), message_id);
+                .insert(turn_id.clone(), target.answer.clone());
             return Some(CodexAnswerSteer {
                 run_id: run.run_id,
                 turn_id,
-                message_id,
                 answer_text: compose_answer_text(held),
-                binding: binding.clone(),
+                target,
             });
         }
         let cut = read_cut_turns(run, listed_turns);
@@ -234,14 +310,12 @@ impl CodexSessionEstablishment {
         let continuation = ContinuationTurn {
             root_turn_id,
             words: compose_continuation_words(Some(held)),
+            answer: Some(target),
         };
         let turn = self
-            .answer_continuation(record, connection, run, continuation, listed_turns, binding)
+            .start_continuation(record, connection, run, continuation, listed_turns, binding)
             .await;
-        continued.push(ResumedRunAnswer {
-            run_id: run.run_id,
-            turn,
-        });
+        continued.started(run.run_id, turn, true);
         None
     }
 
@@ -261,11 +335,16 @@ impl CodexSessionEstablishment {
         result: &mut DriverResumeResult,
     ) -> Option<CodexAnswerSteer> {
         if held.cancel.is_cancelled()
+            || held.thread != record.thread_id
             || held.agent_id != record.lead_agent_id
             || held.account != record.provider_account_id
         {
             return None;
         }
+        record.inbound.answer_echo.listen(
+            record.session_id,
+            self.dependencies.continue_given_back.port(),
+        );
         let binding_id = record.binding_id.clone()?;
         let read = async {
             let context = self
@@ -300,7 +379,11 @@ impl CodexSessionEstablishment {
             agent_id: record.lead_agent_id,
             step_bound,
         };
-        let mut continued = Vec::new();
+        let mut continued = Continuations {
+            hand: Some(held.hand.clone()),
+            cancel: Some(held.cancel.clone()),
+            ..Continuations::default()
+        };
         let answer_steer = self
             .continue_held_lead(
                 record,
@@ -315,34 +398,6 @@ impl CodexSessionEstablishment {
             .await;
         answer_continued_runs(result, &continued);
         answer_steer
-    }
-
-    // Starts `run`'s `continuation` as `start_continuation` does, answering `StillRunning`, or
-    // `Gone` where Codex refused it, which is logged.
-    async fn answer_continuation(
-        &self,
-        record: &mut CodexSessionRecord,
-        connection: &CodexAppServerConnection,
-        run: &LiveRunResume,
-        continuation: ContinuationTurn,
-        listed_turns: &[CodexListedTurn],
-        binding: &CodexRunBinding,
-    ) -> ProviderTurnAnswer {
-        let started = self
-            .start_continuation(record, connection, run, continuation, listed_turns, binding)
-            .await;
-        match started {
-            Ok(()) => ProviderTurnAnswer::StillRunning,
-            Err(error) => {
-                tracing::warn!(
-                    session_id = %record.session_id,
-                    run_id = %run.run_id,
-                    error = &error as &(dyn Error + 'static),
-                    "codex refused the turn continuing a run its service's end cut"
-                );
-                ProviderTurnAnswer::Gone
-            }
-        }
     }
 
     // Adopts, on a service the daemon only joined, the turn Codex continued each lead's cut turns
@@ -476,15 +531,10 @@ impl CodexSessionEstablishment {
 
     // Starts `continuation`, the turn that continues `run`, on the record's conversation, composed
     // as a run's turn is, so it names the session's mode, reviewer, model and environments, and
-    // carrying no message id, so it never reads as the person's; then holds the turn as the
-    // run's, its deliveries on `binding`. Its `turn/started`, waiting in the session's queue,
-    // opens the run's next turn. A start that failed once it went out, other than by Codex's
-    // refusal, may still have started the turn, so the conversation is resumed again and a
-    // newest turn on its page that none of `listed_turns`, the turns listed before the start,
-    // names is held as the one it started; `turn/start` is never sent again, since Codex would
-    // start a second turn. Where the second resume shows no new turn, the run is owed the turn
-    // Codex may yet start, for one request's deadline. Fails as the composition fails, with
-    // Codex's refusal, and as the second resume fails.
+    // held as the run's on `binding`. Only a held answer has a client id. Its
+    // exact echo confirms delivery separately from the turn's routing. For
+    // ordinary continuations an unanswered start can instead be recovered by
+    // listing new turns, or owed for one request window. Never send twice.
     async fn start_continuation(
         &self,
         record: &mut CodexSessionRecord,
@@ -498,6 +548,7 @@ impl CodexSessionEstablishment {
             .service
             .hold_payer(&record.provider_account_id, connection)?;
         let request = CodexTurnRequest {
+            held_target: None,
             messages: vec![CodexTurnMessage {
                 text: continuation.words,
                 skills: Vec::new(),
@@ -515,15 +566,32 @@ impl CodexSessionEstablishment {
         let (mut params, run_turn) = compose_run_turn(record, connection, request).await?;
         params.turn_trigger = Some(DAEMON_RECOVERY_TURN_TRIGGER.to_owned());
         params.root_turn_id = continuation.root_turn_id;
-        let started = connection
-            .request(TURN_START_METHOD, &params)
-            .await
-            .and_then(|reply| read_turn_id(&reply, TURN_START_METHOD));
-        let turn_id = match started {
-            Ok(turn_id) => turn_id,
-            // Codex answered that it started nothing.
-            Err(refused @ CodexError::ProviderRequest { .. }) => return Err(refused),
-            Err(error) => {
+        let (outcome, confirmed) = receipt::start(
+            record,
+            connection,
+            run.run_id,
+            continuation.answer.as_deref(),
+            listed_turns,
+            &mut params,
+        )
+        .await?;
+        let turn_id = match outcome {
+            CodexTurnStartOutcome::Started { turn_id } => {
+                if continuation.answer.is_some()
+                    && (listed_turns.iter().any(|listed| listed.id == turn_id)
+                        || record
+                            .active_turn_run(&turn_id)
+                            .is_some_and(|owner| owner != run.run_id))
+                {
+                    return Err(receipt::unconfirmed(TURN_START_METHOD));
+                }
+                turn_id
+            }
+            CodexTurnStartOutcome::NotStarted(error) => return Err(error),
+            CodexTurnStartOutcome::Unclear(_) if continuation.answer.is_some() => {
+                return Err(receipt::unconfirmed(TURN_START_METHOD));
+            }
+            CodexTurnStartOutcome::Unclear(error) => {
                 let listed_turn_ids: Vec<String> = listed_turns
                     .iter()
                     .map(|listed| listed.id.clone())
@@ -554,6 +622,9 @@ impl CodexSessionEstablishment {
         let run_routes = &self.dependencies.run_routes;
         hold_codex_continuation_turn(run_routes, record, run.run_id, &turn_id, run_turn);
         run_routes.bind_run_delivery(run.run_id, binding.clone());
+        if !confirmed {
+            return Err(receipt::unconfirmed(TURN_START_METHOD));
+        }
         Ok(())
     }
 }
@@ -684,14 +755,17 @@ fn hold_codex_continuation_turn(
 
 /// Puts each answer of `continued` in place of its run's in `result`, adding one `result` does
 /// not name.
-pub(super) fn answer_continued_runs(
-    result: &mut DriverResumeResult,
-    continued: &[ResumedRunAnswer],
-) {
-    let DriverResumeResult::Resumed { runs, .. } = result else {
+pub(super) fn answer_continued_runs(result: &mut DriverResumeResult, continued: &Continuations) {
+    let DriverResumeResult::Resumed {
+        runs,
+        carried_continue,
+        ..
+    } = result
+    else {
         return;
     };
-    for taken in continued {
+    *carried_continue = continued.carried;
+    for taken in &continued.runs {
         match runs.iter_mut().find(|answer| answer.run_id == taken.run_id) {
             Some(answer) => answer.turn = taken.turn,
             None => runs.push(taken.clone()),
@@ -747,26 +821,6 @@ pub(crate) fn ask_codex_helper_again(target: &str) -> String {
     format!(
         "Continue that helper with followup_task on {target}, so it goes on with everything it knew."
     )
-}
-
-// The id the answers' steer goes under: the first answered card's or question's, so the steer
-// names the answer it carries; a fresh one where every entry is a continued run.
-fn read_answer_steer_key(held: &HeldRunContinue) -> QueueItemId {
-    held.entries
-        .iter()
-        .find_map(|entry| match &entry.answer {
-            ContinueAnswer::Approval {
-                approval_request_id,
-                ..
-            } => QueueItemId::new(approval_request_id.text().as_str()).ok(),
-            ContinueAnswer::Question { question_id, .. } => {
-                QueueItemId::new(question_id.text().as_str()).ok()
-            }
-            ContinueAnswer::Continued { .. } => None,
-        })
-        .unwrap_or_else(|| {
-            QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is a queue item's id")
-        })
 }
 
 /// Cut turns eligible for a new continuation, excluding a stopped or held lead.

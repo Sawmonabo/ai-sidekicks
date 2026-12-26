@@ -11,8 +11,6 @@ use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::QueueItemId;
-use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::ProviderDriver;
@@ -20,7 +18,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::idle_sleep::SessionSleepState;
 use sidekicks_provider::driver::run_control::ReattachHelpersParams;
 use sidekicks_provider::driver::session_control::{
-    DriverResumeResult, ProviderTurnAnswer, ResumeSessionParams, ResumedRunAnswer,
+    ContinueReceipt, DriverResumeResult, ResumeSessionParams, ResumedRunAnswer,
 };
 use sidekicks_provider::left_conversations::LeftConversation;
 use sidekicks_provider::runtime_binding::resume::{
@@ -43,7 +41,7 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use crate::provider_session::account_starts::StartAccountHold;
 use crate::provider_session::agent::LeadOpening;
 use crate::provider_session::errors::ProviderSessionError;
-use crate::provider_session::held_run_continue::{ClaimedContinue, ContinuedWords};
+use crate::provider_session::held_run_continue::ContinuedWords;
 use crate::provider_session::resumed_runs::ResumedRuns;
 use crate::provider_session::{OpenedSession, ProviderSessions, close_unrecorded, posture_of};
 
@@ -77,6 +75,20 @@ pub struct ResumedSession {
     /// Whether the provider started no process because every run the resume named waits or
     /// stops, so no binding was recorded and the session stays unopened in this process.
     pub is_deferred: bool,
+    continuation: ContinueOutcome,
+}
+
+/// The first continued helper may still be waiting for a sibling.
+/// Only a hand actually sent to the provider can be given back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ContinueOutcome {
+    /// No answers were handed off.
+    #[default]
+    Waiting,
+    /// The provider did not take this hand.
+    Returned,
+    /// A dispatched input with its provider's evidence.
+    Submitted(ContinueReceipt),
 }
 
 /// How the driver should bring back a session's conversation.
@@ -220,10 +232,11 @@ impl ProviderSessions {
         &self,
         session_id: SessionId,
         continued_words: &ContinuedWords<'_>,
-    ) -> Result<(), ProviderSessionError> {
-        self.relaunch_stored_leg(session_id, Relaunch::Continue(continued_words))
+    ) -> Result<ContinueOutcome, ProviderSessionError> {
+        let resumed = self
+            .relaunch_stored_leg(session_id, Relaunch::Continue(continued_words))
             .await?;
-        Ok(())
+        Ok(resumed.continuation)
     }
 
     // A hand-over can have an open destination before it commits. Never wake that process
@@ -293,7 +306,25 @@ impl ProviderSessions {
             }
             return match self.relaunch(session_id, leg, relaunch, lead).await {
                 Err(failed) if matches!(relaunch, Relaunch::Continue(_)) => {
-                    Err(self.answer_failed_continue(session_id, failed).await)
+                    let failure = self.answer_failed_continue(session_id, failed).await;
+                    // The transition still owns the hand. A late receipt may
+                    // settle it as soon as we return to the caller.
+                    if let Relaunch::Continue(words) = relaunch
+                        && let Some(run) = words
+                            .hand
+                            .get()
+                            .and_then(|hand| self.pending_continue(hand))
+                    {
+                        tracing::warn!(%session_id, %run, error = &failure as &(dyn std::error::Error + 'static),
+                            "a held continuation remains unconfirmed after resume failed");
+                        return Ok(ResumedSession {
+                            continuation: ContinueOutcome::Submitted(ContinueReceipt::Unconfirmed(
+                                run,
+                            )),
+                            ..ResumedSession::default()
+                        });
+                    }
+                    Err(failure)
                 }
                 result => result,
             };
@@ -330,12 +361,7 @@ impl ProviderSessions {
             Relaunch::Continue(words) => Some(words),
             Relaunch::Resume | Relaunch::Restart => None,
         };
-        let ClaimedContinue {
-            held_run_continue,
-            claims,
-            answered_runs,
-            continued_messages,
-        } = self
+        let mut claimed = self
             .claim_held_run_continue(
                 session_id,
                 &mut params.live_runs,
@@ -343,13 +369,14 @@ impl ProviderSessions {
                 continued_words,
             )
             .await?;
-        if continued_words.is_some() && held_run_continue.is_none() {
+        if continued_words.is_some() && claimed.held_run_continue.is_none() {
             return Ok(ResumedSession::default());
         }
-        let continued_lead_id = held_run_continue
+        let continued_lead_id = claimed
+            .held_run_continue
             .as_ref()
             .map(|held_run_continue| held_run_continue.lead_run_id);
-        params.held_run_continue = held_run_continue;
+        params.held_run_continue = claimed.held_run_continue.take();
         // Status legs open only once the driver will run, so a continue that runs none opens none.
         params.on_mcp_server_status = function_legs_for(&minted_id).on_mcp_server_status;
         // The hold of the minted binding, kept until its record lands or this relaunch ends.
@@ -362,16 +389,30 @@ impl ProviderSessions {
             Ok(unrecorded) => unrecorded,
             Err(unopened) => {
                 return Err(self
-                    .release_marks_after(session_id, claims, unopened.into())
+                    .release_marks_after(session_id, claimed.claims, unopened.into())
                     .await);
             }
         };
         if let Err(stopped) = self.refuse_stopping(session_id) {
             self.deps.binding_cursors.forget_binding(&minted_id);
-            return Err(self.release_marks_after(session_id, claims, stopped).await);
+            return Err(self
+                .release_marks_after(session_id, claimed.claims, stopped)
+                .await);
         }
         // Kept before the driver runs, so a give-back it sends before it answers finds them.
-        self.hand_continue(session_id, continued_lead_id, claims);
+        if let Some(held) = params.held_run_continue.as_mut() {
+            if let Some(words) = continued_words {
+                words.hand.get_or_init(|| minted_id.clone());
+            }
+            self.hand_continue(&minted_id, session_id, held, claimed);
+        }
+        // Observe the transport without retaining the sender. An in-place
+        // worker may disappear after it queued the input but before replying.
+        let admission = params
+            .held_run_continue
+            .as_ref()
+            .and_then(|held| held.dispatch.as_ref())
+            .map(|dispatch| dispatch.admission());
         // The helpers live before the driver runs, read here because the settle of its answer may
         // record each one ended; a stop in progress is never revived.
         let live_helper_runs: Vec<RunId> = params
@@ -395,82 +436,50 @@ impl ProviderSessions {
             Ok(answer) => answer,
             Err(error) => {
                 self.deps.binding_cursors.forget_binding(&minted_id);
+                let unknown = admission.as_ref().map_or_else(
+                    || continued_lead_id.is_some() && matches!(&error, DriverError::Unanswered(_)),
+                    |progress| progress.is_queued(),
+                );
                 let failed = self
                     .answer_failed_start(session_id, &leg.provider_name, error.into())
                     .await;
-                let claims = self.take_handed_continue(session_id);
+                if unknown {
+                    return Err(failed);
+                }
+                let claims = self.take_handed_continue(&minted_id);
                 return Err(self.release_marks_after(session_id, claims, failed).await);
             }
         };
-        let (binding_id, resume_handle, spawned_version, runs, live_route) = match answer {
+        // An adopted turn can still be waiting for a safe route. Only the
+        // receipt from this relaunch establishes what happened to its input.
+        let opening = matches!(
+            &answer,
+            DriverResumeResult::Resumed { binding_id, .. } if *binding_id == minted_id
+        );
+        let carried = match &answer {
             DriverResumeResult::Resumed {
-                binding_id,
-                resume_handle,
-                spawned_version,
-                runs,
-                live_route,
-            } => (binding_id, resume_handle, spawned_version, runs, live_route),
-            DriverResumeResult::Failed {
-                recovery_condition,
-                failure,
-                provider_failure_detail,
-            } => {
-                self.deps.binding_cursors.forget_binding(&minted_id);
-                let refused = ProviderSessionError::ResumeRefused {
-                    session_id,
-                    provider: leg.provider_name,
-                    recovery_condition,
-                    failure,
-                    provider_failure_detail,
-                };
-                let claims = self.take_handed_continue(session_id);
-                return Err(self.release_marks_after(session_id, claims, refused).await);
+                carried_continue, ..
             }
-            // An admission never meets this arm: with a live lead a send goes to that lead, a
-            // queued lead is made only at the last lead's end, and the run being admitted is
-            // itself named queued or starting, so the provider starts a process for it. Were one to
-            // meet it anyway, the admission's binding refuses the unopened session before any
-            // write.
-            DriverResumeResult::Deferred { runs } => {
-                self.deps.binding_cursors.forget_binding(&minted_id);
-                // The continue reached no process, so the next relaunch carries it.
-                self.release_marks(self.take_handed_continue(session_id))
-                    .await
-                    .map_err(|cause| ProviderSessionError::OrphanedAnswers { session_id, cause })?;
-                let named_run_ids = runs.iter().map(|run| run.run_id).collect();
-                // No process was started, so an untaken run has none to close.
-                self.take_resumed_runs(Arc::clone(&driver), session_id, runs, false)
-                    .await?;
-                return Ok(ResumedSession {
-                    named_run_ids,
-                    is_binding_recorded: false,
-                    is_deferred: true,
-                });
-            }
+            | DriverResumeResult::Failed {
+                carried_continue, ..
+            } => *carried_continue,
+            DriverResumeResult::Deferred { .. } => None,
         };
-        // A continue reached its lead only where the provider runs the lead's turn on; one it did
-        // not take up is given back, so the next relaunch of that lead carries it. One it took up
-        // stays handed, for the driver to give back should its turn not carry it after all.
-        let is_continue_carried = continued_lead_id.is_some_and(|lead_run_id| {
-            runs.iter().any(|run| {
-                run.run_id == lead_run_id && run.turn == ProviderTurnAnswer::StillRunning
+        let receipt = carried
+            .filter(|answer| {
+                let (ContinueReceipt::Delivered(run) | ContinueReceipt::Unconfirmed(run)) = answer;
+                Some(*run) == continued_lead_id
             })
-        });
-        if continued_lead_id.is_some()
-            && !is_continue_carried
-            && let Err(cause) = self
-                .release_marks(self.take_handed_continue(session_id))
-                .await
-        {
-            let unreleased = ProviderSessionError::OrphanedAnswers { session_id, cause };
-            self.deps.binding_cursors.forget_binding(&minted_id);
-            // A process this relaunch brought up is closed, as one whose runs were not taken is.
-            return Err(if binding_id == minted_id {
-                close_unrecorded(driver.as_ref(), session_id, unreleased).await
-            } else {
-                unreleased
+            .or_else(|| {
+                continued_lead_id
+                    .filter(|_| {
+                        admission
+                            .as_ref()
+                            .is_some_and(|progress| progress.is_queued())
+                    })
+                    .map(ContinueReceipt::Unconfirmed)
             });
-        }
+        let is_continue_carried = matches!(receipt, Some(ContinueReceipt::Delivered(_)));
         // A failure from here on, after the provider carried the continue, says so, since the lead
         // runs on with its answers.
         let after_carried = |failed: ProviderSessionError| {
@@ -483,43 +492,113 @@ impl ProviderSessions {
                 failed
             }
         };
-        // A run the continue carries on from a wait whose asks are all answered runs again before
-        // the runs are taken, so its settle reads it running; one the provider did not run on
-        // keeps its wait.
+        // Confirmed answers and kept words settle before the resumed runs.
+        // An unresolved hand remains with the queue for an exact late echo.
         if is_continue_carried
-            && !answered_runs.is_empty()
-            && let Err(cause) = self.continue_answered_runs(answered_runs).await
+            && let Err(cause) = self
+                .confirm_continue(&minted_id, continued_words.map(|words| words.messages))
+                .await
         {
-            let unmoved = ProviderSessionError::ResumedRuns { session_id, cause };
+            let failed = ProviderSessionError::ResumedRuns { session_id, cause };
             self.deps.binding_cursors.forget_binding(&minted_id);
-            return Err(after_carried(if binding_id == minted_id {
-                close_unrecorded(driver.as_ref(), session_id, unmoved).await
+            return Err(after_carried(if opening {
+                close_unrecorded(driver.as_ref(), session_id, failed).await
             } else {
-                unmoved
+                failed
             }));
         }
-        // A continued run's kept messages are delivered with it before its old run is settled,
-        // which would otherwise give them back to go again beside the words the lead was sent.
-        if is_continue_carried
-            && let Some(continued_words) = continued_words
-            && let Err(cause) =
-                deliver_continued_messages(continued_words, continued_messages).await
+        let (binding_id, resume_handle, spawned_version, runs, live_route, runs_settled) =
+            match answer {
+                DriverResumeResult::Resumed {
+                    binding_id,
+                    resume_handle,
+                    spawned_version,
+                    runs,
+                    live_route,
+                    runs_settled,
+                    ..
+                } => (
+                    binding_id,
+                    resume_handle,
+                    spawned_version,
+                    runs,
+                    live_route,
+                    runs_settled,
+                ),
+                DriverResumeResult::Failed {
+                    recovery_condition,
+                    failure,
+                    provider_failure_detail,
+                    ..
+                } => {
+                    self.deps.binding_cursors.forget_binding(&minted_id);
+                    let refused = ProviderSessionError::ResumeRefused {
+                        session_id,
+                        provider: leg.provider_name,
+                        recovery_condition,
+                        failure,
+                        provider_failure_detail,
+                    };
+                    if receipt.is_some() {
+                        return Err(after_carried(refused));
+                    }
+                    let claims = self.take_handed_continue(&minted_id);
+                    return Err(self.release_marks_after(session_id, claims, refused).await);
+                }
+                // An admission never meets this arm: with a live lead a send goes to that lead, a
+                // queued lead is made only at the last lead's end, and the run being admitted is
+                // itself named queued or starting, so the provider starts a process for it. Were one to
+                // meet it anyway, the admission's binding refuses the unopened session before any
+                // write.
+                DriverResumeResult::Deferred { runs } => {
+                    self.deps.binding_cursors.forget_binding(&minted_id);
+                    // A deferral reached no process except where an in-place
+                    // sender already crossed the transport boundary.
+                    if receipt.is_none() {
+                        self.release_marks(self.take_handed_continue(&minted_id))
+                            .await
+                            .map_err(|cause| ProviderSessionError::OrphanedAnswers {
+                                session_id,
+                                cause,
+                            })?;
+                    }
+                    let named_run_ids = runs.iter().map(|run| run.run_id).collect();
+                    // No process was started, so an untaken run has none to close.
+                    self.take_resumed_runs(Arc::clone(&driver), session_id, runs, false)
+                        .await?;
+                    return Ok(ResumedSession {
+                        named_run_ids,
+                        is_binding_recorded: false,
+                        is_deferred: true,
+                        continuation: receipt
+                            .map_or(ContinueOutcome::Returned, ContinueOutcome::Submitted),
+                    });
+                }
+            };
+        if receipt.is_none()
+            && let Err(cause) = self
+                .release_marks(self.take_handed_continue(&minted_id))
+                .await
         {
-            let undelivered = ProviderSessionError::ResumedRuns { session_id, cause };
+            let unreleased = ProviderSessionError::OrphanedAnswers { session_id, cause };
             self.deps.binding_cursors.forget_binding(&minted_id);
-            return Err(after_carried(if binding_id == minted_id {
-                close_unrecorded(driver.as_ref(), session_id, undelivered).await
+            // A process this relaunch brought up is closed, as one whose runs were not taken is.
+            return Err(if binding_id == minted_id {
+                close_unrecorded(driver.as_ref(), session_id, unreleased).await
             } else {
-                undelivered
-            }));
+                unreleased
+            });
         }
         let named_run_ids = runs.iter().map(|run| run.run_id).collect();
         // Each run the resume named is settled before the binding is recorded, so none goes live
         // on the resumed process ahead of its settlement. A failure from here on gives nothing
         // back: a continue the lead did not take was given back above, and one it took reached it.
-        let taken = self
-            .take_resumed_runs(Arc::clone(&driver), session_id, runs, true)
-            .await;
+        let taken = if runs_settled {
+            Ok(())
+        } else {
+            self.take_resumed_runs(Arc::clone(&driver), session_id, runs, true)
+                .await
+        };
         let is_binding_recorded = binding_id == minted_id;
         if is_binding_recorded {
             if let Err(untaken) = taken {
@@ -570,6 +649,11 @@ impl ProviderSessions {
             named_run_ids,
             is_binding_recorded,
             is_deferred: false,
+            continuation: match (continued_lead_id, receipt) {
+                (_, Some(receipt)) => ContinueOutcome::Submitted(receipt),
+                (Some(_), None) => ContinueOutcome::Returned,
+                (None, None) => ContinueOutcome::Waiting,
+            },
         })
     }
 
@@ -613,19 +697,6 @@ impl ProviderSessions {
                 "the helpers live before the relaunch could not be re-attached"
             );
         }
-    }
-
-    // Moves each run `runs` names on from its answered wait to running, through the resumed runs'
-    // ingress.
-    async fn continue_answered_runs(
-        &self,
-        runs: Vec<(RunId, RunState)>,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.deps
-            .resumed_runs
-            .require_port()?
-            .continue_answered_runs(runs)
-            .await
     }
 
     // Hands the provider's answer for each run `session_id`'s resume named, with `driver`, which
@@ -720,19 +791,4 @@ impl SessionProcessWaker for ProviderSessions {
     ) -> BoxFuture<'a, Result<SessionSleepState, Box<dyn Error + Send + Sync>>> {
         async move { self.wake(session_id, start_turn).await.map_err(Into::into) }.boxed()
     }
-}
-
-// Delivers the kept messages of each run whose words a carried continue held, stopping at the
-// first failure.
-async fn deliver_continued_messages(
-    continued_words: &ContinuedWords<'_>,
-    continued_messages: Vec<(RunId, Vec<QueueItemId>)>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    for (run_id, message_ids) in continued_messages {
-        continued_words
-            .messages
-            .deliver_carried(run_id, message_ids)
-            .await?;
-    }
-    Ok(())
 }

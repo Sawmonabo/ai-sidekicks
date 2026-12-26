@@ -638,12 +638,25 @@ pub struct ProviderSessionHandle {
     pub runtime_metadata: Map<String, Value>,
 }
 
+/// Receipt for one held lead's answers on the relaunch that submitted them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContinueReceipt {
+    /// The provider took these answers.
+    Delivered(RunId),
+    /// The dispatch could have taken effect but its receipt is unresolved.
+    Unconfirmed(RunId),
+}
+
 /// What a resume did, built by the driver from provider output. A failed resume carries why and
 /// no binding, and is never answered by a replacement session under the same run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DriverResumeResult {
     /// The conversation resumed.
     Resumed {
+        /// The session directory has already settled these named runs.
+        runs_settled: bool,
+        /// This relaunch's held input, independently of whether its turn is live.
+        carried_continue: Option<ContinueReceipt>,
         /// The driver's private route to keep with the resumed handle.
         live_route: crate::runtime_binding::store::metadata::LiveRoutePatch,
         /// The new binding, stored by the daemon.
@@ -659,6 +672,8 @@ pub enum DriverResumeResult {
     },
     /// The resume failed.
     Failed {
+        /// A continuation may have reached the provider before its binding write failed.
+        carried_continue: Option<ContinueReceipt>,
         /// What recovery the run needs.
         recovery_condition: RecoveryCondition,
         /// Why the resume failed, in the daemon's words.
