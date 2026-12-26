@@ -1,6 +1,7 @@
 // Each pane kind's width rule: the width it opens at, the narrowest its own content reads at, and
 // whether its own edge resizes it. Root-relative, so every figure follows the text size.
 
+import type { PaneWindowSize } from "#shared/window/size.js";
 import type { BlockPaneKind } from "#renderer/routing/panes/kinds.js";
 import {
   AGENTS_PANE_WIDTH_REM,
@@ -52,21 +53,20 @@ export const PANE_WIDTH_RULE_BY_KIND: Readonly<Record<BlockPaneKind, PaneWidthRu
   agents: { widthRem: AGENTS_PANE_WIDTH_REM, floorRem: AGENTS_PANE_WIDTH_REM, isResizable: false },
 };
 
-/**
- * Each block pane kind's opening width in CSS px at a root font size of `rootFontSizePx`: the
- * widths a pane's own window opens at.
- */
-export function paneWindowWidthsPx(
-  rootFontSizePx: number,
-): Readonly<Record<BlockPaneKind, number>> {
-  const widthOf = (kind: BlockPaneKind): number =>
-    PANE_WIDTH_RULE_BY_KIND[kind].widthRem * rootFontSizePx;
+/** One pane's default and minimum width in device-independent pixels at the current text size. */
+export function paneWindowSizePx(kind: BlockPaneKind, rootPx: number): PaneWindowSize {
+  const rule = PANE_WIDTH_RULE_BY_KIND[kind];
+  return { width: rule.widthRem * rootPx, minimumWidth: rule.floorRem * rootPx };
+}
+
+/** The pane sizes main needs before opening a new or restored window. */
+export function paneWindowSizesPx(rootPx: number): Readonly<Record<BlockPaneKind, PaneWindowSize>> {
   return {
-    inspector: widthOf("inspector"),
-    diff: widthOf("diff"),
-    file: widthOf("file"),
-    browser: widthOf("browser"),
-    terminal: widthOf("terminal"),
-    agents: widthOf("agents"),
+    inspector: paneWindowSizePx("inspector", rootPx),
+    diff: paneWindowSizePx("diff", rootPx),
+    file: paneWindowSizePx("file", rootPx),
+    browser: paneWindowSizePx("browser", rootPx),
+    terminal: paneWindowSizePx("terminal", rootPx),
+    agents: paneWindowSizePx("agents", rootPx),
   };
 }

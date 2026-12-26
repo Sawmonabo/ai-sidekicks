@@ -25,7 +25,6 @@ import type {
   BaseWindow,
   NativeImage,
   RenderProcessGoneDetails,
-  Rectangle,
   Screen,
   Tray,
   WebContents,
@@ -55,9 +54,9 @@ import type { MainDiagnosticLog } from "../services/diagnostic-log.js";
 import type { AppDiagnosticRelay } from "../services/app-diagnostic/relay.js";
 import { describeFailure } from "#shared/failure-message.js";
 import { paneKindOfPlaceKey, placeKeyForFrameName } from "./places/key.js";
-import { newWindowBounds } from "./places/new-bounds.js";
+import { openingBounds } from "./places/new-bounds.js";
 import type { WindowPlace, WindowPlaceFile } from "./places/file.js";
-import { fitOnScreen } from "./places/screen-fit.js";
+import { placementBounds, windowDisplay } from "./places/screen-fit.js";
 import { RendererCrashes, type RendererReload } from "./renderer-crashes.js";
 import {
   adoptRendererChild,
@@ -75,7 +74,7 @@ import { reportLoadFailure } from "./load-failure/recovery.js";
 /** What the registry is built over. */
 export interface OpenWindowsOptions {
   readonly placeFile: Pick<WindowPlaceFile, "readSync" | "writeSync">;
-  readonly screen: Pick<Screen, "getDisplayMatching" | "getPrimaryDisplay">;
+  readonly screen: Pick<Screen, "getAllDisplays" | "getDisplayMatching" | "getPrimaryDisplay">;
   readonly appearance: Pick<
     KeptAppearance,
     "ground" | "resolvedScheme" | "painted" | "subscribe" | "refreshSystemScheme"
@@ -144,7 +143,7 @@ export class OpenWindows {
   #consoleWindowUsedLast: string;
   /** Set once a quit begins, so focus moving as the windows close keeps the window used last. */
   #isQuitting = false;
-  /** The widths the renderer handed for a window with no kept place; none before it hands them. */
+  /** The renderer's window floors and pane opening widths at the current text size. */
   #defaultSizes: WindowDefaultSizes | undefined;
   /** The menu-bar icon, held for the app's life: a collected `Tray` leaves the menu bar. */
   #menuBarIcon: Pick<Tray, "on"> | undefined;
@@ -272,8 +271,8 @@ export class OpenWindows {
   }
 
   /**
-   * Takes the widths a pane's own window with no kept place opens at, as the renderer reads them;
-   * one it opens before handing any opens as wide as the work area.
+   * Take the opening measurements before the first reveal and at each text size. A new pane
+   * opens as wide as the work area when the renderer could not measure it.
    */
   public setDefaultSizes(sizes: WindowDefaultSizes): void {
     this.#defaultSizes = sizes;
@@ -621,7 +620,17 @@ export class OpenWindows {
   #frameFor(placeKey: string, passive: boolean): WindowFrame {
     const place = this.#places.get(placeKey);
     return {
-      bounds: place === undefined ? this.#newWindowBounds(placeKey) : this.#onScreen(place),
+      bounds: openingBounds(
+        placeKey,
+        place,
+        this.#defaultSizes,
+        this.#screen,
+        place
+          ? []
+          : this.#windows
+              .filter((openWindow) => !this.#closingWithTheirDocument.has(openWindow))
+              .map((openWindow) => placementBounds(openWindow.rendererWindow.baseWindow)),
+      ),
       reveal: {
         isInactive: passive || (!place && isTornOffWindow(placeKey)),
         isMaximized: place?.isMaximized ?? false,
@@ -629,29 +638,6 @@ export class OpenWindows {
       },
       ...this.#windowOptions(),
     };
-  }
-
-  #onScreen(bounds: Rectangle): Rectangle {
-    return fitOnScreen(bounds, this.#screen.getDisplayMatching(bounds).workArea);
-  }
-
-  #newWindowBounds(placeKey: string): Rectangle {
-    const openBounds = this.#windows
-      .filter((openWindow) => !this.#closingWithTheirDocument.has(openWindow))
-      .map((openWindow) => openWindow.rendererWindow.baseWindow.getNormalBounds());
-    const previous = openBounds[0];
-    const workArea =
-      previous === undefined
-        ? this.#screen.getPrimaryDisplay().workArea
-        : this.#screen.getDisplayMatching(previous).workArea;
-    const paneKind = paneKindOfPlaceKey(placeKey);
-    return newWindowBounds(
-      workArea,
-      paneKind === undefined
-        ? { kind: "session-views" }
-        : { kind: "pane", width: this.#defaultSizes?.paneWidths[paneKind] },
-      openBounds,
-    );
   }
 
   /** Keep every taskbar button in step, including a window opened after the count changed. */
@@ -789,8 +775,10 @@ export class OpenWindows {
 
   #recordPlace(openWindow: OpenWindow): void {
     const { baseWindow } = openWindow.rendererWindow;
+    const bounds = baseWindow.getNormalBounds();
     this.#places.set(openWindow.placeKey, {
-      ...baseWindow.getNormalBounds(),
+      ...bounds,
+      display: windowDisplay(this.#screen, baseWindow, bounds),
       isMaximized: openWindow.pendingMode?.isMaximized ?? baseWindow.isMaximized(),
       isFullScreen: openWindow.pendingMode?.isFullScreen ?? baseWindow.isFullScreen(),
     });

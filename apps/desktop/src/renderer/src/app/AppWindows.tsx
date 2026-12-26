@@ -7,7 +7,7 @@
 // layout and leaves it as it was, and says so in a toast whose `Restore windows` reopens the kept
 // windows and ends the safe start.
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { BlockCopyRendererContext } from "#renderer/components/Markdown/block-copy-offer.js";
 import {
@@ -43,7 +43,8 @@ import { useDiagramFaceWarm } from "./hooks/useDiagramFaceWarm.js";
 import { useKeptWindowLayout } from "./hooks/useKeptWindowLayout.js";
 import { useLazyBodyIdleWarm } from "./hooks/useLazyBodyIdleWarm.js";
 import { useMarkdownWorkerWake } from "./hooks/useMarkdownWorkerWake.js";
-import { useSendPaneWindowWidths } from "./hooks/useSendPaneWindowWidths.js";
+import { WindowFloor } from "#renderer/layout/AppShell/FrameChrome.js";
+import { useSendWindowSizes } from "./hooks/useSendWindowSizes.js";
 import { useSessionStoreRegistry } from "./hooks/useSessionStoreRegistry.js";
 import { useLastSettingsPage } from "./hooks/useLastSettingsPage.js";
 import { useUiStateStore } from "./hooks/useUiStateStore.js";
@@ -118,7 +119,7 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
 
   // Main keeps the appearance; every window applies what main kept and asks main for a change.
   const appearance = useAppearance(bridge, openWindows);
-  useSendPaneWindowWidths(bridge);
+  const { floorRef, ready: sizesReady } = useSendWindowSizes(bridge);
 
   // A window opened again comes forward through main, which keeps test windows unobtrusive.
   useEffect(
@@ -165,18 +166,30 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
   });
 
   const layout = useKeptWindowLayout({
+    sizesReady,
     openWindows,
     bridge,
     uiStateStore,
     windowStores,
     consoleDocument,
   });
+  // A menu request during launch still opens its own picker once the first frame is prepared.
+  const pendingNewWindows = useRef(0);
+  useEffect(() => {
+    if (!sizesReady) return;
+    while (pendingNewWindows.current > 0) {
+      pendingNewWindows.current -= 1;
+      windowStores.newWindow();
+    }
+  }, [sizesReady, windowStores]);
   useEffect(
     () =>
       bridge.window.subscribeToWindowAction(async (action) => {
         try {
-          if (action === "new") windowStores.newWindow();
-          else if (action === "close") windowStores.closeCurrent();
+          if (action === "new") {
+            if (sizesReady) windowStores.newWindow();
+            else pendingNewWindows.current += 1;
+          } else if (action === "close") windowStores.closeCurrent();
           else if (typeof action === "object") {
             const current = windowStores
               .list()
@@ -204,13 +217,14 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
           throw failure;
         }
       }),
-    [bridge, windowStores, draftStore, sessionStoreRegistry],
+    [bridge, windowStores, draftStore, sessionStoreRegistry, sizesReady],
   );
   useSafeStartToast(windowStores.toasts, layout);
   useSettingsFileToasts(windowStores.toasts, machineSettings, appearance);
 
   return (
     <DefinitionOrderContext.Provider value={order}>
+      <WindowFloor ref={floorRef} />
       <ProviderSectionsContext.Provider value={providerSections}>
         <DiagramPicturesContext.Provider value={diagramPictures}>
           <PictureReadsContext value={pictureReads}>

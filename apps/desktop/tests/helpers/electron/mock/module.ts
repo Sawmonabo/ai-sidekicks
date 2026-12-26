@@ -328,6 +328,7 @@ class ElectronMockImpl implements ElectronMock {
     // Arrows rather than an aliased `this`: each closure reads the live field at call time, so
     // `setPackaged` and `armReady` are seen by a module that captured `app` at import time.
     const readPackaged = (): boolean => this.#packaged;
+    const displayAt = (id: number) => ({ id, workArea: this.#displayWorkAreas[id] });
     const awaitReady = (): Promise<void> => {
       this.record("app.whenReady");
       return this.#readyPromise;
@@ -432,11 +433,11 @@ class ElectronMockImpl implements ElectronMock {
       BaseWindow: createBoundBaseWindowClass(this, this.#openWindows),
       WebContentsView: createBoundWebContentsViewClass(this),
       screen: {
-        getPrimaryDisplay: vi.fn(() => ({ workArea: this.#displayWorkAreas[0] })),
-        // The display a rectangle overlaps most, or the primary when it overlaps none.
-        getDisplayMatching: vi.fn((bounds: MockRectangle) => ({
-          workArea: displayMatching(bounds, this.#displayWorkAreas),
-        })),
+        getPrimaryDisplay: vi.fn(() => displayAt(0)),
+        getAllDisplays: vi.fn(() => this.#displayWorkAreas.map((_, id) => displayAt(id))),
+        getDisplayMatching: vi.fn((bounds: MockRectangle) =>
+          displayAt(displayMatching(bounds, this.#displayWorkAreas)),
+        ),
         on: vi.fn((eventName: string, listener: () => void) => {
           if (eventName === "display-metrics-changed") {
             this.#displayMetricsListeners.push(listener);
@@ -577,14 +578,11 @@ function createBoundWebContentsViewClass(
   };
 }
 
-/** The work area `bounds` overlaps most, or the first (the primary) when it overlaps none. */
-function displayMatching(
-  bounds: MockRectangle,
-  workAreas: readonly MockRectangle[],
-): MockRectangle | undefined {
-  let best = workAreas[0];
+/** The index of the work area `bounds` overlaps most, or the primary when it overlaps none. */
+function displayMatching(bounds: MockRectangle, workAreas: readonly MockRectangle[]): number {
+  let best = 0;
   let bestOverlap = 0;
-  for (const workArea of workAreas) {
+  for (const [id, workArea] of workAreas.entries()) {
     const overlapWidth =
       Math.min(bounds.x + bounds.width, workArea.x + workArea.width) -
       Math.max(bounds.x, workArea.x);
@@ -593,7 +591,7 @@ function displayMatching(
       Math.max(bounds.y, workArea.y);
     const overlap = Math.max(overlapWidth, 0) * Math.max(overlapHeight, 0);
     if (overlap > bestOverlap) {
-      best = workArea;
+      best = id;
       bestOverlap = overlap;
     }
   }

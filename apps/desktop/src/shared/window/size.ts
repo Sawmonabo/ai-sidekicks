@@ -9,10 +9,14 @@ export interface WindowSize {
   readonly height: number;
 }
 
-/**
- * The widths a pane's own window with no kept place opens at, which the renderer reads from its
- * tokens, keyed by the pane kind as its frame name carries it.
- */
+/** A pane's opening width and its own width floor, measured at the same text size. */
+export interface PaneWindowSize {
+  readonly width: number;
+  readonly minimumWidth: number;
+}
+
+/** The sizes used before reveal. Pane windows share the console's height floor. */
 export interface WindowDefaultSizes {
-  readonly paneWidths: Readonly<Record<string, number>>;
+  readonly consoleFloor: WindowSize;
+  readonly panes: Readonly<Record<string, PaneWindowSize>>;
 }

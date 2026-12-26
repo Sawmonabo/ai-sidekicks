@@ -34,7 +34,12 @@ import {
 import { RENDERER_INDEX_URL } from "../services/renderer/scheme.js";
 import { devServerUrl, installNavigationPolicy, type ChildWindowOpener } from "./navigation.js";
 import { reportLoadFailure } from "./load-failure/recovery.js";
-import { applyRevealPreferences, revealWindow, type RevealState } from "./reveal.js";
+import {
+  applyRevealPreferences,
+  revealWindow,
+  startsFullScreen,
+  type RevealState,
+} from "./reveal.js";
 
 const PRELOAD_PATH = path.join(import.meta.dirname, "../preload/index.cjs");
 
@@ -70,6 +75,7 @@ export interface WindowFrame extends SharedWindowOptions {
 
 /** How a window is built: its rectangle, shared options, and switches or a document to adopt. */
 interface LockedWindowOptions extends SharedWindowOptions {
+  readonly reveal?: RevealState;
   readonly bounds: Rectangle;
   /** Appended to the renderer's command line, where the preload reads them. */
   readonly additionalArguments: readonly string[];
@@ -142,6 +148,10 @@ function constructLockedWindow(options: LockedWindowOptions): RendererWindow {
     ...options.bounds,
     ...windowOptions(),
     ...options.operatingSystem.titleBar,
+    // Explicit false would disable the fullscreen control on macOS.
+    ...(options.reveal && startsFullScreen(options.reveal, options.operatingSystem)
+      ? { fullscreen: true }
+      : {}),
     backgroundColor: options.background,
   });
   const view = new WebContentsView({

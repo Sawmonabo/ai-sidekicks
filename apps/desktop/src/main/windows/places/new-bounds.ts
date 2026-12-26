@@ -1,36 +1,43 @@
-// Where a window with no kept place opens. A window of session views fills the display's work area
-// but for one cascade step on every side; a pane's own window is as wide as the renderer says that
-// pane opens and as tall as the work area. The first window opens centered; each further one
-// cascades a step down and to the right of the window used before it, past any open window whose
-// corner it would share, so a new window never lands exactly over another. Only when no room is
-// left is it moved back onto the work area.
+// Keep a window on its saved display when possible. With no saved place, center the first
+// window and cascade later ones off the most recent. The work area's edge stops the cascade
+// without cutting a pane short.
 
-import type { Rectangle } from "electron";
+import type { Rectangle, Screen } from "electron";
 
-import { fitOnScreen } from "./screen-fit.js";
+import type { WindowDefaultSizes } from "#shared/window/size.js";
+import type { WindowPlace } from "./file.js";
+import { paneKindOfPlaceKey } from "./key.js";
+import { fitOnScreen, fittedSize, restoredWindowBounds } from "./screen-fit.js";
 
 /** How far, in pixels, each cascaded window sits down and to the right of the one before. */
 const WINDOW_CASCADE_STEP = 30;
 
-/**
- * What a window with no kept place holds: session views, or one pane, `width` being the width the
- * renderer handed for that pane's kind, `undefined` before it handed one.
- */
-export type NewWindowContent =
-  | { readonly kind: "session-views" }
-  | { readonly kind: "pane"; readonly width: number | undefined };
-
-/**
- * The bounds a window holding `content` opens at on `workArea` when it has no kept place:
- * centered when no window is open, otherwise cascaded off `openBounds[0]`, the window used last.
- */
-export function newWindowBounds(
-  workArea: Rectangle,
-  content: NewWindowContent,
+/** Fit the normal rectangle to the current text size and work area before revealing a window. */
+export function openingBounds(
+  placeKey: string,
+  place: WindowPlace | undefined,
+  sizes: WindowDefaultSizes | undefined,
+  screen: Pick<Screen, "getAllDisplays" | "getDisplayMatching" | "getPrimaryDisplay">,
   openBounds: readonly Rectangle[],
 ): Rectangle {
-  const { width, height } = newWindowSize(workArea, content);
+  const kind = paneKindOfPlaceKey(placeKey);
+  const pane = kind && sizes && Object.hasOwn(sizes.panes, kind) ? sizes.panes[kind] : undefined;
+  const floor =
+    kind === undefined
+      ? sizes?.consoleFloor
+      : pane && sizes && { width: pane.minimumWidth, height: sizes.consoleFloor.height };
+  if (place) return restoredWindowBounds(place, screen, floor);
+
   const previous = openBounds[0];
+  const { workArea } = previous ? screen.getDisplayMatching(previous) : screen.getPrimaryDisplay();
+  const preferred =
+    kind === undefined
+      ? {
+          width: workArea.width - 2 * WINDOW_CASCADE_STEP,
+          height: workArea.height - 2 * WINDOW_CASCADE_STEP,
+        }
+      : { width: pane?.width ?? workArea.width, height: workArea.height };
+  const { width, height } = fittedSize(preferred, workArea, floor);
   if (previous === undefined) {
     return {
       x: workArea.x + Math.round((workArea.width - width) / 2),
@@ -46,6 +53,9 @@ export function newWindowBounds(
     x += WINDOW_CASCADE_STEP;
     y += WINDOW_CASCADE_STEP;
   }
+  if (kind !== undefined) return fitOnScreen({ x, y, width, height }, workArea);
+
+  // Further console windows can yield space for the cascade down to their floor.
   const roomAcross = workArea.x + workArea.width - x;
   const roomDown = workArea.y + workArea.height - y;
   return fitOnScreen(
@@ -56,21 +66,6 @@ export function newWindowBounds(
       height: roomDown > 0 ? Math.min(height, roomDown) : height,
     },
     workArea,
+    floor,
   );
-}
-
-function newWindowSize(
-  workArea: Rectangle,
-  content: NewWindowContent,
-): Pick<Rectangle, "width" | "height"> {
-  if (content.kind === "session-views") {
-    return {
-      width: Math.max(workArea.width - 2 * WINDOW_CASCADE_STEP, 0),
-      height: Math.max(workArea.height - 2 * WINDOW_CASCADE_STEP, 0),
-    };
-  }
-  return {
-    width: Math.min(Math.ceil(content.width ?? workArea.width), workArea.width),
-    height: workArea.height,
-  };
 }

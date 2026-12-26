@@ -47,13 +47,23 @@ export interface RevealState {
   readonly isFullScreen: boolean;
 }
 
+/** Request fullscreen at construction. Passive restores wait for their first activation. */
+export function startsFullScreen(
+  state: RevealState,
+  operatingSystem: RevealingOperatingSystem,
+): boolean {
+  if (__TEST_TIER_BUILD__ && requestedUnobtrusiveWindows(process.env, operatingSystem))
+    return false;
+  return state.isFullScreen && !state.isInactive;
+}
+
 /**
  * Puts a window on screen the way this launch asked for, maximized or fullscreen when its kept
  * place was. Called by `./factory.ts` as it builds a window a person sees.
  * Maximizing shows a window, so the kept state is applied only where the window is shown.
  */
 export function revealWindow(
-  baseWindow: Pick<BaseWindow, "show" | "showInactive" | "maximize" | "setFullScreen">,
+  baseWindow: Pick<BaseWindow, "show" | "showInactive" | "maximize" | "focus">,
   state: RevealState,
   operatingSystem: RevealingOperatingSystem,
 ): void {
@@ -75,8 +85,14 @@ export function revealWindow(
     baseWindow.showInactive();
     return;
   }
+  // Maximizing also shows a hidden window, but leaves focus where it was. Fullscreen is
+  // requested at construction so show never precedes the native request.
+  if (state.isMaximized && !state.isFullScreen) {
+    baseWindow.maximize();
+    baseWindow.focus();
+    return;
+  }
   baseWindow.show();
-  applyWindowMode(baseWindow, state);
 }
 
 /** Apply a saved mode only when the window can activate. Both operations can raise it. */

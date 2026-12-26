@@ -1,12 +1,11 @@
-// What the console document tells main about window sizes, through the bridge main answers: each
-// pane kind's opening width before the first window opens, and the window's floor once it is
-// drawn, both sent again at a new text size, since every figure is root-relative.
+// Main gets the console floor and pane widths before the first window opens. Each window
+// reports its own floor as drawn. The opening and live measurements follow the text size.
 
 import { act, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import { createFixtureComposition } from "#renderer/app/fixture/composition.js";
-import { paneWindowWidthsPx } from "#renderer/features/sessions/index.js";
+import { paneWindowSizesPx } from "#renderer/features/sessions/index.js";
 import type { BridgeComposition } from "#renderer/services/platform/bridge-context.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { DEFAULT_APPEARANCE_RECORD, TEXT_SIZES } from "#shared/appearance.js";
@@ -68,15 +67,18 @@ describe("browser — the sizes main is told", () => {
     await waitFor(() => {
       expect(recorded.requests.some((request) => request.kind === "minimum-size")).toBe(true);
     });
-    const [firstRequest] = recorded.requests;
-    expect(firstRequest).toStrictEqual({
-      kind: "default-sizes",
-      sizes: { paneWidths: paneWindowWidthsPx(DEFAULT_APPEARANCE_RECORD.textSize) },
-      open: 0,
-    });
     const floorAtDefault = recorded.requests.findLast(
       (request) => request.kind === "minimum-size",
     )?.floor;
+    const [firstRequest] = recorded.requests;
+    expect(firstRequest).toStrictEqual({
+      kind: "default-sizes",
+      sizes: {
+        consoleFloor: floorAtDefault,
+        panes: paneWindowSizesPx(DEFAULT_APPEARANCE_RECORD.textSize),
+      },
+      open: 0,
+    });
     const sentBefore = recorded.requests.length;
 
     await act(async () => {
@@ -88,12 +90,12 @@ describe("browser — the sizes main is told", () => {
 
     await waitFor(() => {
       const sentAfter = recorded.requests.slice(sentBefore);
+      const floorAfter = sentAfter.findLast((request) => request.kind === "minimum-size")?.floor;
       expect(sentAfter.find((request) => request.kind === "default-sizes")).toStrictEqual({
         kind: "default-sizes",
-        sizes: { paneWidths: paneWindowWidthsPx(LARGEST_TEXT_SIZE) },
+        sizes: { consoleFloor: floorAfter, panes: paneWindowSizesPx(LARGEST_TEXT_SIZE) },
         open: 1,
       });
-      const floorAfter = sentAfter.findLast((request) => request.kind === "minimum-size")?.floor;
       expect(floorAfter?.width).toBeGreaterThan(floorAtDefault?.width ?? Number.POSITIVE_INFINITY);
     });
   });

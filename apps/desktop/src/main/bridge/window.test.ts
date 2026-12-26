@@ -130,7 +130,8 @@ async function connectWindowBridge() {
     },
     getBounds: () => main.openWindowBounds,
     isFullScreen: () => false,
-    isMinimized: () => true,
+    isMinimized: () => false,
+    isMaximized: () => false,
     restore: () => main.revealCalls.push("restore"),
     show: () => main.revealCalls.push("show"),
     showInactive: () => main.revealCalls.push("showInactive"),
@@ -232,6 +233,7 @@ describe("the window members", () => {
     expect(main.sizings).toStrictEqual([
       ["minimum", 641, 480],
       ["minimum", WORK_AREA.width, WORK_AREA.height],
+      ["bounds", WORK_AREA],
     ]);
   });
 
@@ -254,12 +256,15 @@ describe("the window members", () => {
 
     expect(main.sizings).toStrictEqual([
       ["minimum", 1200, 800],
+      ["bounds", { x: 100, y: 100, width: 1200, height: 800 }],
       ["minimum", SIDE_WORK_AREA.width, SIDE_WORK_AREA.height],
       ["bounds", SIDE_WORK_AREA],
       ["minimum", 1100, SIDE_WORK_AREA.height],
+      ["bounds", { ...SIDE_WORK_AREA, width: 1100 }],
       ["minimum", 1000, SIDE_WORK_AREA.height],
       ["bounds", { ...SIDE_WORK_AREA, width: 1000 }],
       ["minimum", 1200, 800],
+      ["bounds", { x: 120, y: 60, width: 1200, height: 800 }],
     ]);
   });
 
@@ -339,7 +344,9 @@ describe("the window members", () => {
     await expect(
       windowBridge.setMinimumSize(OPEN_WINDOW_ID, { width: 640, height: 480 }),
     ).rejects.toThrow(refusal);
-    await expect(windowBridge.setDefaultSizes({ paneWidths: {} })).rejects.toThrow(refusal);
+    await expect(
+      windowBridge.setDefaultSizes({ panes: {}, consoleFloor: { width: 640, height: 480 } }),
+    ).rejects.toThrow(refusal);
     await expect(windowBridge.endSafeStart()).rejects.toThrow(refusal);
     await expect(windowBridge.bringForward(OPEN_WINDOW_ID)).rejects.toThrow(refusal);
     await expect(windowBridge.showApplicationMenu(OPEN_WINDOW_ID)).rejects.toThrow(refusal);

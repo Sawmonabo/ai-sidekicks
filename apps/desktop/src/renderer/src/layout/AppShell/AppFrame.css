@@ -9,12 +9,12 @@
 :root {
   --meridian-rail-divider: 1px;
   --meridian-frame-rail-track: max(var(--meridian-rail-width), env(titlebar-area-x, 0px));
-  --meridian-window-width-floor: calc(
+  --meridian-session-view-floor: calc(
     var(--meridian-conversation-floor) + var(--meridian-pane-floor-widest)
   );
   --meridian-split-width: calc(
     var(--meridian-frame-rail-track) + var(--meridian-sessions-track-width) +
-      var(--meridian-window-width-floor)
+      var(--meridian-session-view-floor)
   );
   --meridian-frame-layout: if(style(--meridian-split-width > 100vw): single; else: split);
 }
@@ -22,7 +22,7 @@
 .meridian-frame {
   /* A wide preference yields to a single view before the list and detail separate. */
   --meridian-track-maximum: calc(
-    100vw - var(--meridian-frame-rail-track) - var(--meridian-window-width-floor)
+    100vw - var(--meridian-frame-rail-track) - var(--meridian-session-view-floor)
   );
   --meridian-track-available: clamp(
     var(--meridian-sessions-track-width),
@@ -157,12 +157,12 @@
   min-height: 0;
 }
 
-/* The list can fold away. Only a single session view sets the native minimum. */
+/* The native minimum fits the rail, the sessions track and one view at their floors. */
 .meridian-frame__window-floor {
   position: fixed;
   inset-block-start: 0;
   inset-inline-start: 0;
-  inline-size: var(--meridian-window-width-floor);
+  inline-size: var(--meridian-split-width);
   block-size: var(--meridian-window-height-floor);
   visibility: hidden;
   pointer-events: none;

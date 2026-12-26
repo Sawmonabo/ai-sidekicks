@@ -1,6 +1,6 @@
 // `window-places.json` in the user-data folder: which console window was used last, and where each
 // window was, one entry per window keyed by its place key (`./key.ts`), holding its rectangle in
-// screen coordinates (which also say which display it was on) and whether it was maximized or
+// screen coordinates, the display and its work-area origin, and whether it was maximized or
 // fullscreen. It is read once, before the hidden window is built, and written whole
 // when a window closes; the registry keeps in it the console windows open now, the last one
 // closed, and one place per pane kind (`../registry.ts`). Read defensively: a missing or
@@ -23,16 +23,18 @@ import {
   type OwnerOnlyFileOperatingSystem,
 } from "../../services/owner-only-file.js";
 import { isPlainObject } from "../../services/plain-object.js";
+import { paneKindOfPlaceKey } from "./key.js";
 
 /** The file's name inside the app's user-data folder. */
 export const WINDOW_PLACES_FILE_NAME = "window-places.json";
 
-/** One window's kept place: its normal rectangle and its maximized or fullscreen state. */
+/** One window's normal rectangle, the display it was on and its maximized or fullscreen state. */
 export interface WindowPlace {
   readonly x: number;
   readonly y: number;
   readonly width: number;
   readonly height: number;
+  readonly display: { readonly id: number; readonly workAreaX: number; readonly workAreaY: number };
   readonly isMaximized: boolean;
   readonly isFullScreen: boolean;
 }
@@ -47,10 +49,11 @@ export interface KeptWindowPlaces {
 const LOG_SOURCE = "main/windows/places/file";
 
 const windowPlaceSchema: z.ZodMiniType<WindowPlace> = z.strictObject({
-  x: z.int(),
-  y: z.int(),
-  width: z.int().check(z.positive()),
-  height: z.int().check(z.positive()),
+  x: z.int32(),
+  y: z.int32(),
+  width: z.int32().check(z.positive()),
+  height: z.int32().check(z.positive()),
+  display: z.strictObject({ id: z.int(), workAreaX: z.int32(), workAreaY: z.int32() }),
   isMaximized: z.boolean(),
   isFullScreen: z.boolean(),
 });
@@ -106,7 +109,7 @@ export class WindowPlaceFile {
     const places = new Map<string, WindowPlace>();
     for (const [placeKey, entry] of Object.entries(keptPlaces)) {
       const parsed = windowPlaceSchema.safeParse(entry);
-      if (parsed.success) {
+      if (parsed.success && (isConsoleWindowId(placeKey) || paneKindOfPlaceKey(placeKey))) {
         places.set(placeKey, parsed.data);
       }
     }

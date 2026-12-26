@@ -18,6 +18,7 @@ export interface MockRectangle {
 /** The `BaseWindow` constructor options the window factory supplies. */
 export interface MockBaseWindowOptions extends MockRectangle {
   readonly show: boolean;
+  readonly fullscreen?: boolean;
   readonly titleBarStyle?: string;
   readonly backgroundColor?: string;
 }
@@ -110,6 +111,7 @@ export interface MockBaseWindow {
   setMinimumSize(width: number, height: number): void;
   setBounds(bounds: MockRectangle): void;
   getContentBounds(): MockRectangle;
+  getBounds(): MockRectangle;
   getNormalBounds(): MockRectangle;
   /** Fires `close`, then `closed`, and leaves the window destroyed; throws once it is destroyed. */
   close(): void;
@@ -275,6 +277,7 @@ export class MockBaseWindowImpl implements MockBaseWindow {
     this.id = owner.mintId();
     this.#bounds = { x: options.x, y: options.y, width: options.width, height: options.height };
     this.#backgroundColor = options.backgroundColor;
+    this.#isFullScreen = options.fullscreen ?? false;
     const children: MockWebContentsView[] = [];
     this.contentView = {
       children,
@@ -341,6 +344,7 @@ export class MockBaseWindowImpl implements MockBaseWindow {
   }
 
   public maximize(): void {
+    if (!this.isVisible()) this.#showCount += 1;
     this.#isMaximized = true;
     this.#owner.record("maximize");
   }
@@ -386,6 +390,10 @@ export class MockBaseWindowImpl implements MockBaseWindow {
   }
 
   public getContentBounds(): MockRectangle {
+    return this.#bounds;
+  }
+
+  public getBounds(): MockRectangle {
     return this.#bounds;
   }
 

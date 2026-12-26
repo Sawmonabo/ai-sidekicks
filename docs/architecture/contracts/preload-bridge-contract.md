@@ -164,8 +164,11 @@ interface PlatformBridge {
     subscribeAppearance(handler: (record: AppearanceRecord) => void): Unsubscribe;
     // one window's minimum size, summed from the console's width tokens and set again when the text size changes
     setMinimumSize(windowId: string, size: { width: number; height: number }): Promise<void>;
-    // the width a pane's own window with no kept place opens at, read from the console's width tokens and keyed by the pane kind as its frame name carries it, handed before the first window opens and again when the text size changes
-    setDefaultSizes(sizes: { paneWidths: Record<string, number> }): Promise<void>;
+    // The first window waits for these measurements. Text size changes update them for later opens.
+    setDefaultSizes(sizes: {
+      consoleFloor: { width: number; height: number };
+      panes: Record<string, { width: number; minimumWidth: number }>;
+    }): Promise<void>;
     // ends a safe start once `Restore windows` reopened the kept windows, so main keeps each window's place again
     endSafeStart(): Promise<void>;
     // main's ask, by window id, to open the window used last again when no window a person sees is open: a Dock click or a second launch carrying no link

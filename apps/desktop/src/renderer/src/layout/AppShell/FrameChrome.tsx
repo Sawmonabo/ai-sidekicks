@@ -59,6 +59,18 @@ export interface FrameChromeProps {
   readonly onWindowFloorChange: (floor: WindowSize) => void;
 }
 
+/** The same CSS floor measured before the first window and in each open frame. */
+export function WindowFloor(props: {
+  readonly ref: React.Ref<HTMLDivElement>;
+  readonly children?: React.ReactNode;
+}): React.JSX.Element {
+  return (
+    <div ref={props.ref} className="meridian-frame__window-floor" aria-hidden="true">
+      {props.children}
+    </div>
+  );
+}
+
 /** The rail, banners and routed screen, with the background made inert under a modal overlay. */
 export function FrameChrome(props: FrameChromeProps): React.JSX.Element {
   useRefusalBannerAnnouncements(props.banners);
@@ -194,9 +206,9 @@ export function FrameChrome(props: FrameChromeProps): React.JSX.Element {
           </div>
         </PaneEdgeDragContext>
       </div>
-      <div ref={floorRef} className="meridian-frame__window-floor" aria-hidden="true">
+      <WindowFloor ref={floorRef}>
         <div ref={trackLimitsRef} className="meridian-frame__track-limits" />
-      </div>
+      </WindowFloor>
       {props.toasts}
       {props.overlays}
     </div>

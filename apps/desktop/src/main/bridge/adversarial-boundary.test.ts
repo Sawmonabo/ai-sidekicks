@@ -187,6 +187,8 @@ async function openBoundary(): Promise<BoundarySubject> {
             windowActs.minimumSizes.push([width, height]);
           },
           isMinimized: () => false,
+          isMaximized: () => false,
+          isFullScreen: () => false,
           restore: () => undefined,
           show: () => undefined,
           showInactive: () => undefined,
@@ -555,14 +557,23 @@ async function intakeCases(subject: BoundarySubject): Promise<readonly IntakeCas
     {
       member: "window.setDefaultSizes",
       refused: [
-        { paneWidths: { sessions: 0 } },
-        { paneWidths: { sessions: "300" } },
-        { paneWidths: {}, extra: true },
+        {
+          consoleFloor: { width: 600, height: 400 },
+          panes: { sessions: { width: 0, minimumWidth: 240 } },
+        },
+        {
+          consoleFloor: { width: 600, height: 400 },
+          panes: { sessions: { width: "300", minimumWidth: 240 } },
+        },
+        { consoleFloor: { width: 600, height: 400 }, panes: {}, extra: true },
         {},
         null,
       ],
       refusal: SCHEMA_REFUSAL,
-      accepted: { paneWidths: { sessions: 300 } },
+      accepted: {
+        consoleFloor: { width: 600, height: 400 },
+        panes: { sessions: { width: 300, minimumWidth: 240 } },
+      },
       send: (payload) => invoke(BRIDGE_CHANNELS.setDefaultSizes, payload),
       acted: () => windowActs.defaultSizes.length,
     },

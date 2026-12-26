@@ -8,6 +8,7 @@
 // owner on one name, a colliding projector claim), and the console document's unhandled errors are
 // recorded from then on, before any bridge resolves.
 
+import { useInsertionEffect } from "react";
 import { PlatformBridgeProvider } from "#renderer/services/platform/PlatformBridgeProvider.js";
 import type { BridgeComposition } from "#renderer/services/platform/bridge-context.js";
 import { RealClock } from "#renderer/lib/clock.js";
@@ -24,6 +25,7 @@ import { screenRegistry } from "#renderer/registries/screens/registry.js";
 import { useOpenWindows } from "./hooks/useOpenWindows.js";
 import { AppBootstrap } from "./AppBootstrap.js";
 import { registerFeatureContributions } from "./registrations.js";
+import { installMeridianTokens } from "./token-installation.js";
 
 /**
  * The clock the tripwire route stamps its records off.
@@ -63,6 +65,10 @@ export interface AppProvidersProps {
 export function AppProviders(props: AppProvidersProps): React.JSX.Element {
   const { openWindow, frames } = props;
   const openWindows = useOpenWindows(openWindow, frames);
+  // The hidden console measures the first window's floor in a layout effect.
+  useInsertionEffect(() => {
+    installMeridianTokens(document);
+  }, []);
   return (
     <PlatformBridgeProvider
       {...(props.composition === undefined ? {} : { composition: props.composition })}

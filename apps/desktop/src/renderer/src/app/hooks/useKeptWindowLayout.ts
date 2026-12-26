@@ -48,6 +48,7 @@ export interface KeptWindowLayout {
 
 /** What the windows are opened through and kept in. */
 export interface KeptWindowLayoutOptions {
+  readonly sizesReady: boolean;
   readonly openWindows: OpenWindows;
   readonly bridge: PlatformBridge;
   readonly uiStateStore: UiStateStore;
@@ -58,7 +59,7 @@ export interface KeptWindowLayoutOptions {
 
 /** Open the app's windows once, keep their layout from then on, and close them all on unmount. */
 export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindowLayout {
-  const { openWindows, bridge, uiStateStore, windowStores, consoleDocument } = options;
+  const { openWindows, bridge, uiStateStore, windowStores, consoleDocument, sizesReady } = options;
   // Read once: main marks the console document it serves, and the mark does not change.
   const [isSafeStart] = useState(() =>
     consoleDocument.documentElement.hasAttribute(SAFE_START_ATTRIBUTE),
@@ -105,6 +106,7 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
   );
 
   useEffect(() => {
+    if (!sizesReady) return undefined;
     let isOpening = true;
     const retries = new ReadRetries(clock);
     const stopPreparing = openWindows.prepareEveryDocument(prepareWindowDocument);
@@ -148,6 +150,7 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
   }, [
     openWindows,
     bridge,
+    sizesReady,
     isSafeStart,
     applySaved,
     consoleDocument,
@@ -160,7 +163,7 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
   // A link that launched the app waits for the kept windows, so a run already open comes
   // forward and a late restore cannot replace the address requested by the person.
   useEffect(() => {
-    if (!isLayoutKept && !isSafeStart && !didRestoreFail) {
+    if (!sizesReady || (!isLayoutKept && !isSafeStart && !didRestoreFail)) {
       return undefined;
     }
     return bridge.window.subscribeToNavigationRequest((request) => {
@@ -179,7 +182,7 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
         },
       });
     });
-  }, [bridge, isLayoutKept, isSafeStart, didRestoreFail, openWindows, windowStores]);
+  }, [bridge, sizesReady, isLayoutKept, isSafeStart, didRestoreFail, openWindows, windowStores]);
 
   // The kept layout follows the open windows and their addresses, dropping a closed window only
   // while another stays open, so the last window closed comes back on the next start.
@@ -281,9 +284,9 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
 
   const reopenWindow = useCallback(
     (windowId: string) => {
-      openAt(openWindows, windowId, DEFAULT_ROUTE);
+      if (sizesReady) openAt(openWindows, windowId, DEFAULT_ROUTE);
     },
-    [openWindows],
+    [openWindows, sizesReady],
   );
   const endSafeStart = useWindowRestore(bridge.window, reopenWindow);
 

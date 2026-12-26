@@ -16,7 +16,7 @@ import { listedSessionOf } from "#renderer/store/session/directory/state.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { WINDOW_HEIGHT_FLOOR_REM } from "#renderer/styles/palette.js";
 import { useKeptPaneSizes } from "../hooks/useKeptPaneSizes.js";
-import { PANE_WIDTH_RULE_BY_KIND } from "../widths.js";
+import { paneWindowSizePx } from "../widths.js";
 import { RunningCommands } from "../../components/RunningCommands.js";
 import { canEditSession } from "../../rows/lifecycle.js";
 import { PaneBody } from "./PaneBody.js";
@@ -57,8 +57,8 @@ export function DetachedPane({
   useEffect(() => {
     void bridge.window
       .setMinimumSize(windowId, {
-        width: Math.ceil(PANE_WIDTH_RULE_BY_KIND[address.kind].floorRem * root),
-        height: Math.ceil(WINDOW_HEIGHT_FLOOR_REM * root),
+        width: paneWindowSizePx(address.kind, root).minimumWidth,
+        height: WINDOW_HEIGHT_FLOOR_REM * root,
       })
       .catch((error: unknown) => {
         recordRejectedRequest("sessions/DetachedPane", "minimum-size-not-set", error);

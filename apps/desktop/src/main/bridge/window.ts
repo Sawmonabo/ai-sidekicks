@@ -63,7 +63,14 @@ const windowSizeSchema: z.ZodMiniType<WindowSize> = z.strictObject({
 });
 
 const defaultSizesSchema: z.ZodMiniType<WindowDefaultSizes> = z.strictObject({
-  paneWidths: z.record(z.string(), z.number().check(z.positive())),
+  consoleFloor: windowSizeSchema,
+  panes: z.record(
+    z.string(),
+    z.strictObject({
+      width: z.number().check(z.positive()),
+      minimumWidth: z.number().check(z.positive()),
+    }),
+  ),
 });
 
 const windowIdSchema = z.string();

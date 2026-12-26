@@ -25,6 +25,7 @@ vi.mock("electron", () => electronMock.moduleExports);
 
 /** The one display the mock reports. */
 const PRIMARY_WORK_AREA = { x: 0, y: 25, width: 1440, height: 875 };
+const PRIMARY_DISPLAY = { id: 0, workAreaX: PRIMARY_WORK_AREA.x, workAreaY: PRIMARY_WORK_AREA.y };
 
 /** The app facts the hidden window is started with, so the preload can be built over them. */
 const APP_FACTS_SWITCHES = appFactsSwitches({
@@ -182,7 +183,7 @@ describe("the windows a person sees, counted", () => {
       expect(latestHiddenWindow().isDestroyed()).toBe(false);
       // Written before the process could end, so the next start opens it there.
       expect(Object.values((await readPlaceFile()).places)).toEqual([
-        { ...lastPlace, isMaximized: false, isFullScreen: false },
+        { ...lastPlace, display: PRIMARY_DISPLAY, isMaximized: false, isFullScreen: false },
       ]);
     },
   );
@@ -677,7 +678,14 @@ describe("the window-place file", () => {
 
   it("drops the entries the schema refuses and rewrites the file with the rest", async () => {
     const { WINDOW_PLACES_FILE_NAME } = await import("./places/file.js");
-    const keptPlace = { x: 40, y: 65, width: 1000, height: 700, isMaximized: false };
+    const keptPlace = {
+      x: 40,
+      y: 65,
+      width: 1000,
+      height: 700,
+      display: PRIMARY_DISPLAY,
+      isMaximized: false,
+    };
     await writeFile(
       path.join(userData, WINDOW_PLACES_FILE_NAME),
       JSON.stringify({

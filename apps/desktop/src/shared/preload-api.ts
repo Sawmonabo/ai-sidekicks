@@ -749,8 +749,8 @@ export interface PreloadApi {
      */
     paste(windowId: string): Promise<void>;
     /**
-     * The widths a pane's own window with no kept place opens at, handed before the first window
-     * opens and again when the text size changes.
+     * The console floor and pane opening widths and floors, handed before the first window opens
+     * and again when the text size changes.
      */
     setDefaultSizes(sizes: WindowDefaultSizes): Promise<void>;
     /**
