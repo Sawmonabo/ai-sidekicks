@@ -86,7 +86,12 @@ impl CodexExecRelay {
             .command_output
             .port()
             .zip(CommandId::new(call.to_owned()))
-            .and_then(|(sets, command_id)| sets.command_wrapper(command.session_id, &command_id));
+            .and_then(|(sets, command_id)| {
+                let start = sets
+                    .command_start(command.session_id, &command_id)
+                    .filter(|start| command.owns_start(start))?;
+                sets.command_wrapper(&start)
+            });
         let Some((channel, party)) = wrapper else {
             return (WrapperStop::UseExecutor, StoppedCommandParties::default());
         };
@@ -122,8 +127,8 @@ impl CodexExecRelay {
         lock(&self.commands)
             .iter()
             .find(|(_call, record)| {
-                record.end.is_none() && record.command.executor_process_id == executor_process_id
+                record.end().is_none() && record.command.executor_process_id == executor_process_id
             })
-            .map(|(call, record)| (call.clone(), record.command.clone()))
+            .map(|((_, call), record)| (call.clone(), record.command.clone()))
     }
 }

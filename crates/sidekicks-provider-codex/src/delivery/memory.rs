@@ -5,7 +5,7 @@
 //! the prose being streamed, and the reorder buffer rows pass.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -33,6 +33,7 @@ use crate::delivery::children::background::CodexHelperWaits;
 use crate::delivery::file_tool_writes::CodexOpenFileChanges;
 use crate::delivery::rows::{CodexProseRowType, CodexRowDelivery, CodexRowRun};
 use crate::delivery::turn_readings::CodexTurnReadings;
+use crate::service::supervisor::CodexService;
 use crate::service::supervisor::routing::CodexMultiAgentVersion;
 
 /// How many tool rows may wait for their start at once. Codex sends an item's start before its end
@@ -154,9 +155,10 @@ pub(crate) struct CodexRunningCommand {
     /// The turn that started it, whose end moves it to the background if the agent never checked
     /// its output.
     pub(crate) turn_id: String,
-    /// Its row's start while the agent waits on it, taken when it moves to the background: at the
-    /// agent's first check of its output, else at its turn's end.
-    pub(crate) waited_on_start: Option<CommandStart>,
+    /// The original command, including whether the agent has stopped waiting for it.
+    pub(crate) start: Option<CommandStart>,
+    /// The service that admitted the command, even after the lead moved.
+    pub(crate) service: Weak<CodexService>,
     /// The run and binding its row went out on.
     pub(crate) row: CodexRowRun,
     /// When it started, in Unix milliseconds.

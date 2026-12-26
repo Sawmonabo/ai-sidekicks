@@ -31,11 +31,13 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_workspace::git::process::environment::{
     GIT_TERMINAL_PROMPT_OFF, NO_PROMPT_ENVIRONMENT,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::exec_relay::executor::{CodexExecutor, RelayConnectionId, WatchedAnswer};
-use crate::exec_relay::{CodexExecRelay, RelayedCommand, RelayedThread, forward};
+use crate::exec_relay::executor::{CodexExecutor, ProcessEnd, RelayConnectionId, WatchedAnswer};
+use crate::exec_relay::{CodexExecRelay, CommandRecord, RelayedCommand, RelayedThread, forward};
+use crate::session::inbound::CodexSessionInbound;
+use crate::session::lifecycle_call::CodexLifecycleCall;
 
 /// The wrapper's flags ahead of a relayed command's own words.
 const CONVERSATION_FLAG: &str = "--conversation";
@@ -226,7 +228,22 @@ impl CodexExecRelay {
             sent.await;
             return;
         };
-        let started = self.relayed_start(&read);
+        let mut started = self.relayed_start(&read);
+        if let Some(hold) = &held {
+            // A delayed start cannot be reattributed after its session or
+            // service changes. A turn change alone keeps the original owner.
+            let Some((command, _)) = started.as_mut().filter(|(command, _)| {
+                command.session_id == hold.owner.session_id
+                    && command.service_start == hold.service_start
+            }) else {
+                lock(&self.held_starts).remove(&read.process_id);
+                if let Some(id) = message.get("id") {
+                    executor.refuse_client_request(&id.to_string(), STOPPED_START_MESSAGE);
+                }
+                return;
+            };
+            command.executing_run_id = hold.owner.executing_run_id;
+        }
         if let Some(Value::Object(params)) = message.get_mut("params") {
             let is_wrapped = match &started {
                 Some((command, thread)) if !thread.is_side_question => {
@@ -258,8 +275,8 @@ impl CodexExecRelay {
                 capture.expect("a capture held a start and stays registered"),
             )
         });
-        let service_start = command.service_start;
-        self.record_command(call.clone(), command);
+        let service_start = self.current_service_start();
+        self.record_command(call.clone(), command.clone(), exited.clone());
         let held_end = match held {
             Some((
                 StartHold {
@@ -339,7 +356,7 @@ impl CodexExecRelay {
                     executor.forget_exit(&process_id);
                 }
                 if let Some(relay) = relay.upgrade() {
-                    relay.forget_command(&call);
+                    relay.forget_command(&call, &command);
                 }
                 return;
             }
@@ -364,7 +381,7 @@ impl CodexExecRelay {
             .ok()
             .and_then(|end| *end);
         if let Some(relay) = relay.upgrade() {
-            relay.command_exited(&call, end);
+            relay.command_exited(&call, &command, end);
         }
         // The exit, or the executor's end, closes the window, which takes the after-capture.
         if let Some((capture, window)) = window {
@@ -485,6 +502,44 @@ impl CodexExecRelay {
         }
     }
 
+    // An approval can follow item/started. Let that same conversation pair
+    // its provisional row, including a retry after a denied sandbox attempt.
+    pub(super) fn record_command(
+        &self,
+        call: String,
+        command: RelayedCommand,
+        exited: watch::Receiver<Option<ProcessEnd>>,
+    ) {
+        let session = command.session_id;
+        let thread = command.thread_id.clone();
+        let key = (session, call.clone());
+        {
+            let mut commands = lock(&self.commands);
+            if let Some(previous) = commands.get(&key) {
+                let prior = &previous.command;
+                if previous.end().is_none()
+                    || prior.service_start != command.service_start
+                    || command.executing_run_id.is_none()
+                    || prior.executing_run_id != command.executing_run_id
+                    || prior.thread_id != thread
+                    || prior.turn_id != command.turn_id
+                {
+                    return;
+                }
+            }
+            commands.insert(key, CommandRecord { command, exited });
+        }
+        if let Some(service) = self.service.upgrade() {
+            let _closed = service.push_thread_item(
+                &session,
+                &thread,
+                CodexSessionInbound::Lifecycle(CodexLifecycleCall::RefreshCommand {
+                    item_id: call,
+                }),
+            );
+        }
+    }
+
     // The command a start a session's call made runs and its admitted thread;
     // `None` for a start no call of a session's conversation made.
     fn relayed_start(&self, read: &StartRead) -> Option<(RelayedCommand, RelayedThread)> {
@@ -495,6 +550,9 @@ impl CodexExecRelay {
         Some((
             RelayedCommand {
                 session_id: thread.session_id,
+                executing_run_id: thread.executing_run_id,
+                thread_id: metadata.thread_id.clone()?,
+                turn_id: metadata.turn_id.clone(),
                 executor_process_id: read.process_id.clone(),
                 accepts_input: read.tty || read.pipe_stdin,
                 has_terminal: read.tty,

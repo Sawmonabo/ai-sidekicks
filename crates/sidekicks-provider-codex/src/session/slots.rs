@@ -24,7 +24,7 @@ use crate::commands::CodexProviderCommandCache;
 use crate::delivery::frames::turns::codex_compaction_wait_key;
 use crate::run::routes::CodexRunRoutes;
 use crate::service::supervisor::CodexService;
-use crate::session::background_terminals::end_codex_running_commands;
+use crate::session::background_terminals::close_codex_running_commands;
 use crate::session::conversation_release::CodexConversationRelease;
 use crate::session::errors::{CodexError, CodexSessionSlotState};
 use crate::session::inbound::CodexSessionInboundSender;
@@ -112,7 +112,7 @@ pub(crate) async fn let_go_codex_session(
         .registered_on(&record.inbound, &record.thread_id)
         && let Ok(connection) = record.service.connection()
     {
-        end_codex_running_commands(&connection, &record.thread_id, true).await;
+        close_codex_running_commands(&connection, &record.thread_id).await;
     }
     let_go_registered_thread(&record.service, &record.inbound, &record.thread_id).await;
     // A conversation the session moved off stays routed until the command it runs ends.

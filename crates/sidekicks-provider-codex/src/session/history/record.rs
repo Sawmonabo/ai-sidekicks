@@ -19,7 +19,7 @@ use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEvent
 
 use super::{
     CODEX_ITEM_IN_PROGRESS_STATUS, CODEX_TURNS_PAGE_LIMIT, CodexItemAnchor, CodexItemsCursor,
-    ListedItemEntry, read_items_page, read_turns_page,
+    ItemReading, ListedItemEntry, read_items_page, read_turns_page,
 };
 use crate::app_server_protocol::{
     AGENT_MESSAGE_ITEM_TYPE, COMMAND_EXECUTION_ITEM_TYPE, DYNAMIC_TOOL_CALL_ITEM_TYPE,
@@ -161,7 +161,8 @@ impl RecordedItems {
             agreed.map(|(_, item_id)| CodexItemsCursor::Anchor(CodexItemAnchor::Item { item_id }));
         let mut cursors = CodexPageCursors::default();
         loop {
-            let page = read_items_page(connection, thread_id, &self.id, cursor).await?;
+            let page =
+                read_items_page(connection, thread_id, &self.id, cursor, ItemReading::Full).await?;
             for raw in page.data {
                 let entry: ListedItemEntry = serde_json::from_str(raw.get()).map_err(internal)?;
                 let item = match entry.item {

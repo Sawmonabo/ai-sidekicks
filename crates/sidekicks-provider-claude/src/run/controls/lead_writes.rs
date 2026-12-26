@@ -16,7 +16,9 @@ use sidekicks_std::mutex_lock::lock;
 
 use crate::run::controls::ClaudeRunControls;
 use crate::run::routes::continuation::ClaudeContinuationOpening;
-use crate::run::start::{ClaudeDaemonTurnOpening, claude_session_unavailable};
+use crate::run::start::{
+    ClaudeDaemonTurnOpening, ClaudeNarrationTarget, claude_session_unavailable,
+};
 use crate::session::errors::{ClaudeSessionUnavailableReason, record_unheard_claude_failure};
 use crate::session::establishment::resume::{ClaudeHeldLead, submitted_continue};
 use crate::session::transport::user_message::{
@@ -174,13 +176,13 @@ impl ClaudeRunControls {
     ) -> Result<(), DriverError> {
         self.start
             .retry_after_turn_change(session_id, move || {
-                self.write_to_lead_once(session_id, text.clone(), message_uuid.clone(), false)
+                self.write_to_lead_once(session_id, text.clone(), message_uuid.clone(), None)
             })
             .await
     }
 
     /// One try of [`Self::write_to_lead`]: a steer into the turn running, else the session's own
-    /// run, which `is_live_only` opens only on a live, awake process, refusing `NoLiveSession`
+    /// run, which a narration opens only on its original process, refusing `NoLiveSession`
     /// otherwise; a run that gives way to a turn Claude Code started by itself leaves the steer to
     /// that turn's run. Fails as `write_to_lead` does, with no wait but for that turn's opening.
     pub(super) async fn write_to_lead_once(
@@ -188,13 +190,14 @@ impl ClaudeRunControls {
         session_id: SessionId,
         text: OutboundText,
         message_uuid: String,
-        is_live_only: bool,
+        target: Option<ClaudeNarrationTarget>,
     ) -> Result<(), DriverError> {
         let lead = if let Some(lead) = self.start.routes.lead_run_on(session_id) {
             lead
         } else {
-            let opening = if is_live_only {
+            let opening = if let Some(target) = target.clone() {
                 ClaudeDaemonTurnOpening::Narration {
+                    target,
                     text: text.clone(),
                     message_id: message_uuid.clone(),
                 }
@@ -216,7 +219,26 @@ impl ClaudeRunControls {
         };
         // Written into the turn running, it is a steer and opens no turn of its own.
         let live = self.start.live_session(session_id)?;
-        let frame = compose_claude_user_frame(&text, message_uuid, Vec::new());
+        let mut frame = compose_claude_user_frame(&text, message_uuid, Vec::new());
+        if let Some(target) = target {
+            let start = self.start.clone();
+            let prompts = Arc::clone(&self.start.prompts);
+            let uuid = frame.uuid.clone();
+            let stream = self.start.streams.get(session_id);
+            let run_id = lead.run_id;
+            frame.continuation = Some(ClaudeContinueWrite::new(
+                None,
+                move || target.owns_turn(&start, session_id, run_id),
+                move |sent| {
+                    if !sent
+                        && lock(&prompts).record_dropped(session_id, &uuid).is_some()
+                        && let Some(stream) = stream
+                    {
+                        stream.release_carried_turn(run_id);
+                    }
+                },
+            ));
+        }
         self.write_message(&live, lead.run_id, frame, true)
             .await
             .map_err(DriverError::from)

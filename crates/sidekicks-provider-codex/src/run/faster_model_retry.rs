@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::run_control::{FasterModelRetryOutcome, FasterModelRetryParams};
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_std::mutex_lock::lock;
@@ -65,13 +64,15 @@ pub(crate) struct CodexFasterModelRetryDependencies {
     pub(crate) dispatch: Arc<dyn InboundDispatch>,
 }
 
-/// A retry an interrupt stopped: its session, and the conversation its held turn ran on.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The original connection and turn of a retry that an interrupt stopped.
+#[derive(Clone)]
 pub(crate) struct CodexStoppedRetry {
-    /// The session.
-    pub(crate) session_id: SessionId,
+    /// The connection used for the original interrupt, before any fork.
+    pub(crate) connection: Arc<CodexAppServerConnection>,
     /// The conversation the held turn ran on.
     pub(crate) held_thread_id: String,
+    /// Commands of any other turn of this conversation must stay running.
+    pub(crate) held_turn_id: String,
 }
 
 /// Retries held turns on a faster model, and stops a retry its run's interrupt reaches.
@@ -85,7 +86,7 @@ pub(crate) struct CodexFasterModelRetries {
 // is set.
 struct CodexRetryInFlight {
     inbound: CodexSessionInboundSender,
-    held_thread_id: OnceLock<String>,
+    held: OnceLock<CodexStoppedRetry>,
     settled: CancellationToken,
     canceled: CancellationToken,
 }
@@ -130,10 +131,13 @@ impl CodexFasterModelRetries {
         };
         let in_flight = Arc::new(CodexRetryInFlight {
             inbound,
-            held_thread_id: OnceLock::new(),
+            held: OnceLock::new(),
             settled: CancellationToken::new(),
             canceled: CancellationToken::new(),
         });
+        if binding.session_id != params.session_id {
+            return Ok(rejected(NOT_LATEST_REJECTION));
+        }
         match lock(&self.in_flight_by_run).entry(params.run_id) {
             Entry::Occupied(_) => return Ok(rejected(NOT_LATEST_REJECTION)),
             Entry::Vacant(entry) => {
@@ -157,14 +161,15 @@ impl CodexFasterModelRetries {
             CodexRetryStopAnswer::Rejected(reason) => return Ok(rejected(reason)),
             CodexRetryStopAnswer::Failed(error) => return Err(retry_failure(error)),
         };
-        in_flight
-            .held_thread_id
-            .set(stop.thread_id.clone())
-            .expect("the retry takes one turn");
+        in_flight.held.get_or_init(|| CodexStoppedRetry {
+            connection: Arc::clone(&stop.connection),
+            held_thread_id: stop.thread_id.clone(),
+            held_turn_id: params.expected_turn_id.clone(),
+        });
         self.retry_stopped(&params, &in_flight, stop, binding).await
     }
 
-    /// Stops the retry of `run_id` in flight, answering the session and the conversation its held
+    /// Stops the retry of `run_id` in flight, answering the connection and conversation its held
     /// turn ran on when that stopped the run: the retry forks and sends nothing more. The retry is
     /// waited for to its end, so the session is on its one conversation and the held turn has ended
     /// when this answers. Answers `None` with no retry in flight, and once a turn the retry kept or
@@ -179,7 +184,7 @@ impl CodexFasterModelRetries {
         };
         in_flight.canceled.cancel();
         in_flight.settled.cancelled().await;
-        let Some(held_thread_id) = in_flight.held_thread_id.get() else {
+        let Some(held) = in_flight.held.get() else {
             return Ok(None);
         };
         let reading =
@@ -188,12 +193,7 @@ impl CodexFasterModelRetries {
                 reply,
             })
             .await?;
-        Ok(
-            (!reading.live_turn_runs.contains(&run_id)).then(|| CodexStoppedRetry {
-                session_id: in_flight.inbound.session_id(),
-                held_thread_id: held_thread_id.clone(),
-            }),
-        )
+        Ok((!reading.live_turn_runs.contains(&run_id)).then(|| held.clone()))
     }
 
     async fn retry_stopped(

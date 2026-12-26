@@ -163,6 +163,7 @@ impl NotedWrapperCalls for RecordedNotes {
 /// The start of a row `id` whose line runs `id`.
 fn row_start(id: &str) -> CommandStart {
     CommandStart {
+        provider: crate::driver::test_registry::first_provider(),
         session_id: session(),
         command_id: CommandId::new(id.to_owned()).expect("a command id"),
         run_id: RunId::new("0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c9d0f").expect("a run id"),
@@ -439,9 +440,16 @@ async fn an_askpass_s_answer_waits_for_it_and_its_end_closes_its_prompt() {
                 is_end_of_input: false,
             };
             let command_id = CommandId::new(row.to_owned()).expect("a command id");
-            sets.write(&MockProviderDriver::new(), session(), &command_id, answer)
-                .await
-                .expect("the prompt takes the answer");
+            sets.write(
+                &crate::driver::test_registry::registry_of_first_provider(Arc::new(
+                    MockProviderDriver::new(),
+                )),
+                session(),
+                &command_id,
+                answer,
+            )
+            .await
+            .expect("the prompt takes the answer");
             let answer = record_name(&askpass_keys.1, 2);
             until("the answer is written", || {
                 names_in(&requests).contains(&answer)
@@ -543,7 +551,7 @@ async fn a_wrapper_s_exit_written_just_before_its_end_settles_its_row() {
         channel.party_process(party_id).is_none(),
         "the wrapper is let go"
     );
-    sets.provider_exited(session());
+    sets.provider_exited(session(), &sets.running_starts(session()));
     let ending = tokio::time::timeout(Duration::from_secs(5), endings.recv())
         .await
         .expect("the ending comes")

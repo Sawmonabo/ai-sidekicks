@@ -24,3 +24,12 @@ pub fn takes_no_input(command_id: &CommandId) -> DomainError {
     )
     .with_detail(json!({ "commandId": command_id }))
 }
+
+/// The refusal of a stop whose command still runs.
+pub fn not_stopped(command_id: &CommandId) -> DomainError {
+    DomainError::new(
+        "The command is still running.",
+        RefusalCode::AgentCommandNotStopped,
+    )
+    .with_detail(json!({ "commandId": command_id }))
+}

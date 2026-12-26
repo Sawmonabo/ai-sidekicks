@@ -6,14 +6,13 @@ use std::pin::pin;
 use std::sync::Arc;
 
 use serde_json::json;
-use sidekicks_contracts::command::CommandId;
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::bounded_poll::poll_until;
 use sidekicks_provider::driver::contract::params_and_results::RunOpeningItem;
 use sidekicks_provider::driver::test_registry::new_run_id;
 use sidekicks_provider::port::running_command_publisher::{
-    CommandStopCause, RunningCommandParams, RunningCommandStart, StopCommandParams,
+    CommandStopCause, RunningCommandStart, StopCommandParams,
 };
 use sidekicks_provider::port::usage_sink::MeteredUsageOwner;
 use sidekicks_workspace::git::process::test_git_runner;
@@ -145,12 +144,6 @@ async fn a_staged_reviews_command_is_stopped_and_moved_on_the_reviews_own_proces
             .to_string(),
         );
     }
-    let command = |task_id: &str| RunningCommandParams {
-        session_id,
-        binding_id: binding_id("lead"),
-        command_id: CommandId::new(task_id.to_owned()).expect("a command id"),
-    };
-
     let held = parts
         .run_controls
         .command_channels
@@ -164,7 +157,7 @@ async fn a_staged_reviews_command_is_stopped_and_moved_on_the_reviews_own_proces
     parts
         .run_controls
         .stop_command(&StopCommandParams {
-            command: command("task-1"),
+            command: RunningCommandStart::from(&held.command.start),
             cause: CommandStopCause::Person,
         })
         .await

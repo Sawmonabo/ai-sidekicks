@@ -163,6 +163,7 @@ impl ShellTools {
             .map_err(AgentToolError::failed)?
             == Some(true);
         let start = CommandStart {
+            provider: provider.provider.clone(),
             session_id: session,
             run_id: run,
             command_id: id.clone(),

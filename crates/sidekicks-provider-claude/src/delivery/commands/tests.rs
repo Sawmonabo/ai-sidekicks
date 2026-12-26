@@ -40,7 +40,9 @@ fn a_commands_waiting_follows_claude_codes_background_set(
         .chain(later);
     for (kind, frame) in frames {
         let frame = ClaudeTaskFrame::read(&frame.to_string()).expect("a task frame");
-        if let Some(fact) = tasks.read_frame(&kind, &frame, session_id, Some(&run)) {
+        if let Some(fact) = tasks.read_frame(&kind, &frame, session_id, |_| {
+            Some((run.clone(), super::ClaudeTaskOwner::Apart))
+        }) {
             fact.publish(&*sets);
         }
     }

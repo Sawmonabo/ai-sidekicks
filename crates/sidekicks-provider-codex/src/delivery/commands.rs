@@ -15,12 +15,28 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::port::running_command_publisher::{
     CommandStart, ProviderCommandEnd, ProviderCommandOutcome, RunningCommandPublisher,
+    RunningCommandStart,
 };
 use sidekicks_provider::record_readers::read_non_empty_string;
 
 use crate::delivery::frames::CodexFrameDelivery;
+use crate::delivery::memory::CodexRunningCommand;
 use crate::delivery::rows::{CODEX_FAILED_ITEM_STATUSES, CodexRowRun};
 use crate::session::state::CodexSessionRecord;
+
+impl CodexRunningCommand {
+    pub(super) fn matches_process(&self, members: &Map<String, Value>) -> bool {
+        read_non_empty_string(members, "processId")
+            .zip(self.terminal_process_id.as_deref())
+            .is_none_or(|(reported, held)| reported == held)
+    }
+
+    fn background(&mut self) -> Option<CommandStart> {
+        let start = self.start.as_mut().filter(|start| !start.is_backgrounded)?;
+        start.is_backgrounded = true;
+        Some(start.clone())
+    }
+}
 
 impl CodexFrameDelivery {
     /// Adds the command item `item_id` started on `run` at `started_at_ms`, in Unix milliseconds,
@@ -31,7 +47,8 @@ impl CodexFrameDelivery {
         record: &CodexSessionRecord,
         item: &Map<String, Value>,
         item_id: &str,
-        run: &CodexRowRun,
+        thread_id: &str,
+        (run, turn_id): (&CodexRowRun, &str),
         started_at_ms: u64,
     ) -> Option<CommandStart> {
         let command_id = CommandId::new(item_id.to_owned());
@@ -42,7 +59,8 @@ impl CodexFrameDelivery {
         let relayed = record
             .service
             .exec_relay()
-            .and_then(|relay| relay.relayed_command(record.session_id, &command_id));
+            .and_then(|relay| relay.relayed_command(record.session_id, &command_id))
+            .filter(|command| command.owns_turn(thread_id, turn_id, run.run_id));
         // The command's item is its tool call, under the same id.
         let tool_call_id = ToolCallId::new(item_id.to_owned())
             .inspect_err(|_| {
@@ -55,6 +73,7 @@ impl CodexFrameDelivery {
             })
             .ok();
         let start = CommandStart {
+            provider: crate::DESCRIPTOR.provider_id(),
             session_id: record.session_id,
             command_id,
             run_id: run.run_id,
@@ -97,8 +116,15 @@ impl CodexFrameDelivery {
             .delivery
             .running_command_by_item_id
             .get_mut(item_id)
-            .filter(|command| command.thread_id == thread_id)
-            .and_then(|command| command.waited_on_start.take());
+            .filter(|command| command.thread_id == thread_id && command.matches_process(members))
+            .and_then(|command| {
+                // The opening before approval can lack the terminal id.
+                if command.terminal_process_id.is_none() {
+                    command.terminal_process_id =
+                        read_non_empty_string(members, "processId").map(str::to_owned);
+                }
+                command.background()
+            });
         if let Some(start) = start {
             self.publish_moved_to_background(start);
         }
@@ -121,7 +147,7 @@ impl CodexFrameDelivery {
                     command.thread_id == thread_id && command.turn_id == turn_id
                 })
             })
-            .filter_map(|command| command.waited_on_start.take())
+            .filter_map(CodexRunningCommand::background)
             .collect();
         for start in starts {
             self.publish_moved_to_background(start);
@@ -137,7 +163,7 @@ impl CodexFrameDelivery {
     /// Ends the running command with the same duration as its tool row.
     pub(super) fn publish_command_ended(
         &self,
-        record: &CodexSessionRecord,
+        command: &CodexRunningCommand,
         item: &Map<String, Value>,
         item_id: &str,
         duration_ms: Option<SafeInt<0>>,
@@ -145,16 +171,22 @@ impl CodexFrameDelivery {
         let Some(command_id) = CommandId::new(item_id.to_owned()) else {
             return;
         };
-        if let Some(relay) = record.service.exec_relay() {
-            relay.command_completed(&command_id);
+        if let Some(relay) = command
+            .service
+            .upgrade()
+            .and_then(|service| service.exec_relay())
+        {
+            relay.command_completed(&command_id, command);
         }
+        let Some(start) = command.start.as_ref() else {
+            return;
+        };
         let Some(publisher) = self.dependencies.command_output.port() else {
             return;
         };
         let (exit_code, outcome) = read_command_result(item);
         publisher.command_ended(
-            record.session_id,
-            command_id,
+            &RunningCommandStart::from(start),
             ProviderCommandEnd {
                 exit_code,
                 outcome,
@@ -174,12 +206,15 @@ impl CodexFrameDelivery {
         let Some(publisher) = self.dependencies.command_output.port() else {
             return;
         };
-        // An item id outside the command id's bounds names no row the stream could show it in.
-        let command_id = read_non_empty_string(members, "itemId")
-            .and_then(|item_id| CommandId::new(item_id.to_owned()));
-        let data = members.get("delta").and_then(Value::as_str);
-        if let Some((command_id, data)) = command_id.zip(data) {
-            publisher.publish_output(record.session_id, command_id, data.to_owned());
+        if let Some(command) = read_non_empty_string(members, "itemId")
+            .and_then(|id| record.delivery.running_command_by_item_id.get(id))
+            && Some(command.thread_id.as_str()) == read_non_empty_string(members, "threadId")
+            && Some(command.turn_id.as_str()) == read_non_empty_string(members, "turnId")
+            && command.matches_process(members)
+            && let Some(start) = &command.start
+            && let Some(data) = members.get("delta").and_then(Value::as_str)
+        {
+            publisher.publish_output(&RunningCommandStart::from(start), data.to_owned());
         }
     }
 }

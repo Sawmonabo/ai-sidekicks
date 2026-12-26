@@ -11,9 +11,7 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_provider::bounded_poll::poll_until;
 use sidekicks_provider::command::running_set::unbound_running_command_sets;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::port::running_command_publisher::{
-    CommandStopCause, RunningCommandParams, StopCommandParams,
-};
+use sidekicks_provider::port::running_command_publisher::{CommandStopCause, StopCommandParams};
 
 use super::{LiveCodexSession, TEST_TURN};
 use crate::session::test_fixture::TEST_THREAD;
@@ -66,16 +64,23 @@ async fn a_commands_row_outlives_its_turn_and_service_and_its_stop_reaches_codex
     );
 
     let params = StopCommandParams {
-        command: RunningCommandParams {
-            session_id,
-            binding_id: session.binding_id.clone(),
-            command_id: CommandId::new(CALL.to_owned()).expect("a call id"),
-        },
+        command: sets
+            .command_start(
+                session_id,
+                &CommandId::new(CALL.to_owned()).expect("a call id"),
+            )
+            .expect("the original command"),
         cause: CommandStopCause::Person,
     };
     let (driver, scripted) = (&session.driver, &mut session.scripted);
     for terminated in [false, true] {
         let answering = async {
+            let list = scripted
+                .next_request("thread/backgroundTerminals/list")
+                .await;
+            scripted
+                .script
+                .answer(&list, &json!({"data":[{"itemId": CALL,"processId":"7"}]}));
             let request = tokio::time::timeout(
                 Duration::from_secs(10),
                 scripted.next_request("thread/backgroundTerminals/terminate"),

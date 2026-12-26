@@ -26,7 +26,12 @@ async fn a_commands_ending_lands_after_its_run_on_the_binding_it_started_on() {
 
     sets.command_started(start("long", "cargo test"));
     *lock(&bound) = binding("binding-b");
-    sets.command_ended(session(), command("long"), end(Some(0), None));
+    sets.command_ended(
+        &sets
+            .command_start(session(), &command("long"))
+            .expect("running"),
+        end(Some(0), None),
+    );
     tokio::time::timeout(
         Duration::from_secs(5),
         engine.wait_until(|calls| {

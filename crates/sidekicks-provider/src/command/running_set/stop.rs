@@ -10,32 +10,41 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use tokio::sync::watch;
 
-use super::{RowState, RunningCommandSets, StopAnswer};
+use super::{CommandRow, RowState, RunningCommandSets, StopAnswer, not_stopped};
 use crate::command::channel::stop::StoppedCommandParties;
-use crate::driver::contract::ProviderDriver;
-use crate::port::running_command_publisher::{CommandStopCause, StopCommandParams};
+use crate::driver::registry::ProviderRegistry;
+use crate::port::running_command_publisher::{
+    CommandStopCause, RunningCommandStart, StopCommandParams,
+};
 
 impl RunningCommandSets {
-    /// A stop for `cause`, carried out by the session's `driver`: answered once the provider
+    /// A stop for `cause`, carried out by the starting provider: answered once the provider
     /// acknowledged it, with the parties of the command's wrapper it reached; at once and with no
     /// parties for a command that is not running; and for a command whose stop was already sent
     /// as that stop is answered, with the parties it reached. Fails with the provider's refusal,
     /// the row then drawn as it was.
     pub async fn stop(
         &self,
-        driver: &dyn ProviderDriver,
-        session_id: SessionId,
-        command_id: &CommandId,
+        providers: &ProviderRegistry,
+        target: &RunningCommandStart,
         cause: CommandStopCause,
     ) -> Result<StoppedCommandParties, HandlerError> {
+        let session_id = target.session_id;
+        let command_id = &target.command_id;
         let sent = {
             let mut sessions = self.lock();
             let Some(commands) = sessions.get_mut(&session_id) else {
                 return Ok(StoppedCommandParties::default());
             };
-            let Some(row) = commands.row_mut(command_id) else {
+            let Some(row) = commands
+                .row_mut(command_id)
+                .filter(|row| target.same_command(&row.start))
+            else {
                 return Ok(StoppedCommandParties::default());
             };
+            if !target.identifies(&row.start) {
+                return Err(not_stopped(command_id).into());
+            }
             match row.state {
                 RowState::Stopping { .. } => Err(row
                     .stop_answer
@@ -61,12 +70,13 @@ impl RunningCommandSets {
                         return Ok(stopped);
                     }
                     let shell = row.shell.as_ref().map(|job| Arc::clone(&job.control));
+                    let command = RunningCommandStart::from(&row.start);
                     commands.publish_commands();
-                    Ok((answer, shell))
+                    Ok((answer, shell, command))
                 }
             }
         };
-        let (answer, shell) = match sent {
+        let (answer, shell, command) = match sent {
             Ok(sent) => sent,
             Err(answered) => return Self::answered_stop(answered, command_id).await,
         };
@@ -82,8 +92,8 @@ impl RunningCommandSets {
                 .await
                 .map(|()| StoppedCommandParties::default())
         } else {
-            match self.command_params(session_id, command_id) {
-                Ok(command) => driver
+            match providers.lookup(&command.provider) {
+                Ok(driver) => driver
                     .stop_command(StopCommandParams { command, cause })
                     .await
                     .map_err(HandlerError::from),
@@ -92,8 +102,20 @@ impl RunningCommandSets {
         };
         let error = match stopped {
             Ok(parties) => {
-                pending.answer.send_replace(Some(Ok(parties.clone())));
-                return Ok(parties);
+                // A retry can replace an ended attempt while the provider's
+                // reply is in flight. Settle all waiters under the same lock
+                // that changes the attempt, without affecting its next Stop.
+                let sessions = self.lock();
+                if sessions
+                    .get(&session_id)
+                    .and_then(|commands| commands.row(command_id))
+                    .is_some_and(|row| target.same_command(&row.start) && !pending.owns(row))
+                {
+                    HandlerError::from(not_stopped(command_id))
+                } else {
+                    pending.answer.send_replace(Some(Ok(parties.clone())));
+                    return Ok(parties);
+                }
             }
             Err(error) => error,
         };
@@ -143,6 +165,27 @@ struct PendingStop<'call> {
     answer: watch::Sender<Option<StopAnswer>>,
 }
 
+impl CommandRow {
+    pub(super) fn clear_stop(&mut self) {
+        if let RowState::Stopping { was_foreground } = self.state {
+            self.state = if was_foreground {
+                RowState::Foreground
+            } else {
+                RowState::Background
+            };
+            self.stop_answer = None;
+        }
+    }
+}
+
+impl PendingStop<'_> {
+    fn owns(&self, row: &CommandRow) -> bool {
+        row.stop_answer
+            .as_ref()
+            .is_some_and(|answer| answer.same_channel(&self.answer.subscribe()))
+    }
+}
+
 impl Drop for PendingStop<'_> {
     fn drop(&mut self) {
         if matches!(*self.answer.borrow(), Some(Ok(_))) {
@@ -150,18 +193,8 @@ impl Drop for PendingStop<'_> {
         }
         self.sets
             .update_row(self.session_id, self.command_id, |row| {
-                if let RowState::Stopping { was_foreground } = row.state
-                    && row
-                        .stop_answer
-                        .as_ref()
-                        .is_some_and(|answer| answer.same_channel(&self.answer.subscribe()))
-                {
-                    row.state = if was_foreground {
-                        RowState::Foreground
-                    } else {
-                        RowState::Background
-                    };
-                    row.stop_answer = None;
+                if self.owns(row) {
+                    row.clear_stop();
                 }
             });
     }

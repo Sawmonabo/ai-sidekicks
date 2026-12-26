@@ -19,10 +19,7 @@ use tokio::time::Instant;
 
 use crate::app_server_protocol::TURN_INTERRUPT_METHOD;
 use crate::lifecycle::CodexDriver;
-use crate::run::turn_interrupt::{
-    CodexRunningTurnInterrupt, CodexTurnInterrupt, interrupt_codex_running_turn,
-    interrupt_codex_turn,
-};
+use crate::run::turn_interrupt::{CodexTurnInterrupt, interrupt_codex_turn};
 use crate::service::home::CodexConversationHome;
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::socket_link::is_listening;
@@ -34,8 +31,11 @@ use crate::session::detached_conversation::{
     CODEX_DETACHED_INTERRUPT_DEADLINE, CodexDetachedFrames, CodexDetachedReceiver,
 };
 use crate::session::errors::{CODEX_INVALID_REQUEST_CODE, CodexError, CodexUnansweredCause};
+use crate::session::history::{read_codex_newest_turn, read_codex_turn};
+use crate::session::owed_turn_ends::read_codex_listed_turn;
 use crate::session::slots::CodexSessionSlots;
 use crate::transport::connection::CodexAppServerConnection;
+use crate::turn_evidence::CodexTurnStatus;
 
 /// The start of Codex's refusal of an interrupt of a turn that is not the one running, which goes
 /// on with the turn named and the one running.
@@ -408,27 +408,41 @@ async fn has_kept_service_ended(
     }
 }
 
-// Follows a refused interrupt of a stopping run's turn once: the conversation's running turn under
-// another id, Codex's continuation of it, is interrupted; listed running under none, the turn the
-// refusal names as running is. Answers the refusal where neither is found.
+// Only an explicit mismatch identifies the candidate turn. Confirm its active state and
+// common root before interrupting it. A later turn on a reopened thread has its own root.
 async fn follow_refused_interrupt(
     connection: &CodexAppServerConnection,
     thread_id: &str,
     turn_id: &str,
     message: String,
 ) -> Result<KeptTurnInterrupt, CodexError> {
-    match interrupt_codex_running_turn(connection, thread_id, Some(turn_id)).await {
-        Ok(CodexRunningTurnInterrupt::Running(answer)) => read_kept_turn_interrupt(Ok(answer)),
-        Err(error) => read_kept_turn_interrupt(Err(error)),
-        Ok(CodexRunningTurnInterrupt::NoTurn | CodexRunningTurnInterrupt::Untouched(_)) => {
-            if let Some(running) = read_running_turn_named(&message) {
-                return read_kept_turn_interrupt(
-                    interrupt_codex_turn(connection, thread_id, running).await,
-                );
-            }
-            Ok(KeptTurnInterrupt::Refused { message })
+    let refused = || {
+        Ok(KeptTurnInterrupt::Refused {
+            message: message.clone(),
+        })
+    };
+    let Some(running) = read_running_turn_named(&message, turn_id) else {
+        return refused();
+    };
+    let Some(newest) = read_codex_newest_turn(connection, thread_id).await? else {
+        return refused();
+    };
+    let state = read_codex_listed_turn(&newest.turn);
+    if newest.id != running || state.status != Some(CodexTurnStatus::InProgress) {
+        return refused();
+    }
+    let Some(root) = state.root_turn_id.filter(|root| !root.is_empty()) else {
+        return refused();
+    };
+    if root != turn_id {
+        let Some(previous) = read_codex_turn(connection, thread_id, turn_id).await? else {
+            return refused();
+        };
+        if read_codex_listed_turn(&previous.turn).root_turn_id.as_ref() != Some(&root) {
+            return refused();
         }
     }
+    read_kept_turn_interrupt(interrupt_codex_turn(connection, thread_id, running).await)
 }
 
 // Reads an interrupt's answer for a kept turn: Codex's `-32600` refusals become outcomes, a
@@ -451,12 +465,12 @@ fn read_kept_turn_interrupt(
 
 // The turn a refusal names as running, from Codex's words `expected active turn id {X} but found
 // {Y}`; `None` for any other refusal, and where it names none.
-fn read_running_turn_named(message: &str) -> Option<&str> {
-    let (_expected, running) = message
+fn read_running_turn_named<'a>(message: &'a str, requested: &str) -> Option<&'a str> {
+    let (expected, running) = message
         .strip_prefix(EXPECTED_TURN_PREFIX)?
         .split_once(FOUND_TURN_SEPARATOR)?;
     let running = running.trim();
-    (!running.is_empty()).then_some(running)
+    (expected == requested && !running.is_empty() && running != requested).then_some(running)
 }
 
 // Logs a kept turn's end where it was not ended: a refusal left, a failure or the deadline.

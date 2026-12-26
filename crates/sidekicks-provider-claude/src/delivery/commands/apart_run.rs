@@ -9,7 +9,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::command::running_set::RunningCommandSets;
 use sidekicks_provider::port::running_command_publisher::{
-    ProviderCommandEnd, ProviderCommandOutcome, RunningCommandPublisher,
+    ProviderCommandEnd, ProviderCommandOutcome, RunningCommandPublisher, RunningCommandStart,
 };
 use sidekicks_std::mutex_lock::lock;
 
@@ -133,20 +133,22 @@ impl ClaudeApartRunCommands {
         {
             self.windows.close(closing);
         }
-        let held_in_background: Vec<_> = tasks
-            .tasks
-            .iter()
-            .filter(|(_, task)| task.start.is_backgrounded)
-            .map(|(task_id, task)| (task_id.clone(), task.start.command_id.clone()))
-            .collect();
-        match tasks.read_frame(&kind, &frame, self.session_id, Some(&self.run)) {
+        match tasks.read_frame(&kind, &frame, self.session_id, |parent| {
+            let owner = if parent.is_some() {
+                super::ClaudeTaskOwner::ApartHelper
+            } else {
+                super::ClaudeTaskOwner::Apart
+            };
+            Some((self.run.clone(), owner))
+        }) {
             // The set's own reseed would end the session process's background rows too, so the
             // list's changes are told row by row.
-            Some(ClaudeCommandFact::Listed { listed, .. }) => {
-                for (task_id, command_id) in held_in_background {
-                    if !tasks.tasks.contains_key(&task_id) {
-                        self.sets
-                            .command_ended(self.session_id, command_id, STOPPED_BY_PROVIDER);
+            Some(ClaudeCommandFact::Listed {
+                listed, previous, ..
+            }) => {
+                for start in previous {
+                    if !tasks.tasks.contains_key(start.command_id.as_str()) {
+                        self.sets.command_ended(&start, STOPPED_BY_PROVIDER);
                     }
                 }
                 for start in listed {
@@ -164,7 +166,7 @@ impl ClaudeApartRunCommands {
         let tasks = std::mem::take(&mut *lock(&self.tasks));
         for task in tasks.tasks.into_values() {
             self.sets
-                .command_ended(self.session_id, task.start.command_id, STOPPED_BY_PROVIDER);
+                .command_ended(&RunningCommandStart::from(&task.start), STOPPED_BY_PROVIDER);
         }
         self.sets.apart_run_ended(self.session_id, self.run.run_id);
     }

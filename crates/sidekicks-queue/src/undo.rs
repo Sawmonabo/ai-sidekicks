@@ -23,12 +23,11 @@ use sidekicks_provider::command::channel::PartyId;
 use sidekicks_provider::command::channel::stop::StoppedCommandParties;
 use sidekicks_provider::command::running_set::RunningCommandSets;
 use sidekicks_provider::driver::registry::ProviderRegistry;
-use sidekicks_provider::port::running_command_publisher::CommandStopCause;
+use sidekicks_provider::port::running_command_publisher::{CommandStopCause, RunningCommandStart};
 use sidekicks_session::agent_tree::read::AgentTreeReadError;
 use sidekicks_session::agent_tree::sweep::{
     AgentTreeSweep, AgentTreeSweepError, Descendant, DescendantStop, SweepRoot, read_descendants,
 };
-use sidekicks_session::driver_resolution::read_session_driver;
 use sidekicks_session::run::read::RunStateReader;
 use sidekicks_session::transcript::turn_attribution::{RunTurnReads, TurnAttributionError};
 use sidekicks_store::database::connection::read_pool::{
@@ -219,6 +218,7 @@ impl UndoStops {
             self.read_bound(session_id, head),
         )
         .await
+        .map(|(set, _)| set)
     }
 
     /// Stops everything [`UndoStops::read_started_after`] names, all at once: each command by the
@@ -241,7 +241,7 @@ impl UndoStops {
         let mut changes = self.event_log.change_count(&session_id);
         let head = self.read_head(session_id).await?;
         let read_bound = self.read_bound(session_id, head);
-        let set = self
+        let (set, starts) = self
             .read_set(session_id, after_sequence, read_bound)
             .await?;
         if consented.is_some_and(|consented| set.has_grown_past(consented)) {
@@ -250,31 +250,15 @@ impl UndoStops {
             });
         }
         let mut stops = JoinSet::new();
-        // The driver is read only for commands to stop, so a set without one needs no provider.
-        if !set.commands.is_empty() {
-            let (_, _, driver) = read_session_driver::<UndoStopError>(
-                &self.pool,
-                &self.providers,
-                self.read_damaged_from_sequence.as_ref(),
-                session_id,
-            )
-            .await?;
-            for command_id in &set.commands {
-                let running = Arc::clone(&self.running_commands);
-                let driver = Arc::clone(&driver);
-                let command_id = command_id.clone();
-                stops.spawn(async move {
-                    let stopped = running
-                        .stop(
-                            driver.as_ref(),
-                            session_id,
-                            &command_id,
-                            CommandStopCause::Undo,
-                        )
-                        .await;
-                    StopAnswer::Command(command_id, stopped)
-                });
-            }
+        for start in starts {
+            let running = Arc::clone(&self.running_commands);
+            let providers = Arc::clone(&self.providers);
+            stops.spawn(async move {
+                let stopped = running
+                    .stop(&providers, &start, CommandStopCause::Undo)
+                    .await;
+                StopAnswer::Command(start.command_id, stopped)
+            });
         }
         for &party in &set.unpaired_wrappers {
             let running = Arc::clone(&self.running_commands);
@@ -388,7 +372,7 @@ impl UndoStops {
         session_id: SessionId,
         after_sequence: i64,
         read_bound: i64,
-    ) -> Result<UndoStopSet, UndoStopError> {
+    ) -> Result<(UndoStopSet, Vec<RunningCommandStart>), UndoStopError> {
         let starts = self.running_commands.running_starts(session_id);
         let read_damaged_from_sequence = Arc::clone(&self.read_damaged_from_sequence);
         let (point_at, commands, agents) = self
@@ -404,8 +388,7 @@ impl UndoStops {
                             None,
                             read_bound,
                         )?;
-                        let commands = starts.into_iter().map(|start| start.command_id).collect();
-                        return Ok((jiff::Timestamp::MIN, commands, agents));
+                        return Ok((jiff::Timestamp::MIN, starts, agents));
                     }
                     let point_at = SessionEventReads::new(reader, &*read_damaged_from_sequence)
                         .read_at_sequences(&session_id, &[after_sequence])?
@@ -435,7 +418,7 @@ impl UndoStops {
                                 .is_none_or(|started_at| started_at > point_at),
                         };
                         if is_after {
-                            commands.push(start.command_id);
+                            commands.push(start);
                         }
                     }
                     let agents = read_descendants(
@@ -449,13 +432,19 @@ impl UndoStops {
                 },
             )
             .await?;
-        Ok(UndoStopSet {
+        Ok((
+            UndoStopSet {
+                commands: commands
+                    .iter()
+                    .map(|start| start.command_id.clone())
+                    .collect(),
+                unpaired_wrappers: self
+                    .running_commands
+                    .unpaired_wrappers_after(session_id, point_at),
+                agents,
+            },
             commands,
-            unpaired_wrappers: self
-                .running_commands
-                .unpaired_wrappers_after(session_id, point_at),
-            agents,
-        })
+        ))
     }
 
     // The commands with an ending past `head`, and which of `runs` still run.

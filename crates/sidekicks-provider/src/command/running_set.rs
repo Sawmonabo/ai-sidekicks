@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use jiff::Timestamp;
-use serde_json::json;
 use sidekicks_contracts::command::{
     AgentCommandEndedPayload, CommandEnding, CommandId, ExitCode, RunningCommand,
 };
@@ -23,7 +22,6 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
-use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{HandlerError, TransportId};
 use sidekicks_std::elapsed::elapsed_ms_since;
 use sidekicks_std::mutex_lock::lock;
@@ -36,11 +34,12 @@ use crate::command::channel::endpoint::CommandEndpoint;
 use crate::command::channel::memory::ToolMemoryLimits;
 use crate::command::channel::stop::StoppedCommandParties;
 use crate::command::waiting_checks::WaitingState;
-use crate::driver::contract::ProviderDriver;
+use crate::driver::capabilities::DriverCapabilityFlag;
+use crate::driver::registry::ProviderRegistry;
 use crate::port::inbound_dispatch::InboundDispatch;
 use crate::port::running_command_publisher::{
-    CommandStart, ProviderCommandEnd, ProviderCommandOutcome, ReseedScope, RunningCommandParams,
-    RunningCommandPublisher, RunningCommandStart, WriteCommandInputParams, command_act_unsupported,
+    CommandStart, ProviderCommandEnd, ProviderCommandOutcome, ReseedScope, RunningCommandPublisher,
+    RunningCommandStart, WriteCommandInputParams, command_act_unsupported,
 };
 use crate::run::delivery::{InboundDelivery, LateAppendableRow};
 
@@ -60,15 +59,14 @@ mod wrappers;
 pub(crate) use feed::RunningCommandFeed;
 #[cfg(test)]
 pub(crate) use feed::{next_sent_frame, next_sent_set_where};
-pub use refusals::takes_no_input;
+pub use refusals::{not_stopped, takes_no_input};
 #[cfg(any(test, feature = "test-support"))]
 pub use test_support::{
     TEST_COMMAND_BINDING, TestCommandStart, test_bound_running_command_sets,
     unbound_running_command_sets,
 };
 
-/// The binding a session runs on now, where it has one, which the person's acts on its commands go
-/// to.
+/// A session's current binding for usage readings without a known run.
 pub type SessionBindingLookup = Arc<dyn Fn(&SessionId) -> Option<RuntimeBindingId> + Send + Sync>;
 
 /// Where a command's ending is appended: the session's event log, on the binding of the run that
@@ -220,7 +218,7 @@ enum RowEnd {
 
 impl RunningCommandSets {
     /// Running sets that append each ending through `endings` on the binding its command started
-    /// on; `binding_of` answers the binding a session runs on now, which its commands' acts go to.
+    /// on. `binding_of` supplies the current binding for unattributed usage.
     pub fn new(binding_of: SessionBindingLookup, endings: Arc<dyn CommandEndingAppender>) -> Self {
         Self {
             memory_cap: None,
@@ -268,13 +266,13 @@ impl RunningCommandSets {
             .is_some_and(|commands| !commands.rows.is_empty() || !commands.unpaired.is_empty())
     }
 
-    /// The person's move to the background, carried out by the session's `driver`, for a command
+    /// The person's move to the background, carried out by the original driver, for a command
     /// the agent waits on. Refused with `agent.command.notInForeground` for any other, with
     /// `provider.capability.unsupported` where the provider cannot move it, and with the
     /// provider's refusal.
     pub async fn move_to_background(
         &self,
-        driver: &dyn ProviderDriver,
+        providers: &ProviderRegistry,
         session_id: SessionId,
         command_id: &CommandId,
     ) -> Result<(), HandlerError> {
@@ -295,9 +293,14 @@ impl RunningCommandSets {
                 RunningCommandStart::from(&row.start),
             )
         };
+        providers.check_capability(&start.provider, DriverCapabilityFlag::CommandBackground)?;
         if let Some(shell) = shell {
             shell.background();
-        } else if !driver.move_command_to_background(start).await? {
+        } else if !providers
+            .lookup(&start.provider)?
+            .move_command_to_background(start)
+            .await?
+        {
             return Err(not_in_foreground(command_id).into());
         }
         let mut sessions = self.lock();
@@ -312,17 +315,17 @@ impl RunningCommandSets {
     }
 
     /// The person's input: an open askpass prompt takes it as its answer, the end of input alone
-    /// answering it empty and every later prompt of the command at once; otherwise the session's
-    /// `driver` writes it to a command that takes input. Refused with `agent.command.takesNoInput`
+    /// answering it empty and every later prompt of the command at once; otherwise the starting
+    /// driver writes it to a command that takes input. Refused with `agent.command.takesNoInput`
     /// for any other command, and with the provider's refusal.
     pub async fn write(
         &self,
-        driver: &dyn ProviderDriver,
+        providers: &ProviderRegistry,
         session_id: SessionId,
         command_id: &CommandId,
         input: CommandInput,
     ) -> Result<(), HandlerError> {
-        let shell = {
+        let (shell, command) = {
             let mut sessions = self.lock();
             let Some(commands) = sessions.get_mut(&session_id) else {
                 return Err(takes_no_input(command_id).into());
@@ -330,25 +333,28 @@ impl RunningCommandSets {
             let Some(row) = commands.row_mut(command_id) else {
                 return Err(takes_no_input(command_id).into());
             };
+            if matches!(row.state, RowState::Stopping { .. }) {
+                return Err(takes_no_input(command_id).into());
+            }
             if let Some(prompt) = row.facts.prompt.take() {
                 row.facts.is_input_ended = input.is_end_of_input;
                 prompt.answer.answer(input.text.unwrap_or_default());
                 commands.publish_commands();
                 return Ok(());
             }
-            if !row.is_started()
-                || !row.start.accepts_input
-                || matches!(row.state, RowState::Stopping { .. })
-            {
+            if !row.is_started() || !row.start.accepts_input {
                 return Err(takes_no_input(command_id).into());
             }
-            row.shell.as_ref().map(|job| Arc::clone(&job.control))
+            (
+                row.shell.as_ref().map(|job| Arc::clone(&job.control)),
+                RunningCommandStart::from(&row.start),
+            )
         };
         if let Some(shell) = shell {
             return shell.write(input).await;
         }
-        let command = self.command_params(session_id, command_id)?;
-        driver
+        providers
+            .lookup(&command.provider)?
             .write_command_input(WriteCommandInputParams {
                 command,
                 text: input.text,
@@ -356,6 +362,27 @@ impl RunningCommandSets {
             })
             .await?;
         Ok(())
+    }
+
+    /// Whether the original command is still held, including while an approval
+    /// supplies its executor or a sandbox retry replaces it.
+    pub fn has_running_command(&self, start: &RunningCommandStart) -> bool {
+        self.lock()
+            .get(&start.session_id)
+            .and_then(|commands| commands.row(&start.command_id))
+            .is_some_and(|row| start.same_command(&row.start))
+    }
+
+    /// Capture the original command before waiting for any other session read.
+    pub fn command_start(
+        &self,
+        session_id: SessionId,
+        command_id: &CommandId,
+    ) -> Option<RunningCommandStart> {
+        self.lock()
+            .get(&session_id)?
+            .row(command_id)
+            .map(|row| RunningCommandStart::from(&row.start))
     }
 
     /// Every command of `session_id`'s set, one whose stop is under way included, in start order.
@@ -371,30 +398,9 @@ impl RunningCommandSets {
             })
     }
 
-    /// The binding the session runs on now, which a stop of its commands goes to.
+    /// The session's current binding for an otherwise unattributed usage reading.
     pub fn binding_now(&self, session_id: &SessionId) -> Option<RuntimeBindingId> {
         (self.binding_of)(session_id)
-    }
-
-    // What an act on `command_id` hands the driver: the session's binding now. Refused
-    // `provider.unavailable` for a session bound to no provider now.
-    fn command_params(
-        &self,
-        session_id: SessionId,
-        command_id: &CommandId,
-    ) -> Result<RunningCommandParams, DomainError> {
-        let binding_id = self.binding_now(&session_id).ok_or_else(|| {
-            DomainError::new(
-                "The session runs on no provider now.",
-                RefusalCode::ProviderUnavailable,
-            )
-            .with_detail(json!({ "commandId": command_id }))
-        })?;
-        Ok(RunningCommandParams {
-            session_id,
-            binding_id,
-            command_id: command_id.clone(),
-        })
     }
 
     /// Marks `run_id` as a process of `session_id` apart from its own, whose rows the session's
@@ -502,6 +508,12 @@ impl CommandRow {
         }
     }
 
+    fn matches_start(&self, target: &RunningCommandStart) -> bool {
+        self.start.process_id == target.process_id
+            && self.start.tool_call_id == target.tool_call_id
+            && target.identifies(&self.start)
+    }
+
     fn is_started(&self) -> bool {
         self.shell.as_ref().is_none_or(shell::ShellJob::is_started)
     }
@@ -510,9 +522,16 @@ impl CommandRow {
     // cannot update one another even if the provider reused a command id.
     fn accepts_update(&self, start: &CommandStart) -> bool {
         self.shell.is_none()
+            && self.start.provider == start.provider
             && self.start.session_id == start.session_id
             && self.start.run_id == start.run_id
             && self.start.binding_id == start.binding_id
+            && self
+                .start
+                .process_id
+                .as_ref()
+                .zip(start.process_id.as_ref())
+                .is_none_or(|(held, supplied)| held == supplied)
             && self
                 .start
                 .tool_call_id
@@ -596,11 +615,12 @@ impl<Dispatch: InboundDispatch + ?Sized> CommandEndingAppender for Dispatch {
 }
 
 impl RunningCommandPublisher for RunningCommandSets {
-    fn publish_output(&self, session_id: SessionId, command_id: CommandId, data: String) {
+    fn publish_output(&self, start: &RunningCommandStart, data: String) {
         let mut sessions = self.lock();
-        if let Some(commands) = sessions.get_mut(&session_id)
-            && let Some(index) = commands.index(&command_id)
+        if let Some(commands) = sessions.get_mut(&start.session_id)
+            && let Some(index) = commands.index(&start.command_id)
             && commands.rows[index].shell.is_none()
+            && commands.rows[index].matches_start(start)
         {
             commands.publish_output(index, &data);
         }
@@ -659,13 +679,14 @@ impl RunningCommandPublisher for RunningCommandSets {
         }
     }
 
-    fn command_ended(&self, session_id: SessionId, command_id: CommandId, end: ProviderCommandEnd) {
+    fn command_ended(&self, start: &RunningCommandStart, end: ProviderCommandEnd) {
         let mut sessions = self.lock();
-        let Some(commands) = sessions.get_mut(&session_id) else {
+        let Some(commands) = sessions.get_mut(&start.session_id) else {
             return;
         };
-        if let Some(index) = commands.index(&command_id)
+        if let Some(index) = commands.index(&start.command_id)
             && commands.rows[index].shell.is_none()
+            && commands.rows[index].matches_start(start)
         {
             self.end_row(commands, index, RowEnd::Provider(end));
         }
@@ -674,6 +695,7 @@ impl RunningCommandPublisher for RunningCommandSets {
     fn commands_listed(
         &self,
         session_id: SessionId,
+        previous: &[RunningCommandStart],
         scope: ReseedScope,
         listed: Vec<CommandStart>,
     ) {
@@ -682,6 +704,7 @@ impl RunningCommandPublisher for RunningCommandSets {
         let mut index = 0;
         while let Some(row) = commands.rows.get(index) {
             let is_covered = row.shell.is_none()
+                && previous.iter().any(|start| row.matches_start(start))
                 && !commands.apart_runs.contains(&row.start.run_id)
                 && match scope {
                     ReseedScope::EveryCommand => true,
@@ -723,14 +746,17 @@ impl RunningCommandPublisher for RunningCommandSets {
         }
     }
 
-    fn provider_exited(&self, session_id: SessionId) {
+    fn provider_exited(&self, session_id: SessionId, previous: &[RunningCommandStart]) {
         let mut sessions = self.lock();
         let Some(commands) = sessions.get_mut(&session_id) else {
             return;
         };
         let mut index = 0;
         while let Some(row) = commands.rows.get(index) {
-            if row.shell.is_some() || commands.apart_runs.contains(&row.start.run_id) {
+            if row.shell.is_some()
+                || commands.apart_runs.contains(&row.start.run_id)
+                || !previous.iter().any(|start| row.matches_start(start))
+            {
                 index += 1;
             } else {
                 self.end_row(commands, index, RowEnd::ProviderExited);

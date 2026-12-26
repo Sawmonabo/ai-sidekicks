@@ -120,7 +120,7 @@ impl CodexFrameDelivery {
         if self
             .dependencies
             .stopped_helpers
-            .is_stopped_with_every_agent(helper_thread_id)
+            .is_stopped_with_every_agent(record.session_id, helper_thread_id)
         {
             return;
         }
@@ -179,7 +179,9 @@ impl CodexFrameDelivery {
         else {
             return false;
         };
-        self.dependencies.stopped_helpers.release(helper_thread_id);
+        self.dependencies
+            .stopped_helpers
+            .release(record.session_id, helper_thread_id);
         let CodexHelperMessage {
             tool_call_id,
             sender_thread_id,

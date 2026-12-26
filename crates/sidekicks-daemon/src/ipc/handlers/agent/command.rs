@@ -1,6 +1,6 @@
 //! The `agent.command.*` methods served here: the running-commands subscription, over the
 //! session's running set once the session is found, and the person's stop, background and write,
-//! each over the set through the driver the session runs on; a helper's move to the background
+//! each over the set through the driver that started the command; a helper's move to the background
 //! goes to that driver once the session's agent tree names the helper live.
 
 use std::sync::Arc;
@@ -34,13 +34,11 @@ use sidekicks_provider::command::helper_background::{
 };
 use sidekicks_provider::command::running_set::{CommandInput, RunningCommandSets};
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
-use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::port::running_command_publisher::CommandStopCause;
 use sidekicks_session::agent_tree::controls::ChildRunControlError;
 use sidekicks_session::agent_tree::read::{AgentTreeReadError, ResolvedChild, resolve_child};
 use sidekicks_session::directory::lookups::session_exists;
-use sidekicks_session::driver_resolution::read_session_driver;
 use sidekicks_session::transcript::turn_attribution::{RunTurnReads, TurnAttributionError};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -80,7 +78,7 @@ enum SessionReadError {
 }
 
 /// Registers the running command reads and controls over `sources`; a
-/// session this daemon holds no row for, or for an act no binding, is refused with
+/// session this daemon holds no row for, is refused with
 /// `session.notFound`, and a helper the session's agent tree does not name under the run given
 /// with `agent.childRun.notFound`. Fails the start when one is already registered.
 pub(crate) fn register_command_methods(
@@ -111,16 +109,17 @@ pub(crate) fn register_command_methods(
     registry.register::<AgentCommandStop, _>(move |request, _context: HandlerContext| {
         let sources = Arc::clone(&stop_sources);
         async move {
-            let (_, driver) = sources.session_driver(request.session_id).await?;
-            sources
+            if let Some(start) = sources
                 .running
-                .stop(
-                    driver.as_ref(),
-                    request.session_id,
-                    &request.command_id,
-                    CommandStopCause::Person,
-                )
-                .await?;
+                .command_start(request.session_id, &request.command_id)
+            {
+                sources
+                    .running
+                    .stop(&sources.providers, &start, CommandStopCause::Person)
+                    .await?;
+            } else {
+                require_session(&sources.pool, request.session_id).await?;
+            }
             Ok(AgentCommandStopResponse {
                 command_id: request.command_id,
                 stopped: True::default(),
@@ -132,31 +131,28 @@ pub(crate) fn register_command_methods(
     registry.register::<AgentCommandBackground, _>(move |request, _context: HandlerContext| {
         let sources = Arc::clone(&background_sources);
         async move {
-            let (provider, driver) = sources.session_driver(request.session_id).await?;
-            // Refused from what the provider declares, before the target is looked for.
-            let flag = match &request.target {
-                AgentCommandBackgroundTarget::Command { .. } => {
-                    DriverCapabilityFlag::CommandBackground
-                }
-                AgentCommandBackgroundTarget::Helper { .. } => {
-                    DriverCapabilityFlag::HelperBackground
-                }
-            };
-            sources.providers.check_capability(&provider, flag)?;
             match &request.target {
                 AgentCommandBackgroundTarget::Command { command_id } => {
-                    sources
+                    if let Err(error) = sources
                         .running
-                        .move_to_background(driver.as_ref(), request.session_id, command_id)
-                        .await?;
+                        .move_to_background(&sources.providers, request.session_id, command_id)
+                        .await
+                    {
+                        require_session(&sources.pool, request.session_id).await?;
+                        return Err(error);
+                    }
                 }
                 AgentCommandBackgroundTarget::Helper {
                     run_id,
                     child_handle,
                 } => {
-                    let subagent_id = sources
+                    let (provider, subagent_id) = sources
                         .live_helper(request.session_id, *run_id, child_handle)
                         .await?;
+                    sources
+                        .providers
+                        .check_capability(&provider, DriverCapabilityFlag::HelperBackground)?;
+                    let driver = sources.providers.lookup(&provider)?;
                     let params = HelperBackgroundParams {
                         session_id: request.session_id,
                         run_id: *run_id,
@@ -177,22 +173,25 @@ pub(crate) fn register_command_methods(
     registry.register::<AgentCommandWrite, _>(move |request, context: HandlerContext| {
         let sources = Arc::clone(&write_sources);
         async move {
-            let (_, driver) = sources.session_driver(request.session_id).await?;
             let input = CommandInput {
                 device_id: context.calling_device(AgentCommandWrite::DESCRIPTOR.method)?,
                 transport_id: context.transport_id,
                 text: request.text.map(|text| text.as_str().to_owned()),
                 is_end_of_input: request.end_of_input == Some(true),
             };
-            sources
+            if let Err(error) = sources
                 .running
                 .write(
-                    driver.as_ref(),
+                    &sources.providers,
                     request.session_id,
                     &request.command_id,
                     input,
                 )
-                .await?;
+                .await
+            {
+                require_session(&sources.pool, request.session_id).await?;
+                return Err(error);
+            }
             Ok(NullPayload)
         }
         .boxed()
@@ -219,11 +218,7 @@ impl CommandMethodSources {
         request: AgentCommandRequest,
     ) -> Result<AgentCommandLocation, HandlerError> {
         let session_id = request.session_id;
-        let start = self
-            .running
-            .running_starts(session_id)
-            .into_iter()
-            .find(|start| start.command_id == request.command_id);
+        let start = self.running.command_start(session_id, &request.command_id);
         let damaged = Arc::clone(&self.read_damaged_from_sequence);
         let sequence = self
             .pool
@@ -261,22 +256,6 @@ impl CommandMethodSources {
         })
     }
 
-    // The provider `session_id` runs on and its driver; refused `session.notFound` for a session
-    // this daemon holds no binding for, and `provider.notFound` for a provider no driver answers.
-    async fn session_driver(
-        &self,
-        session_id: SessionId,
-    ) -> Result<(ProviderId, Arc<dyn ProviderDriver>), HandlerError> {
-        let (provider, _, driver) = read_session_driver::<SessionReadError>(
-            &self.pool,
-            &self.providers,
-            self.read_damaged_from_sequence.as_ref(),
-            session_id,
-        )
-        .await?;
-        Ok((provider, driver))
-    }
-
     // The provider's own id for the helper `child_handle` of `run_id` in `session_id`; refused
     // `agent.childRun.notFound` for a handle that names no helper of that run, and
     // `agent.command.notInForeground` for one that has finished.
@@ -285,7 +264,7 @@ impl CommandMethodSources {
         session_id: SessionId,
         run_id: RunId,
         child_handle: &ChildHandle,
-    ) -> Result<SubagentId, HandlerError> {
+    ) -> Result<(ProviderId, SubagentId), HandlerError> {
         let read_handle = child_handle.clone();
         let child = self
             .pool
@@ -303,7 +282,7 @@ impl CommandMethodSources {
         if child.state.is_terminal() {
             return Err(helper_not_in_foreground(run_id, child_handle).into());
         }
-        Ok(child.node.subagent_id)
+        Ok((child.node.provider_name, child.node.subagent_id))
     }
 }
 

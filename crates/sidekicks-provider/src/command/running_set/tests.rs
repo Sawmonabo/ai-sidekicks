@@ -28,11 +28,16 @@ use super::{
 use crate::command::channel::PartyId;
 use crate::command::channel::stop::StoppedCommandParties;
 use crate::command::waiting_checks::WaitingState;
+use crate::driver::capabilities::{
+    DriverCapabilities, DriverCapabilityFlag, DriverCapabilityFlags,
+};
 use crate::driver::contract::MockProviderDriver;
 use crate::driver::contract::error::DriverError;
+use crate::driver::registry::ProviderRegistry;
+use crate::driver::test_registry::{first_provider, registry_of_first_provider};
 use crate::port::running_command_publisher::{
     CommandStart, CommandStopCause, ProviderCommandEnd, ProviderCommandOutcome, ReseedScope,
-    RunningCommandPublisher as _,
+    RunningCommandPublisher as _, RunningCommandStart,
 };
 
 mod endings;
@@ -84,7 +89,7 @@ impl DriverScript {
 
 /// A driver whose command acts note themselves in `script`, its stop answering the refusal the
 /// script holds and its move answering `moved`.
-fn scripted_driver(script: &Arc<DriverScript>, moved: bool) -> MockProviderDriver {
+fn scripted_driver(script: &Arc<DriverScript>, moved: bool) -> ProviderRegistry {
     let mut driver = MockProviderDriver::new();
     let stopping = Arc::clone(script);
     driver.expect_stop_command().returning(move |_| {
@@ -109,7 +114,22 @@ fn scripted_driver(script: &Arc<DriverScript>, moved: bool) -> MockProviderDrive
         writing.note("write");
         async { Ok(()) }.boxed()
     });
-    driver
+    let providers = registry_of_first_provider(Arc::new(driver));
+    providers
+        .record_capabilities(
+            &first_provider(),
+            DriverCapabilities {
+                flags: DriverCapabilityFlags::from_fn(|flag| {
+                    flag == DriverCapabilityFlag::CommandBackground
+                }),
+                contract_version: sidekicks_contracts::wire::text::FreeFormText::new(
+                    "1".to_owned(),
+                )
+                .expect("a version"),
+            },
+        )
+        .expect("registered driver");
+    providers
 }
 
 fn binding(id: &str) -> RuntimeBindingId {
@@ -137,9 +157,17 @@ fn exit_code(code: i64) -> Option<ExitCode> {
     SafeSignedInt::new(code)
 }
 
+fn running(fixture: &Fixture, id: &str) -> RunningCommandStart {
+    fixture
+        .sets
+        .command_start(session(), &command(id))
+        .expect("running")
+}
+
 /// A command `id` running `name`.
 fn start(id: &str, name: &str) -> CommandStart {
     CommandStart {
+        provider: first_provider(),
         session_id: session(),
         command_id: command(id),
         run_id: RunId::new(RUN).expect("a run id"),
@@ -214,15 +242,15 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
     assert_eq!(next_sent_set_where(&mut feed, |_| true).await, Vec::new());
 
     // Absent: output is dropped, a stop answers at once, a move and a write are refused.
-    fixture
-        .sets
-        .publish_output(session(), command("absent"), "lost".to_owned());
+    fixture.sets.publish_output(
+        &RunningCommandStart::from(&start("absent", "not running")),
+        "lost".to_owned(),
+    );
     fixture
         .sets
         .stop(
             &driver,
-            session(),
-            &command("absent"),
+            &RunningCommandStart::from(&start("absent", "not running")),
             CommandStopCause::Person,
         )
         .await
@@ -267,7 +295,7 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
     // Output of a held row is an output frame.
     fixture
         .sets
-        .publish_output(session(), command("stop-me"), "tick".to_owned());
+        .publish_output(&running(&fixture, "stop-me"), "tick".to_owned());
     assert_eq!(
         next_sent_frame(&mut feed).await,
         AgentCommandSubscribeFrame::Output {
@@ -280,14 +308,14 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
     // The person's stop on a running command is the provider's act, sent once: a second stop while
     // it is under way is answered as it is, and the provider's end then ends it by the person, no
     // summary kept. A row stopping is moved by no one.
-    let stop_me = command("stop-me");
+    let stop_me = running(&fixture, "stop-me");
     let (first, second) = tokio::join!(
         fixture
             .sets
-            .stop(&driver, session(), &stop_me, CommandStopCause::Person),
+            .stop(&driver, &stop_me, CommandStopCause::Person),
         fixture
             .sets
-            .stop(&driver, session(), &stop_me, CommandStopCause::Person),
+            .stop(&driver, &stop_me, CommandStopCause::Person),
     );
     first.expect("stopped");
     second.expect("stopped again");
@@ -301,8 +329,7 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
         RefusalCode::AgentCommandNotInForeground
     );
     fixture.sets.command_ended(
-        session(),
-        command("stop-me"),
+        &running(&fixture, "stop-me"),
         end(Some(143), Some("killed")),
     );
     let (_, ending, summary) = next_ending(&mut fixture).await;
@@ -314,14 +341,14 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
     // A refused stop refuses the stop that waited on it too, and puts the row back as it was.
     fixture.sets.command_started(start("refuse-stop", "top"));
     refused_stop(&acts);
-    let refuse_stop = command("refuse-stop");
+    let refuse_stop = running(&fixture, "refuse-stop");
     let (first, second) = tokio::join!(
         fixture
             .sets
-            .stop(&driver, session(), &refuse_stop, CommandStopCause::Person),
+            .stop(&driver, &refuse_stop, CommandStopCause::Person),
         fixture
             .sets
-            .stop(&driver, session(), &refuse_stop, CommandStopCause::Person),
+            .stop(&driver, &refuse_stop, CommandStopCause::Person),
     );
     for refused in [first, second] {
         assert_eq!(
@@ -337,7 +364,7 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
     assert!(row(&set, "refuse-stop").can_move_to_background);
     fixture
         .sets
-        .command_ended(session(), command("refuse-stop"), end(Some(0), None));
+        .command_ended(&running(&fixture, "refuse-stop"), end(Some(0), None));
     let (_, ending, _) = next_ending(&mut fixture).await;
     assert_eq!(ending.ending, CommandEnding::Finished);
 
@@ -346,7 +373,7 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
     fixture.sets.command_started(start("finish", "ls"));
     fixture
         .sets
-        .command_ended(session(), command("finish"), end(Some(0), Some("ok")));
+        .command_ended(&running(&fixture, "finish"), end(Some(0), Some("ok")));
     let (_, ending, summary) = next_ending(&mut fixture).await;
     assert_eq!(
         (ending.ending, ending.exit_code, summary),
@@ -369,7 +396,7 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
     };
     fixture
         .sets
-        .command_ended(session(), command("time-limit"), stopped);
+        .command_ended(&running(&fixture, "time-limit"), stopped);
     let (_, ending, kept) = next_ending(&mut fixture).await;
     assert_eq!(
         (ending.ending, kept.as_deref()),
@@ -501,23 +528,24 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
     assert_eq!(lock(&answered).as_deref(), Some(""));
     assert_eq!(acts.asked().last(), Some(&"write"));
 
-    // A stopping row still takes the person's write.
+    // A stop awaiting the command's end accepts no more input.
     fixture
         .sets
         .stop(
             &driver,
-            session(),
-            &command("typed"),
+            &running(&fixture, "typed"),
             CommandStopCause::Person,
         )
         .await
         .expect("stopped");
-    fixture
+    let before = acts.asked();
+    let refused = fixture
         .sets
         .write(&driver, session(), &command("typed"), input.clone())
         .await
-        .expect("written while stopping");
-    assert_eq!(acts.asked().last(), Some(&"write"));
+        .expect_err("a stopping command refuses input");
+    assert_eq!(refusal_code(refused), RefusalCode::AgentCommandTakesNoInput);
+    assert_eq!(acts.asked(), before);
 
     // A reseed of background commands ends the background rows it does not list, leaving the
     // foreground ones: failed with no exit code, its wrapper's included, or by the person for one
@@ -526,8 +554,7 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
         .sets
         .stop(
             &driver,
-            session(),
-            &command("missed"),
+            &running(&fixture, "missed"),
             CommandStopCause::Person,
         )
         .await
@@ -541,6 +568,7 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
     fixture.sets.wrapper_exited(session(), 8, exit_code(5));
     fixture.sets.commands_listed(
         session(),
+        &fixture.sets.running_starts(session()),
         ReseedScope::BackgroundCommands,
         vec![start("listed", "tail -f log")],
     );
@@ -561,6 +589,7 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
     // A reseed of every command ends a foreground row it does not list too.
     fixture.sets.commands_listed(
         session(),
+        &fixture.sets.running_starts(session()),
         ReseedScope::EveryCommand,
         ["asking", "listed", "typed", "unmovable"]
             .into_iter()
@@ -579,14 +608,15 @@ async fn each_cell_of_the_table_moves_a_row_as_its_event_says() {
         .sets
         .stop(
             &driver,
-            session(),
-            &command("listed"),
+            &running(&fixture, "listed"),
             CommandStopCause::Person,
         )
         .await
         .expect("stopped");
     fixture.sets.wrapper_exited(session(), 7, exit_code(128));
-    fixture.sets.provider_exited(session());
+    fixture
+        .sets
+        .provider_exited(session(), &fixture.sets.running_starts(session()));
     let mut ended = Vec::new();
     for _ in 0..4 {
         let (_, ending, _) = next_ending(&mut fixture).await;
@@ -621,11 +651,11 @@ async fn a_slow_reader_reads_the_live_tail_ending_with_the_last_piece() {
     for _ in 0..300 {
         fixture
             .sets
-            .publish_output(session(), command("loud"), piece.clone());
+            .publish_output(&running(&fixture, "loud"), piece.clone());
     }
     fixture
         .sets
-        .publish_output(session(), command("loud"), "the end".to_owned());
+        .publish_output(&running(&fixture, "loud"), "the end".to_owned());
     let AgentCommandSubscribeFrame::Output { data, .. } = next_sent_frame(&mut feed).await else {
         panic!("an output frame comes");
     };
@@ -660,7 +690,9 @@ async fn two_runs_of_one_command_each_settle_their_own_row() {
     );
     fixture.sets.wrapper_exited(session(), 11, exit_code(0));
     fixture.sets.wrapper_exited(session(), 12, exit_code(3));
-    fixture.sets.provider_exited(session());
+    fixture
+        .sets
+        .provider_exited(session(), &fixture.sets.running_starts(session()));
     let mut ended = Vec::new();
     for _ in 0..2 {
         let (_, ending, _) = next_ending(&mut fixture).await;
@@ -741,9 +773,12 @@ async fn a_task_listed_before_its_start_pairs_with_its_wrapper_at_the_start() {
         is_backgrounded: true,
         ..start("task-1", "npm test")
     };
-    fixture
-        .sets
-        .commands_listed(session(), ReseedScope::BackgroundCommands, vec![listed]);
+    fixture.sets.commands_listed(
+        session(),
+        &fixture.sets.running_starts(session()),
+        ReseedScope::BackgroundCommands,
+        vec![listed],
+    );
     let paired = fixture.sets.wrapper_started(
         session(),
         31,
@@ -767,7 +802,7 @@ async fn a_task_listed_before_its_start_pairs_with_its_wrapper_at_the_start() {
     );
     fixture
         .sets
-        .command_ended(session(), command("task-1"), end(Some(0), None));
+        .command_ended(&running(&fixture, "task-1"), end(Some(0), None));
     let (_, ending, _) = next_ending(&mut fixture).await;
     assert_eq!(ending.tool_call_id, Some(call));
 }

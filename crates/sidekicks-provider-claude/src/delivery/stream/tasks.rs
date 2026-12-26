@@ -7,6 +7,8 @@
 //! recorded on the run whose thread spent it and priced at its process's next lead `result` or its
 //! end.
 
+use std::sync::Arc;
+
 use jiff::Timestamp;
 use serde_json::value::RawValue;
 use sidekicks_contracts::event::envelope::EventOccurredAt;
@@ -26,7 +28,7 @@ use sidekicks_std::text_cut::cut_to_code_points;
 
 use super::{ClaudeDeliveryStream, ClaudeSessionStream, report_engine_failure};
 use crate::delivery::claude_delivery_origin;
-use crate::delivery::commands::{CLAUDE_TOOL_SERVER_TASK_TYPE, ClaudeTaskFrame};
+use crate::delivery::commands::{CLAUDE_TOOL_SERVER_TASK_TYPE, ClaudeTaskFrame, ClaudeTaskOwner};
 use crate::delivery::mcp_tasks::ClaudeHeldCallEnd;
 use crate::delivery::messages::{
     ClaudeKeptTrace, ClaudeOpenToolCall, close_opened_call, record_claude_traces,
@@ -86,7 +88,11 @@ impl ClaudeDeliveryStream {
                 windows.close(closing);
             }
         }
-        let run = self.task_run(session, &task, lead);
+        let account = session
+            .account()
+            .admission()
+            .map(|(_, admission)| admission);
+        let lead = lead.or_else(|| self.dependencies.routes.lead_run_on(session.session_id));
         let is_tracing = is_recording_tool_traces(&self.dependencies.tool_traces);
         let (ends, progress, helper_trace) = {
             let mut guard = session.lock();
@@ -175,6 +181,30 @@ impl ClaudeDeliveryStream {
                 _ => (Vec::new(), None, None),
             }
         };
+        let fact =
+            session
+                .lock()
+                .command_tasks
+                .read_frame(kind, &task, session.session_id, |parent| {
+                    let account = account.clone().unwrap_or_default();
+                    let Some(parent) = parent else {
+                        return Some((lead.clone()?, ClaudeTaskOwner::Lead(account)));
+                    };
+                    let routes = &self.dependencies.routes;
+                    let (run_id, route) = routes.child_route_for(session.session_id, parent)?;
+                    if route.is_refused
+                        || !routes.controls_child(run_id, session.session_id, parent)
+                    {
+                        return None;
+                    }
+                    Some((
+                        ClaudeBoundRun {
+                            run_id,
+                            binding_id: route.binding_id,
+                        },
+                        ClaudeTaskOwner::Helper(account, Arc::downgrade(&route.backgrounded)),
+                    ))
+                });
         self.close_held_calls(session, ends, frame_kind).await;
         record_claude_traces(&self.dependencies.tool_traces, helper_trace).await;
         if let (Some((tool_use_id, summary)), Some(statuses)) =
@@ -196,11 +226,6 @@ impl ClaudeDeliveryStream {
                 );
             }
         }
-        let fact =
-            session
-                .lock()
-                .command_tasks
-                .read_frame(kind, &task, session.session_id, run.as_ref());
         if let (Some(fact), Some(sets)) = (fact, self.dependencies.command_output.port()) {
             fact.publish(&**sets);
         }
@@ -302,27 +327,6 @@ impl ClaudeDeliveryStream {
     pub(crate) async fn price_process_end(&self, session: &ClaudeSessionStream) {
         let models = lock(&session.result_pricing).take_all();
         price_claude_rows(&self.dependencies.pricing, session.session_id, models).await;
-    }
-
-    // The run a task belongs to: the child run of the helper that started it, else `lead`, else
-    // the run holding the session's turn now.
-    fn task_run(
-        &self,
-        session: &ClaudeSessionStream,
-        task: &ClaudeTaskFrame,
-        lead: Option<ClaudeBoundRun>,
-    ) -> Option<ClaudeBoundRun> {
-        let routes = &self.dependencies.routes;
-        let helper_run = task
-            .parent_task_id()
-            .and_then(|parent_task_id| routes.child_route_for(session.session_id, parent_task_id))
-            .map(|(run_id, route)| ClaudeBoundRun {
-                run_id,
-                binding_id: route.binding_id,
-            });
-        helper_run
-            .or(lead)
-            .or_else(|| routes.lead_run_on(session.session_id))
     }
 
     /// Closes each held call in `ends`, read off a frame of `wire`, through the reorder buffer.

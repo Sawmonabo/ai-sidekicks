@@ -13,6 +13,7 @@ use sidekicks_provider::driver::mcp_server::session_switch::McpSessionSwitch;
 use sidekicks_provider::driver::session_control::{
     AskSideQuestionParams, SessionToolServer, UpdatePermissionLevelParams,
 };
+use sidekicks_provider::port::running_command_publisher::RunningCommandStart;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -141,10 +142,15 @@ pub(crate) enum CodexLifecycleCall {
         /// Where the reading goes.
         reply: oneshot::Sender<CodexConversationReading>,
     },
-    /// Reads where the command item `item_id` runs, while its row is open.
-    ReadRunningCommand {
-        /// The command's item.
+    /// Pair the existing item with its executor after approval.
+    RefreshCommand {
+        /// The provider-issued command item.
         item_id: String,
+    },
+    /// Reads where the command runs, while its row is open.
+    ReadRunningCommand {
+        /// The command's original start.
+        start: RunningCommandStart,
         /// Where the reading goes, `None` once the command's item ended.
         reply: oneshot::Sender<Option<CodexRunningCommandReading>>,
     },
@@ -152,6 +158,8 @@ pub(crate) enum CodexLifecycleCall {
 
 /// Where a running command runs, as the session's task read it, for a stop of the command.
 pub(crate) struct CodexRunningCommandReading {
+    /// An approved executor may arrive after the command's opening.
+    pub(crate) executor_process_id: Option<String>,
     /// The connection, or why the service has none.
     pub(crate) connection: Result<Arc<CodexAppServerConnection>, CodexError>,
     /// The conversation it runs in.

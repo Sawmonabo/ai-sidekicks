@@ -740,14 +740,14 @@ impl ClaudeDeliveryStream {
             .file_tool_writes
             .settle_all_unread(session.session_id);
         session.note_lead_turn_end();
-        let held = {
+        let (held, commands) = {
             let mut readings = session.lock();
             readings.daemon_ended.clear();
             readings.carried_ends.clear();
             readings.too_long_run = None;
             readings.now_steers.clear();
             readings.turn = None;
-            readings.command_tasks.forget();
+            let commands = readings.command_tasks.forget();
             let tool_server_calls = readings.tool_server_tasks.take_held();
             let held = ClaudeExitHolds {
                 tool_server_calls: tool_server_calls.running,
@@ -755,11 +755,11 @@ impl ClaudeDeliveryStream {
                 helper_calls: readings.helper_tool_calls.take_held(),
             };
             readings.tool_server_tasks.forget();
-            held
+            (held, commands)
         };
         // The process's commands ended with it.
         if let Some(sets) = self.dependencies.command_output.port() {
-            sets.provider_exited(session.session_id);
+            sets.provider_exited(session.session_id, &commands);
         }
         self.dependencies
             .context

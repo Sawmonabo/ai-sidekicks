@@ -12,8 +12,8 @@ use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
 
 use crate::app_server_protocol::{
     AGENT_MESSAGE_ITEM_TYPE, SortDirection, THREAD_ITEMS_LIST_METHOD, THREAD_TURNS_LIST_METHOD,
-    ThreadItemsListParams, ThreadResumeInitialTurnsPageParams, ThreadTurnsListParams,
-    TurnItemsView, USER_MESSAGE_ITEM_TYPE,
+    ThreadItemOutputDeferral, ThreadItemsListParams, ThreadResumeInitialTurnsPageParams,
+    ThreadTurnsListParams, TurnItemsView, USER_MESSAGE_ITEM_TYPE,
 };
 use crate::delivery::children::background::is_codex_wait_call;
 use crate::session::errors::CodexError;
@@ -99,6 +99,8 @@ struct ListedTurnSummary {
 
 #[derive(Deserialize)]
 struct ListedItemEntry {
+    #[serde(rename = "turnId")]
+    turn_id: Option<String>,
     item: Option<Box<RawValue>>,
 }
 
@@ -265,7 +267,11 @@ pub(crate) async fn find_codex_turn(
         .chain(undated)
         .collect();
     for (index, turn_id) in candidates.iter().enumerate() {
-        match holds_message(connection, thread_id, turn_id, &sought).await {
+        match find_turn_item(connection, thread_id, turn_id, ItemReading::Full, |item| {
+            sought.is_held_by(item)
+        })
+        .await
+        {
             Ok(true) => {
                 return Ok(CodexTurnListing::Listed {
                     turn_id: turn_id.clone(),
@@ -320,7 +326,16 @@ pub(crate) async fn read_codex_newest_turn(
     else {
         return Ok(None);
     };
-    Ok(page.data.into_iter().find_map(read_listed_turn))
+    page.data
+        .into_iter()
+        .next()
+        .map(|turn| {
+            read_listed_turn(turn).ok_or_else(|| CodexError::Transport {
+                detail: "The Codex service listed a turn without an id.".to_owned(),
+                cause: None,
+            })
+        })
+        .transpose()
 }
 
 /// The turn `turn_id` of `thread_id`, its items not loaded, found by paging the turns newest
@@ -430,7 +445,8 @@ pub(crate) fn read_codex_resumed_newest_turn(reply: &RawValue) -> Option<CodexLi
         .initial_turns_page?
         .data
         .into_iter()
-        .find_map(read_listed_turn)
+        .next()
+        .and_then(read_listed_turn)
 }
 
 impl CodexSoughtMessage<'_> {
@@ -512,28 +528,56 @@ async fn find_opening_turn(
     Ok(None)
 }
 
-// Whether turn `turn_id` of `thread_id` holds the message `sought` or the opener of the turn it
-// rode in, its items read page by page.
-async fn holds_message(
+/// The contents needed for one turn read.
+#[derive(Clone, Copy)]
+pub(crate) enum ItemReading {
+    /// Read the original items for import or receipt verification.
+    Full,
+    /// Read command identities without fetching successful output or images.
+    Commands {
+        /// Maximum pages to inspect before leaving unmatched commands alone.
+        max_pages: usize,
+    },
+}
+
+/// Reads one turn's items until `found` recognizes a match or all pages have been read.
+/// Fails on an unreadable page, a repeated cursor or an exhausted cleanup budget.
+pub(crate) async fn find_turn_item(
     connection: &CodexAppServerConnection,
     thread_id: &str,
     turn_id: &str,
-    sought: &CodexSoughtMessage<'_>,
+    reading: ItemReading,
+    mut found: impl FnMut(&RawValue) -> bool,
 ) -> Result<bool, CodexError> {
     let mut cursor = None;
     let mut cursors = CodexPageCursors::default();
+    let mut pages = 0;
     loop {
+        if let ItemReading::Commands { max_pages } = reading
+            && pages == max_pages
+        {
+            return Err(CodexError::Transport {
+                detail: format!("Command lookup reached its limit of {max_pages} pages."),
+                cause: None,
+            });
+        }
+        pages += 1;
         let page = read_items_page(
             connection,
             thread_id,
             turn_id,
             cursor.map(CodexItemsCursor::Page),
+            reading,
         )
         .await?;
         let is_held = page.data.iter().any(|entry| {
             read_codex_object::<ListedItemEntry>(entry.get())
+                .filter(|entry| match reading {
+                    ItemReading::Commands { .. } => entry.turn_id.as_deref() == Some(turn_id),
+                    ItemReading::Full => entry.turn_id.as_deref().is_none_or(|id| id == turn_id),
+                })
                 .and_then(|entry| entry.item)
-                .is_some_and(|item| sought.is_held_by(&item))
+                .is_some_and(|item| found(&item))
         });
         if is_held {
             return Ok(true);
@@ -551,11 +595,16 @@ async fn read_items_page(
     thread_id: &str,
     turn_id: &str,
     cursor: Option<CodexItemsCursor>,
+    reading: ItemReading,
 ) -> Result<CodexPage, CodexError> {
+    let commands = matches!(reading, ItemReading::Commands { .. });
     let params = ThreadItemsListParams {
         cursor,
-        defer_images: None,
-        defer_output: None,
+        defer_images: commands.then_some(true),
+        defer_output: commands.then_some(ThreadItemOutputDeferral {
+            command_execution: Some(true),
+            mcp_tool_call: Some(true),
+        }),
         limit: Some(CODEX_TURNS_PAGE_LIMIT),
         sort_direction: None,
         thread_id: thread_id.to_owned(),
@@ -616,7 +665,7 @@ fn is_rollout_unwritten(error: &CodexError) -> bool {
 fn read_listed_turn(turn: Box<RawValue>) -> Option<CodexListedTurn> {
     let id = read_codex_object::<ListedTurnId>(turn.get())
         .and_then(|listed| listed.id)
-        .filter(|id| !id.is_empty())?;
+        .filter(|id| !id.trim().is_empty())?;
     Some(CodexListedTurn { id, turn })
 }
 

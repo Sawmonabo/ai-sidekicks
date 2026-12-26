@@ -8,7 +8,7 @@
 //! run.
 
 use std::error::Error;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use futures::FutureExt;
 use sidekicks_contracts::artifacts::id::ArtifactId;
@@ -52,8 +52,8 @@ use crate::session::slots::ClaudeSessionSlots;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::user_message::{
-    CLAUDE_RESET_REFUSAL_SENTENCE, ClaudeUserContentBlock, ClaudeWriteAttempt, ClaudeWriteDelivery,
-    compose_claude_user_frame, is_reset_request, reset_refusal,
+    CLAUDE_RESET_REFUSAL_SENTENCE, ClaudeContinueWrite, ClaudeUserContentBlock, ClaudeWriteAttempt,
+    ClaudeWriteDelivery, compose_claude_user_frame, is_reset_request, reset_refusal,
 };
 use crate::spawn::legs::assert_claude_session_realization;
 
@@ -96,11 +96,50 @@ pub(crate) enum ClaudeDaemonTurnOpening {
     /// session asleep, the turn is refused `NoLiveSession` before anything wakes, opens or is
     /// written, and so is one whose process is let go before its binding, which opens none.
     Narration {
+        /// The process and account that started the command.
+        target: ClaudeNarrationTarget,
         /// The words.
         text: OutboundText,
         /// The message's id.
         message_id: String,
     },
+}
+
+/// An initiating lead's process and uninterrupted payer admission.
+#[derive(Clone)]
+pub(crate) struct ClaudeNarrationTarget {
+    /// The process that held the stopped command.
+    pub(crate) owner: Weak<LiveClaudeSession>,
+    /// Retired by any account move.
+    pub(crate) account: Weak<()>,
+}
+
+impl ClaudeNarrationTarget {
+    fn owns(&self, live: &Arc<LiveClaudeSession>) -> bool {
+        self.owner.ptr_eq(&Arc::downgrade(live))
+            && live
+                .account
+                .admission()
+                .is_some_and(|(_, active)| active.ptr_eq(&self.account))
+    }
+
+    /// A queued writer must still target the same process, payer and turn.
+    pub(crate) fn owns_turn(&self, start: &ClaudeRunStart, session: SessionId, run: RunId) -> bool {
+        start
+            .slots
+            .live_session(session)
+            .is_some_and(|live| self.owns(&live))
+            && start
+                .routes
+                .lead_run_on(session)
+                .is_some_and(|lead| lead.run_id == run)
+    }
+}
+
+enum OpeningSource<'a> {
+    Message(&'a StartRunParams, MessageDispatch),
+    Daemon,
+    Narration(ClaudeNarrationTarget),
 }
 
 /// Starts runs on live Claude Code sessions; clones share everything.
@@ -243,7 +282,7 @@ impl ClaudeRunStart {
             text,
             dispatch.provider_id.to_string(),
             attachment_blocks,
-            Some((params, dispatch)),
+            OpeningSource::Message(params, dispatch),
         )
         .await?;
         Ok(())
@@ -270,7 +309,10 @@ impl ClaudeRunStart {
             self.wake_if_asleep(session_id).await?;
         }
         let live = self.slots.live_session(session_id);
-        if is_live_only && (live.is_none() || self.idle_sleep.is_asleep(session_id)) {
+        if let ClaudeDaemonTurnOpening::Narration { target, .. } = &opening
+            && (live.as_ref().is_none_or(|live| !target.owns(live))
+                || self.idle_sleep.is_asleep(session_id))
+        {
             return Err(claude_session_unavailable(
                 ClaudeSessionUnavailableReason::NoLiveSession,
                 session_id,
@@ -483,6 +525,7 @@ impl ClaudeRunStart {
             run_id,
             binding_id: binding.binding_id,
         };
+        let mut source = OpeningSource::Daemon;
         let (text, message_id, attachment_blocks, command_name) = match opening {
             Some(
                 opening
@@ -522,7 +565,12 @@ impl ClaudeRunStart {
                 text,
                 message_id,
             }) => (text, message_id, Vec::new(), Some(name)),
-            Some(ClaudeDaemonTurnOpening::Narration { text, message_id }) => {
+            Some(ClaudeDaemonTurnOpening::Narration {
+                text,
+                message_id,
+                target,
+            }) => {
+                source = OpeningSource::Narration(target);
                 (text, message_id, Vec::new(), None)
             }
             // The engine starts each run's turn once.
@@ -534,7 +582,14 @@ impl ClaudeRunStart {
         // Read again: the session may have closed or moved to another process meanwhile, or its
         // process was opened by the binding just now. A narration's process gone before the queue
         // let it go ends the run as the live-only binding would, so the start reads it typed.
-        let Some(live) = self.slots.live_session(session_id) else {
+        let Some(live) = self
+            .slots
+            .live_session(session_id)
+            .filter(|live| match &source {
+                OpeningSource::Narration(target) => target.owns(live),
+                OpeningSource::Message(..) | OpeningSource::Daemon => true,
+            })
+        else {
             if process == DaemonTurnProcess::LiveOnly {
                 return Err(Box::new(DaemonTurnBindingError::NoProviderSession {
                     session_id,
@@ -558,7 +613,7 @@ impl ClaudeRunStart {
             }
             .into());
         }
-        self.open_turn(&live, run, &text, message_id, attachment_blocks, None)
+        self.open_turn(&live, run, &text, message_id, attachment_blocks, source)
             .await?;
         Ok(())
     }
@@ -580,7 +635,7 @@ impl ClaudeRunStart {
         text: &OutboundText,
         message_id: String,
         attachment_blocks: Vec<ClaudeUserContentBlock>,
-        opening: Option<(&StartRunParams, MessageDispatch)>,
+        source: OpeningSource<'_>,
     ) -> Result<(), DriverError> {
         if text.origin != OutboundTextOrigin::SystemNarration
             && is_reset_request(&text.text, || self.lists_command(live, "new"))
@@ -615,7 +670,7 @@ impl ClaudeRunStart {
             servers.refresh_browser_tools();
         }
         live.record_served_binding(binding_id);
-        if let Some((params, _)) = opening {
+        if let OpeningSource::Message(params, _) = &source {
             if let Err(error) = self.apply_turn_settings(live, params).await {
                 if self.is_live(live) {
                     self.routes.unbind_run(run_id);
@@ -638,17 +693,29 @@ impl ClaudeRunStart {
             .arm_run_output_speed(session_id, &live.provider_session_id, run_id);
         {
             let mut prompts = lock(&self.prompts);
-            if let Some((_, dispatch)) = opening {
-                prompts.bind_dispatch(session_id, dispatch);
+            if let OpeningSource::Message(_, dispatch) = &source {
+                prompts.bind_dispatch(session_id, *dispatch);
             }
             prompts.record_written(session_id, run_id, &message_id, false);
-            if opening.is_none_or(|(params, _)| {
-                matches!(params.opening.item, RunOpeningItem::Review { .. })
-            }) {
+            let daemon_opening = match &source {
+                OpeningSource::Message(params, _) => {
+                    matches!(params.opening.item, RunOpeningItem::Review { .. })
+                }
+                OpeningSource::Daemon | OpeningSource::Narration(_) => true,
+            };
+            if daemon_opening {
                 prompts.record_daemon_opening(session_id, &message_id);
             }
         }
-        let frame = compose_claude_user_frame(text, message_id.clone(), attachment_blocks);
+        let mut frame = compose_claude_user_frame(text, message_id.clone(), attachment_blocks);
+        if let OpeningSource::Narration(target) = source {
+            let start = self.clone();
+            frame.continuation = Some(ClaudeContinueWrite::new(
+                None,
+                move || target.owns_turn(&start, session_id, run_id),
+                |_| {},
+            ));
+        }
         match live.channel.write_user_frame(frame).await {
             ClaudeWriteAttempt::Written => Ok(()),
             // A write that never left releases the hold now, as a settled turn would, a move

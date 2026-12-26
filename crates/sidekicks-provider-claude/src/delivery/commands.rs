@@ -7,7 +7,7 @@
 //! its own whose commands are rows under that process's one run.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -22,6 +22,7 @@ use sidekicks_provider::lenient_json::{Lenient, LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
 use sidekicks_provider::port::running_command_publisher::{
     CommandStart, ProviderCommandEnd, ProviderCommandOutcome, ReseedScope, RunningCommandPublisher,
+    RunningCommandStart,
 };
 use sidekicks_provider::record_readers::filter_non_empty;
 
@@ -93,6 +94,8 @@ struct ClaudeTaskPatch {
 /// One entry of the native background task list, shared with helper routing.
 #[derive(Deserialize)]
 pub(crate) struct ClaudeListedTask {
+    #[serde(default, deserialize_with = "read_lenient")]
+    parent_task_id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     task_id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
@@ -208,10 +211,8 @@ pub(crate) enum ClaudeCommandFact {
     MovedToBackground(CommandStart),
     /// A command ended.
     Ended {
-        /// The session.
-        session_id: SessionId,
-        /// The command.
-        command_id: CommandId,
+        /// The original command.
+        start: RunningCommandStart,
         /// How Claude Code reported it ended.
         end: ProviderCommandEnd,
     },
@@ -219,6 +220,8 @@ pub(crate) enum ClaudeCommandFact {
     Listed {
         /// The session.
         session_id: SessionId,
+        /// The tasks this process held before receiving the list.
+        previous: Vec<RunningCommandStart>,
         /// The commands.
         listed: Vec<CommandStart>,
     },
@@ -230,16 +233,35 @@ impl ClaudeCommandFact {
         match self {
             Self::Started(start) => publisher.command_started(start),
             Self::MovedToBackground(start) => publisher.command_moved_to_background(start),
-            Self::Ended {
+            Self::Ended { start, end } => publisher.command_ended(&start, end),
+            Self::Listed {
                 session_id,
-                command_id,
-                end,
-            } => publisher.command_ended(session_id, command_id, end),
-            Self::Listed { session_id, listed } => {
-                publisher.commands_listed(session_id, ReseedScope::BackgroundCommands, listed);
+                previous,
+                listed,
+            } => {
+                publisher.commands_listed(
+                    session_id,
+                    &previous,
+                    ReseedScope::BackgroundCommands,
+                    listed,
+                );
             }
         }
     }
+}
+
+/// The initiating process or helper invocation. A payer change invalidates
+/// the account even if the same process later moves back.
+#[derive(Clone)]
+pub(crate) enum ClaudeTaskOwner {
+    /// A session's lead process.
+    Lead(Weak<()>),
+    /// The original account and the helper's invocation.
+    Helper(Weak<()>, Weak<OnceLock<()>>),
+    /// A dedicated process, including a staged review.
+    Apart,
+    /// The review's own process runs this task, but only its helper may hear about it.
+    ApartHelper,
 }
 
 /// A running command a process's tasks hold: its row's start, and the tool call that started it
@@ -248,14 +270,17 @@ impl ClaudeCommandFact {
 pub(crate) struct ClaudeHeldCommand {
     /// Its row's start.
     pub(crate) start: CommandStart,
+    /// The original recipient of a person's Stop notice.
+    pub(crate) owner: ClaudeTaskOwner,
     // A later task with a reused provider id is a different command.
     identity: Arc<()>,
 }
 
 impl ClaudeHeldCommand {
-    fn new(start: CommandStart) -> Self {
+    fn new(start: CommandStart, owner: ClaudeTaskOwner) -> Self {
         Self {
             start,
+            owner,
             identity: Arc::new(()),
         }
     }
@@ -317,7 +342,7 @@ impl ClaudeCommandTasks {
             .collect()
     }
 
-    /// What `frame`, of `kind`, changes in `session_id`'s running commands; `run` is the run a
+    /// What `frame`, of `kind`, changes in `session_id`'s running commands; `owner` resolves the run a
     /// task it starts belongs to, and the binding its ending is appended on. A task of a helper, a
     /// workflow or a tool server, or one of no kind, is no command; a later start of a task the
     /// background set already listed gives that task the line of the call that started it, and its
@@ -331,11 +356,19 @@ impl ClaudeCommandTasks {
         kind: &ClaudeWireFrameKind,
         frame: &ClaudeTaskFrame,
         session_id: SessionId,
-        run: Option<&ClaudeBoundRun>,
+        owner: impl Fn(Option<&str>) -> Option<(ClaudeBoundRun, ClaudeTaskOwner)>,
     ) -> Option<ClaudeCommandFact> {
+        if let Some(task) = frame.task_id().and_then(|id| self.tasks.get(id))
+            && let Some(expected) = &task.start.tool_call_id
+            && frame
+                .tool_use_id()
+                .is_some_and(|id| id != expected.as_str())
+        {
+            return None;
+        }
         match kind {
             ClaudeWireFrameKind::SystemTaskStarted => self
-                .start(frame, session_id, run)
+                .start(frame, session_id, owner(frame.parent_task_id.as_deref()))
                 .map(ClaudeCommandFact::Started),
             ClaudeWireFrameKind::SystemTaskUpdated => {
                 let patch = frame.patch.as_ref()?;
@@ -358,8 +391,7 @@ impl ClaudeCommandTasks {
                     _ => None,
                 };
                 Some(ClaudeCommandFact::Ended {
-                    session_id,
-                    command_id: task.start.command_id,
+                    start: RunningCommandStart::from(&task.start),
                     end: ProviderCommandEnd {
                         exit_code: None,
                         outcome,
@@ -372,8 +404,14 @@ impl ClaudeCommandTasks {
                 })
             }
             ClaudeWireFrameKind::SystemBackgroundTasksChanged => {
-                let listed = self.list(frame, session_id, run);
-                Some(ClaudeCommandFact::Listed { session_id, listed })
+                frame.tasks.as_ref()?;
+                let previous = self.starts();
+                let listed = self.list(frame, session_id, owner);
+                Some(ClaudeCommandFact::Listed {
+                    session_id,
+                    previous,
+                    listed,
+                })
             }
             _ => None,
         }
@@ -390,18 +428,27 @@ impl ClaudeCommandTasks {
         !self.tasks.is_empty()
     }
 
+    fn starts(&self) -> Vec<RunningCommandStart> {
+        self.tasks
+            .values()
+            .map(|task| RunningCommandStart::from(&task.start))
+            .collect()
+    }
+
     /// Forgets every command task: the session's process is gone, and its commands with it.
-    pub(crate) fn forget(&mut self) {
+    pub(crate) fn forget(&mut self) -> Vec<RunningCommandStart> {
+        let starts = self.starts();
         self.calls.clear();
         self.tasks.clear();
         self.listed_other_task_ids.clear();
+        starts
     }
 
     fn start(
         &mut self,
         frame: &ClaudeTaskFrame,
         session_id: SessionId,
-        run: Option<&ClaudeBoundRun>,
+        origin: Option<(ClaudeBoundRun, ClaudeTaskOwner)>,
     ) -> Option<CommandStart> {
         let task_id = frame.task_id()?;
         if !is_command_task(frame.task_type()) {
@@ -423,14 +470,16 @@ impl ClaudeCommandTasks {
             task.start.line = command.as_deref().map(bash_line_text);
             return Some(task.start.clone());
         }
+        let (run, owner) = origin?;
         let is_backgrounded = frame.is_backgrounded == Some(true);
         let start = CommandStart {
+            provider: crate::DESCRIPTOR.provider_id(),
             session_id,
             command_id: CommandId::new(task_id.to_owned())?,
-            run_id: run?.run_id,
+            run_id: run.run_id,
             can_move_to_background: !is_backgrounded && tool_call_id.is_some(),
             tool_call_id,
-            binding_id: run?.binding_id.clone(),
+            binding_id: run.binding_id,
             name: command_name(frame.description.as_deref(), command.as_deref(), task_id)?,
             started_at: WireInstant::now(),
             line: command.as_deref().map(bash_line_text),
@@ -439,19 +488,21 @@ impl ClaudeCommandTasks {
             holds_output_while_waiting: true,
             accepts_input: false,
         };
-        self.tasks
-            .insert(task_id.to_owned(), ClaudeHeldCommand::new(start.clone()));
+        self.tasks.insert(
+            task_id.to_owned(),
+            ClaudeHeldCommand::new(start.clone(), owner),
+        );
         Some(start)
     }
 
     // The command tasks of a whole background set: a task held keeps its start, and one first
-    // seen here, which Claude Code lists before its start, is added on `run`. A background task
+    // seen here is added on its listed parent's run. A background task
     // held but no longer listed ends with the reseed.
     fn list(
         &mut self,
         frame: &ClaudeTaskFrame,
         session_id: SessionId,
-        run: Option<&ClaudeBoundRun>,
+        resolve: impl Fn(Option<&str>) -> Option<(ClaudeBoundRun, ClaudeTaskOwner)>,
     ) -> Vec<CommandStart> {
         self.listed_other_task_ids = frame
             .listed_entries()
@@ -476,27 +527,36 @@ impl ClaudeCommandTasks {
                 listed.push(task.start.clone());
                 continue;
             }
-            let Some(start) = run.and_then(|run| {
-                Some(CommandStart {
-                    session_id,
-                    command_id: CommandId::new(task_id.to_owned())?,
-                    run_id: run.run_id,
-                    tool_call_id: None,
-                    binding_id: run.binding_id.clone(),
-                    name: command_name(entry.description.as_deref(), None, task_id)?,
-                    started_at: WireInstant::now(),
-                    line: None,
-                    process_id: None,
-                    is_backgrounded: true,
-                    can_move_to_background: false,
-                    holds_output_while_waiting: true,
-                    accepts_input: false,
-                })
-            }) else {
+            let Some((run, owner)) = resolve(entry.parent_task_id.as_deref()) else {
                 continue;
             };
-            self.tasks
-                .insert(task_id.to_owned(), ClaudeHeldCommand::new(start.clone()));
+            let Some((command_id, name)) = CommandId::new(task_id.to_owned()).zip(command_name(
+                entry.description.as_deref(),
+                None,
+                task_id,
+            )) else {
+                continue;
+            };
+            let start = CommandStart {
+                provider: crate::DESCRIPTOR.provider_id(),
+                session_id,
+                command_id,
+                run_id: run.run_id,
+                tool_call_id: None,
+                binding_id: run.binding_id,
+                name,
+                started_at: WireInstant::now(),
+                line: None,
+                process_id: None,
+                is_backgrounded: true,
+                can_move_to_background: false,
+                holds_output_while_waiting: true,
+                accepts_input: false,
+            };
+            self.tasks.insert(
+                task_id.to_owned(),
+                ClaudeHeldCommand::new(start.clone(), owner),
+            );
             listed.push(start);
         }
         listed

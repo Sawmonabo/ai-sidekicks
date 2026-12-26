@@ -30,7 +30,7 @@ use crate::run::routes::CodexHelperRoute;
 use crate::run::turn_interrupt::{
     CodexRunningTurnInterrupt, CodexTurnInterrupt, interrupt_codex_running_turn,
 };
-use crate::session::background_terminals::end_codex_running_commands;
+use crate::session::background_terminals::end_codex_turn_commands;
 use crate::session::calls::call_codex_session;
 use crate::session::detached_conversation::CODEX_DETACHED_INTERRUPT_DEADLINE;
 use crate::session::errors::{CodexError, CodexUnansweredCause};
@@ -41,6 +41,12 @@ use crate::turn_evidence::CodexTurnStatus;
 
 use crate::CodexDriver;
 use crate::session::establishment::continuation::ask_codex_helper_again;
+
+// A command cleanup uses the connection and exact turn that answered the stop.
+struct HelperCleanup {
+    connection: Arc<CodexAppServerConnection>,
+    turn_id: String,
+}
 
 impl NativeHelpers for CodexDriver {
     fn has_held_helper(&self, run_id: RunId) -> bool {
@@ -89,6 +95,7 @@ impl CodexRunControl {
             HelperMessage::resolve(&*self.dependencies.attachments, &session_id, message)
         }))
         .await?;
+        let _control = self.dependencies.run_routes.control_helper(run_id)?;
         if !self.dependencies.run_routes.controls_helper(run_id, &route) {
             return Err(SteerTurnEndedError { run_id }.into());
         }
@@ -98,9 +105,9 @@ impl CodexRunControl {
             messages,
             rank,
         )?;
-        if route.is_interrupted_by_daemon {
-            self.dependencies.run_routes.end_helper_interrupt(run_id);
-        }
+        self.dependencies
+            .run_routes
+            .end_helper_interrupt(run_id, &route);
         Ok(ResumeRunOutcome {
             is_hold_lost: ended.had_lost_hold,
         })
@@ -122,14 +129,17 @@ impl CodexRunControl {
         }
     }
 
-    /// Interrupts one helper without closing its turn. Its next message releases the hold.
+    /// Hold a helper at a hook until its next message. With no hooks, require
+    /// confirmation that Codex interrupted its own turn.
     pub(crate) async fn hold_interrupted_helper(
         &self,
         run_id: RunId,
         route: &CodexHelperRoute,
     ) -> Result<(), DriverError> {
         if !route.has_hooks {
-            self.interrupt_helper_run(run_id).await?;
+            if self.stop_bound_helper(run_id, route).await? == HelperStopOutcome::AlreadyEnded {
+                return Err(SteerTurnEndedError { run_id }.into());
+            }
             return Ok(());
         }
         let Some((connection, hook_target)) = self
@@ -139,10 +149,8 @@ impl CodexRunControl {
             return Err(SteerTurnEndedError { run_id }.into());
         };
         let routes = &self.dependencies.run_routes;
-        if !routes.controls_helper(run_id, route) {
-            return Err(SteerTurnEndedError { run_id }.into());
-        }
-        let Some(previous) = routes.begin_helper_interrupt(run_id) else {
+        let control = routes.control_helper(run_id)?;
+        let Some(previous) = routes.begin_helper_interrupt(run_id, route) else {
             return Err(SteerTurnEndedError { run_id }.into());
         };
         if previous.is_interrupted_by_daemon {
@@ -166,10 +174,13 @@ impl CodexRunControl {
             },
             true,
         ) {
-            routes.end_helper_interrupt(run_id);
+            routes.end_helper_interrupt(run_id, route);
             return Err(ended.into());
         }
-        end_codex_running_commands(&connection, &route.thread_id, false).await;
+        drop(control);
+        if let Some(turn) = previous.turn_id.as_deref() {
+            end_codex_turn_commands(&connection, &previous.thread_id, turn).await;
+        }
         if let Some(hook) = hook_target {
             hook.notify("Interrupt", serde_json::json!({"reason":"user"}));
         }
@@ -185,23 +196,16 @@ impl CodexRunControl {
         &self,
         run_id: RunId,
     ) -> Result<Vec<QueueItemId>, CodexError> {
-        let Some(route) = self.dependencies.run_routes.begin_helper_interrupt(run_id) else {
+        let Some(route) = self.dependencies.run_routes.helper_route(run_id) else {
             return Ok(Vec::new());
         };
-        let stopped = self
-            .stop_helper_turn(
-                route.session_id,
-                &route.thread_id,
-                !route.is_interrupted_by_daemon,
-            )
-            .await;
-        self.settle_helper_interrupt(run_id, &stopped);
-        stopped.map(|_| Vec::new())
+        self.stop_bound_helper(run_id, &route).await?;
+        Ok(Vec::new())
     }
 
     /// Stops the helper `params.subagent_id` names from the console, its lead going on: its running
-    /// turn is interrupted, which Codex can continue, and its commands ended; how each newest turn
-    /// answers is the shared body's table. A bound route is marked first, as an interrupt marks it,
+    /// turn is interrupted, which Codex can continue, and its commands ended.
+    /// A bound route is marked first, as an interrupt marks it,
     /// and cleared unless Codex stopped a running turn. A stop denies parked calls once the
     /// interrupt is sent. Fails as a request fails, and with
     /// `CodexError::Unanswered` past [`CODEX_DETACHED_INTERRUPT_DEADLINE`].
@@ -209,22 +213,13 @@ impl CodexRunControl {
         &self,
         params: &HelperStopParams,
     ) -> Result<HelperStopOutcome, CodexError> {
-        // A helper with no route bound is stopped all the same.
-        let already_interrupted = self
-            .dependencies
-            .run_routes
-            .begin_helper_interrupt(params.run_id)
-            .is_some_and(|route| route.is_interrupted_by_daemon);
-        // A Codex helper's id is its own conversation's.
-        let stopped = self
-            .stop_helper_turn(
-                params.session_id,
-                params.subagent_id.as_str(),
-                !already_interrupted,
-            )
-            .await;
-        self.settle_helper_interrupt(params.run_id, &stopped);
-        stopped
+        let Some(route) = self.dependencies.run_routes.helper_route(params.run_id) else {
+            return Ok(HelperStopOutcome::AlreadyEnded);
+        };
+        if route.session_id != params.session_id || route.thread_id != params.subagent_id.as_str() {
+            return Ok(HelperStopOutcome::AlreadyEnded);
+        }
+        self.stop_bound_helper(params.run_id, &route).await
     }
 
     /// The connection of the session's live conversation, reached as run control reaches it;
@@ -359,76 +354,100 @@ impl CodexRunControl {
         Ok(())
     }
 
-    // Clears the daemon's interrupt mark on the helper route of `run_id` unless `stopped` says
-    // Codex stopped a running turn, whose end alone is the interrupt's.
-    fn settle_helper_interrupt(
+    // Mark only the binding the person saw. A failed stop leaves a prior hold intact.
+    async fn stop_bound_helper(
         &self,
         run_id: RunId,
-        stopped: &Result<HelperStopOutcome, CodexError>,
-    ) {
-        if matches!(stopped, Ok(HelperStopOutcome::Interrupted)) {
-            if let Some(route) = self.dependencies.run_routes.helper_route(run_id) {
-                self.dependencies.helper_pauses.interrupt_sent(
-                    route.session_id,
-                    &route.thread_id,
-                    run_id,
-                );
-            }
-        } else {
-            self.dependencies.run_routes.end_helper_interrupt(run_id);
+        route: &CodexHelperRoute,
+    ) -> Result<HelperStopOutcome, CodexError> {
+        let routes = &self.dependencies.run_routes;
+        let control = routes.control_helper(run_id)?;
+        let Some(previous) = routes.begin_helper_interrupt(run_id, route) else {
+            return Ok(HelperStopOutcome::AlreadyEnded);
+        };
+        let stopped = self
+            .stop_helper_turn(run_id, &previous, !previous.is_interrupted_by_daemon)
+            .await;
+        if matches!(&stopped, Ok((HelperStopOutcome::Interrupted, _))) {
+            self.dependencies.helper_pauses.interrupt_sent(
+                route.session_id,
+                &route.thread_id,
+                run_id,
+            );
+        } else if !previous.is_interrupted_by_daemon {
+            routes.end_helper_interrupt(run_id, &previous);
         }
+        drop(control);
+        let (answer, cleanup) = stopped?;
+        // The provider already answered. A slow cleanup cannot undo the stop or
+        // touch a command owned by a different turn, even if the route retired.
+        if let Some(cleanup) = cleanup {
+            end_codex_turn_commands(&cleanup.connection, &route.thread_id, &cleanup.turn_id).await;
+        }
+        Ok(answer)
     }
 
-    // Stops the helper conversation `thread_id` by its newest turn, within the detached interrupt's
-    // deadline, its commands ended as a lead's interrupt ends them:
-    //
-    // | Session or newest turn                           | Commands ended | Answer               |
-    // |--------------------------------------------------|----------------|----------------------|
-    // | session not live (asleep, closing, re-starting)  | no             | `AlreadyEnded`       |
-    // | no turn yet, or Codex does not hold the thread   | no             | `AlreadyEnded`       |
-    // | interrupted                                      | no             | `AlreadyInterrupted` |
-    // | completed, failed, or a status Codex adds        | yes            | `AlreadyEnded`       |
-    // | running, Codex stopped it                        | yes            | `Interrupted`        |
-    // | running, it ended before the interrupt           | yes            | `AlreadyEnded`       |
-    // | a failed request, or the deadline passed         | no             | `Err`                |
+    // Stop only the original turn, within the interrupt deadline. Return its
+    // connection for cleanup after a confirmed stop or a completed or failed turn.
     async fn stop_helper_turn(
         &self,
-        session_id: SessionId,
-        thread_id: &str,
+        run_id: RunId,
+        route: &CodexHelperRoute,
         should_notify: bool,
-    ) -> Result<HelperStopOutcome, CodexError> {
+    ) -> Result<(HelperStopOutcome, Option<HelperCleanup>), CodexError> {
+        let session_id = route.session_id;
+        let thread_id = route.thread_id.as_str();
+        let current = || self.dependencies.run_routes.controls_helper(run_id, route);
         tokio::time::timeout(CODEX_DETACHED_INTERRUPT_DEADLINE, async {
             // Its helpers end with the session, as Claude Code's end with its process.
             let Some((connection, hook_target)) =
                 self.helper_connection(session_id, Some(thread_id)).await?
             else {
-                return Ok(HelperStopOutcome::AlreadyEnded);
+                return Ok((HelperStopOutcome::AlreadyEnded, None));
             };
-            let stopped = match interrupt_codex_running_turn(&connection, thread_id, None).await {
-                Ok(CodexRunningTurnInterrupt::Running(CodexTurnInterrupt::Stopped)) => {
-                    HelperStopOutcome::Interrupted
+            let interrupt = interrupt_codex_running_turn(&connection, thread_id, |newest| {
+                self.dependencies
+                    .run_routes
+                    .controls_helper_turn(run_id, route, newest)
+            })
+            .await;
+            let (stopped, turn_id) = match (interrupt, route.turn_id.as_ref()) {
+                (Ok(CodexRunningTurnInterrupt::Running(answer, turn)), _) => {
+                    let outcome = match answer {
+                        CodexTurnInterrupt::Stopped => HelperStopOutcome::Interrupted,
+                        CodexTurnInterrupt::AlreadyEnded => HelperStopOutcome::AlreadyEnded,
+                    };
+                    (outcome, turn)
                 }
-                Ok(
-                    CodexRunningTurnInterrupt::Running(CodexTurnInterrupt::AlreadyEnded)
-                    | CodexRunningTurnInterrupt::Untouched(
-                        Some(
-                            CodexTurnStatus::Completed
-                            | CodexTurnStatus::Failed
-                            | CodexTurnStatus::InProgress,
-                        )
-                        | None,
-                    ),
-                ) => HelperStopOutcome::AlreadyEnded,
-                Ok(CodexRunningTurnInterrupt::Untouched(Some(CodexTurnStatus::Interrupted))) => {
-                    return Ok(HelperStopOutcome::AlreadyInterrupted);
+                (Ok(CodexRunningTurnInterrupt::NoTurn), _) if !current() => {
+                    return Ok((HelperStopOutcome::AlreadyEnded, None));
                 }
-                Ok(CodexRunningTurnInterrupt::NoTurn) => {
-                    return Ok(HelperStopOutcome::AlreadyEnded);
+                (
+                    Ok(CodexRunningTurnInterrupt::Untouched(Some(CodexTurnStatus::Interrupted))),
+                    Some(_),
+                ) => {
+                    return Ok((HelperStopOutcome::AlreadyInterrupted, None));
                 }
-                Err(error) if error.is_thread_not_found() => {
+                (
+                    Ok(CodexRunningTurnInterrupt::Untouched(Some(
+                        CodexTurnStatus::Completed | CodexTurnStatus::Failed,
+                    ))),
+                    Some(turn),
+                ) => (HelperStopOutcome::AlreadyEnded, turn.clone()),
+                (
+                    Ok(CodexRunningTurnInterrupt::NoTurn | CodexRunningTurnInterrupt::Untouched(_)),
+                    _,
+                ) => {
+                    return Err(CodexError::Transport {
+                        detail: "The helper's current turn could not be confirmed.".to_owned(),
+                        cause: None,
+                    });
+                }
+                (Err(error), _) if error.is_thread_not_found() => {
                     // Codex no longer holds the helper, so its session lets it go whole; a
                     // session that ended meanwhile let it go with everything else.
-                    if let Ok(inbound) = self.dependencies.slots.require_live(session_id)
+                    if current()
+                        && let Ok(inbound) = self.dependencies.slots.require_live(session_id)
                         && let Err(error) =
                             call_codex_session(&inbound, |reply| CodexSessionCall::LetGoHelper {
                                 helper_thread_id: thread_id.to_owned(),
@@ -443,20 +462,23 @@ impl CodexRunControl {
                             "a helper codex no longer holds went with its ended session"
                         );
                     }
-                    return Ok(HelperStopOutcome::AlreadyEnded);
+                    return Ok((HelperStopOutcome::AlreadyEnded, None));
                 }
-                Err(error) => return Err(error),
+                (Err(error), _) => return Err(error),
             };
-            // Ending an ended turn's commands again is harmless, and ends one whose end the
-            // daemon missed.
-            end_codex_running_commands(&connection, thread_id, false).await;
             if should_notify
                 && matches!(stopped, HelperStopOutcome::Interrupted)
                 && let Some(hook) = hook_target
             {
                 hook.notify("Interrupt", serde_json::json!({"reason":"user"}));
             }
-            Ok(stopped)
+            Ok((
+                stopped,
+                Some(HelperCleanup {
+                    connection,
+                    turn_id,
+                }),
+            ))
         })
         .await
         .unwrap_or_else(|_elapsed| {
@@ -610,7 +632,7 @@ mod tests {
                 session_id: params.session_id,
                 role: None,
                 admission: Some(admission.lifetime()),
-                turn_id: None,
+                turn_id: Some(HELPER_TURN.to_owned()),
                 thread_id: HELPER_THREAD.to_owned(),
                 binding_id: session.record_binding().await,
                 provider_account_id: session.task.record.provider_account_id.clone(),

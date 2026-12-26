@@ -21,6 +21,7 @@ use crate::command::channel::PartyId;
 use crate::command::channel::endpoint::CommandEndpoint;
 use crate::command::channel::stop::{COMMAND_STOP_WAIT, StoppedCommandParties};
 use crate::command::waiting_checks::WaitingState;
+use crate::port::running_command_publisher::RunningCommandStart;
 
 impl RunningCommandSets {
     /// Pairs the wrapper `party`, which came through the channel of the process that runs
@@ -146,7 +147,42 @@ impl RunningCommandSets {
             .map_or(0, |commands| commands.unpaired.len())
     }
 
-    /// The wrapper that runs `command_id` in `session_id`; `None` before one pairs with its row
+    /// Pair a provisional command with the executor that accepted it. Only its
+    /// provider can replace an ended attempt with an approved retry.
+    pub fn attach_command_process(
+        &self,
+        start: &RunningCommandStart,
+        process_id: String,
+        accepts_input: bool,
+    ) -> bool {
+        let mut sessions = self.lock();
+        let Some(commands) = sessions.get_mut(&start.session_id) else {
+            return false;
+        };
+        let Some(index) = commands.index(&start.command_id) else {
+            return false;
+        };
+        let row = &commands.rows[index];
+        if row.shell.is_some() || !row.matches_start(start) {
+            return false;
+        }
+        let mut row = commands.rows.remove(index);
+        // First approval belongs to this Stop. Only a confirmed retry of an
+        // ended process supersedes it.
+        if row.start.process_id.is_some() {
+            row.clear_stop();
+        }
+        row.start.process_id = Some(process_id);
+        row.start.accepts_input = accepts_input;
+        row.wrapper = RowWrapper::Waiting;
+        row.facts = WrapperFacts::default();
+        commands.pair_waiting_wrapper(&mut row);
+        commands.rows.insert(index, row);
+        commands.publish_commands();
+        true
+    }
+
+    /// The wrapper that runs the original command; `None` before one pairs with its row
     /// and once it ended.
     #[cfg(any(test, feature = "test-support"))]
     pub fn paired_wrapper(&self, session_id: SessionId, command_id: &CommandId) -> Option<PartyId> {
@@ -186,18 +222,19 @@ impl RunningCommandSets {
             })
     }
 
-    /// The wrapper that runs `command_id` in `session_id` and the channel it reaches the daemon
+    /// The wrapper that runs the original command and the channel it reaches the daemon
     /// on, that of the process that runs the command's run apart from the session's own where one
     /// does; `None` before a wrapper pairs with the command's row, once it ended, and while its
     /// channel is not followed.
     pub fn command_wrapper(
         &self,
-        session_id: SessionId,
-        command_id: &CommandId,
+        start: &RunningCommandStart,
     ) -> Option<(Arc<CommandEndpoint>, PartyId)> {
         let sessions = self.lock();
-        let commands = sessions.get(&session_id)?;
-        let row = commands.row(command_id)?;
+        let commands = sessions.get(&start.session_id)?;
+        let row = commands
+            .row(&start.command_id)
+            .filter(|row| row.matches_start(start))?;
         let RowWrapper::Paired(party) = row.wrapper else {
             return None;
         };

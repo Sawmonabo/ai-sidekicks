@@ -45,11 +45,11 @@ use sidekicks_provider::command::waiting_checks::InputWaitReader;
 use sidekicks_provider::port::command_capture::CommandCapture;
 use sidekicks_provider::port::edit_checkpoint::EditCheckpoint;
 use sidekicks_provider::port::running_command_publisher::{
-    ProviderCommandEnd, RunningCommandPublisher as _,
+    ProviderCommandEnd, RunningCommandPublisher as _, RunningCommandStart,
 };
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
-use tokio::sync::{OnceCell, mpsc};
+use tokio::sync::{OnceCell, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -145,6 +145,12 @@ pub(crate) struct RelayedThread {
 pub(crate) struct RelayedCommand {
     /// The session.
     pub(crate) session_id: SessionId,
+    /// The original run when the relay could identify it at admission.
+    pub(crate) executing_run_id: Option<RunId>,
+    /// The original conversation and optional turn, as the executor named them.
+    pub(crate) thread_id: String,
+    /// The original turn if supplied at process start.
+    pub(crate) turn_id: Option<String>,
     /// The executor's handle on its process, the relay's own id for it.
     pub(crate) executor_process_id: String,
     /// Whether the executor writes the person's input to it: it runs on a terminal or keeps its
@@ -156,11 +162,36 @@ pub(crate) struct RelayedCommand {
     pub(crate) service_start: u64,
 }
 
+impl RelayedCommand {
+    /// A call from the same conversation, matching every known owner at admission.
+    pub(crate) fn owns_turn(&self, thread: &str, turn: &str, run: RunId) -> bool {
+        self.thread_id == thread
+            && (self.turn_id.is_some() || self.executing_run_id.is_some())
+            && self.turn_id.as_deref().is_none_or(|id| id == turn)
+            && self.executing_run_id.is_none_or(|id| id == run)
+    }
+
+    fn owns_start(&self, start: &RunningCommandStart) -> bool {
+        start.session_id == self.session_id
+            && start.provider == crate::DESCRIPTOR.provider_id()
+            && start.process_id.as_deref() == Some(self.executor_process_id.as_str())
+            && self.executing_run_id.is_none_or(|id| id == start.run_id)
+    }
+}
+
 /// A started command as the relay keeps it until its item ended or, for a command of a former
 /// start of the service, its process did.
 struct CommandRecord {
     command: RelayedCommand,
-    end: Option<ProcessEnd>,
+    // Observe the executor's own exit even if the task closing the previous
+    // attempt's capture has not run yet when an approved retry arrives.
+    exited: watch::Receiver<Option<ProcessEnd>>,
+}
+
+impl CommandRecord {
+    fn end(&self) -> Option<ProcessEnd> {
+        *self.exited.borrow()
+    }
 }
 
 /// One session's channel for its relayed commands, and the follower of its records.
@@ -172,6 +203,7 @@ struct SessionChannel {
 
 /// One service's relay.
 pub(crate) struct CodexExecRelay {
+    service: Weak<CodexService>,
     dependencies: Arc<CodexExecRelayDependencies>,
     thread_sessions: CodexThreadSessions,
     on_executor_ended: Arc<dyn Fn() + Send + Sync>,
@@ -180,7 +212,7 @@ pub(crate) struct CodexExecRelay {
     executor: Mutex<Option<Arc<CodexExecutor>>>,
     endpoint: Mutex<Option<RelayEndpoint>>,
     service_start: AtomicU64,
-    commands: Mutex<HashMap<String, CommandRecord>>,
+    commands: Mutex<HashMap<(SessionId, String), CommandRecord>>,
     channels: Mutex<HashMap<SessionId, Arc<OnceCell<Arc<SessionChannel>>>>>,
     // The sessions' environments, each set once it was added since the service's start.
     session_environments: Mutex<HashMap<SessionEnvironment, Arc<OnceCell<()>>>>,
@@ -216,11 +248,13 @@ impl CodexExecRelay {
     /// A relay that has not started, resolving conversations through `thread_sessions` and
     /// calling `on_executor_ended` when a running executor ends, so its service starts again.
     pub(crate) fn new(
+        service: Weak<CodexService>,
         dependencies: Arc<CodexExecRelayDependencies>,
         thread_sessions: CodexThreadSessions,
         on_executor_ended: Arc<dyn Fn() + Send + Sync>,
     ) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
+            service,
             dependencies,
             thread_sessions,
             on_executor_ended,
@@ -256,9 +290,9 @@ impl CodexExecRelay {
         self.service_start.fetch_add(1, Ordering::AcqRel);
         let ended: Vec<_> = {
             let mut commands = lock(&self.commands);
-            let calls: Vec<String> = commands
+            let calls: Vec<_> = commands
                 .iter()
-                .filter(|(_call, record)| record.end.is_some())
+                .filter(|(_call, record)| record.end().is_some())
                 .map(|(call, _record)| call.clone())
                 .collect();
             calls
@@ -266,8 +300,8 @@ impl CodexExecRelay {
                 .filter_map(|call| commands.remove_entry(&call))
                 .collect()
         };
-        for (call, record) in ended {
-            self.end_row(&call, &record.command, record.end);
+        for ((_, call), record) in ended {
+            self.end_row(&call, &record.command, record.end());
         }
         let is_running = lock(&self.executor)
             .as_ref()
@@ -361,8 +395,8 @@ impl CodexExecRelay {
         command_id: &CommandId,
     ) -> Option<RelayedCommand> {
         lock(&self.commands)
-            .get(command_id.as_str())
-            .filter(|record| record.command.session_id == session_id && record.end.is_none())
+            .get(&(session_id, command_id.as_str().to_owned()))
+            .filter(|record| record.end().is_none())
             .map(|record| record.command.clone())
     }
 
@@ -374,14 +408,31 @@ impl CodexExecRelay {
         command_id: &CommandId,
     ) -> Option<RelayedCommand> {
         lock(&self.commands)
-            .get(command_id.as_str())
-            .filter(|record| record.command.session_id == session_id && record.end.is_some())
+            .get(&(session_id, command_id.as_str().to_owned()))
+            .filter(|record| record.end().is_some())
             .map(|record| record.command.clone())
     }
 
     /// Forgets the command of the call `command_id`, whose item ended.
-    pub(crate) fn command_completed(&self, command_id: &CommandId) {
-        lock(&self.commands).remove(command_id.as_str());
+    pub(crate) fn command_completed(
+        &self,
+        command_id: &CommandId,
+        row: &crate::delivery::memory::CodexRunningCommand,
+    ) {
+        let key = (row.row.session_id, command_id.as_str().to_owned());
+        let mut commands = lock(&self.commands);
+        if commands.get(&key).is_some_and(|record| {
+            let command = &record.command;
+            command.owns_turn(&row.thread_id, &row.turn_id, row.row.run_id)
+                && row.start.as_ref().is_none_or(|start| {
+                    start
+                        .process_id
+                        .as_ref()
+                        .is_none_or(|id| id == &command.executor_process_id)
+                })
+        }) {
+            commands.remove(&key);
+        }
     }
 
     /// Retires `session_id`'s tokens, so a connection presenting one is refused at its handshake,
@@ -607,30 +658,35 @@ impl CodexExecRelay {
         self.service_start.load(Ordering::Acquire)
     }
 
-    // Keeps `command`, the call `call`, until its item or its process ends.
-    fn record_command(&self, call: String, command: RelayedCommand) {
-        lock(&self.commands).insert(call, CommandRecord { command, end: None });
-    }
-
     // Forgets the call `call`, whose start the executor refused.
-    fn forget_command(&self, call: &str) {
-        lock(&self.commands).remove(call);
+    fn forget_command(&self, call: &str, command: &RelayedCommand) {
+        let key = (command.session_id, call.to_owned());
+        let mut commands = lock(&self.commands);
+        if commands
+            .get(&key)
+            .is_some_and(|record| &record.command == command)
+        {
+            commands.remove(&key);
+        }
     }
 
     // The process of the call `call` ended as `end`: a command of the service's current start
     // waits for its item, which ends its row; one of a former start ends its row now.
-    fn command_exited(&self, call: &str, end: Option<ProcessEnd>) {
+    fn command_exited(&self, call: &str, command: &RelayedCommand, end: Option<ProcessEnd>) {
+        let key = (command.session_id, call.to_owned());
         let current = self.current_service_start();
         let ended = {
             let mut commands = lock(&self.commands);
-            let Some(record) = commands.get_mut(call) else {
+            let Some(record) = commands
+                .get(&key)
+                .filter(|record| &record.command == command)
+            else {
                 return;
             };
             if record.command.service_start == current {
-                record.end = end;
                 return;
             }
-            commands.remove(call)
+            commands.remove(&key)
         };
         if let Some(record) = ended {
             self.end_row(call, &record.command, end);
@@ -648,9 +704,14 @@ impl CodexExecRelay {
         let exit_code = end
             .and_then(|end| end.exit_code)
             .and_then(|code| ExitCode::new(i64::from(code)));
+        let Some(start) = sets
+            .command_start(command.session_id, &command_id)
+            .filter(|start| command.owns_start(start))
+        else {
+            return;
+        };
         sets.command_ended(
-            command.session_id,
-            command_id,
+            &start,
             ProviderCommandEnd {
                 exit_code,
                 outcome: None,
@@ -736,7 +797,7 @@ impl CodexExecRelay {
     fn runs_command(&self, relay_id: &str) -> bool {
         lock(&self.commands)
             .values()
-            .any(|record| record.end.is_none() && record.command.executor_process_id == relay_id)
+            .any(|record| record.end().is_none() && record.command.executor_process_id == relay_id)
     }
 
     /// Acts as the relay does once its running executor ended, without ending one.

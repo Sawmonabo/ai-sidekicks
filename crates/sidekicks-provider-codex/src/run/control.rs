@@ -39,14 +39,14 @@ use crate::attachments::{compose_codex_message_input, resolve_codex_turn_message
 use crate::hooks::pause::{CodexHookPause, CodexRunPauses};
 use crate::intervention::{CodexSteerAcknowledgment, CodexSteerRunRequest};
 use crate::run::control::record::{CodexContinuePlace, CodexRunControlCall};
-use crate::run::faster_model_retry::{CodexFasterModelRetries, CodexStoppedRetry};
+use crate::run::faster_model_retry::CodexFasterModelRetries;
 use crate::run::routes::CodexRunRoutes;
 use crate::run::start::record::CodexTurnRequest;
 use crate::run::start::{CODEX_TURN_START_TIMEOUT, CodexRunStart};
 use crate::run::steer::steer_codex_run;
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
 use crate::run::turn_interrupt::interrupt_codex_turn;
-use crate::session::background_terminals::end_codex_running_commands;
+use crate::session::background_terminals::end_codex_turn_commands;
 use crate::session::calls::{call_codex_session, wait_for_codex_turns};
 use crate::session::errors::{CodexError, read_codex_failure_words};
 use crate::session::establishment::continuation::CODEX_CONTINUATION_TEXT;
@@ -111,7 +111,12 @@ impl CodexRunControl {
         run_id: RunId,
     ) -> Result<Vec<QueueItemId>, CodexError> {
         if let Some(stopped) = self.dependencies.retries.cancel(run_id).await? {
-            self.end_held_turn_commands(stopped).await?;
+            end_codex_turn_commands(
+                &stopped.connection,
+                &stopped.held_thread_id,
+                &stopped.held_turn_id,
+            )
+            .await;
             return Ok(Vec::new());
         }
         if self.dependencies.run_start.withdraw_turn_start(run_id) {
@@ -164,6 +169,7 @@ impl CodexRunControl {
     pub(crate) async fn pause_run(&self, params: PauseRunParams) -> Result<(), DriverError> {
         let inbound = self.dependencies.slots.require_live(params.session_id)?;
         if let Some(route) = self.dependencies.run_routes.helper_route(params.run_id) {
+            let _control = self.dependencies.run_routes.control_helper(params.run_id)?;
             if route.session_id != params.session_id
                 || !self
                     .dependencies
@@ -511,19 +517,6 @@ impl CodexRunControl {
         }
         .boxed()
     }
-
-    // A retry the interrupt stopped held its turn's commands running; they end, since an
-    // interrupt stops none.
-    async fn end_held_turn_commands(&self, stopped: CodexStoppedRetry) -> Result<(), CodexError> {
-        let inbound = self.dependencies.slots.require_live(stopped.session_id)?;
-        let reading = call_codex_session(&inbound, |reply| CodexSessionCall::ReadSession {
-            thread_id: None,
-            reply,
-        })
-        .await?;
-        end_codex_running_commands(&*reading.connection?, &stopped.held_thread_id, false).await;
-        Ok(())
-    }
 }
 
 /// Interrupts `run_id`'s newest live turn on the session `inbound` reaches, for the person's and
@@ -559,7 +552,7 @@ pub(crate) async fn interrupt_codex_run(
         )))
         .is_ok();
     interrupted?;
-    end_codex_running_commands(&send.connection, &send.thread_id, false).await;
+    end_codex_turn_commands(&send.connection, &send.thread_id, &send.turn_id).await;
     // Codex writes every echo of the turn before its end, so what the turn still holds then is
     // what the abort dropped; past the deadline the abort, which came before the interrupt's
     // answer, already dropped it.

@@ -7,6 +7,7 @@ use serde_json::json;
 use sidekicks_contracts::command::{CommandId, ExitCode};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
@@ -20,6 +21,8 @@ use crate::driver::contract::error::PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE;
 /// A command the provider reports running, from its start or from a list that names it.
 #[derive(Clone)]
 pub struct CommandStart {
+    /// The provider that started the command, including work outside the lead.
+    pub provider: ProviderId,
     /// The session.
     pub session_id: SessionId,
     /// The provider's own id for the command.
@@ -92,18 +95,6 @@ pub enum ReseedScope {
     EveryCommand,
 }
 
-/// The running command one of the person's acts addresses: its session, the binding the session
-/// runs on now and the provider's own id for the command.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RunningCommandParams {
-    /// The session.
-    pub session_id: SessionId,
-    /// The binding.
-    pub binding_id: RuntimeBindingId,
-    /// The provider's own id for the command.
-    pub command_id: CommandId,
-}
-
 /// Why a running command is stopped: the person's stop, whose run is told it, or an undo's, which
 /// tells no run, since the undo cuts the turns that started the command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,15 +110,19 @@ pub enum CommandStopCause {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StopCommandParams {
     /// The command.
-    pub command: RunningCommandParams,
+    pub command: RunningCommandStart,
     /// Why it is stopped.
     pub cause: CommandStopCause,
 }
 
-/// The identity of one running command. A move must still address this start on its original
+/// The identity of one running command. Every action addresses the start on its original
 /// binding, even when another run now owns the session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunningCommandStart {
+    /// The provider that admitted the original start.
+    pub provider: ProviderId,
+    /// The executor process paired with the row, where known.
+    pub process_id: Option<String>,
     /// The session.
     pub session_id: SessionId,
     /// The runtime binding of the run that started it.
@@ -142,9 +137,37 @@ pub struct RunningCommandStart {
     pub started_at: WireInstant,
 }
 
+impl RunningCommandStart {
+    /// A provider can supply a missing tool call or process after listing a
+    /// command. Every field known when the action was requested must agree.
+    pub fn identifies(&self, start: &CommandStart) -> bool {
+        self.same_command(start)
+            && self
+                .process_id
+                .as_ref()
+                .is_none_or(|id| Some(id) == start.process_id.as_ref())
+    }
+
+    /// A retry replaces the executor, while the command remains on the same row.
+    pub(crate) fn same_command(&self, start: &CommandStart) -> bool {
+        self.command_id == start.command_id
+            && self.session_id == start.session_id
+            && self.run_id == start.run_id
+            && self.provider == start.provider
+            && self.binding_id == start.binding_id
+            && self.started_at == start.started_at
+            && self
+                .tool_call_id
+                .as_ref()
+                .is_none_or(|id| Some(id) == start.tool_call_id.as_ref())
+    }
+}
+
 impl From<&CommandStart> for RunningCommandStart {
     fn from(start: &CommandStart) -> Self {
         Self {
+            provider: start.provider.clone(),
+            process_id: start.process_id.clone(),
             session_id: start.session_id,
             binding_id: start.binding_id.clone(),
             command_id: start.command_id.clone(),
@@ -160,7 +183,7 @@ impl From<&CommandStart> for RunningCommandStart {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WriteCommandInputParams {
     /// The command.
-    pub command: RunningCommandParams,
+    pub command: RunningCommandStart,
     /// The typed text.
     pub text: Option<String>,
     /// Whether the input ends after the text.
@@ -171,9 +194,8 @@ pub struct WriteCommandInputParams {
 /// back into the provider's stream; a fact about a command the set holds no row for is dropped,
 /// except where it adds the row.
 pub trait RunningCommandPublisher: Send + Sync {
-    /// Publishes `data`, a piece of `command_id`'s output in `session_id` as it printed, as the
-    /// stream's output frame.
-    fn publish_output(&self, session_id: SessionId, command_id: CommandId, data: String);
+    /// Publishes a piece of the original command's output.
+    fn publish_output(&self, start: &RunningCommandStart, data: String);
 
     /// Adds the command `start` names; a command the set already holds is left as it is.
     fn command_started(&self, start: CommandStart);
@@ -182,16 +204,22 @@ pub trait RunningCommandPublisher: Send + Sync {
     /// missed.
     fn command_moved_to_background(&self, start: CommandStart);
 
-    /// Ends `command_id` as the provider reported it, appending its ending once.
-    fn command_ended(&self, session_id: SessionId, command_id: CommandId, end: ProviderCommandEnd);
+    /// Ends the original command once, as the provider reported it.
+    fn command_ended(&self, start: &RunningCommandStart, end: ProviderCommandEnd);
 
     /// Takes the provider's whole list of `session_id`'s running commands over `scope`: a listed
     /// command the set lacks is added in the background, one a list of the background commands
-    /// names moves there, and one held in scope but not listed ends.
-    fn commands_listed(&self, session_id: SessionId, scope: ReseedScope, listed: Vec<CommandStart>);
+    /// names moves there, and one previously held by this process in scope but not listed ends.
+    fn commands_listed(
+        &self,
+        session_id: SessionId,
+        previous: &[RunningCommandStart],
+        scope: ReseedScope,
+        listed: Vec<CommandStart>,
+    );
 
-    /// Ends every command of `session_id`: its provider's process exited.
-    fn provider_exited(&self, session_id: SessionId);
+    /// Ends the commands held by the provider process that exited.
+    fn provider_exited(&self, session_id: SessionId, previous: &[RunningCommandStart]);
 }
 
 #[cfg(any(test, feature = "test-support"))]

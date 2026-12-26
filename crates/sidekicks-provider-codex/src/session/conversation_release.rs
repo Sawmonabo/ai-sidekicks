@@ -27,7 +27,7 @@ use crate::permission_level::CodexProfileFolders;
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::{CodexService, CodexServiceId};
 use crate::session::background_terminals::{
-    end_codex_running_commands, list_codex_running_commands,
+    close_codex_running_commands, list_codex_running_commands,
 };
 use crate::session::errors::CodexError;
 use crate::session::establishment::mcp_read::{CodexServerRead, read_codex_loaded_servers};
@@ -377,7 +377,7 @@ impl CodexConversationRelease {
                 return;
             };
             if is_closing {
-                end_codex_running_commands(&connection, thread_id, true).await;
+                close_codex_running_commands(&connection, thread_id).await;
             }
             let listed = list_codex_running_commands(&connection, thread_id).await;
             // A reconnect takes over the hold. An old reply must not remove its route.

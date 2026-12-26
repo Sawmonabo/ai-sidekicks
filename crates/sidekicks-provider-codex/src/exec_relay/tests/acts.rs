@@ -36,6 +36,9 @@ async fn resends_a_late_write_under_its_write_id() {
     let (executor, mut fake) = initialized_executor().await;
     let command = RelayedCommand {
         session_id: new_session_id(),
+        executing_run_id: None,
+        thread_id: "test-thread".to_owned(),
+        turn_id: None,
         executor_process_id: EXECUTOR_PROCESS.to_owned(),
         accepts_input: true,
         has_terminal: true,
@@ -85,13 +88,18 @@ async fn a_terminate_goes_to_the_owner_of_the_commands_tree() {
         CALL.to_owned(),
         RelayedCommand {
             session_id,
+            executing_run_id: None,
+            thread_id: "test-thread".to_owned(),
+            turn_id: None,
             executor_process_id: EXECUTOR_PROCESS.to_owned(),
             accepts_input: false,
             has_terminal: false,
             service_start: 0,
         },
+        executor.watch_exit(EXECUTOR_PROCESS),
     );
     sets.command_started(CommandStart {
+        provider: crate::DESCRIPTOR.provider_id(),
         session_id,
         command_id: command_id(),
         run_id: new_run_id(),

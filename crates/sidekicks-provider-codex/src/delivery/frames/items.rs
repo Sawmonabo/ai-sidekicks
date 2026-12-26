@@ -5,6 +5,7 @@
 //! at its echo, where it sits among the turn's items, each wait a conversation opens on its
 //! helpers, and each file change's writes opened and settled on the chat versions' intake.
 
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
@@ -71,6 +72,14 @@ impl CodexFrameDelivery {
         let Some((item, item_id, thread_id)) = read_item_frame(members) else {
             return;
         };
+        if item_type(&item) == Some(COMMAND_EXECUTION_ITEM_TYPE)
+            && record
+                .delivery
+                .running_command_by_item_id
+                .contains_key(&item_id)
+        {
+            return;
+        }
         let run = self.item_run(record, members, ITEM_STARTED_METHOD);
         if let Some(run) = &run {
             let kind = match item_type(&item) {
@@ -113,14 +122,21 @@ impl CodexFrameDelivery {
             .insert(item_id.clone(), started_at_ms);
         match item_type(&item) {
             Some(COMMAND_EXECUTION_ITEM_TYPE) => {
-                let start =
-                    self.publish_command_started(record, &item, &item_id, &run.row, started_at_ms);
+                let start = self.publish_command_started(
+                    record,
+                    &item,
+                    &item_id,
+                    &thread_id,
+                    (&run.row, &run.turn_id),
+                    started_at_ms,
+                );
                 record.delivery.running_command_by_item_id.insert(
                     item_id.clone(),
                     CodexRunningCommand {
                         thread_id: thread_id.clone(),
                         turn_id: run.turn_id.clone(),
-                        waited_on_start: start,
+                        start,
+                        service: Arc::downgrade(&record.service),
                         row: run.row.clone(),
                         started_at_ms,
                         terminal_process_id: read_non_empty_string(&item, "processId")
@@ -291,13 +307,20 @@ impl CodexFrameDelivery {
             }
         }
         let command = if item_type(&item) == Some(COMMAND_EXECUTION_ITEM_TYPE) {
-            take_running_command(record, &thread_id, &item_id)
+            let commands = &mut record.delivery.running_command_by_item_id;
+            if let Some(command) = commands.get(&item_id)
+                && (command.thread_id != thread_id
+                    || turn_id.as_ref() != Some(&command.turn_id)
+                    || !command.matches_process(&item))
+            {
+                return;
+            }
+            commands.remove(&item_id)
         } else {
             None
         };
-        let was_running = command.is_some();
-        let completed = match command {
-            Some(command) => Some((command.row, Some(command.started_at_ms))),
+        let completed = match &command {
+            Some(command) => Some((command.row.clone(), Some(command.started_at_ms))),
             None => self
                 .item_run(record, members, ITEM_COMPLETED_METHOD)
                 .map(|run| {
@@ -312,8 +335,8 @@ impl CodexFrameDelivery {
         if let Some((row, started_at_ms)) = completed {
             let completed_at_ms = read_count(members, "completedAtMs").unwrap_or_else(now_ms);
             let duration_ms = read_duration_ms(&item, started_at_ms, Some(completed_at_ms));
-            if was_running {
-                self.publish_command_ended(record, &item, &item_id, duration_ms);
+            if let Some(command) = command {
+                self.publish_command_ended(&command, &item, &item_id, duration_ms);
             }
             let finished = FinishedItem {
                 item: &item,
@@ -581,6 +604,17 @@ impl CodexFrameDelivery {
         {
             match record.child_run_on(thread_id) {
                 ChildRunLookup::Bound { run, .. } => {
+                    if read_codex_frame_item(members).and_then(item_type)
+                        == Some(COMMAND_EXECUTION_ITEM_TYPE)
+                        && record
+                            .delivery
+                            .child_run_by_thread_id
+                            .get(thread_id)
+                            .and_then(|child| child.hook_turn_id.as_deref())
+                            .is_some_and(|turn| turn != turn_id)
+                    {
+                        return None;
+                    }
                     return Some(CodexItemRun {
                         turn_id: turn_id.to_owned(),
                         row: run,
@@ -615,20 +649,6 @@ fn read_item_frame(members: &Map<String, Value>) -> Option<(Map<String, Value>, 
     let item_id = read_non_empty_string(item, "id")?.to_owned();
     let thread_id = read_non_empty_string(members, "threadId")?.to_owned();
     Some((item.clone(), item_id, thread_id))
-}
-
-// The command an item's end closes, on the conversation it started in, even after its turn ended
-// or the session moved off that conversation; it leaves the memory here.
-fn take_running_command(
-    record: &mut CodexSessionRecord,
-    thread_id: &str,
-    item_id: &str,
-) -> Option<CodexRunningCommand> {
-    let commands = &mut record.delivery.running_command_by_item_id;
-    if commands.get(item_id)?.thread_id != thread_id {
-        return None;
-    }
-    commands.remove(item_id)
 }
 
 // The echo of a tool output a client started a turn with, which the daemon never sends.

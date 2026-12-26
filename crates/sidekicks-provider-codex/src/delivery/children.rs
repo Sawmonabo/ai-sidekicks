@@ -380,7 +380,7 @@ impl CodexFrameDelivery {
         let is_stopped_at_token_limit = self
             .dependencies
             .stopped_helpers
-            .is_stopped_at_token_limit(child_thread_id);
+            .is_stopped_at_token_limit(record.session_id, child_thread_id);
         let row = InboundDelivery::SessionRow {
             binding: DeliveryBinding {
                 binding_id: binding_id.clone(),
@@ -503,6 +503,7 @@ impl CodexFrameDelivery {
                     record,
                     child_thread_id,
                     run_id,
+                    child.hook_turn_id.clone(),
                     HelperStopReason::SetupRefused { refusal: reason },
                 );
                 Some(run_id)

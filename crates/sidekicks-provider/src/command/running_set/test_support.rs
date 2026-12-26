@@ -94,6 +94,7 @@ impl RunningCommandSets {
     /// as a provider's report of one does.
     pub fn start_test_command_of(&self, session_id: SessionId, command: TestCommandStart) {
         let start = CommandStart {
+            provider: crate::driver::test_registry::first_provider(),
             session_id,
             command_id: command.command_id,
             run_id: command.run_id,

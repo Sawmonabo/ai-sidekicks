@@ -11,7 +11,8 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_provider::driver::session_control::{
-    DriverResumeResult, LiveRunResume, ProviderTurnAnswer, ResumeSessionParams, ResumedRunAnswer,
+    DriverResumeResult, LiveRunResume, OpenTurnResume, ProviderTurnAnswer, ResumeSessionParams,
+    ResumedRunAnswer,
 };
 use sidekicks_provider::port::tool_server_route::ToolServerOpening;
 use sidekicks_provider::run::turn_end::StartedTurn;
@@ -78,7 +79,7 @@ pub(crate) struct CodexRestoredHelper {
 /// conversation loaded, whether it is held on the person, and its newest turn and model once read.
 struct AdoptedHelper {
     role: Option<String>,
-    turn_number: Option<sidekicks_contracts::wire::integer::SafeInt<1>>,
+    turn: Option<OpenTurnResume>,
     // Its id, which is its conversation's.
     subagent_id: SubagentId,
     run_id: RunId,
@@ -699,7 +700,7 @@ fn find_live_helpers(live_runs: &[LiveRunResume], loaded: &[String]) -> Vec<Adop
                 .map(|parent| parent.as_str().to_owned());
             Some(AdoptedHelper {
                 role: None,
-                turn_number: run.open_turns.last().map(|turn| turn.turn_number),
+                turn: run.open_turns.last().cloned(),
                 is_loaded: loaded.iter().any(|held| held == subagent_id.as_str()),
                 is_held: run.is_held(live_runs),
                 has_lost_hook: matches!(run.run_state, RunState::Paused | RunState::Pausing),
@@ -716,9 +717,7 @@ fn find_live_helpers(live_runs: &[LiveRunResume], loaded: &[String]) -> Vec<Adop
         .collect()
 }
 
-// Read each helper's newest turn in order. Reopen a loaded helper to receive its frames
-// and current model. Listing leaves an unloaded helper at rest. Log a failed read, treat
-// the turn as gone and interrupt a loaded helper so it cannot run without an owner.
+// Reopen loaded helpers. Only the original turn may be interrupted during recovery.
 async fn read_helper_newest_turns(
     connection: &CodexAppServerConnection,
     record: &CodexSessionRecord,
@@ -729,9 +728,16 @@ async fn read_helper_newest_turns(
     let session_id = record.session_id;
     for helper in helpers {
         let thread_id = helper.subagent_id.as_str();
+        // The reservation admits one owner for each loaded thread. An uncapped
+        // helper can have no saved turn id. Honor any id that was recorded.
+        let expected = helper
+            .turn
+            .as_ref()
+            .and_then(|turn| turn.provider_turn_id.as_ref());
+        let original = |id: &str| expected.is_none_or(|turn| turn.as_str() == id);
         if helper.has_lost_hook {
             if helper.is_loaded {
-                interrupt_codex_running_turn(connection, thread_id, None).await?;
+                interrupt_codex_running_turn(connection, thread_id, original).await?;
             }
             continue;
         }
@@ -745,18 +751,13 @@ async fn read_helper_newest_turns(
             CodexReopenedHelper::read_unloaded(connection, thread_id).await
         };
         match read {
-            Ok(CodexReopenedHelper {
-                newest_turn,
-                model,
-                multi_agent_version,
-                role,
-            }) => {
-                helper.role = role;
+            Ok(reopened) => {
+                let newest_turn = reopened.newest_turn.filter(|turn| original(&turn.id));
+                helper.role = reopened.role;
                 helper.open_wait = newest_turn.as_ref().and_then(read_codex_open_wait);
                 helper.newest_turn = newest_turn;
-                helper.multi_agent_version = multi_agent_version;
-                // The reopen's model, else the one the helper's node keeps.
-                helper.model = model.or(helper.model.take());
+                helper.multi_agent_version = reopened.multi_agent_version;
+                helper.model = reopened.model.or(helper.model.take());
             }
             Err(error) => {
                 tracing::warn!(
@@ -768,7 +769,7 @@ async fn read_helper_newest_turns(
                 );
                 if helper.is_loaded
                     && let Err(error) =
-                        interrupt_codex_running_turn(connection, thread_id, None).await
+                        interrupt_codex_running_turn(connection, thread_id, original).await
                 {
                     tracing::warn!(
                         session_id = %session_id,
@@ -858,7 +859,7 @@ fn restore_helper(
             .and_then(|agent| agent.turn_cap),
         role: helper.role,
         bound: Some(CodexBoundChildRun {
-            turn_number: helper.turn_number,
+            turn_number: helper.turn.map(|turn| turn.turn_number),
             child_run_id: helper.run_id,
             parent_run_id: helper.parent_run_id,
             start_row_event_id: None,

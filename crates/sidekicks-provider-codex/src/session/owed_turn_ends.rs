@@ -25,7 +25,7 @@ pub(crate) struct CodexListedTurnState {
     /// Whether it carries `completedAt`: a turn a cold load marked interrupted carries none.
     pub(crate) has_completed_at: bool,
     /// The first turn of the chain of work that led to it; `None` where Codex names none.
-    pub(super) root_turn_id: Option<String>,
+    pub(crate) root_turn_id: Option<String>,
 }
 
 /// Routes the `turn/completed` of each turn in `listed_turns` that `record` holds live or ending

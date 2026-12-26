@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_provider::command::running_set::RunningCommandSets;
 use sidekicks_provider::driver::session_control::DriverResumeResult;
+use sidekicks_provider::port::running_command_publisher::RunningCommandStart;
 
 use super::CodexSessionIntake;
 use crate::compaction::turn::CodexCompaction;
@@ -230,19 +232,70 @@ impl CodexSessionIntake {
             CodexLifecycleCall::ReadConversation { reply } => {
                 let _unheard = reply.send(read_conversation(record));
             }
-            CodexLifecycleCall::ReadRunningCommand { item_id, reply } => {
+            CodexLifecycleCall::RefreshCommand { item_id } => {
+                if let Some(sets) = parts.ports.command_output.port() {
+                    refresh_command(record, &item_id, sets);
+                }
+            }
+            CodexLifecycleCall::ReadRunningCommand { start, reply } => {
+                let item = start.command_id.as_str();
+                if let Some(sets) = parts.ports.command_output.port() {
+                    refresh_command(record, item, sets);
+                }
                 let reading = record
                     .delivery
                     .running_command_by_item_id
-                    .get(&item_id)
-                    .map(|command| CodexRunningCommandReading {
-                        connection: record.service.connection(),
-                        thread_id: command.thread_id.clone(),
-                        terminal_process_id: command.terminal_process_id.clone(),
+                    .get(item)
+                    .and_then(|command| {
+                        let held = command.start.as_ref()?;
+                        if !start.identifies(held) {
+                            return None;
+                        }
+                        let service = command.service.upgrade()?;
+                        service
+                            .registered_on(&record.inbound, &command.thread_id)
+                            .then(|| CodexRunningCommandReading {
+                                connection: service.connection(),
+                                thread_id: command.thread_id.clone(),
+                                terminal_process_id: command.terminal_process_id.clone(),
+                                executor_process_id: held.process_id.clone(),
+                            })
                     });
                 let _unheard = reply.send(reading);
             }
         }
+    }
+}
+
+// Codex can emit item/started before an approval creates the process. Join
+// that later arrival on the same serial queue that accepted and ends the item.
+fn refresh_command(record: &mut CodexSessionRecord, item_id: &str, sets: &RunningCommandSets) {
+    let Some(command) = record.delivery.running_command_by_item_id.get_mut(item_id) else {
+        return;
+    };
+    let Some(start) = command.start.as_mut() else {
+        return;
+    };
+    let Some(relayed) = command
+        .service
+        .upgrade()
+        .filter(|service| service.registered_on(&record.inbound, &command.thread_id))
+        .and_then(|service| service.exec_relay())
+        .and_then(|relay| relay.relayed_command(record.session_id, &start.command_id))
+        .filter(|relay| {
+            relay.owns_turn(&command.thread_id, &command.turn_id, start.run_id)
+                && start.process_id.as_ref() != Some(&relay.executor_process_id)
+        })
+    else {
+        return;
+    };
+    if sets.attach_command_process(
+        &RunningCommandStart::from(&*start),
+        relayed.executor_process_id.clone(),
+        relayed.accepts_input,
+    ) {
+        start.process_id = Some(relayed.executor_process_id);
+        start.accepts_input = relayed.accepts_input;
     }
 }
 

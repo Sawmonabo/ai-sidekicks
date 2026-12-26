@@ -34,7 +34,7 @@ use sidekicks_std::port_registration::PortRegistration;
 
 use crate::ClaudeDriver;
 use crate::attachments::compose_claude_attachment_blocks;
-use crate::delivery::commands::{ClaudeCommandChannels, ClaudeHeldCommand};
+use crate::delivery::commands::{ClaudeCommandChannels, ClaudeHeldCommand, ClaudeTaskOwner};
 use crate::delivery::dialogs::{ClaudeDialogSession, ClaudeProviderDialogs};
 use crate::delivery::requests::ClaudeInboundRequests;
 use crate::delivery::reviewer::compose_claude_override_sentence;
@@ -508,7 +508,7 @@ impl ClaudeRunControls {
             .command_channels
             .command_output
             .port()
-            .and_then(|sets| sets.command_wrapper(command.session_id, &command.command_id));
+            .and_then(|sets| sets.command_wrapper(command));
         let wrapper = match wrapper {
             Some((channel, party)) => channel
                 .prepare_stop(party)
@@ -516,28 +516,17 @@ impl ClaudeRunControls {
                 .map_err(|error| DriverError::Internal(Box::new(error)))?,
             None => None,
         };
-        let apart = self
-            .command_channels
-            .apart_command(command.session_id, task_id, |_| true);
-        let told = if let Some(apart) = apart {
-            if let Err(error) = apart.process.send_control_request(stop()).await {
-                stop_on_cut_write(&*apart.process, &error).await;
-                return Err(error.into());
-            }
-            Some((apart.command, Some(apart.process)))
-        } else {
-            let live = self.start.live_session(command.session_id)?;
-            let held = self
-                .start
-                .streams
-                .get(command.session_id)
-                .and_then(|stream| stream.held_command(task_id));
-            if let Err(error) = live.channel.send_control_request(stop()).await {
-                stop_on_cut_write(&*live.channel, &error).await;
-                return Err(error.into());
-            }
-            held.map(|held| (held, None))
-        };
+        let (process, held) = self.command_target(command).ok_or_else(|| {
+            claude_session_unavailable(
+                ClaudeSessionUnavailableReason::NoLiveRun,
+                command.session_id,
+                Some(command.run_id),
+            )
+        })?;
+        if let Err(error) = process.send_control_request(stop()).await {
+            stop_on_cut_write(&*process, &error).await;
+            return Err(error.into());
+        }
         // After the stop Claude Code answered, so the task is marked stopped before its shell ends.
         let parties = match wrapper {
             Some(parties) => parties
@@ -546,13 +535,43 @@ impl ClaudeRunControls {
                 .map_err(|error| DriverError::Internal(Box::new(error)))?,
             None => StoppedCommandParties::default(),
         };
-        if *cause == CommandStopCause::Person
-            && let Some((held, apart_process)) = told
-        {
-            self.tell_command_stopped(command.session_id, &held, apart_process.as_deref())
+        if *cause == CommandStopCause::Person {
+            self.tell_command_stopped(command.session_id, &held, &process)
                 .await;
         }
         Ok(parties)
+    }
+
+    // Resolve the process that owns this exact task, including a staged review.
+    fn command_target(
+        &self,
+        params: &RunningCommandStart,
+    ) -> Option<(Arc<dyn ClaudeProcessChannel>, ClaudeHeldCommand)> {
+        let task_id = params.command_id.as_str();
+        let matches_start = |held: &ClaudeHeldCommand| params.identifies(&held.start);
+        if let Some(apart) =
+            self.command_channels
+                .apart_command(params.session_id, task_id, matches_start)
+        {
+            return Some((apart.process, apart.command));
+        }
+        let live = self.start.slots.live_session(params.session_id)?;
+        let held = self
+            .start
+            .streams
+            .get(params.session_id)?
+            .held_command(task_id)
+            .filter(matches_start)?;
+        let (ClaudeTaskOwner::Lead(account) | ClaudeTaskOwner::Helper(account, _)) = &held.owner
+        else {
+            return None;
+        };
+        live.account
+            .admission()
+            .filter(|(_, current)| current.ptr_eq(account))?;
+        self.start
+            .is_live(&live)
+            .then(|| (Arc::clone(&live.channel), held))
     }
 
     /// Move a foreground command through the process running its tool call. A provider task
@@ -561,27 +580,7 @@ impl ClaudeRunControls {
         &self,
         params: &RunningCommandStart,
     ) -> Result<bool, DriverError> {
-        let task_id = params.command_id.as_str();
-        let matches_start =
-            |held: &ClaudeHeldCommand| RunningCommandStart::from(&held.start) == *params;
-        let target = || {
-            if let Some(apart) =
-                self.command_channels
-                    .apart_command(params.session_id, task_id, matches_start)
-            {
-                return Some((apart.process, apart.command));
-            }
-            let live = self.start.slots.live_session(params.session_id)?;
-            let held = self
-                .start
-                .streams
-                .get(params.session_id)?
-                .held_command(task_id)
-                .filter(matches_start)?;
-            self.start
-                .is_live(&live)
-                .then(|| (Arc::clone(&live.channel), held))
-        };
+        let target = || self.command_target(params);
         let Some((process, command)) = target() else {
             return Ok(false);
         };
@@ -643,24 +642,55 @@ impl ClaudeRunControls {
         &self,
         session_id: SessionId,
         command: &ClaudeHeldCommand,
-        apart: Option<&dyn ClaudeProcessChannel>,
+        process: &Arc<dyn ClaudeProcessChannel>,
     ) {
         let sentence = command.start.stopped_message();
-        if let Some(ClaudeRunRoute::Child(route)) = self.start.routes.route_of(command.start.run_id)
-        {
-            lock(&self.helper_steers).push(
-                &route,
-                command.start.run_id,
-                [HelperMessage::narration(sentence)],
-                SteerRank::NextStep,
-            );
-            return;
-        }
+        let recipient = match &command.owner {
+            ClaudeTaskOwner::Apart => None,
+            ClaudeTaskOwner::ApartHelper => return,
+            ClaudeTaskOwner::Helper(account, invocation) => {
+                // A retired helper never falls back to the lead or to a new
+                // invocation of the same helper.
+                let mut steers = lock(&self.helper_steers);
+                let run = command.start.run_id;
+                if account.upgrade().is_some()
+                    && let Some(ClaudeRunRoute::Child(route)) = self.start.routes.route_of(run)
+                    && invocation.ptr_eq(&Arc::downgrade(&route.backgrounded))
+                    && route.binding_id == command.start.binding_id
+                    && self
+                        .start
+                        .routes
+                        .controls_child(run, session_id, route.agent_id.as_str())
+                {
+                    steers.push(
+                        &route,
+                        run,
+                        [HelperMessage::narration(sentence)],
+                        SteerRank::NextStep,
+                    );
+                }
+                return;
+            }
+            ClaudeTaskOwner::Lead(account) => {
+                let Some(live) = self
+                    .start
+                    .slots
+                    .live_session(session_id)
+                    .filter(|live| Arc::ptr_eq(&live.channel, process))
+                else {
+                    return;
+                };
+                Some(crate::run::start::ClaudeNarrationTarget {
+                    owner: Arc::downgrade(&live),
+                    account: account.clone(),
+                })
+            }
+        };
         let text = OutboundText {
             text: sentence,
             origin: OutboundTextOrigin::SystemNarration,
         };
-        let told = if let Some(process) = apart {
+        let told = if recipient.is_none() {
             let frame = compose_claude_user_frame(&text, mint_uuid_v7().to_string(), Vec::new());
             match process.write_user_frame(frame).await {
                 ClaudeWriteAttempt::Written => Ok(()),
@@ -673,7 +703,12 @@ impl ClaudeRunControls {
             let written = self
                 .start
                 .retry_after_turn_change(session_id, || {
-                    self.write_to_lead_once(session_id, text.clone(), message_uuid.clone(), true)
+                    self.write_to_lead_once(
+                        session_id,
+                        text.clone(),
+                        message_uuid.clone(),
+                        recipient.clone(),
+                    )
                 })
                 .await;
             match written {

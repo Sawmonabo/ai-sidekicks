@@ -20,12 +20,14 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::callback_tools::tasks::BackgroundCalls;
 use sidekicks_provider::driver::mcp_server::status::McpBindingLifetime;
+use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::Notify;
 
 use crate::hooks::call_checks::CodexHookCallRun;
 use crate::hooks::pause::PauseState;
 use crate::permission_level::CodexApprovalPolicy;
+use crate::session::errors::CodexError;
 use crate::session::state::CodexSessionRecord;
 use crate::tools::CodexBuiltInAccess;
 
@@ -104,6 +106,7 @@ pub(crate) enum CodexGoalReplaceEnd {
 #[derive(Default)]
 pub(crate) struct CodexRunRoutes {
     routes: Mutex<Routes>,
+    helper_controls: KeyedLock<RunId>,
     /// The daemon's handles for tools on these runs.
     pub(crate) background_tasks: Arc<BackgroundCalls>,
     /// The paused calls and waiting steers that must end with the helper's route.
@@ -166,16 +169,21 @@ impl Routes {
 
     // The first turn can arrive while a control resolves attachments. Keep
     // the original admission and any turn already known to the caller.
-    fn controls_helper(&self, run_id: RunId, target: &CodexHelperRoute) -> bool {
+    fn controlled_helper(
+        &self,
+        run_id: RunId,
+        target: &CodexHelperRoute,
+    ) -> Option<&CodexHelperRoute> {
         let HelperLookup::Admitted(id, route) =
             self.helper_on(target.session_id, &target.thread_id)
         else {
-            return false;
+            return None;
         };
-        id == run_id
+        (id == run_id
             && route.binding_id == target.binding_id
             && route.admission == target.admission
-            && (target.turn_id.is_none() || route.turn_id == target.turn_id)
+            && (target.turn_id.is_none() || route.turn_id == target.turn_id))
+            .then_some(route)
     }
 
     // Check the whole conversation before looking at the turn. A second run or a
@@ -628,13 +636,42 @@ impl CodexRunRoutes {
 
     /// Revalidates a previously captured helper target after an asynchronous operation.
     pub(crate) fn controls_helper(&self, run_id: RunId, target: &CodexHelperRoute) -> bool {
-        self.lock().controls_helper(run_id, target)
+        self.lock().controlled_helper(run_id, target).is_some()
     }
 
-    /// Marks a helper's child run interrupted by the daemon and answers its previous route, in one step so
-    /// the helper's end cannot be read ahead of the mark; `None` for a run with no helper route.
-    pub(crate) fn begin_helper_interrupt(&self, run_id: RunId) -> Option<CodexHelperRoute> {
+    /// The first active turn can be listed before its start frame arrives. A
+    /// turn learned during the read must agree with the provider's answer.
+    pub(super) fn controls_helper_turn(
+        &self,
+        run_id: RunId,
+        target: &CodexHelperRoute,
+        listed: &str,
+    ) -> bool {
+        self.lock()
+            .controlled_helper(run_id, target)
+            .is_some_and(|route| route.turn_id.as_deref().is_none_or(|id| id == listed))
+    }
+
+    /// A concurrent stop may still roll back its mark. Refuse a competing control
+    /// immediately so a callback never waits for the operation that invoked it.
+    pub(super) fn control_helper(&self, run_id: RunId) -> Result<KeyHold<'_, RunId>, CodexError> {
+        self.helper_controls
+            .try_acquire(run_id)
+            .map_err(|_| CodexError::Transport {
+                detail: "The helper is already handling a control request.".to_owned(),
+                cause: None,
+            })
+    }
+
+    /// Check and mark the original helper in one step. Return the prior route,
+    /// including a first turn learned while the caller waited for its connection.
+    pub(crate) fn begin_helper_interrupt(
+        &self,
+        run_id: RunId,
+        target: &CodexHelperRoute,
+    ) -> Option<CodexHelperRoute> {
         let mut routes = self.lock();
+        routes.controlled_helper(run_id, target)?;
         let route = routes.helpers.get_mut(&run_id)?;
         let previous = route.clone();
         route.is_interrupted_by_daemon = true;
@@ -643,8 +680,11 @@ impl CodexRunRoutes {
 
     /// Clears the daemon's interrupt mark of a helper's child run whose interrupt failed, so its
     /// own end reads as its own; the route stays.
-    pub(crate) fn end_helper_interrupt(&self, run_id: RunId) {
-        if let Some(route) = self.lock().helpers.get_mut(&run_id) {
+    pub(crate) fn end_helper_interrupt(&self, run_id: RunId, target: &CodexHelperRoute) {
+        let mut routes = self.lock();
+        if routes.controlled_helper(run_id, target).is_some()
+            && let Some(route) = routes.helpers.get_mut(&run_id)
+        {
             route.is_interrupted_by_daemon = false;
         }
     }

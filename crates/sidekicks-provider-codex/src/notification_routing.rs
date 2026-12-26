@@ -299,7 +299,7 @@ impl CodexSessionRouting {
         self.accountant.release_thread(helper_thread_id);
         record.delivery.helper_models.remove(helper_thread_id);
         record.delivery.forget_resting_helper(helper_thread_id);
-        stopped_helpers.forget_helper(helper_thread_id);
+        stopped_helpers.forget_helper(record.session_id, helper_thread_id);
     }
 
     /// Admits a conversation the session moved off as the session's own while a command of it

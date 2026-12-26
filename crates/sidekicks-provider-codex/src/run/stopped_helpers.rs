@@ -5,7 +5,7 @@
 //! token limit or its setup lasts until a later message opens a new own run of the helper.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::run::id::RunId;
@@ -25,17 +25,18 @@ use crate::session::state::CodexSessionRecord;
 /// The helper conversations stopped alone, whose every later turn is interrupted at its start and
 /// whose every pre-tool call is denied.
 pub(crate) struct CodexStoppedHelpers {
-    // Each stopped helper by its own conversation's id, which no other conversation shares.
-    helpers: Mutex<HashMap<String, StoppedHelper>>,
+    // A provider conversation id only identifies a helper within its owning session.
+    helpers: Mutex<HashMap<(SessionId, String), StoppedHelper>>,
     // The driver's tasks, which each interrupt runs on.
     tasks: TaskTracker,
 }
 
-// A stopped helper's session and why it was stopped.
+// Why the helper stopped and which stop still owns its interrupt.
 struct StoppedHelper {
-    session_id: SessionId,
     run_id: RunId,
     reason: HelperStopReason,
+    // Only this entry owns the right to interrupt a turn discovered asynchronously.
+    authority: Arc<()>,
 }
 
 impl CodexStoppedHelpers {
@@ -49,28 +50,38 @@ impl CodexStoppedHelpers {
 
     /// Marks the helper conversation `helper_thread_id` of `session_id` stopped for `reason`; a
     /// later stop's reason replaces an earlier one, but never the person's stop of every agent.
+    /// Check ownership under the same lock as release. The returned token expires
+    /// as soon as this stop is released or replaced.
     pub(crate) fn stop(
         &self,
         session_id: SessionId,
         helper_thread_id: &str,
         run_id: RunId,
         reason: HelperStopReason,
-    ) {
+        owns_run: impl FnOnce() -> bool,
+    ) -> Option<Weak<()>> {
         let mut helpers = lock(&self.helpers);
-        if helpers
-            .get(helper_thread_id)
-            .is_some_and(|stopped| matches!(stopped.reason, HelperStopReason::StopAll))
-        {
-            return;
+        if !owns_run() {
+            return None;
         }
+        let target = (session_id, helper_thread_id.to_owned());
+        if let Some(existing) = helpers
+            .get(&target)
+            .filter(|stopped| matches!(stopped.reason, HelperStopReason::StopAll))
+        {
+            return Some(Arc::downgrade(&existing.authority));
+        }
+        let authority = Arc::new(());
+        let active = Arc::downgrade(&authority);
         helpers.insert(
-            helper_thread_id.to_owned(),
+            target,
             StoppedHelper {
-                session_id,
                 run_id,
                 reason,
+                authority,
             },
         );
+        Some(active)
     }
 
     /// Stops the helper conversation `helper_thread_id` of the session `record` holds for
@@ -82,18 +93,25 @@ impl CodexStoppedHelpers {
         record: &CodexSessionRecord,
         helper_thread_id: &str,
         run_id: RunId,
+        turn_id: Option<String>,
         reason: HelperStopReason,
     ) {
-        self.stop(record.session_id, helper_thread_id, run_id, reason);
+        // Setup refusal runs on the conversation's own delivery task.
+        let active = self
+            .stop(record.session_id, helper_thread_id, run_id, reason, || true)
+            .expect("the setup still owns this helper");
         let service = Arc::clone(&record.service);
         let session_id = record.session_id;
         let helper_thread_id = helper_thread_id.to_owned();
         self.tasks.spawn(async move {
             let stopped = match service.connection() {
                 Ok(connection) => {
-                    interrupt_codex_running_turn(&connection, &helper_thread_id, None)
-                        .await
-                        .map(drop)
+                    interrupt_codex_running_turn(&connection, &helper_thread_id, |newest| {
+                        active.strong_count() > 0
+                            && turn_id.as_deref().is_none_or(|id| id == newest)
+                    })
+                    .await
+                    .map(drop)
                 }
                 Err(error) => Err(error),
             };
@@ -117,16 +135,19 @@ impl CodexStoppedHelpers {
         helper_thread_id: &str,
         turn_id: &str,
     ) {
-        let is_stopped = lock(&self.helpers).contains_key(helper_thread_id);
-        if !is_stopped {
+        let active = lock(&self.helpers)
+            .get(&(record.session_id, helper_thread_id.to_owned()))
+            .map(|stopped| Arc::downgrade(&stopped.authority));
+        let Some(active) = active else {
             return;
-        }
+        };
         let service = Arc::clone(&record.service);
         let session_id = record.session_id;
         let helper_thread_id = helper_thread_id.to_owned();
         let turn_id = turn_id.to_owned();
         self.tasks.spawn(async move {
             let interrupted = match service.connection() {
+                Ok(_) if active.strong_count() == 0 => return,
                 Ok(connection) => interrupt_codex_turn(&connection, &helper_thread_id, &turn_id)
                     .await
                     .map(drop),
@@ -147,38 +168,47 @@ impl CodexStoppedHelpers {
     /// Clears the stop the last own run of the helper conversation `helper_thread_id` took, at its
     /// token limit or refused at its setup, as its next own run starts, so that run's turns go
     /// through; the person's stop of every agent stays.
-    pub(crate) fn release(&self, helper_thread_id: &str) {
+    pub(crate) fn release(&self, session_id: SessionId, helper_thread_id: &str) {
         let mut helpers = lock(&self.helpers);
+        let target = (session_id, helper_thread_id.to_owned());
         if helpers
-            .get(helper_thread_id)
+            .get(&target)
             .is_some_and(|stopped| !matches!(stopped.reason, HelperStopReason::StopAll))
         {
-            helpers.remove(helper_thread_id);
+            helpers.remove(&target);
         }
     }
 
     /// Whether the helper conversation `helper_thread_id` was stopped with every agent, a stop no
     /// later run clears.
-    pub(crate) fn is_stopped_with_every_agent(&self, helper_thread_id: &str) -> bool {
+    pub(crate) fn is_stopped_with_every_agent(
+        &self,
+        session_id: SessionId,
+        helper_thread_id: &str,
+    ) -> bool {
         lock(&self.helpers)
-            .get(helper_thread_id)
+            .get(&(session_id, helper_thread_id.to_owned()))
             .is_some_and(|stopped| matches!(stopped.reason, HelperStopReason::StopAll))
     }
 
     /// Lets go of the stop of a helper conversation Codex no longer holds.
-    pub(crate) fn forget_helper(&self, helper_thread_id: &str) {
-        lock(&self.helpers).remove(helper_thread_id);
+    pub(crate) fn forget_helper(&self, session_id: SessionId, helper_thread_id: &str) {
+        lock(&self.helpers).remove(&(session_id, helper_thread_id.to_owned()));
     }
 
     /// Lets go of a closed session's stopped helpers.
     pub(crate) fn forget_session(&self, session_id: SessionId) {
-        lock(&self.helpers).retain(|_, stopped| stopped.session_id != session_id);
+        lock(&self.helpers).retain(|(owner, _), _| *owner != session_id);
     }
 
     /// Whether the helper conversation `helper_thread_id` was stopped at its token limit.
-    pub(crate) fn is_stopped_at_token_limit(&self, helper_thread_id: &str) -> bool {
+    pub(crate) fn is_stopped_at_token_limit(
+        &self,
+        session_id: SessionId,
+        helper_thread_id: &str,
+    ) -> bool {
         lock(&self.helpers)
-            .get(helper_thread_id)
+            .get(&(session_id, helper_thread_id.to_owned()))
             .is_some_and(|stopped| matches!(stopped.reason, HelperStopReason::TokenLimit))
     }
 }
@@ -194,16 +224,31 @@ impl CodexDriver {
         params: HelperStopParams,
     ) -> Result<(), DriverError> {
         let parts = self.run_parts(params.run_id)?;
-        parts.stopped_helpers.stop(
+        let Some(route) = parts.run_routes.helper_route(params.run_id) else {
+            return Ok(());
+        };
+        if route.session_id != params.session_id || route.thread_id != params.subagent_id.as_str() {
+            return Ok(());
+        }
+        let Some(active) = parts.stopped_helpers.stop(
             params.session_id,
             params.subagent_id.as_str(),
             params.run_id,
             HelperStopReason::TokenLimit,
-        );
+            || parts.run_routes.controls_helper(params.run_id, &route),
+        ) else {
+            return Ok(());
+        };
         let Some(connection) = parts.run_control.live_connection(params.session_id).await? else {
             return Ok(());
         };
-        interrupt_codex_running_turn(&connection, params.subagent_id.as_str(), None).await?;
+        interrupt_codex_running_turn(&connection, &route.thread_id, |newest| {
+            active.strong_count() > 0
+                && parts
+                    .run_routes
+                    .controls_helper_turn(params.run_id, &route, newest)
+        })
+        .await?;
         Ok(())
     }
 }
@@ -215,11 +260,8 @@ impl CodexHookAnswerer for CodexStoppedHelpers {
         refused_run: Option<RunId>,
     ) -> Option<String> {
         lock(&self.helpers)
-            .get(&input.thread_id)
-            .filter(|stopped| {
-                stopped.session_id == input.owner.session_id
-                    && refused_run.is_none_or(|id| stopped.run_id == id)
-            })
+            .get(&(input.owner.session_id, input.thread_id.clone()))
+            .filter(|stopped| refused_run.is_none_or(|id| stopped.run_id == id))
             .map(|stopped| stopped.reason.sentence())
     }
 
@@ -280,7 +322,9 @@ mod tests {
         let stopped = Arc::new(CodexStoppedHelpers::new(TaskTracker::new()));
         let session_id = new_session_id();
         let sentence = reason.sentence();
-        stopped.stop(session_id, HELPER_THREAD, new_run_id(), reason);
+        stopped
+            .stop(session_id, HELPER_THREAD, new_run_id(), reason, || true)
+            .expect("live helper");
 
         let denied = Some(CodexHookAnswer::Deny {
             reason: sentence.clone(),
@@ -348,18 +392,23 @@ mod tests {
         let session_id = new_session_id();
         let sentence = reason.sentence();
         let run_id = new_run_id();
-        stopped.stop(session_id, HELPER_THREAD, run_id, reason);
+        stopped
+            .stop(session_id, HELPER_THREAD, run_id, reason, || true)
+            .expect("live helper");
         if !is_released {
             // A token-limit stop after the person's stop of every agent leaves it in place.
-            stopped.stop(
-                session_id,
-                HELPER_THREAD,
-                run_id,
-                HelperStopReason::TokenLimit,
-            );
+            stopped
+                .stop(
+                    session_id,
+                    HELPER_THREAD,
+                    run_id,
+                    HelperStopReason::TokenLimit,
+                    || true,
+                )
+                .expect("live helper");
         }
 
-        stopped.release(HELPER_THREAD);
+        stopped.release(session_id, HELPER_THREAD);
 
         let expected = if is_released {
             CodexHookAnswer::Pass
@@ -377,7 +426,7 @@ mod tests {
             Some(expected)
         );
         assert_eq!(
-            stopped.is_stopped_with_every_agent(HELPER_THREAD),
+            stopped.is_stopped_with_every_agent(session_id, HELPER_THREAD),
             !is_released
         );
     }

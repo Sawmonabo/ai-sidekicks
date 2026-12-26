@@ -22,15 +22,15 @@ pub(crate) enum CodexTurnInterrupt {
 }
 
 /// How a conversation's newest turn stood when its running turn's interrupt was asked for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CodexRunningTurnInterrupt {
-    /// No message has reached the conversation yet, so nothing was sent.
+    /// No turn owned by this interrupt was found, so nothing was sent.
     NoTurn,
-    /// Nothing was sent: the newest turn was not running, or was the turn left alone. Holds the
+    /// Nothing was sent because the newest turn was not running. Holds the
     /// status it was listed with, `None` for a status Codex added.
     Untouched(Option<CodexTurnStatus>),
     /// The newest turn was running, and Codex answered its interrupt so.
-    Running(CodexTurnInterrupt),
+    Running(CodexTurnInterrupt, String),
 }
 
 /// Asks Codex to stop the turn `turn_id` of the conversation `thread_id`, answering whether it
@@ -41,6 +41,13 @@ pub(crate) async fn interrupt_codex_turn(
     thread_id: &str,
     turn_id: &str,
 ) -> Result<CodexTurnInterrupt, CodexError> {
+    // An empty id requests an untargeted startup interrupt in Codex.
+    if turn_id.trim().is_empty() {
+        return Err(CodexError::Transport {
+            detail: "The turn to interrupt has no id.".to_owned(),
+            cause: None,
+        });
+    }
     let interrupted = connection
         .request(
             TURN_INTERRUPT_METHOD,
@@ -61,22 +68,25 @@ pub(crate) async fn interrupt_codex_turn(
     }
 }
 
-/// Interrupts the running turn of the conversation `thread_id`, read as its newest turn, unless
-/// that turn is `leave`, and answers how the turn stood and how Codex took the interrupt. Fails as
-/// the read or the interrupt fails.
+/// Interrupts the newest turn of `thread_id` only while it still belongs to this
+/// request. Checks ownership after the read and immediately before the interrupt.
+/// Fails as the read or the interrupt fails.
 pub(crate) async fn interrupt_codex_running_turn(
     connection: &CodexAppServerConnection,
     thread_id: &str,
-    leave: Option<&str>,
+    owns_turn: impl FnOnce(&str) -> bool,
 ) -> Result<CodexRunningTurnInterrupt, CodexError> {
     let Some(newest) = read_codex_newest_turn(connection, thread_id).await? else {
         return Ok(CodexRunningTurnInterrupt::NoTurn);
     };
     let status = read_codex_listed_turn(&newest.turn).status;
-    if status != Some(CodexTurnStatus::InProgress) || leave == Some(newest.id.as_str()) {
+    if !owns_turn(&newest.id) {
+        return Ok(CodexRunningTurnInterrupt::NoTurn);
+    }
+    if status != Some(CodexTurnStatus::InProgress) {
         return Ok(CodexRunningTurnInterrupt::Untouched(status));
     }
     interrupt_codex_turn(connection, thread_id, &newest.id)
         .await
-        .map(CodexRunningTurnInterrupt::Running)
+        .map(|answer| CodexRunningTurnInterrupt::Running(answer, newest.id))
 }

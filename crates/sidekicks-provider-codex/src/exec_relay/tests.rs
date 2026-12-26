@@ -185,7 +185,12 @@ fn relay_reporting_to(
         },
         tasks: TaskTracker::new(),
     });
-    CodexExecRelay::new(dependencies, thread_sessions, Arc::new(|| {}))
+    CodexExecRelay::new(
+        std::sync::Weak::new(),
+        dependencies,
+        thread_sessions,
+        Arc::new(|| {}),
+    )
 }
 
 // The dispatch side of an admitted conversation, without a real-time socket.

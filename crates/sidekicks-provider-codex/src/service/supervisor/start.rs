@@ -309,6 +309,7 @@ pub(crate) fn compose_exec_relay(service: &Arc<CodexService>) -> Arc<CodexExecRe
     let threads = Arc::downgrade(service);
     let restarts = Arc::downgrade(service);
     CodexExecRelay::new(
+        Arc::downgrade(service),
         Arc::clone(&service.dependencies().exec_relay),
         Arc::new(move |thread_id: &str, turn_id: Option<&str>| {
             let service = threads.upgrade()?;

@@ -21,10 +21,10 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_platforms::COMMAND_TERMINAL_END_OF_INPUT;
 use sidekicks_provider::command::channel::stop::{COMMAND_STOP_WAIT, StoppedCommandParties};
-use sidekicks_provider::command::running_set::takes_no_input;
+use sidekicks_provider::command::running_set::{not_stopped, takes_no_input};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::port::running_command_publisher::{
-    RunningCommandParams, StopCommandParams, WriteCommandInputParams,
+    RunningCommandStart, StopCommandParams, WriteCommandInputParams,
 };
 use sidekicks_std::mutex_lock::lock;
 
@@ -33,7 +33,6 @@ use crate::exec_relay::methods::PROCESS_WRITE_METHOD;
 use crate::exec_relay::terminate_hold::WrapperStop;
 use crate::exec_relay::{CodexExecRelay, RelayedCommand};
 use crate::lifecycle::CodexDriver;
-use crate::service::supervisor::CodexService;
 use crate::session::background_terminals::terminate_codex_running_command;
 use crate::session::errors::CodexError;
 use crate::session::lifecycle_call::CodexLifecycleCall;
@@ -61,26 +60,18 @@ struct WriteAnswer {
     status: WriteStatus,
 }
 
-// A command's background terminal as Codex reported it on the command's item.
-struct CommandTerminal {
-    thread_id: String,
-    process_id: String,
-}
-
-impl CommandTerminal {
-    // The terminal `reading` names; `None` where the item named no process.
-    fn of(reading: CodexRunningCommandReading) -> Option<Self> {
-        Some(Self {
-            process_id: reading.terminal_process_id?,
-            thread_id: reading.thread_id,
-        })
-    }
-
-    // Asks `service`, the one the command runs on, to terminate the terminal, answering Codex's
-    // `terminated`. Fails as the service has no connection or its request fails.
-    async fn terminate(&self, service: &CodexService) -> Result<bool, CodexError> {
-        let connection = service.connection()?;
-        terminate_codex_running_command(&connection, &self.thread_id, &self.process_id).await
+impl CodexRunningCommandReading {
+    // Use the connection the owning queue returned, even if the service changes
+    // while the wrapper is stopping.
+    async fn terminate(self, command: &CommandId) -> Result<bool, CodexError> {
+        let connection = self.connection?;
+        terminate_codex_running_command(
+            &connection,
+            &self.thread_id,
+            command.as_str(),
+            self.terminal_process_id.as_deref(),
+        )
+        .await
     }
 }
 
@@ -102,21 +93,30 @@ impl CodexDriver {
         &self,
         params: StopCommandParams,
     ) -> Result<StoppedCommandParties, DriverError> {
-        let params = params.command;
-        let Some((service, relay, command)) =
-            self.find_relayed(&params, CodexExecRelay::relayed_command)
+        let mut params = params.command;
+        // Approval can fill the original executor after the provisional row
+        // was captured. An already paired command can still use its wrapper
+        // when the conversation no longer answers.
+        let reading = self.read_running_command(&params).await;
+        if params.process_id.is_none()
+            && let Ok(Some(held)) = &reading
+        {
+            params.process_id.clone_from(&held.executor_process_id);
+        }
+        let Some((relay, command)) = self.find_relayed(&params, CodexExecRelay::relayed_command)
         else {
             match self.find_relayed(&params, CodexExecRelay::exited_command) {
                 // Its process ended on its own while its item is still open: the stop is done
                 // whatever Codex's terminate answers for the terminal it let go, and with none
                 // where the terminal cannot be named.
-                Some((service, _relay, _command)) => {
-                    let reading = self.read_running_command(&params).await?;
-                    if let Some(terminal) = reading.and_then(CommandTerminal::of) {
-                        terminal.terminate(&service).await?;
+                Some((_relay, _command)) => {
+                    if let Some(terminal) = reading? {
+                        terminal.terminate(&params.command_id).await?;
                     }
                 }
-                None => self.stop_background_terminal(&params).await?,
+                None => {
+                    self.stop_background_terminal(&params, reading?).await?;
+                }
             }
             return Ok(StoppedCommandParties::default());
         };
@@ -128,12 +128,10 @@ impl CodexDriver {
             return Ok(StoppedCommandParties::default());
         }
         let executor = relay.executor();
-        // Taken first, so a process that ends during the read below is still seen.
+        // Keep observing this process even if its item ends during the stop.
         let exited = executor
             .as_ref()
             .and_then(|executor| executor.watch_started_exit(&command.executor_process_id));
-        // Read before the wrapper ends the command, since the item's end then drops its record.
-        let reading = self.read_running_command(&params).await;
         let (stop, parties) = match executor {
             Some(executor) => {
                 relay
@@ -155,8 +153,8 @@ impl CodexDriver {
             // failure there leaves the stop done, with the parties it reached.
             WrapperStop::Ended => {
                 let recorded = match reading {
-                    Ok(reading) => match reading.and_then(CommandTerminal::of) {
-                        Some(terminal) => terminal.terminate(&service).await.map(drop),
+                    Ok(reading) => match reading {
+                        Some(terminal) => terminal.terminate(&params.command_id).await.map(drop),
                         None => Ok(()),
                     },
                     Err(error) => Err(error),
@@ -173,16 +171,10 @@ impl CodexDriver {
             }
             // With no open row the item ended during the stop, so only the end checks below tell
             // whether its process still runs.
-            WrapperStop::UseExecutor => match reading? {
-                Some(reading) => {
-                    let terminal = CommandTerminal::of(reading);
-                    Some(terminal.ok_or_else(|| not_stopped(&params.command_id))?)
-                }
-                None => None,
-            },
+            WrapperStop::UseExecutor => reading?,
         };
         let is_terminated = match terminal {
-            Some(terminal) => terminal.terminate(&service).await?,
+            Some(terminal) => terminal.terminate(&params.command_id).await?,
             None => false,
         };
         if is_terminated {
@@ -217,7 +209,7 @@ impl CodexDriver {
         let command_id = &params.command.command_id;
         let found = self
             .find_relayed(&params.command, CodexExecRelay::relayed_command)
-            .and_then(|(_service, relay, command)| Some((relay.executor()?, command)));
+            .and_then(|(relay, command)| Some((relay.executor()?, command)));
         let Some((executor, command)) = found else {
             return Err(takes_no_input(command_id).into());
         };
@@ -236,22 +228,25 @@ impl CodexDriver {
     // terminal, reading where it runs from the session's open row.
     async fn stop_background_terminal(
         &self,
-        params: &RunningCommandParams,
+        params: &RunningCommandStart,
+        reading: Option<CodexRunningCommandReading>,
     ) -> Result<(), DriverError> {
-        let Some(reading) = self.read_running_command(params).await? else {
+        if let Some(reading) = reading
+            && reading.terminate(&params.command_id).await?
+        {
             return Ok(());
-        };
-        let Some(process_id) = reading.terminal_process_id else {
-            return Err(not_stopped(&params.command_id).into());
-        };
-        let connection = reading.connection?;
-        let is_terminated =
-            terminate_codex_running_command(&connection, &reading.thread_id, &process_id).await?;
-        if is_terminated {
-            Ok(())
-        } else {
-            Err(not_stopped(&params.command_id).into())
         }
+        // The command can also end during the read. A missing reading alone
+        // does not prove that a command on another queue has stopped.
+        if self
+            .ports
+            .command_output
+            .port()
+            .is_some_and(|sets| !sets.has_running_command(params))
+        {
+            return Ok(());
+        }
+        Err(not_stopped(&params.command_id).into())
     }
 
     // The session's record of the command item `params` names, with the terminal id Codex
@@ -259,31 +254,30 @@ impl CodexDriver {
     // session's live record is missing or its task does not answer.
     async fn read_running_command(
         &self,
-        params: &RunningCommandParams,
+        params: &RunningCommandStart,
     ) -> Result<Option<CodexRunningCommandReading>, CodexError> {
         let inbound = match self.agents.for_binding(&params.binding_id) {
             Some(parts) => parts.slots.require_live(params.session_id)?,
             None => self.sessions.slots.require_live(params.session_id)?,
         };
-        let item_id = params.command_id.as_str().to_owned();
         call_codex_lifecycle(&inbound, |reply| CodexLifecycleCall::ReadRunningCommand {
-            item_id,
+            start: params.clone(),
             reply,
         })
         .await
     }
 
-    // The service, relay and record of the command `params` names that `read` answers from a
+    // The relay and record of the command `params` names that `read` answers from a
     // relay, among every service's relay.
     fn find_relayed(
         &self,
-        params: &RunningCommandParams,
+        params: &RunningCommandStart,
         read: impl Fn(&CodexExecRelay, SessionId, &CommandId) -> Option<RelayedCommand>,
-    ) -> Option<(Arc<CodexService>, Arc<CodexExecRelay>, RelayedCommand)> {
+    ) -> Option<(Arc<CodexExecRelay>, RelayedCommand)> {
         self.registry.services().into_iter().find_map(|service| {
             let relay = service.exec_relay()?;
             let command = read(&relay, params.session_id, &params.command_id)?;
-            Some((service, relay, command))
+            command.owns_start(params).then_some((relay, command))
         })
     }
 }
@@ -335,13 +329,4 @@ pub(super) async fn write_input(
     )
     .with_detail(json!({ "commandId": command_id }))
     .into())
-}
-
-// The refusal of a stop whose command still runs.
-fn not_stopped(command_id: &CommandId) -> DomainError {
-    DomainError::new(
-        "The command is still running.",
-        RefusalCode::AgentCommandNotStopped,
-    )
-    .with_detail(json!({ "commandId": command_id }))
 }
