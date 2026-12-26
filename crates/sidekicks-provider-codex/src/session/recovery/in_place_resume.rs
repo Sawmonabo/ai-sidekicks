@@ -298,6 +298,8 @@ pub(crate) async fn resume_codex_session_in_place(
             task.routing.resumed_delivery_hold.open_for(task.record);
         }
     }
+    // A scheduled steer now holds the original admission through its own write.
+    task.record.thread_settings.hook_admission = None;
     match (released, resumed.connection.as_deref()) {
         // A move whose new service was lost keeps the record on the service it was on, so the
         // helpers it let go are reopened there; any other failure lets the record go.

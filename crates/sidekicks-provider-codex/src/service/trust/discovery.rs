@@ -394,7 +394,7 @@ async fn list_privately(
         {
             return Err(refusal("Codex changed versions while checking hooks."));
         }
-        list_hooks(&connection, CodexHookListTarget::ServiceFolder)
+        list_hooks(&connection, CodexHookListTarget::ServiceFolder, &[])
             .await
             .map_err(list_failure)
     };

@@ -534,6 +534,10 @@ impl CodexSessionEstablishment {
         let _payer = record
             .service
             .hold_payer(&record.provider_account_id, connection)?;
+        record
+            .thread_settings
+            .hook_admission()?
+            .verify(&record.service)?;
         // Recovery can list an existing turn even if it could not restore the
         // run's grant. Starting another turn requires that grant.
         let delivery = RunDelivery::for_existing(

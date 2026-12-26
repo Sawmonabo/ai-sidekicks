@@ -156,7 +156,8 @@ pub(crate) async fn prepare(
             .unwrap_or_default(),
         native_kinds: BTreeSet::from(["command".to_owned(), "mcp_tool".to_owned()]),
     };
-    hooks.load_native_rows(service).await?;
+    let guards = settings.hook_admission()?.guards();
+    hooks.load_native_rows(service, &guards).await?;
     hooks.load_helper_rows(service).await?;
     let hooks = Arc::new(hooks);
     if let Some(servers) = servers {
@@ -238,7 +239,11 @@ impl CodexAgentHooks {
         *lock(&self.lead_thread) = Some(thread_id.to_owned());
     }
 
-    async fn load_native_rows(&mut self, service: &CodexService) -> Result<(), CodexError> {
+    async fn load_native_rows(
+        &mut self,
+        service: &CodexService,
+        guards: &[&CancellationToken],
+    ) -> Result<(), CodexError> {
         let Some(lead) = &self.lead else {
             return Ok(());
         };
@@ -251,7 +256,8 @@ impl CodexAgentHooks {
         if needs_listing {
             let connection = service.connection()?;
             let folder = self.working_folder.to_string_lossy();
-            let listing = list_hooks(&connection, CodexHookListTarget::Folder(&folder)).await?;
+            let listing =
+                list_hooks(&connection, CodexHookListTarget::Folder(&folder), guards).await?;
             for handler in listing
                 .data
                 .iter()

@@ -446,8 +446,7 @@ async fn send_codex_steer(
                 TURN_STEER_METHOD,
                 &params,
                 pending.remaining(),
-                &held.cancel.clone().unwrap_or_default(),
-                send.run_id,
+                &held.guards(None),
                 held.dispatch.as_ref(),
             )
             .await;

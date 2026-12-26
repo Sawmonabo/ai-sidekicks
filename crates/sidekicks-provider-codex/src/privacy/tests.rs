@@ -32,6 +32,7 @@ async fn a_launch_preserves_opt_outs_without_forcing_opt_ins(
         &personal_home.path().join("data"),
         personal_home.path(),
         false,
+        false,
         None,
     )
     .await

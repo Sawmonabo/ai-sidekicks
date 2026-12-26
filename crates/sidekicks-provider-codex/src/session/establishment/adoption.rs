@@ -453,12 +453,12 @@ impl CodexSessionEstablishment {
                 Ok(mut reply) if is_loaded => {
                     let verified = reply
                         .hooks
-                        .confirm(connection, &record.thread_id, &reply.reply)
+                        .check_loaded(connection, &record.thread_id, &reply.reply)
                         .await;
                     if is_moved {
                         // The old address cannot be used, even if its declarations still match.
                         // Keep observing active work and require a checked fork before reuse.
-                        if verified.is_err() {
+                        if !matches!(verified, Ok(true)) {
                             tracing::warn!("Codex did not confirm the moved conversation's hooks");
                         }
                         reply.hooks.has_daemon = false;
@@ -469,7 +469,8 @@ impl CodexSessionEstablishment {
                         let proven = prior
                             .zip(record.daemon_tool_servers.as_ref())
                             .is_some_and(|(table, servers)| table.matches(servers));
-                        record.needs_hook_fork = !proven || reply.fallback.is_some();
+                        record.needs_hook_fork =
+                            !proven || reply.fallback.is_some() || matches!(verified, Ok(false));
                         record.is_config_fork_owed = record.needs_hook_fork;
                         return Ok(reply);
                     };
@@ -579,7 +580,7 @@ pub(crate) async fn request_bare_thread_resume(
 ) -> Result<Box<RawValue>, CodexError> {
     let mut bare = compose_codex_bare_thread_resume_params(thread_id.to_owned());
     bare.initial_turns_page = Some(compose_codex_newest_turn_page(items_view));
-    request_thread_resume(connection, thread_id, &bare).await
+    request_thread_resume(connection, thread_id, &bare, &[]).await
 }
 
 /// What Codex holds of each run's turns after a resume, `turns_by_run` naming each run's turns by

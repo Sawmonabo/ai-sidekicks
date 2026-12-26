@@ -31,6 +31,7 @@ use crate::run::start::{CODEX_TURN_START_TIMEOUT, CodexRunStart};
 use crate::run::steer::send_registered_codex_steer;
 use crate::run::turn_end_waiters::CodexTurnEndDeadline;
 use crate::service::home::CodexConversationHome;
+use crate::service::hook_listing::HookAdmission;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::running_turns::CodexTurnLease;
 use crate::session::calls::call_codex_session;
@@ -84,7 +85,8 @@ pub(crate) struct CodexAnswerTarget {
     account: ProviderAccountId,
     thread: String,
     binding: CodexRunBinding,
-    pub(crate) cancel: Option<CancellationToken>,
+    hook_admission: Arc<HookAdmission>,
+    cancel: Option<CancellationToken>,
     pub(crate) dispatch: Option<ContinueDispatch>,
     /// The exact attempt whose provider receipt the turn and its caller share.
     pub(crate) answer: Arc<HeldAnswer>,
@@ -193,6 +195,7 @@ impl CodexAnswerTarget {
             inbound: record.inbound.clone(),
             connection: live,
             registration,
+            hook_admission: Arc::clone(record.thread_settings.hook_admission.as_ref()?),
             account: record.provider_account_id.clone(),
             thread: record.thread_id.clone(),
             binding,
@@ -205,6 +208,22 @@ impl CodexAnswerTarget {
             cancel,
         };
         target.matches(record).then(|| Arc::new(target))
+    }
+
+    /// Keep the checked login through queueing, even after the resume returns.
+    pub(crate) fn guards<'a>(
+        &'a self,
+        turn_stop: Option<&'a CancellationToken>,
+    ) -> Vec<&'a CancellationToken> {
+        let mut guards = self.hook_admission.guards();
+        // A fallback uses the hand's cancellation token as its run stop when present.
+        guards.extend(self.cancel.as_ref());
+        if let Some(stop) = turn_stop
+            && self.cancel.as_ref() != Some(stop)
+        {
+            guards.push(stop);
+        }
+        guards
     }
 
     fn still_registered(&self) -> bool {
@@ -245,6 +264,7 @@ impl CodexAnswerTarget {
                     .as_ref()
                     .map(|servers| Arc::as_ptr(&servers.external))
             && self.still_registered()
+            && self.hook_admission.verify(&self.service).is_ok()
             && self
                 .service
                 .serves_account_on(&self.account, &self.connection)

@@ -37,7 +37,7 @@ use crate::service::process::LaunchFolders;
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
-use crate::transport::connection::{CodexRequests, unreadable_reply};
+use crate::transport::connection::{CodexAppServerConnection, CodexRequests, unreadable_reply};
 
 pub(crate) mod files;
 mod policy;
@@ -102,8 +102,9 @@ fn hook_settings(config: &Value) -> Map<String, Value> {
 }
 
 fn shared_hook(name: &str) -> bool {
-    name.split_once(':')
-        .is_some_and(|(id, _)| id.contains('@') && !account_setting(id))
+    name.split_once(':').is_some_and(|(id, _)| {
+        id.contains('@') && !id.contains(['/', '\\']) && !account_setting(id)
+    })
 }
 
 async fn config(home: &Path) -> Result<Value, CodexError> {
@@ -348,34 +349,14 @@ pub(crate) async fn prepare(
     settings: &LaunchSettings,
 ) -> Result<(), CodexError> {
     let owner = Arc::clone(service);
-    publish(service, settings, Publication::Launch, move || {
+    publish(service, settings, Publication::Launch, None, move || {
         !owner.personal_home_changed()
     })
     .await
+    .map(drop)
 }
 
-/// The settings lease covers all files as well as the later live config edit.
-pub(crate) async fn refresh_files(
-    service: &CodexService,
-    settings: &LaunchSettings,
-    login: &CancellationToken,
-    disconnected: CancellationToken,
-) -> Result<(), CodexError> {
-    let selected = service.launch_personal_home();
-    let homes = service.dependencies().personal_home.clone();
-    let active = login.clone();
-    let connected = disconnected.clone();
-    let admitted =
-        move || !active.is_cancelled() && !connected.is_cancelled() && homes.current() == selected;
-    tokio::select! {
-        biased;
-        () = login.cancelled() => Err(invalid_plugin_input()),
-        () = disconnected.cancelled() => Err(invalid_plugin_input()),
-        result = publish(service, settings, Publication::Files, admitted) => result,
-    }
-}
-
-/// Refresh only the instruction and rule files for a retained service. Its
+/// Refresh only the personal files for a retained service. Its
 /// config has already been checked, and remains under that service's control.
 pub(crate) async fn rejoin(
     service: &CodexService,
@@ -383,61 +364,77 @@ pub(crate) async fn rejoin(
 ) -> Result<(), CodexError> {
     let selected = service.launch_personal_home();
     let homes = service.dependencies().personal_home.clone();
-    publish(service, settings, Publication::Files, move || {
+    publish(service, settings, Publication::Files, None, move || {
         homes.current() == selected
     })
     .await
+    .map(drop)
+}
+
+// Only the versioned user-layer write needs to finish beside the file
+// publication. Plugin reconciliation can call back into the service later.
+struct LiveEdit<'a> {
+    requests: CodexRequests<'a>,
+    with_plugins: bool,
+    reconcile: bool,
 }
 
 async fn publish(
     service: &CodexService,
     settings: &LaunchSettings,
     scope: Publication,
+    edit: Option<LiveEdit<'_>>,
     admitted: impl Fn() -> bool + Send + 'static,
-) -> Result<(), CodexError> {
+) -> Result<bool, CodexError> {
     let personal_home = service.launch_personal_home();
     if !managed(service, &personal_home) {
-        return Ok(());
+        return Ok(false);
     }
     let files = service.personal_files().ok_or_else(invalid_plugin_input)?;
+    let mut generation = files.begin().await?;
+    service.check_personal_home()?;
     let check = service.launch_check().ok_or_else(invalid_plugin_input)?;
     if check.is_withdrawn() || service.selected_home_path(&check.folders).is_none() {
         return Err(invalid_plugin_input());
     }
-    let mut generation = files.begin().await?;
-    service.check_personal_home()?;
-    if let Some(guest) = &service.dependencies().guest {
+    let hooks = if let Some(guest) = &service.dependencies().guest {
         service.verify_plugin_home().await?;
-        LaunchSettings::in_guest(service, &personal_home, guest, Some((settings, scope))).await?;
-        *generation = true;
-        return Ok(());
-    }
-    let home = &service.home().codex_home;
-    let selected = check.folders.clone();
-    let parent = read_within_ceiling(home, move |folder| open_selected(folder, &selected))
-        .await
-        .map_err(|error| CodexError::Transport {
-            detail: "Couldn't open this account's Codex folder.".to_owned(),
-            cause: Some(Box::new(error)),
-        })?;
-    prepare_on_disk(
-        home,
-        parent,
-        (settings, scope),
-        &service.dependencies().data_folder,
-        &personal_home,
-        service.dependencies().personal_home.native_home(),
-        move |_, _| {
-            check.folders.verify_entry()?;
-            if check.is_withdrawn() || !admitted() {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            Ok(())
-        },
-    )
-    .await?;
-    *generation = true;
-    Ok(())
+        LaunchSettings::in_guest(service, &personal_home, guest, Some((settings, scope))).await?
+    } else {
+        let home = &service.home().codex_home;
+        let selected = check.folders.clone();
+        let parent = read_within_ceiling(home, move |folder| open_selected(folder, &selected))
+            .await
+            .map_err(|error| CodexError::Transport {
+                detail: "Couldn't open this account's Codex folder.".to_owned(),
+                cause: Some(Box::new(error)),
+            })?;
+        prepare_on_disk(
+            home,
+            parent,
+            (settings, scope),
+            &service.dependencies().data_folder,
+            &personal_home,
+            service.dependencies().personal_home.native_home(),
+            move |_, _| {
+                check.folders.verify_entry()?;
+                if check.is_withdrawn() || !admitted() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            },
+        )
+        .await?
+    };
+    let synchronized = matches!(scope, Publication::Launch) || edit.is_some();
+    let changed = if let Some(edit) = edit {
+        update(service, edit, settings).await?
+    } else {
+        false
+    };
+    service.check_personal_home()?;
+    generation.accept(settings, hooks, synchronized);
+    Ok(changed)
 }
 
 /// Update the selected entries, preserving private marketplace and hook state.
@@ -450,15 +447,15 @@ pub(crate) async fn prepare_on_disk(
     personal_home: &Path,
     user_home: Option<&Path>,
     verify: impl Fn(&HeldFolder, &Path) -> io::Result<()> + Send + 'static,
-) -> Result<(), CodexError> {
-    let (parent, verify) = files::transfer(data, personal_home, home, parent, verify)
+) -> Result<files::HookFiles, CodexError> {
+    let (parent, verify, hooks) = files::transfer(data, personal_home, home, parent, verify)
         .await
         .map_err(|error| CodexError::Driver(crate::lifecycle::internal(error)))?;
     let (input, scope) = input;
     if matches!(scope, Publication::Files)
         || (!input.preferences.is_selected() && input.plugins.is_none())
     {
-        return Ok(());
+        return Ok(hooks);
     }
     let path = home.join(CODEX_CONFIG_FILE_NAME);
     let (parent, file) = read_account_config(&path, parent)
@@ -483,7 +480,7 @@ pub(crate) async fn prepare_on_disk(
     let before = serde_json::to_value(selected).map_err(|_| invalid())?;
     let (edits, _) = changes(&before, input, !input.restrictions.no_plugins);
     if edits.is_empty() {
-        return Ok(());
+        return Ok(hooks);
     }
     let text = match &original {
         Some(file) => std::str::from_utf8(&file.bytes).map_err(|_| invalid())?,
@@ -561,17 +558,32 @@ pub(crate) async fn prepare_on_disk(
     .map_err(|error| CodexError::Transport {
         detail: "Couldn't save this account's Codex settings.".to_owned(),
         cause: Some(Box::new(error)),
-    })
+    })?;
+    Ok(hooks)
 }
 
 // Read the account layer and version from this very service, including in a
 // distribution. No host filesystem access is needed to decide whether to edit it.
 async fn update(
-    connection: CodexRequests<'_>,
+    service: &CodexService,
+    LiveEdit {
+        requests: connection,
+        with_plugins,
+        reconcile,
+    }: LiveEdit<'_>,
     settings: &LaunchSettings,
-    with_plugins: bool,
-    reconcile: bool,
 ) -> Result<bool, CodexError> {
+    let plugins = settings.plugins.as_ref().filter(|_| with_plugins);
+    if (!settings.preferences.is_selected() && plugins.is_none())
+        || (!settings.preferences.has_values()
+            && !plugins
+                .and_then(Value::as_object)
+                .is_some_and(|rows| !rows.is_empty())
+            && service.dependencies().guest.is_none()
+            && !has_native_config(service).await?)
+    {
+        return Ok(false);
+    }
     let layer = read_codex_config::<serde::de::IgnoredAny>(connection, None, true)
         .await?
         .layers
@@ -651,26 +663,33 @@ async fn upgrade(connection: CodexRequests<'_>) -> Result<(), CodexError> {
 /// personal opt-in cannot override the account's current managed requirements.
 pub(crate) async fn refresh(
     service: &CodexService,
-    connection: CodexRequests<'_>,
+    socket: &CodexAppServerConnection,
+    login: &CancellationToken,
     settings: &LaunchSettings,
     reconcile: bool,
     has_pack: bool,
 ) -> Result<bool, CodexError> {
+    let guards = [service.plugin_withdrawal(), login];
+    let connection = CodexRequests::for_plugins(socket, service, settings, &guards);
     let with_plugins = !service.effective_restrictions(settings)?.no_plugins;
-    // Missing and unreadable are distinct. Never inspect a guest via a host name.
-    let selected =
-        settings.preferences.is_selected() || (with_plugins && settings.plugins.is_some());
-    let refresh = selected
-        && (settings.preferences.has_values()
-            || (with_plugins
-                && settings
-                    .plugins
-                    .as_ref()
-                    .and_then(Value::as_object)
-                    .is_some_and(|rows| !rows.is_empty()))
-            || service.dependencies().guest.is_some()
-            || has_native_config(service).await?)
-        && update(connection, settings, with_plugins, reconcile).await?;
+    let edit = Some(LiveEdit {
+        requests: connection,
+        with_plugins,
+        reconcile,
+    });
+    let selected = service.launch_personal_home();
+    let homes = service.dependencies().personal_home.clone();
+    let active = login.clone();
+    let disconnected = socket.disconnected();
+    let connected = disconnected.clone();
+    let admitted =
+        move || !active.is_cancelled() && !connected.is_cancelled() && homes.current() == selected;
+    let refresh = tokio::select! {
+        biased;
+        () = login.cancelled() => return Err(invalid_plugin_input()),
+        () = disconnected.cancelled() => return Err(invalid_plugin_input()),
+        result = publish(service, settings, Publication::Files, edit, admitted) => result?,
+    };
     if !with_plugins {
         return Ok(false);
     }

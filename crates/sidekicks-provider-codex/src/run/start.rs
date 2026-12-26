@@ -43,7 +43,6 @@ use crate::run::start::record::{
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
 use crate::session::calls::{call_codex_session, wait_for_codex_turns};
 use crate::session::errors::CodexError;
-use crate::session::establishment::continuation::receipt;
 use crate::session::fork::config_change::CodexConfigForks;
 use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
 use crate::session::slots::CodexSessionSlots;
@@ -416,39 +415,43 @@ impl CodexRunStart {
             params.input.insert(0, compose_codex_text_input(notes.text));
             notes.acknowledge
         });
-        let pending = answer.as_ref().map(|held| {
+        let outcome = if let Some(held) = &answer {
             let key = held.answer.message_id;
             params.client_user_message_id = Some(key.to_string());
-            inbound
+            let pending = inbound
                 .answer_echo
                 .expect(&send.thread_id, None, key, run_id, &held.answer.hand)
                 .excluding(send.excluded_turns)
-                .within(deadline.remaining())
-        });
-        let replied = send
-            .connection
-            .request_held_input(
-                TURN_START_METHOD,
-                params,
-                pending
-                    .as_ref()
-                    .map_or_else(|| deadline.remaining(), receipt::AnswerReceipt::remaining),
-                &withdrawn,
-                run_id,
-                answer.as_ref().and_then(|held| held.dispatch.as_ref()),
-            )
-            .await;
-        let outcome = match (pending, &answer) {
-            (Some(pending), Some(target)) => {
-                let (outcome, confirmed) = pending
-                    .started(&send.connection, &send.thread_id, replied)
-                    .await;
-                if confirmed {
-                    target.answer.confirm();
-                }
-                outcome
+                .within(deadline.remaining());
+            let replied = send
+                .connection
+                .request_held_input(
+                    TURN_START_METHOD,
+                    params,
+                    pending.remaining(),
+                    &held.guards(Some(&withdrawn)),
+                    held.dispatch.as_ref(),
+                )
+                .await;
+            let (outcome, confirmed) = pending
+                .started(&send.connection, &send.thread_id, replied)
+                .await;
+            if confirmed {
+                held.answer.confirm();
             }
-            _ => CodexTurnStartOutcome::of_request(replied, TURN_START_METHOD),
+            outcome
+        } else {
+            let replied = send
+                .connection
+                .request_turn_start(
+                    TURN_START_METHOD,
+                    params,
+                    deadline.remaining(),
+                    run_id,
+                    &withdrawn,
+                )
+                .await;
+            CodexTurnStartOutcome::of_request(replied, TURN_START_METHOD)
         };
         let sent = !matches!(outcome, CodexTurnStartOutcome::NotStarted(_));
         if sent && let Some(held) = answer {

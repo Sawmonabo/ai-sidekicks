@@ -3,9 +3,12 @@
 //! rows are told by what they run, never by key: Codex assigns keys by position, and an agent's own
 //! hooks ride the same `sessionFlags` layer.
 
+use std::sync::Arc;
+
 use serde::Deserialize;
 use serde_json::Value;
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::inspector::{
     ProviderHookError, ProviderHookSource, SessionProviderHook,
 };
@@ -13,9 +16,15 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{ComposedText, NulFreeText};
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_provider::tool_server_name::DAEMON_HOOKS_TOOL_SERVER_NAME;
+use tokio_util::sync::CancellationToken;
 
 use crate::app_server_protocol::{HOOKS_LIST_METHOD, HooksListParams};
+use crate::config_read::CODEX_CONFIG_FILE_NAME;
+use crate::plugins::accounts::files::generation::HookSelection;
+use crate::plugins::accounts::files::{FileHomes, HOOKS_FILE};
+use crate::service::command::{catalog::CatalogLogin, changed_command_home};
 use crate::service::command_line::CodexHookCommands;
+use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 use crate::transport::connection::CodexAppServerConnection;
 
@@ -137,6 +146,7 @@ impl HooksListEntry {
 pub(crate) async fn list_hooks(
     connection: &CodexAppServerConnection,
     target: CodexHookListTarget<'_>,
+    guards: &[&CancellationToken],
 ) -> Result<HooksListReply, CodexError> {
     let params = match target {
         CodexHookListTarget::ServiceFolder => HooksListParams {
@@ -152,7 +162,12 @@ pub(crate) async fn list_hooks(
             thread_id: None,
         },
     };
-    let reply = connection.request(HOOKS_LIST_METHOD, &params).await?;
+    let reply = connection
+        .request_guarded_start(HOOKS_LIST_METHOD, &params, guards)
+        .await?;
+    if guards.iter().any(|guard| guard.is_cancelled()) {
+        return Err(changed_command_home());
+    }
     serde_json::from_str(&decode_inbound_json(reply.get().as_bytes())).map_err(|error| {
         CodexError::Transport {
             detail: format!("The Codex service's \"{HOOKS_LIST_METHOD}\" reply is unreadable"),
@@ -182,6 +197,146 @@ pub(crate) fn is_daemon_hook(
     }
 }
 
+/// One payer and login for all attempts at opening the same conversation.
+/// Detached copies use the payer of their primary connection.
+pub(crate) struct HookAdmission {
+    login: CatalogLogin,
+    settings: CancellationToken,
+    withdrawal: CancellationToken,
+}
+
+impl HookAdmission {
+    /// Bind before refreshing the account or reading any hook settings.
+    pub(crate) fn capture(
+        service: &CodexService,
+        primary: &CodexAppServerConnection,
+        account: &ProviderAccountId,
+    ) -> Result<Arc<Self>, CodexError> {
+        let settings = service.settings_admission()?;
+        let login = CatalogLogin::capture(service, primary)?;
+        if !login.owner.belongs_to(account) {
+            return Err(changed_command_home());
+        }
+        let selected = Arc::new(Self {
+            login,
+            settings,
+            withdrawal: service.plugin_withdrawal().clone(),
+        });
+        selected.verify(service)?;
+        Ok(selected)
+    }
+
+    /// Check after waits as well as on the queued writer.
+    pub(crate) fn verify(&self, service: &CodexService) -> Result<(), CodexError> {
+        self.login.verify(service)?;
+        service.check_personal_home()?;
+        if self.settings.is_cancelled() || self.withdrawal.is_cancelled() {
+            return Err(changed_command_home());
+        }
+        Ok(())
+    }
+
+    /// A key change invalidates new requests but does not interrupt an
+    /// accepted turn. Only a lost primary or payer does that.
+    pub(crate) fn payment(&self) -> &CancellationToken {
+        &self.login.payment
+    }
+
+    /// Include a previous dial even when dispatching on a private connection.
+    pub(crate) fn guards(&self) -> Vec<&CancellationToken> {
+        let mut guards = self.login.guards(true);
+        guards.extend([&self.settings, &self.withdrawal]);
+        guards
+    }
+}
+
+/// Only the user files actually projected onto this connection's disk.
+/// Preserve native identifiers even when showing an original file path.
+pub(crate) struct HookSources {
+    pub(super) homes: FileHomes,
+    pub(super) selection: Arc<HookSelection>,
+    pub(super) changed: CancellationToken,
+}
+
+impl HookSources {
+    /// Independent homes have no projection. A retired connection cannot
+    /// use a replacement launch's settings or file choices.
+    pub(crate) async fn selected(
+        service: &CodexService,
+        connection: &CodexAppServerConnection,
+    ) -> Result<Option<Self>, CodexError> {
+        let Some(launch) = &connection.files else {
+            return Ok(None);
+        };
+        let stale = || CodexError::Transport {
+            detail: "The Codex service changed while reading personal hooks.".to_owned(),
+            cause: None,
+        };
+        let published = launch.upgrade().ok_or_else(stale)?;
+        let (selection, changed) = published.hooks().await?;
+        let homes = FileHomes::selected(service).ok_or_else(stale)?;
+        if !service
+            .personal_files()
+            .is_some_and(|current| Arc::ptr_eq(&current, &published))
+        {
+            return Err(stale());
+        }
+        Ok(Some(Self {
+            homes,
+            selection,
+            changed,
+        }))
+    }
+
+    pub(super) fn projected(&self, file: &str) -> bool {
+        match file {
+            HOOKS_FILE => self.selection.files.json.is_some(),
+            CODEX_CONFIG_FILE_NAME => self.selection.declarations.is_some(),
+            _ => false,
+        }
+    }
+
+    // Diagnostics may include several paths. Replace only a complete file
+    // name. In particular the prefix of a native position key is opaque.
+    fn diagnostic(&self, mut message: String) -> String {
+        for file in [CODEX_CONFIG_FILE_NAME, HOOKS_FILE] {
+            if !self.projected(file) {
+                continue;
+            }
+            let path = self.homes.hook_path(&self.homes.account, file);
+            let original = self.homes.hook_path(&self.homes.personal, file);
+            let mut output = String::new();
+            let mut at = 0;
+            for (start, _) in message.match_indices(&path) {
+                let end = start + path.len();
+                let left = message[..start].chars().next_back();
+                let right = message[end..].strip_prefix(':').unwrap_or(&message[end..]);
+                if left.is_none_or(|c| c.is_whitespace() || r#"(`'"[="#.contains(c))
+                    && right
+                        .chars()
+                        .next()
+                        .is_none_or(|c| c.is_whitespace() || r#")`'"],;"#.contains(c))
+                {
+                    output.push_str(&message[at..start]);
+                    output.push_str(&original);
+                    at = end;
+                }
+            }
+            if at != 0 {
+                output.push_str(&message[at..]);
+                message = output;
+            }
+        }
+        message
+    }
+
+    fn original(&self, path: &str) -> Option<String> {
+        let file = self.homes.hook_file(path)?;
+        self.projected(file)
+            .then(|| self.homes.hook_path(&self.homes.personal, file))
+    }
+}
+
 /// The inspector's listing of one session's hooks on `connection`: `conversation`'s own listing
 /// where the service holds it loaded, else `folder`'s, the daemon's own hooks dropped. A Codex that
 /// answers a conversation's listing for another folder, or with another count, is refused and the
@@ -192,24 +347,27 @@ pub(crate) async fn list_session_hooks_on(
     conversation: Option<CodexListedConversation<'_>>,
     folder: &str,
     hook_commands: Option<&CodexHookCommands>,
+    sources: Option<&HookSources>,
+    guards: &[&CancellationToken],
 ) -> Result<ProviderHookSource, CodexError> {
     if let Some(conversation) = conversation {
         match list_hooks(
             connection,
             CodexHookListTarget::Conversation(conversation.thread_id),
+            guards,
         )
         .await
         {
             Ok(reply) => {
                 if let Some(entry) = sole_entry_for(reply, conversation.cwd) {
-                    return compose_hook_source(entry, hook_commands);
+                    return compose_hook_source(entry, hook_commands, sources);
                 }
             }
             Err(error) if error.is_thread_not_found() => {}
             Err(error) => return Err(error),
         }
     }
-    let reply = list_hooks(connection, CodexHookListTarget::Folder(folder)).await?;
+    let reply = list_hooks(connection, CodexHookListTarget::Folder(folder), guards).await?;
     let entry = sole_entry_for(reply, folder).ok_or_else(|| CodexError::Transport {
         detail: format!(
             "The Codex service's \"{HOOKS_LIST_METHOD}\" reply for the folder \"{folder}\" names \
@@ -217,7 +375,7 @@ pub(crate) async fn list_session_hooks_on(
         ),
         cause: None,
     })?;
-    compose_hook_source(entry, hook_commands)
+    compose_hook_source(entry, hook_commands, sources)
 }
 
 /// The reply's one entry when it lists exactly `cwd`, else `None`.
@@ -232,6 +390,7 @@ pub(super) fn sole_entry_for(reply: HooksListReply, cwd: &str) -> Option<HooksLi
 fn compose_hook_source(
     entry: HooksListEntry,
     hook_commands: Option<&CodexHookCommands>,
+    sources: Option<&HookSources>,
 ) -> Result<ProviderHookSource, CodexError> {
     let folder = FilesystemPath::new(entry.cwd.unwrap_or_default()).map_err(|error| {
         CodexError::Transport {
@@ -242,18 +401,27 @@ fn compose_hook_source(
         }
     })?;
     let mut hooks = Vec::new();
-    let mut warnings: Vec<ComposedText> = entry
-        .warnings
-        .into_iter()
-        .filter_map(ComposedText::new)
-        .collect();
+    let diagnostic = |message| {
+        ComposedText::new(match sources {
+            Some(files) => files.diagnostic(message),
+            None => message,
+        })
+    };
+    let mut warnings: Vec<ComposedText> =
+        entry.warnings.into_iter().filter_map(diagnostic).collect();
     for hook in &entry.hooks {
-        let Ok(row) = HooksListRow::deserialize(hook) else {
+        let Ok(mut row) = HooksListRow::deserialize(hook) else {
             warnings.extend(unreadable_hook_warning(None));
             continue;
         };
         if is_daemon_hook(&row, hook_commands) {
             continue;
+        }
+        if row.source.as_deref() == Some("user")
+            && let Some(path) = row.source_path.as_deref()
+            && let Some(original) = sources.and_then(|files| files.original(path))
+        {
+            row.source_path = Some(original);
         }
         match compose_provider_hook(&row) {
             Some(provider_hook) => hooks.push(provider_hook),
@@ -269,12 +437,23 @@ fn compose_hook_source(
             Some(ProviderHookError {
                 path: error
                     .path
-                    .and_then(|path| FilesystemPath::new(path).ok())
+                    .and_then(|path| {
+                        let source = sources
+                            .and_then(|files| files.original(&path))
+                            .unwrap_or(path);
+                        FilesystemPath::new(source).ok()
+                    })
                     .unwrap_or_else(|| folder.clone()),
-                message: ComposedText::new(error.message)?,
+                message: diagnostic(error.message)?,
             })
         })
         .collect();
+    if sources.is_some_and(|files| files.changed.is_cancelled()) {
+        return Err(CodexError::Transport {
+            detail: "The personal Codex hooks changed while they were being listed.".to_owned(),
+            cause: None,
+        });
+    }
     Ok(ProviderHookSource {
         folder,
         hooks,
@@ -513,7 +692,14 @@ mod tests {
         let commands = daemon_commands();
         let (listed, ()) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(
-                list_session_hooks_on(&connection, conversation, FOLDER, Some(&commands)),
+                list_session_hooks_on(
+                    &connection,
+                    conversation,
+                    FOLDER,
+                    Some(&commands),
+                    None,
+                    &[]
+                ),
                 answering
             )
         })

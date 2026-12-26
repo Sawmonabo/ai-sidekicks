@@ -28,7 +28,6 @@ use crate::thread::settings::CodexTurnStartParams;
 use crate::transport::connection::{
     CODEX_REQUEST_TIMEOUT, CodexAppServerConnection, read_codex_object,
 };
-use tokio_util::sync::CancellationToken;
 
 /// Keep the original owner through the write. A listed or conflicting
 /// turn cannot confirm this new dispatch, including through a late echo.
@@ -41,14 +40,10 @@ pub(super) async fn start(
     params: &mut CodexTurnStartParams,
 ) -> Result<(CodexTurnStartOutcome, bool), CodexError> {
     let Some(target) = target else {
+        let admission = record.thread_settings.hook_admission()?;
+        admission.verify(&record.service)?;
         let reply = connection
-            .request_turn_start(
-                TURN_START_METHOD,
-                params,
-                CODEX_REQUEST_TIMEOUT,
-                run_id,
-                &CancellationToken::new(),
-            )
+            .request_guarded_start(TURN_START_METHOD, params, &admission.guards())
             .await;
         return Ok((
             CodexTurnStartOutcome::of_request(reply, TURN_START_METHOD),
@@ -79,8 +74,7 @@ pub(super) async fn start(
             TURN_START_METHOD,
             params,
             pending.remaining(),
-            &target.cancel.clone().unwrap_or_default(),
-            run_id,
+            &target.guards(None),
             target.dispatch.as_ref(),
         )
         .await;

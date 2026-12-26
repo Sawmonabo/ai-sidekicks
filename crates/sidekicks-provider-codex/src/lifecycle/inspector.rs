@@ -11,7 +11,9 @@ use super::CodexDriver;
 use super::views::CodexConversationView;
 use crate::DESCRIPTOR;
 use crate::service::home::CodexConversationHome;
-use crate::service::hook_listing::{CodexListedConversation, list_session_hooks_on};
+use crate::service::hook_listing::{
+    CodexListedConversation, HookAdmission, HookSources, list_session_hooks_on,
+};
 use crate::service::supervisor::CodexService;
 
 impl CodexDriver {
@@ -34,9 +36,29 @@ impl CodexDriver {
                 cwd,
             })
         });
-        let source =
-            list_session_hooks_on(&connection, conversation, &folder, hook_commands.as_ref())
-                .await?;
+        let account = live.as_ref().map_or(&session.provider_account_id, |view| {
+            &view.provider_account_id
+        });
+        let admission = (connection.files.is_some() || service.provider_account_id().is_some())
+            .then(|| HookAdmission::capture(&service, &connection, account))
+            .transpose()?;
+        let guards = admission
+            .as_ref()
+            .map(|login| login.guards())
+            .unwrap_or_default();
+        let sources = HookSources::selected(&service, &connection).await?;
+        let source = list_session_hooks_on(
+            &connection,
+            conversation,
+            &folder,
+            hook_commands.as_ref(),
+            sources.as_ref(),
+            &guards,
+        )
+        .await?;
+        if let Some(login) = admission {
+            login.verify(&service)?;
+        }
         Ok(SessionHookListResponse::ByFolder {
             session_id: session.session_id,
             provider: DESCRIPTOR.provider_id(),

@@ -1,5 +1,5 @@
-//! Copies of the person's instruction files and ordered rule files. Codex reads
-//! both from its own home. The private receipt can name only these slots, never
+//! Copies of the person's instructions, hooks and ordered rules. Codex reads
+//! these from its own home. The private receipt can name only these slots, never
 //! an arbitrary path, and records the staged identity before publishing a copy.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +20,7 @@ use sidekicks_std::file::bounded_read::{FileSnapshot, read_within_ceiling};
 use sidekicks_std::missing_entry::MissingEntry;
 use tokio_util::sync::CancellationToken;
 
+use crate::config_read::CODEX_CONFIG_FILE_NAME;
 use crate::rules::{CODEX_RULES_FOLDER, list_rule_files};
 use crate::service::supervisor::CodexService;
 
@@ -32,14 +33,19 @@ const RECEIPT_LIMIT: usize = 128 * 1024;
 // Bound the number of files held through publication and the aggregate input.
 // An over-budget read cannot remove or truncate the previous selection.
 const RULE_LIMIT: usize = 256;
-/// Total personal rule and instruction budget, also the maximum single edit.
+/// Native user-layer JSON hook declarations.
+pub(crate) const HOOKS_FILE: &str = "hooks.json";
+// Keep the provider's fixed filenames separate from its ordered rules.
+const HOOKS_SLOT: usize = INSTRUCTIONS.len() + RULE_LIMIT;
+const RULE_SLOTS: std::ops::Range<usize> = INSTRUCTIONS.len()..HOOKS_SLOT;
+/// Total personal file budget, also the maximum single edit.
 pub(crate) const CONTENT_LIMIT: usize = 16 * 1024 * 1024;
 
 /// Watch the original entries, including creation of a missing override.
 pub(crate) fn watch_paths(home: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     INSTRUCTIONS
         .into_iter()
-        .chain([CODEX_RULES_FOLDER])
+        .chain([CODEX_RULES_FOLDER, HOOKS_FILE])
         .map(|name| home.join(name))
 }
 
@@ -79,6 +85,18 @@ impl FileHomes {
             .into_iter()
             .find(|entry| self.paths.join(&self.account.to_string_lossy(), entry) == path)
             .map(|entry| self.paths.join(&self.personal.to_string_lossy(), entry))
+    }
+
+    /// Identify only one of the two direct user hook sources on the published disk.
+    pub(crate) fn hook_file(&self, account_path: &str) -> Option<&'static str> {
+        [HOOKS_FILE, CODEX_CONFIG_FILE_NAME]
+            .into_iter()
+            .find(|name| self.paths.join(&self.account.to_string_lossy(), name) == account_path)
+    }
+
+    /// Keep guest paths in the guest's spelling on the Windows host.
+    pub(crate) fn hook_path(&self, home: &Path, name: &str) -> String {
+        self.paths.join(&home.to_string_lossy(), name)
     }
 
     /// Only a service's enabled user layer can acquire this source.
@@ -152,6 +170,8 @@ fn changed() -> io::Error {
 fn name(slot: usize) -> PathBuf {
     if let Some(entry) = INSTRUCTIONS.get(slot) {
         PathBuf::from(entry)
+    } else if slot == HOOKS_SLOT {
+        PathBuf::from(HOOKS_FILE)
     } else {
         PathBuf::from(format!("sidekicks-personal-{slot:04}.rules"))
     }
@@ -210,11 +230,7 @@ impl<'a> Receipt<'a> {
             },
         };
         parent.require_identity(home, copies.account)?;
-        if copies
-            .slots()
-            .iter()
-            .any(|slot| *slot >= INSTRUCTIONS.len() + RULE_LIMIT)
-        {
+        if copies.slots().iter().any(|slot| *slot > HOOKS_SLOT) {
             return Err(changed());
         }
         Ok(Self {
@@ -297,7 +313,7 @@ pub(crate) fn copied_rules(home: &Path) -> io::Result<BTreeSet<PathBuf>> {
             .copies
             .slots()
             .into_iter()
-            .filter(|slot| *slot >= INSTRUCTIONS.len())
+            .filter(|slot| RULE_SLOTS.contains(slot))
         {
             let path = rules.join(name(slot));
             // A withdrawn publication may have left several generations'
@@ -349,7 +365,7 @@ struct Source {
 }
 
 impl Source {
-    fn read(root: PathBuf, include_instructions: bool) -> io::Result<Self> {
+    fn read(root: PathBuf, include_home_files: bool) -> io::Result<Self> {
         let home = HeldFolder::open(&root).none_if_missing()?;
         let mut files = BTreeMap::new();
         let mut remaining = CONTENT_LIMIT;
@@ -358,7 +374,7 @@ impl Source {
 
         if let Some(parent) = &home {
             parent.require_named_entry(&root)?;
-            if include_instructions {
+            if include_home_files {
                 match instructions(parent, &root) {
                     Instructions::Selected(slot, path, file) => {
                         remaining -= file.bytes.len();
@@ -366,6 +382,11 @@ impl Source {
                     }
                     Instructions::Failed => retain_instructions = true,
                     Instructions::Absent => {}
+                }
+                let path = root.join(HOOKS_FILE);
+                if let Some(file) = FileSnapshot::read_isolated(parent, &path, remaining)? {
+                    remaining -= file.bytes.len();
+                    files.insert(HOOKS_SLOT, (path, file));
                 }
             }
             let folder = root.join(CODEX_RULES_FOLDER);
@@ -411,7 +432,7 @@ impl Source {
         }
         let (default, _) = dir.open_isolated_file(&folder, name)?.ok_or_else(changed)?;
         let identity = open_file_identity(&default)?;
-        for (slot, (_, file)) in self.files.range(INSTRUCTIONS.len()..) {
+        for (slot, (_, file)) in self.files.range(RULE_SLOTS) {
             if open_file_identity(file.file())? == identity {
                 return Ok(Some(*slot));
             }
@@ -419,10 +440,10 @@ impl Source {
         Ok(None)
     }
 
-    fn verify(&self, personal: &Path, include_instructions: bool) -> io::Result<()> {
+    fn verify(&self, personal: &Path, include_home_files: bool) -> io::Result<()> {
         self.check_root(personal)?;
         if let Some(home) = &self.home
-            && include_instructions
+            && include_home_files
         {
             let matches = match instructions(home, &self.root) {
                 Instructions::Selected(slot, _, _) => self.files.contains_key(&slot),
@@ -432,7 +453,12 @@ impl Source {
                 }
                 Instructions::Failed => self.retain_instructions,
             };
-            if !matches {
+            if !matches
+                || (!self.files.contains_key(&HOOKS_SLOT)
+                    && home
+                        .open_isolated_file(&self.root, HOOKS_FILE.as_ref())?
+                        .is_some())
+            {
                 return Err(changed());
             }
         }
@@ -459,10 +485,9 @@ impl Source {
         let folder = self.root.join(CODEX_RULES_FOLDER);
         if let Some(rules) = &self.rules {
             rules.require_named_entry(&folder)?;
-            if list_rule_files(&folder, RULE_LIMIT)?.iter().ne(self
-                .files
-                .range(INSTRUCTIONS.len()..)
-                .map(|(_, (path, _))| path))
+            if list_rule_files(&folder, RULE_LIMIT)?
+                .iter()
+                .ne(self.files.range(RULE_SLOTS).map(|(_, (path, _))| path))
             {
                 return Err(changed());
             }
@@ -474,7 +499,7 @@ impl Source {
 
     fn check_slot(&self, slot: usize) -> io::Result<()> {
         if let Some((path, file)) = self.files.get(&slot) {
-            let folder = if slot < INSTRUCTIONS.len() {
+            let folder = if !RULE_SLOTS.contains(&slot) {
                 &self.home
             } else {
                 &self.rules
@@ -642,7 +667,7 @@ fn publish(
     slots.extend(0..INSTRUCTIONS.len());
     slots.extend(source.files.keys().copied());
     let rules = home.join(CODEX_RULES_FOLDER);
-    let rule_parent = if slots.range(INSTRUCTIONS.len()..).next().is_some() {
+    let rule_parent = if slots.range(RULE_SLOTS).next().is_some() {
         HeldFolder::open_stored(home, &rules).none_if_missing()?
     } else {
         None
@@ -659,7 +684,7 @@ fn publish(
     // Inspect every destination before changing any. Never take over an
     // account file merely because its name or even its bytes happen to match.
     for slot in slots {
-        let (folder, directory) = if slot < INSTRUCTIONS.len() {
+        let (folder, directory) = if !RULE_SLOTS.contains(&slot) {
             (Some(parent), home)
         } else {
             (rule_parent.as_ref(), rules.as_path())
@@ -712,7 +737,7 @@ fn publish(
     let rule_parent = if rule_parent.is_none()
         && changes
             .iter()
-            .any(|change| change.slot >= INSTRUCTIONS.len())
+            .any(|change| RULE_SLOTS.contains(&change.slot))
     {
         check()?;
         Some(parent.create_held_private_child(home, CODEX_RULES_FOLDER.as_ref())?)
@@ -723,11 +748,11 @@ fn publish(
     for change in changes {
         let slot = change.slot;
         if slot >= INSTRUCTIONS.len() && receipt.copies.instruction_home.is_none() {
-            // The first rule's staging proof also records the completed
-            // instruction selection, even if this rule never lands.
+            // The next staged entry also records the completed instruction
+            // selection, even if the rule or hook file never lands.
             receipt.copies.instruction_home = Some(instruction_home.clone());
         }
-        let folder = if slot < INSTRUCTIONS.len() {
+        let folder = if !RULE_SLOTS.contains(&slot) {
             parent
         } else {
             rule_parent.as_ref().ok_or_else(changed)?
@@ -748,6 +773,15 @@ fn publish(
     verified()
 }
 
+/// Evidence from the disk that published the copy. The JSON itself stays there.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct HookFiles {
+    /// Original home in the provider's canonical spelling.
+    pub(crate) root: PathBuf,
+    /// Change detection only. A file digest is never a provider approval.
+    pub(crate) json: Option<[u8; 32]>,
+}
+
 /// Read and publish on the selected disk, never sending the person's file
 /// contents to another place. A cancelled call withdraws pending writes.
 pub(super) async fn transfer<F>(
@@ -756,7 +790,7 @@ pub(super) async fn transfer<F>(
     home: &Path,
     parent: HeldFolder,
     verify: F,
-) -> io::Result<(HeldFolder, F)>
+) -> io::Result<(HeldFolder, F, HookFiles)>
 where
     F: Fn(&HeldFolder, &Path) -> io::Result<()> + Send + 'static,
 {
@@ -779,7 +813,18 @@ where
             }
             Ok(())
         })?;
-        Ok((parent, verify))
+        let json = source
+            .files
+            .get(&HOOKS_SLOT)
+            .map(|(_, file)| *blake3::hash(&file.bytes).as_bytes());
+        Ok((
+            parent,
+            verify,
+            HookFiles {
+                root: source.root,
+                json,
+            },
+        ))
     })
     .await
     .map_err(io::Error::other)?

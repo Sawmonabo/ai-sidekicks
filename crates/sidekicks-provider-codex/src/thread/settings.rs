@@ -33,6 +33,8 @@ use crate::permission_level::{
     compose_codex_connector_defaults, compose_codex_level_settings,
     compose_codex_permission_config,
 };
+use crate::service::hook_listing::HookAdmission;
+use crate::session::errors::CodexError;
 use crate::session::helper_roles::CodexHelperRole;
 use crate::tools::{CODEX_COMMAND_TOOL, CODEX_WEB_SEARCH_TOOL, CodexBuiltInAccess};
 
@@ -85,6 +87,8 @@ pub(crate) async fn set_codex_project_config(
 /// Everything one conversation's thread settings are composed from.
 #[derive(Clone)]
 pub(crate) struct CodexThreadSettings {
+    /// Authorization captured before preparing this opening, shared by resends.
+    pub(crate) hook_admission: Option<std::sync::Arc<HookAdmission>>,
     /// The account's installed project pack and its native skill overrides.
     pub(crate) skill_pack: std::sync::Arc<sidekicks_provider::driver::session_pack::SkillPack>,
     /// The fixed configuration of an agent working apart from the session's lead.
@@ -455,6 +459,14 @@ pub(crate) fn compose_codex_collaboration_mode(
 }
 
 impl CodexThreadSettings {
+    /// Only pending conversation settings can supply authority for a new
+    /// hook read. Installed settings no longer hold a login.
+    pub(crate) fn hook_admission(&self) -> Result<&std::sync::Arc<HookAdmission>, CodexError> {
+        self.hook_admission
+            .as_ref()
+            .ok_or_else(crate::service::command::changed_command_home)
+    }
+
     /// Apply the same restriction to native flags, agent prompts and writable folders.
     pub(crate) fn effective_auto_memory(&self) -> Option<bool> {
         if self.memory_restriction.is_some() {

@@ -11,6 +11,7 @@ use sidekicks_provider::driver::session_control::{
     DriverResumeResult, RequestedEffort, ResumedRunAnswer,
 };
 use sidekicks_provider::spawned_version::to_binding_version_carriers;
+use tokio_util::sync::CancellationToken;
 
 use super::adoption::registration::Reservation;
 use super::mcp_read::{
@@ -115,7 +116,9 @@ impl CodexSessionEstablishment {
                     resume.exclude_turns = Some(true);
                     resume.initial_turns_page = Some(compose_codex_newest_turn_page(match kind {
                         ResumeKind::LoadedAdoption { .. } => TurnItemsView::Full,
-                        ResumeKind::Cold | ResumeKind::Held => TurnItemsView::NotLoaded,
+                        ResumeKind::Cold | ResumeKind::Held | ResumeKind::Reopen => {
+                            TurnItemsView::NotLoaded
+                        }
                     }));
                     set_codex_project_config(
                         &mut resume.config,
@@ -131,7 +134,9 @@ impl CodexSessionEstablishment {
                     let environment = record
                         .prepare_reactivation(call, settings, &mut resume)
                         .await?;
-                    let resumed = request_thread_resume(connection, thread_id, &resume).await;
+                    let resumed =
+                        request_thread_resume(connection, thread_id, &resume, &hooks.guards(&[]))
+                            .await;
                     if newly_claimed && resumed.as_ref().is_err_and(is_subscription_uncertain) {
                         unsubscribe_codex_thread(connection, thread_id).await;
                     }
@@ -155,15 +160,21 @@ impl CodexSessionEstablishment {
                 ResumeKind::Cold => {
                     read_codex_profile_fallback(connection, &reply, settings).await?
                 }
-                ResumeKind::Held | ResumeKind::LoadedAdoption { .. } => {
+                ResumeKind::Held | ResumeKind::Reopen | ResumeKind::LoadedAdoption { .. } => {
                     loaded_profile_fallback(&reply, settings)
                 }
             };
-            if !matches!(kind, ResumeKind::LoadedAdoption { .. }) {
-                hooks.confirm(connection, thread_id, &reply).await?;
-            }
-            call.check()?;
+            let needs_hook_fork = match kind {
+                ResumeKind::LoadedAdoption { .. } => false,
+                ResumeKind::Held => !hooks.check_loaded(connection, thread_id, &reply).await?,
+                ResumeKind::Cold | ResumeKind::Reopen => {
+                    hooks.confirm(connection, thread_id, &reply).await?;
+                    false
+                }
+            };
+            settings.hook_admission()?.verify(service)?;
             Ok(ResumeReply {
+                needs_hook_fork,
                 reply,
                 fallback,
                 hooks,
@@ -190,6 +201,8 @@ pub(super) struct CodexResumedThread {
     pub(super) newest_turn_id: Option<String>,
     /// Whether the session held the conversation on the service before the resume.
     pub(super) was_held: bool,
+    /// The held conversation still has an earlier personal hook selection.
+    pub(super) needs_hook_fork: bool,
     /// Which hook route the accepted resume left available to helpers.
     pub(super) has_daemon_hook_rows: bool,
     /// Where the conversation stands, as the reply reads it.
@@ -360,7 +373,9 @@ impl CodexSessionRecord {
                             Reservation::restore_helper(self, connection, thread_id)?
                         }
                     };
-                    let reply = request_thread_resume(connection, thread_id, &params).await;
+                    let reply =
+                        request_thread_resume(connection, thread_id, &params, &hooks.guards(&[]))
+                            .await;
                     let refused = reply
                         .as_ref()
                         .is_err_and(|error| !is_subscription_uncertain(error));
@@ -414,8 +429,11 @@ pub(super) async fn request_thread_resume(
     connection: &CodexAppServerConnection,
     thread_id: &str,
     params: &ThreadResumeParams,
+    guards: &[&CancellationToken],
 ) -> Result<Box<RawValue>, CodexError> {
-    let reply = connection.request(THREAD_RESUME_METHOD, params).await?;
+    let reply = connection
+        .request_guarded_start(THREAD_RESUME_METHOD, params, guards)
+        .await?;
     let thread = read_thread(&reply, THREAD_RESUME_METHOD)?;
     if thread.id != thread_id {
         return Err(CodexError::Transport {
@@ -464,6 +482,7 @@ pub(super) async fn read_resumed_thread(
         newest_turn_id,
         was_held,
         has_daemon_hook_rows: accepted.hooks.has_daemon,
+        needs_hook_fork: accepted.needs_hook_fork,
         status: thread.status,
         declared_output_speed: read_codex_declared_tier(record.session_id, reply),
         reasoning_effort: record.thread_settings.restored_effort(reply),
@@ -513,6 +532,7 @@ pub(super) async fn prepare_adoption(
     };
     let connection = call.connection;
     let settings = continuation.settings;
+    settings.hook_admission()?.verify(service)?;
     let fork = if let Some(reservation) = continuation.reservation {
         Some(
             CodexRecoveryFork::prepare(
@@ -543,6 +563,7 @@ pub(super) async fn prepare_adoption(
         .await?;
         None
     };
+    settings.hook_admission()?.verify(service)?;
     let thread_id = fork
         .as_ref()
         .map_or(record.thread_id.as_str(), CodexRecoveryFork::thread_id);

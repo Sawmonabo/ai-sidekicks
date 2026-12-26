@@ -46,11 +46,11 @@ use crate::mcp::config::distribution::{ProjectReply, ProjectRequest};
 use crate::plugins::accounts;
 use crate::plugins::accounts::files::FileHomes;
 use crate::privacy::LaunchSettings;
-use crate::service::home::{CodexHomeKind, CodexServiceKind};
+use crate::service::home::{CodexHomeKind, CodexServiceKind, PersonalHome};
 use crate::service::registry::personal_folder::read::{
     FolderReading, ReadFolderAction, check_guest_personal_folder,
 };
-use crate::service::registry::{personal_folder, switching_home};
+use crate::service::registry::{CodexHomeResolver, personal_folder, switching_home};
 use crate::service::supervisor::{CodexService, CodexServiceDependencies};
 use crate::session::errors::CodexError;
 
@@ -191,16 +191,27 @@ impl LaunchSettings {
         let services = service.dependencies();
         let managed = accounts::managed(service, personal);
         let Some(guest) = &services.guest else {
+            let default_home =
+                if managed && let PersonalHome::Native(homes) = &services.personal_home {
+                    let (selected, is_default) = homes.terminal_folder();
+                    if selected.codex_home != personal {
+                        return Err(changed_settings());
+                    }
+                    is_default
+                } else {
+                    false
+                };
             return Self::on_disk(
                 &services.data_folder,
                 personal,
                 managed,
+                default_home,
                 services.personal_home.native_home(),
             )
             .await
             .map_err(|error| CodexError::Driver(internal(error)));
         };
-        let mut settings = Self::in_guest(service, personal, guest, None).await?;
+        let mut settings: Self = Self::in_guest(service, personal, guest, None).await?;
         // Login refreshes plugin caches by default. A credential-only guest must
         // leave the Windows account's plugins and caches to its Windows service.
         settings.restrictions.no_plugins |= service.uses_mounted_home();
@@ -222,12 +233,12 @@ impl LaunchSettings {
     }
 
     /// Dispatch once to the selected running guest. An interrupted write is not replayed.
-    pub(crate) async fn in_guest(
+    pub(crate) async fn in_guest<T: DeserializeOwned>(
         service: &CodexService,
         personal: &Path,
         guest: &GuestHome,
         prepare: Option<(&Self, accounts::Publication)>,
-    ) -> Result<Self, CodexError> {
+    ) -> Result<T, CodexError> {
         let selected = selected_folder(guest, personal)?;
         let destination = if accounts::managed(service, personal) {
             let check = service.launch_check().ok_or_else(changed_settings)?;
@@ -599,7 +610,7 @@ pub fn serve_rule_files(
                 let GuestFolders {
                     home: user,
                     personal,
-                    ..
+                    is_default,
                 } = guest_personal_home(&services.spawner)?;
                 if check_guest_personal_folder(&selected, &personal).is_err() {
                     return Ok(Ok(Value::Null));
@@ -609,6 +620,7 @@ pub fn serve_rule_files(
                     &folders.data,
                     &personal,
                     destination.is_some(),
+                    is_default,
                     Some(&user),
                 )
                 .await?;
@@ -646,7 +658,7 @@ pub fn serve_rule_files(
                     let original = personal.clone();
                     let original_user = user.clone();
                     let data = runtime.data.clone();
-                    accounts::prepare_on_disk(
+                    let published = accounts::prepare_on_disk(
                         &home,
                         held,
                         (&settings, scope),
@@ -656,7 +668,7 @@ pub fn serve_rule_files(
                         move |held, home| {
                             runtime.verify()?;
                             let current = guest_personal_home(&services.spawner)?;
-                            if current.home != original_user {
+                            if current.home != original_user || current.is_default != is_default {
                                 return Err(io::ErrorKind::InvalidData.into());
                             }
                             check_guest_personal_folder(&original, &current.personal)?;
@@ -665,6 +677,7 @@ pub fn serve_rule_files(
                     )
                     .await
                     .map_err(io::Error::other)?;
+                    return Ok(Ok(serde_json::to_value(published)?));
                 }
                 Ok(Ok(serde_json::to_value(settings)?))
             }

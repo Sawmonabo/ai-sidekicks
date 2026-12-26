@@ -712,6 +712,7 @@ pub(crate) fn codex_test_driver_services() -> DriverServices {
 /// The settings of a test session's conversation at Ask.
 pub(crate) fn test_thread_settings() -> CodexThreadSettings {
     CodexThreadSettings {
+        hook_admission: None,
         skill_pack: Arc::default(),
         agent: None,
         agent_hooks: None,

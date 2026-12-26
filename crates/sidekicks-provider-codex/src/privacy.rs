@@ -1,6 +1,7 @@
 //! Personal input for a managed Codex launch. A positive setting in the user's layer
 //! never authorizes a positive command-line override of a restriction on the target.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
@@ -14,6 +15,7 @@ use crate::config_read::{
     CODEX_CONFIG_FILE_NAME, CodexConfigFileError, read_codex_config, read_config_on_worker,
     read_feature_switches,
 };
+use crate::plugins::accounts::files::HOOKS_FILE;
 use crate::plugins::accounts::{self, Preferences};
 use crate::session::errors::CodexError;
 use crate::transport::connection::CodexRequests;
@@ -28,6 +30,86 @@ pub(crate) struct LaunchRestrictions {
     pub(crate) no_plugins: bool,
 }
 
+/// Only explicit file-hook choices from the personal user layer. The provider
+/// checks its own opaque declaration hash on the destination.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct HookChoice {
+    /// Carry a personal opt-out without ever reviving a disabled target.
+    pub(crate) enabled: Option<bool>,
+    /// The person's last approval, even when the declaration has since changed.
+    pub(crate) trusted_hash: Option<String>,
+}
+
+impl HookChoice {
+    /// The path may itself contain colons. Keep the suffix exactly as issued by
+    /// Codex, including event and both array positions. Never shift a skipped row.
+    pub(crate) fn position<'a>(key: &'a str, path: &str) -> Option<&'a str> {
+        let suffix = key.strip_prefix(path)?.strip_prefix(':')?;
+        let mut parts = suffix.split(':');
+        let event = parts.next()?;
+        if event.is_empty() || !event.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+            return None;
+        }
+        for _ in 0..2 {
+            let index = parts.next()?;
+            if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        parts.next().is_none().then_some(suffix)
+    }
+}
+
+fn personal_hooks(
+    config: &toml::Table,
+    home: &Path,
+    is_default: bool,
+) -> BTreeMap<String, HookChoice> {
+    let Some(state) = config
+        .get("hooks")
+        .and_then(|hooks| hooks.get("state"))
+        .and_then(toml::Value::as_table)
+    else {
+        return BTreeMap::new();
+    };
+    let Ok(root) = UpdateSource::profile_location(home) else {
+        return BTreeMap::new();
+    };
+    // The native default keeps its logical path. An explicit CODEX_HOME is
+    // canonicalized, even if it names the very same directory.
+    let origin = if is_default { home } else { &root };
+    let files = [CODEX_CONFIG_FILE_NAME, HOOKS_FILE].map(|name| (name, origin.join(name)));
+    let mut choices = BTreeMap::<String, HookChoice>::new();
+    for (key, value) in state {
+        let Some((file, position)) = files.iter().find_map(|(name, path)| {
+            Some((*name, HookChoice::position(key.trim(), path.to_str()?)?))
+        }) else {
+            continue;
+        };
+        // Codex ignores a malformed row and merges trimmed keys field by field.
+        if value
+            .get("trusted_content_hash")
+            .is_some_and(|field| field.as_str().is_none())
+        {
+            continue;
+        }
+        let Ok(choice): Result<HookChoice, _> = value.clone().try_into() else {
+            continue;
+        };
+        // After eligibility, bind the approval to the selected root. A link
+        // change must not move authority to the next publication.
+        let key = format!("{}:{position}", root.join(file).display());
+        let current = choices.entry(key).or_default();
+        if choice.enabled.is_some() {
+            current.enabled = choice.enabled;
+        }
+        if choice.trusted_hash.is_some() {
+            current.trusted_hash = choice.trusted_hash;
+        }
+    }
+    choices
+}
+
 /// The only personal data that crosses the guest boundary for launch preparation.
 /// Omitted plugin input must not replace any stored choice or authorize old approvals.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -36,8 +118,12 @@ pub(crate) struct LaunchSettings {
     pub(crate) restrictions: LaunchRestrictions,
     /// Only the person's transferable choices, interpreted on the selected disk.
     pub(crate) preferences: Preferences,
+    // Codex uses different user keys for its implicit and explicit homes.
+    default_home: bool,
     /// Only the shared plugin, marketplace and hook approval entries, if available.
     pub(crate) plugins: Option<Value>,
+    /// Exact user-file keys only, separate from plugin and managed policy.
+    pub(crate) hook_choices: BTreeMap<String, HookChoice>,
     /// A guest writes only on the directory it identified before the first read.
     pub(crate) destination: Option<DirectoryIdentity>,
 }
@@ -49,6 +135,7 @@ impl LaunchSettings {
         data: &Path,
         personal: &Path,
         managed: bool,
+        default_home: bool,
         user_home: Option<&Path>,
     ) -> io::Result<Self> {
         let path = personal.join(CODEX_CONFIG_FILE_NAME);
@@ -57,7 +144,12 @@ impl LaunchSettings {
             Ok(false) => {
                 let user_home = user_home.map(Path::to_owned);
                 read_within_ceiling(personal, move |home| {
-                    Ok(Self::read_on_worker(home, managed, user_home.as_deref()))
+                    Ok(Self::read_on_worker(
+                        home,
+                        managed,
+                        default_home,
+                        user_home.as_deref(),
+                    ))
                 })
                 .await
             }
@@ -77,6 +169,8 @@ impl LaunchSettings {
                         no_plugins: managed,
                     },
                     preferences: Preferences::default(),
+                    default_home,
+                    hook_choices: BTreeMap::new(),
                     plugins: None,
                     destination: None,
                 })
@@ -101,19 +195,25 @@ impl LaunchSettings {
         let personal = personal.to_owned();
         Ok(move || {
             UpdateSource::profile_location(&path).is_ok_and(|actual| actual == selected)
-                && Self::read_on_worker(&personal, true, user_home.as_deref()).is_ok_and(
-                    |current| {
-                        current.restrictions == expected.restrictions
-                            && current.preferences == expected.preferences
-                            && current.plugins == expected.plugins
-                    },
+                && Self::read_on_worker(
+                    &personal,
+                    true,
+                    expected.default_home,
+                    user_home.as_deref(),
                 )
+                .is_ok_and(|current| {
+                    current.restrictions == expected.restrictions
+                        && current.preferences == expected.preferences
+                        && current.plugins == expected.plugins
+                        && current.hook_choices == expected.hook_choices
+                })
         })
     }
 
     fn read_on_worker(
         personal: &Path,
         managed: bool,
+        default_home: bool,
         user_home: Option<&Path>,
     ) -> Result<Self, CodexConfigFileError> {
         let path = personal.join(CODEX_CONFIG_FILE_NAME);
@@ -137,6 +237,11 @@ impl LaunchSettings {
         } else {
             Preferences::default()
         };
+        let hook_choices = if managed {
+            personal_hooks(&config, personal, default_home)
+        } else {
+            BTreeMap::new()
+        };
         let plugins = if managed {
             match accounts::shared_settings(personal, config) {
                 Ok(settings) => Some(settings),
@@ -155,6 +260,8 @@ impl LaunchSettings {
         Ok(Self {
             restrictions,
             preferences,
+            hook_choices,
+            default_home,
             plugins,
             destination: None,
         })

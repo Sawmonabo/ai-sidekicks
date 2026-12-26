@@ -40,18 +40,17 @@ impl CodexAppServerConnection {
         method: &str,
         params: &Params,
         timeout: Duration,
-        withdrawn: &CancellationToken,
-        run_id: RunId,
+        guards: &[&CancellationToken],
         submission: Option<&ContinueDispatch>,
     ) -> Result<Box<RawValue>, CodexError> {
         let Some(submission) = submission else {
             return self
-                .request_turn_start(method, params, timeout, run_id, withdrawn)
+                .request_guarded_start_within(method, params, timeout, guards, None)
                 .await;
         };
         let queued = || submission.queued();
         let dispatch = Dispatch::Guarded {
-            guards: &[withdrawn],
+            guards,
             selection: None,
             on_queued: Some(&queued),
         };

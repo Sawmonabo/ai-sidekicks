@@ -45,7 +45,6 @@ use crate::delivery::memory::read_codex_error_kind;
 use crate::exec_relay::session_environments::{
     SessionEnvironment, SessionEnvironmentKind, add_codex_session_environment,
 };
-use crate::hooks::pause::targets::AIMED_TOOLS;
 use crate::mcp::session_table::{
     CodexLoadedServers, CodexSessionTableInput, compose_codex_session_table,
 };
@@ -229,14 +228,14 @@ impl CodexSideQuestions {
             settings.level = PermissionLevel::Readonly;
             let read_only_profile =
                 compose_codex_profile_name(settings.level, &settings.profile_folders);
-            let hook = copy_message_hook(&service).await?;
+            let hook = ThreadHooks::for_copy(&service, &connection, &payment.admission).await?;
             let reply = request_copy_fork(
                 &connection,
-                hook.as_ref(),
+                &hook,
                 &mut settings,
                 &record.thread_id,
                 is_project_untrusted_for(params.purpose),
-                &payment.guards(&stop),
+                &[&stop],
             )
             .await?;
             let copy_thread_id = read_copy_thread_id(&service, &record.thread_id, &reply)?;
@@ -275,8 +274,8 @@ impl CodexSideQuestions {
         drop(claim);
         let started = async {
             assert_active_permission_profile(&reply, &read_only_profile, THREAD_FORK_METHOD)?;
-            if let Some(hook) = hook {
-                hook.confirm(&connection, &copy_thread_id, &reply).await?;
+            hook.confirm(&connection, &copy_thread_id, &reply).await?;
+            if hook.routes_copy() {
                 service.confirm_copy_hook(&copy_thread_id, &stop, &connection);
             }
             let environment_id = add_codex_session_environment(
@@ -643,7 +642,7 @@ fn is_project_untrusted_for(purpose: SideQuestionPurpose) -> bool {
 // A copy runs unwrapped. Remove its channel grant before the first fork or a resend.
 async fn request_copy_fork(
     connection: &CodexAppServerConnection,
-    hook: Option<&ThreadHooks>,
+    hook: &ThreadHooks,
     settings: &mut CodexThreadSettings,
     thread_id: &str,
     is_project_untrusted: bool,
@@ -662,9 +661,7 @@ async fn request_copy_fork(
         purpose,
         move |loaded| async move {
             let mut fork = compose_copy_fork(settings, thread_id.to_owned(), &loaded);
-            if let Some(hook) = hook {
-                hook.apply(&mut fork.config);
-            }
+            hook.apply(&mut fork.config);
             set_codex_project_config(
                 &mut fork.config,
                 &settings.working_directory,
@@ -674,7 +671,7 @@ async fn request_copy_fork(
             )
             .await;
             connection
-                .request_guarded_start(THREAD_FORK_METHOD, &fork, guards)
+                .request_guarded_start(THREAD_FORK_METHOD, &fork, &hook.guards(guards))
                 .await
         },
     )
@@ -695,12 +692,6 @@ pub(crate) fn read_copy_thread_id(
         });
     }
     Ok(id)
-}
-
-// A copy has no tool servers. Give it only the check for calls aimed at another agent where
-// the service itself runs no command hooks, including when joining an existing service.
-async fn copy_message_hook(service: &CodexService) -> Result<Option<ThreadHooks>, CodexError> {
-    ThreadHooks::for_copy(service, format!("^({})$", AIMED_TOOLS.join("|"))).await
 }
 
 // The fork of `thread_id` a side question's copy runs on: ephemeral, its turns left out, asking

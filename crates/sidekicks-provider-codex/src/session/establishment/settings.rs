@@ -137,6 +137,7 @@ impl CodexSessionEstablishment {
         session_id: SessionId,
         call: CodexCall<'_>,
     ) -> Result<(), CodexError> {
+        call.bind_hooks(settings)?;
         call.prepare_profile(
             settings,
             session_id,
@@ -144,8 +145,7 @@ impl CodexSessionEstablishment {
             true,
         )
         .await?;
-        settings.skill_pack = call.service.load_skill_pack(session_id).await?;
-        call.check()
+        call.refresh_settings(settings, session_id).await
     }
 
     /// A copy can be paid for by a different account from the stored conversation.
@@ -247,6 +247,7 @@ impl CodexSessionEstablishment {
             })
             .map_err(|error| config_error("environment", "the commands' environment", error))?;
         let thread_settings = CodexThreadSettings {
+            hook_admission: None,
             skill_pack: Arc::default(),
             agent: dependencies.agent.clone(),
             agent_hooks: None,
@@ -408,6 +409,7 @@ impl CodexSessionRecord {
         destination: Option<&SelectedModel>,
     ) -> Result<CodexThreadSettings, CodexError> {
         let mut settings = self.thread_settings.clone();
+        call.bind_hooks(&mut settings)?;
         if let Some(agent) = &settings.agent {
             settings.auto_memory = call
                 .current_agent_memory(agent, self.session_id, &settings.working_directory)
@@ -441,6 +443,8 @@ impl CodexSessionRecord {
             .data_folder
             .join(crate::lifecycle::CODEX_HELPER_ROLES_FOLDER_NAME);
         call.prepare_profile(&mut settings, self.session_id, &roles, false)
+            .await?;
+        call.refresh_settings(&mut settings, self.session_id)
             .await?;
         Ok(settings)
     }

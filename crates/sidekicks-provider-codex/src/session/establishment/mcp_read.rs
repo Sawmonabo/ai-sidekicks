@@ -26,6 +26,7 @@ use crate::mcp::session_table::{
 };
 use crate::mcp::{codex_binding_folder, observe_in_codex_layers, read_codex_config_layers};
 use crate::permission_level::codex_repository_root;
+use crate::service::hook_listing::HookAdmission;
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::service::supervisor::CodexService;
@@ -95,11 +96,42 @@ pub(crate) struct CodexCall<'a> {
     pub(super) service: &'a CodexService,
     /// The selected service's confirmed payer.
     pub(super) account: &'a ProviderAccountId,
+    /// Copies retain their primary's admission on a detached connection.
+    pub(in crate::session) copy_admission: Option<&'a Arc<HookAdmission>>,
     /// The primary connection on which the conversation was requested.
     pub(in crate::session) connection: &'a CodexAppServerConnection,
 }
 
 impl<'a> CodexCall<'a> {
+    /// Pin the actual login before the first managed settings read.
+    pub(super) fn bind_hooks(self, settings: &mut CodexThreadSettings) -> Result<(), CodexError> {
+        settings.hook_admission = Some(match self.copy_admission {
+            Some(admission) => {
+                admission.verify(self.service)?;
+                Arc::clone(admission)
+            }
+            None => HookAdmission::capture(self.service, self.connection, self.account)?,
+        });
+        Ok(())
+    }
+
+    /// Use the same refresh for the initial launch and replacement forks.
+    pub(super) async fn refresh_settings(
+        self,
+        settings: &mut CodexThreadSettings,
+        session_id: sidekicks_contracts::session::id::SessionId,
+    ) -> Result<(), CodexError> {
+        // Only a connection serving a managed publication can install a pack.
+        // A replacement without one cannot inherit the old account's grants.
+        settings.skill_pack = if self.connection.files.is_some() {
+            self.service.load_skill_pack(session_id).await?
+        } else {
+            Arc::default()
+        };
+        settings.hook_admission()?.verify(self.service)?;
+        self.check()
+    }
+
     /// Capture a confirmed payer before preparing a launch. Reject a stale binding.
     pub(crate) fn new(
         service: &'a CodexService,
@@ -110,6 +142,7 @@ impl<'a> CodexCall<'a> {
             service,
             account,
             connection,
+            copy_admission: None,
         };
         call.check()?;
         Ok(call)
@@ -159,6 +192,7 @@ pub(crate) async fn compose_codex_call_table(
         service,
         account,
         connection,
+        ..
     } = call;
     let mut effective = settings.clone();
     let grants = if let Some(opened) = opened {
@@ -381,7 +415,15 @@ pub(crate) async fn compose_codex_call_table(
         opened.admit_entries(&servers, retained)?;
     }
     let verify_empty = opened.is_some() || settings.agent_hooks.is_some();
-    let hooks = ThreadHooks::prepare(service, &servers, rows, verify_empty).await?;
+    let hooks = ThreadHooks::prepare(
+        service,
+        connection,
+        settings.hook_admission()?,
+        &servers,
+        rows,
+        verify_empty,
+    )
+    .await?;
     call.check()?;
     Ok((servers, hooks))
 }

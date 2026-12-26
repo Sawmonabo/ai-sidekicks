@@ -81,7 +81,6 @@ impl CodexSessionEstablishment {
                 .record
                 .fresh_thread_settings(&self.dependencies.services, call, None)
                 .await?;
-            settings.skill_pack = service.load_skill_pack(task.record.session_id).await?;
             // Thread registrations survive a crash. Only a thread still loaded
             // by this same service can hold the original listener address.
             let loaded = task.record.daemon_tool_servers.is_some()
@@ -277,7 +276,7 @@ impl CodexSessionEstablishment {
                 .as_ref()
                 .zip(tool_servers.as_ref())
                 .is_some_and(|(prior, next)| prior.same_addresses(next));
-        let changed = loaded && !verified;
+        let changed = resumed.needs_hook_fork || (loaded && !verified);
         // A loaded thread can ignore the resume overrides. Keep the new preference,
         // but require a fork before a turn can inherit the previous notes or grant.
         let prior = &task.record.thread_settings;

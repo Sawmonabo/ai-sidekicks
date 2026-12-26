@@ -28,6 +28,7 @@ use crate::service::supervisor::test_service::{
     test_codex_service_dependencies,
 };
 use crate::service::supervisor::{CodexService, CodexServiceSocket};
+use crate::service::trust::ThreadHooks;
 use crate::session::detached_conversation::{CodexDetachedFrames, CodexDetachedReceiver};
 use crate::session::errors::CodexError;
 use crate::session::side_questions::test_copies::{
@@ -295,10 +296,27 @@ async fn a_session_ask_copy_refuses_a_pre_approved_write_and_leaves_no_file() {
         settings.level = PermissionLevel::Readonly;
         let read_only_profile =
             compose_codex_profile_name(settings.level, &settings.profile_folders);
-        let forked =
-            request_copy_fork(&connection, None, &mut settings, &session_thread, true, &[])
-                .await
-                .expect("the copy forks");
+        let admission = crate::service::hook_listing::HookAdmission::capture(
+            &service,
+            &service.connection().expect("the primary stays connected"),
+            &service
+                .provider_account_id()
+                .expect("the service has a payer"),
+        )
+        .expect("the payer can open a copy");
+        let hooks = ThreadHooks::for_copy(&service, &connection, &admission)
+            .await
+            .expect("the copy's hooks are prepared");
+        let forked = request_copy_fork(
+            &connection,
+            &hooks,
+            &mut settings,
+            &session_thread,
+            true,
+            &[],
+        )
+        .await
+        .expect("the copy forks");
         let copy_thread = read_thread(&forked, THREAD_FORK_METHOD)
             .expect("the fork names its copy")
             .id;

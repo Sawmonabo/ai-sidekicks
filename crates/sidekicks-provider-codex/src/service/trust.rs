@@ -7,15 +7,18 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
+use tokio_util::sync::CancellationToken;
 
+use self::personal::PersonalHooks;
+use crate::hooks::pause::targets::AIMED_TOOLS;
 use crate::service::command_line::{
     CODEX_HOOK_TIMEOUT, CodexHookCommands, TerminalServiceHooks, read_terminal_service_hooks,
     write_config_override,
 };
 use crate::service::home::CodexServiceKind;
 use crate::service::hook_listing::{
-    CodexHookListTarget, HooksListReply, HooksListRow, SESSION_FLAGS_HOOK_SOURCE, list_hooks,
-    sole_entry_for,
+    CodexHookListTarget, HookAdmission, HooksListReply, HooksListRow, SESSION_FLAGS_HOOK_SOURCE,
+    list_hooks, sole_entry_for,
 };
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
@@ -27,6 +30,7 @@ use crate::thread::view::read_thread_paths;
 use crate::transport::connection::CodexAppServerConnection;
 
 mod discovery;
+mod personal;
 pub(super) use discovery::HookCache;
 
 struct HookIdentity {
@@ -45,6 +49,7 @@ struct HookRows {
 /// The declarations and identities from the accepted request, kept together through retries.
 pub(crate) struct ThreadHooks {
     expected: Arc<HookRows>,
+    personal: PersonalHooks,
     inherited: bool,
     verify_empty: bool,
     /// Whether the final server table admitted the daemon's tools.
@@ -62,6 +67,8 @@ impl ThreadHooks {
     /// identify every declaration before it receives the start, fork or resume.
     pub(crate) async fn prepare(
         service: &CodexService,
+        connection: &CodexAppServerConnection,
+        admission: &Arc<HookAdmission>,
         servers: &Map<String, Value>,
         agent_rows: Vec<CodexHookRow>,
         verify_empty: bool,
@@ -76,6 +83,7 @@ impl ThreadHooks {
         rows.extend(agent_rows);
         Ok(Self {
             expected: discovery::discover(service, rows, private).await?,
+            personal: PersonalHooks::prepare(service, connection, admission).await?,
             inherited: false,
             verify_empty,
             has_daemon,
@@ -86,27 +94,48 @@ impl ThreadHooks {
     /// Fails when this installation cannot supply or identify a required hook.
     pub(crate) async fn for_copy(
         service: &CodexService,
-        matcher: String,
-    ) -> Result<Option<Self>, CodexError> {
-        if let Some(inherited) = Self::inherited(service).await? {
-            return Ok(Some(inherited));
+        connection: &CodexAppServerConnection,
+        admission: &Arc<HookAdmission>,
+    ) -> Result<Self, CodexError> {
+        if let Some(mut inherited) = Self::inherited(service).await? {
+            inherited.personal = PersonalHooks::prepare(service, connection, admission).await?;
+            return Ok(inherited);
         }
-        let commands = match terminal_commands(service)? {
-            TerminalServiceHooks::NoHooks => return Ok(None),
-            TerminalServiceHooks::Daemon(commands) => commands,
+        let rows = match terminal_commands(service)? {
+            TerminalServiceHooks::NoHooks => Vec::new(),
+            TerminalServiceHooks::Daemon(commands) => {
+                vec![commands.pre_tool_gate(format!("^({})$", AIMED_TOOLS.join("|")))]
+            }
             TerminalServiceHooks::ProgramReplaced => {
                 return Err(refusal(
                     "The daemon changed while preparing the Codex hooks.",
                 ));
             }
         };
-        let gate = commands.pre_tool_gate(matcher);
-        Ok(Some(Self {
-            expected: discovery::discover(service, vec![gate], false).await?,
+        Ok(Self {
+            expected: discovery::discover(service, rows, false).await?,
+            personal: PersonalHooks::prepare(service, connection, admission).await?,
             inherited: false,
             verify_empty: false,
             has_daemon: false,
-        }))
+        })
+    }
+
+    /// Only an actual command gate entitles a copy to routing on its primary.
+    pub(crate) fn routes_copy(&self) -> bool {
+        !self.expected.rows.is_empty()
+    }
+
+    /// Keep the personal selection current through the transport's last check.
+    pub(crate) fn guards<'a>(
+        &'a self,
+        existing: &[&'a CancellationToken],
+    ) -> Vec<&'a CancellationToken> {
+        existing
+            .iter()
+            .copied()
+            .chain(self.personal.guards())
+            .collect()
     }
 
     /// A terminal owned by this daemon can be waiting for a safe replacement. Refuse new
@@ -118,22 +147,28 @@ impl ThreadHooks {
         };
         Ok(Some(Self {
             expected: discovery::discover(service, commands.rows(), false).await?,
+            personal: PersonalHooks::default(),
             inherited: true,
             verify_empty: false,
             has_daemon: false,
         }))
     }
 
-    /// Apply the thread's declarations and only their own trust records.
+    /// Keep app declarations and personal file approvals in one session layer.
     pub(crate) fn apply(&self, config: &mut Option<Map<String, Value>>) {
-        if self.inherited || self.expected.rows.is_empty() {
+        if self.inherited || self.expected.rows.is_empty() && !self.personal.needs_confirmation() {
             return;
         }
+        let config = config.get_or_insert_default();
         let mut hooks = compose_codex_hooks_config(&self.expected.rows);
-        hooks.insert("state".to_owned(), self.expected.state());
-        config
-            .get_or_insert_default()
-            .insert(HOOKS_KEY.to_owned(), Value::Object(hooks));
+        let mut state = self.expected.state();
+        self.personal.apply(config, &mut state);
+        if !state.is_empty() {
+            hooks.insert("state".to_owned(), Value::Object(state));
+        }
+        if !hooks.is_empty() {
+            config.insert(HOOKS_KEY.to_owned(), Value::Object(hooks));
+        }
     }
 
     /// Fails if the actual conversation lacks a required hook or trusts another declaration.
@@ -143,19 +178,49 @@ impl ThreadHooks {
         thread_id: &str,
         thread: &RawValue,
     ) -> Result<(), CodexError> {
-        if self.expected.rows.is_empty() && !self.verify_empty {
-            return Ok(());
+        if !self.check_loaded(connection, thread_id, thread).await? {
+            return Err(refusal("Codex loaded different personal hook settings."));
         }
-        let reply = list_hooks(connection, CodexHookListTarget::Conversation(thread_id))
-            .await
-            .map_err(list_failure)?;
+        Ok(())
+    }
+
+    /// A loaded writer may retain an earlier personal selection. Keep observing
+    /// its turn but never reuse it without a checked fork. The daemon's gates
+    /// and the login that authorized the request are still mandatory.
+    pub(crate) async fn check_loaded(
+        &self,
+        connection: &CodexAppServerConnection,
+        thread_id: &str,
+        thread: &RawValue,
+    ) -> Result<bool, CodexError> {
+        let guards = self.personal.admission_guards();
+        if guards.iter().any(|guard| guard.is_cancelled()) {
+            return Err(crate::service::command::changed_command_home());
+        }
+        if self.expected.rows.is_empty()
+            && !self.verify_empty
+            && !self.personal.needs_confirmation()
+        {
+            return Ok(true);
+        }
+        let reply = list_hooks(
+            connection,
+            CodexHookListTarget::Conversation(thread_id),
+            &guards,
+        )
+        .await
+        .map_err(list_failure)?;
         let cwd = read_thread_paths(thread)
             .cwd
             .ok_or_else(|| refusal("Codex did not report this conversation’s working folder."))?;
         let entry = sole_entry_for(reply, &cwd).ok_or_else(|| {
             refusal("Codex did not list hooks for this conversation’s working folder.")
         })?;
-        self.expected.confirm(&HooksListReply { data: vec![entry] })
+        let reply = HooksListReply { data: vec![entry] };
+        if !self.expected.rows.is_empty() || self.verify_empty {
+            self.expected.confirm(&reply)?;
+        }
+        Ok(self.personal.confirm(&reply).is_ok())
     }
 }
 
@@ -202,7 +267,7 @@ impl TerminalHooks {
         connection: &CodexAppServerConnection,
     ) -> Result<TerminalVerification, CodexError> {
         if self.commands.is_some() {
-            let reply = list_hooks(connection, CodexHookListTarget::ServiceFolder)
+            let reply = list_hooks(connection, CodexHookListTarget::ServiceFolder, &[])
                 .await
                 .map_err(list_failure)?;
             self.expected.confirm(&reply)?;
@@ -258,7 +323,7 @@ pub(super) async fn verify_retained_terminal(
     service: &CodexService,
     connection: &CodexAppServerConnection,
 ) -> Result<TerminalVerification, CodexError> {
-    let reply = list_hooks(connection, CodexHookListTarget::ServiceFolder)
+    let reply = list_hooks(connection, CodexHookListTarget::ServiceFolder, &[])
         .await
         .map_err(list_failure)?;
     let listed = listed_rows(&reply, SESSION_FLAGS_HOOK_SOURCE)?;
@@ -283,13 +348,11 @@ pub(super) async fn verify_retained_terminal(
 
 impl HookRows {
     // Only the trust field is ours. A person's disabled state must remain effective.
-    fn state(&self) -> Value {
-        Value::Object(
-            self.identities
-                .iter()
-                .map(|row| (row.key.clone(), json!({"trusted_hash": row.hash})))
-                .collect(),
-        )
+    fn state(&self) -> Map<String, Value> {
+        self.identities
+            .iter()
+            .map(|row| (row.key.clone(), json!({"trusted_hash": row.hash})))
+            .collect()
     }
 
     fn confirm(&self, reply: &HooksListReply) -> Result<(), CodexError> {
@@ -622,6 +685,7 @@ mod tests {
                 .expect("the provider's identities");
             let prepared = ThreadHooks {
                 expected: Arc::new(HookRows { rows, identities }),
+                personal: Default::default(),
                 inherited: false,
                 verify_empty: false,
                 has_daemon: true,

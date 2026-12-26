@@ -21,9 +21,8 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    CodexCopyStops, CodexSideQuestion, CodexSideQuestionAnswer, CodexSideQuestions,
-    copy_message_hook, deliver_answer, is_project_untrusted_for, read_copy_thread_id,
-    request_copy_fork, start_turn,
+    CodexCopyStops, CodexSideQuestion, CodexSideQuestionAnswer, CodexSideQuestions, deliver_answer,
+    is_project_untrusted_for, read_copy_thread_id, request_copy_fork, start_turn,
 };
 use crate::app_server_protocol::THREAD_FORK_METHOD;
 use crate::exec_relay::session_environments::{
@@ -33,8 +32,10 @@ use crate::exec_relay::session_environments::{
 use crate::output_speed::read_codex_declared_tier;
 use crate::permission_level::compose_codex_profile_name;
 use crate::pricing::CodexRecorderPricing;
+use crate::service::hook_listing::HookAdmission;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::running_turns::CodexTurnLease;
+use crate::service::trust::ThreadHooks;
 use crate::session::detached_conversation::{
     CodexDetachedFrames, CodexDetachedReceiver, file_received_usage, read_detached_turn,
     stop_detached_turn,
@@ -82,9 +83,8 @@ pub(crate) struct CopyPayment {
     pub(crate) account: ProviderAccountId,
     primary: Arc<CodexAppServerConnection>,
     disconnected: CancellationToken,
-    withdrawn: CancellationToken,
-    admission: Arc<CancellationToken>,
-    key: Option<CancellationToken>,
+    /// Retain the payer checked before the first settings read.
+    pub(super) admission: Arc<HookAdmission>,
 }
 
 impl CopyPayment {
@@ -94,19 +94,12 @@ impl CopyPayment {
         account: &ProviderAccountId,
         primary: &Arc<CodexAppServerConnection>,
     ) -> Result<Self, CodexError> {
-        let dependencies = service.dependencies();
-        let admission = dependencies.admit_command(account)?;
-        let key = dependencies.switching.key_start(service, account);
-        let withdrawn = service
-            .current_payment(account, primary)
-            .ok_or_else(changed_payer)?;
+        let admission = HookAdmission::capture(service, primary, account)?;
         Ok(Self {
             account: account.clone(),
             primary: Arc::clone(primary),
             disconnected: primary.disconnected(),
-            withdrawn,
             admission,
-            key,
         })
     }
 
@@ -116,19 +109,16 @@ impl CopyPayment {
         service: &'a CodexService,
     ) -> Result<CodexCall<'a>, CodexError> {
         self.check(service)?;
-        CodexCall::new(service, &self.account, &self.primary)
+        let mut call = CodexCall::new(service, &self.account, &self.primary)?;
+        call.copy_admission = Some(&self.admission);
+        Ok(call)
     }
 
     /// A queued fork or turn needs the original registration and key. Withdrawing
     /// a key must not interrupt a turn that Codex already accepted.
     pub(crate) fn guards<'a>(&'a self, stop: &'a CancellationToken) -> Vec<&'a CancellationToken> {
-        let mut guards = vec![
-            stop,
-            &self.disconnected,
-            &self.withdrawn,
-            self.admission.as_ref(),
-        ];
-        guards.extend(self.key.as_ref());
+        let mut guards = self.admission.guards();
+        guards.push(stop);
         guards
     }
 
@@ -136,15 +126,13 @@ impl CopyPayment {
     pub(crate) async fn ended(&self) {
         tokio::select! {
             () = self.disconnected.cancelled() => {}
-            () = self.withdrawn.cancelled() => {}
+            () = self.admission.payment().cancelled() => {}
         }
     }
 
     fn check(&self, service: &CodexService) -> Result<(), CodexError> {
-        if self.admission.is_cancelled()
-            || self.withdrawn.is_cancelled()
-            || !service.serves_account_on(&self.account, &self.primary)
-        {
+        self.admission.verify(service)?;
+        if !service.serves_account_on(&self.account, &self.primary) {
             return Err(changed_payer());
         }
         Ok(())
@@ -327,14 +315,14 @@ pub(crate) async fn fork_resting_copy(
     let connection = service.open_detached_connection(events).await?;
     let claim = service.begin_thread_claim();
     // An error from here drops the connection, which ends the copy.
-    let hook = copy_message_hook(&service).await?;
+    let hook = ThreadHooks::for_copy(&service, &connection, &payment.admission).await?;
     payment.check(&service)?;
     let overflow = frames.overflow();
-    let mut guards = payment.guards(&overflow);
+    let mut guards = vec![&overflow];
     guards.extend(stop);
     let reply = request_copy_fork(
         &connection,
-        hook.as_ref(),
+        &hook,
         &mut settings,
         &resume.resume_handle,
         is_project_untrusted,
@@ -343,9 +331,7 @@ pub(crate) async fn fork_resting_copy(
     .await?;
     let thread_id = read_copy_thread_id(&service, &resume.resume_handle, &reply)?;
     claim.mark_own(thread_id.clone());
-    if let Some(hook) = &hook {
-        hook.confirm(&connection, &thread_id, &reply).await?;
-    }
+    hook.confirm(&connection, &thread_id, &reply).await?;
     let read_only_profile =
         compose_codex_profile_name(PermissionLevel::Readonly, &settings.profile_folders);
     assert_active_permission_profile(&reply, &read_only_profile, THREAD_FORK_METHOD)?;
@@ -363,7 +349,7 @@ pub(crate) async fn fork_resting_copy(
     payment.check(&service)?;
     let registration = Arc::new(connection.disconnected());
     service.register_side_question_thread(thread_id.clone(), resume.session_id, &registration)?;
-    if hook.is_some() {
+    if hook.routes_copy() {
         service.confirm_copy_hook(&thread_id, &registration, &primary);
     }
     Ok((

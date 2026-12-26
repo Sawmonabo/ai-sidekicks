@@ -103,22 +103,45 @@ impl Preferences {
                 Some(json!(names))
             });
         }
-        // Codex applies feature names in sorted order, so connectors wins
-        // over apps. Keep one effective switch in the managed user layer.
-        let apps = if config
-            .get("features")
-            .is_some_and(|features| features.get("connectors").is_some())
-        {
-            "features.connectors"
-        } else {
-            "features.apps"
-        };
-        choices.select(config, apps, |entry| entry.as_bool().map(Value::from));
-        if let Some(value) = choices.0.remove(apps) {
-            choices.0.insert("features.apps".to_owned(), value);
-            choices
-                .0
-                .insert("features.connectors".to_owned(), Value::Null);
+        choices.aliased_switch(config, "apps", "connectors");
+        choices.aliased_switch(config, "hooks", "codex_hooks");
+        // Only declarations belong in the managed file. Each thread gets
+        // the matching user approvals for its own provider-reported keys.
+        let events = [
+            "PreModelRequest",
+            "PostModelRequest",
+            "PreToolUse",
+            "PermissionRequest",
+            "PostToolUse",
+            "PreCompact",
+            "PostCompact",
+            "SessionStart",
+            "SessionEnd",
+            "UserPromptSubmit",
+            "SubagentStart",
+            "SubagentStop",
+            "Stop",
+            "Interrupt",
+        ];
+        // Native discovery parses one TOML table. Filtering out just one
+        // malformed event would revive its siblings. Preserve arrays intact
+        // for the native decoder and keep hooks.json independent.
+        let hooks = config.get("hooks").and_then(toml::Value::as_table);
+        let readable = events.iter().all(|event| {
+            hooks
+                .and_then(|table| table.get(*event))
+                .is_none_or(toml::Value::is_array)
+        });
+        for event in events {
+            let entry = hooks
+                .filter(|_| readable)
+                .and_then(|table| table.get(event));
+            choices.0.insert(
+                format!("hooks.{event}"),
+                entry
+                    .and_then(|value| serde_json::to_value(value).ok())
+                    .unwrap_or(Value::Null),
+            );
         }
         choices.select(config, "apps", policy::apps);
         // V2 counts the lead. Codex adds the lead itself only when it falls back
@@ -173,6 +196,26 @@ impl Preferences {
             .unwrap_or_default())
     }
 
+    // Codex applies feature names in sorted order, so the last present
+    // spelling wins. Keep only the canonical key in the managed layer.
+    fn aliased_switch(&mut self, config: &toml::Table, current: &str, alias: &str) {
+        let selected = [current, alias]
+            .into_iter()
+            .filter(|name| {
+                config
+                    .get("features")
+                    .is_some_and(|features| features.get(*name).is_some())
+            })
+            .max()
+            .unwrap_or(current);
+        let path = format!("features.{selected}");
+        self.select(config, &path, |entry| entry.as_bool().map(Value::from));
+        if let Some(value) = self.0.remove(&path) {
+            self.0.insert(format!("features.{current}"), value);
+            self.0.insert(format!("features.{alias}"), Value::Null);
+        }
+    }
+
     fn select(
         &mut self,
         config: &toml::Table,
@@ -194,6 +237,26 @@ impl Preferences {
         if let Some(value) = choice {
             self.0.insert(name.to_owned(), value);
         }
+    }
+
+    /// Track only the personal declarations. This digest marks an edit,
+    /// never approval to run a command.
+    pub(crate) fn hook_declarations(&self) -> Option<[u8; 32]> {
+        let mut hasher = blake3::Hasher::new();
+        let mut any = false;
+        for (key, value) in &self.0 {
+            if key.starts_with("hooks.") && !value.is_null() {
+                any = true;
+                serde_json::to_writer(&mut hasher, &(key, value))
+                    .expect("JSON values can be written to a hasher");
+            }
+        }
+        any.then(|| *hasher.finalize().as_bytes())
+    }
+
+    /// A project toggle cannot undo a personal opt-out.
+    pub(crate) fn hooks_disabled(&self) -> bool {
+        self.0.get("features.hooks") == Some(&Value::Bool(false))
     }
 
     pub(super) fn is_selected(&self) -> bool {
@@ -233,6 +296,12 @@ impl Preferences {
                 CODEX_MEMORIES_FEATURE | CODEX_LEGACY_MEMORIES_FEATURE => (
                     value.as_bool(),
                     requirements.memory_pin().map(|(_, state)| state),
+                ),
+                "hooks" => (
+                    value.as_bool(),
+                    requirements
+                        .pin(name)
+                        .or_else(|| requirements.pin("codex_hooks")),
                 ),
                 "apps" => (
                     value.as_bool(),

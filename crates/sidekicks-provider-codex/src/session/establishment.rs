@@ -92,6 +92,7 @@ pub(crate) mod settings;
 enum ResumeKind {
     Cold,
     Held,
+    Reopen,
     LoadedAdoption { was_held: bool },
 }
 
@@ -100,6 +101,7 @@ struct ResumeReply {
     reply: Box<RawValue>,
     fallback: Option<CodexProfileFallback>,
     hooks: ThreadHooks,
+    needs_hook_fork: bool,
 }
 
 /// What the establishment reads and composes through, shared by every session of the driver.
@@ -293,7 +295,7 @@ impl CodexSessionRecord {
             &self.service,
             &connection,
             self.daemon_tool_servers.as_ref(),
-            ResumeKind::Held,
+            ResumeKind::Reopen,
         )
         .await;
         if matches!(&resumed, Err(CodexError::Transport { cause: Some(error), .. })
@@ -313,6 +315,7 @@ impl CodexSessionRecord {
         )
         .await;
         self.thread_settings = settings;
+        self.thread_settings.hook_admission = None;
         self.thread_settings.applied_effort = self
             .settle_opening_settings(call, &resumed.reply, None)
             .await?;
@@ -521,7 +524,7 @@ impl CodexSessionEstablishment {
                     .send_start(async {
                         let payer = call.hold()?;
                         let reply = start_connection
-                            .request(THREAD_START_METHOD, &start)
+                            .request_guarded_start(THREAD_START_METHOD, &start, &hooks.guards(&[]))
                             .await?;
                         Ok((reply, hooks, compaction, deferred_speed, payer))
                     })
@@ -703,6 +706,7 @@ impl CodexSessionEstablishment {
             helpers,
             answer_steer: _,
         } = established;
+        record.thread_settings.hook_admission = None;
         let is_resumed = matches!(context_start, CodexContextStart::Kept(_));
         let base = if is_resumed {
             // The list read before the resume is stale; a fresh read follows the next request.

@@ -439,10 +439,10 @@ async fn request_codex_fork(
                     }
                 }
                 let _payer = call.hold()?;
-                connection
-                    .request(THREAD_FORK_METHOD, &fork)
-                    .await
-                    .map(|reply| (reply, hooks))
+                let reply = connection
+                    .request_guarded_start(THREAD_FORK_METHOD, &fork, &hooks.guards(&[]))
+                    .await?;
+                Ok((reply, hooks))
             }
         },
     )
@@ -670,6 +670,8 @@ async fn move_record_to_fork(
     }
     let forked_thread_id = forked.thread_id.clone();
     let previous_settings = forked.install(record, connection, profile_fallback);
+    // Only recovery forks still have a continuation to authorize.
+    record.thread_settings.hook_admission = None;
     service.move_agent_root(&pre_fork_thread_id, &record.thread_id);
     reservation.commit();
     record.daemon_tool_servers = tool_servers.take();

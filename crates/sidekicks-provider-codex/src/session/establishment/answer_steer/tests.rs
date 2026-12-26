@@ -10,6 +10,7 @@ use sidekicks_std::mutex_lock::lock;
 
 use super::{CodexAnswerSteer, CodexAnswerTarget};
 use crate::run::routes::CodexRunBinding;
+use crate::service::hook_listing::HookAdmission;
 use crate::session::establishment::continuation::CODEX_CONTINUATION_TEXT;
 use crate::session::test_fixture::TestCodexSession;
 
@@ -37,13 +38,19 @@ async fn a_refused_answer_turn_fails_the_lead_and_gives_its_answers_back() {
         .insert(run_id, hand.clone());
     let steers = session.answer_steers();
     session.task.record.binding_id = Some(binding_id.clone());
+    let connection = session
+        .scripted
+        .service
+        .connection()
+        .expect("the scripted dial");
+    let record = &mut session.task.record;
+    record.thread_settings.hook_admission = Some(
+        HookAdmission::capture(&record.service, &connection, &record.provider_account_id)
+            .expect("the opening's login"),
+    );
     let target = CodexAnswerTarget::capture(
-        &session.task.record,
-        &session
-            .scripted
-            .service
-            .connection()
-            .expect("the scripted dial"),
+        record,
+        &connection,
         CodexRunBinding {
             session_id,
             binding_id,
