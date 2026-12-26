@@ -145,15 +145,9 @@ impl Continuations {
 }
 
 impl CodexSessionEstablishment {
-    /// Continues each lead run of `live_runs` whose turns the end of its service cut, on the
-    /// conversation `record` holds on `connection` as the resume read it, `resumed`, its
-    /// deliveries on `binding`. On the daemon's own service, with the conversation idle, its cut
-    /// turns are ended in the log as the daemon's restart interrupted them, and one turn started
-    /// with Codex's own continuation words is held as the run's next turn: the run answers
-    /// `StillRunning`, or `Gone` where Codex refused the turn; the lead `held_run_continue` names
-    /// has the person's answers after the words. On a service the daemon only joined, the turn
-    /// Codex continued it in is adopted instead, as `adopt_continued_turns` says. A run whose cut
-    /// turn's end could not be written is not taken, and answers as Codex's listing has it.
+    /// Adopt continuations Codex started on a joined service. On the daemon's own idle
+    /// service, start one turn for each eligible lead after recording its cut turns' ends.
+    /// A failed write leaves the run as Codex listed it.
     pub(super) async fn continue_cut_runs(
         &self,
         record: &mut CodexSessionRecord,
@@ -215,13 +209,8 @@ impl CodexSessionEstablishment {
         continued
     }
 
-    /// Carries the person's answers `held_run_continue` holds to its lead where `continued`, the
-    /// runs the cut turns' continue took, holds no turn carrying them yet. A lead with a
-    /// continuation Codex still runs has it marked held, so its end leaves the lead live, and
-    /// answers the steer owed it; a lead with no turn Codex runs, on an idle conversation, has
-    /// its cut turns ended and a turn started with Codex's continuation words and the answers,
-    /// added to `continued`. A lead the daemon's own service's continue already took, or one
-    /// whose cut turns' end could not be written, is left as it stands.
+    /// Return a steer for an active continuation, holding its end until the answers settle.
+    /// An idle lead gets its own turn unless its answers went with a cut turn's continuation.
     #[expect(
         clippy::too_many_arguments,
         reason = "the resume's record, connection, runs, status, turns, binding and continues"
@@ -245,7 +234,7 @@ impl CodexSessionEstablishment {
         let held = held_run_continue?;
         let run = live_runs
             .iter()
-            .find(|run| run.run_id == held.lead_run_id)?;
+            .find(|run| run.run_id == held.lead_run_id && run.is_lead() && !run.is_stopping)?;
         let existing = continued
             .runs
             .iter()
@@ -545,13 +534,20 @@ impl CodexSessionEstablishment {
         let _payer = record
             .service
             .hold_payer(&record.provider_account_id, connection)?;
-        let delivery = RunDelivery::for_existing(&self.dependencies.execution_postures, run.run_id);
+        // Recovery can list an existing turn even if it could not restore the
+        // run's grant. Starting another turn requires that grant.
+        let delivery = RunDelivery::for_existing(
+            &self.dependencies.execution_postures,
+            record.session_id,
+            run.run_id,
+        )
+        .ok_or(CodexError::TurnWithdrawn { run_id: run.run_id })?;
         let authority = check_turn_authority(
             record,
             &self.dependencies.config_forks,
             connection,
             None,
-            delivery.as_ref().map(|gate| (run.run_id, gate)),
+            Some((run.run_id, &delivery)),
         )
         .await?;
         if let CodexTurnAuthority::ForkOwed = authority {
@@ -575,7 +571,7 @@ impl CodexSessionEstablishment {
         let (mut params, run_turn) = compose_run_turn(record, connection, request).await?;
         params.turn_trigger = Some(DAEMON_RECOVERY_TURN_TRIGGER.to_owned());
         params.root_turn_id = continuation.root_turn_id;
-        if delivery.is_some_and(|gate| !gate.confirm(run.run_id, &record.running_posture())) {
+        if !delivery.confirm(run.run_id, &record.running_posture()) {
             return Err(CodexError::TurnWithdrawn { run_id: run.run_id });
         }
         let (outcome, confirmed) = receipt::start(
@@ -841,7 +837,7 @@ pub(super) fn find_cut_turns(
     live_runs: &[LiveRunResume],
     listed_turns: &[CodexListedTurn],
 ) -> Option<CutTurns> {
-    if run.subagent_id.is_some() || run.is_stopping || run.run_state != RunState::Running {
+    if !run.is_lead() || run.is_stopping || run.run_state != RunState::Running {
         return None;
     }
     if run.is_held(live_runs) {

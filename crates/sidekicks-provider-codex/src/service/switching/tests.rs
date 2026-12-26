@@ -8,7 +8,7 @@ use secrecy::SecretString;
 use serde_json::{Value, json};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::driver::ProviderAccountFolders;
-use sidekicks_provider::driver::test_registry::{new_run_id, new_session_id};
+use sidekicks_provider::driver::test_registry::new_session_id;
 use sidekicks_provider::port::hook_tool_server::{HookToolAnswer, HookToolCall};
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 use tempfile::TempDir;
@@ -512,7 +512,7 @@ impl TurnFixture {
     // session's task takes it.
     async fn start_a_turn(&self) -> BoxFuture<'static, Result<(), CodexError>> {
         let binding_id = self.session.record_binding().await;
-        let run_id = new_run_id();
+        let run_id = self.session.admit_run().await;
         self.session.task.run_routes.bind_run_delivery(
             run_id,
             CodexRunBinding {

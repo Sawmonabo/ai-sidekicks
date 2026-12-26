@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::test_registry::{new_message_id, new_run_id};
+use sidekicks_provider::driver::test_registry::new_message_id;
 use sidekicks_std::mutex_lock::lock;
 
 use super::CodexRunControl;
@@ -119,7 +119,7 @@ async fn an_interrupt_cancels_only_the_steers_codex_dropped_unechoed() {
 /// The test session's run control, with the run `run_id` live on turn `turn-1`.
 async fn live_run(session: &mut TestCodexSession) -> (Arc<CodexRunControl>, RunId) {
     let binding_id = session.record_binding().await;
-    let run_id = new_run_id();
+    let run_id = session.admit_run().await;
     let session_id = session.task.record.session_id;
     let run_routes = Arc::clone(&session.task.run_routes);
     run_routes.bind_run_delivery(

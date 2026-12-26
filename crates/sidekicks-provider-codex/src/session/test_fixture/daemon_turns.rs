@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
@@ -43,6 +44,26 @@ impl TestDaemonTurnBindings {
         *self.lock() = Some(binding_id);
     }
 
+    /// Admit a test run on the same gate the session checks when it starts a turn.
+    pub(crate) async fn admit(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        execution_posture: ExecutionPosture,
+    ) {
+        self.authority
+            .assert_run_ready(&RunSetupContext {
+                run_id,
+                session_id,
+                opening_words: None,
+                workspace_id: None,
+                parent_run: None,
+                execution_posture,
+            })
+            .await
+            .expect("the test run is admitted");
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<RuntimeBindingId>> {
         lock(&self.binding_id)
     }
@@ -59,20 +80,9 @@ impl DaemonTurnBindingResolver for TestDaemonTurnBindings {
         async move {
             let binding_id =
                 binding.ok_or(DaemonTurnBindingError::NoProviderSession { session_id })?;
-            let authority = Arc::clone(&self.authority);
-            authority
-                .assert_run_ready(&RunSetupContext {
-                    run_id,
-                    session_id,
-                    opening_words: None,
-                    workspace_id: None,
-                    parent_run: None,
-                    execution_posture: test_record_posture(),
-                })
-                .await
-                .expect("the test run is admitted");
+            self.admit(session_id, run_id, test_record_posture()).await;
             Ok(DaemonTurnBinding {
-                delivery: RunDelivery::new(authority),
+                delivery: RunDelivery::new(Arc::clone(&self.authority)),
                 binding_id,
                 agent_id: self.agent_id,
                 step_bound: None,

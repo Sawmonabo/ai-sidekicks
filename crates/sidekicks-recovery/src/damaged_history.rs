@@ -262,7 +262,7 @@ impl DamagedHistory {
                 Ok(()) => self
                     .deps
                     .restart_settle
-                    .settle_ended(session_id, None)
+                    .finish_repair(session_id)
                     .await
                     .map_err(RecoveryActionError::from),
                 Err(release) => Err(RestartSettleError::from(release).into()),

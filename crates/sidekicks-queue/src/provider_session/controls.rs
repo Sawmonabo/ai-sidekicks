@@ -27,7 +27,7 @@ use sidekicks_provider::driver::session_control::{
     PermissionCheck, UpdatePermissionLevelParams, UpdateSessionModeParams,
     permission_level_not_offered,
 };
-use sidekicks_provider::run::posture::{compose_execution_posture, resolve_posture};
+use sidekicks_provider::run::posture::{RunDelivery, compose_execution_posture, resolve_posture};
 use sidekicks_session::console_state::{read_session_mode, session_mode_change_statement};
 use sidekicks_session::directory::lookups::session_exists_statement;
 use sidekicks_session::driver_resolution::read_session_provider;
@@ -74,19 +74,14 @@ pub use reviewed::PermissionTarget;
 
 impl ProviderSessions {
     /// The run's effective access after opening and any queued level changes.
-    /// Fails when the run no longer has a posture.
+    /// Fails when this session no longer holds the run's grant.
     pub(crate) fn posture_for_delivery(
         &self,
         session_id: SessionId,
         run_id: RunId,
-    ) -> Result<sidekicks_provider::run::posture::RunDelivery, ProviderSessionError> {
-        let delivery = sidekicks_provider::run::posture::RunDelivery::new(std::sync::Arc::clone(
-            &self.deps.execution_postures,
-        ));
-        delivery
-            .current(run_id)
-            .ok_or(ProviderSessionError::NoPosture { session_id })?;
-        Ok(delivery)
+    ) -> Result<RunDelivery, ProviderSessionError> {
+        RunDelivery::for_existing(&self.deps.execution_postures, session_id, run_id)
+            .ok_or(ProviderSessionError::NoPosture { session_id })
     }
 
     /// Rechecks a saved Reviewed choice on the actual lead, including after hand-back. A

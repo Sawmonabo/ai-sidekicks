@@ -13,7 +13,6 @@ use sidekicks_provider::driver::session_control::held_run_continue::{
 use sidekicks_provider::driver::session_control::{
     DriverResumeResult, LiveRunResume, ProviderTurnAnswer,
 };
-use sidekicks_provider::driver::test_registry::new_run_id;
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 
@@ -38,7 +37,7 @@ async fn a_persons_restart_carries_the_held_leads_answers_in_place() {
     let mut session = TestCodexSession::start().await;
     // A resume keeps the version the service reported on its binding.
     session.scripted.report_version("codex-cli 0.163.0");
-    let run_id = new_run_id();
+    let run_id = session.admit_run().await;
     let card = ApprovalRequestId::try_from(mint_uuid_v7()).expect("a minted UUID is an ask's id");
     let held_lead_continue = CodexHeldLeadContinue {
         hand: mint_runtime_binding_id(),

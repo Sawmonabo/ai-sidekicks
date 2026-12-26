@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use serde_json::json;
-use sidekicks_provider::driver::test_registry::{new_message_id, new_run_id};
+use sidekicks_provider::driver::test_registry::new_message_id;
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_std::mutex_lock::lock;
 
@@ -27,7 +27,7 @@ const ANSWER_TEXT: &str = "You asked to approve Bash: npm publish. The person ap
 async fn a_refused_answer_turn_fails_the_lead_and_gives_its_answers_back() {
     let mut session = TestCodexSession::start().await;
     let binding_id = session.record_binding().await;
-    let run_id = new_run_id();
+    let run_id = session.admit_run().await;
     let session_id = session.task.record.session_id;
     let hand = sidekicks_provider::runtime_binding::store::mint_runtime_binding_id();
     session

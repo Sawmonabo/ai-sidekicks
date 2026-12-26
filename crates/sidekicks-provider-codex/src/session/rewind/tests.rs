@@ -7,7 +7,6 @@ use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_provider::driver::rewind::{
     RewindConversationParams, RewindConversationResult, RewindTargetPresence,
 };
-use sidekicks_provider::driver::test_registry::new_run_id;
 use sidekicks_std::mutex_lock::lock;
 use tokio_util::task::TaskTracker;
 
@@ -444,7 +443,7 @@ async fn a_turn_start_racing_a_rewind_waits_until_the_revert_is_done() {
     let mut session = TestCodexSession::start().await;
     let session_id = session.task.record.session_id;
     let binding_id = session.record_binding().await;
-    let run_id = new_run_id();
+    let run_id = session.admit_run().await;
     session.task.run_routes.bind_run_delivery(
         run_id,
         CodexRunBinding {

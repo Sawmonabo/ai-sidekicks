@@ -19,6 +19,7 @@ use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::Record;
@@ -36,7 +37,7 @@ use sidekicks_provider::driver::run_control::{DaemonTurnBindingResolver, RunTool
 use sidekicks_provider::driver::schema::schema_parts;
 use sidekicks_provider::driver::session_control::{CreateSessionParams, SessionAccountPin};
 use sidekicks_provider::driver::test_registry::{
-    RecordedQueue, new_agent_id, new_session_id, test_driver_services,
+    RecordedQueue, new_agent_id, new_run_id, new_session_id, test_driver_services,
 };
 use sidekicks_provider::port::question::ProviderQuestion;
 use sidekicks_provider::port::reviewer_denial::ReviewerDenialPort;
@@ -364,6 +365,16 @@ impl TestCodexSession {
             .filter(|delivery| delivery.kind == "sessionEvent")
             .filter_map(|delivery| delivery.payload)
             .collect()
+    }
+
+    /// A run admitted on this conversation at its current level.
+    pub(crate) async fn admit_run(&self) -> RunId {
+        let run_id = new_run_id();
+        let record = &self.task.record;
+        self.daemon_turn_bindings
+            .admit(record.session_id, run_id, record.running_posture())
+            .await;
+        run_id
     }
 
     /// Records a binding of Codex on conversation `conversation-1` and answers its id.

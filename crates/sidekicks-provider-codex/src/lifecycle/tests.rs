@@ -152,13 +152,14 @@ impl LiveCodexSession {
                 .register(Arc::clone(&engine) as _)
                 .is_ok()
         );
+        let daemon_turn_bindings = Arc::new(TestDaemonTurnBindings::new(
+            agent_id,
+            Arc::clone(&services.execution_postures),
+        ));
         assert!(
             ports
                 .daemon_turn_bindings
-                .register(Arc::new(TestDaemonTurnBindings::new(
-                    agent_id,
-                    Arc::clone(&services.execution_postures)
-                )))
+                .register(daemon_turn_bindings.clone())
                 .is_ok()
         );
         assert!(ports.message_taken.register(queue.clone()).is_ok());
@@ -212,6 +213,9 @@ impl LiveCodexSession {
             .install(inbound.clone());
         let (mut record, routing) =
             open_test_record(&scripted, session_id, agent_id, inbound, &parts.delivery).await;
+        daemon_turn_bindings
+            .admit(session_id, run_id, record.running_posture())
+            .await;
         // As the run's turn start adopts its binding.
         record.binding_id = Some(binding_id.clone());
         for turn_id in turns {

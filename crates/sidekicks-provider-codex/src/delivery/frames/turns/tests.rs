@@ -7,7 +7,6 @@ use sidekicks_contracts::run::failure_cause::{ProviderFailureOrigin, RunFailureC
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_provider::driver::test_registry::new_run_id;
 use sidekicks_provider::run::state_entry::RunStateEntry;
 
 use crate::run::routes::CodexRunBinding;
@@ -115,7 +114,7 @@ async fn a_failed_turns_detail_masks_the_key_codex_quotes(
 async fn a_turn_too_long_for_the_window_is_reverted_before_its_failure() {
     let mut session = TestCodexSession::start().await;
     let binding_id = session.record_binding().await;
-    let run_id = new_run_id();
+    let run_id = session.admit_run().await;
     session.task.run_routes.bind_run_delivery(
         run_id,
         CodexRunBinding {

@@ -289,6 +289,16 @@ pub(super) async fn adopt_continuing(
         .await
         .expect("the binding is recorded");
     let mut params = compose_test_resume_params(session_id, &binding, live_runs);
+    for lead in params.live_runs.iter().filter(|run| run.is_lead()) {
+        let posture = params
+            .execution_posture
+            .clone()
+            .expect("the resume has a posture");
+        session
+            .daemon_turn_bindings
+            .admit(session_id, lead.run_id, posture)
+            .await;
+    }
     if !matches!(answers.route, RouteScript::Unregistered) {
         let previous = ToolServerConversation::mint();
         let same_port = matches!(answers.route, RouteScript::SamePort | RouteScript::Verified);

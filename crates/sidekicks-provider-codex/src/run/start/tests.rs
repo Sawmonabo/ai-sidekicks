@@ -32,7 +32,7 @@ async fn a_turn_codex_starts_while_a_run_starts_is_that_runs_in_either_order() {
     for is_frame_first in [true, false] {
         let mut session = TestCodexSession::start().await;
         let binding_id = session.record_binding().await;
-        let run_id = new_run_id();
+        let run_id = session.admit_run().await;
         let session_id = session.task.record.session_id;
         session.task.run_routes.bind_run_delivery(
             run_id,
@@ -160,10 +160,11 @@ async fn a_turn_start_codex_leaves_unanswered_fails_at_the_starts_deadline() {
     let binding_id = session.record_binding().await;
     let run_start = Arc::clone(&session.run_start);
     let inbound = session.task.record.inbound.clone();
+    let run_id = session.admit_run().await;
     let deadline = CodexTurnEndDeadline::new(Duration::from_millis(200));
     let start = run_start.start_turn(
         &inbound,
-        new_run_id(),
+        run_id,
         binding_id,
         turn_request(),
         None,
@@ -201,7 +202,7 @@ async fn a_turn_start_codex_leaves_unanswered_fails_at_the_starts_deadline() {
 async fn a_start_withdrawn_in_flight_interrupts_the_turn_codex_named() {
     let mut session = TestCodexSession::start().await;
     let binding_id = session.record_binding().await;
-    let run_id = new_run_id();
+    let run_id = session.admit_run().await;
     session.task.run_routes.bind_run_delivery(
         run_id,
         CodexRunBinding {

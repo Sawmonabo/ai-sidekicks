@@ -1,8 +1,8 @@
 //! The restart first settles pending faster-model retries and unaccepted queue changes.
 //! It does so before a run end could expire an accepted retry. It then handles a lead a person's
-//! continue left running before any turn, moved back to `paused`, its continue lost; the runs still
-//! in progress, past their queue and not paused, a pausing run among them, re-armed from the log
-//! before a resume of the session's conversation, with the paused runs beside them; the runs still
+//! continue left running before any turn, moved back to `paused`, its continue lost; the paused
+//! leads and the runs still in progress, re-armed from the log before a resume of the session's
+//! conversation, with any paused helpers beside work in progress; the runs still
 //! live that no resume took, failed as no provider session came back, or with the provider's own
 //! words where it refused the resume, a lead the person paused or was pausing kept paused, each
 //! judged stopping or not by the stops read before the first of them settles, so a lead's own end
@@ -108,8 +108,7 @@ pub(crate) struct RestartTally {
 
 /// A session's live runs past their queue at a restart: those in progress, a pausing run among
 /// them, each re-armed, the ones among them a pending stop of their own wins over, and those the
-/// person paused, which are no work in progress and are re-armed only beside a run in progress,
-/// whose resume opens the session.
+/// person paused. A paused lead keeps its grant without opening the session.
 #[derive(Debug, Default)]
 pub(crate) struct RearmedRuns {
     /// The runs in progress, re-armed from the log.
@@ -196,8 +195,8 @@ impl RestartSettle {
 
     /// Moves back to `paused` each lead a
     /// person's continue left running before any turn, whose continue the restart lost, then
-    /// re-arms each run still in progress, a pausing run among them, from the log, and beside any
-    /// such run the paused ones too, answering the runs in progress, those a pending stop of their
+    /// re-arms the runs in progress and the paused leads from the log, including paused helpers
+    /// beside work in progress. Answers the runs in progress, those a pending stop of their
     /// own wins over, and the paused runs. Fails at the first read or write that fails, or with
     /// `Stopped`, `stop` read before each step.
     pub(crate) async fn rearm_live(
@@ -206,9 +205,7 @@ impl RestartSettle {
         stop: &CancellationToken,
     ) -> Result<RearmedRuns, RestartSettleError> {
         check_stop(Some(stop))?;
-        let live_runs = self
-            .read(move |reader| RunStateReader::new(reader).list_live_runs(Some(&session_id)))
-            .await?;
+        let live_runs = self.read_live_runs(session_id).await?;
         let running_leads: Vec<RunId> = live_runs
             .iter()
             .filter(|live_run| live_run.is_lead() && live_run.run.state == RunState::Running)
@@ -258,10 +255,10 @@ impl RestartSettle {
         }
         let in_progress: Vec<RunId> = rearmed.in_progress.iter().map(|run| run.run_id).collect();
         rearmed.stopping = self.read_runs_where(in_progress, read_has_own_stop).await?;
-        // A paused run is re-armed beside a run in progress, so a limit it owes is handed again at
-        // its continue.
-        if !rearmed.in_progress.is_empty() {
-            for live_run in &paused {
+        // A paused lead can continue later even if no provider is opened now.
+        // A paused helper left alone settles interrupted instead.
+        for live_run in &paused {
+            if live_run.is_lead() || !rearmed.in_progress.is_empty() {
                 check_stop(Some(stop))?;
                 self.deps.run_engine.rearm_after_restart(live_run).await?;
             }
@@ -296,9 +293,7 @@ impl RestartSettle {
             self.settle_interrupted(session_id, None, Some(hold))
                 .await?;
         }
-        let live_runs = self
-            .read(move |reader| RunStateReader::new(reader).list_live_runs(Some(&session_id)))
-            .await?;
+        let live_runs = self.read_live_runs(session_id).await?;
         // The Stop's table reads no run's own stop, so no stopping set is read for it.
         let stopping = match end {
             LiveRunsEnd::AfterRestart(_) => {
@@ -380,6 +375,22 @@ impl RestartSettle {
             settled_runs.push(settled);
         }
         settle_all(settled_runs, "settling the live runs at the stop")?;
+        Ok(())
+    }
+
+    /// Finishes settlement after the repair releases its append hold. The startup pass
+    /// skipped this session. Recheck the grants of leads still paused, including those
+    /// whose pause just landed, before the session takes calls again.
+    pub(crate) async fn finish_repair(
+        &self,
+        session_id: SessionId,
+    ) -> Result<(), RestartSettleError> {
+        self.settle_ended(session_id, None).await?;
+        for run in self.read_live_runs(session_id).await? {
+            if run.is_lead() && run.run.state == RunState::Paused {
+                self.deps.run_engine.rearm_after_restart(&run).await?;
+            }
+        }
         Ok(())
     }
 
@@ -579,6 +590,14 @@ impl RestartSettle {
             .read(ReadLength::Short, move |reader| {
                 Ok::<_, RestartSettleError>(read(reader)?)
             })
+            .await
+    }
+
+    async fn read_live_runs(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Vec<LiveRun>, RestartSettleError> {
+        self.read(move |reader| RunStateReader::new(reader).list_live_runs(Some(&session_id)))
             .await
     }
 

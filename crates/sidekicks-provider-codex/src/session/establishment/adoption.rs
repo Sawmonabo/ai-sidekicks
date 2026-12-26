@@ -318,7 +318,7 @@ impl CodexSessionEstablishment {
             let is_held = params
                 .live_runs
                 .iter()
-                .any(|run| run.subagent_id.is_none() && run.is_held(&params.live_runs));
+                .any(|run| run.is_lead() && run.is_held(&params.live_runs));
             adoption.resumed(&thread_id, newest.as_ref(), is_held || wait.is_some());
         }
         for helper in helpers.iter().filter(|helper| helper.is_loaded) {
@@ -547,7 +547,7 @@ impl CodexSessionEstablishment {
         };
         for run in live_runs
             .iter()
-            .filter(|run| run.subagent_id.is_none() && !is_continued(run))
+            .filter(|run| run.is_lead() && !is_continued(run))
         {
             let Some(answer) = answers.iter().find(|answer| answer.run_id == run.run_id) else {
                 continue;

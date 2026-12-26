@@ -213,14 +213,18 @@ impl RunDelivery {
         }
     }
 
-    /// Continues a live run under its current gate. A startup recovery can
-    /// precede restoration of the run and its admission.
-    pub fn for_existing(authority: &Arc<ExecutionPostureService>, run_id: RunId) -> Option<Self> {
+    /// Continues a live run only if this session still holds its grant.
+    pub fn for_existing(
+        authority: &Arc<ExecutionPostureService>,
+        session_id: SessionId,
+        run_id: RunId,
+    ) -> Option<Self> {
         authority
             .postures()
             .by_run
-            .contains_key(&run_id)
-            .then(|| Self::new(Arc::clone(authority)))
+            .get(&run_id)
+            .filter(|run| run.session_id == session_id)
+            .map(|_| Self::new(Arc::clone(authority)))
     }
 
     /// The current gate after any intervening level changes.

@@ -415,7 +415,6 @@ mod tests {
     use sidekicks_provider::driver::run_control::{
         FasterModelRetryOutcome, FasterModelRetryParams,
     };
-    use sidekicks_provider::driver::test_registry::new_run_id;
 
     use super::{
         CodexFasterModelRetries, CodexFasterModelRetryDependencies, INTERRUPTED_REJECTION,
@@ -451,7 +450,7 @@ mod tests {
         ] {
             let mut session = TestCodexSession::start().await;
             let binding_id = session.record_binding().await;
-            let run_id = new_run_id();
+            let run_id = session.admit_run().await;
             let record = &mut session.task.record;
             let session_id = record.session_id;
             record.binding_id = Some(binding_id.clone());

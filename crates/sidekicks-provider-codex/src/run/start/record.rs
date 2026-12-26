@@ -224,7 +224,7 @@ pub(crate) struct CodexRunCallDependencies {
 pub(crate) async fn begin_codex_turn_start(
     task: &mut CodexSessionTask<'_>,
     dependencies: &CodexRunCallDependencies,
-    mut begin: CodexTurnBegin,
+    begin: CodexTurnBegin,
 ) -> CodexTurnBeginAnswer {
     let record = &mut *task.record;
     let session_id = record.session_id;
@@ -277,6 +277,15 @@ pub(crate) async fn begin_codex_turn_start(
     if is_self_started_turn_running {
         return session_turn_in_flight();
     }
+    // A retry or a resume has no new opening. Require the same run's live
+    // grant before changing the thread, then confirm it again at dispatch.
+    let Some(delivery) = begin.delivery.or_else(|| {
+        RunDelivery::for_existing(&dependencies.execution_postures, session_id, begin.run_id)
+    }) else {
+        return CodexTurnBeginAnswer::Refused(CodexError::TurnWithdrawn {
+            run_id: begin.run_id,
+        });
+    };
     let (model, larger_window, effort) = match &begin.turn {
         CodexTurnKind::Message(turn) => (&turn.model, turn.larger_window, &turn.effort),
         CodexTurnKind::Review {
@@ -306,20 +315,12 @@ pub(crate) async fn begin_codex_turn_start(
         Ok(payer) => payer,
         Err(error) => return CodexTurnBeginAnswer::Refused(error),
     };
-    // An internal retry still belongs to the existing run. A continuation
-    // during recovery can precede the daemon's restoration of its gate.
-    if begin.delivery.is_none() {
-        begin.delivery = RunDelivery::for_existing(&dependencies.execution_postures, begin.run_id);
-    }
     match check_turn_authority(
         record,
         &dependencies.config_forks,
         &connection,
         model.as_deref(),
-        begin
-            .delivery
-            .as_ref()
-            .map(|delivery| (begin.run_id, delivery)),
+        Some((begin.run_id, &delivery)),
     )
     .await
     {
@@ -377,9 +378,7 @@ pub(crate) async fn begin_codex_turn_start(
     }
     // The account, fork, settings and binding waits have all settled. Only the
     // authority of this run can release this request, including on a retained agent.
-    if let Some(delivery) = &begin.delivery
-        && !delivery.confirm(begin.run_id, &record.running_posture())
-    {
+    if !delivery.confirm(begin.run_id, &record.running_posture()) {
         dependencies.adoptions.undo(record, adoption);
         return CodexTurnBeginAnswer::Refused(CodexError::TurnWithdrawn {
             run_id: begin.run_id,
