@@ -467,11 +467,13 @@ pub async fn connect(
     Ok((stream, id))
 }
 
-fn user_home(environment: &[(String, String)]) -> io::Result<&Path> {
+/// Read the distribution's home from its captured login environment.
+/// Reject a missing or relative `HOME`, including when read on the Windows host.
+pub fn user_home(environment: &[(String, String)]) -> io::Result<&Path> {
     PathRules::Posix
         .environment_value(environment, "HOME")
+        .filter(|path| PathRules::Posix.is_absolute(path))
         .map(Path::new)
-        .filter(|path| path.is_absolute())
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,

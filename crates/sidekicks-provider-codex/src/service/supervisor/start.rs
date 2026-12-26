@@ -33,7 +33,7 @@ use crate::app_server_protocol::{
 };
 use crate::exec_relay::{CodexExecRelay, RelayedThread};
 use crate::native_program::{CodexNativeCommand, CodexNativeProgram, resolve_codex_native_program};
-use crate::privacy::read_codex_privacy;
+use crate::privacy::CodexPrivacyReading;
 use crate::service::command_line::{CodexServiceCommandLineInput, compose_codex_service_arguments};
 use crate::service::home::{CodexHomeKind, CodexServiceKind};
 use crate::service::process::{
@@ -723,7 +723,7 @@ async fn compose_launch(
         export.listener = listener;
     }
     crate::plugins::accounts::prepare(service).await?;
-    let privacy = read_codex_privacy(&service.dependencies().personal_home).await;
+    let privacy = CodexPrivacyReading::for_launch(service.dependencies()).await?;
     let mut config_overrides = switches.config_overrides;
     config_overrides.extend(additional_config_overrides);
     config_overrides.extend(privacy.config_overrides());

@@ -21,9 +21,6 @@ use sidekicks_std::port_registration::PortRegistration;
 use crate::DESCRIPTOR;
 use crate::service::registry::CodexHomeResolver;
 
-/// The person's own Codex folder under their home, where `CODEX_HOME` names none.
-pub(crate) const CODEX_PERSONAL_HOME_FOLDER_NAME: &str = ".codex";
-
 /// The key of a binding's recovery data that names the home holding its conversation.
 const CONVERSATION_HOME_KEY: &str = "conversationHome";
 
@@ -236,8 +233,11 @@ impl CodexHomeResolver for CodexHomes {
     }
 
     fn terminal_folder(&self) -> (CodexServiceHome, bool) {
-        let (codex_home, default) =
-            personal_home(&self.base_environment.snapshot(), &self.home_folder);
+        let (codex_home, default) = personal_home(
+            &self.base_environment.snapshot(),
+            &self.home_folder,
+            PathRules::NATIVE,
+        );
         (
             CodexServiceHome {
                 codex_home,
@@ -284,26 +284,31 @@ pub(crate) fn codex_account_home_kind(
     }
 }
 
-/// The person's own Codex home and whether it is the default.
-pub(crate) fn personal_home(environment: &[(String, String)], home: &Path) -> (PathBuf, bool) {
-    let named = read_codex_home_variable(environment);
-    let default = named.is_none();
-    (
-        named.unwrap_or_else(|| home.join(CODEX_PERSONAL_HOME_FOLDER_NAME)),
-        default,
-    )
-}
-
-// The folder the login shell's `CODEX_HOME` names, where it names one.
-fn read_codex_home_variable(base_environment: &[(String, String)]) -> Option<PathBuf> {
-    let rules = PathRules::NATIVE;
-    let keys: Vec<_> = DESCRIPTOR
+/// Resolve the person's Codex folder by the login shell's rules. Only the default
+/// folder under the user's home may be created for terminal reach.
+pub(crate) fn personal_home(
+    environment: &[(String, String)],
+    home: &Path,
+    rules: PathRules,
+) -> (PathBuf, bool) {
+    const DEFAULT_FOLDER: &str = ".codex";
+    let named = DESCRIPTOR
         .credential_home_environment_names
         .iter()
-        .map(|name| rules.environment_name_key(name))
-        .collect();
-    base_environment
-        .iter()
-        .find(|(name, value)| !value.is_empty() && keys.contains(&rules.environment_name_key(name)))
-        .map(|(_, value)| PathBuf::from(value))
+        .find_map(|name| {
+            rules
+                .environment_value(environment, name)
+                .filter(|value| !value.is_empty())
+        });
+    if let Some(value) = named {
+        return (PathBuf::from(value), false);
+    }
+    // The host and distribution must produce the same Linux spelling. A native
+    // directory whose name is not UTF-8 keeps its original bytes.
+    let folder = if let (PathRules::Posix, Some(home)) = (rules, home.to_str()) {
+        PathBuf::from(rules.join(home, DEFAULT_FOLDER))
+    } else {
+        home.join(DEFAULT_FOLDER)
+    };
+    (folder, true)
 }

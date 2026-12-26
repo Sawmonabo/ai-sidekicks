@@ -16,8 +16,7 @@ use sidekicks_provider::wsl::{GuestHome, account_guest};
 use super::account_home_read::{HeldServiceOnHome, HomeHold};
 use super::{CodexServiceRegistry, home_config_overrides, home_socket_path, switching_home};
 use crate::service::home::{
-    CODEX_PERSONAL_HOME_FOLDER_NAME, CodexConversationHome, CodexHomeKind, CodexServiceHome,
-    CodexServiceKind,
+    CodexConversationHome, CodexHomeKind, CodexServiceHome, CodexServiceKind, personal_home,
 };
 use crate::service::program::CodexGuestProgram;
 use crate::service::supervisor::{CodexService, CodexServiceDependencies, CodexServiceSocket};
@@ -304,16 +303,5 @@ impl CodexServiceDependencies {
 
 /// The personal folder, with the login shell's override in the distribution's spelling.
 pub(crate) fn personal_folder(guest: &GuestHome) -> PathBuf {
-    PathRules::Posix
-        .environment_value(&guest.environment, "CODEX_HOME")
-        .filter(|path| !path.is_empty())
-        .map_or_else(
-            || {
-                PathBuf::from(
-                    PathRules::NATIVE
-                        .posix_form(&guest.user_home.join(CODEX_PERSONAL_HOME_FOLDER_NAME)),
-                )
-            },
-            PathBuf::from,
-        )
+    personal_home(&guest.environment, &guest.user_home, PathRules::Posix).0
 }

@@ -4,6 +4,8 @@
 use std::error::Error;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 use crate::config_read::{CODEX_CONFIG_FILE_NAME, CodexConfigFileError, read_codex_config_file};
 
 // The two tables the read takes, and the switch each holds; every other table and key is left
@@ -13,7 +15,7 @@ const FEEDBACK_TABLE: &str = "feedback";
 const ENABLED_KEY: &str = "enabled";
 
 /// The two privacy switches the person's own Codex configuration sets; `None` where it sets none.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CodexPrivacyReading {
     analytics_enabled: Option<bool>,
     feedback_enabled: Option<bool>,

@@ -6,6 +6,7 @@ use std::io;
 use std::path::Path;
 
 use futures::future::BoxFuture;
+use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::install_table::ProviderInstallKind;
 use sidekicks_provider::installation::{UpdatePolicy, UpdateSource};
 use sidekicks_std::file::real_location::resolve_real_location;
@@ -41,7 +42,8 @@ pub(crate) fn read_update(
     source: UpdateSource<'_>,
 ) -> BoxFuture<'_, std::io::Result<UpdatePolicy>> {
     Box::pin(async move {
-        let (home, _) = crate::service::home::personal_home(source.login, source.home);
+        let (home, _) =
+            crate::service::home::personal_home(source.login, source.home, PathRules::NATIVE);
         let releases = resolve_real_location(&home.join("packages/standalone/releases")).await?;
         let kind = if source.path.starts_with(releases) {
             if read_codex_self_update(&home)

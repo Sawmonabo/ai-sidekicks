@@ -23,7 +23,7 @@ use sidekicks_provider::driver::contract::rules::{
     GuestFileServices, ProviderRules, RuleFileRequest, RuleProject, RuleReading, RuleRefusal,
     RuleRevoke, RuleSources,
 };
-use sidekicks_provider::wsl::{GuestHome, GuestTarget};
+use sidekicks_provider::wsl::{GuestHome, GuestTarget, user_home};
 use sidekicks_std::port_registration::PortRegistration;
 
 use super::listing::{
@@ -38,8 +38,12 @@ use crate::config_read::permission_profiles::{CodexPermissionConfig, CodexPermis
 use crate::config_read::{CodexConfigRead, read_codex_config, read_codex_requirements};
 use crate::delivery::asks::{CodexProjectRules, save_project_rule};
 use crate::lifecycle::{CodexDriver, internal};
+use crate::privacy::{CodexPrivacyReading, read_codex_privacy};
 use crate::service::home::personal_home;
-use crate::service::registry::personal_folder::read::{PersonalFolderRead, ReadFolderAction};
+use crate::service::registry::personal_folder;
+use crate::service::registry::personal_folder::read::{
+    PersonalFolderRead, ReadFolderAction, check_guest_personal_folder,
+};
 use crate::service::supervisor::{CodexService, CodexServiceDependencies};
 use crate::session::errors::{CodexError, read_codex_failure_words};
 
@@ -58,6 +62,7 @@ struct Files {
 
 #[derive(Serialize, Deserialize)]
 enum Request {
+    Privacy(PathBuf),
     Folder(ReadFolderAction),
     List(Files),
     Revoke(Files, ProviderStandingRuleId),
@@ -66,6 +71,31 @@ enum Request {
         codex_home: PathBuf,
         edit: ProjectEdit,
     },
+}
+
+impl CodexPrivacyReading {
+    /// Read the person's settings on the system that owns them. A guest launch
+    /// needs its selected live channel even if the privacy file itself is absent.
+    pub(crate) async fn for_launch(
+        services: &CodexServiceDependencies,
+    ) -> Result<Self, CodexError> {
+        let Some(guest) = &services.guest else {
+            return Ok(read_codex_privacy(&services.personal_home).await);
+        };
+        RuleFileRequest::send_if_running(
+            &services.spawner,
+            GuestTarget::Selected(guest),
+            DESCRIPTOR.provider_id(),
+            &Request::Privacy(personal_folder(guest)),
+        )
+        .await
+        .map_err(CodexError::Driver)?
+        .ok_or_else(|| CodexError::Transport {
+            detail: "The distribution disconnected before Codex could read its privacy settings."
+                .to_owned(),
+            cause: None,
+        })
+    }
 }
 
 impl ReadFolderAction {
@@ -403,17 +433,29 @@ impl Files {
     }
 }
 
-/// Reads or revokes only in folders reported by the distribution's own Codex service.
+/// Resolve the personal folder from the distribution's own login environment.
+fn guest_personal_home(services: &GuestFileServices) -> io::Result<(PathBuf, bool)> {
+    let login = guest_environment(&services.spawner)?.snapshot();
+    Ok(personal_home(&login, user_home(&login)?, PathRules::Posix))
+}
+
+/// Read personal settings locally or manage the distribution's Codex rule files.
 pub fn serve_rule_files(
     services: GuestFileServices,
     input: Value,
 ) -> BoxFuture<'static, io::Result<Result<Value, RuleRefusal>>> {
     Box::pin(async move {
         match serde_json::from_value(input)? {
+            Request::Privacy(selected) => {
+                let (personal, _) = guest_personal_home(&services)?;
+                check_guest_personal_folder(&selected, &personal)?;
+                Ok(Ok(serde_json::to_value(
+                    read_codex_privacy(&personal).await,
+                )?))
+            }
             Request::Folder(action) => {
                 let folders = guest_folders(&services.spawner)?;
-                let login = guest_environment(&services.spawner)?.snapshot();
-                let personal = personal_home(&login, &folders.login);
+                let personal = guest_personal_home(&services)?;
                 let selected = action.on_disk(&folders.data, Some(personal)).await?;
                 Ok(Ok(serde_json::to_value(selected)?))
             }

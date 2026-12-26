@@ -19,8 +19,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sidekicks_platforms::{
-    DirectoryIdentity, check_no_nested_mounts, create_new_private_folder, entry_identity,
-    real_path, remove_tree,
+    DirectoryIdentity, PathRules, check_no_nested_mounts, create_new_private_folder,
+    entry_identity, real_path, remove_tree,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::wsl::GuestHome;
@@ -63,10 +63,8 @@ impl ReadFolderAction {
         let prepare = match &self {
             Self::Present(folder) | Self::Terminal(folder) => {
                 let terminal = matches!(self, Self::Terminal(_));
-                if let Some((expected, _)) = &guest_personal
-                    && (!folder.is_absolute() || folder.as_os_str() != expected.as_os_str())
-                {
-                    return Err(io::Error::other("The distribution's Codex folder changed."));
+                if let Some((expected, _)) = &guest_personal {
+                    check_guest_personal_folder(folder, expected)?;
                 }
                 check_personal_folder(data, folder).await?;
                 if !terminal {
@@ -307,4 +305,16 @@ impl CodexServiceRegistry {
         )
         .await
     }
+}
+
+/// Refuse a relative path or a host selection that differs from the guest's current login.
+pub(crate) fn check_guest_personal_folder(selected: &Path, expected: &Path) -> io::Result<()> {
+    if selected.as_os_str() != expected.as_os_str()
+        || !expected
+            .to_str()
+            .is_some_and(|path| PathRules::Posix.is_absolute(path))
+    {
+        return Err(io::Error::other("The distribution's Codex folder changed."));
+    }
+    Ok(())
 }
