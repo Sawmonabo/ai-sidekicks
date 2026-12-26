@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::bound_failure_detail;
@@ -150,6 +151,16 @@ pub(crate) enum CodexHookAnswer {
 /// One answerer at the dispatch point. `Ok(None)` lets the next one answer; an error denies a
 /// pre-tool call and passes a post-tool one. `token` cancels when the call no longer waits.
 pub(crate) trait CodexHookAnswerer: Send + Sync {
+    /// Reads an existing denial without running a tool check or holding the call.
+    /// A refused helper may read only a reason applicable to its own run.
+    fn pre_tool_denial(
+        &self,
+        _input: &CodexHookInput,
+        _refused_run: Option<RunId>,
+    ) -> Option<String> {
+        None
+    }
+
     /// Answers `input`, or lets the next answerer; fails when it could not decide.
     fn answer<'a>(
         &'a self,
@@ -307,6 +318,24 @@ impl CodexHookDispatch {
         Self { answerers }
     }
 
+    /// A refused helper never enters normal dispatch, even if its stop was released.
+    pub(super) fn deny_refused_helper(
+        &self,
+        call: CodexHookCall,
+        run_id: RunId,
+    ) -> CodexHookAnswer {
+        let input = match checked_input(CodexHookEvent::PreToolUse, call) {
+            Ok(input) => input,
+            Err(answer) => return answer,
+        };
+        let reason = self
+            .answerers
+            .iter()
+            .find_map(|answerer| answerer.pre_tool_denial(&input, Some(run_id)))
+            .unwrap_or_else(|| HOOK_INPUT_UNREADABLE_REASON.to_owned());
+        CodexHookAnswer::Deny { reason }
+    }
+
     /// Answers one call of `event`'s hook: `call` is the tool call Codex made for the hook row.
     /// `token` is the call's own, canceled when Codex ended the call or its connection went; a
     /// canceled call gets `None`, so an answer that arrives after it is dropped. An input that
@@ -331,15 +360,9 @@ impl CodexHookDispatch {
         call: CodexHookCall,
         token: &CancellationToken,
     ) -> CodexHookAnswer {
-        let input = match read_hook_input(event, call) {
+        let input = match checked_input(event, call) {
             Ok(input) => input,
-            Err(error) => {
-                tracing::warn!(
-                    error = &error as &(dyn Error + 'static),
-                    "a Codex hook input could not be read"
-                );
-                return failure_answer(event, HOOK_INPUT_UNREADABLE_REASON.to_owned());
-            }
+            Err(answer) => return answer,
         };
         match self.ask_answerers(&input, token).await {
             Ok(answer) => answer,
@@ -387,6 +410,19 @@ pub(super) fn read_hook_thread_id(meta: Map<String, Value>) -> Result<String, Ho
     let meta: HookCallMeta =
         serde_json::from_value(Value::Object(meta)).map_err(HookInputError::MalformedMeta)?;
     filter_non_empty(meta.thread_id).ok_or(HookInputError::NoConversation)
+}
+
+fn checked_input(
+    event: CodexHookEvent,
+    call: CodexHookCall,
+) -> Result<CodexHookInput, CodexHookAnswer> {
+    read_hook_input(event, call).map_err(|error| {
+        tracing::warn!(
+            error = &error as &(dyn Error + 'static),
+            "a Codex hook input could not be read"
+        );
+        failure_answer(event, HOOK_INPUT_UNREADABLE_REASON.to_owned())
+    })
 }
 
 // Reads the tool call Codex made for `event`'s hook row.

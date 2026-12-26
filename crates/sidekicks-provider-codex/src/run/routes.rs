@@ -127,16 +127,96 @@ struct Routes {
     goal_replaces: HashMap<SessionId, CodexGoalReplace>,
 }
 
+enum HelperLookup<'a> {
+    Missing,
+    Denied,
+    Refused(RunId, Option<&'a str>),
+    Admitted(RunId, &'a CodexHelperRoute),
+}
+
+enum HookRegistration {
+    Pending(Option<RunId>),
+    Denied,
+    Refused(RunId),
+    Ready(CodexHookCallRun),
+}
+
+/// The exact turn's run, after waiting for registration.
+pub(crate) enum CodexHookRun {
+    /// The hook may run on this admitted turn.
+    Admitted(RunId),
+    /// Only the reason for refusing this helper's own run may be read.
+    Refused(RunId),
+}
+
 impl Routes {
-    fn helper_on(
+    // Check the whole conversation before looking at the turn. A second run or a
+    // refused run retained to absorb frames must never grant access to this thread.
+    fn helper_on(&self, session_id: SessionId, thread_id: &str) -> HelperLookup<'_> {
+        let mut matching = self
+            .helpers
+            .iter()
+            .filter(|(_, helper)| helper.session_id == session_id && helper.thread_id == thread_id);
+        let Some((&run_id, route)) = matching.next() else {
+            return HelperLookup::Missing;
+        };
+        if matching.next().is_some() {
+            return HelperLookup::Denied;
+        }
+        if !route.is_admitted {
+            return HelperLookup::Refused(run_id, route.turn_id.as_deref());
+        }
+        HelperLookup::Admitted(run_id, route)
+    }
+
+    fn hook_registration(
         &self,
         session_id: SessionId,
         thread_id: &str,
-    ) -> Option<(RunId, &CodexHelperRoute)> {
-        self.helpers
-            .iter()
-            .find(|(_, helper)| helper.session_id == session_id && helper.thread_id == thread_id)
-            .map(|(id, route)| (*id, route))
+        turn_id: Option<&str>,
+    ) -> HookRegistration {
+        let lead = turn_id
+            .and_then(|turn| self.turn_runs.get(&(session_id, turn.to_owned())))
+            .filter(|(thread, _)| thread == thread_id);
+        match self.helper_on(session_id, thread_id) {
+            HelperLookup::Refused(run_id, Some(current))
+                if lead.is_none() && !current.trim().is_empty() && turn_id == Some(current) =>
+            {
+                HookRegistration::Refused(run_id)
+            }
+            HelperLookup::Denied | HelperLookup::Refused(..) => HookRegistration::Denied,
+            HelperLookup::Admitted(run_id, route) => {
+                if lead.is_some() {
+                    return HookRegistration::Denied;
+                }
+                if let Some(turn) = turn_id {
+                    let Some(current) = route.turn_id.as_deref() else {
+                        return HookRegistration::Pending(Some(run_id));
+                    };
+                    if current != turn {
+                        return HookRegistration::Denied;
+                    }
+                }
+                HookRegistration::Ready(CodexHookCallRun {
+                    approval_policy: route.approval_policy,
+                    session_id,
+                    run_id,
+                    tools: route.tools,
+                })
+            }
+            HelperLookup::Missing => {
+                let Some((_, run)) = lead else {
+                    return HookRegistration::Pending(None);
+                };
+                match self.bindings.get(&run.run_id) {
+                    Some(binding) if binding.session_id == session_id => {
+                        HookRegistration::Ready(*run)
+                    }
+                    Some(_) => HookRegistration::Denied,
+                    None => HookRegistration::Pending(Some(run.run_id)),
+                }
+            }
+        }
     }
 }
 
@@ -222,6 +302,8 @@ impl CodexRunRoutes {
         if record.newest_active_turn_for_run(run_id).is_none() {
             routes.sessions.remove(&run_id);
         }
+        drop(routes);
+        self.hook_ready.notify_waiters();
     }
 
     /// Adds the live lead turn `turn_id` to `record`, the newest, and routes it to `run_id` here
@@ -275,30 +357,22 @@ impl CodexRunRoutes {
         self.lock().proxies.get(&session_id)?.upgrade()
     }
 
-    /// The live turn or helper run the calling conversation belongs to.
+    /// The calling conversation's admitted run, or `None` until uniquely bound.
     pub(crate) fn hook_run(
         &self,
         session_id: SessionId,
         thread_id: &str,
         turn_id: Option<&str>,
     ) -> Option<CodexHookCallRun> {
-        let routes = self.lock();
-        if let Some((run_id, route)) = routes.helper_on(session_id, thread_id) {
-            if turn_id.is_some() && turn_id != route.turn_id.as_deref() {
-                return None;
-            }
-            return Some(CodexHookCallRun {
-                approval_policy: route.approval_policy,
-                session_id,
-                run_id,
-                tools: route.tools,
-            });
+        match self
+            .lock()
+            .hook_registration(session_id, thread_id, turn_id)
+        {
+            HookRegistration::Ready(run) => Some(run),
+            HookRegistration::Pending(_)
+            | HookRegistration::Denied
+            | HookRegistration::Refused(_) => None,
         }
-        routes
-            .turn_runs
-            .get(&(session_id, turn_id?.to_owned()))
-            .filter(|(thread, _)| thread == thread_id)
-            .map(|(_, run)| *run)
     }
 
     /// Routes a helper's child run to the helper's own conversation `thread_id`, until the helper
@@ -317,22 +391,40 @@ impl CodexRunRoutes {
         }
     }
 
-    /// Wait for the exact turn and its execution binding, including during adoption.
+    /// Wait for the exact turn and binding. Only a confirmed refused turn can identify
+    /// its own stop reason. Ambiguous or replaced registrations return `None`.
     /// The caller bounds the wait by its registration deadline and connection lifetime.
     pub(crate) async fn wait_for_hook_run(
         &self,
         session_id: SessionId,
         thread_id: &str,
         turn_id: &str,
-    ) -> CodexHookCallRun {
+    ) -> Option<CodexHookRun> {
+        let mut expected = None;
         loop {
             let mut ready = pin!(self.hook_ready.notified());
             ready.as_mut().enable();
-            if let Some(run) = self.hook_run(session_id, thread_id, Some(turn_id))
-                && (self.helper_route(run.run_id).is_some()
-                    || self.binding_for(run.run_id).is_some())
+            match self
+                .lock()
+                .hook_registration(session_id, thread_id, Some(turn_id))
             {
-                return run;
+                HookRegistration::Denied => return None,
+                HookRegistration::Refused(id) => {
+                    return expected
+                        .is_none_or(|run| run == id)
+                        .then_some(CodexHookRun::Refused(id));
+                }
+                HookRegistration::Ready(run) => {
+                    return expected
+                        .is_none_or(|id| id == run.run_id)
+                        .then_some(CodexHookRun::Admitted(run.run_id));
+                }
+                HookRegistration::Pending(run) => {
+                    if expected.is_some() && expected != run {
+                        return None;
+                    }
+                    expected = run;
+                }
             }
             ready.await;
         }
@@ -367,17 +459,18 @@ impl CodexRunRoutes {
         self.lock().helpers.contains_key(&run_id)
     }
 
-    /// The child run of the helper of `session_id` whose own conversation is `thread_id`, until the
-    /// helper ends.
+    /// The unique admitted child run on this conversation, if any.
     pub(crate) fn helper_run_on(&self, session_id: SessionId, thread_id: &str) -> Option<RunId> {
-        self.lock()
-            .helper_on(session_id, thread_id)
-            .map(|(id, _)| id)
+        match self.lock().helper_on(session_id, thread_id) {
+            HelperLookup::Admitted(id, _) => Some(id),
+            HelperLookup::Missing | HelperLookup::Denied | HelperLookup::Refused(..) => None,
+        }
     }
 
     /// Removes and answers the route of a helper's child run that ended.
     pub(crate) fn retire_helper_run(&self, run_id: RunId) -> Option<CodexHelperRoute> {
         let route = self.lock().helpers.remove(&run_id)?;
+        self.hook_ready.notify_waiters();
         lock(&self.helper_holds).forget_thread(&route.thread_id);
         self.background_tasks.end_run(run_id);
         Some(route)
@@ -516,6 +609,7 @@ impl CodexRunRoutes {
             is_kept
         });
         drop(routes);
+        self.hook_ready.notify_waiters();
         lock(&self.helper_holds).forget_session(&session_id);
     }
 

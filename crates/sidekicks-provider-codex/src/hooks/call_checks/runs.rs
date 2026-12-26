@@ -41,17 +41,8 @@ impl CodexCallRuns for CodexEngineCallRuns {
         thread_id: &str,
         turn_id: &str,
     ) -> Option<CodexHookCallRun> {
-        let run = self
-            .run_routes
-            .hook_run(session_id, thread_id, Some(turn_id))?;
-        if self
-            .run_routes
-            .helper_route(run.run_id)
-            .is_some_and(|route| !route.is_admitted)
-        {
-            return None;
-        }
-        Some(run)
+        self.run_routes
+            .hook_run(session_id, thread_id, Some(turn_id))
     }
 
     /// The reason to refuse further tools on this turn, once a limit takes effect.
@@ -79,7 +70,7 @@ mod tests {
 
     use super::CodexEngineCallRuns;
     use crate::hooks::call_checks::CodexCallRuns;
-    use crate::run::routes::CodexRunRoutes;
+    use crate::run::routes::CodexRunBinding;
     use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
 
     // Killed by the engine's limit never read (the call at its limit passing), by every run read
@@ -89,9 +80,20 @@ mod tests {
         let session = TestCodexSession::start().await;
         let at_limit = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
         let under_limit = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-        let run_routes = Arc::new(CodexRunRoutes::default());
-        run_routes.bind_turn(&session.task.record, "turn-at-limit", at_limit);
-        run_routes.bind_turn(&session.task.record, "turn-under-limit", under_limit);
+        let run_routes = Arc::clone(&session.task.run_routes);
+        let binding = CodexRunBinding {
+            session_id: session.task.record.session_id,
+            binding_id: session.record_binding().await,
+            agent_id: session.task.record.lead_agent_id,
+            step_bound: None,
+        };
+        for (turn, run) in [
+            ("turn-at-limit", at_limit),
+            ("turn-under-limit", under_limit),
+        ] {
+            run_routes.bind_run_delivery(run, binding.clone());
+            run_routes.bind_turn(&session.task.record, turn, run);
+        }
         let engine = Arc::new(RecordingRunEngine::default());
         engine.reach_token_limit(at_limit);
         let registration: Arc<PortRegistration<Arc<dyn RunHost>>> =

@@ -499,6 +499,7 @@ impl CodexFrameDelivery {
                 self.dependencies.stopped_helpers.stop_running(
                     record,
                     child_thread_id,
+                    run_id,
                     HelperStopReason::SetupRefused { refusal: reason },
                 );
                 Some(run_id)

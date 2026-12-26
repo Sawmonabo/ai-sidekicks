@@ -23,7 +23,7 @@ use crate::hooks::server::{
     CodexHookDispatch, CodexHookEvent, CodexHookInput, CodexHookOwner,
     HOOK_INPUT_UNREADABLE_REASON, failure_answer, read_hook_thread_id,
 };
-use crate::run::routes::CodexRunRoutes;
+use crate::run::routes::{CodexHookRun, CodexRunRoutes};
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::running_turns::CodexRequestAttempt;
 use crate::session::errors::CodexError;
@@ -99,11 +99,11 @@ impl CodexHookTools {
         let Some(thread_id) = thread_id else {
             return unavailable();
         };
-        let (owner, agent) = match self
+        let (owner, agent, run) = match self
             .read_call_owner(services, None, &thread_id, turn, token)
             .await
         {
-            CodexCallOwner::Registered { owner, agent, .. } => (owner, agent),
+            CodexCallOwner::Registered { owner, agent, run } => (owner, agent, run),
             CodexCallOwner::Released => return unavailable(),
             CodexCallOwner::Canceled => return String::new(),
         };
@@ -115,10 +115,23 @@ impl CodexHookTools {
         agent
             .as_deref()
             .unwrap_or(self)
-            .dispatch
-            .answer(event, call, token)
+            .answer_tool(event, call, run, token)
             .await
             .map_or_else(String::new, |answer| answer.to_hook_output(event))
+    }
+
+    async fn answer_tool(
+        &self,
+        event: CodexHookEvent,
+        call: CodexHookCall,
+        run: Option<CodexHookRun>,
+        token: &CancellationToken,
+    ) -> Option<CodexHookAnswer> {
+        if let Some(CodexHookRun::Refused(run_id)) = run {
+            return (!token.is_cancelled())
+                .then(|| self.dispatch.deny_refused_helper(call, run_id));
+        }
+        self.dispatch.answer(event, call, token).await
     }
 
     /// The hooks entry a spawn of `session_id` on `service` opens, which reads the owner of each
@@ -194,9 +207,16 @@ impl HookToolServer for CodexSessionHookTools {
                         return HookToolAnswer::NoSuchTool;
                     };
                     match self.read_call_owner(&thread_id, Some(turn), token).await {
-                        CodexCallOwner::Registered { run: Some(run), .. } => Some(run),
+                        CodexCallOwner::Registered {
+                            run: Some(CodexHookRun::Admitted(run)),
+                            ..
+                        } => Some(run),
                         CodexCallOwner::Canceled => return HookToolAnswer::Canceled,
-                        _ => {
+                        CodexCallOwner::Registered {
+                            run: Some(CodexHookRun::Refused(_)) | None,
+                            ..
+                        }
+                        | CodexCallOwner::Released => {
                             let denial = sidekicks_provider::port::agent_hook::block(
                                 event,
                                 "The hook's conversation is no longer available.",
@@ -227,8 +247,8 @@ impl HookToolServer for CodexSessionHookTools {
                 Ok(thread) => self.read_call_owner(thread, turn, token).await,
                 Err(_) => CodexCallOwner::Released,
             };
-            let owner = match registration {
-                CodexCallOwner::Registered { owner, .. } => owner,
+            let (owner, run) = match registration {
+                CodexCallOwner::Registered { owner, run, .. } => (owner, run),
                 CodexCallOwner::Canceled => return HookToolAnswer::Canceled,
                 CodexCallOwner::Released => {
                     let CodexHook::Tool(event) = hook else {
@@ -316,7 +336,7 @@ impl HookToolServer for CodexSessionHookTools {
                 arguments: call.arguments,
                 meta: call.meta,
             };
-            let Some(mut answer) = self.tools.dispatch.answer(event, call, token).await else {
+            let Some(mut answer) = self.tools.answer_tool(event, call, run, token).await else {
                 return HookToolAnswer::Canceled;
             };
             if let Some(run) = recipient
@@ -350,7 +370,7 @@ enum CodexCallOwner {
     Registered {
         owner: CodexHookOwner,
         agent: Option<Arc<CodexHookTools>>,
-        run: Option<RunId>,
+        run: Option<CodexHookRun>,
     },
     Released,
     Canceled,
@@ -435,13 +455,13 @@ impl CodexHookTools {
                     tokio::select! {
                         biased;
                         () = watch.changed() => continue,
-                        run = &mut waiting => break run,
+                        run = &mut waiting => break run?,
                     }
                 };
                 if !current() {
                     return None;
                 }
-                Some(run.run_id)
+                Some(run)
             } else {
                 None
             };
@@ -483,22 +503,32 @@ fn watch_connection(
 }
 
 impl CodexHookAnswerer for CodexHookOnlyTools {
+    fn pre_tool_denial(
+        &self,
+        input: &CodexHookInput,
+        _refused_run: Option<RunId>,
+    ) -> Option<String> {
+        hook_only_denial(input.event, input.tool_name.as_deref())
+    }
+
     fn answer<'a>(
         &'a self,
         input: &'a CodexHookInput,
         _token: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Option<CodexHookAnswer>, CodexError>> {
-        let answer = match input.event {
-            CodexHookEvent::PreToolUse => input
-                .tool_name
-                .as_deref()
-                .and_then(|tool_name| tool_name.strip_prefix(HOOK_TOOL_CALL_PREFIX.as_str()))
-                .map(|tool| CodexHookAnswer::Deny {
-                    reason: format!("{tool} runs only as a hook and cannot be called."),
-                }),
-            CodexHookEvent::PostToolUse => None,
-        };
+        let answer = self
+            .pre_tool_denial(input, None)
+            .map(|reason| CodexHookAnswer::Deny { reason });
         std::future::ready(Ok(answer)).boxed()
+    }
+}
+
+fn hook_only_denial(event: CodexHookEvent, name: Option<&str>) -> Option<String> {
+    match event {
+        CodexHookEvent::PreToolUse => name
+            .and_then(|tool_name| tool_name.strip_prefix(HOOK_TOOL_CALL_PREFIX.as_str()))
+            .map(|tool| format!("{tool} runs only as a hook and cannot be called.")),
+        CodexHookEvent::PostToolUse => None,
     }
 }
 

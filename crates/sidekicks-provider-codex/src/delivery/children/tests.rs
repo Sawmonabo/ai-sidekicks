@@ -223,7 +223,12 @@ async fn a_followup_runs_a_helper_stopped_at_its_token_limit_again(
     let delivery = Arc::clone(&session.task.calls.forks.delivery);
     let stopped_helpers = &delivery.dependencies.stopped_helpers;
     let sentence = reason.sentence();
-    stopped_helpers.stop(session.task.record.session_id, HELPER_THREAD, reason);
+    stopped_helpers.stop(
+        session.task.record.session_id,
+        HELPER_THREAD,
+        first_run,
+        reason,
+    );
     end_helper_turn(&mut session, "interrupted").await;
 
     assert_eq!(

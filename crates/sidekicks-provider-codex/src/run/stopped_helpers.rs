@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::run_control::{HelperStopParams, HelperStopReason};
@@ -33,6 +34,7 @@ pub(crate) struct CodexStoppedHelpers {
 // A stopped helper's session and why it was stopped.
 struct StoppedHelper {
     session_id: SessionId,
+    run_id: RunId,
     reason: HelperStopReason,
 }
 
@@ -51,6 +53,7 @@ impl CodexStoppedHelpers {
         &self,
         session_id: SessionId,
         helper_thread_id: &str,
+        run_id: RunId,
         reason: HelperStopReason,
     ) {
         let mut helpers = lock(&self.helpers);
@@ -62,7 +65,11 @@ impl CodexStoppedHelpers {
         }
         helpers.insert(
             helper_thread_id.to_owned(),
-            StoppedHelper { session_id, reason },
+            StoppedHelper {
+                session_id,
+                run_id,
+                reason,
+            },
         );
     }
 
@@ -74,9 +81,10 @@ impl CodexStoppedHelpers {
         &self,
         record: &CodexSessionRecord,
         helper_thread_id: &str,
+        run_id: RunId,
         reason: HelperStopReason,
     ) {
-        self.stop(record.session_id, helper_thread_id, reason);
+        self.stop(record.session_id, helper_thread_id, run_id, reason);
         let service = Arc::clone(&record.service);
         let session_id = record.session_id;
         let helper_thread_id = helper_thread_id.to_owned();
@@ -189,6 +197,7 @@ impl CodexDriver {
         parts.stopped_helpers.stop(
             params.session_id,
             params.subagent_id.as_str(),
+            params.run_id,
             HelperStopReason::TokenLimit,
         );
         let Some(connection) = parts.run_control.live_connection(params.session_id).await? else {
@@ -200,6 +209,20 @@ impl CodexDriver {
 }
 
 impl CodexHookAnswerer for CodexStoppedHelpers {
+    fn pre_tool_denial(
+        &self,
+        input: &CodexHookInput,
+        refused_run: Option<RunId>,
+    ) -> Option<String> {
+        lock(&self.helpers)
+            .get(&input.thread_id)
+            .filter(|stopped| {
+                stopped.session_id == input.owner.session_id
+                    && refused_run.is_none_or(|id| stopped.run_id == id)
+            })
+            .map(|stopped| stopped.reason.sentence())
+    }
+
     /// Denies a stopped helper's pre-tool call with its stop's sentence; any other call is left to
     /// the next answerer. Never fails.
     fn answer<'a>(
@@ -208,13 +231,9 @@ impl CodexHookAnswerer for CodexStoppedHelpers {
         _token: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Option<CodexHookAnswer>, CodexError>> {
         let answer = match input.event {
-            CodexHookEvent::PreToolUse => {
-                lock(&self.helpers)
-                    .get(&input.thread_id)
-                    .map(|stopped| CodexHookAnswer::Deny {
-                        reason: stopped.reason.sentence(),
-                    })
-            }
+            CodexHookEvent::PreToolUse => self
+                .pre_tool_denial(input, None)
+                .map(|reason| CodexHookAnswer::Deny { reason }),
             CodexHookEvent::PostToolUse => None,
         };
         Box::pin(std::future::ready(Ok(answer)))
@@ -228,7 +247,7 @@ mod tests {
     use rstest::rstest;
     use serde_json::{Map, Value};
     use sidekicks_provider::driver::run_control::HelperStopReason;
-    use sidekicks_provider::driver::test_registry::new_session_id;
+    use sidekicks_provider::driver::test_registry::{new_run_id, new_session_id};
     use sidekicks_provider::run::delivery::RunSetupRefusal;
     use tokio_util::sync::CancellationToken;
     use tokio_util::task::TaskTracker;
@@ -261,7 +280,7 @@ mod tests {
         let stopped = Arc::new(CodexStoppedHelpers::new(TaskTracker::new()));
         let session_id = new_session_id();
         let sentence = reason.sentence();
-        stopped.stop(session_id, HELPER_THREAD, reason);
+        stopped.stop(session_id, HELPER_THREAD, new_run_id(), reason);
 
         let denied = Some(CodexHookAnswer::Deny {
             reason: sentence.clone(),
@@ -328,10 +347,16 @@ mod tests {
         let stopped = Arc::new(CodexStoppedHelpers::new(TaskTracker::new()));
         let session_id = new_session_id();
         let sentence = reason.sentence();
-        stopped.stop(session_id, HELPER_THREAD, reason);
+        let run_id = new_run_id();
+        stopped.stop(session_id, HELPER_THREAD, run_id, reason);
         if !is_released {
             // A token-limit stop after the person's stop of every agent leaves it in place.
-            stopped.stop(session_id, HELPER_THREAD, HelperStopReason::TokenLimit);
+            stopped.stop(
+                session_id,
+                HELPER_THREAD,
+                run_id,
+                HelperStopReason::TokenLimit,
+            );
         }
 
         stopped.release(HELPER_THREAD);
