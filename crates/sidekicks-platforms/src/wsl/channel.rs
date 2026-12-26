@@ -1,6 +1,6 @@
 //! One HTTP/2 connection and the distinct lifetime of the relay process that carries it.
 
-use std::io;
+use std::io::{self, Seek as _, Write as _};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
@@ -20,8 +20,8 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::{
-    CALL_DEADLINE, CONNECTION_WINDOW, CONTROL, Control, DRAIN, FRAME_BUDGET, OBSERVE, Operation,
-    READY_PREFIX, Ready, STREAM_WINDOW, WslStream, invalid_data,
+    CALL_DEADLINE, CONNECTION_WINDOW, CONTROL, Control, DRAIN, FRAME_BUDGET, MountChallenge,
+    MountProof, OBSERVE, Operation, READY_PREFIX, Ready, STREAM_WINDOW, WslStream, invalid_data,
 };
 use crate::{PipeChild, ProcessRecord, Spawner};
 
@@ -59,6 +59,7 @@ pub(super) async fn handshake(
     child: PipeChild,
     executable: String,
     version: ReleaseVersion,
+    marker: Arc<MountChallenge>,
 ) -> io::Result<Channel> {
     #[cfg(not(windows))]
     let _ = executable;
@@ -157,7 +158,26 @@ pub(super) async fn handshake(
         }
     }));
     let mut control = open_stream(sender.clone(), CONTROL, false).await?;
-    let process: ProcessRecord = control.read_reply().await?;
+    // The guest now holds both roots. A copy made during installation or
+    // an earlier launch attempt cannot answer this channel's fresh check.
+    let selected = Arc::clone(&marker);
+    let expected = tokio::task::spawn_blocking(move || {
+        let mut expected = MountProof::default();
+        getrandom::fill(&mut expected).map_err(io::Error::other)?;
+        let mut file = selected.file.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
+        file.rewind()?;
+        file.write_all(&expected)?;
+        file.sync_all()?;
+        Ok::<_, io::Error>(expected)
+    })
+    .await??;
+    control.reply(marker.name()?).await?;
+    let (process, proof): (ProcessRecord, MountProof) = control.read_reply().await?;
+    if proof != expected {
+        return Err(invalid_data(
+            "the WSL server opened another Windows data folder",
+        ));
+    }
     if process.id() != ready.pid
         || process.job.is_some()
         || process.boot.is_empty()

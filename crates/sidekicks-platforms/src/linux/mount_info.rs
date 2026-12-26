@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io;
+use std::os::fd::{AsFd, AsRawFd as _};
 use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,19 @@ use crate::list_user_process_ids;
 
 /// The mount table of this process's mount namespace, one mount per line with its root.
 pub(crate) const MOUNT_INFO_PATH: &str = "/proc/self/mountinfo";
+
+/// The mount containing this open entry. Keep the handle through comparison
+/// with the live table so an unmounted entry's ID cannot be reused.
+pub(crate) fn descriptor_mount_id(opened: impl AsFd) -> io::Result<String> {
+    let descriptor = opened.as_fd();
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", descriptor.as_raw_fd()))?;
+    info.lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+        .map(str::to_owned)
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
 
 /// One mount of the table: where it sits, the folder of its file system it shows there, and what
 /// it mounts, the last three as the table writes them, so text built from them holds no space.

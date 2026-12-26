@@ -90,8 +90,10 @@ fn start(serving: &mut bool) -> io::Result<()> {
             bridge: GuestBridge::new(instance),
         });
         *serving = true;
+        let spawner = guest.spawner.clone();
         wsl::serve(
             super::release_version::this_build_release_version(),
+            &spawner,
             move |service, arguments, stream| {
                 let guest = Arc::clone(&guest);
                 async move { guest.dispatch(&service, arguments, stream).await }

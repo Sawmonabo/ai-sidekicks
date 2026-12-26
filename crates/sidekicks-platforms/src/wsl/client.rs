@@ -609,7 +609,8 @@ async fn connect(
             {
                 if delays.len() == 0 {
                     let mut message = format!(
-                        "{} stopped and could not start again. Restarting Windows usually brings it back.",
+                        "{} stopped and could not start again. \
+                         Restarting Windows usually brings it back.",
                         place.distro.as_str()
                     );
                     let detail = (error.kind() != io::ErrorKind::TimedOut)
@@ -655,8 +656,12 @@ async fn launch(
     storage: &RuntimeConfig,
     policy: LaunchPolicy,
 ) -> io::Result<(Channel, Option<DaemonWslRollback>)> {
-    let ready = |child, executable, version| async move {
-        timeout(READY_DEADLINE, handshake(child, executable, version)).await?
+    let ready = |child, executable, version, marker| async move {
+        timeout(
+            READY_DEADLINE,
+            handshake(child, executable, version, marker),
+        )
+        .await?
     };
     #[cfg(windows)]
     return super::windows::launch(spawner, distribution, storage, policy, ready).await;

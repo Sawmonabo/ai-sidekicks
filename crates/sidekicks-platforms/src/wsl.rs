@@ -1,5 +1,5 @@
-//! Windows discovery, distribution channels and the WSL 2 distribution a Windows path names with the
-//! path inside it, and the Windows drive path a `/mnt/<drive>` path names. A distribution's folders
+//! Windows discovery, distribution channels, WSL 2 paths and the Windows drive path a
+//! `/mnt/<drive>` path names. A distribution's folders
 //! are reached from Windows at `\\wsl.localhost\<distro>\` or `\\wsl$\<distro>\`, so the path's
 //! form says which distribution holds it and where.
 //!
@@ -275,6 +275,9 @@ pub struct GuestFolders {
     pub data: PathBuf,
     /// Where Windows data is mounted for the account.
     pub mounted_data: PathBuf,
+    // Clones share the original runtime's selections through queued guest work.
+    local_root: Arc<crate::HeldFolder>,
+    mounted_root: Arc<crate::HeldFolder>,
 }
 
 /// Per-spawner host channels or guest storage, shared by all child launches.
@@ -301,6 +304,26 @@ const CONTROL: &str = "control";
 const OBSERVE: &str = "observe";
 const READY_PREFIX: &str = "sidekicks-wsl ";
 const MOUNT_FOLDER: &str = "windows";
+const MARKER_PREFIX: &str = ".wsl-mount-";
+type MountProof = [u8; 32];
+
+// Only the name travels to the guest. The final owner, including a write
+// outliving its cancelled handshake, removes the original file by handle.
+struct MountChallenge {
+    file: Option<std::fs::File>,
+    path: PathBuf,
+    #[cfg(windows)]
+    parent: crate::HeldFolder,
+}
+
+impl MountChallenge {
+    fn name(&self) -> io::Result<&str> {
+        self.path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| invalid_data("invalid mount check name"))
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

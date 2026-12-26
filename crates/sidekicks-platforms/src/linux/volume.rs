@@ -5,14 +5,13 @@
 use std::borrow::Cow;
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::os::fd::AsRawFd as _;
 use std::path::Path;
 
 use nix::fcntl::{OFlag, open};
 use nix::sys::stat::Mode;
 use nix::sys::statfs::{TMPFS_MAGIC, fstatfs};
 
-use crate::linux::mount_info::{MOUNT_INFO_PATH, mount_holding};
+use crate::linux::mount_info::{MOUNT_INFO_PATH, descriptor_mount_id, mount_holding};
 use crate::real_path;
 use crate::volume::{Volume, VolumeId};
 
@@ -57,15 +56,11 @@ pub fn read_volume(path: &Path) -> io::Result<Volume> {
 fn read_tmpfs_volume(path: &Path) -> io::Result<Volume> {
     let opened =
         open(path, OFlag::O_PATH | OFlag::O_CLOEXEC, Mode::empty()).map_err(io::Error::from)?;
-    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", opened.as_raw_fd()))?;
-    let mount_id = info
-        .lines()
-        .find_map(|line| line.strip_prefix("mnt_id:"))
-        .map(str::trim);
+    let mount_id = descriptor_mount_id(&opened)?;
     // Read with the mount pinned, so a reused mount ID cannot match a stale table entry.
     let mounts = fs::read_to_string(MOUNT_INFO_PATH)?;
     let mount = mount_holding(&mounts, path)
-        .filter(|mount| Some(mount.id) == mount_id && mount.file_system_type == "tmpfs")
+        .filter(|mount| mount.id == mount_id && mount.file_system_type == "tmpfs")
         .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "the path's tmpfs mount changed"))?;
     let filesystem = fstatfs(&opened).map_err(io::Error::from)?;
     if filesystem.filesystem_type() != TMPFS_MAGIC {

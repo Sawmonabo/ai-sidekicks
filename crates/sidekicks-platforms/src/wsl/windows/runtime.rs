@@ -2,7 +2,9 @@
 //! programs. Only the private drive mount runs as root and it runs no installed runtime code.
 
 use std::io;
+use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
@@ -15,6 +17,7 @@ use sidekicks_contracts::wire::text::BoundedText;
 use tokio::fs;
 use tokio::io::AsyncReadExt as _;
 use tokio::time::timeout;
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 use super::{capture_input, command, completed, decode, prepare_command, valid_name};
 use crate::windows::file_system::hold_parents;
@@ -23,12 +26,11 @@ use crate::windows::run_folder::check_isolated_path;
 use crate::wsl::client::{LaunchPolicy, Purpose};
 use crate::wsl::{
     Distribution, DistributionPath, GUEST_HOME_SUFFIX, ISOLATED_HOME_PREFIX, ISOLATED_ID_LENGTH,
-    InstalledRuntime, MOUNT_FOLDER, READY_DEADLINE, RuntimeConfig, SERVER_MODE, StorageRemoval,
-    data_path, invalid_data, login_home,
+    InstalledRuntime, MARKER_PREFIX, MOUNT_FOLDER, MountChallenge, READY_DEADLINE, RuntimeConfig,
+    SERVER_MODE, StorageRemoval, data_path, invalid_data, login_home,
 };
-use crate::{PipeChild, Spawner, check_private_run_folder, real_path};
+use crate::{HeldFolder, PipeChild, Spawner, check_private_run_folder, real_path};
 
-const MARKER_PREFIX: &str = ".wsl-mount-";
 const COLD_DEADLINE: Duration = Duration::from_secs(60);
 const PREPARE: &str = concat!(include_str!("paths.sh"), include_str!("prepare.sh"));
 const REMOVE: &str = concat!(include_str!("paths.sh"), include_str!("remove.sh"));
@@ -51,7 +53,7 @@ struct Archive {
 
 struct Source {
     // The mount and its proof must name the same private folder the access check saw.
-    _parents: Vec<std::fs::File>,
+    parents: Arc<Vec<std::fs::File>>,
     path: String,
     owner: String,
     isolated: String,
@@ -70,7 +72,7 @@ pub(in crate::wsl) async fn launch<T, F>(
     distribution: &Distribution,
     storage: &RuntimeConfig,
     policy: LaunchPolicy,
-    handshake: impl Fn(PipeChild, String, ReleaseVersion) -> F,
+    handshake: impl Fn(PipeChild, String, ReleaseVersion, Arc<MountChallenge>) -> F,
 ) -> io::Result<(T, Option<DaemonWslRollback>)>
 where
     F: Future<Output = io::Result<T>>,
@@ -96,7 +98,7 @@ where
     let profile = timeout(bound, prepare(target, &source, previous_home)).await??;
     let mount = format!("{}/{MOUNT_FOLDER}", data_path(&profile.home));
     let action = if profile.mounted { "verify" } else { "mount" };
-    mount_private(target, &source, &profile, &mount, action).await?;
+    let marker = Arc::new(mount_private(target, &source, &profile, &mount, action).await?);
     // Digest folders are immutable. Keep the last working record through every failed step,
     // including cancellation while the distribution starts.
     let archive = archive(&profile.library).await;
@@ -120,11 +122,17 @@ where
         )
         .await??;
         let (child, executable) = start(target, &current).await?;
-        let channel = handshake(child, executable, current.version.clone()).await?;
+        let channel = handshake(
+            child,
+            executable,
+            current.version.clone(),
+            Arc::clone(&marker),
+        )
+        .await?;
         Ok::<_, io::Error>((channel, current))
     }
     .await;
-    match (attempt, previous) {
+    let result = match (attempt, previous) {
         (Ok((channel, current)), previous) => {
             timeout(READY_DEADLINE, select(target, &current, previous)).await??;
             if installed.as_ref() != Some(&current) {
@@ -136,7 +144,8 @@ where
         (Err(error), None) => Err(error),
         (Err(error), Some(previous)) => {
             tracing::warn!(
-                %distro, error = &error as &dyn std::error::Error, version = storage.version.as_str(),
+                %distro, error = &error as &dyn std::error::Error,
+                version = storage.version.as_str(),
                 fallback = previous.version.as_str(), "the new WSL runtime did not start"
             );
             let reason = if error.kind() == io::ErrorKind::TimedOut {
@@ -173,11 +182,21 @@ where
             )
             .await??;
             let (child, executable) = start(target, previous).await?;
-            let channel = handshake(child, executable, previous.version.clone()).await?;
+            let channel = handshake(
+                child,
+                executable,
+                previous.version.clone(),
+                Arc::clone(&marker),
+            )
+            .await?;
             timeout(READY_DEADLINE, select(target, previous, None)).await??;
             Ok((channel, Some(rollback)))
         }
+    };
+    if let Some(mut marker) = Arc::into_inner(marker) {
+        marker.close()?;
     }
+    result
 }
 
 fn runtime_folder(runtime: &InstalledRuntime) -> String {
@@ -244,7 +263,7 @@ async fn private_source(data: &Path, is_isolated: bool) -> io::Result<Source> {
             String::new()
         };
         Ok(Source {
-            _parents: parents,
+            parents: Arc::new(parents),
             path,
             owner,
             isolated,
@@ -339,26 +358,66 @@ fn parse_profile(output: &str, isolated: &str) -> io::Result<Profile> {
     })
 }
 
+impl MountChallenge {
+    fn close(&mut self) -> io::Result<()> {
+        let Some(writer) = self.file.take() else {
+            return Ok(());
+        };
+        // DrvFS readers need not share DELETE. Pin the same file for metadata
+        // before releasing the writer, then take DELETE only for that entry.
+        let original = crate::windows::entry_identity::open_entry(&self.path)?;
+        if crate::open_file_identity(&writer)? != crate::open_file_identity(&original)? {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        drop(writer);
+        let folder = self.path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        self.parent
+            .remove_regular_file_while(folder, Path::new(self.name()?), &original, || Ok(true))
+            .map(drop)
+    }
+}
+
+impl Drop for MountChallenge {
+    fn drop(&mut self) {
+        if let Err(error) = self.close() {
+            tracing::warn!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "the WSL mount check file could not be removed"
+            );
+        }
+    }
+}
+
 async fn mount_private(
     target: Target<'_>,
     source: &Source,
     profile: &Profile,
     mount: &str,
     action: &str,
-) -> io::Result<()> {
+) -> io::Result<MountChallenge> {
     let data = PathBuf::from(&source.path);
+    let parents = Arc::clone(&source.parents);
     let marker = tokio::task::spawn_blocking(move || {
-        tempfile::Builder::new()
-            .prefix(MARKER_PREFIX)
-            .tempfile_in(data)
+        // Retain the verified path even if cancellation races this worker.
+        let _parents = parents;
+        let parent = HeldFolder::open(&data)?;
+        let random = getrandom::u64().map_err(io::Error::other)?;
+        let path = data.join(format!("{MARKER_PREFIX}{random:016x}"));
+        let file = std::fs::File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)?;
+        Ok::<_, io::Error>(MountChallenge {
+            file: Some(file),
+            path,
+            parent,
+        })
     })
     .await
     .map_err(io::Error::other)??;
-    let name = marker
-        .path()
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| invalid_data("invalid mount check name"))?;
+    let name = marker.name()?;
     let uid = profile.user.to_string();
     let gid = profile.group.to_string();
     timeout(
@@ -371,7 +430,7 @@ async fn mount_private(
         ),
     )
     .await??;
-    marker.close()
+    Ok(marker)
 }
 
 pub(in crate::wsl) async fn remove_storage(
@@ -419,7 +478,9 @@ pub(in crate::wsl) async fn remove_storage(
     }
     if profile.mounted {
         let mount = format!("{}/{MOUNT_FOLDER}", data_path(home));
-        mount_private(target, &source, &profile, &mount, "unmount").await?;
+        mount_private(target, &source, &profile, &mount, "unmount")
+            .await?
+            .close()?;
     }
     let mut removal = args.to_vec();
     removal.push("remove");

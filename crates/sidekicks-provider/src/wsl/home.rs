@@ -21,7 +21,8 @@ use sidekicks_store::database::session_place::read_session_place;
 use super::command::GuestExecutable;
 use super::{Request, user_home};
 use crate::account::credential_home::{
-    StagedFolder, confirm_guest_home, home_path, prepare_guest_home, verify_guest_home,
+    StagedFolder, check_guest_home, confirm_guest_home, home_path, prepare_guest_home,
+    verify_guest_home,
 };
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::registry::{ProviderAccountRegistry, RegisteredAccount};
@@ -408,23 +409,24 @@ impl GuestRoots {
     }
 }
 
+/// Check both sides of an account operation without requiring a registered local home.
+pub(super) fn check_account_home(
+    folders: &wsl::GuestFolders,
+    provider: &ProviderDescriptor,
+    account: &ProviderAccountId,
+) -> io::Result<()> {
+    for root in [&folders.data, &folders.mounted_data] {
+        check_guest_home(root, provider, account)?;
+    }
+    folders.verify()
+}
+
 // A running server can lose its Windows mount after it first resolved the paths.
 async fn active_folders(spawner: &Spawner) -> io::Result<&wsl::GuestFolders> {
     let folders = guest_folders(spawner)?;
     let selected = folders.clone();
-    tokio::task::spawn_blocking(move || require_runtime(&selected)).await??;
+    tokio::task::spawn_blocking(move || selected.verify()).await??;
     Ok(folders)
-}
-
-/// Recheck the guest's data and active Windows mount on a disk worker.
-pub(super) fn require_runtime(folders: &wsl::GuestFolders) -> io::Result<()> {
-    let current = wsl::runtime_folders()?;
-    GuestRoots {
-        data: current.data,
-        mounted_data: current.mounted_data,
-        account: None,
-    }
-    .require(folders)
 }
 
 /// A provider's local configuration and central sign-in, both in the guest's spelling.
@@ -555,13 +557,16 @@ pub(super) async fn resolve(
         let folders = folders.clone();
         let account_id = id.clone();
         let (local, selected) = tokio::task::spawn_blocking(move || {
-            prepare_guest_home(
+            folders.verify()?;
+            let prepared = prepare_guest_home(
                 &folders.data,
                 &folders.mounted_data,
                 provider,
                 &id,
                 previous,
-            )
+            )?;
+            folders.verify()?;
+            Ok::<_, io::Error>(prepared)
         })
         .await??;
         let store = provider

@@ -2,7 +2,7 @@
 //! control stream ends every operation, including one whose caller stopped reading its output.
 
 use std::future::poll_fn;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -20,10 +20,10 @@ use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
 use super::{
-    CONNECTION_WINDOW, CONTROL, Control, FRAME_BUDGET, GuestFolders, MOUNT_FOLDER, OBSERVE,
-    READY_PREFIX, Ready, STREAM_WINDOW, WslStream, invalid_data,
+    CONNECTION_WINDOW, CONTROL, Control, FRAME_BUDGET, GuestFolders, MARKER_PREFIX, MOUNT_FOLDER,
+    MountProof, OBSERVE, READY_PREFIX, Ready, STREAM_WINDOW, WslStream, invalid_data,
 };
-use crate::{LoginEnvironment, Spawner, StopRequest, real_path};
+use crate::{HeldFolder, LoginEnvironment, Spawner, StopRequest, real_path};
 
 // Each guest process runs one connection. A background listener can receive local work
 // without a new foreground request arriving from the host.
@@ -66,7 +66,7 @@ pub(crate) fn runtime_data(executable: &Path) -> Option<&Path> {
         .filter(|folder| folder.ends_with(DAEMON_DATA_FOLDER_NAME))
 }
 
-/// Identifies the guest data folder by the running binary's immutable runtime path.
+/// Hold both storage roots for the lifetime of this guest. Fail outside a mounted runtime.
 pub fn runtime_folders() -> io::Result<GuestFolders> {
     if !cfg!(target_os = "linux") || std::env::var_os("WSL_DISTRO_NAME").is_none() {
         return Err(io::Error::other(
@@ -81,27 +81,73 @@ pub fn runtime_folders() -> io::Result<GuestFolders> {
         .and_then(Path::to_str)
         .ok_or_else(|| invalid_data("no WSL service home"))?;
     let mounted_data = data.join(MOUNT_FOLDER);
-    if real_path(&mounted_data)? != mounted_data || !mounted_data.is_dir() {
-        return Err(invalid_data(
-            "the WSL data mount does not name its private folder",
-        ));
-    }
-    #[cfg(target_os = "linux")]
-    {
-        use crate::linux::mount_info::{MOUNT_INFO_PATH, mount_holding};
-
-        let table = std::fs::read_to_string(MOUNT_INFO_PATH)?;
-        if !mount_holding(&table, &mounted_data).is_some_and(|entry| {
-            entry.mount_point == mounted_data && matches!(entry.file_system_type, "9p" | "drvfs")
-        }) {
-            return Err(invalid_data("the Windows data folder is not mounted"));
-        }
-    }
-    Ok(GuestFolders {
+    let folders = GuestFolders {
         login: super::login_home(home).into(),
         data: data.to_owned(),
+        local_root: Arc::new(HeldFolder::open(data)?),
+        mounted_root: Arc::new(HeldFolder::open(&mounted_data)?),
         mounted_data,
-    })
+    };
+    folders.verify()?;
+    Ok(folders)
+}
+
+impl GuestFolders {
+    /// Recheck the original open directories and their mounts on a disk worker.
+    /// Reject a moved runtime, an overmount or a replacement under the same name.
+    pub fn verify(&self) -> io::Result<()> {
+        if runtime_data(&std::env::current_exe()?) != Some(self.data.as_path())
+            || real_path(&self.mounted_data)? != self.mounted_data
+        {
+            return Err(invalid_data("the WSL data folders changed"));
+        }
+        self.local_root.require_named_entry(&self.data)?;
+        self.mounted_root.require_named_entry(&self.mounted_data)?;
+        #[cfg(target_os = "linux")]
+        {
+            use crate::linux::mount_info::{checked_mount_table, mount_holding};
+
+            let local = self.local_root.mount_id()?;
+            let mounted = self.mounted_root.mount_id()?;
+            let table = checked_mount_table()?;
+            if !mount_holding(&table, &self.data).is_some_and(|entry| entry.id == local)
+                || !mount_holding(&table, &self.mounted_data).is_some_and(|entry| {
+                    entry.id == mounted
+                        && entry.mount_point == self.mounted_data
+                        && matches!(entry.file_system_type, "9p" | "drvfs")
+                })
+            {
+                return Err(invalid_data("the WSL data mounts changed"));
+            }
+        }
+        Ok(())
+    }
+
+    fn mount_proof(&self, name: &str) -> io::Result<MountProof> {
+        if !name.strip_prefix(MARKER_PREFIX).is_some_and(|suffix| {
+            !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        }) {
+            return Err(invalid_data("invalid mount check name"));
+        }
+        self.verify()?;
+        let (mut marker, facts) = self
+            .mounted_root
+            .open_isolated_file(&self.mounted_data, Path::new(name))?
+            .ok_or_else(|| invalid_data("the Windows mount check file is missing"))?;
+        #[cfg(target_os = "linux")]
+        if crate::linux::mount_info::descriptor_mount_id(&marker)?
+            != self.mounted_root.mount_id()?
+        {
+            return Err(invalid_data("the mount check file is on another mount"));
+        }
+        let mut proof = MountProof::default();
+        if facts.size != proof.len() as u64 {
+            return Err(invalid_data("unexpected mount check file size"));
+        }
+        marker.read_exact(&mut proof)?;
+        self.verify()?;
+        Ok(proof)
+    }
 }
 
 /// Associates the guest's captured login environment and storage with its one child spawner.
@@ -139,7 +185,8 @@ pub fn guest_folders(spawner: &Spawner) -> io::Result<&GuestFolders> {
 
 /// Runs a single guest connection, dispatching each operation concurrently with the connection
 /// driver so even a request larger than a stream window keeps making progress.
-pub async fn serve<F, T>(release: ReleaseVersion, dispatch: F) -> io::Result<()>
+/// Authenticate this spawner's held mount during the private control handshake.
+pub async fn serve<F, T>(release: ReleaseVersion, spawner: &Spawner, dispatch: F) -> io::Result<()>
 where
     F: Fn(String, Value, WslStream) -> T + Send + Sync + 'static,
     T: Future<Output = io::Result<()>> + Send + 'static,
@@ -172,7 +219,7 @@ where
     let mut foreground = 0_usize;
     let (start, incoming) = oneshot::channel();
     let mut start = Some(start);
-    let control = read_control(incoming);
+    let control = read_control(incoming, guest_folders(spawner)?.clone());
     tokio::pin!(control);
     let mut clients = LOCAL_CLIENTS.subscribe();
     let idle = sleep(IDLE_EXIT);
@@ -215,7 +262,8 @@ where
                 }
             }
             received = connection.accept() => {
-                let Some((request, mut respond)) = received.transpose().map_err(io::Error::other)? else {
+                let Some((request, mut respond)) = received.transpose().map_err(io::Error::other)?
+                else {
                     return Ok(());
                 };
                 let service = request.uri().path().strip_prefix('/').unwrap_or_default().to_owned();
@@ -226,7 +274,9 @@ where
                     || (service == CONTROL) != start.is_some() {
                     return Err(invalid_data("unexpected WSL request"));
                 }
-                let body = respond.send_response(Response::new(()), false).map_err(io::Error::other)?;
+                let body = respond
+                    .send_response(Response::new(()), false)
+                    .map_err(io::Error::other)?;
                 let mut stream = WslStream::new(request.into_body(), body);
                 if service == CONTROL {
                     start.take().ok_or_else(|| invalid_data("duplicate WSL control stream"))?
@@ -253,19 +303,24 @@ where
 }
 
 // The connection keeps polling while HTTP/2 assigns the control stream its first write window.
-async fn read_control(incoming: oneshot::Receiver<WslStream>) -> io::Result<WslStream> {
+async fn read_control(
+    incoming: oneshot::Receiver<WslStream>,
+    folders: GuestFolders,
+) -> io::Result<WslStream> {
     let mut stream = timeout(super::READY_DEADLINE, incoming)
         .await?
         .map_err(io::Error::other)?;
-    let process = tokio::task::spawn_blocking(|| {
-        crate::pin_running_process(std::process::id())?
+    let marker: String = timeout(super::READY_DEADLINE, stream.read_reply()).await??;
+    let proof = tokio::task::spawn_blocking(move || {
+        let process = crate::pin_running_process(std::process::id())?
             .ok_or_else(|| invalid_data("could not pin the WSL server"))?
-            .record()
+            .record()?
+            .ok_or_else(|| invalid_data("the WSL server has no process identity"))?;
+        Ok::<_, io::Error>((process, folders.mount_proof(&marker)?))
     })
     .await
-    .map_err(io::Error::other)??
-    .ok_or_else(|| invalid_data("the WSL server has no process identity"))?;
-    stream.reply(&process).await?;
+    .map_err(io::Error::other)??;
+    stream.reply(&proof).await?;
     let Control::Stop = stream.read_reply().await?;
     Ok(stream)
 }

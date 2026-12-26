@@ -269,7 +269,7 @@ pub async fn serve(
                 descriptor(&provider)?,
                 stores,
                 move || {
-                    home::require_runtime(&folders)?;
+                    folders.verify()?;
                     crate::account::credential_home::verify_guest_home(&data, &id, selected)
                 },
             )
@@ -297,10 +297,8 @@ pub async fn serve(
             let provider = descriptor(&provider)?;
             let folders = roots.checked(spawner).await?.clone();
             tokio::task::spawn_blocking(move || {
-                for data in [&folders.data, &folders.mounted_data] {
-                    crate::account::credential_home::check_guest_home(data, provider, &account)?;
-                }
-                Ok::<(), io::Error>(())
+                folders.verify()?;
+                home::check_account_home(&folders, provider, &account)
             })
             .await??;
             stream.reply(&()).await

@@ -85,6 +85,12 @@ impl HeldFolder {
         crate::open_file_identity(&self.folder)
     }
 
+    /// The mount pinned by this folder. Fails if its descriptor cannot be identified.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn mount_id(&self) -> io::Result<String> {
+        crate::linux::mount_info::descriptor_mount_id(&self.folder)
+    }
+
     /// Require the name to still identify this open folder, without following a final
     /// link. A replacement, even at the same path, returns `NotFound`.
     pub fn require_named_entry(&self, path: &Path) -> io::Result<()> {
