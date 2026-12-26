@@ -31,6 +31,8 @@ use crate::capabilities::read_codex_service_model_catalog;
 use crate::compaction::forget_codex_compaction;
 use crate::delivery::frames::CodexFrameDelivery;
 use crate::delivery::frames::turns::codex_compaction_wait_key;
+use crate::exec_relay::selection::select_environment;
+use crate::exec_relay::session_environments::{SessionEnvironment, add_codex_session_environment};
 use crate::hooks::tools::CodexHookTools;
 use crate::mcp::live_switch::report_codex_servers_switched_off;
 use crate::notification_routing::CodexRoutedFrames;
@@ -199,7 +201,7 @@ impl CodexRecoveryFork {
     pub(super) async fn install(
         self,
         record: &mut CodexSessionRecord,
-        connection: &CodexAppServerConnection,
+        connection: &Arc<CodexAppServerConnection>,
     ) -> String {
         let previous = record.thread_id.clone();
         let settings = self.forked.install(record, connection, self.fallback);
@@ -212,10 +214,11 @@ impl CodexRecoveryFork {
             .release
             .let_go(
                 &record.service,
+                connection,
                 previous.clone(),
                 &record.inbound,
                 record.provider_account_id.clone(),
-                settings,
+                settings.agent.as_ref().map(|agent| agent.agent_id),
             )
             .await;
         previous
@@ -466,6 +469,24 @@ async fn read_codex_fork(
         .await?;
     let call = CodexCall::new(service, &record.provider_account_id, connection)?;
     let _payer = call.hold()?;
+    // An ordinary fork starts without an inherited goal. The registration
+    // above reserves this exact new thread until verification or rollback.
+    let environment = add_codex_session_environment(
+        service,
+        connection,
+        SessionEnvironment::conversation(record.session_id, settings.agent.as_deref()),
+    )
+    .await?;
+    call.check()?;
+    select_environment(
+        service,
+        connection,
+        &record.inbound,
+        &forked.thread_id,
+        settings,
+        &environment,
+    )
+    .await?;
     if require_profile {
         let asked = crate::permission_level::compose_codex_profile_name(
             settings.level,
@@ -701,10 +722,11 @@ async fn move_record_to_fork(
         .release
         .let_go(
             &service,
+            connection,
             pre_fork_thread_id,
             &task.record.inbound,
             task.record.provider_account_id.clone(),
-            previous_settings,
+            previous_settings.agent.as_ref().map(|agent| agent.agent_id),
         )
         .await;
     Ok((turn_ids, routed))

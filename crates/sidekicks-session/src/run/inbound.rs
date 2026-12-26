@@ -34,8 +34,8 @@ use sidekicks_provider::account::usage_turns::sightings::open_sighting_record_st
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::run_state_publisher::RunStatePublisher;
 use sidekicks_provider::run::delivery::{
-    DeliveryBinding, InboundDelivery, InboundOutcome, LateAppendableRow, LateEventAbsorbReason,
-    SessionScopedRow, UnstampedRow, stamp,
+    DeliveryBinding, GoalObservation, InboundDelivery, InboundOutcome, LateAppendableRow,
+    LateEventAbsorbReason, SessionScopedRow, UnstampedRow, stamp,
 };
 use sidekicks_std::mutex_lock::lock;
 #[cfg(test)]
@@ -270,10 +270,11 @@ impl RunInboundDispatch {
             piece_of,
         } = append;
         if let SessionEvent::SessionGoalUpdated(goal) = event {
-            let receipt = self.engine.append_goal_update(goal).await?;
-            return Ok(InboundOutcome::Appended {
-                event_id: receipt.id,
-            });
+            let event_id = self
+                .engine
+                .append_goal_update(goal, linkage.correlation_id)
+                .await?;
+            return Ok(InboundOutcome::Appended { event_id });
         }
         let piece_run_id = piece_of
             .as_ref()
@@ -388,8 +389,15 @@ impl RunInboundDispatch {
             }
             InboundDelivery::SessionEvent { row } => {
                 let transactional_prelude = session_row_statements(&row);
+                let correlation_id = match &row {
+                    SessionScopedRow::GoalUpdated { observation, .. } => {
+                        observation.as_ref().map(GoalObservation::correlation_id)
+                    }
+                    _ => None,
+                };
                 let (session_id, preceding, event) = row.into_events();
                 let linkage = SessionEventLinkage {
+                    correlation_id,
                     transactional_prelude,
                     ..SessionEventLinkage::default()
                 };
@@ -734,7 +742,7 @@ fn session_row_statements(row: &SessionScopedRow) -> Vec<WriteStatement> {
         SessionScopedRow::SideQuestionAnswered(_)
         | SessionScopedRow::UsageCostUpdated(_)
         | SessionScopedRow::OutputStyleChanged(_)
-        | SessionScopedRow::GoalUpdated(_)
+        | SessionScopedRow::GoalUpdated { .. }
         | SessionScopedRow::GoalCleared(_)
         | SessionScopedRow::ContextCompacted(_) => Vec::new(),
     }

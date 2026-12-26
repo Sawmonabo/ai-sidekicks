@@ -70,6 +70,9 @@ async fn a_start_codex_runs_under_another_profile_holds_the_level_that_profile_g
             "approvalPolicy": "never",
         }),
     );
+    let read = script.next_sent().await;
+    assert_eq!(read["method"], "thread/read");
+    script.answer(&read, &fork_reply("thread-started", &started));
     let profiles = script.next_sent().await;
     assert_eq!(profiles["method"], "config/read");
     assert_eq!(profiles["params"]["cwd"], started["params"]["cwd"]);
@@ -122,6 +125,7 @@ async fn a_start_whose_hook_rows_codex_does_not_list_lets_its_conversation_go() 
     let created = tokio::spawn(async move { establishment.create(&params).await.map(|_| ()) });
     let script = &mut session.scripted.script;
     let mut methods = Vec::new();
+    let mut started = Value::Null;
     loop {
         let sent = script.next_sent().await;
         let method = sent["method"].as_str().unwrap_or_default().to_owned();
@@ -131,15 +135,19 @@ async fn a_start_whose_hook_rows_codex_does_not_list_lets_its_conversation_go() 
                 script.answer(&sent, &json!({"config": {}, "origins": {}, "layers": []}));
             }
             "configRequirements/read" => script.answer(&sent, &json!({"requirements": null})),
-            "thread/start" => script.answer(
-                &sent,
-                &json!({
-                    "thread": {"id": "thread-started", "sessionId": "codex-session"},
-                    "activePermissionProfile": {
-                        "id": sent["params"]["config"]["default_permissions"],
-                    },
-                }),
-            ),
+            "thread/read" => script.answer(&sent, &fork_reply("thread-started", &started)),
+            "thread/start" => {
+                started = sent.clone();
+                script.answer(
+                    &sent,
+                    &json!({
+                        "thread": {"id": "thread-started", "sessionId": "codex-session"},
+                        "activePermissionProfile": {
+                            "id": sent["params"]["config"]["default_permissions"],
+                        },
+                    }),
+                );
+            }
             "hooks/list" => script.answer(&sent, &json!({"data": []})),
             "thread/unsubscribe" => {
                 assert_eq!(sent["params"]["threadId"], "thread-started");
@@ -163,6 +171,7 @@ async fn a_start_whose_hook_rows_codex_does_not_list_lets_its_conversation_go() 
             "plugin/installed",
             "config/read",
             "thread/start",
+            "thread/read",
             "hooks/list",
             "thread/unsubscribe"
         ]
@@ -260,6 +269,7 @@ async fn resume_on_second_service(
     let mut resume_table = None;
     let service_side = async {
         let mut has_read = false;
+        let mut selected = Value::Null;
         loop {
             let sent = script.next_sent().await;
             match sent["method"].as_str() {
@@ -275,6 +285,12 @@ async fn resume_on_second_service(
                         }),
                     );
                 }
+                Some("thread/goal/get") => script.answer(&sent, &json!({"goal": null})),
+                Some("thread/settings/update") if sent["params"]["environments"].is_array() => {
+                    selected = sent.clone();
+                    script.answer(&sent, &json!({}));
+                }
+                Some("thread/read") => script.answer(&sent, &fork_reply(TEST_THREAD, &selected)),
                 Some("thread/resume") => {
                     assert!(has_read, "the resume is sent after its own read");
                     resume_table = Some(sent["params"]["config"]["mcp_servers"].clone());
@@ -304,7 +320,7 @@ async fn resume_on_second_service(
         mint_runtime_binding_id(),
         function_legs,
         false,
-        || async { false },
+        crate::session::recovery::ResumeSource::Recovered,
     ));
     // The registry holds the first service, so the reads of the person's denies reach its script.
     let first_script = &mut session.scripted.script;

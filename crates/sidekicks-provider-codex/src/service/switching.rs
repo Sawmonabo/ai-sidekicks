@@ -29,9 +29,9 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::contract::account::FirstRequestAfterMove;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::{ProviderAccountReader, read_current_account};
 use sidekicks_provider::runtime_binding::store::RuntimeBindingMove;
 use sidekicks_std::keyed_lock::read_write::{KeyReadHold, KeyedReadWriteLock};
 use sidekicks_std::mutex_lock::lock;
@@ -41,7 +41,6 @@ use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use self::held::{CodexSwitchAsker, CodexSwitchLanding, HeldSwitch};
-use crate::DESCRIPTOR;
 use crate::account::auth_file::CodexAuthTokens;
 use crate::account::login::CodexLoginAccountParams;
 use crate::account::switch::{changed_service, move_detached};
@@ -372,36 +371,18 @@ impl CodexSwitchingAccount {
         &self,
         service: &Arc<CodexService>,
         connection: &Arc<CodexAppServerConnection>,
+        selected: Option<&ProviderAccountId>,
     ) -> Result<(), CodexError> {
         let _hand = self.hands.lock().await;
         let joined = std::mem::take(&mut lock(&self.switches).pending_join);
-        // Another service can reject a later token than this stopped service
-        // remembers. Use the current selection for an unpinned restart. The
-        // selected home is read afresh, so a newer sign-in there can still work.
-        if service.home().provider_account_id().is_none()
-            && let Some(account) = self.carried_account()
-            && self
-                .renewer
-                .get()
-                .is_some_and(|renewer| renewer.has_rejected_login(&account))
-        {
+        let (account, carried) = self.starting_account(service, selected).await?;
+        if selected.is_some() && !carried && self.carried_account().is_some() {
             self.carry_none();
         }
-        let carried = service
-            .home()
-            .provider_account_id()
-            .cloned()
-            .or_else(|| self.carried_account());
-        let account = match &carried {
-            Some(id) => id.clone(),
-            None => read_current_account(&self.provider_accounts, DESCRIPTOR.provider_id())
-                .await
-                .map_err(CodexError::Driver)?,
-        };
         // Include publication in the hand. A key replacement or withdrawal
         // taking its snapshot next must find this supervisor and its payer.
         let _registration = self.reserve_login(&account).await?;
-        if carried.is_some() {
+        if carried {
             let (folders, login) = self.read_login(&account).await?;
             let prepared = self.prepare_login(connection, login).await?;
             self.windows.close();

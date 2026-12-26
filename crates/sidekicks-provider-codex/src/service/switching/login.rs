@@ -7,8 +7,8 @@ use secrecy::SecretString;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_ipc::domain_error::DomainError;
-use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::{ProviderAccountFolders, read_current_account};
 use sidekicks_std::mutex_lock::lock;
 
 use super::{
@@ -25,6 +25,47 @@ use crate::session::errors::CodexError;
 use crate::transport::connection::CodexAppServerConnection;
 
 impl CodexSwitchingAccount {
+    /// Pick the pinned or carried account, falling back to the current account after
+    /// a rejected login. Check before launch and again under the hand lock, before
+    /// reading a credential. A selected start cannot supply a different payer.
+    pub(in crate::service) async fn starting_account(
+        &self,
+        service: &CodexService,
+        selected: Option<&ProviderAccountId>,
+    ) -> Result<(ProviderAccountId, bool), CodexError> {
+        let pinned = service.home().provider_account_id();
+        let remembered = pinned.cloned().or_else(|| self.carried_account());
+        if selected
+            .zip(remembered.as_ref())
+            .is_some_and(|(expected, actual)| expected != actual)
+        {
+            return Err(CodexError::Driver(crate::account::switch::changed_service()));
+        }
+        if let Some(account) = remembered {
+            if pinned.is_some()
+                || !self
+                    .renewer
+                    .get()
+                    .is_some_and(|renewer| renewer.has_rejected_login(&account))
+            {
+                return Ok((account, true));
+            }
+            // An ordinary hand must forget a rejected login even if the current
+            // account cannot be read. A selected preflight changes no service state.
+            if selected.is_none() {
+                self.carry_none();
+            }
+        }
+        let account =
+            read_current_account(&self.provider_accounts, crate::DESCRIPTOR.provider_id())
+                .await
+                .map_err(CodexError::Driver)?;
+        if selected.is_some_and(|expected| expected != &account) {
+            return Err(CodexError::Driver(crate::account::switch::changed_service()));
+        }
+        Ok((account, false))
+    }
+
     /// Only the primary connection on this supervisor can change its payer.
     pub(super) fn serves_connection(
         &self,

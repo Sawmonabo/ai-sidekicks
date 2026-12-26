@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde_json::Value;
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -123,7 +124,7 @@ pub struct RecordingRunEngine {
     refuses_overlapping_daemon_turns: AtomicBool,
     daemon_turns_starting: AtomicUsize,
     leaves_turns_unnumbered: AtomicBool,
-    session_legs: Mutex<HashMap<(SessionId, ProviderId), RuntimeBinding>>,
+    session_legs: Mutex<HashMap<(SessionId, ProviderId, Option<AgentId>), RuntimeBinding>>,
     token_limit_runs: Mutex<HashSet<RunId>>,
     changed: Notify,
 }
@@ -244,7 +245,7 @@ impl RecordingRunEngine {
 
     /// Makes `leg` the session's stored conversation on its provider.
     pub fn set_session_leg(&self, session_id: SessionId, leg: RuntimeBinding) {
-        lock(&self.session_legs).insert((session_id, leg.provider_name.clone()), leg);
+        lock(&self.session_legs).insert((session_id, leg.provider_name.clone(), None), leg);
     }
 
     /// Waits until `found` finds what it looks for in the calls so far, checked again at each new
@@ -459,9 +460,10 @@ impl RunHost for RecordingRunEngine {
         &self,
         session_id: SessionId,
         provider: ProviderId,
+        independent_agent: Option<AgentId>,
     ) -> BoxFuture<'_, Result<Option<RuntimeBinding>, RunHostError>> {
         let leg = lock(&self.session_legs)
-            .get(&(session_id, provider))
+            .get(&(session_id, provider, independent_agent))
             .cloned();
         async move { Ok(leg) }.boxed()
     }
@@ -591,7 +593,7 @@ fn record_delivery(delivery: &InboundDelivery<'_>) -> RecordedDelivery {
                 SessionScopedRow::UsageCostUpdated(costs) => payload_of(costs),
                 SessionScopedRow::AdvisorChanged(payload) => payload_of(payload),
                 SessionScopedRow::OutputStyleChanged(payload) => payload_of(payload),
-                SessionScopedRow::GoalUpdated(payload) => payload_of(payload),
+                SessionScopedRow::GoalUpdated { payload, .. } => payload_of(payload),
                 SessionScopedRow::GoalCleared(payload) => payload_of(payload),
                 SessionScopedRow::ContextCompacted(payload) => payload_of(payload),
                 SessionScopedRow::WaitingChangesChanged(payload) => payload_of(payload),

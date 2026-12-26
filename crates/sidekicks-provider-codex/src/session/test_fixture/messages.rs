@@ -6,10 +6,23 @@ use serde_json::{Value, json};
 use super::TEST_THREAD;
 use crate::transport::connection::scripted_service::ScriptedService;
 
-/// A fork or resume reply under the profile the request asks for.
+/// A fork, resume or read under the requested profile and selected default environment.
 pub(crate) fn fork_reply(thread_id: &str, request: &Value) -> Value {
+    let mut thread = json!({"id": thread_id, "sessionId": "codex-session"});
+    if let Some(environments) = request["params"]["environments"].as_array() {
+        thread["environments"] = Value::Array(
+            environments
+                .iter()
+                .map(|environment| {
+                    let mut reported = environment.clone();
+                    reported["runtimeWorkspaceRoots"] = json!([environment["cwd"]]);
+                    reported
+                })
+                .collect(),
+        );
+    }
     json!({
-        "thread": {"id": thread_id, "sessionId": "codex-session"},
+        "thread": thread,
         "activePermissionProfile": {
             "id": request["params"]["permissions"],
         },
@@ -50,6 +63,12 @@ pub(crate) async fn answer_fork(script: &mut ScriptedService, fork_thread_id: &s
     assert_eq!(forked["method"], "thread/fork");
     assert_eq!(forked["params"]["threadId"], TEST_THREAD);
     script.answer(&forked, &fork_reply(fork_thread_id, &forked));
+    let selected = script.next_sent().await;
+    assert_eq!(selected["method"], "thread/settings/update");
+    script.answer(&selected, &json!({}));
+    let read = script.next_sent().await;
+    assert_eq!(read["method"], "thread/read");
+    script.answer(&read, &fork_reply(fork_thread_id, &selected));
     let mode = script.next_sent().await;
     assert_eq!(mode["method"], "thread/settings/update");
     script.answer(&mode, &json!({}));

@@ -73,6 +73,7 @@ impl ServiceRunner {
                             current
                         });
                         RunnerInput {
+                            start_account: None,
                             event: SupervisorEvent::Reconnected {
                                 dial,
                                 at: Instant::now(),

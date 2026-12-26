@@ -3,8 +3,8 @@
 //! its command rows reaching the session, until `thread/backgroundTerminals/list` reads no command
 //! of it running. Each command's end, and each turn's end the conversation reports, reads the list
 //! again, with no timer, and a list that could not be read is read again at the conversation's
-//! next frame. A connection opened again subscribes to each held conversation again, and a service
-//! a build move retires stays up until it holds none.
+//! next frame. A new connection observes only running commands. Resuming just to subscribe
+//! could reload an idle thread and start its goal.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -14,44 +14,33 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::Notify;
 
 use crate::app_server_protocol::{
-    COMMAND_EXECUTION_ITEM_TYPE, ITEM_COMPLETED_METHOD, THREAD_STATUS_CHANGED_METHOD,
+    COMMAND_EXECUTION_ITEM_TYPE, ITEM_COMPLETED_METHOD, THREAD_CLOSED_METHOD,
+    THREAD_STATUS_CHANGED_METHOD,
 };
-use crate::permission_level::CodexProfileFolders;
-use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::{CodexService, CodexServiceId};
 use crate::session::background_terminals::{
     close_codex_running_commands, list_codex_running_commands,
 };
-use crate::session::errors::CodexError;
-use crate::session::establishment::mcp_read::{
-    CodexCall, CodexServerRead, read_codex_loaded_servers,
-};
-use crate::session::establishment::resumed_thread::{compose_reopen_params, request_thread_resume};
 use crate::session::inbound::CodexSessionInboundSender;
 use crate::session::slots::{let_go_registered_thread, unsubscribe_codex_thread};
-use crate::thread::settings::CodexThreadSettings;
 use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
-use crate::transport::diagnostics::{CodexTeardownStep, CodexTransportDiagnostic};
+use crate::transport::diagnostics::CodexTeardownStep;
 
 /// The status type of a conversation with no turn running.
 const CODEX_IDLE_THREAD_STATUS: &str = "idle";
 
-// A conversation held only for the commands it still runs, the session it belonged to and that
-// session's memory switch, which a resume on a connection opened again carries.
 struct HeldConversation {
     service: Weak<CodexService>,
     sender: CodexSessionInboundSender,
     independent_agent: Option<AgentId>,
     account: ProviderAccountId,
-    folders: CodexProfileFolders,
-    auto_memory: Option<bool>,
+    subscription: Weak<CodexAppServerConnection>,
     // Set when its running-command list could not be read, so its next frame reads it again.
     is_list_read_owed: bool,
     // A burst of completions while the previous list is in flight needs only one more read.
@@ -88,7 +77,7 @@ struct TypedMember {
 pub(crate) struct CodexConversationRelease {
     state: Mutex<ReleaseState>,
     released: Notify,
-    // Keep the resume and route installation together against a final unsubscribe or a new hold.
+    // Serialize list reads with a final unsubscribe or a new hold.
     subscriptions: KeyedLock<(CodexServiceId, String)>,
 }
 
@@ -97,23 +86,17 @@ impl CodexConversationRelease {
         lock(&self.state)
     }
 
-    /// Holds `thread_id` until its last command ends, keeping its folder, denies and memory switch
-    /// for a reconnect. Continue delivering to the exact queue that left the conversation.
+    /// Hold the original subscription and queue until the conversation's last command ends.
     pub(crate) async fn let_go(
         self: &Arc<Self>,
         service: &Arc<CodexService>,
+        connection: &Arc<CodexAppServerConnection>,
         thread_id: String,
         sender: &CodexSessionInboundSender,
         account: ProviderAccountId,
-        settings: CodexThreadSettings,
+        independent_agent: Option<AgentId>,
     ) {
         let key = (service.id(), thread_id);
-        // Reconnects only observe existing commands. No agent resumes work on this
-        // subscription, so it needs neither memory nor command channel writes.
-        let auto_memory = settings.effective_auto_memory();
-        let mut folders = settings.profile_folders;
-        folders.memory_folders.clear();
-        folders.command_channel = None;
         let subscription = self.subscriptions.acquire(key.clone()).await;
         let Some(generation) = service.hold_thread(sender, &key.1, || {
             let mut state = self.lock();
@@ -124,10 +107,9 @@ impl CodexConversationRelease {
                 HeldConversation {
                     service: Arc::downgrade(service),
                     sender: sender.clone(),
-                    independent_agent: settings.agent.as_ref().map(|agent| agent.agent_id),
+                    independent_agent,
                     account,
-                    auto_memory,
-                    folders,
+                    subscription: Arc::downgrade(connection),
                     is_list_read_owed: false,
                     is_read_queued: false,
                     is_closing: false,
@@ -160,15 +142,52 @@ impl CodexConversationRelease {
             }
             let key = (service_id, thread_id.to_owned());
             let held = state.held.get_mut(&key)?;
-            if held.is_read_queued || !(held.is_list_read_owed || is_list_change(method, params)) {
+            if held.is_read_queued
+                || !(held.is_list_read_owed
+                    || method == THREAD_CLOSED_METHOD
+                    || is_list_change(method, params))
+            {
                 return Some(held.sender.clone());
             }
             held.is_read_queued = true;
             (key, held.generation, held.sender.clone())
         };
+        self.schedule_read(key, generation);
+        Some(sender)
+    }
+
+    /// A redial loses the item subscription. The relay still sees the process exit.
+    pub(crate) fn observe_exit(
+        self: &Arc<Self>,
+        service: &CodexService,
+        session_id: SessionId,
+        thread_id: &str,
+    ) {
+        let key = (service.id(), thread_id.to_owned());
+        let Ok(current) = service.connection() else {
+            // Recovery reads every held list.
+            return;
+        };
+        let generation = {
+            let mut state = self.lock();
+            let Some(held) = state.held.get_mut(&key) else {
+                return;
+            };
+            if held.is_read_queued
+                || held.sender.session_id() != session_id
+                || held.subscription.ptr_eq(&Arc::downgrade(&current))
+            {
+                return;
+            }
+            held.is_read_queued = true;
+            held.generation
+        };
+        self.schedule_read(key, generation);
+    }
+
+    fn schedule_read(self: &Arc<Self>, key: (CodexServiceId, String), generation: u64) {
         let release = Arc::clone(self);
         tokio::spawn(async move { release.release_once_idle(key, generation).await });
-        Some(sender)
     }
 
     /// Forgets and unsubscribes from every conversation a session holds on `service`, its
@@ -212,114 +231,16 @@ impl CodexConversationRelease {
         }
     }
 
-    /// Subscribes again to each conversation held on a service whose connection was opened again,
-    /// since a new connection holds none of the daemon's subscriptions, before any of them is let
-    /// go, each resume carrying its session's memory switch; each then reads its list again. A
-    /// conversation that cannot be subscribed to again is reported and dropped: no client holds
-    /// it, so Codex unloads it and its commands end with it.
-    pub(crate) async fn resubscribe_service(
-        self: &Arc<Self>,
-        service: &Arc<CodexService>,
-        services: &CodexServiceRegistry,
-    ) {
+    /// Reconcile held lists without asking a new socket to reload a conversation.
+    pub(crate) async fn reconcile_service(&self, service_id: CodexServiceId) {
         let held: Vec<_> = self
             .lock()
             .held
             .iter()
-            .filter(|((id, _), _)| *id == service.id())
-            .map(|(key, held)| {
-                (
-                    key.clone(),
-                    held.account.clone(),
-                    held.folders.clone(),
-                    held.auto_memory,
-                    held.generation,
-                )
-            })
+            .filter(|((id, _), _)| *id == service_id)
+            .map(|(key, held)| (key.clone(), held.generation))
             .collect();
-        let Ok(connection) = service.connection() else {
-            // Another disconnect leaves the holds for the next recovery.
-            return;
-        };
-        for (key, account, mut folders, auto_memory, generation) in held {
-            let thread_id = &key.1;
-            if !is_current_connection(service, &connection) {
-                return;
-            }
-            let prepared = async {
-                let guest = service.settings_guest(&account).await?;
-                let refreshed = folders
-                    .refresh_permissions(services, &account, guest.as_ref(), None)
-                    .await?;
-                let folder = &folders.working_directory;
-                // A held thread observes commands only. Never re-enable memory on a different
-                // payer, or when this service's own managed policy rules it out.
-                let mut memory = auto_memory;
-                let mut payer = None;
-                if refreshed.memory_restriction.is_some() {
-                    memory = Some(false);
-                } else if memory != Some(false) {
-                    if let Ok(call) = CodexCall::new(service, &account, &connection)
-                        && let Ok(lease) = call.hold()
-                    {
-                        payer = Some(lease);
-                        if call.switching_memory_restriction(folder).await?.is_some() {
-                            memory = Some(false);
-                        }
-                    } else {
-                        memory = Some(false);
-                    }
-                }
-                let loaded =
-                    read_codex_loaded_servers(&connection, folder, CodexServerRead::Disabled)
-                        .await?;
-                // This subscription observes existing commands. If Codex loads the thread again,
-                // give it no servers and no write access to the project.
-                let params = compose_reopen_params(
-                    thread_id,
-                    &folders,
-                    PermissionLevel::Readonly,
-                    memory,
-                    &loaded,
-                    loaded.disabled_servers(),
-                )
-                .await;
-                Ok::<_, CodexError>((params, payer))
-            }
-            .await;
-            let subscription = self.subscriptions.acquire(key.clone()).await;
-            if self
-                .lock()
-                .held
-                .get(&key)
-                .is_none_or(|held| held.generation != generation)
-            {
-                continue;
-            }
-            if !is_current_connection(service, &connection) {
-                return;
-            }
-            let resumed = match prepared {
-                Ok((params, _payer)) => {
-                    request_thread_resume(&connection, thread_id, &params).await
-                }
-                Err(error) => Err(error),
-            };
-            if !is_current_connection(service, &connection) {
-                return;
-            }
-            if let Err(error) = resumed {
-                CodexTransportDiagnostic::ConversationResumeFailed {
-                    thread_id: thread_id.clone(),
-                    error: Box::new(error),
-                }
-                .report();
-                self.drop_if_current(&key, generation);
-                continue;
-            }
-            // The route survives a redial. Re-registering it by session id would
-            // replace a moved or closed queue with the current lead.
-            drop(subscription);
+        for (key, generation) in held {
             self.release_once_idle(key, generation).await;
         }
     }
@@ -378,7 +299,7 @@ impl CodexConversationRelease {
     async fn release_once_idle(&self, key: (CodexServiceId, String), generation: u64) {
         let _subscription = self.subscriptions.acquire(key.clone()).await;
         let thread_id = &key.1;
-        let (service, is_closing) = {
+        let (service, is_closing, account, subscription, session_id) = {
             let mut state = self.lock();
             let Some(held) = state
                 .held
@@ -389,19 +310,44 @@ impl CodexConversationRelease {
             };
             held.is_read_queued = false;
             held.is_list_read_owed = false;
-            (held.service.upgrade(), held.is_closing)
+            (
+                held.service.upgrade(),
+                held.is_closing,
+                held.account.clone(),
+                held.subscription.clone(),
+                held.sender.session_id(),
+            )
         };
         if let Some(service) = &service {
             // A redial clears the connection while the service and its commands still run.
-            // The service's exit forgets its holds, and a reconnect resumes them.
+            // The service's exit forgets its holds, and a reconnect checks them.
             let Ok(connection) = service.connection() else {
                 if !service.is_serving() && service.connection().is_err() {
                     self.drop_if_current(&key, generation);
                 }
                 return;
             };
+            if service.session_of_thread(thread_id) != Some(session_id) {
+                self.drop_if_current(&key, generation);
+                return;
+            }
+            let detached = !subscription.ptr_eq(&Arc::downgrade(&connection));
+            let relay_running = detached
+                && service
+                    .exec_relay()
+                    .is_some_and(|relay| relay.reconcile_commands(session_id, thread_id));
             if is_closing {
-                close_codex_running_commands(&connection, thread_id).await;
+                // The original socket still owns its subscription. A detached
+                // observer may stop work only on its original payer.
+                match detached
+                    .then(|| service.hold_existing_payer(&account, &connection))
+                    .transpose()
+                {
+                    Ok(_payer) => close_codex_running_commands(&connection, thread_id).await,
+                    Err(error) => {
+                        CodexTeardownStep::BackgroundTerminalTerminate.report_failed(error)
+                    }
+                }
             }
             let listed = list_codex_running_commands(&connection, thread_id).await;
             // A reconnect takes over the hold. An old reply must not remove its route.
@@ -411,6 +357,7 @@ impl CodexConversationRelease {
             match listed {
                 Ok(commands) if !commands.is_empty() => return,
                 Ok(_none) => {}
+                Err(error) if detached && error.is_missing_thread(thread_id) => {}
                 Err(error) => {
                     CodexTeardownStep::BackgroundTerminalList.report_failed(error);
                     if let Some(held) = self.lock().held.get_mut(&key)
@@ -420,6 +367,14 @@ impl CodexConversationRelease {
                     }
                     return;
                 }
+            }
+            if relay_running {
+                return;
+            }
+            if detached {
+                // This socket never subscribed. It has nothing to unsubscribe.
+                self.drop_if_current(&key, generation);
+                return;
             }
             // Keep the id occupied until this exact socket has answered the unsubscribe.
             unsubscribe_codex_thread(&connection, thread_id).await;

@@ -10,6 +10,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::turn::ProviderTurnId;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::{
     DriverResumeResult, LiveRunResume, OpenTurnResume, ProviderTurnAnswer, ResumeSessionParams,
     ResumedRunAnswer,
@@ -25,15 +26,13 @@ use super::continuation::{answer_continued_runs, find_cut_turns, read_cut_turns}
 use super::helpers::{CodexReopenedHelper, bind_codex_helper_run, order_parents_first};
 use super::mcp_read::CodexCall;
 use super::resumed_thread::{
-    CodexResumedThread, ContinuationSettings, accept_adoption, prepare_adoption,
+    CodexResumedThread, ContinuationSettings, ReopenTarget, accept_adoption, prepare_adoption,
     read_resumed_thread, request_thread_resume,
 };
-use super::{
-    CodexEstablishedSession, CodexHandleResume, CodexSessionEstablishment, compose_failed_resume,
-};
+use super::{CodexEstablishedSession, CodexHandleResume, CodexSessionEstablishment};
 use crate::app_server_protocol::TurnItemsView;
 use crate::delivery::memory::{CodexBoundChildRun, CodexChildRun, HelperAdmission};
-use crate::exec_relay::session_environments::{SessionEnvironment, add_codex_session_environment};
+use crate::exec_relay::session_environments::SessionEnvironment;
 use crate::run::routes::{CodexRunBinding, CodexRunRoutes};
 use crate::run::turn_interrupt::interrupt_codex_running_turn;
 use crate::service::home::CodexConversationHome;
@@ -99,14 +98,17 @@ struct AdoptedHelper {
 
 impl CodexSessionEstablishment {
     /// Resumes by handle with the session's settings, waiting out a close or a draining service.
-    /// Failure releases the new binding and leaves any existing conversation alone.
-    pub(crate) async fn resume_by_handle(&self, params: &ResumeSessionParams) -> CodexHandleResume {
+    /// Return an actionable local refusal intact after the same cleanup as a failed resume.
+    pub(crate) async fn resume_by_handle(
+        &self,
+        params: &ResumeSessionParams,
+    ) -> Result<CodexHandleResume, DriverError> {
         let mut service = None;
         match Box::pin(self.adopt_conversation(params, &mut service)).await {
-            Ok((result, established)) => CodexHandleResume {
+            Ok((result, established)) => Ok(CodexHandleResume {
                 result,
                 established: Some(Box::new(established)),
-            },
+            }),
             Err(error) => {
                 if let Some(agent) = self.dependencies.agent.as_deref()
                     && let Some(relay) = service.as_ref().and_then(|service| service.exec_relay())
@@ -116,10 +118,7 @@ impl CodexSessionEstablishment {
                         Some(agent),
                     ));
                 }
-                CodexHandleResume {
-                    result: compose_failed_resume(service.as_deref(), &error).await,
-                    established: None,
-                }
+                CodexHandleResume::failed(service.as_deref(), error).await
             }
         }
     }
@@ -431,15 +430,6 @@ impl CodexSessionEstablishment {
         is_moved: bool,
         prior: Option<&recovery::DaemonTable>,
     ) -> Result<ResumeReply, CodexError> {
-        add_codex_session_environment(
-            service,
-            connection,
-            SessionEnvironment::conversation(
-                record.session_id,
-                record.thread_settings.agent.as_deref(),
-            ),
-        )
-        .await?;
         let deadline = Instant::now() + CODEX_UNLOAD_TIMEOUT;
         let mut writers_let_go = None;
         loop {
@@ -744,7 +734,13 @@ async fn read_helper_newest_turns(
         let read = if helper.is_loaded {
             reservation.subscribing(thread_id);
             record
-                .reopen_thread(services, connection, thread_id, TurnItemsView::Full, false)
+                .reopen_thread(
+                    services,
+                    connection,
+                    thread_id,
+                    TurnItemsView::Full,
+                    ReopenTarget::Registered,
+                )
                 .await
                 .map(|reply| CodexReopenedHelper::of_reply(&reply))
         } else {

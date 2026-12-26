@@ -118,7 +118,7 @@ impl ClaudeLegBinding {
             return Ok(());
         }
         let current = engine
-            .read_session_leg(live.session_id, crate::DESCRIPTOR.provider_id())
+            .read_session_leg(live.session_id, crate::DESCRIPTOR.provider_id(), None)
             .await
             .map_err(DriverError::Internal)?
             .filter(|leg| {

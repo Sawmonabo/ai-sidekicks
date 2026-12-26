@@ -39,6 +39,12 @@ async fn a_fork_rebinds_before_it_lets_go_of_the_conversation_left() {
         reply["instructionSources"] = json!(["/work/repository/fork/AGENTS.md"]);
         reply["cwd"] = json!("/work/repository/fork");
         script.answer(&forked, &reply);
+        let selected = script.next_sent().await;
+        assert_eq!(selected["method"], "thread/settings/update");
+        script.answer(&selected, &json!({}));
+        let read = script.next_sent().await;
+        assert_eq!(read["method"], "thread/read");
+        script.answer(&read, &fork_reply("thread-2", &selected));
         let mode = script.next_sent().await;
         assert_eq!(mode["method"], "thread/settings/update");
         script.answer(&mode, &json!({}));

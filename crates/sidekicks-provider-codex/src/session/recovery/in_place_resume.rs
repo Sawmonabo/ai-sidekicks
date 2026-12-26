@@ -19,7 +19,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use super::{CodexServiceRecovery, CodexWriterLeft};
+use super::{CodexServiceRecovery, ResumeSource};
 use crate::app_server_protocol::TurnItemsView;
 use crate::notification_routing::CodexRoutedFrames;
 use crate::run::turn_end_waiters::CodexRecordExit;
@@ -27,6 +27,7 @@ use crate::service::supervisor::{CodexService, CodexServiceId};
 use crate::session::calls::{CodexSessionCallDependencies, CodexSessionTask};
 use crate::session::establishment::continuation::CodexHeldLeadContinue;
 use crate::session::establishment::helpers::{CodexReopenedHelper, order_parents_first};
+use crate::session::establishment::resumed_thread::ReopenTarget;
 use crate::session::establishment::{CodexInPlaceOutcome, CodexSessionEstablishment};
 use crate::session::inbound::{CodexSessionCall, CodexSessionInbound, CodexSessionInboundSender};
 use crate::session::lifecycle_call::{
@@ -62,7 +63,7 @@ impl CodexServiceRecovery {
         }
         let is_failed = matches!(result, DriverResumeResult::Failed { .. });
         if is_failed && !outcome.is_service_lost {
-            let_go_codex_session_record(inbound, CodexRecordExit::SessionContinues).await;
+            let_go_codex_session_record(inbound, CodexRecordExit::ResumeRefused).await;
             claim.vacate();
         }
         let result = self
@@ -114,7 +115,7 @@ pub(crate) fn resume_agents(
                     .connection()
                     .is_ok_and(|live| Arc::ptr_eq(&live, connection))
             {
-                let_go_codex_session_record(&sender, CodexRecordExit::SessionContinues).await;
+                let_go_codex_session_record(&sender, CodexRecordExit::ResumeRefused).await;
                 claim.vacate();
             }
         }
@@ -132,8 +133,8 @@ pub(crate) struct CodexInPlaceResumeCall {
     /// The function legs the session directory answered for the binding, which the resumed
     /// conversation reports on.
     pub(crate) function_legs: ResumeFunctionLegs,
-    /// Whether a refusing writer let the conversation go.
-    pub(crate) writer_left: CodexWriterLeft,
+    /// The original live dial, disconnected owner or previous writer.
+    pub(crate) source: ResumeSource,
     /// The person's answers the session's held lead is owed, where a restart by the person or a
     /// send carries them.
     pub(crate) held_lead_continue: Option<CodexHeldLeadContinue>,
@@ -155,7 +156,7 @@ impl CodexInPlaceResumeCall {
             function_legs: ResumeFunctionLegs {
                 on_mcp_server_status: record.on_mcp_server_status.clone(),
             },
-            writer_left: super::never_left(),
+            source: ResumeSource::Recovered,
             held_lead_continue: None,
             released: None,
         })
@@ -233,7 +234,7 @@ pub(crate) async fn resume_codex_session_in_place(
         service,
         binding_id,
         function_legs,
-        writer_left,
+        source,
         held_lead_continue,
         released,
     } = resume;
@@ -251,9 +252,12 @@ pub(crate) async fn resume_codex_session_in_place(
             binding_id,
             function_legs,
             held_lead_continue.is_some(),
-            writer_left,
+            source,
         )
         .await;
+    if resumed.outcome.kept_refusal.is_some() {
+        return (resumed.outcome, resumed.routed);
+    }
     let compares = |result: &DriverResumeResult| matches!(result, DriverResumeResult::Resumed { runs, .. } if !runs.is_empty());
     let comparing =
         task.record.thread_settings.agent.is_none() && compares(&resumed.outcome.result);
@@ -490,7 +494,7 @@ async fn reopen_bound_codex_helper(
             connection,
             &helper.thread_id,
             TurnItemsView::NotLoaded,
-            true,
+            ReopenTarget::RestoreHelper,
         )
         .await
         .map(|reply| CodexReopenedHelper::of_reply(&reply))

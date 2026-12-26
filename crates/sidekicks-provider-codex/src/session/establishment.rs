@@ -14,6 +14,7 @@ use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::callback_tools::host::CallbackToolHost;
 use sidekicks_provider::driver::SessionSpawnContextResolver;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::{
     CreateSessionParams, DriverResumeResult, ProviderSessionHandle, ResumeSessionParams,
 };
@@ -34,6 +35,7 @@ use crate::auth_status::classify_codex_resume_recovery_condition;
 use crate::commands::CodexProviderCommandCache;
 use crate::compaction::bound::CodexCompactionRequest;
 use crate::delivery::frames::CodexFrameDelivery;
+use crate::exec_relay::selection::{check_owner, confirm_environment};
 use crate::exec_relay::session_environments::{SessionEnvironment, hold_codex_session_environment};
 use crate::hooks::tools::CodexHookTools;
 use crate::notification_routing::{CodexRoutedFrames, CodexSessionRouting};
@@ -187,8 +189,29 @@ pub(crate) struct CodexHandleResume {
     pub(crate) established: Option<Box<CodexEstablishedSession>>,
 }
 
+impl CodexHandleResume {
+    // The caller can act on a local refusal. A resume report otherwise carries
+    // the recovery condition and only the provider's own words as its detail.
+    async fn failed(
+        service: Option<&CodexService>,
+        error: CodexError,
+    ) -> Result<Self, DriverError> {
+        if let CodexError::Driver(driver) = &error
+            && driver.recovery_action().is_some()
+        {
+            return Err(error.into());
+        }
+        Ok(Self {
+            result: compose_failed_resume(service, &error).await,
+            established: None,
+        })
+    }
+}
+
 /// A resume in place's result, and whether it failed because its service went down under it.
 pub(crate) struct CodexInPlaceOutcome {
+    /// An explicit rejoin was refused before native resume. Keep the live binding.
+    pub(crate) kept_refusal: Option<DriverError>,
     /// Delivery must wait for the session worker to return to its queue.
     pub(crate) answer_steer: Option<CodexAnswerSteer>,
     /// The result.
@@ -245,6 +268,12 @@ impl CodexSessionRecord {
         let connection = self.service.connection()?;
         let call = CodexCall::new(&self.service, &self.provider_account_id, &connection)?;
         let settings = self.fresh_thread_settings(services, call, None).await?;
+        // Leave an active goal loaded so the person can still pause it. The
+        // resume checks again once Codex has actually released the conversation.
+        let _payer = call.hold()?;
+        crate::goals::check_goal_before_resume(&connection, &self.thread_id).await?;
+        call.check()?;
+        check_owner(&self.service, &self.inbound, &self.thread_id, &settings)?;
         let started = tokio::time::Instant::now();
         let _claim = self.service.begin_thread_claim();
         switch.begin_reopen();
@@ -533,6 +562,14 @@ impl CodexSessionEstablishment {
         )?;
         let prepared = async {
             let settings = &mut record.thread_settings;
+            confirm_environment(
+                &connection,
+                &thread.id,
+                &environment.environment_id,
+                &settings.working_directory,
+            )
+            .await?;
+            check_owner(&service, &record.inbound, &thread.id, settings)?;
             let resolved_model = if params.use_provider_model {
                 Some(
                     settings

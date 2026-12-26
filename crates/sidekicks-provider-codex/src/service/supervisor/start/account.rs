@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::service_log::provider_home_key;
@@ -125,6 +126,7 @@ pub(super) async fn start_relayed_service(
     launch: u64,
     cancel: &CancellationToken,
     executable: &ResolvedProviderExecutable,
+    selected: Option<&ProviderAccountId>,
 ) -> Result<StartedService, StartFailure> {
     let relay = service.exec_relay_or_insert_with(|| compose_exec_relay(service));
     let dependencies = service.dependencies();
@@ -184,7 +186,7 @@ pub(super) async fn start_relayed_service(
         if hands_login {
             dependencies
                 .switching
-                .hand_at_start(service, connection)
+                .hand_at_start(service, connection, selected)
                 .await?;
         } else if let CodexHomeKind::ApiKeyAccount(account) = &service.home().kind {
             hand_api_key(service, connection, account).await?;

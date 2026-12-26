@@ -378,15 +378,29 @@ impl ProviderSessions {
         process: DaemonTurnProcess,
     ) -> Result<(RuntimeBindingId, SessionLead), ProviderSessionError> {
         let hold = if process == DaemonTurnProcess::ProviderStarted {
-            self.deps
-                .transition_lock
-                .try_acquire(session_id)
-                .map_err(|_| DriverError::SessionTurnInFlight { session_id })?
+            self.try_hold_existing(session_id).await?
         } else {
-            self.deps.transition_lock.acquire(session_id).await
+            let hold = self.deps.transition_lock.acquire(session_id).await;
+            self.refuse_ended(session_id).await?;
+            hold
         };
-        self.refuse_ended(session_id).await?;
         self.bind_run(&hold, run_id, None).await
+    }
+
+    /// Keep the session on its current conversation without opening one. A caller
+    /// holding the provider or queue must never wait on a transition that needs it.
+    /// Refuse a busy, closed or deleting session before touching its provider.
+    pub(crate) async fn try_hold_existing(
+        &self,
+        session_id: SessionId,
+    ) -> Result<KeyHold<'_, SessionId>, ProviderSessionError> {
+        let hold = self
+            .deps
+            .transition_lock
+            .try_acquire(session_id)
+            .map_err(|_| DriverError::SessionTurnInFlight { session_id })?;
+        self.refuse_ended(session_id).await?;
+        Ok(hold)
     }
 
     /// Refuses a start that waited for a session lock or a binding while shutdown began.

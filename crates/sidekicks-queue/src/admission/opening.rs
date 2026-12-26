@@ -593,7 +593,7 @@ impl QueueAdmission {
         });
         self.deps
             .provider_sessions
-            .open(session_id, run_id, target)
+            .open_queued(session_id, run_id, target)
             .await?;
         self.settle_session(session_id, driver.as_ref()).await?;
         let (binding_id, committed) = self

@@ -28,7 +28,7 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use super::in_place_resume::CodexReleasedConversations;
-use super::{CodexServiceRecovery, CodexWriterLeft, never_left};
+use super::{CodexServiceRecovery, CodexWriterLeft, ResumeSource};
 use crate::DESCRIPTOR;
 use crate::run::turn_end_waiters::CodexTurnWait;
 use crate::service::home::CodexServiceKind;
@@ -414,7 +414,7 @@ impl CodexServiceRecovery {
         }
         for (claim, inbound) in held {
             let Some(outcome) = self
-                .resume_claimed(service, &inbound, never_left(), None, None)
+                .resume_claimed(service, &inbound, ResumeSource::Recovered, None, None)
                 .await
             else {
                 continue;
@@ -552,8 +552,14 @@ impl CodexServiceRecovery {
             let thread_id = thread_id.clone();
             async move { leaving.await_unloaded(&thread_id, deadline).await }.boxed()
         });
-        self.resume_claimed(to, inbound, writer_left, None, Some(released))
-            .await
+        self.resume_claimed(
+            to,
+            inbound,
+            ResumeSource::Moved(writer_left),
+            None,
+            Some(released),
+        )
+        .await
     }
 
     // Tells a session it moved to `change`'s build once its conversation resumed there.

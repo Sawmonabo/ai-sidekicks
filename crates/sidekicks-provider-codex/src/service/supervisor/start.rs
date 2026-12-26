@@ -207,7 +207,20 @@ pub(super) async fn start_codex_service(
     launch: u64,
     cancel: CancellationToken,
     vacancy: Option<TerminalVacancy>,
+    selected: Option<&ProviderAccountId>,
 ) -> Result<StartedService, StartFailure> {
+    if selected.is_some() {
+        let deadline = tokio::time::Instant::now() + service.dependencies().startup_timeout;
+        while_starting(&cancel, deadline, async {
+            service
+                .dependencies()
+                .switching
+                .starting_account(&service, selected)
+                .await?;
+            Ok(())
+        })
+        .await?;
+    }
     if (service.home().provider_account_id().is_some()
         || service.home().kind.is_temporary_read()
         || service.home().kind == CodexHomeKind::RemovedAccount)
@@ -238,7 +251,7 @@ pub(super) async fn start_codex_service(
             CodexHomeKind::Account(_)
             | CodexHomeKind::ApiKeyAccount(_)
             | CodexHomeKind::Switching => {
-                start_relayed_service(&service, launch, &cancel, &executable).await
+                start_relayed_service(&service, launch, &cancel, &executable, selected).await
             }
             CodexHomeKind::CapabilityRead
             | CodexHomeKind::McpSignIn

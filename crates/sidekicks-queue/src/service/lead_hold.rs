@@ -1,8 +1,7 @@
 //! The release every hold on a session's lead ends with, an undo's or a compaction's: once the
 //! session's last hold lets go, the lead's next turn is opened once, as a send would open it, and
 //! each run whose resume the holds held back is resumed; the release of a hold whose holder went
-//! away without letting it go; and a driver call that opens the lead's turn by itself, run outside
-//! every such hold with the session's process up.
+//! away without letting it go; and driver calls run outside every such hold.
 
 use std::error::Error;
 use std::future::Future;
@@ -16,7 +15,9 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::driver::ports::LeadFreeRunner;
+use sidekicks_provider::driver::ports::{
+    GoalConversation, LeadFreeRunner, LeadWake, LeadWork, StartAccount,
+};
 use sidekicks_session::queue_store::{QueueItemBody, QueueItemRecord};
 use sidekicks_session::run::read::{read_run_through, safe_run_version};
 use sidekicks_session::run::stored_leg::read_lead_leg;
@@ -35,51 +36,80 @@ impl LeadFreeRunner for QueueLeadFreeRunner {
     fn run_with_lead_free<'a>(
         &'a self,
         session_id: SessionId,
-        work: BoxFuture<'a, ()>,
+        wake: LeadWake,
+        work: LeadWork<'a>,
     ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>> {
         async move {
             let queue = self.0.upgrade().ok_or(QueueError::Stopped)?;
-            Ok(queue.run_with_lead_free(session_id, work).await?)
+            Ok(queue.run_with_lead_free(session_id, wake, work).await?)
         }
         .boxed()
     }
 }
 
 impl RunQueue {
-    /// Runs `work`, a driver call that can open the lead's turn of `session_id` on its own, under
-    /// the session's queue lock taken once no undo or compaction holds the session's lead, so it
-    /// lands neither inside an undo's cut nor beside a start of the queue's. A session that ran is
-    /// woken first where it sleeps and held up through `work`, so no process start waits at the
-    /// gate under the lock; one that never ran has no process to wake, and its provider opens one
-    /// for `work`. `work` must not call the queue for that session, whose lock it runs under.
-    /// Fails, `work` not run, as the leg's read or the wake fails.
-    pub async fn run_with_lead_free<Output>(
+    /// Runs `work` under the session's queue lock once no undo or compaction holds its lead.
+    /// A call that needs the process wakes a previously opened conversation before taking
+    /// the lock and holds it up through `work`. A call that must leave it asleep takes the
+    /// same queue lock. `work` must not call the queue for that session.
+    /// Fails without running `work` if the leg read or the requested wake fails.
+    pub async fn run_with_lead_free<Output, Work: Future<Output = Output>>(
         &self,
         session_id: SessionId,
-        work: impl Future<Output = Output>,
+        wake: LeadWake,
+        work: impl FnOnce(Option<StartAccount>) -> Work,
     ) -> Result<Output, QueueError> {
-        let has_run = read_lead_leg(
-            &self.pool,
-            self.read_damaged_from_sequence.as_ref(),
-            session_id,
-            None,
-        )
-        .await
-        .map_err(ProviderSessionError::from)?
-        .is_some();
-        let _awake = if has_run {
+        // A resting conversation can need a service launch. Wait for its original
+        // credentials outside both locks, as a normal opening does.
+        let selected = if let LeadWake::Existing(
+            GoalConversation::Stored(leg) | GoalConversation::Independent(leg),
+        ) = &wake
+        {
+            let account = leg.spawn_config.provider_account_id.clone();
+            let credentials = self
+                .provider_sessions
+                .hold_start_credentials(session_id, account.clone())
+                .await?;
+            Some((
+                leg.provider_name.clone(),
+                credentials.map(|lease| StartAccount { account, lease }),
+            ))
+        } else {
+            None
+        };
+        let _awake = if matches!(wake, LeadWake::IfNeeded)
+            && read_lead_leg(
+                &self.pool,
+                self.read_damaged_from_sequence.as_ref(),
+                session_id,
+                None,
+            )
+            .await
+            .map_err(ProviderSessionError::from)?
+            .is_some()
+        {
             let awake = self.awake.hold_awake(session_id).await;
             Some(awake.map_err(QueueError::NotAwake)?)
         } else {
             None
         };
-        let hold = self
+        let _hold = self
             .delivery
             .hold_session_with_lead_free(&self.session_lock, session_id, None)
             .await?;
-        let output = work.await;
-        drop(hold);
-        Ok(output)
+        // Never hold the provider read while waiting for an undo that can need
+        // a second reader behind a switch. Neither lock may wait under the queue.
+        let (_holds, account) = if let Some((provider, account)) = selected {
+            let provider = self
+                .provider_sessions
+                .try_hold_start_provider(session_id, provider)?;
+            let held = self.provider_sessions.try_hold_existing(session_id).await?;
+            self.provider_sessions.refuse_stopping(session_id)?;
+            (Some((provider, held)), account)
+        } else {
+            (None, None)
+        };
+        Ok(work(account).await)
     }
 
     /// Lets go the lead hold `hold_id` under `queue_hold`, the session's queue lock. Once the

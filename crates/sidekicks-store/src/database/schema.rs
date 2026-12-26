@@ -31,6 +31,9 @@ pub const SESSION_EVENTS_TABLE: &str = "session_events";
 /// and the reads that name it use.
 pub const SESSION_EVENTS_TYPE_INDEX: &str = "idx_session_events_type";
 
+/// The index of events with a non-null correlation id.
+pub const SESSION_EVENTS_CORRELATION_INDEX: &str = "idx_session_events_correlation";
+
 /// The index of one run's events by type in log order, by the name the schema creates it under
 /// and the reads that name it use.
 pub const SESSION_EVENTS_RUN_INDEX: &str = "idx_session_events_run";

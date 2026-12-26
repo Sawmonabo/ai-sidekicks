@@ -78,7 +78,7 @@ use sidekicks_provider::driver::session_control::{
     ExportHandoverBriefParams, ForkSessionParams, KeptTurnsEnding, MoveSessionToForkParams,
     MoveSessionToForkResult, NameSessionParams, ProviderBuildChange, ProviderCommandsListener,
     ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams, RevokeRuleParams,
-    RuleFileChange, SessionGoalParams, SettleHeldToolCallsParams, StartingLevel,
+    RuleFileChange, SessionGoalAction, SessionGoalParams, SettleHeldToolCallsParams, StartingLevel,
     StartingLevelParams, SubscribeProviderCommandsParams, UpdatePermissionLevelParams,
     UpdateSessionModeParams,
 };
@@ -418,6 +418,16 @@ impl ProviderDriver for CodexDriver {
         params: SessionGoalParams,
     ) -> BoxFuture<'_, Result<DriverGoalResult, DriverError>> {
         async move {
+            if let SessionGoalAction::PauseSelected {
+                agent_id,
+                selected,
+                start,
+            } = &params.action
+            {
+                return self
+                    .pause_selected(params.target, *agent_id, selected, start.as_ref())
+                    .await;
+            }
             let parts = self
                 .agents
                 .goal_conversation(params.target, self.parts()?)?;

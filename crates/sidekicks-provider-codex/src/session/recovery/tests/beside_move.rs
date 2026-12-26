@@ -272,6 +272,7 @@ async fn run_a_busy_session(
                 let _unheard = resumed_on.send(resume.service.id());
                 reading.service = Arc::clone(&resume.service);
                 let _unheard = reply.send(CodexInPlaceOutcome {
+                    kept_refusal: None,
                     answer_steer: None,
                     result: DriverResumeResult::Resumed {
                         runs_settled: false,

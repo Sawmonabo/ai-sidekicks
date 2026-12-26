@@ -27,9 +27,12 @@ use crate::service::supervisor::CodexService;
 use crate::session::context_reading::CodexSessionContextReadings;
 use crate::session::errors::CodexError;
 use crate::session::establishment::helpers::restore_reattached_codex_helper;
+use crate::session::establishment::resumed_thread::ReopenTarget;
 use crate::session::fork::config_change::{fork_codex_model, run_codex_config_fork};
 use crate::session::fork::{CodexForkDependencies, move_codex_session_to_fork};
-use crate::session::inbound::{CodexSessionCall, CodexSessionInbound, CodexSessionInboundSender};
+use crate::session::inbound::{
+    CodexHelperReopen, CodexSessionCall, CodexSessionInbound, CodexSessionInboundSender,
+};
 use crate::session::recovery::dropped_turns::drop_codex_turns;
 use crate::session::recovery::in_place_resume::{
     reopen_released_codex_helper, resume_codex_session_in_place, take_codex_helper_reopen_waits,
@@ -325,10 +328,23 @@ pub(crate) async fn run_codex_session_call(
         }
         CodexSessionCall::ReopenThread {
             thread_id,
-            register_helper,
+            source,
             reply,
         } => {
             let resumed = match task.record.service.connection() {
+                Ok(connection)
+                    if matches!(&source,
+                        CodexHelperReopen::Approval { root, account, connection: selected }
+                        if root != &task.record.thread_id
+                            || account != &task.record.provider_account_id
+                            || !Arc::ptr_eq(selected, &connection)
+                    ) =>
+                {
+                    Err(CodexError::Transport {
+                        detail: "The conversation changed before the approval.".to_owned(),
+                        cause: None,
+                    })
+                }
                 Ok(connection) => {
                     task.record
                         .reopen_thread(
@@ -336,7 +352,10 @@ pub(crate) async fn run_codex_session_call(
                             &connection,
                             &thread_id,
                             TurnItemsView::NotLoaded,
-                            register_helper,
+                            match source {
+                                CodexHelperReopen::Approval { .. } => ReopenTarget::ApprovedHelper,
+                                CodexHelperReopen::Restored => ReopenTarget::RestoreHelper,
+                            },
                         )
                         .await
                 }

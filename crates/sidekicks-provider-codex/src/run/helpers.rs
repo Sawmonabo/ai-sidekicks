@@ -35,7 +35,7 @@ use crate::session::calls::call_codex_session;
 use crate::session::detached_conversation::CODEX_DETACHED_INTERRUPT_DEADLINE;
 use crate::session::errors::{CodexError, CodexUnansweredCause};
 use crate::session::establishment::helpers::CodexReopenedHelper;
-use crate::session::inbound::CodexSessionCall;
+use crate::session::inbound::{CodexHelperReopen, CodexSessionCall};
 use crate::transport::connection::CodexAppServerConnection;
 use crate::turn_evidence::CodexTurnStatus;
 
@@ -289,7 +289,7 @@ impl CodexRunControl {
             let thread_id = helper.subagent_id.as_str();
             let reopened = call_codex_session(&inbound, |reply| CodexSessionCall::ReopenThread {
                 thread_id: thread_id.to_owned(),
-                register_helper: true,
+                source: CodexHelperReopen::Restored,
                 reply,
             })
             .await?;

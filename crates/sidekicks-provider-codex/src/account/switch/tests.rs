@@ -131,7 +131,7 @@ impl Fixture {
         let connection = service.connection().expect("the service is up");
         let switching = Arc::clone(&scripted.dependencies.switching);
         let (handed, _login) = tokio::join!(
-            switching.hand_at_start(&service, &connection),
+            switching.hand_at_start(&service, &connection, None),
             answer_login(&mut scripted)
         );
         handed.expect("the start's login is answered");

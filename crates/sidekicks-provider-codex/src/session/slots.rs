@@ -23,6 +23,7 @@ use crate::app_server_protocol::{THREAD_UNSUBSCRIBE_METHOD, ThreadUnsubscribePar
 use crate::commands::CodexProviderCommandCache;
 use crate::delivery::frames::turns::codex_compaction_wait_key;
 use crate::run::routes::CodexRunRoutes;
+use crate::run::turn_end_waiters::CodexRecordExit;
 use crate::service::supervisor::CodexService;
 use crate::session::background_terminals::close_codex_running_commands;
 use crate::session::conversation_release::CodexConversationRelease;
@@ -98,29 +99,40 @@ struct PendingClaim<'slots> {
 }
 
 /// Lets go of `record`'s conversation on its session's task: its routes and waits first,
-/// so nothing reaches it after; then, on a running service, its commands end and it is forgotten
-/// and unsubscribed, a failed unsubscribe reported; then its threads, compaction wait and command
-/// list are released.
+/// then its subscriptions, compaction wait and command list. Only an intentional
+/// teardown requests a stop. Refusing a reattach leaves native commands alone.
 pub(crate) async fn let_go_codex_session(
     record: &CodexSessionRecord,
+    exit: CodexRecordExit,
     deps: &CodexSessionLetGo<'_>,
 ) {
     let session_id = record.session_id;
     deps.run_routes.forget_run_routes(session_id);
-    if record
+    let registered = record
         .service
-        .registered_on(&record.inbound, &record.thread_id)
+        .registered_on(&record.inbound, &record.thread_id);
+    if registered
+        && exit != CodexRecordExit::ResumeRefused
         && let Ok(connection) = record.service.connection()
     {
         close_codex_running_commands(&connection, &record.thread_id).await;
     }
     let_go_registered_thread(&record.service, &record.inbound, &record.thread_id).await;
     // A conversation the session moved off stays routed until the command it runs ends.
-    deps.release
+    let mut released = deps
+        .release
         .release_session_threads(&record.service, &record.inbound, |thread_id| {
             !record.service.is_side_question_thread(thread_id)
         })
         .await;
+    if exit == CodexRecordExit::ResumeRefused
+        && let Some(relay) = record.service.exec_relay()
+    {
+        if registered {
+            released.push(record.thread_id.clone());
+        }
+        relay.lost_subscriptions(session_id, &released);
+    }
     if let Some(agent) = record.thread_settings.agent.as_deref()
         && let Some(relay) = record.service.exec_relay()
     {

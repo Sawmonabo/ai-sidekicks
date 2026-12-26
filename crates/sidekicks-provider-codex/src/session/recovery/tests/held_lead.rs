@@ -17,10 +17,10 @@ use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 
 use crate::session::establishment::continuation::{CODEX_CONTINUATION_TEXT, CodexHeldLeadContinue};
+use crate::session::recovery::ResumeSource;
 use crate::session::recovery::in_place_resume::{
     CodexInPlaceResumeCall, resume_codex_session_in_place,
 };
-use crate::session::recovery::never_left;
 use crate::session::test_fixture::messages::{fork_reply, no_turns, turn_reply};
 use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
 
@@ -78,13 +78,14 @@ async fn a_persons_restart_carries_the_held_leads_answers_in_place() {
         service: Arc::clone(&session.scripted.service),
         binding_id: mint_runtime_binding_id(),
         function_legs: ResumeFunctionLegs::default(),
-        writer_left: never_left(),
+        source: ResumeSource::Recovered,
         held_lead_continue: Some(held_lead_continue),
         released: None,
     };
     let mut turn_starts: Vec<Value> = Vec::new();
     let script = &mut session.scripted.script;
     let service_side = async {
+        let mut selected = json!(null);
         loop {
             let sent = script.next_sent().await;
             let answer = match sent["method"].as_str() {
@@ -97,6 +98,12 @@ async fn a_persons_restart_carries_the_held_leads_answers_in_place() {
                     reply
                 }
                 Some("thread/turns/list") => no_turns(),
+                Some("thread/goal/get") => json!({"goal":null}),
+                Some("thread/settings/update") if sent["params"]["environments"].is_array() => {
+                    selected = sent.clone();
+                    json!({})
+                }
+                Some("thread/read") => fork_reply(TEST_THREAD, &selected),
                 Some("thread/settings/update") => json!({}),
                 Some("turn/start") => {
                     turn_starts.push(sent.clone());

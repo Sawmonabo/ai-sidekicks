@@ -5,7 +5,6 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use serde_json::json;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -62,6 +61,16 @@ mod restart;
 /// Answers whether the runtime that still wrote a conversation let it go, so a refused resume is
 /// tried again; `false` ends the tries.
 pub(crate) type CodexWriterLeft = Box<dyn FnMut() -> BoxFuture<'static, bool> + Send>;
+
+/// Which conversation can be resumed. A live request may not follow a redial.
+pub(crate) enum ResumeSource {
+    /// Rejoin on the socket the person selected.
+    Live(Arc<crate::transport::connection::CodexAppServerConnection>),
+    /// The original service or connection was lost.
+    Recovered,
+    /// A build move is waiting for the previous writer to leave.
+    Moved(CodexWriterLeft),
+}
 
 /// What recovery acts through.
 pub(crate) struct CodexServiceRecoveryDependencies {
@@ -330,7 +339,7 @@ impl CodexServiceRecovery {
 
     /// Resumes every conversation of a service that runs again: after a crash, a reconnect or a
     /// restart of a crash loop by the person or a send, settling the resumes `generation` owed.
-    /// After a reconnect the conversations held for their running commands are subscribed to again
+    /// After a reconnect the conversations held for their running commands are checked
     /// first. A restart is recorded with `ended`, how the process it replaced ended, where that was
     /// read. A restart, the daemon's own after a crash or one of a crash loop by the person or a
     /// send, writes one `ProviderRestarted` on each session it brought back whose running turn the
@@ -345,7 +354,7 @@ impl CodexServiceRecovery {
         if cause == CodexServiceRecoveryCause::Reconnect {
             self.dependencies
                 .release
-                .resubscribe_service(service, &self.dependencies.services)
+                .reconcile_service(service.id())
                 .await;
         }
         let resumed = self.resume_all(service, generation).await;
@@ -471,7 +480,7 @@ impl CodexServiceRecovery {
             let mut wait = self.take_restart_wait(service, generation, &inbound);
             let held = wait.as_mut().and_then(|wait| wait.held.take());
             let Some(result) = self
-                .resume_session(service, &inbound, never_left(), Some(generation), held)
+                .resume_session(service, &inbound, generation, held)
                 .await
             else {
                 continue;
@@ -529,18 +538,15 @@ impl CodexServiceRecovery {
         &self,
         service: &Arc<CodexService>,
         inbound: &CodexSessionInboundSender,
-        writer_left: CodexWriterLeft,
-        generation: Option<CodexRecoveryGeneration>,
+        generation: CodexRecoveryGeneration,
         held: Option<CodexHeldLeadContinue>,
     ) -> Option<DriverResumeResult> {
         let session_id = inbound.session_id();
         let claimed = self.dependencies.slots.claim_establishing(session_id).await;
         // From here its claim reads it re-established, or it closed meanwhile.
-        if let Some(generation) = generation {
-            self.dependencies
-                .slots
-                .settle_resume(session_id, generation);
-        }
+        self.dependencies
+            .slots
+            .settle_resume(session_id, generation);
         let claim = claimed.ok()?;
         if !claim.live().is_some_and(|live| live.same_receiver(inbound)) {
             return None;
@@ -557,7 +563,7 @@ impl CodexServiceRecovery {
             return None;
         }
         let outcome = self
-            .resume_claimed(service, inbound, writer_left, held, None)
+            .resume_claimed(service, inbound, ResumeSource::Recovered, held, None)
             .await?;
         Some(self.settle_resumed(service, inbound, claim, outcome).await)
     }
@@ -568,7 +574,7 @@ impl CodexServiceRecovery {
         &self,
         service: &Arc<CodexService>,
         inbound: &CodexSessionInboundSender,
-        writer_left: CodexWriterLeft,
+        source: ResumeSource,
         held_lead_continue: Option<CodexHeldLeadContinue>,
         released: Option<CodexReleasedConversations>,
     ) -> Option<CodexInPlaceOutcome> {
@@ -592,6 +598,7 @@ impl CodexServiceRecovery {
                 };
                 return Some(CodexInPlaceOutcome {
                     answer_steer: None,
+                    kept_refusal: None,
                     result: compose_failed_resume(None, &error).await,
                     is_service_lost: false,
                 });
@@ -602,7 +609,7 @@ impl CodexServiceRecovery {
             service: Arc::clone(service),
             binding_id,
             function_legs,
-            writer_left,
+            source,
             held_lead_continue,
             released,
         };
@@ -814,12 +821,6 @@ impl CodexServiceRecovery {
     fn lock(&self) -> MutexGuard<'_, RecoveryState> {
         lock(&self.state)
     }
-}
-
-// A resume that never waits for another writer: after a crash or a reconnect, nothing else holds
-// the conversation.
-fn never_left() -> CodexWriterLeft {
-    Box::new(|| async { false }.boxed())
 }
 
 // Records that the service runs again in place of a process that ended, with how it ended where

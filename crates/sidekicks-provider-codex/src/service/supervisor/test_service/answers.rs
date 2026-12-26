@@ -1,6 +1,7 @@
 //! A listener's answers as a Codex service gives them, as far as a start, a machine probe, a
 //! resume and a turn's start need, and the shell stand-in that answers as Codex's executor.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -92,6 +93,7 @@ pub(crate) async fn answer_as_codex_service(
         return;
     };
     let mut is_key_handed = false;
+    let mut selections = HashMap::new();
     let (unloads, mut unloaded) = mpsc::unbounded_channel::<Value>();
     loop {
         let message = tokio::select! {
@@ -148,6 +150,27 @@ pub(crate) async fn answer_as_codex_service(
             }
             Some("config/read") => {
                 json!({"id": id, "result": {"config": {}, "origins": {}, "layers": []}})
+            }
+            Some("thread/goal/get") if replies.resumed_turn.is_some() => {
+                json!({"id": id, "result": {"goal": null}})
+            }
+            Some("thread/settings/update") if replies.resumed_turn.is_some() => {
+                let params = &request["params"];
+                if let Some(selected) = params["environments"].as_array() {
+                    let mut environments = selected.clone();
+                    for environment in &mut environments {
+                        environment["runtimeWorkspaceRoots"] = json!([environment["cwd"]]);
+                    }
+                    selections.insert(params["threadId"].clone(), environments);
+                }
+                json!({"id": id, "result": {}})
+            }
+            Some("thread/read") if replies.resumed_turn.is_some() => {
+                let thread = &request["params"]["threadId"];
+                json!({"id": id, "result": {"thread": {
+                    "id": thread,
+                    "environments": selections.get(thread),
+                }}})
             }
             Some("thread/resume") if replies.resumed_turn.is_some() => {
                 match refuse_while_written(&request["params"], &replies) {

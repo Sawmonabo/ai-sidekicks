@@ -20,7 +20,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::RunOpeningItem;
 use sidekicks_provider::driver::native_helpers::{HelperMessage, HelperMessages};
-use sidekicks_provider::driver::ports::MessageReceipt;
+use sidekicks_provider::driver::ports::{LeadWake, MessageReceipt};
 use sidekicks_provider::driver::run_control::{
     ApplyInterventionResponse, ResumeRunOutcome, SteerPayload, SteerRank, SteerTurnEndedError,
     WaitingMessage,
@@ -259,7 +259,14 @@ impl ClaudeSteerWriter {
                 release.await;
                 return;
             };
-            if let Err(error) = runner.run_with_lead_free(session_id, release.boxed()).await {
+            if let Err(error) = runner
+                .run_with_lead_free(
+                    session_id,
+                    LeadWake::IfNeeded,
+                    Box::new(|_| release.boxed()),
+                )
+                .await
+            {
                 writer.finish_unwritten(session_id, hold, MessageReceipt::Refused);
                 tracing::warn!(
                     %session_id,

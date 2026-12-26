@@ -10,6 +10,7 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::account::sign_in::InFlightGuard;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::keyed_lock::read_write::{KeyReadHold, KeyedReadWriteLock};
@@ -36,7 +37,7 @@ pub trait SessionAccountStarts: Send + Sync {
     fn follow_if_account_gone(&self, provider: ProviderId, provider_account_id: ProviderAccountId);
 }
 
-// A switch to a different account can change the stored leg even while this account is held.
+/// A switch to a different account can change the stored leg even while this account is held.
 pub(super) struct StartAccountHold<'lock> {
     provider: ProviderId,
     account: ProviderAccountId,
@@ -70,34 +71,57 @@ impl ProviderSessions {
         Ok(hold)
     }
 
-    /// Keeps sign-ins and resets off the target account until the start finishes. The caller
-    /// waits outside the transition lock so a close can proceed even during a long sign-in.
+    /// Wait for a sign-in before taking any queue, switch or transition lock.
+    pub(crate) async fn hold_start_credentials(
+        &self,
+        session_id: SessionId,
+        account: ProviderAccountId,
+    ) -> Result<Option<Arc<InFlightGuard>>, ProviderSessionError> {
+        self.refuse_stopping(session_id)?;
+        let Some(starts) = self.account_starts.port() else {
+            return Ok(None);
+        };
+        let guard = tokio::select! {
+            guard = starts.hold_account_free(account) => guard?,
+            () = self.deps.stop.cancelled() => None,
+        };
+        self.refuse_stopping(session_id)?;
+        Ok(Some(guard.ok_or_else(|| {
+            ProviderSessionError::daemon_stopping(session_id)
+        })?))
+    }
+
+    /// A command already holding the queue must let a waiting switch go first.
+    pub(crate) fn try_hold_start_provider(
+        &self,
+        session_id: SessionId,
+        provider: ProviderId,
+    ) -> Result<KeyReadHold<'_, ProviderId>, ProviderSessionError> {
+        self.account_starts
+            .port()
+            .and_then(|starts| starts.provider_locks().try_read(provider))
+            .ok_or_else(|| DriverError::SessionTurnInFlight { session_id }.into())
+    }
+
+    /// Keep sign-ins and switches off the target account until the start finishes.
     pub(super) async fn hold_start_account_free(
         &self,
         session_id: SessionId,
         provider: ProviderId,
         account: ProviderAccountId,
     ) -> Result<StartAccountHold<'_>, ProviderSessionError> {
-        self.refuse_stopping(session_id)?;
-        let guards = if let Some(starts) = self.account_starts.port() {
-            // Wait for sign-in without either lock, then exclude a switch before taking the
-            // session lock again and re-reading the leg the driver will actually resume.
-            let free = async {
-                let guard = starts
-                    .hold_account_free(account.clone())
-                    .await?
-                    .ok_or_else(|| ProviderSessionError::daemon_stopping(session_id))?;
-                Ok::<_, ProviderSessionError>((
-                    guard,
-                    starts.provider_locks().read(provider.clone()).await,
-                ))
-            };
-            Some(tokio::select! {
-                guards = free => guards?,
+        let credentials = self
+            .hold_start_credentials(session_id, account.clone())
+            .await?;
+        let guards = if let (Some(guard), Some(starts)) = (credentials, self.account_starts.port())
+        {
+            let read = tokio::select! {
+                read = starts.provider_locks().read(provider.clone()) => read,
                 () = self.deps.stop.cancelled() => {
                     return Err(ProviderSessionError::daemon_stopping(session_id));
                 }
-            })
+            };
+            Some((guard, read))
         } else {
             None
         };

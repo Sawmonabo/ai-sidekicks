@@ -132,6 +132,21 @@ pub(crate) struct CodexAccountMove {
     pub(crate) first_request: Option<oneshot::Receiver<Result<FirstRequestAfterMove, DriverError>>>,
 }
 
+/// Why the session may reopen this helper on its own queue.
+pub(crate) enum CodexHelperReopen {
+    /// The session's persisted helper tree names this thread.
+    Restored,
+    /// The approval read the native ancestry on this exact conversation and dial.
+    Approval {
+        /// The lead that owns the blocked action.
+        root: String,
+        /// The payer when the block was selected.
+        account: ProviderAccountId,
+        /// Where Codex reported its ancestry.
+        connection: Arc<CodexAppServerConnection>,
+    },
+}
+
 /// A call on a session's record, each answering on its own `reply`; a dropped `reply` means the
 /// session's task let the record go first.
 pub(crate) enum CodexSessionCall {
@@ -284,8 +299,8 @@ pub(crate) enum CodexSessionCall {
     ReopenThread {
         /// The conversation to reopen.
         thread_id: String,
-        /// Whether to route the helper's frames to the session before its resume.
-        register_helper: bool,
+        /// The helper's ownership at the original request.
+        source: CodexHelperReopen,
         /// The service's resume reply, or its failure.
         reply: oneshot::Sender<Result<Box<RawValue>, CodexError>>,
     },

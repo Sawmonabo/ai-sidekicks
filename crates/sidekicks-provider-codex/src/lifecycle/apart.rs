@@ -10,7 +10,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_provider::driver::agent_run::{
     AgentConversationStart, AgentRunDriver, OpenAgentRunParams, report_initial_goal,
-    resumed_agent_handle,
+    resumed_agent_handle, stored_agent_handle,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::StartRunParams;
@@ -64,22 +64,53 @@ impl CodexDriver {
         // The service reports connection and process changes through the shared driver link.
         self.parts()?;
         let binding = params.binding_id.clone();
+        let session_id = params.session.session_id;
         let has_initial_goal = params.goal.is_some();
         let resolver = self.ports.spawn_contexts.require_port().map_err(internal)?;
         self.agents
             .open(params, resolver, |agent, start, existing| async move {
-                // The thread accepts the new schema on turn/start.
-                if let (Some(parts), AgentConversationStart::Resume(resume)) = (existing, &start) {
-                    let (params, handle) = &**resume;
-                    let session_id = params.session_id;
+                if let Some(parts) = existing {
+                    let unavailable = || session_process_unavailable(session_id);
+                    let AgentConversationStart::Resume(resume) = start else {
+                        return Err(unavailable().into());
+                    };
+                    let (mut params, handle) = *resume;
                     // Hook checks are bound to the definition this driver was composed with.
                     if params.agent_settings != agent.agent_settings {
-                        return Err(session_process_unavailable(session_id).into());
+                        return Err(unavailable().into());
                     }
-                    let desired = params
-                        .execution_posture
-                        .clone()
-                        .ok_or_else(|| session_process_unavailable(session_id))?;
+                    let desired = params.execution_posture.clone().ok_or_else(unavailable)?;
+                    // A failed redial can leave the bridge alive without a thread.
+                    // A fork or move may have changed its stored leg in the meantime.
+                    if parts.slots.describe_holder(session_id).is_none() {
+                        parts.config_forks.join(session_id).await;
+                        let claim = parts.slots.claim_establishing(session_id).await?;
+                        if claim.live().is_none() {
+                            let handle = self
+                                .ports
+                                .run_engine
+                                .require_port()
+                                .map_err(internal)?
+                                .read_session_leg(
+                                    session_id,
+                                    crate::DESCRIPTOR.provider_id(),
+                                    Some(agent.agent_id),
+                                )
+                                .await
+                                .map_err(DriverError::Internal)?
+                                .filter(|leg| {
+                                    leg.spawn_config.provider_account_id
+                                        == params.provider_account_id
+                                })
+                                .and_then(stored_agent_handle)
+                                .ok_or_else(unavailable)?;
+                            params.resume_handle.clone_from(&handle.resume_handle);
+                            params.runtime_metadata.clone_from(&handle.runtime_metadata);
+                            let answer = self.resume_claimed(&parts, claim, params).await?;
+                            return Ok((parts, resumed_agent_handle(handle, answer)?));
+                        }
+                    }
+                    // The live thread accepts the new schema on turn/start.
                     let handle = parts
                         .change_before_turn(session_id, |admission, reply| {
                             CodexLifecycleCall::PrepareAgent {

@@ -23,7 +23,7 @@ use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::test_service::{
     ScriptedCodexService, start_scripted_codex_service,
 };
-use crate::session::test_fixture::messages::no_turns;
+use crate::session::test_fixture::messages::{fork_reply, no_turns};
 use crate::session::test_fixture::one_folder::OneFolder;
 use crate::session::test_fixture::{
     TEST_THREAD, TestDaemonTurnBindings, codex_test_driver_services,
@@ -90,9 +90,15 @@ async fn a_resume_refused_while_closing_is_sent_again() {
     let [joined, loaded] = resumes.as_slice() else {
         panic!("the resume is sent twice: {resumes:?}");
     };
-    // The join of the loaded conversation sends no setting; the load after its close sends them.
-    assert_eq!(sent_settings(joined), Vec::<String>::new());
-    assert!(sent_settings(loaded).contains(&"model".to_owned()));
+    // Either attempt can load from disk. Only a known cold resume with no
+    // requested effort omits the model so Codex can restore its persisted effort.
+    for request in [joined, loaded] {
+        assert_eq!(request["params"]["threadId"], TEST_THREAD);
+        assert!(request["params"]["config"].is_object());
+        assert!(request["params"]["permissions"].is_string());
+    }
+    assert_eq!(joined["params"]["model"], "gpt-5");
+    assert!(loaded["params"]["model"].is_null());
 }
 
 impl ResumeHarness {
@@ -177,10 +183,18 @@ async fn drive_resume(
 ) -> DriverResumeResult {
     let resuming = driver.resume_session(params);
     tokio::pin!(resuming);
+    let mut selected = Value::Null;
     loop {
         tokio::select! {
             resumed = &mut resuming => return resumed.expect("the resume answers"),
-            sent = script.next_sent() => answer(script, &sent),
+            sent = script.next_sent() => match sent["method"].as_str() {
+                Some("thread/settings/update") if sent["params"]["environments"].is_array() => {
+                    selected = sent.clone();
+                    script.answer(&sent,&json!({}));
+                }
+                Some("thread/read") => script.answer(&sent, &fork_reply(TEST_THREAD,&selected)),
+                _ => answer(script, &sent),
+            },
         }
     }
 }
@@ -194,6 +208,8 @@ fn answer_resume_request(script: &ScriptedService, sent: &Value) {
         Some("config/read") => json!({"config": {}, "origins": {}, "layers": []}),
         Some("thread/resume") => resumed_thread(sent, &json!({"type": "idle"})),
         Some("thread/turns/list") => no_turns(),
+        Some("thread/goal/get") => json!({"goal":null}),
+        Some("configRequirements/read") => json!({"requirements":null}),
         Some("thread/backgroundTerminals/list") => json!({"data": []}),
         Some("thread/backgroundTerminals/clean" | "thread/settings/update") => json!({}),
         Some("thread/unsubscribe") => json!({"status": "unsubscribed"}),
@@ -215,19 +231,4 @@ fn resumed_thread(sent: &Value, status: &Value) -> Value {
         "model": "gpt-5.4",
         "activePermissionProfile": {"id": sent["params"]["permissions"]},
     })
-}
-
-// The settings a `thread/resume` `sent` carries: each of its params with a value but the
-// conversation and the history's paging.
-fn sent_settings(sent: &Value) -> Vec<String> {
-    sent["params"]
-        .as_object()
-        .expect("a resume sends params")
-        .iter()
-        .filter(|(name, value)| {
-            !value.is_null()
-                && !["threadId", "excludeTurns", "initialTurnsPage"].contains(&name.as_str())
-        })
-        .map(|(name, _)| name.clone())
-        .collect()
 }

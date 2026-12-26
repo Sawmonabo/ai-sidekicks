@@ -4,6 +4,7 @@
 //! which starts no turn: Codex adds the approval to the turn running on the conversation or, with
 //! none running, to the conversation's history.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -12,7 +13,6 @@ use serde_json::value::RawValue;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
-use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::run_control::OverrideDenialParams;
 use sidekicks_provider::driver::session_control::{
@@ -33,19 +33,24 @@ use crate::permission_level::{
     compose_codex_level_settings,
 };
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
-use crate::session::calls::{CodexSessionTask, call_codex_session, wait_for_codex_turns};
+use crate::session::calls::{
+    CodexSessionReading, CodexSessionTask, call_codex_session, wait_for_codex_turns,
+};
 use crate::session::errors::CodexError;
 use crate::session::establishment::mcp_read::CodexCall;
 use crate::session::fork::config_change::CodexConfigForks;
 use crate::session::fork::fork_onto_settings;
-use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
+use crate::session::inbound::{CodexHelperReopen, CodexSessionCall, CodexSessionInboundSender};
 use crate::session::slots::CodexSessionSlots;
 use crate::session::starting_level::read_allowed_levels;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::settings::{
     CodexThreadSettingsUpdateParams, compose_codex_collaboration_mode, compose_codex_level_config,
 };
-use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
+use crate::thread::view::request_thread_reading;
+use crate::transport::connection::{
+    CODEX_REQUEST_TIMEOUT, CodexAppServerConnection, read_codex_object,
+};
 
 // The native settings event names the affected thread.
 #[derive(Deserialize)]
@@ -104,6 +109,7 @@ pub(crate) async fn update_codex_turn_defaults(
             THREAD_SETTINGS_UPDATE_METHOD,
             &CodexThreadSettingsUpdateParams {
                 thread_id: thread_id.to_owned(),
+                environments: None,
                 collaboration_mode,
                 permissions: None,
                 approval_policy: None,
@@ -511,6 +517,7 @@ async fn move_codex_level_in_place(
                 THREAD_SETTINGS_UPDATE_METHOD,
                 &CodexThreadSettingsUpdateParams {
                     thread_id: record.thread_id.clone(),
+                    environments: None,
                     collaboration_mode,
                     permissions: Some(posture.permissions),
                     approval_policy: Some(posture.approval_policy.into()),
@@ -623,14 +630,7 @@ impl CodexSessionControls {
             reading = read_session(Some(thread_id.clone())).await?;
         }
         let is_helper = thread_id != reading.thread_id;
-        let sent = send_approval(
-            &*reading.connection?,
-            thread_id.clone(),
-            event,
-            !reading.is_thread_loaded,
-            &inbound,
-        )
-        .await;
+        let sent = send_approval(reading, thread_id.clone(), event, &inbound).await;
         // A helper Codex no longer holds is let go whole on its session; a session that ended
         // meanwhile let it go with everything else, and the approval's own failure is the answer.
         if is_helper
@@ -653,22 +653,61 @@ impl CodexSessionControls {
     }
 }
 
-// Sends the approval of `event` on `thread_id`, the conversation resumed first where the service
-// has not loaded it, carrying the session's memory switch.
+// An old block may name a previous lead. Only reopen a native child whose
+// ancestry reaches the current conversation, including through nested helpers.
 async fn send_approval(
-    connection: &CodexAppServerConnection,
+    reading: CodexSessionReading,
     thread_id: String,
     event: Value,
-    needs_resume: bool,
     inbound: &CodexSessionInboundSender,
 ) -> Result<(), CodexError> {
-    if needs_resume {
+    let connection = reading.connection?;
+    let service = reading.service;
+    let call = CodexCall::new(&service, &reading.provider_account_id, &connection)?;
+    let changed = || CodexError::Transport {
+        detail: "This approval does not belong to the open conversation.".to_owned(),
+        cause: None,
+    };
+    if !reading.is_thread_loaded {
+        let payer = call.hold()?;
+        let mut seen = HashSet::new();
+        let mut current = thread_id.clone();
+        tokio::time::timeout(CODEX_REQUEST_TIMEOUT, async {
+            while current != reading.thread_id {
+                if !seen.insert(current.clone()) {
+                    return Err(changed());
+                }
+                current = request_thread_reading(&connection, &current, CODEX_REQUEST_TIMEOUT)
+                    .await?
+                    .filter(|thread| {
+                        thread.id.as_ref() == Some(&current)
+                            && (current != thread_id || thread.can_accept_direct_input)
+                    })
+                    .and_then(|thread| thread.spawned_by)
+                    .ok_or_else(changed)?;
+            }
+            Ok::<_, CodexError>(())
+        })
+        .await
+        .map_err(|_| changed())??;
+        call.check()?;
+        drop(payer);
         call_codex_session(inbound, |reply| CodexSessionCall::ReopenThread {
             thread_id: thread_id.clone(),
-            register_helper: false,
+            source: CodexHelperReopen::Approval {
+                root: reading.thread_id.clone(),
+                account: reading.provider_account_id.clone(),
+                connection: Arc::clone(&connection),
+            },
             reply,
         })
         .await??;
+    }
+    let _payer = call.hold()?;
+    if !service.registered_on(inbound, &reading.thread_id)
+        || !service.registered_on(inbound, &thread_id)
+    {
+        return Err(changed());
     }
     connection
         .request(
@@ -686,14 +725,12 @@ mod tests {
 
     use serde_json::json;
     use serde_json::value::RawValue;
-    use sidekicks_provider::driver::contract::error::DriverError;
-    use sidekicks_provider::driver::error_causes::session_process_unavailable;
     use sidekicks_provider::driver::run_control::OverrideDenialParams;
     use sidekicks_provider::driver::test_registry::new_run_id;
 
     use super::CodexSessionControls;
     use crate::session::test_fixture::messages::{
-        answer_loaded_servers_reads, answer_personal_permissions_reads,
+        answer_loaded_servers_reads, answer_personal_permissions_reads, fork_reply,
     };
     use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
 
@@ -719,8 +756,20 @@ mod tests {
         let task = &mut session.task;
         let script = &mut session.scripted.script;
         let flow = async {
+            let read = script.next_sent().await;
+            assert_eq!(read["method"], "thread/read");
+            script.answer(
+                &read,
+                &json!({"thread":{
+                    "id":"thread-left",
+                    "source":{"subAgent":{"thread_spawn":{"parent_thread_id":TEST_THREAD}}}
+                }}),
+            );
             answer_personal_permissions_reads(script).await;
             answer_loaded_servers_reads(script).await;
+            let goal = script.next_sent().await;
+            assert_eq!(goal["method"], "thread/goal/get");
+            script.answer(&goal, &json!({"goal": null}));
             let resumed = script.next_sent().await;
             assert_eq!(
                 resumed["method"], "thread/resume",
@@ -743,6 +792,12 @@ mod tests {
                 &resumed,
                 &json!({"thread": {"id": "thread-left", "sessionId": "codex-session"}}),
             );
+            let selected = script.next_sent().await;
+            assert_eq!(selected["method"], "thread/settings/update");
+            script.answer(&selected, &json!({}));
+            let read = script.next_sent().await;
+            assert_eq!(read["method"], "thread/read");
+            script.answer(&read, &fork_reply("thread-left", &selected));
             let approved = script.next_sent().await;
             assert_eq!(approved["method"], "thread/approveGuardianDeniedAction");
             assert_eq!(approved["params"]["threadId"], "thread-left");

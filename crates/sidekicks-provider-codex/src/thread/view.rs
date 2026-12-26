@@ -150,6 +150,7 @@ struct ThreadMembers {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ThreadReadingMembers {
+    environments: Option<Box<RawValue>>,
     id: Option<Box<RawValue>>,
     name: Option<Box<RawValue>>,
     preview: Option<Box<RawValue>>,
@@ -163,9 +164,23 @@ struct ThreadReadingMembers {
     can_accept_direct_input: Option<Box<RawValue>>,
 }
 
+/// A loaded thread's explicit selection, in the executor's path spelling.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ThreadEnvironment {
+    /// The registered environment.
+    pub(crate) environment_id: String,
+    /// The folder commands start in.
+    pub(crate) cwd: String,
+    /// The complete set of working roots for this environment.
+    pub(crate) runtime_workspace_roots: Vec<String>,
+}
+
 /// A thread as `thread/read` names it, without its turns.
 #[derive(Debug)]
 pub(crate) struct CodexThreadReading {
+    /// A missing or unreadable selection cannot prove the executor of a live thread.
+    pub(crate) environments: Option<Vec<ThreadEnvironment>>,
     /// The conversation the reply describes.
     pub(crate) id: Option<String>,
     /// The spawning conversation for a sub-agent, from the reported thread source.
@@ -230,6 +245,9 @@ pub(crate) fn read_thread_reading(reply: &RawValue) -> Option<CodexThreadReading
         .ephemeral
         .and_then(|ephemeral| serde_json::from_str::<bool>(ephemeral.get()).ok());
     Some(CodexThreadReading {
+        environments: thread
+            .environments
+            .and_then(|rows| serde_json::from_str(rows.get()).ok()),
         id: thread.id.and_then(|id| read_codex_given_text(&id)),
         spawned_by: source
             .as_ref()

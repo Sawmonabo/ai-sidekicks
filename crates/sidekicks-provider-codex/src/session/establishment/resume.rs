@@ -6,7 +6,10 @@ use std::sync::Arc;
 
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::session::controls::events::SessionNoticePostedPayload;
+use sidekicks_provider::driver::error_causes::RecoveryTarget;
 use sidekicks_provider::port::tool_server_route::ToolServerOpening;
+use sidekicks_provider::run::delivery::InboundDelivery;
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
 
 use super::adoption::answer_codex_resumed_turns;
@@ -19,12 +22,12 @@ use super::resumed_thread::{
 use super::{
     CodexInPlaceOutcome, CodexInPlaceResume, CodexSessionEstablishment, compose_failed_resume,
 };
-use crate::exec_relay::session_environments::{SessionEnvironment, add_codex_session_environment};
 use crate::notification_routing::CodexRoutedFrames;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::start::read_codex_loaded_threads;
 use crate::session::calls::CodexSessionTask;
 use crate::session::errors::CodexError;
+use crate::session::recovery::ResumeSource;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::settings::CodexThreadSettings;
 use crate::thread::settings::tool_servers::CodexDaemonToolServers;
@@ -49,24 +52,29 @@ impl CodexSessionEstablishment {
     /// caller minted and opened, the resumed conversation reporting on `function_legs`' status
     /// sink, and the conversation's turns come back with the result, so a caller can end the ones
     /// that ended unseen. A resume refused while another runtime still writes the conversation is
-    /// tried again each time `writer_left` answers `true`. Every failure answers `Failed`,
+    /// tried again only after that writer leaves. Every failure answers `Failed`,
     /// reported.
-    pub(crate) async fn resume_in_place<WriterLeft>(
+    pub(crate) async fn resume_in_place(
         &self,
         task: &mut CodexSessionTask<'_>,
         service: Arc<CodexService>,
         binding_id: RuntimeBindingId,
         function_legs: ResumeFunctionLegs,
         should_continue: bool,
-        mut writer_left: impl FnMut() -> WriterLeft,
-    ) -> CodexInPlaceResume
-    where
-        WriterLeft: Future<Output = bool>,
-    {
+        source: ResumeSource,
+    ) -> CodexInPlaceResume {
+        let (live, mut writer_left) = match source {
+            ResumeSource::Live(dial) => (Some(dial), None),
+            ResumeSource::Moved(left) => (None, Some(left)),
+            ResumeSource::Recovered => (None, None),
+        };
         // Keep the attempted dial even if preparation or adoption fails after a redial.
         let mut attempted = None;
         let resumed = async {
-            let connection = service.connection()?;
+            let connection = match &live {
+                Some(dial) => Arc::clone(dial),
+                None => service.connection()?,
+            };
             attempted = Some(Arc::clone(&connection));
             let call = CodexCall::new(&service, &task.record.provider_account_id, &connection)?;
             let mut settings = task
@@ -129,7 +137,14 @@ impl CodexSessionEstablishment {
                     )
                     .await
                 {
-                    Err(error) if error.is_active_writer_refusal() && writer_left().await => {}
+                    Err(error) if error.is_active_writer_refusal() => {
+                        if let Some(left) = &mut writer_left
+                            && left().await
+                        {
+                            continue;
+                        }
+                        break Err(error);
+                    }
                     Ok((resumed, reservation)) => {
                         break Ok(PreparedResume {
                             reservation,
@@ -172,14 +187,54 @@ impl CodexSessionEstablishment {
                         .await;
                 // A refusal can require an account read, during which the dial can change again.
                 let is_service_lost = error.is_connection_closed() || !still_connected();
-                CodexTransportDiagnostic::ConversationResumeFailed {
-                    thread_id: task.record.thread_id.clone(),
-                    error: Box::new(error),
-                }
-                .report();
+                // The actor still has its original subscription on a refused live
+                // rejoin. Automatic recovery has no request to carry the action.
+                let kept_refusal = match error {
+                    CodexError::Driver(refusal)
+                        if live.is_some()
+                            && !is_service_lost
+                            && refusal.recovery_action().is_some() =>
+                    {
+                        Some(refusal)
+                    }
+                    error => {
+                        let target = task
+                            .record
+                            .thread_settings
+                            .agent
+                            .as_ref()
+                            .map_or(RecoveryTarget::Lead, |agent| {
+                                RecoveryTarget::Independent(&agent.name)
+                            });
+                        if let CodexError::Driver(driver) = &error
+                            && let Some(notice) =
+                                driver.recovery_notice(task.record.session_id, target)
+                        {
+                            let notice = InboundDelivery::SessionNotice {
+                                session_id: task.record.session_id,
+                                notice: SessionNoticePostedPayload::Notice(notice),
+                            };
+                            self.dependencies
+                                .delivery
+                                .send(
+                                    task.record,
+                                    notice,
+                                    crate::app_server_protocol::THREAD_GOAL_GET_METHOD,
+                                )
+                                .await;
+                        }
+                        CodexTransportDiagnostic::ConversationResumeFailed {
+                            thread_id: task.record.thread_id.clone(),
+                            error: Box::new(error),
+                        }
+                        .report();
+                        None
+                    }
+                };
                 CodexInPlaceResume {
                     connection: None,
                     outcome: CodexInPlaceOutcome {
+                        kept_refusal,
                         answer_steer: None,
                         result,
                         is_service_lost,
@@ -349,6 +404,7 @@ impl CodexSessionEstablishment {
         Ok(CodexInPlaceResume {
             connection: Some(connection),
             outcome: CodexInPlaceOutcome {
+                kept_refusal: None,
                 answer_steer: None,
                 result,
                 is_service_lost: false,
@@ -373,15 +429,6 @@ impl CodexSessionEstablishment {
         moved: bool,
     ) -> Result<(CodexResumedThread, Reservation), CodexError> {
         let call = CodexCall::new(service, &record.provider_account_id, connection)?;
-        add_codex_session_environment(
-            service,
-            connection,
-            SessionEnvironment::conversation(
-                record.session_id,
-                record.thread_settings.agent.as_deref(),
-            ),
-        )
-        .await?;
         let _claim = service.begin_thread_claim();
         let payer = call.hold()?;
         let reservation = Reservation::new(

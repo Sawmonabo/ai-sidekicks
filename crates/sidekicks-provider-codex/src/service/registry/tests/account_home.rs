@@ -127,7 +127,8 @@ async fn a_restart_during_a_build_move_joins_the_second_account_service_and_drai
             &unmoved,
             Vec::new(),
         ))
-        .await;
+        .await
+        .expect("no local refusal");
     let is_first_running_at_resume = is_running(first_process);
     let writer = std::fs::read_to_string(writers.join(UNMOVED_THREAD));
     let joined_process = joined.process_id();

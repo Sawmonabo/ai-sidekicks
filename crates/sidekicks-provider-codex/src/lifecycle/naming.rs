@@ -385,7 +385,7 @@ impl CodexDriver {
             .run_engine
             .require_port()
             .map_err(internal)?
-            .read_session_leg(session_id, crate::DESCRIPTOR.provider_id())
+            .read_session_leg(session_id, crate::DESCRIPTOR.provider_id(), None)
             .await
             .map_err(DriverError::Internal)
     }

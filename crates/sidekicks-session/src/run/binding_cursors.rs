@@ -121,6 +121,53 @@ struct SessionCursors {
     driver_relaunch: Option<(RuntimeBindingId, RuntimeBinding, UnrecordedRelaunch)>,
     // The binding held last, which the session runs on now, until its run's cursors drop.
     current_binding: Option<(RunId, RuntimeBindingId)>,
+    // During nested lead relaunches, the earliest still eligible binding in that
+    // run's ordered ids. Never fall back through a successful replacement.
+    relaunch_from: Option<RuntimeBindingId>,
+}
+
+impl SessionCursors {
+    // The held predecessor and the provisional opens after it, in this run only.
+    fn lead_relaunches(&self) -> Option<&[RuntimeBindingId]> {
+        let (run, current) = self.current_binding.as_ref()?;
+        let first = self.relaunch_from.as_ref()?;
+        let held = self.binding_ids_by_run.get(run)?;
+        let start = held.iter().position(|id| id == first)?;
+        (held.last() == Some(current)).then_some(&held[start..])
+    }
+
+    // A queue relaunch can contain a driver's own redial. Publishing the inner
+    // binding supersedes the outer one even if its answer is still in flight.
+    fn confirm_relaunch(&mut self, id: &RuntimeBindingId) {
+        if let Some(held) = self.lead_relaunches()
+            && held.contains(id)
+        {
+            self.relaunch_from = (held.last() != Some(id)).then(|| id.clone());
+        }
+    }
+
+    // Forget in opening order even if nested refusals arrive in the opposite
+    // order. A later open on another run or a session close leaves no way back.
+    fn forget(&mut self, id: &RuntimeBindingId) {
+        if let Some((run, current)) = &self.current_binding
+            && current == id
+        {
+            let previous = self
+                .lead_relaunches()
+                .and_then(|held| held.iter().rev().nth(1))
+                .cloned();
+            if previous.is_none() || previous == self.relaunch_from {
+                self.relaunch_from = None;
+            }
+            self.current_binding = previous.map(|previous| (*run, previous));
+        } else if self.relaunch_from.as_ref() == Some(id) {
+            self.relaunch_from = None;
+        }
+        self.binding_ids_by_run.retain(|_, binding_ids| {
+            binding_ids.retain(|held| held != id);
+            !binding_ids.is_empty()
+        });
+    }
 }
 
 // The opens and continues of one session in flight, and whether its close was heard meanwhile.
@@ -159,17 +206,7 @@ impl HeldSessions {
     fn forget(&mut self, epochs: &mut ExecutionEpochs, binding_id: &RuntimeBindingId) {
         epochs.close_binding(binding_id);
         for session in self.by_session.values_mut() {
-            if session
-                .current_binding
-                .as_ref()
-                .is_some_and(|(_, current)| current == binding_id)
-            {
-                session.current_binding = None;
-            }
-            session.binding_ids_by_run.retain(|_, binding_ids| {
-                binding_ids.retain(|held| held != binding_id);
-                !binding_ids.is_empty()
-            });
+            session.forget(binding_id);
         }
     }
 }
@@ -438,12 +475,20 @@ impl RunBindingCursors {
         };
         epochs.continue_binding(binding, &predecessor.id, standing)?;
         let unrecorded = self.unrecorded_relaunches.mark(binding_id.clone());
+        let from = session
+            .current_binding
+            .as_ref()
+            .filter(|(run, _)| *run == predecessor.run_id)
+            .map(|(_, id)| session.relaunch_from.as_ref().unwrap_or(id).clone());
         hold(
             session,
             predecessor.run_id,
             binding_id,
             run.parent_run_id.is_none(),
         );
+        if run.parent_run_id.is_none() {
+            session.relaunch_from = from;
+        }
         // A leg resumed on a run that has already ended drops at the session's next binding.
         if run.state.is_terminal() {
             session.ended_run_ids.insert(predecessor.run_id);
@@ -461,6 +506,9 @@ impl RunBindingCursors {
         if let Err(error) = self.store.record_relaunch(&relaunch).await {
             self.forget_binding(&relaunch.binding_id);
             return Err(error.into());
+        }
+        for session in self.lock_sessions().by_session.values_mut() {
+            session.confirm_relaunch(&relaunch.binding_id);
         }
         self.unrecorded_relaunches.settle(&relaunch.binding_id);
         Ok(())
@@ -528,6 +576,7 @@ impl RunBindingCursors {
                 .is_some_and(|binding_ids| binding_ids.contains(binding_id))
         }) {
             session.current_binding = Some((run_id, binding_id.clone()));
+            session.relaunch_from = None;
         }
     }
 
@@ -782,6 +831,7 @@ pub(crate) fn epoch_binding_of(binding: &RuntimeBinding) -> EpochBinding {
 fn hold(session: &mut SessionCursors, run_id: RunId, binding_id: RuntimeBindingId, is_lead: bool) {
     if is_lead {
         session.current_binding = Some((run_id, binding_id.clone()));
+        session.relaunch_from = None;
     }
     session
         .binding_ids_by_run
@@ -798,6 +848,7 @@ fn drop_run(session: &mut SessionCursors, epochs: &mut ExecutionEpochs, run_id: 
         .is_some_and(|(current_run_id, _)| current_run_id == run_id)
     {
         session.current_binding = None;
+        session.relaunch_from = None;
     }
     for binding_id in session
         .binding_ids_by_run

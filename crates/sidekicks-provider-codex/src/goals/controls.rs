@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::session::goal::SessionGoalControl;
 use sidekicks_contracts::session::id::SessionId;
@@ -12,7 +13,11 @@ use sidekicks_contracts::transcript::search as words;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::{RequestUnanswered, goal_failure_refusal};
+use sidekicks_provider::driver::ports::{GoalConversation, StartAccount};
 use sidekicks_provider::driver::session_control::{DriverGoalResult, SessionGoalTarget};
+use sidekicks_provider::run::delivery::GoalObservation;
+use sidekicks_provider::runtime_binding::store::RuntimeBinding;
+use tokio::time::Instant;
 
 use super::{CodexSessionGoals, HeldGoal, ThreadGoalAnswer, not_applied, prepare_goal, read_goal};
 use crate::app_server_protocol::{
@@ -20,15 +25,96 @@ use crate::app_server_protocol::{
     ThreadGoalClearParams, ThreadGoalMutationOrigin, ThreadGoalSetParams, ThreadGoalStatus,
 };
 use crate::config_read::read_feature_switch;
+use crate::delivery::frames::CodexFrameDelivery;
+use crate::lifecycle::{CodexDriver, CodexDriverParts};
 use crate::run::routes::{CodexGoalReplace, CodexGoalReplaceEnd};
 use crate::run::start::record::CodexTurnAuthority;
+use crate::service::home::CodexConversationHome;
 use crate::session::calls::call_codex_session;
 use crate::session::errors::{CodexError, CodexUnansweredCause};
 use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
 use crate::session::slots::no_live_session_refusal;
 use crate::transport::connection::{
-    CodexAnswerHook, CodexAppServerConnection, read_codex_object, unreadable_reply,
+    CODEX_REQUEST_TIMEOUT, CodexAnswerHook, CodexAppServerConnection, CodexRequests,
+    read_codex_object, unreadable_reply,
 };
+
+impl HeldGoal {
+    /// Link a confirmed pause to the same native revision on replay. The two
+    /// opaque components distinguish the native goal and its individual changes.
+    pub(crate) fn pause_observation(&self) -> Option<GoalObservation> {
+        if self.status != ThreadGoalStatus::Paused {
+            return None;
+        }
+        let goal = serde_json::to_vec(&(
+            crate::DESCRIPTOR.provider_id(),
+            &self.thread_id,
+            self.created_at,
+        ))
+        .expect("a native goal identity contains only strings and integers");
+        let revision = serde_json::to_vec(&(
+            self.updated_at,
+            self.token_budget,
+            self.tokens_used,
+            self.time_used_seconds,
+        ))
+        .expect("a native goal revision contains only strings and integers");
+        Some(GoalObservation::new(&goal, &revision))
+    }
+}
+
+impl CodexDriver {
+    /// A live lead must stay live. An independent agent owns its own queue while attached,
+    /// and only its own stored thread while detached. Neither path opens a conversation.
+    pub(crate) async fn pause_selected(
+        &self,
+        target: SessionGoalTarget,
+        agent_id: AgentId,
+        selected: &GoalConversation,
+        start: Option<&StartAccount>,
+    ) -> Result<DriverGoalResult, DriverError> {
+        let session_id = target.session_id;
+        let shared = self.parts()?;
+        let (parts, leg) = match (target.independent_agent, selected) {
+            (None, GoalConversation::Live(leg)) => (Arc::clone(shared), leg),
+            (None, GoalConversation::Stored(leg)) => {
+                shared.config_forks.join(session_id).await;
+                let claim = shared.slots.claim_establishing(session_id).await?;
+                if claim.live().is_some() {
+                    return Err(no_live_session_refusal(session_id).into());
+                }
+                return shared.pause_stored(target, agent_id, leg, start).await;
+            }
+            (Some(agent), GoalConversation::Independent(leg)) if agent == agent_id => {
+                // The session transition excludes a new agent opening. A closing route
+                // still owns its thread until the service releases the registration.
+                let Some((session, parts)) = self.agents.live(agent) else {
+                    return shared.pause_stored(target, agent_id, leg, start).await;
+                };
+                if session != session_id {
+                    return Err(no_live_session_refusal(session_id).into());
+                }
+                // A failed redial can leave the agent registered with an empty slot.
+                // Only a vacancy under the slot's own transition permits a stored write.
+                parts.config_forks.join(session_id).await;
+                let claim = parts.slots.claim_establishing(session_id).await?;
+                if claim.live().is_none() {
+                    return parts.pause_stored(target, agent_id, leg, start).await;
+                }
+                drop(claim);
+                (parts, leg)
+            }
+            (None, GoalConversation::Missing) => {
+                return Ok(not_applied("Open the conversation first".to_owned()));
+            }
+            _ => return Err(no_live_session_refusal(session_id).into()),
+        };
+        Ok(parts
+            .goals
+            .control(target, Some(SessionGoalControl::Pause), Some(leg))
+            .await?)
+    }
+}
 
 impl CodexSessionGoals {
     /// Fail a known-disabled independent goal before sending the opening. The actual
@@ -43,6 +129,83 @@ impl CodexSessionGoals {
         })
         .await
     }
+}
+
+impl CodexDriverParts {
+    // Only the service may start. Use shared services without acquiring a different
+    // agent's slot or relying on its live record.
+    async fn pause_stored(
+        &self,
+        target: SessionGoalTarget,
+        agent_id: AgentId,
+        leg: &RuntimeBinding,
+        start: Option<&StartAccount>,
+    ) -> Result<DriverGoalResult, DriverError> {
+        let session_id = target.session_id;
+        if !self.goals.same_leg(target, leg).await? {
+            return Ok(not_applied("Session settings changed".to_owned()));
+        }
+        let Some(thread_id) = leg.resume_handle.as_deref() else {
+            return Err(no_live_session_refusal(session_id).into());
+        };
+        let account = &leg.spawn_config.provider_account_id;
+        let Some(start) = start.filter(|start| &start.account == account) else {
+            return Ok(not_applied("Session settings changed".to_owned()));
+        };
+        let home = CodexConversationHome::read(&leg.runtime_metadata);
+        let service = self
+            .registry
+            .session_service(session_id, account, home)
+            .await?;
+        let _thread = service.hold_dormant(thread_id)?;
+        service
+            .start_on(service.dependencies().startup_timeout, Some(start.clone()))
+            .await?;
+        let connection = service.connection()?;
+        let _payer = service.hold_payer(account, &connection)?;
+        let (_, _, folders, payment) = service.conversation_home_path(account, &connection).await?;
+        let guards = [&payment];
+        let requests = || {
+            CodexRequests::selected(
+                &connection,
+                &guards,
+                Some(&folders),
+                Instant::now() + CODEX_REQUEST_TIMEOUT,
+            )
+        };
+        if read_goal(requests(), thread_id).await?.is_none() {
+            return Ok(not_applied("No goal set".to_owned()));
+        }
+        if !self.goals.same_leg(target, leg).await? {
+            return Ok(not_applied("Session settings changed".to_owned()));
+        }
+        let receipt = StoredPause {
+            session_id,
+            agent_id,
+            delivery: &self.delivery,
+        };
+        Ok(set_status(requests, thread_id, ThreadGoalStatus::Paused, Some(receipt)).await?)
+    }
+}
+
+impl CodexSessionGoals {
+    // A move or fork can update the original binding in place, including its payer.
+    async fn same_leg(
+        &self,
+        target: SessionGoalTarget,
+        selected: &RuntimeBinding,
+    ) -> Result<bool, CodexError> {
+        let current = self
+            .engine
+            .read_session_leg(
+                target.session_id,
+                crate::DESCRIPTOR.provider_id(),
+                target.independent_agent,
+            )
+            .await
+            .map_err(|error| CodexError::Driver(DriverError::Internal(error)))?;
+        Ok(current.as_ref() == Some(selected))
+    }
 
     /// A read, status change or clear (no control) can only use the selected conversation.
     /// Resuming can dispatch work, so it must pass the same authority check as a new goal.
@@ -50,6 +213,7 @@ impl CodexSessionGoals {
         &self,
         target: SessionGoalTarget,
         control: Option<SessionGoalControl>,
+        selected: Option<&RuntimeBinding>,
     ) -> Result<DriverGoalResult, CodexError> {
         let session_id = target.session_id;
         if self.slots.describe_holder(session_id).is_none() {
@@ -65,6 +229,15 @@ impl CodexSessionGoals {
                 .service
                 .hold_payer(&reading.provider_account_id, &connection)?;
             let thread_id = reading.thread_id;
+            if let Some(leg) = selected
+                && (leg.resume_handle.as_deref() != Some(thread_id.as_str())
+                    || leg.spawn_config.provider_account_id != reading.provider_account_id
+                    || CodexConversationHome::read(&leg.runtime_metadata)
+                        != CodexConversationHome::of_service(reading.service.home())
+                    || !self.same_leg(target, leg).await?)
+            {
+                return Ok(not_applied("Session settings changed".to_owned()));
+            }
             let status = match control {
                 None => {
                     clear_goal(&connection, thread_id, ClearIntent::Remove(None)).await?;
@@ -88,7 +261,7 @@ impl CodexSessionGoals {
                     ThreadGoalStatus::Active
                 }
             };
-            set_status(&connection, &thread_id, status).await
+            set_status(|| (&connection).into(), &thread_id, status, None).await
         })
         .await
     }
@@ -139,10 +312,18 @@ fn read_result(goal: Option<HeldGoal>) -> Result<DriverGoalResult, CodexError> {
     Ok(DriverGoalResult::Read { output })
 }
 
-async fn set_status(
-    connection: &CodexAppServerConnection,
+// A stored thread has no session queue to receive the provider's update.
+struct StoredPause<'a> {
+    session_id: SessionId,
+    agent_id: AgentId,
+    delivery: &'a CodexFrameDelivery,
+}
+
+async fn set_status<'a>(
+    requests: impl Fn() -> CodexRequests<'a>,
     thread_id: &str,
     status: ThreadGoalStatus,
+    receipt: Option<StoredPause<'_>>,
 ) -> Result<DriverGoalResult, CodexError> {
     let params = ThreadGoalSetParams {
         thread_id: thread_id.to_owned(),
@@ -151,7 +332,7 @@ async fn set_status(
         token_budget: None,
         status: Some(status),
     };
-    let goal = match connection.request(THREAD_GOAL_SET_METHOD, &params).await {
+    let goal = match requests().request(THREAD_GOAL_SET_METHOD, &params).await {
         Ok(answer) => read_codex_object::<ThreadGoalAnswer>(answer.get())
             .and_then(|answer| HeldGoal::read(&answer.goal, thread_id)),
         Err(CodexError::Unanswered { .. }) => None,
@@ -163,7 +344,7 @@ async fn set_status(
             ) =>
         {
             // A conditional write can miss because a different client replaced the goal.
-            if read_goal(connection, thread_id).await?.is_none() {
+            if read_goal(requests(), thread_id).await?.is_none() {
                 return Ok(not_applied("No goal set".to_owned()));
             }
             return Err(error);
@@ -173,10 +354,24 @@ async fn set_status(
     // A lost receipt is safe to check, never to resend onto a possibly changed goal.
     let goal = match goal {
         Some(goal) => Some(goal),
-        None => read_goal(connection, thread_id).await?,
+        None => read_goal(requests(), thread_id).await?,
     };
     Ok(match goal {
-        Some(goal) if goal.status == status => DriverGoalResult::Applied {},
+        Some(goal) if goal.status == status => {
+            if let Some(receipt) = receipt {
+                let observation = goal.pause_observation();
+                receipt
+                    .delivery
+                    .deliver_stored_pause(
+                        receipt.session_id,
+                        receipt.agent_id,
+                        goal.objective,
+                        observation,
+                    )
+                    .await?;
+            }
+            DriverGoalResult::Applied {}
+        }
         Some(_) => not_applied("Check the current goal with /goal".to_owned()),
         None => not_applied("No goal set".to_owned()),
     })

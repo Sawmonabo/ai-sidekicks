@@ -31,7 +31,9 @@ use crate::auth_status::{CODEX_ACCOUNT_READ_TIMEOUT, CodexAccountReading, read_c
 use crate::lifecycle::{CodexDriver, internal};
 use crate::rate_limits::thread_rate_limits;
 use crate::service::supervisor::CodexService;
+use crate::session::calls::call_codex_session;
 use crate::session::errors::{CodexError, read_codex_failure_words};
+use crate::session::inbound::CodexSessionCall;
 use crate::session::slots::no_live_session_refusal;
 use crate::transport::connection::{CODEX_REQUEST_TIMEOUT, CodexAppServerConnection};
 use crate::usage_limit_signal::classify_codex_usage_limit_signal;
@@ -87,6 +89,10 @@ impl VoiceCallLeg for CodexDriver {
                 .conversation(request.session)
                 .filter(|view| view.provider_account_id == request.account)
                 .ok_or_else(|| no_live_session_refusal(request.session))?;
+            // A browser reload can unsubscribe and resume the same thread on the
+            // same socket. Keep its slot through dispatch and ask the actor whether
+            // the previous reload actually finished.
+            let (inbound, slot) = parts.slots.require_live_settled(request.session).await?;
             // Keep the admitted payer through the account reads and the offer's answer.
             let connection = view.service.connection()?;
             let _offer = view
@@ -124,17 +130,21 @@ impl VoiceCallLeg for CodexDriver {
                 .read_credential_generation(request.account.clone())
                 .await
                 .map_err(DriverError::Internal)?;
-            let current = self.sessions.views.conversation(request.session);
-            if generation != current_generation
+            let current = call_codex_session(&inbound, |reply| CodexSessionCall::ReadSession {
+                thread_id: None,
+                reply,
+            })
+            .await?;
+            if current.needs_repair
+                || current.provider_account_id != request.account
+                || current.thread_id != view.thread_id
+                || !Arc::ptr_eq(&current.service, &view.service)
+                || !Arc::ptr_eq(&current.connection?, &connection)
+                || generation != current_generation
                 || payment.is_cancelled()
                 || view.service.dependencies().switching.held_login().is_some()
                 || !view.service.serves_account(&request.account)
                 || !Arc::ptr_eq(&connection, &view.service.connection()?)
-                || !current.is_some_and(|current| {
-                    current.provider_account_id == request.account
-                        && current.thread_id == view.thread_id
-                        && Arc::ptr_eq(&current.service, &view.service)
-                })
             {
                 return Err(start_failed(
                     "The account or conversation changed. Try again.",
@@ -220,7 +230,7 @@ impl VoiceCallLeg for CodexDriver {
                 // An error frame can precede the RPC response. A successful offer needs both
                 // the response and the SDP, while either failure ends the wait immediately.
                 let acknowledge = async {
-                    active
+                    let accepted = active
                         .connection
                         .request_guarded_start(
                             THREAD_REALTIME_START_METHOD,
@@ -228,7 +238,10 @@ impl VoiceCallLeg for CodexDriver {
                             &[&payment, &active.stopping],
                         )
                         .await
-                        .map_err(|error| refusal(error, RefusalCode::VoiceCallStartFailed))
+                        .map_err(|error| refusal(error, RefusalCode::VoiceCallStartFailed));
+                    // The actor delivers the SDP and must never wait for its own slot.
+                    drop(slot);
+                    accepted
                 };
                 let peer = async {
                     waiter

@@ -437,12 +437,15 @@ impl Fixture {
         let connection = service.connection().expect("the service is up");
         let switching = Arc::clone(&self.scripted.dependencies.switching);
         let scripted = &mut self.scripted;
-        let (handed, ()) = tokio::join!(switching.hand_at_start(&service, &connection), async {
-            let login = scripted.next_request(ACCOUNT_LOGIN_START_METHOD).await;
-            scripted
-                .script
-                .answer(&login, &json!({"type": "chatgptAuthTokens"}));
-        });
+        let (handed, ()) = tokio::join!(
+            switching.hand_at_start(&service, &connection, None),
+            async {
+                let login = scripted.next_request(ACCOUNT_LOGIN_START_METHOD).await;
+                scripted
+                    .script
+                    .answer(&login, &json!({"type": "chatgptAuthTokens"}));
+            }
+        );
         handed.expect("the start's login is answered");
     }
 
@@ -453,7 +456,7 @@ impl Fixture {
         let connection = service.connection().expect("the service is up");
         let switching = Arc::clone(&self.scripted.dependencies.switching);
         let (handed, answered) = tokio::join!(
-            switching.hand_at_start(&service, &connection),
+            switching.hand_at_start(&service, &connection, None),
             answer_through_login(&mut self.scripted, false)
         );
         handed.expect("the key's login is answered");
@@ -494,12 +497,15 @@ impl TurnFixture {
         let service = Arc::clone(&scripted.service);
         let connection = service.connection().expect("the service is up");
         let switching = Arc::clone(&scripted.dependencies.switching);
-        let (handed, ()) = tokio::join!(switching.hand_at_start(&service, &connection), async {
-            let login = scripted.next_request(ACCOUNT_LOGIN_START_METHOD).await;
-            scripted
-                .script
-                .answer(&login, &json!({"type": "chatgptAuthTokens"}));
-        });
+        let (handed, ()) = tokio::join!(
+            switching.hand_at_start(&service, &connection, None),
+            async {
+                let login = scripted.next_request(ACCOUNT_LOGIN_START_METHOD).await;
+                scripted
+                    .script
+                    .answer(&login, &json!({"type": "chatgptAuthTokens"}));
+            }
+        );
         handed.expect("the start's login is answered");
         Self {
             session: TestCodexSession::start_on(scripted).await,

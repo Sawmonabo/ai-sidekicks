@@ -87,7 +87,7 @@ async fn relaunch_session(
         return Ok(());
     }
     let leg = run_engine
-        .read_session_leg(session_id, crate::DESCRIPTOR.provider_id())
+        .read_session_leg(session_id, crate::DESCRIPTOR.provider_id(), None)
         .await
         .map_err(DriverError::Internal)?
         .ok_or_else(|| DriverError::Internal("the session has no stored leg to resume".into()))?;

@@ -449,8 +449,7 @@ pub enum DriverGoalResult {
     },
 }
 
-/// The live conversation a native goal command belongs to. Only a lead can start a
-/// session's first turn. An independent conversation must already belong to this session.
+/// Only the lead can start the session's first turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SessionGoalTarget {
     /// The session that owns the conversation.
@@ -460,7 +459,7 @@ pub struct SessionGoalTarget {
 }
 
 /// A native goal operation. Only a set can supply a new objective.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum SessionGoalAction {
     /// A new or replacement objective.
     Set {
@@ -473,6 +472,15 @@ pub enum SessionGoalAction {
     Clear,
     /// Read or change the status of the existing goal.
     Control(SessionGoalControl),
+    /// Pause without opening a conversation or following a different payer.
+    PauseSelected {
+        /// The agent whose transcript receives the goal.
+        agent_id: AgentId,
+        /// The conversation selected before the queue wait.
+        selected: super::ports::GoalConversation,
+        /// A dormant conversation may require starting its service under this account.
+        start: Option<super::ports::StartAccount>,
+    },
 }
 
 impl SessionGoalAction {
@@ -497,7 +505,7 @@ impl SessionGoalAction {
 }
 
 /// The operation and original conversation addressed by a goal command.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SessionGoalParams {
     /// The addressed conversation.
     pub target: SessionGoalTarget,

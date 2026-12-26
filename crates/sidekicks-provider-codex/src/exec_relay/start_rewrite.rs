@@ -613,7 +613,14 @@ impl CodexExecRelay {
                     return false;
                 }
             }
-            commands.insert(key, CommandRecord { command, exited });
+            commands.insert(
+                key,
+                CommandRecord {
+                    command,
+                    exited,
+                    detached: false,
+                },
+            );
         }
         true
     }

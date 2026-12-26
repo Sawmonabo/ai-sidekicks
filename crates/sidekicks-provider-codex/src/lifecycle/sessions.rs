@@ -40,7 +40,6 @@ use crate::service::home::CodexConversationHome;
 use crate::service::supervisor::CodexService;
 use crate::session::calls::{call_codex_session, wait_for_codex_turns};
 use crate::session::errors::{CodexError, CodexSessionSlotState};
-use crate::session::establishment::continuation::CodexHeldLeadContinue;
 use crate::session::history::record::read_codex_record_after;
 use crate::session::history::{CodexSoughtMessage, CodexTurnListing, find_codex_turn};
 use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
@@ -103,9 +102,8 @@ impl CodexDriver {
         Ok(handle)
     }
 
-    /// Reopens a session's conversation in place by its handle, the record it held let go first:
-    /// joined as it runs where its service holds it loaded, else loaded again with every setting
-    /// the session holds; every failure answers `Failed`. The held lead's continue the params
+    /// Rejoins the original live actor or opens the stored conversation with its saved settings.
+    /// Local refusals keep their actions. The held lead's continue the params
     /// carry reaches its lead in the turn the adoption starts, or is steered into the
     /// continuation Codex runs for it once the session's task runs. Fails with
     /// `CodexError::SessionClosed` when the session closed while the resume waited behind the
@@ -126,20 +124,24 @@ impl CodexDriver {
         let session_id = params.session_id;
         let claim = parts.slots.claim_establishing(session_id).await?;
         if let Some(inbound) = claim.live() {
-            let_go_codex_session_record(&inbound, CodexRecordExit::SessionContinues).await;
-            claim.vacate();
+            return Ok(parts
+                .recovery
+                .resume_live(claim, &inbound, &params, None)
+                .await?);
         }
         self.resume_claimed(parts, claim, params).await
     }
 
-    async fn resume_claimed(
+    /// Reopen only the recorded conversation while its slot is held vacant.
+    /// A refusal leaves the slot empty and preserves the driver's action.
+    pub(super) async fn resume_claimed(
         &self,
         parts: &Arc<CodexDriverParts>,
         claim: CodexSessionClaim<'_>,
         params: ResumeSessionParams,
     ) -> Result<DriverResumeResult, DriverError> {
         let session_id = params.session_id;
-        let mut resumed = parts.establishment.resume_by_handle(&params).await;
+        let mut resumed = parts.establishment.resume_by_handle(&params).await?;
         let Some(mut established) = resumed.established else {
             return Ok(resumed.result);
         };
@@ -199,24 +201,7 @@ impl CodexDriver {
                 CodexConversationHome::read(&params.runtime_metadata),
             )
             .await?;
-        let held_lead_continue =
-            params
-                .held_run_continue
-                .clone()
-                .map(|held_run_continue| CodexHeldLeadContinue {
-                    hand: params.binding_id.clone(),
-                    held_run_continue,
-                    thread: params.resume_handle.clone(),
-                    account: params.provider_account_id.clone(),
-                    cancel: tokio_util::sync::CancellationToken::new(),
-                    live_runs: params.live_runs.clone(),
-                    agent_id: params.agent_id,
-                });
-        match parts
-            .recovery
-            .restart_for_person(&service, params.session_id, held_lead_continue)
-            .await?
-        {
+        match parts.recovery.restart_for_person(&service, &params).await? {
             Some(result) => Ok(result),
             None => {
                 // A restart that lost its original receiver cannot replace a new owner.

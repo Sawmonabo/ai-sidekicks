@@ -15,6 +15,7 @@ use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::child_records::DaemonChildRecords;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::private::PrivateMcpServers;
+use sidekicks_provider::driver::ports::StartAccount;
 use sidekicks_provider::port::raw_provider_messages::RawProviderMessages;
 use sidekicks_provider::pricing::receiver::TelemetryTarget;
 use sidekicks_provider::process_identity::ProviderProcessIdentity;
@@ -429,6 +430,15 @@ impl CodexService {
     /// while the service is down after a crash loop or shut down, while it is still reconnecting
     /// at the bound, and with the start's failure as its cause.
     pub(crate) async fn ensure_started(&self, bound: Duration) -> Result<(), CodexError> {
+        self.start_on(bound, None).await
+    }
+
+    /// Carry a selected account through a launch even if its caller times out.
+    pub(crate) async fn start_on(
+        &self,
+        bound: Duration,
+        selected: Option<StartAccount>,
+    ) -> Result<(), CodexError> {
         let mut availability = self.availability.subscribe();
         let current = availability.borrow_and_update().clone();
         match current {
@@ -445,7 +455,9 @@ impl CodexService {
             | CodexServiceAvailability::StartFailed(_)
             | CodexServiceAvailability::Stopping => {}
         }
-        self.send(SupervisorEvent::Start);
+        let mut input = RunnerInput::event(SupervisorEvent::Start);
+        input.start_account = selected;
+        self.send_input(input);
         self.wait_for_start(availability, bound, None).await
     }
 

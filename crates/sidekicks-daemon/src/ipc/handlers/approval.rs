@@ -18,6 +18,7 @@ use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
+use sidekicks_provider::driver::ports::LeadWake;
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_queue::error::driver_failure_answer;
 use sidekicks_queue::service::RunQueue;
@@ -110,10 +111,9 @@ pub(crate) fn register_approval_methods(
         async move {
             let overridden = sources
                 .queue
-                .run_with_lead_free(
-                    request.session_id,
-                    sources.reviewer_denials.override_denial(&request),
-                )
+                .run_with_lead_free(request.session_id, LeadWake::IfNeeded, |_| {
+                    sources.reviewer_denials.override_denial(&request)
+                })
                 .await?;
             overridden.map_err(denial_override_answer)
         }

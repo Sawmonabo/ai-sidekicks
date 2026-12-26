@@ -367,13 +367,14 @@ pub(super) async fn adopt_continuing(
     };
     let script = &mut session.scripted.script;
     let mut resumes = Vec::new();
+    let mut selected = Value::Null;
     let mut turn_starts = Vec::new();
     let mut unsubscribes = Vec::new();
     let resuming = establishment.resume_by_handle(&params);
     tokio::pin!(resuming);
     let resumed = loop {
         tokio::select! {
-            resumed = &mut resuming => break resumed,
+            resumed = &mut resuming => break resumed.expect("no local refusal"),
             sent = script.next_sent() => match (sent["method"].as_str(), helper_of(&sent)) {
                 (Some("thread/loaded/list"), _) => {
                     let loaded = loaded(&unsubscribes);
@@ -450,8 +451,19 @@ pub(super) async fn adopt_continuing(
                     };
                     script.answer(&sent, &json!({"data": turns, "nextCursor": null}));
                 }
-                (Some("thread/settings/update"), _) => script.answer(&sent, &json!({})),
-                // An unloaded helper's read, which reports no v2 spawn.
+                (Some("thread/goal/get"), _) => script.answer(&sent, &json!({"goal": null})),
+                (Some("thread/settings/update"), _) => {
+                    if sent["params"]["environments"].is_array() {
+                        selected = sent.clone();
+                    }
+                    script.answer(&sent, &json!({}));
+                }
+                (Some("thread/read"), _)
+                    if selected["params"]["threadId"] == sent["params"]["threadId"] => {
+                    let id = sent["params"]["threadId"].as_str().expect("a thread");
+                    script.answer(&sent, &fork_reply(id, &selected));
+                }
+                // A helper's first read, which reports no v2 spawn.
                 (Some("thread/read"), _) => {
                     let thread = json!({"thread": {"id": sent["params"]["threadId"]}});
                     script.answer(&sent, &thread);

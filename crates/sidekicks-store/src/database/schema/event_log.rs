@@ -10,8 +10,8 @@ use sidekicks_contracts::transcript::turn_attribution::{
 };
 
 use crate::database::schema::{
-    RUN_TERMINAL_EVENT_TYPES_SQL, SESSION_EVENTS_RUN_INDEX, SESSION_EVENTS_TABLE,
-    SESSION_EVENTS_TOOL_CALL_INDEX, SESSION_EVENTS_TYPE_INDEX,
+    RUN_TERMINAL_EVENT_TYPES_SQL, SESSION_EVENTS_CORRELATION_INDEX, SESSION_EVENTS_RUN_INDEX,
+    SESSION_EVENTS_TABLE, SESSION_EVENTS_TOOL_CALL_INDEX, SESSION_EVENTS_TYPE_INDEX,
 };
 use crate::database::sql_list::sql_list_of;
 use crate::events::session::skipped_ranges::DAMAGED_EVENTS_SKIPPED_TYPE;
@@ -136,7 +136,7 @@ CREATE INDEX idx_session_events_patch_parts
 -- One run's events that name an actor, in log order, for the read that finds who acts for a run.
 CREATE INDEX idx_session_events_run_actor ON {SESSION_EVENTS_TABLE}(session_id, run_id, sequence)
   WHERE run_id IS NOT NULL AND actor IS NOT NULL;
-CREATE INDEX idx_session_events_correlation ON {SESSION_EVENTS_TABLE}(correlation_id)
+CREATE INDEX {SESSION_EVENTS_CORRELATION_INDEX} ON {SESSION_EVENTS_TABLE}(correlation_id)
   WHERE correlation_id IS NOT NULL;
 -- At most one terminal event per run version. A NULL key would pass a UNIQUE index, so the
 -- triggers below refuse one.

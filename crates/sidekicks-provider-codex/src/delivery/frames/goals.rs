@@ -6,20 +6,42 @@
 //! reader cannot place are logged and dropped.
 
 use serde_json::{Map, Value};
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::session::goal::{
     SessionGoal, SessionGoalClearedPayload, SessionGoalStatus, SessionGoalUpdatedPayload,
 };
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::record_readers::read_non_empty_string;
-use sidekicks_provider::run::delivery::{InboundDelivery, SessionScopedRow};
+use sidekicks_provider::run::delivery::{GoalObservation, InboundDelivery, SessionScopedRow};
 
 use crate::app_server_protocol::{THREAD_GOAL_CLEARED_METHOD, ThreadGoalStatus};
 use crate::delivery::frames::CodexFrameDelivery;
 use crate::goals::HeldGoal;
+use crate::session::errors::CodexError;
 use crate::session::state::CodexSessionRecord;
 use crate::transport::diagnostics::{CodexGoalDropReason, CodexTransportDiagnostic};
 
 impl CodexFrameDelivery {
+    /// A dormant thread has no frame queue. Write its confirmed pause through
+    /// the same event owner while the command still holds its original binding.
+    pub(crate) async fn deliver_stored_pause(
+        &self,
+        session: SessionId,
+        agent: AgentId,
+        text: FreeFormText<{ usize::MAX }>,
+        observation: Option<GoalObservation>,
+    ) -> Result<(), CodexError> {
+        let row = goal_update(session, agent, text, ThreadGoalStatus::Paused, observation);
+        self.dependencies
+            .dispatch
+            .dispatch(InboundDelivery::SessionEvent { row })
+            .await
+            .map_err(|error| CodexError::Driver(DriverError::Internal(error)))?;
+        Ok(())
+    }
+
     /// Appends the goal row a `thread/goal/updated` or `thread/goal/cleared` frame draws.
     pub(super) async fn deliver_goal(
         &self,
@@ -64,7 +86,7 @@ impl CodexFrameDelivery {
                 agent_id: record.lead_agent_id,
             }))
         } else {
-            read_goal_update(record, members).map(SessionScopedRow::GoalUpdated)
+            read_goal_update(record, members)
         };
         match row {
             Ok(row) => {
@@ -95,7 +117,7 @@ fn read_goal_objective(members: &Map<String, Value>) -> Option<&str> {
 fn read_goal_update(
     record: &CodexSessionRecord,
     members: &Map<String, Value>,
-) -> Result<SessionGoalUpdatedPayload, CodexGoalDropReason> {
+) -> Result<SessionScopedRow, CodexGoalDropReason> {
     let goal = members.get("goal").and_then(Value::as_object);
     let text = read_goal_objective(members)
         .and_then(|objective| FreeFormText::new(objective.to_owned()).ok())
@@ -104,14 +126,44 @@ fn read_goal_update(
         .and_then(|goal| read_non_empty_string(goal, "status"))
         .and_then(|status| status.parse::<ThreadGoalStatus>().ok())
         .ok_or(CodexGoalDropReason::UnknownStatus)?;
-    Ok(SessionGoalUpdatedPayload {
-        session_id: record.session_id,
-        agent_id: record.lead_agent_id,
+    let observation = if status == ThreadGoalStatus::Paused {
+        let raw = members
+            .get("goal")
+            .ok_or(CodexGoalDropReason::NoObjective)?;
+        HeldGoal::read(raw, &record.thread_id)
+            .ok_or(CodexGoalDropReason::OtherThread)?
+            .pause_observation()
+    } else {
+        None
+    };
+    Ok(goal_update(
+        record.session_id,
+        record.lead_agent_id,
+        text,
+        status,
+        observation,
+    ))
+}
+
+fn goal_update(
+    session_id: SessionId,
+    agent_id: AgentId,
+    text: FreeFormText<{ usize::MAX }>,
+    status: ThreadGoalStatus,
+    observation: Option<GoalObservation>,
+) -> SessionScopedRow {
+    let payload = SessionGoalUpdatedPayload {
+        session_id,
+        agent_id,
         goal: SessionGoal { text },
         status: session_goal_status(status),
         replaced: false,
         reason: None,
-    })
+    };
+    SessionScopedRow::GoalUpdated {
+        payload,
+        observation,
+    }
 }
 
 fn session_goal_status(status: ThreadGoalStatus) -> SessionGoalStatus {

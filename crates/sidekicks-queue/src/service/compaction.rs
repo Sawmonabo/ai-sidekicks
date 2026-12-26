@@ -442,7 +442,7 @@ impl RunQueue {
             Err(error) => return Ok((Err(error), never())),
         }
         self.provider_sessions
-            .open(session_id, run_id, None)
+            .open_queued(session_id, run_id, None)
             .await?;
         // Both marks are taken before the ask, so a change while it runs still wakes the wait.
         let turn_changed = driver.when_turn_changes(session_id);

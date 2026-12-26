@@ -289,6 +289,7 @@ fn test_recovery(
 // Serves, as the service, every conversation it is asked to resume, with no turns on it, each
 // resume a step of `steps`.
 async fn serve_resumes(mut script: ScriptedService, steps: Arc<Steps>) {
+    let mut selected = json!(null);
     loop {
         let sent = script.next_sent().await;
         let answer = match sent["method"].as_str() {
@@ -300,6 +301,12 @@ async fn serve_resumes(mut script: ScriptedService, steps: Arc<Steps>) {
                 fork_reply(TEST_THREAD, &sent)
             }
             Some("thread/turns/list") => no_turns(),
+            Some("thread/goal/get") => json!({"goal":null}),
+            Some("thread/settings/update") if sent["params"]["environments"].is_array() => {
+                selected = sent.clone();
+                json!({})
+            }
+            Some("thread/read") => fork_reply(TEST_THREAD, &selected),
             Some("thread/settings/update") => json!({}),
             Some("account/rateLimits/read") => json!({"rateLimits": null}),
             method => panic!("the service was not asked {method:?}"),

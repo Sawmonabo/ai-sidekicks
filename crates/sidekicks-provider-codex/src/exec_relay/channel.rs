@@ -48,6 +48,9 @@ impl CodexChannelFolders {
 pub(super) struct ChannelReservation {
     folders: Arc<CodexChannelFolders>,
     previous: Mutex<Option<Arc<SessionChannel>>>,
+    // Until Launch arrives there is no directory identity for cleanup. A later
+    // service launch must give its profiles a fresh name, even on a hard guest exit.
+    unconfirmed_guest_open: Mutex<Option<u64>>,
     /// Rebind an opened channel when its service replaces the executor.
     pub(super) opened: OnceCell<Arc<SessionChannel>>,
 }
@@ -58,6 +61,11 @@ enum ChannelClose {
 }
 
 impl ChannelReservation {
+    // A lost Launch answer gives no identity with which to reclaim a guest leaf.
+    fn needs_new_folder(&self, launch: u64) -> bool {
+        lock(&self.unconfirmed_guest_open).is_some_and(|started| started != launch)
+    }
+
     // Called under the reservation lock. A start already holding the old slot
     // can only be refused. New arrivals agree on one successor and one close.
     fn replace_ended(slot: &mut Arc<Self>) {
@@ -67,6 +75,7 @@ impl ChannelReservation {
             *slot = Arc::new(Self {
                 folders: Arc::clone(&slot.folders),
                 previous: Mutex::new(Some(Arc::clone(channel))),
+                unconfirmed_guest_open: Mutex::new(None),
                 opened: OnceCell::new(),
             });
         }
@@ -150,6 +159,9 @@ impl CodexExecRelay {
     pub(super) fn channel_for_start(&self, session: SessionId) -> Option<Arc<ChannelReservation>> {
         let mut channels = lock(&self.channels);
         let slot = channels.get_mut(&session)?;
+        if slot.needs_new_folder(self.current_service_start()) {
+            return None;
+        }
         ChannelReservation::replace_ended(slot);
         Some(Arc::clone(slot))
     }
@@ -222,7 +234,11 @@ impl CodexExecRelay {
         let mut channels = lock(&self.channels);
         // A failed opening may never have installed a record. Reclaim its unused grant
         // once neither a prepared profile nor an opening command holds it.
+        let launch = self.current_service_start();
         channels.retain(|_, slot| {
+            if slot.needs_new_folder(launch) {
+                return false;
+            }
             slot.opened.initialized()
                 || lock(&slot.previous).is_some()
                 || Arc::strong_count(slot) > 1
@@ -239,10 +255,23 @@ impl CodexExecRelay {
             Arc::new(ChannelReservation {
                 folders: CodexChannelFolders::new(folder, guest.is_some()),
                 previous: Mutex::new(None),
+                unconfirmed_guest_open: Mutex::new(None),
                 opened: OnceCell::new(),
             })
         });
         Arc::clone(&slot.folders)
+    }
+
+    /// The profile must still grant the folders this service will open.
+    pub(super) fn holds_profile(
+        &self,
+        session_id: SessionId,
+        folders: &Arc<CodexChannelFolders>,
+    ) -> bool {
+        lock(&self.channels).get(&session_id).is_some_and(|slot| {
+            Arc::ptr_eq(&slot.folders, folders)
+                && !slot.needs_new_folder(self.current_service_start())
+        })
     }
 
     /// Open only the channel already selected for the session's profile. Return `None`
@@ -262,8 +291,10 @@ impl CodexExecRelay {
         if !self.keeps_channel(session_id, slot) {
             return Err(ErrorKind::NotConnected.into());
         }
+        let launch = self.current_service_start();
         let is_current = || {
-            executor.is_running()
+            launch == self.current_service_start()
+                && executor.is_running()
                 && lock(&self.executor)
                     .as_deref()
                     .is_some_and(|current| std::ptr::eq(current, executor))
@@ -275,14 +306,27 @@ impl CodexExecRelay {
             .opened
             .get_or_try_init(|| async {
                 slot.close_previous().await?;
-                if !is_current() || !self.keeps_channel(session_id, slot) {
-                    return Err(io::Error::from(ErrorKind::NotConnected));
+                {
+                    // Mark an unconfirmed guest launch under the same grant lock
+                    // that advances the service generation and selects profiles.
+                    let channels = lock(&self.channels);
+                    if !is_current()
+                        || !channels
+                            .get(&session_id)
+                            .is_some_and(|held| Arc::ptr_eq(held, slot))
+                    {
+                        return Err(io::Error::from(ErrorKind::NotConnected));
+                    }
+                    if matches!(process, ExecutorProcess::Guest(..)) {
+                        *lock(&slot.unconfirmed_guest_open) = Some(launch);
+                    }
                 }
                 let channel = self
                     .open_session_channel(session_id, &slot.folders, sets, process)
                     .await?;
                 let starting = self.starting.lock().await;
-                if !is_current() {
+                *lock(&slot.unconfirmed_guest_open) = None;
+                if !is_current() && self.keeps_channel(session_id, slot) {
                     drop(starting);
                     // Retain the opened identity if the guest disconnected before
                     // publication. A later start can retire only that proven leaf.

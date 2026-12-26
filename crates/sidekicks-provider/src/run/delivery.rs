@@ -472,6 +472,33 @@ unstamped_rows! {
     AgentRunUsageCreditsChoiceResolved(AgentRunUsageCreditsChoiceResolvedPayload),
 }
 
+/// A provider observation of a particular goal revision. The first digest identifies
+/// one goal across updates. The second distinguishes the observations of that goal.
+#[derive(Debug)]
+pub struct GoalObservation {
+    goal: blake3::Hash,
+    revision: blake3::Hash,
+}
+
+impl GoalObservation {
+    /// Length of the stable goal prefix in the hexadecimal event correlation id.
+    pub const GOAL_PREFIX_LEN: usize = 2 * blake3::OUT_LEN;
+
+    /// Keep the provider's native identities out of event metadata.
+    pub fn new(goal: &[u8], revision: &[u8]) -> Self {
+        Self {
+            goal: blake3::hash(goal),
+            revision: blake3::hash(revision),
+        }
+    }
+
+    /// The same receipt, notification or resumed snapshot has the same correlation id.
+    pub fn correlation_id(&self) -> FreeFormText<EVENT_FIELD_MAX_LEN> {
+        FreeFormText::new(format!("{}{}", self.goal, self.revision))
+            .expect("two digests fit an event correlation id")
+    }
+}
+
 /// A row about the session as a whole, on no binding: a side question's answer, which never
 /// enters the conversation, and its usage, which no run counts, a priced request's costs, which
 /// may come after its run's binding closed, a change of the session's own advisor or output
@@ -492,7 +519,12 @@ pub enum SessionScopedRow {
     /// `session.outputStyle.changed`.
     OutputStyleChanged(SessionOutputStyleChangedPayload),
     /// `session.goal.updated`.
-    GoalUpdated(SessionGoalUpdatedPayload),
+    GoalUpdated {
+        /// The provider-confirmed goal to display.
+        payload: SessionGoalUpdatedPayload,
+        /// A receipt, update and resumed snapshot of one pause carry the same observation.
+        observation: Option<GoalObservation>,
+    },
     /// `session.goal.cleared`.
     GoalCleared(SessionGoalClearedPayload),
     /// `session.context.compacted` of a compaction no run holds.
@@ -616,7 +648,7 @@ impl SessionScopedRow {
                 Vec::new(),
                 SessionEvent::SessionOutputStyleChanged(payload),
             ),
-            Self::GoalUpdated(payload) => (
+            Self::GoalUpdated { payload, .. } => (
                 payload.session_id,
                 Vec::new(),
                 SessionEvent::SessionGoalUpdated(payload),

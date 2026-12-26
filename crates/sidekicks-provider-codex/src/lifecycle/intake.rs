@@ -547,6 +547,7 @@ impl CodexSessionIntake {
         let parts = &self.parts;
         let_go_codex_session(
             &record,
+            exit,
             &CodexSessionLetGo {
                 run_routes: &parts.run_routes,
                 release: &parts.release,

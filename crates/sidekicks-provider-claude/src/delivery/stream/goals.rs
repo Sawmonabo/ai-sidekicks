@@ -101,7 +101,10 @@ impl ClaudeDeliveryStream {
     ) {
         let delivery = match ending {
             GoalEnding::Updated(payload) => InboundDelivery::SessionEvent {
-                row: SessionScopedRow::GoalUpdated(payload),
+                row: SessionScopedRow::GoalUpdated {
+                    payload,
+                    observation: None,
+                },
             },
             GoalEnding::Cleared(payload) => InboundDelivery::SessionEvent {
                 row: SessionScopedRow::GoalCleared(payload),

@@ -19,6 +19,9 @@ use super::mcp_read::{
 use super::{CodexSessionEstablishment, ResumeKind, ResumeReply};
 use crate::app_server_protocol::{THREAD_RESUME_METHOD, ThreadResumeParams, TurnItemsView};
 use crate::capabilities::read_codex_service_model_catalog;
+use crate::exec_relay::selection::{check_owner, select_environment};
+use crate::exec_relay::session_environments::{SessionEnvironment, add_codex_session_environment};
+use crate::goals::{ResumeGoals, check_goal_before_resume};
 use crate::mcp::session_table::CodexLoadedServers;
 use crate::output_speed::{
     compose_codex_service_tier, read_codex_declared_tier, resolve_codex_output_speed_level,
@@ -46,8 +49,10 @@ use crate::thread::settings::{
     compose_codex_bare_thread_resume_params, compose_codex_level_config,
     compose_codex_thread_resume_params, set_codex_project_config,
 };
-use crate::thread::view::{CodexThreadPaths, CodexThreadStatus, read_thread, read_thread_paths};
-use crate::transport::connection::CodexAppServerConnection;
+use crate::thread::view::{
+    CodexThreadPaths, CodexThreadStatus, read_thread, read_thread_paths, request_thread_reading,
+};
+use crate::transport::connection::{CODEX_REQUEST_TIMEOUT, CodexAppServerConnection};
 
 impl CodexSessionEstablishment {
     /// Resume with the saved settings, checking the returned profile and hooks.
@@ -78,7 +83,7 @@ impl CodexSessionEstablishment {
             kind,
             ResumeKind::Cold | ResumeKind::LoadedAdoption { was_held: false }
         );
-        let (reply, hooks) = send_with_stale_name_resend(
+        let (reply, hooks, environment, _payer) = send_with_stale_name_resend(
             connection,
             &settings.working_directory,
             CodexServerRead::Session,
@@ -122,17 +127,30 @@ impl CodexSessionEstablishment {
                     .await;
                     hooks.apply(&mut resume.config);
                     resume.service_tier = service_tier;
-                    let _payer = call.hold()?;
+                    let payer = call.hold()?;
+                    let environment = record
+                        .prepare_reactivation(call, settings, &mut resume)
+                        .await?;
                     let resumed = request_thread_resume(connection, thread_id, &resume).await;
                     if newly_claimed && resumed.as_ref().is_err_and(is_subscription_uncertain) {
                         unsubscribe_codex_thread(connection, thread_id).await;
                     }
-                    resumed.map(|reply| (reply, hooks))
+                    resumed.map(|reply| (reply, hooks, environment, payer))
                 }
             },
         )
         .await?;
         let checked = async {
+            call.check()?;
+            select_environment(
+                service,
+                connection,
+                &record.inbound,
+                thread_id,
+                settings,
+                &environment,
+            )
+            .await?;
             let fallback = match kind {
                 ResumeKind::Cold => {
                     read_codex_profile_fallback(connection, &reply, settings).await?
@@ -186,9 +204,8 @@ pub(super) struct CodexResumedThread {
     pub(super) profile_fallback: Option<CodexProfileFallback>,
 }
 
-/// Resumes an existing conversation without changing its model, role or instructions.
-/// A reconnect that only observes old commands passes read-only with every server disabled.
-pub(crate) async fn compose_reopen_params(
+// Reopen an existing conversation without changing its model, role or instructions.
+async fn compose_reopen_params(
     thread_id: &str,
     folders: &CodexProfileFolders,
     level: PermissionLevel,
@@ -220,17 +237,55 @@ pub(crate) async fn compose_reopen_params(
     params
 }
 
+/// The authority under which this session reopens a conversation.
+#[derive(Clone, Copy)]
+pub(in crate::session) enum ReopenTarget {
+    /// The lead or an already reserved helper on this session's route.
+    Registered,
+    /// An attached helper from the saved or running tree.
+    RestoreHelper,
+    /// A direct-input helper whose ancestry was checked on this dial.
+    ApprovedHelper,
+}
+
 impl CodexSessionRecord {
+    // Called under the payer hold on every attempt. A loaded listing is no proof
+    // against a cold resume: Codex may replace an idle thread at request time.
+    async fn prepare_reactivation(
+        &self,
+        call: CodexCall<'_>,
+        settings: &CodexThreadSettings,
+        params: &mut ThreadResumeParams,
+    ) -> Result<String, CodexError> {
+        let environment = add_codex_session_environment(
+            call.service,
+            call.connection,
+            SessionEnvironment::conversation(self.session_id, settings.agent.as_deref()),
+        )
+        .await?;
+        if let ResumeGoals::Disabled =
+            check_goal_before_resume(call.connection, &params.thread_id).await?
+        {
+            params
+                .config
+                .get_or_insert_default()
+                .insert("features.goals".to_owned(), Value::Bool(false));
+        }
+        call.check()?;
+        check_owner(call.service, &self.inbound, &self.thread_id, settings)?;
+        Ok(environment)
+    }
+
     /// Reopens a helper or a conversation needed for an approval or a turn lookup. A helper's
     /// pending asks can follow the reply immediately, so its registration precedes the request.
     /// A failed reopen releases only the registration this call made.
-    pub(crate) async fn reopen_thread(
+    pub(in crate::session) async fn reopen_thread(
         &self,
         services: &CodexServiceRegistry,
         connection: &CodexAppServerConnection,
         thread_id: &str,
         items_view: TurnItemsView,
-        register_helper: bool,
+        target: ReopenTarget,
     ) -> Result<Box<RawValue>, CodexError> {
         let call = CodexCall::new(&self.service, &self.provider_account_id, connection)?;
         let settings = self.fresh_thread_settings(services, call, None).await?;
@@ -271,10 +326,39 @@ impl CodexSessionRecord {
                     }
                     hooks.apply(&mut params.config);
                     let _payer = call.hold()?;
-                    let reservation = if register_helper {
-                        Reservation::restore_helper(self, connection, thread_id)?
+                    // Only V2 thread-spawn children resume through their parent.
+                    // A direct-input helper can cold-start like the lead.
+                    let direct = if thread_id == self.thread_id
+                        || matches!(target, ReopenTarget::ApprovedHelper)
+                    {
+                        true
+                    } else {
+                        request_thread_reading(connection, thread_id, CODEX_REQUEST_TIMEOUT)
+                            .await?
+                            .filter(|thread| thread.id.as_deref() == Some(thread_id))
+                            .ok_or_else(|| CodexError::Transport {
+                                detail: "Codex did not identify the helper to reopen.".to_owned(),
+                                cause: None,
+                            })?
+                            .can_accept_direct_input
+                    };
+                    let environment = if direct {
+                        Some(
+                            self.prepare_reactivation(call, settings, &mut params)
+                                .await?,
+                        )
                     } else {
                         None
+                    };
+                    call.check()?;
+                    let reservation = match target {
+                        ReopenTarget::Registered => {
+                            check_owner(call.service, &self.inbound, thread_id, settings)?;
+                            None
+                        }
+                        ReopenTarget::RestoreHelper | ReopenTarget::ApprovedHelper => {
+                            Reservation::restore_helper(self, connection, thread_id)?
+                        }
                     };
                     let reply = request_thread_resume(connection, thread_id, &params).await;
                     let refused = reply
@@ -282,6 +366,18 @@ impl CodexSessionRecord {
                         .is_err_and(|error| !is_subscription_uncertain(error));
                     let resumed = async {
                         let reply = reply?;
+                        if let Some(environment) = environment {
+                            call.check()?;
+                            select_environment(
+                                &self.service,
+                                connection,
+                                &self.inbound,
+                                thread_id,
+                                settings,
+                                &environment,
+                            )
+                            .await?;
+                        }
                         hooks.confirm(connection, thread_id, &reply).await?;
                         call.check()?;
                         Ok(reply)
@@ -314,7 +410,7 @@ fn is_subscription_uncertain(error: &CodexError) -> bool {
 
 /// `thread/resume` of `thread_id` with `params`, and the reply. Fails as the request does, and
 /// when the reply names another conversation: Codex started a replacement.
-pub(crate) async fn request_thread_resume(
+pub(super) async fn request_thread_resume(
     connection: &CodexAppServerConnection,
     thread_id: &str,
     params: &ThreadResumeParams,

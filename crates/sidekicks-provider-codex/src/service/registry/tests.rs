@@ -97,10 +97,11 @@ async fn hold_with_a_running_command(scripted: &mut ScriptedCodexService) {
         release
             .let_go(
                 &service,
+                &service.connection().expect("connected"),
                 THREAD.to_owned(),
                 &sender,
                 test_provider_account_id(),
-                crate::session::test_fixture::test_thread_settings(),
+                None,
             )
             .await;
         service.detach_session(&sender);

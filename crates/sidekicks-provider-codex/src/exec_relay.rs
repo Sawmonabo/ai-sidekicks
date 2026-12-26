@@ -77,6 +77,7 @@ mod executor;
 mod executor_end;
 mod message;
 mod methods;
+pub(crate) mod selection;
 pub(crate) mod session_environments;
 mod start_rewrite;
 mod terminate_hold;
@@ -184,6 +185,8 @@ struct CommandRecord {
     // Observe the executor's own exit even if the task closing the previous
     // attempt's capture has not run yet when an approved retry arrives.
     exited: watch::Receiver<Option<ProcessEnd>>,
+    // A failed reattach lost the item stream but left the executor running.
+    detached: bool,
 }
 
 impl CommandRecord {
@@ -282,20 +285,9 @@ impl CodexExecRelay {
                 endpoint.retire_every_token();
             }
             self.service_start.fetch_add(1, Ordering::AcqRel);
-            let mut commands = lock(&self.commands);
-            let calls: Vec<_> = commands
-                .iter()
-                .filter(|(_call, record)| record.end().is_some())
-                .map(|(call, _record)| call.clone())
-                .collect();
-            calls
-                .into_iter()
-                .filter_map(|call| commands.remove_entry(&call))
-                .collect()
+            self.take_exited(|_| true).0
         };
-        for ((_, call), record) in ended {
-            self.end_row(&call, &record.command, record.end());
-        }
+        self.settle_exits(ended);
         let is_running = lock(&self.executor)
             .as_ref()
             .is_some_and(|executor| executor.is_running());
@@ -597,8 +589,8 @@ impl CodexExecRelay {
         }
     }
 
-    // The process of the call `call` ended as `end`: a command of the service's current start
-    // waits for its item, which ends its row; one of a former start ends its row now.
+    // Keep an attached command for its final item. A command whose subscription or
+    // service ended can only report the executor's own exit.
     fn command_exited(&self, call: &str, command: &RelayedCommand, end: Option<ProcessEnd>) {
         let key = (command.session_id, call.to_owned());
         let current = self.current_service_start();
@@ -610,13 +602,77 @@ impl CodexExecRelay {
             else {
                 return;
             };
-            if record.command.service_start == current {
+            if record.command.service_start == current && !record.detached {
+                drop(commands);
+                if let Some(service) = self.service.upgrade() {
+                    service.dependencies().release.observe_exit(
+                        &service,
+                        command.session_id,
+                        &command.thread_id,
+                    );
+                }
                 return;
             }
             commands.remove(&key)
         };
         if let Some(record) = ended {
             self.end_row(call, &record.command, end);
+        }
+    }
+
+    /// After a redial there will be no item from the old subscription. Settle only
+    /// observed exits for this conversation. Keep its route while the executor still runs it.
+    pub(crate) fn reconcile_commands(&self, session_id: SessionId, thread_id: &str) -> bool {
+        let current = self.current_service_start();
+        let (ended, running) = self.take_exited(|record| {
+            let command = &record.command;
+            command.service_start == current
+                && command.session_id == session_id
+                && command.thread_id == thread_id
+        });
+        self.settle_exits(ended);
+        running
+    }
+
+    /// Recovery gave up this queue's subscriptions. Settle observed exits now
+    /// and let the same process watches settle later ones, even after a reopen.
+    pub(crate) fn lost_subscriptions(&self, session_id: SessionId, threads: &[String]) {
+        let (ended, _) = self.take_exited(|record| {
+            if record.command.session_id != session_id
+                || !threads.contains(&record.command.thread_id)
+            {
+                return false;
+            }
+            record.detached = true;
+            true
+        });
+        self.settle_exits(ended);
+    }
+
+    fn take_exited(
+        &self,
+        matches: impl Fn(&mut CommandRecord) -> bool,
+    ) -> (Vec<(String, CommandRecord)>, bool) {
+        let mut running = false;
+        let ended = lock(&self.commands)
+            .extract_if(|_key, record| {
+                if !matches(record) {
+                    return false;
+                }
+                if record.end().is_none() {
+                    running = true;
+                    return false;
+                }
+                true
+            })
+            .map(|((_, call), record)| (call, record))
+            .collect();
+        (ended, running)
+    }
+
+    fn settle_exits(&self, ended: Vec<(String, CommandRecord)>) {
+        for (call, record) in ended {
+            self.end_row(&call, &record.command, record.end());
         }
     }
 

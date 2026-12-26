@@ -244,7 +244,7 @@ pub(super) async fn start_own_child_service(
         {
             dependencies
                 .switching
-                .hand_at_start(service, &connection)
+                .hand_at_start(service, &connection, None)
                 .await?;
         }
         if (executable.guest.is_none() || service.kind() == CodexServiceKind::Transient)

@@ -723,23 +723,31 @@ type MoveSessionToForkResult =
 // daemon-internal ([Spec-004 §Interfaces And
 // Contracts](../../specs/004-provider-driver-contract-and-capabilities.md#interfaces-and-contracts)).
 
-// Goal delivery. Saved objectives are literal. A set from a slash command carries
-// the condition typed after `/goal` (nonblank, no NUL, no app length limit).
-// Codex reads the addressed thread with `thread/goal/get`. Its set and clear use
-// `origin: "user"`. Pause and resume set only status, preserving usage and budget.
-// Claude Code runs its builtin `/goal` to read, set or clear and declines pause and resume.
-// The provider checks the goal when the agent would stop. The daemon
-// folds what each provider reports into `session.goal.updated`, whose status is one of `active`,
-// `paused`, `blocked`, `usageLimited`, `budgetLimited`, `complete` or `impossible` (`complete` and
-// `impossible` are final; only Claude Code sends `impossible`, with its reason); clearing is
-// `session.goal.cleared`, never a status (Spec-005; [Spec-014 §Session
-// Goals](../../specs/014-multi-agent-orchestration.md#session-goals)). Durable truth is those
-// events; driver-held state is never the recovery source.
-// A lead may open its first conversation for the command. An independent agent receives the
-// command only on its own live conversation. Losing it never redirects a command to the lead.
+// Saved goals are literal. A `/goal` set carries the typed condition (nonblank, no NUL, no app length limit).
+// A lead can open its first conversation. Independent agents use only their own live conversation except for explicit pause.
+// Codex reads via `thread/goal/get` and sets or clears with `origin: "user"`. Pause and resume change only status, keeping usage and budget.
+// `pauseSelected` refuses a change of agent, binding, thread or payer across the queue wait. Stored threads stay closed.
+// A live lead pause cannot fall back to a stored thread. Resume requires a verified live connection.
+// The queue refuses startup during a switch and reserves credentials until launch finishes, even after caller timeout.
+// A pause receipt, delayed update and resumed snapshot share one event per revision while the same goal stays paused.
+// Claude Code uses its built-in `/goal` to read, set or clear and declines pause and resume. Providers check goals when agents would stop.
+// Recovery uses events. `session.goal.updated` reports `active`, `paused`, `blocked`, `usageLimited`, `budgetLimited` or a final status.
+// Final statuses are `complete` and `impossible` (Claude Code only, with a reason). Clearing emits `session.goal.cleared`.
+// See Spec-005 and [Spec-014 §Session Goals](../../specs/014-multi-agent-orchestration.md#session-goals).
 interface SessionGoalTarget {
   sessionId: SessionId;
   independentAgent?: AgentId;
+}
+
+type GoalConversation =
+  | "missing"
+  | { live: RuntimeBinding }
+  | { stored: RuntimeBinding }
+  | { independent: RuntimeBinding };
+
+interface StartAccount {
+  account: ProviderAccountId;
+  lease: unknown; // The queue's in-process sign-in reservation.
 }
 
 interface SessionGoalParams {
@@ -747,7 +755,8 @@ interface SessionGoalParams {
   action:
     | { set: { text: string; isSaved: boolean } }
     | "clear"
-    | { control: "read" | "pause" | "resume" };
+    | { control: "read" | "pause" | "resume" }
+    | { pauseSelected: { agentId: AgentId; selected: GoalConversation; start?: StartAccount } };
 }
 
 type DriverGoalResult =

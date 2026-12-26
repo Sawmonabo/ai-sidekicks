@@ -42,7 +42,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 use super::CodexSessionEstablishment;
 use super::answer_steer::{CodexAnswerSteer, CodexAnswerTarget};
-use super::resumed_thread::CodexResumedThread;
+use super::resumed_thread::{CodexResumedThread, ReopenTarget};
 use crate::app_server_protocol::{TURN_START_METHOD, TurnItemsView};
 use crate::run::routes::{CodexRunBinding, CodexRunRoutes};
 use crate::run::start::record::{
@@ -885,7 +885,7 @@ async fn find_started_continuation(
             connection,
             &record.thread_id,
             TurnItemsView::NotLoaded,
-            false,
+            ReopenTarget::Registered,
         )
         .await?;
     Ok(read_codex_resumed_newest_turn(&reply)

@@ -1,5 +1,5 @@
 //! Routes a person's goal command to the addressed provider conversation. Only the provider's
-//! own updates write goal rows. A command to an independent agent never wakes the lead.
+//! confirmed changes write goal rows. A command to an independent agent never wakes the lead.
 
 use std::error::Error;
 use std::sync::Arc;
@@ -24,12 +24,13 @@ use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::ports::LeadFreeRunner;
+use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
+use sidekicks_provider::driver::ports::{GoalConversation, LeadFreeRunner, LeadWake};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::session_control::{
     DriverGoalResult, SessionGoalAction, SessionGoalParams, SessionGoalTarget,
 };
-use sidekicks_provider::runtime_binding::store::RuntimeBindingStoreError;
+use sidekicks_provider::runtime_binding::store::{RuntimeBinding, RuntimeBindingStoreError};
 use sidekicks_queue::error::{QueueError, driver_failure_answer};
 use sidekicks_queue::provider_session::ProviderSessions;
 use sidekicks_queue::provider_session::controls::NoticeWriteError;
@@ -50,7 +51,7 @@ pub(crate) struct SessionGoals {
     pub(crate) pool: Arc<DatabaseReadPool>,
     /// The drivers, whose capability snapshot gates a goal and whose legs carry it.
     pub(crate) providers: Arc<ProviderRegistry>,
-    /// The queue wakes and holds only the lead, outside undo and compaction.
+    /// The queue holds commands outside undo and compaction. Only a lead can wake.
     pub(crate) lead_free_runner: Arc<dyn LeadFreeRunner>,
 }
 
@@ -159,18 +160,57 @@ impl SessionGoals {
             session_id,
             independent_agent: (!is_lead).then_some(agent_id),
         };
+        let action = action.resolve_status();
         let reading = matches!(action, SessionGoalAction::Control(SessionGoalControl::Read));
-        let params = SessionGoalParams { target, action };
-        let answer = if is_lead {
-            let mut answer = None;
-            let work = async {
-                answer = Some(self.run_on_lead(&row, driver.as_ref(), params).await);
+        let mut params = SessionGoalParams { target, action };
+        let pausing = matches!(
+            params.action,
+            SessionGoalAction::Control(SessionGoalControl::Pause)
+        );
+        let answer = if is_lead || pausing {
+            // Waking can itself resume the work the person wants to pause.
+            let wake = if pausing {
+                let selected = match self.agent_leg(&row).await? {
+                    None => GoalConversation::Missing,
+                    Some(leg) if !is_lead => GoalConversation::Independent(Arc::new(leg)),
+                    Some(leg)
+                        if driver.session_process_state(&session_id)
+                            == SessionProcessState::Down =>
+                    {
+                        GoalConversation::Stored(Arc::new(leg))
+                    }
+                    Some(leg) => GoalConversation::Live(Arc::new(leg)),
+                };
+                params.action = SessionGoalAction::PauseSelected {
+                    agent_id,
+                    selected: selected.clone(),
+                    start: None,
+                };
+                LeadWake::Existing(selected)
+            } else {
+                LeadWake::IfNeeded
             };
+            let mut answer = None;
+            let result = &mut answer;
             self.lead_free_runner
-                .run_with_lead_free(session_id, work.boxed())
+                .run_with_lead_free(
+                    session_id,
+                    wake,
+                    Box::new(move |account| {
+                        async move {
+                            if let SessionGoalAction::PauseSelected { start, .. } =
+                                &mut params.action
+                            {
+                                *start = account;
+                            }
+                            *result = Some(self.run_held(&row, driver.as_ref(), params).await);
+                        }
+                        .boxed()
+                    }),
+                )
                 .await
                 .map_err(SessionGoalError::Wake)?;
-            answer.expect("the queue completed the lead operation")?
+            answer.expect("the queue completed the goal operation")?
         } else {
             driver.run_session_goal(params).await?
         };
@@ -187,7 +227,7 @@ impl SessionGoals {
     }
 
     // A provider or account change while waiting for the lead must not redirect this press.
-    async fn run_on_lead(
+    async fn run_held(
         &self,
         row: &AgentRow,
         driver: &dyn ProviderDriver,
@@ -196,23 +236,46 @@ impl SessionGoals {
         let (current, is_lead) = self
             .read_agent_of_session(row.session_id, row.agent_id)
             .await?;
-        if !is_lead || current.binding != row.binding || current.pending_switch.is_some() {
+        if is_lead != params.target.independent_agent.is_none()
+            || current.binding != row.binding
+            || current.pending_switch.is_some()
+        {
             return Err(settings_changed());
         }
-        if matches!(params.action, SessionGoalAction::Clear)
-            && read_agent_leg(
-                &self.pool,
-                &*self.read_damaged_from_sequence,
-                row.session_id,
-                row.agent_id,
-                row.binding.provider_name.clone(),
-            )
-            .await?
-            .is_none()
+        if let SessionGoalAction::PauseSelected { selected, .. } = &params.action {
+            let original = match selected {
+                GoalConversation::Missing => None,
+                GoalConversation::Live(leg)
+                | GoalConversation::Stored(leg)
+                | GoalConversation::Independent(leg) => Some(leg.as_ref()),
+            };
+            if self.agent_leg(row).await?.as_ref() != original
+                || original.is_some_and(|leg| {
+                    row.binding
+                        .provider_account_id
+                        .as_ref()
+                        .is_some_and(|pinned| pinned != &leg.spawn_config.provider_account_id)
+                })
+            {
+                return Err(settings_changed());
+            }
+        } else if matches!(params.action, SessionGoalAction::Clear)
+            && self.agent_leg(row).await?.is_none()
         {
             return Ok(DriverGoalResult::Applied {});
         }
         Ok(driver.run_session_goal(params).await?)
+    }
+
+    async fn agent_leg(&self, row: &AgentRow) -> Result<Option<RuntimeBinding>, SessionGoalError> {
+        Ok(read_agent_leg(
+            &self.pool,
+            &*self.read_damaged_from_sequence,
+            row.session_id,
+            row.agent_id,
+            row.binding.provider_name.clone(),
+        )
+        .await?)
     }
 
     // The row of `agent_id` in `session_id`, refused `session.notFound` for a session with no row
@@ -302,7 +365,7 @@ mod tests {
         DriverCapabilities, DriverCapabilityFlag, DriverCapabilityFlags,
     };
     use sidekicks_provider::driver::contract::MockProviderDriver;
-    use sidekicks_provider::driver::ports::LeadFreeRunner;
+    use sidekicks_provider::driver::ports::{LeadFreeRunner, LeadWake, LeadWork};
     use sidekicks_provider::driver::session_control::{
         DriverGoalResult, SessionGoalAction, SessionGoalParams, SessionGoalTarget,
     };
@@ -340,11 +403,12 @@ mod tests {
         fn run_with_lead_free<'a>(
             &'a self,
             _session_id: SessionId,
-            work: BoxFuture<'a, ()>,
+            _wake: LeadWake,
+            work: LeadWork<'a>,
         ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>> {
             lock(&self.0).push("hold");
             async {
-                work.await;
+                work(None).await;
                 Ok(())
             }
             .boxed()

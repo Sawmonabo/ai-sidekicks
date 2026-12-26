@@ -72,12 +72,23 @@ impl Drop for DormantConversation {
 }
 
 impl CodexService {
-    /// A dormant conversation has no session queue. Reject any live or already reserved id.
+    /// Reserve a copy or purge target for deletion unless explicitly kept.
     pub(crate) fn reserve_dormant(
         self: &Arc<Self>,
         connection: &Arc<CodexAppServerConnection>,
         thread: &str,
         purge: Option<PurgeSelection>,
+    ) -> Result<DormantConversation, CodexError> {
+        let mut held = self.hold_dormant(thread)?;
+        held.cleanup = Some(Arc::clone(connection));
+        held.purge = purge;
+        Ok(held)
+    }
+
+    /// Exclude live and competing dormant users. Dropping the hold only frees the id.
+    pub(crate) fn hold_dormant(
+        self: &Arc<Self>,
+        thread: &str,
     ) -> Result<DormantConversation, CodexError> {
         let mut routing = self.lock_routing();
         if self.lock_threads().session_for(thread).is_some()
@@ -91,8 +102,8 @@ impl CodexService {
         Ok(DormantConversation {
             service: Arc::clone(self),
             thread: thread.to_owned(),
-            cleanup: Some(Arc::clone(connection)),
-            purge,
+            cleanup: None,
+            purge: None,
         })
     }
 

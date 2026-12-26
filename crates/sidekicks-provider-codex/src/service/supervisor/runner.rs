@@ -17,6 +17,7 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
+use sidekicks_provider::driver::ports::StartAccount;
 use sidekicks_provider::process_identity::ProviderProcessIdentity;
 use sidekicks_provider::spawned_version::SpawnedProviderVersionReading;
 use sidekicks_std::output_tail::OutputTail;
@@ -58,6 +59,8 @@ const KILL_REAP_SHARE: Duration = Duration::from_millis(500);
 
 /// One event for the runner, with what its outcome parked for the runner to adopt or tear down.
 pub(super) struct RunnerInput {
+    /// A reservation belongs only to the launch this event requests.
+    pub(super) start_account: Option<StartAccount>,
     event: SupervisorEvent,
     // A decision made about a running service never acts on a later launch.
     expected_launch: Option<u64>,
@@ -118,6 +121,7 @@ impl RunnerInput {
     pub(super) fn event(event: SupervisorEvent) -> Self {
         Self {
             event,
+            start_account: None,
             parked: None,
             exit: None,
             vacancy: None,
@@ -238,6 +242,7 @@ impl ServiceRunner {
             };
             let RunnerInput {
                 mut event,
+                start_account,
                 parked,
                 exit,
                 vacancy,
@@ -245,6 +250,16 @@ impl ServiceRunner {
                 expected_launch,
                 stop_receipt,
             } = input;
+            // A selected start may join an existing launch. Never turn a stop into
+            // a deferred restart that would lose this caller's account reservation.
+            if start_account.is_some()
+                && matches!(
+                    service.lock_supervision().state(),
+                    SupervisorState::Stopping { .. }
+                )
+            {
+                continue;
+            }
             if matches!(event, SupervisorEvent::PersonalHomeChanged { .. })
                 && !service.personal_home_changed()
             {
@@ -301,7 +316,8 @@ impl ServiceRunner {
             };
             let actions = service.lock_supervision().transition(event);
             for action in actions {
-                self.carry_out(&service, action).await;
+                self.carry_out(&service, action, start_account.as_ref())
+                    .await;
             }
             // A lock no start took is let go of with its event.
             self.vacancy = None;
@@ -347,9 +363,14 @@ impl ServiceRunner {
         }
     }
 
-    async fn carry_out(&mut self, service: &Arc<CodexService>, action: SupervisorAction) {
+    async fn carry_out(
+        &mut self,
+        service: &Arc<CodexService>,
+        action: SupervisorAction,
+        account: Option<&StartAccount>,
+    ) {
         match action {
-            SupervisorAction::Launch { launch } => self.launch(service, launch),
+            SupervisorAction::Launch { launch } => self.launch(service, launch, account.cloned()),
             SupervisorAction::AdoptStart { launch } => self.adopt_start(service, launch),
             SupervisorAction::AdoptDial { dial } => self.adopt_dial(service, dial),
             SupervisorAction::TearDown { ticket, end } => self.tear_down(service, ticket, end),
@@ -475,7 +496,7 @@ impl ServiceRunner {
         }
     }
 
-    fn launch(&mut self, service: &Arc<CodexService>, launch: u64) {
+    fn launch(&mut self, service: &Arc<CodexService>, launch: u64, account: Option<StartAccount>) {
         self.track(launch);
         self.last_exit = None;
         service.routed_dial.store(launch, Ordering::Release);
@@ -487,11 +508,21 @@ impl ServiceRunner {
         tokio::spawn(async move {
             let mut held = pending.lock_owned().await;
             let started = match PendingStop::retry(&mut held, &starting, deadline).await {
-                Ok(()) => start_codex_service(Arc::clone(&starting), launch, cancel, vacancy).await,
+                Ok(()) => {
+                    start_codex_service(
+                        Arc::clone(&starting),
+                        launch,
+                        cancel,
+                        vacancy,
+                        account.as_ref().map(|held| &held.account),
+                    )
+                    .await
+                }
                 Err(error) => Err(error.into()),
             };
             let input = match started {
                 Ok(started) => RunnerInput {
+                    start_account: None,
                     event: SupervisorEvent::Started {
                         launch,
                         at: Instant::now(),
@@ -505,6 +536,7 @@ impl ServiceRunner {
                     stop_receipt: None,
                 },
                 Err(failure) => RunnerInput {
+                    start_account: None,
                     event: SupervisorEvent::StartFailed {
                         launch,
                         at: SystemTime::now(),
@@ -673,6 +705,7 @@ fn check_joined_service_free(service: &Arc<CodexService>, dial: u64) {
         }
         match TerminalVacancy::observe(&checking).await {
             Ok(Some(lock)) => checking.send_input(RunnerInput {
+                start_account: None,
                 event: SupervisorEvent::JoinedServiceFreed { dial },
                 parked: None,
                 exit: None,

@@ -2,7 +2,7 @@
 //! permission level and profile, base instructions, and a `config` carrying its model's window and
 //! effort level, the features it runs with, its tool servers, the daemon's hook rows beside its
 //! hooks entry, its connectors' defaults, its commands' environment, its helper limit, its helpers'
-//! role files and the session's memory switch. A start and every turn select
+//! role files and the session's memory switch. A start, reactivation and every turn select
 //! the session's own environment on the daemon's executor relay as the conversation's. Also the
 //! `turn/start` and `thread/settings/update` params, whose members carry absent, `null` and a value
 //! as three meanings, and the Build or Plan collaboration mode they carry.
@@ -241,6 +241,9 @@ pub(crate) struct CodexTurnStartParams {
 pub(crate) struct CodexThreadSettingsUpdateParams {
     /// The conversation to update.
     pub(crate) thread_id: String,
+    /// Replace the thread’s selection after a resume or fork. Omission preserves it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) environments: Option<Vec<TurnEnvironmentParams>>,
     /// The collaboration mode its turns run in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) collaboration_mode: Option<CollaborationMode>,
@@ -407,9 +410,7 @@ pub(crate) fn compose_codex_thread_fork_params(
     }
 }
 
-/// The environments a `thread/start` or `turn/start` selects: the relay's environment
-/// `environment_id` alone, in `working_directory`. A resume and a fork carry none, so a
-/// conversation's next turn selects it again.
+/// Select only this relay and checkout on start, on reactivation and on every turn.
 pub(crate) fn compose_codex_relay_environments(
     environment_id: &str,
     working_directory: &Path,

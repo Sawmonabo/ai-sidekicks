@@ -17,10 +17,10 @@ use super::bound_helpers::start_helper;
 use crate::service::supervisor::CODEX_UNLOAD_TIMEOUT;
 use crate::service::supervisor::test_service::start_scripted_codex_service;
 use crate::session::inbound::{CodexSessionCall, CodexSessionInbound};
+use crate::session::recovery::ResumeSource;
 use crate::session::recovery::in_place_resume::{
     CodexInPlaceResumeCall, CodexReleasedConversations, resume_codex_session_in_place,
 };
-use crate::session::recovery::never_left;
 use crate::session::test_fixture::messages::{fork_reply, no_turns};
 use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
 use crate::transport::connection::scripted_service::ScriptedService;
@@ -53,7 +53,7 @@ async fn a_helper_held_through_two_moves_reopens_on_the_last_service_alone() {
         service,
         binding_id: mint_runtime_binding_id(),
         function_legs: ResumeFunctionLegs::default(),
-        writer_left: never_left(),
+        source: ResumeSource::Recovered,
         held_lead_continue: None,
         released: Some(CodexReleasedConversations {
             loaded_on,
@@ -153,6 +153,7 @@ async fn a_helper_held_through_two_moves_reopens_on_the_last_service_alone() {
 // Answers a service's requests as a resume in place and a helper's reopen send them, keeping the
 // conversation of each helper reopened, until the caller stops polling.
 async fn serve_resumes(script: &mut ScriptedService, helper_resumes: &mut Vec<Value>) {
+    let mut selected = json!(null);
     loop {
         let sent = script.next_sent().await;
         let thread_id = sent["params"]["threadId"].clone();
@@ -172,6 +173,15 @@ async fn serve_resumes(script: &mut ScriptedService, helper_resumes: &mut Vec<Va
                 })
             }
             Some("thread/turns/list") => no_turns(),
+            Some("thread/goal/get") => json!({"goal":null}),
+            Some("thread/settings/update") if sent["params"]["environments"].is_array() => {
+                selected = sent.clone();
+                json!({})
+            }
+            Some("thread/read") => fork_reply(
+                thread_id.as_str().expect("the thread being read"),
+                &selected,
+            ),
             Some("thread/settings/update") => json!({}),
             Some("account/read") => json!({"account": null}),
             Some("account/rateLimits/read") => json!({"rateLimits": null}),

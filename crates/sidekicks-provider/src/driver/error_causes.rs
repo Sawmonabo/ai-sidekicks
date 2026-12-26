@@ -8,7 +8,7 @@ use std::error::Error;
 use std::io;
 
 use serde_json::{Value, json};
-use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::agent::definition::{AgentId, ToolName};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::declaration::{ProviderOptionSettings, ProviderSessionOption};
 use sidekicks_contracts::provider::driver::capabilities::{ProviderModel, find_provider_model_row};
@@ -16,6 +16,7 @@ use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAI
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::failure_cause::RunFailureCause;
 use sidekicks_contracts::run::queue::refusals::ProviderProcessEndedDetails;
+use sidekicks_contracts::session::controls::events::{ProviderWarningSource, SessionNotice};
 use sidekicks_contracts::session::controls::methods::SideQuestionId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -25,6 +26,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_std::error_description::describe_error;
 
+use crate::driver::ProviderDescriptor;
 use crate::driver::contract::error::{
     DriverError, SESSION_PROCESS_UNAVAILABLE_REASON, read_provider_words,
 };
@@ -191,6 +193,89 @@ pub fn provider_failure_refusal(
     DomainError::new(message, code)
         .with_detail(detail)
         .with_source(source)
+}
+
+/// The conversation an automatic recovery notice should direct the person to.
+pub enum RecoveryTarget<'a> {
+    /// The session's current conversation.
+    Lead,
+    /// The agent's own conversation in this session.
+    Independent(&'a ToolName),
+    /// A destination whose hand-over could not open its previous conversation.
+    SwitchDestination,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("the original {provider} conversation has an active goal")]
+struct ActiveGoal {
+    provider: &'static str,
+}
+
+/// Refuse a resume that could continue a goal before the conversation is ready.
+/// A direct caller can act on the lead. A notice needs the actual target instead.
+pub fn active_goal_refusal(provider: &ProviderDescriptor) -> DriverError {
+    goal_failure_refusal(
+        &provider.provider_id(),
+        "Use /goal pause before reopening. Use /goal resume once it opens.",
+        RefusalCode::ProviderUnavailable,
+        ActiveGoal {
+            provider: provider.name,
+        },
+    )
+    .into()
+}
+
+impl DriverError {
+    /// A next step the driver names for the person, separate from provider details.
+    pub(crate) fn fallback_action(&self) -> Option<&str> {
+        let refusal = match self {
+            Self::Refused(refusal) => refusal.as_ref(),
+            Self::Unanswered(error) => &error.refusal,
+            _ => return None,
+        };
+        refusal.detail.as_ref()?.get("fallbackAction")?.as_str()
+    }
+
+    /// Only a confirmed refusal can leave the live conversation untouched.
+    /// An unanswered request can already have changed it.
+    pub fn recovery_action(&self) -> Option<&str> {
+        match self {
+            Self::Refused(_) => self.fallback_action(),
+            _ => None,
+        }
+    }
+
+    /// Automatic recovery has no caller to display the local action to.
+    pub fn recovery_notice(
+        &self,
+        session_id: SessionId,
+        target: RecoveryTarget<'_>,
+    ) -> Option<SessionNotice> {
+        let action = self.recovery_action()?;
+        let goal = self
+            .source()
+            .and_then(|cause| cause.downcast_ref::<ActiveGoal>());
+        let text = match (target, goal) {
+            (RecoveryTarget::SwitchDestination, Some(goal)) => read_provider_words(&format!(
+                "Pause the goal in the original {} conversation with /goal pause before switching back.",
+                goal.provider
+            )),
+            (RecoveryTarget::Independent(name), Some(_)) => read_provider_words(&format!(
+                "Use /goal pause in the conversation with {}. Use /goal resume there once it opens.",
+                name.as_str()
+            )),
+            (RecoveryTarget::Independent(name), None) => {
+                read_provider_words(&format!("{} · {action}", name.as_str()))
+            }
+            _ => read_provider_words(action),
+        }?;
+        Some(SessionNotice::ProviderWarning {
+            session_id,
+            source: ProviderWarningSource::Refusal,
+            text: Some(text),
+            details: read_provider_failure_words(self).cloned(),
+        })
+    }
 }
 
 /// A goal command's local explanation belongs in `fallbackAction`. Only the provider's

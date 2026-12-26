@@ -10,8 +10,8 @@
 //! never begins is not taken: Codex's goal is put back with its objective, status and budget. A
 //! goal set on a session with no process opens it: the goal goes as a turn the daemon starts on
 //! the session, whose binding brings the conversation up, and the turn Codex starts for the goal
-//! is that run's. A turn Codex starts by itself as the conversation comes up, before that run
-//! claims the next one, as an active goal's does on a resume, takes the goal, and the daemon's
+//! is that run's. A turn Codex starts by itself before that run claims the next one takes the
+//! goal, and the daemon's
 //! run's start is refused as a turn in flight: it gives way to that turn's run where that run is
 //! current, and fails on words naming that turn otherwise.
 
@@ -26,6 +26,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::{DriverError, session_turn_in_flight_refusal};
+use sidekicks_provider::driver::error_causes::active_goal_refusal;
 use sidekicks_provider::driver::run_control::{
     DaemonTurnBinding, DaemonTurnBindingResolver, DaemonTurnProcess,
 };
@@ -50,11 +51,13 @@ use crate::run::start::record::CodexTurnAuthority;
 use crate::run::start::{CODEX_TURN_START_TIMEOUT, CodexRunStart};
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
 use crate::session::calls::{CodexSessionReading, call_codex_session, wait_for_codex_turns};
-use crate::session::errors::{CodexError, CodexUnansweredCause};
+use crate::session::errors::{CODEX_INVALID_REQUEST_CODE, CodexError, CodexUnansweredCause};
 use crate::session::fork::config_change::CodexConfigForks;
 use crate::session::inbound::{CodexSessionCall, CodexSessionInbound, CodexSessionInboundSender};
 use crate::session::slots::{CodexSessionSlots, no_live_session_refusal};
-use crate::transport::connection::{CodexAppServerConnection, read_codex_object, unreadable_reply};
+use crate::transport::connection::{
+    CodexAppServerConnection, CodexRequests, read_codex_object, unreadable_reply,
+};
 
 mod controls;
 mod files;
@@ -148,10 +151,16 @@ impl CodexSessionGoals {
             SessionGoalAction::Set {
                 text,
                 is_saved: false,
-            } if text.trim().eq_ignore_ascii_case("clear") => self.control(target, None).await,
+            } if text.trim().eq_ignore_ascii_case("clear") => {
+                self.control(target, None, None).await
+            }
             SessionGoalAction::Set { text, .. } => self.set(target, text).await,
-            SessionGoalAction::Clear => self.control(target, None).await,
-            SessionGoalAction::Control(control) => self.control(target, Some(control)).await,
+            SessionGoalAction::Clear => self.control(target, None, None).await,
+            // The driver checks a pause against the binding selected before the queue wait.
+            SessionGoalAction::PauseSelected { .. } => {
+                Err(no_live_session_refusal(target.session_id))
+            }
+            SessionGoalAction::Control(control) => self.control(target, Some(control), None).await,
         }
     }
 
@@ -765,13 +774,48 @@ fn new_goal_params(thread_id: String, goal_text: String) -> ThreadGoalSetParams 
     }
 }
 
+/// Goal state that permits a managed resume without a spontaneous turn.
+pub(crate) enum ResumeGoals {
+    /// The service can read goals and confirmed no active goal.
+    Inactive,
+    /// This service cannot read goals. Keep them disabled on this request as well.
+    Disabled,
+}
+
+/// Even a loaded idle thread can be reloaded from disk by `thread/resume`. Codex can
+/// continue its active goal before a settings update could select this session's relay.
+/// Check while holding the conversation and payer. Only the person may pause a goal.
+pub(crate) async fn check_goal_before_resume(
+    connection: &CodexAppServerConnection,
+    thread_id: &str,
+) -> Result<ResumeGoals, CodexError> {
+    match read_goal(connection, thread_id).await {
+        Ok(Some(goal)) if goal.status == ThreadGoalStatus::Active => {
+            Err(CodexError::Driver(active_goal_refusal(&DESCRIPTOR)))
+        }
+        Ok(_) => Ok(ResumeGoals::Inactive),
+        // The service checks its own switch. Keep this request disabled too:
+        // otherwise a project layer could enable a goal the service cannot read.
+        Err(CodexError::ProviderRequest {
+            code: CODEX_INVALID_REQUEST_CODE,
+            method,
+            message,
+            ..
+        }) if method == THREAD_GOAL_GET_METHOD && message == "goals feature is disabled" => {
+            Ok(ResumeGoals::Disabled)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 // The conversation's goal, or `None` when it has none. Fails as the request fails, and with
 // `CodexError::Transport` when the answer does not read as a goal.
-async fn read_goal(
-    connection: &CodexAppServerConnection,
+async fn read_goal<'a>(
+    connection: impl Into<CodexRequests<'a>>,
     thread_id: &str,
 ) -> Result<Option<HeldGoal>, CodexError> {
     let answer = connection
+        .into()
         .request(
             THREAD_GOAL_GET_METHOD,
             &ThreadGoalGetParams {

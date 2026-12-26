@@ -71,6 +71,7 @@ use crate::port::usage_sink::UsageSink;
 use crate::pricing::receiver::TelemetryTarget;
 use crate::pricing::store::HeldPriceList;
 use crate::runtime_binding::resume::ResumeFunctionLegs;
+use crate::runtime_binding::store::RuntimeBinding;
 
 /// A listener for changes to a session's observed effort, speed or options.
 pub trait BindingReportListener: Send + Sync {
@@ -175,16 +176,64 @@ pub trait ContinueGivenBackListener: Send + Sync {
     );
 }
 
-/// The run queue's run of a driver's own write that can open a session's lead turn, outside every
-/// undo's and compaction's hold on that lead.
+/// The original conversation a goal command must keep across the queue wait.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GoalConversation {
+    /// The lead has no saved thread yet.
+    Missing,
+    /// Only the currently running conversation may receive the command.
+    Live(Arc<RuntimeBinding>),
+    /// The saved conversation must stay at rest.
+    Stored(Arc<RuntimeBinding>),
+    /// Only this agent's own live or stored conversation may receive the command.
+    Independent(Arc<RuntimeBinding>),
+}
+
+/// Whether a command needs a running lead before taking the session lock.
+pub enum LeadWake {
+    /// Wake a previously opened conversation and keep it up for the command.
+    IfNeeded,
+    /// Never wake the lead or substitute another conversation.
+    Existing(GoalConversation),
+}
+
+/// Keeps the selected credentials reserved until the service finishes starting,
+/// even if the caller stops waiting. Only the queue and startup own the hold.
+#[derive(Clone)]
+pub struct StartAccount {
+    /// The only account whose credentials this start may read.
+    pub account: ProviderAccountId,
+    /// Held through the launch task, never kept by the running service.
+    pub lease: Arc<dyn Send + Sync>,
+}
+
+impl std::fmt::Debug for StartAccount {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_tuple("StartAccount")
+            .field(&self.account)
+            .finish()
+    }
+}
+
+impl PartialEq for StartAccount {
+    fn eq(&self, other: &Self) -> bool {
+        self.account == other.account && Arc::ptr_eq(&self.lease, &other.lease)
+    }
+}
+
+/// Runs once under the queue lock, with the selected account held for a possible start.
+pub type LeadWork<'a> = Box<dyn FnOnce(Option<StartAccount>) -> BoxFuture<'a, ()> + Send + 'a>;
+
+/// Runs a driver's own write outside every undo's and compaction's hold on the lead.
 pub trait LeadFreeRunner: Send + Sync {
     /// Runs `work` on `session_id` under the queue's lock of the session once no undo or compaction
-    /// holds its lead, its process woken first where it sleeps. Fails, `work` not run, as the wake
-    /// fails or once the queue has stopped.
+    /// holds its lead. Fails without running `work` if a requested wake fails or the queue stops.
     fn run_with_lead_free<'a>(
         &'a self,
         session_id: SessionId,
-        work: BoxFuture<'a, ()>,
+        wake: LeadWake,
+        work: LeadWork<'a>,
     ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>>;
 }
 

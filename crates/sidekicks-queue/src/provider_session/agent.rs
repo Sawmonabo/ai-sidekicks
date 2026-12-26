@@ -12,14 +12,14 @@ use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::driver::agent_run::{OpenAgentRunParams, initial_goal_warning};
-use sidekicks_provider::driver::contract::ProviderDriver;
-use sidekicks_provider::driver::contract::params_and_results::{
-    ObservedBinding, SpawnedVersionBindingCarriers,
+use sidekicks_provider::driver::agent_run::{
+    OpenAgentRunParams, initial_goal_warning, stored_agent_handle,
 };
+use sidekicks_provider::driver::contract::ProviderDriver;
+use sidekicks_provider::driver::contract::params_and_results::ObservedBinding;
+use sidekicks_provider::driver::error_causes::RecoveryTarget;
 use sidekicks_provider::driver::session_control::{
-    CreateSessionParams, ProviderSessionHandle, SessionGoalAction, SessionGoalParams,
-    SessionGoalTarget,
+    CreateSessionParams, SessionGoalAction, SessionGoalParams, SessionGoalTarget,
 };
 use sidekicks_provider::runtime_binding::store::{
     CreateRuntimeBindingInput, mint_runtime_binding_id,
@@ -161,10 +161,10 @@ impl ProviderSessions {
         let session_id = session.session_id;
         let account = session.provider_account_id.clone();
         let provider = opening.provider.clone();
-        let _account = self
+        let account_hold = self
             .hold_start_account_free(session_id, provider.clone(), account.clone())
             .await?;
-        let _transition = self.hold_start(session_id).await?;
+        let transition = self.hold_start(session_id).await?;
         let contract_version = self
             .deps
             .providers
@@ -180,19 +180,7 @@ impl ProviderSessions {
             provider.clone(),
         )
         .await?
-        .and_then(|leg| {
-            let resume_handle = leg.resume_handle?;
-            Some(ProviderSessionHandle {
-                resolved_model: None,
-                provider_session_id: resume_handle.clone(),
-                resume_handle,
-                spawned_version: SpawnedVersionBindingCarriers {
-                    cli_version: leg.cli_version,
-                    resolved_executable_path: PathBuf::from(leg.resolved_executable_path),
-                },
-                runtime_metadata: leg.runtime_metadata,
-            })
-        });
+        .and_then(stored_agent_handle);
         // The level may have changed while the account was busy. The transition
         // hold now keeps this opening stable while its process is selected.
         let posture = self
@@ -218,6 +206,7 @@ impl ProviderSessions {
         let spawn_config = spawn_config_of(&session);
         let params = OpenAgentRunParams {
             run_id,
+            name: agent.name.clone(),
             binding_id: binding_id.clone(),
             session,
             working_folder,
@@ -237,6 +226,10 @@ impl ProviderSessions {
             Ok(handle) => handle,
             Err(error) => {
                 cursors.forget_binding(&binding_id);
+                drop(transition);
+                drop(account_hold);
+                self.post_open_action(session_id, &error, RecoveryTarget::Independent(&agent.name))
+                    .await;
                 return Err(error.into());
             }
         };

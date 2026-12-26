@@ -20,6 +20,7 @@ use sidekicks_std::mutex_lock::lock;
 
 use crate::callback_tools::tasks;
 use crate::driver::contract::error::{DriverError, read_provider_words};
+use crate::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
 use crate::driver::error_causes::{read_provider_failure_words, session_process_unavailable};
 use crate::driver::session_control::{
     CreateSessionParams, DriverGoalResult, DriverResumeResult, ProviderSessionHandle,
@@ -29,6 +30,7 @@ use crate::driver::{SessionSpawnContext, SessionSpawnContextResolver};
 use crate::installation::same_place;
 use crate::port::inbound_dispatch::InboundDispatch;
 use crate::run::delivery::InboundDelivery;
+use crate::runtime_binding::store::RuntimeBinding;
 use crate::wsl::GuestHome;
 
 pub mod memory;
@@ -128,6 +130,8 @@ impl std::fmt::Debug for AgentWorkspace {
 pub struct OpenAgentRunParams {
     /// The agent, owning session, admitted account, permission level and launch settings.
     pub session: CreateSessionParams,
+    /// The agent's name in this session, including on a later automatic resume.
+    pub name: ToolName,
     /// The run to route to this conversation.
     pub run_id: RunId,
     /// The binding the run starts under.
@@ -149,6 +153,8 @@ pub struct OpenAgentRunParams {
 pub struct AgentRunSettings {
     /// The agent holding the conversation.
     pub agent_id: AgentId,
+    /// The name shown with notices for this independent conversation.
+    pub name: ToolName,
     // Recovery can run without an opening request. Keep the driver's resolver reachable
     // without retaining the daemon or a snapshot of its account and memory settings.
     resolver: Weak<dyn SessionSpawnContextResolver>,
@@ -285,6 +291,22 @@ pub enum AgentConversationStart {
     Resume(Box<(ResumeSessionParams, ProviderSessionHandle)>),
 }
 
+/// The independent agent's handle as recorded, including a fork or account move
+/// since its previous run opened. A leg without a resume handle cannot be reopened.
+pub fn stored_agent_handle(leg: RuntimeBinding) -> Option<ProviderSessionHandle> {
+    let resume_handle = leg.resume_handle?;
+    Some(ProviderSessionHandle {
+        resolved_model: None,
+        provider_session_id: resume_handle.clone(),
+        resume_handle,
+        spawned_version: SpawnedVersionBindingCarriers {
+            cli_version: leg.cli_version,
+            resolved_executable_path: PathBuf::from(leg.resolved_executable_path),
+        },
+        runtime_metadata: leg.runtime_metadata,
+    })
+}
+
 /// Converts the provider's resumed handle, failing without substitution when it did not resume.
 pub fn resumed_agent_handle(
     mut handle: ProviderSessionHandle,
@@ -345,11 +367,8 @@ pub fn initial_goal_warning(
                 _ => None,
             };
             let explanation = refusal.and_then(|refusal| {
-                refusal
-                    .detail
-                    .as_ref()
-                    .and_then(|fields| fields.get("fallbackAction"))
-                    .and_then(|action| action.as_str())
+                error
+                    .fallback_action()
                     .map(str::to_owned)
                     .or_else(|| details.is_none().then(|| refusal.message.clone()))
             });
@@ -479,6 +498,7 @@ impl<Parts> AgentRuns<Parts> {
     {
         let OpenAgentRunParams {
             session,
+            name,
             run_id,
             binding_id,
             goal,
@@ -511,6 +531,7 @@ impl<Parts> AgentRuns<Parts> {
             } else {
                 let settings = Arc::new(AgentRunSettings {
                     agent_id,
+                    name,
                     resolver: Arc::downgrade(resolver),
                     working_folder,
                     workspace,

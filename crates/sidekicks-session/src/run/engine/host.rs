@@ -6,6 +6,7 @@
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
@@ -26,7 +27,7 @@ use crate::run::daemon_turn::DaemonTurnQueueError;
 use crate::run::engine::RunEngine;
 use crate::run::engine::errors::RunEngineError;
 use crate::run::refusals::RunRefusal;
-use crate::run::stored_leg::read_lead_leg;
+use crate::run::stored_leg::{read_agent_leg, read_lead_leg};
 
 impl RunHost for RunEngine {
     fn start_turn(
@@ -120,15 +121,16 @@ impl RunHost for RunEngine {
         &self,
         session_id: SessionId,
         provider: ProviderId,
+        independent_agent: Option<AgentId>,
     ) -> BoxFuture<'_, Result<Option<RuntimeBinding>, RunHostError>> {
         async move {
-            Ok(read_lead_leg(
-                &self.pool,
-                self.read_damaged_from_sequence.as_ref(),
-                session_id,
-                Some(provider),
-            )
-            .await?)
+            let damaged = self.read_damaged_from_sequence.as_ref();
+            Ok(match independent_agent {
+                Some(agent) => {
+                    read_agent_leg(&self.pool, damaged, session_id, agent, provider).await?
+                }
+                None => read_lead_leg(&self.pool, damaged, session_id, Some(provider)).await?,
+            })
         }
         .boxed()
     }
