@@ -61,7 +61,11 @@ impl RunEngine {
         // that read waits for this end and settles its own row.
         let ending = self.track_ending(run_id);
         let written = self.write_run_end(change, companions, hold).await;
-        drop(ending);
+        // A provider can already be continuing an interrupted run. Its admission
+        // must follow release of both the checkout and the previous grant. A
+        // damaged-history rebuild defers hooks under its append hold and has
+        // no running provider to continue the turn.
+        let releasing = (to_state == RunState::Interrupted && hold.is_none()).then_some(ending);
         let (run, released_choices) = written?;
         self.forget_ended_run(&run_id);
         self.wake_running_waiters(&run_id);
@@ -88,6 +92,7 @@ impl RunEngine {
                 .await
                 .map_err(RunEngineError::from),
         };
+        drop(releasing);
         settled(
             vec![released, hooks],
             "ending a run and letting go what it held",
@@ -123,7 +128,8 @@ impl RunEngine {
         )
     }
 
-    /// Waits until every terminal write of `run_id` in flight now has landed or been refused.
+    /// Waits until every terminal write in flight has settled, including the
+    /// immediate releases of an interruption that can be continued.
     pub(super) async fn wait_for_ending_writes(&self, run_id: &RunId) {
         let mut next = lock(&self.live).ending.get(run_id).cloned();
         while let Some(write) = next.take() {

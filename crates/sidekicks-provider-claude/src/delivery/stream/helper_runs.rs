@@ -22,7 +22,7 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::run_control::HelperStopReason;
 use sidekicks_provider::run::delivery::{
     ChildRunSubagent, DeliveryBinding, DeliveryOperation, InboundDelivery, InboundOutcome,
-    LateAppendableRow,
+    LateAppendableRow, RunSetupRefusal,
 };
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_provider::thread_frame_router::{
@@ -30,7 +30,7 @@ use sidekicks_provider::thread_frame_router::{
 };
 use sidekicks_std::mutex_lock::lock;
 
-use super::resumes::{ClaudeHelperResume, ClaudeParkedStart};
+use super::resumes::{ClaudeHelperResume, ClaudeHelperStart, ClaudeParkedStart};
 use super::{
     ClaudeDeliveryStream, ClaudeSessionStream, UNHELD_FRAME_REASON, bound, record_unmapped,
 };
@@ -142,9 +142,8 @@ impl ClaudeDeliveryStream {
     }
 
     // Delivers a helper's start beneath the run its resume names, else its launcher's bound run,
-    // else `turn_lead`: an own run that ended interrupted beneath that run continues, else a new
-    // child run is asked for; either is bound to the helper, which loses a stop that is not final,
-    // recorded as its newest own run and named by the start's row on that run. Answers the child
+    // else `turn_lead`. Continue an interrupted run beneath that carrier or ask for a new
+    // child run when none can continue. A refusal stops this invocation. Answers the child
     // run given and the run it went beneath.
     pub(super) async fn start_helper(
         &self,
@@ -169,64 +168,78 @@ impl ClaudeDeliveryStream {
         let parent_tool_call_id = emission.parent_tool_call_id.as_deref();
         let interrupted_run =
             resume.and_then(|resume| resume.interrupted_run_beneath(carrier.run_id));
-        let continued = match interrupted_run {
+        let start = match interrupted_run {
             Some(run_id) => self.continue_helper_run(session, &carrier, run_id).await,
-            None => None,
+            None => ClaudeHelperStart::New,
         };
         let mut model = resume.and_then(|resume| resume.model.clone());
-        let (run_id, refusal) = if let Some(run_id) = continued {
-            (Some(run_id), None)
-        } else {
-            let helper_call =
-                parent_tool_call_id.and_then(|call_id| session.lock().helper_calls.remove(call_id));
-            let (ask, model_id, effort) = helper_call.map_or((None, None, None), |call| {
-                (call.ask, call.model_id, call.effort)
-            });
-            if model_id.is_some() {
-                model.clone_from(&model_id);
-            }
-            let child = InboundDelivery::ChildRun {
-                binding: DeliveryBinding {
-                    binding_id: carrier.binding_id.clone(),
-                    operation: parent_tool_call_id.map(|correlation_key| DeliveryOperation {
-                        correlation_key,
-                        is_opening: false,
-                    }),
-                },
-                parent_run_id: carrier.run_id,
-                subagent: ChildRunSubagent {
-                    subagent_id: subagent_id.clone(),
-                    // Kept as Claude Code gave it, even for a launcher no route knows.
-                    parent_subagent_id: parent_task_id
-                        .and_then(|parent| SubagentId::new(parent.to_owned()).ok()),
-                    name: None,
-                    // A role the contract cannot hold reads as absent.
-                    role: signal
-                        .and_then(|signal| signal.subagent_type.as_deref())
-                        .and_then(|role| FreeFormText::new(role.to_owned()).ok()),
-                    provider_path: None,
-                    ask,
-                    model_id,
-                    effort,
-                    start_call_id: start_call_of(emission),
-                },
-            };
-            match self.send(session, child, Some("system/task_started")).await {
-                Some(InboundOutcome::ChildRunStarted { run_id }) => (Some(run_id), None),
-                Some(InboundOutcome::ChildRunRefused { run_id, reason }) => {
-                    (Some(run_id), Some(reason))
+        // A dispatch failure leaves this invocation running in Claude Code without a
+        // bound child. Deny tools until a later start is admitted.
+        let unconfirmed = || {
+            (
+                None,
+                Some(RunSetupRefusal {
+                    cause: "the daemon could not confirm this helper's run".to_owned(),
+                    is_posture_rejection: false,
+                }),
+            )
+        };
+        let (run_id, refusal) = match start {
+            ClaudeHelperStart::BeforeCut => return None,
+            ClaudeHelperStart::Running(run_id) => (Some(run_id), None),
+            ClaudeHelperStart::Refused => unconfirmed(),
+            ClaudeHelperStart::New => {
+                let helper_call = parent_tool_call_id
+                    .and_then(|call_id| session.lock().helper_calls.remove(call_id));
+                let (ask, model_id, effort) = helper_call.map_or((None, None, None), |call| {
+                    (call.ask, call.model_id, call.effort)
+                });
+                if model_id.is_some() {
+                    model.clone_from(&model_id);
                 }
-                Some(
-                    InboundOutcome::TurnOpened
-                    | InboundOutcome::Transitioned { .. }
-                    | InboundOutcome::Published
-                    | InboundOutcome::AskAdmitted
-                    | InboundOutcome::Appended { .. }
-                    | InboundOutcome::AppendedStamped { .. }
-                    | InboundOutcome::Absorbed { .. }
-                    | InboundOutcome::NotSentByPerson,
-                )
-                | None => (None, None),
+                let child = InboundDelivery::ChildRun {
+                    binding: DeliveryBinding {
+                        binding_id: carrier.binding_id.clone(),
+                        operation: parent_tool_call_id.map(|correlation_key| DeliveryOperation {
+                            correlation_key,
+                            is_opening: false,
+                        }),
+                    },
+                    parent_run_id: carrier.run_id,
+                    subagent: ChildRunSubagent {
+                        subagent_id: subagent_id.clone(),
+                        // Kept as Claude Code gave it, even for a launcher no route knows.
+                        parent_subagent_id: parent_task_id
+                            .and_then(|parent| SubagentId::new(parent.to_owned()).ok()),
+                        name: None,
+                        // A role the contract cannot hold reads as absent.
+                        role: signal
+                            .and_then(|signal| signal.subagent_type.as_deref())
+                            .and_then(|role| FreeFormText::new(role.to_owned()).ok()),
+                        provider_path: None,
+                        ask,
+                        model_id,
+                        effort,
+                        start_call_id: start_call_of(emission),
+                    },
+                };
+                match self.send(session, child, Some("system/task_started")).await {
+                    Some(InboundOutcome::ChildRunStarted { run_id }) => (Some(run_id), None),
+                    Some(InboundOutcome::ChildRunRefused { run_id, reason }) => {
+                        (Some(run_id), Some(reason))
+                    }
+                    Some(
+                        InboundOutcome::TurnOpened
+                        | InboundOutcome::Transitioned { .. }
+                        | InboundOutcome::Published
+                        | InboundOutcome::AskAdmitted
+                        | InboundOutcome::Appended { .. }
+                        | InboundOutcome::AppendedStamped { .. }
+                        | InboundOutcome::Absorbed { .. }
+                        | InboundOutcome::NotSentByPerson,
+                    ) => (None, None),
+                    None => unconfirmed(),
+                }
             }
         };
         if let Some(run_id) = run_id {

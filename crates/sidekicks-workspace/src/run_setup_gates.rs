@@ -36,14 +36,27 @@ pub struct RunSetupContext {
     pub execution_posture: ExecutionPosture,
 }
 
-/// The live run whose execution root a child inherits.
+/// Which run supplies a child's permission and writable roots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildPostureSource {
+    /// A provider's native helper runs under its parent's current grant.
+    Parent,
+    /// An independent agent has its own admission, even in a shared checkout.
+    Agent,
+    /// A held run rechecks its own grant and uses its own checkout.
+    Retained,
+}
+
+/// The run a child came from, and the authority for this admission.
 #[derive(Clone, Copy, Debug)]
 pub struct ParentRun {
-    /// The workflow whose level and checkout are pinned, absent for a provider helper.
+    /// The child's authority is distinct from where it works.
+    pub posture_source: ChildPostureSource,
+    /// The workflow whose level and checkout are pinned, including for nested helpers.
     pub workflow_run_id: Option<sidekicks_contracts::workflow::run::id::WorkflowRunId>,
     /// The parent run.
     pub run_id: RunId,
-    /// The workspace the parent is bound in; absent where it was bound in none.
+    /// The inherited workspace, or the retained run's own, absent for an unbound run.
     pub workspace_id: Option<WorkspaceId>,
 }
 

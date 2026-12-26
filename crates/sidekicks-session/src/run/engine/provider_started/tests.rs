@@ -118,7 +118,11 @@ async fn a_subagent_whose_sandboxed_root_is_gone_is_refused_and_ended() {
         .expect("a new engine holds no posture source yet");
     let parent = start_ask_parent(&database, &engine, &session_postures, &git_folder).await;
 
-    session_postures.move_to(posture_at(PermissionLevel::Sandboxed, &git_folder));
+    let moved = posture_at(PermissionLevel::Sandboxed, &git_folder);
+    session_postures.move_to(moved.clone());
+    engine
+        .execution_postures
+        .move_session(&test_session_id(), moved);
     std::fs::remove_dir(&git_folder).expect("the git folder is removed");
     let started = engine
         .start_provider_subagent_run(parent, helper("helper-1", None, "call-1"))

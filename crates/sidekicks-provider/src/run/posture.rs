@@ -1,10 +1,8 @@
 //! A run's execution posture from its request to its `agent.run.running` stamp, the posture each
 //! level runs at, and the one curated credential deny list every provider process is handed. The
 //! posture is checked and its writable roots resolved before the provider starts the run; a posture
-//! that fails a check refuses the run and is never rewritten into one that passes. A session whose
-//! level moves carries its live runs, and every run of it whose gate passes after the move, to the
-//! moved posture, and a run of a session whose level was stored since the daemon started gates at
-//! the stored level.
+//! that fails a check refuses the run. Level moves apply to runs following the session. Workflow
+//! steps keep their own grants. Native helpers inherit the live authority of the requesting run.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -15,19 +13,25 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use futures::future::{BoxFuture, try_join_all};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::driver::capabilities::{CredentialPolicyRef, ExecutionPosture};
+use sidekicks_contracts::repo::mount::WorkspaceId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::list::BoundedVec;
+use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_std::file::real_location::resolve_real_path;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_workspace::run_setup_gates::{
-    RunSetupContext, RunSetupGate, RunSetupGateError, RunTerminalContext,
+    ChildPostureSource, ParentRun, RunSetupContext, RunSetupGateError,
 };
+#[cfg(test)]
+use sidekicks_workspace::run_setup_gates::{RunSetupGate, RunTerminalContext};
 use tokio::sync::{SetOnce, SetOnceError};
 use tokio_util::sync::CancellationToken;
 
 use crate::callback_tools::host::CallbackToolApprovalBasis;
+
+mod admission;
 
 /// The reference every run's posture carries; it names the daemon's one curated credential list.
 pub const CURATED_CREDENTIAL_POLICY_REF: &str = "curated-credentials";
@@ -266,7 +270,10 @@ impl ResolvedPostures {
     // level. Independent workflow steps keep their own posture.
     fn apply_level(&mut self, session_id: &SessionId, resolved: &ExecutionPosture) {
         for live in self.by_run.values_mut() {
-            if live.follows_session == Some(*session_id) && live.posture != *resolved {
+            if live.session_id == *session_id
+                && live.workflow_run_id.is_none()
+                && live.posture != *resolved
+            {
                 live.revoke_shell_access();
                 live.posture.clone_from(resolved);
             }
@@ -277,7 +284,8 @@ impl ResolvedPostures {
 
 struct LiveRunPosture {
     shell_access: Option<CancellationToken>,
-    follows_session: Option<SessionId>,
+    session_id: SessionId,
+    workflow_run_id: Option<WorkflowRunId>,
     posture: ExecutionPosture,
 }
 
@@ -348,7 +356,13 @@ pub enum CredentialPolicyResolveError {
 
 /// Why a run's gate could not settle the run's posture, a posture's own rejection aside.
 #[derive(Debug, thiserror::Error)]
-enum PostureGateError {
+pub enum PostureGateError {
+    /// Only the helper's own parent can grant access to its provider and workspace.
+    #[error("the parent run's permissions are no longer available")]
+    ParentUnavailable,
+    /// The retained run can use only its checked writable roots.
+    #[error("the run's original writable folders could not be confirmed")]
+    ChangedRoots,
     /// The sessions' stored levels cannot be read: no source of them was handed to the service, or
     /// the one handed is gone, as while the daemon stops.
     #[error("the sessions' stored levels cannot be read")]
@@ -533,10 +547,40 @@ impl ExecutionPostureService {
             .map(|live| live.posture.clone())
     }
 
-    /// Moves `session_id`, whose moved level is stored already, to `resolved`, a posture
-    /// [`resolve_posture`] already resolved: every live run of the session runs at it from now, and
-    /// every run of the session whose gate passes before its process is gone runs at it as that
-    /// gate resolves it again, whatever posture the run was requested at.
+    /// Builds the setup request for a native helper. Refuses a missing or foreign parent.
+    /// The posture gate checks this same authority again after resolving the roots.
+    pub fn helper_context(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        parent_run_id: RunId,
+        workspace_id: Option<WorkspaceId>,
+    ) -> Result<RunSetupContext, RunSetupGateError> {
+        let postures = self.postures();
+        let parent = postures
+            .by_run
+            .get(&parent_run_id)
+            .filter(|parent| parent.session_id == session_id)
+            .ok_or_else(|| {
+                RunSetupGateError::Failed(Box::new(PostureGateError::ParentUnavailable))
+            })?;
+        Ok(RunSetupContext {
+            run_id,
+            session_id,
+            opening_words: None,
+            workspace_id: None,
+            parent_run: Some(ParentRun {
+                posture_source: ChildPostureSource::Parent,
+                workflow_run_id: parent.workflow_run_id,
+                run_id: parent_run_id,
+                workspace_id,
+            }),
+            execution_posture: parent.posture.clone(),
+        })
+    }
+
+    /// Applies a resolved level to live and future runs following the session, preserving
+    /// independent workflow grants.
     pub fn move_session(&self, session_id: &SessionId, resolved: ExecutionPosture) {
         let mut postures = self.postures();
         postures.apply_level(session_id, &resolved);
@@ -585,90 +629,6 @@ impl ExecutionPostureService {
 
     fn postures(&self) -> MutexGuard<'_, ResolvedPostures> {
         lock(&self.postures)
-    }
-}
-
-impl RunSetupGate for ExecutionPostureService {
-    /// Resolves the session's moved posture where the session's level moved, else, for a session
-    /// whose level was stored since the daemon started, the posture its stored level runs at, else
-    /// the one the run was requested with, and keeps it for `resolved_posture_for`; a rejection
-    /// fails the gate, which ends the run `failed` before its provider starts it, and so do a
-    /// failed read of the stored level and a level that moves during each of the gate's
-    /// `GATE_ROUNDS` reads.
-    fn assert_run_ready<'a>(
-        &'a self,
-        context: &'a RunSetupContext,
-    ) -> BoxFuture<'a, Result<(), RunSetupGateError>> {
-        Box::pin(async move {
-            if context
-                .parent_run
-                .is_some_and(|parent| parent.workflow_run_id.is_some())
-            {
-                let posture = resolve_posture(&context.execution_posture)
-                    .await
-                    .map_err(|rejection| RunSetupGateError::Failed(Box::new(rejection)))?;
-                self.postures().by_run.insert(
-                    context.run_id,
-                    LiveRunPosture {
-                        shell_access: None,
-                        follows_session: None,
-                        posture,
-                    },
-                );
-                return Ok(());
-            }
-            for _ in 0..GATE_ROUNDS {
-                let (moved, stores) = {
-                    let postures = self.postures();
-                    (
-                        postures.moved_by_session.get(&context.session_id).cloned(),
-                        postures.stores_by_session.get(&context.session_id).copied(),
-                    )
-                };
-                // A session whose level was not stored since the daemon started runs at the level
-                // its run's admission read, so that level is not read again.
-                let stored = match (&moved, stores) {
-                    (Some(_), _) | (None, None) => None,
-                    (None, Some(_)) => self.stored_posture(context).await?,
-                };
-                let target = moved
-                    .as_ref()
-                    .or(stored.as_ref())
-                    .unwrap_or(&context.execution_posture);
-                let resolved = resolve_posture(target)
-                    .await
-                    .map_err(|rejection| RunSetupGateError::Failed(Box::new(rejection)))?;
-                // Read again under the insert's lock: a move, a forget or a stored level that
-                // landed while the roots resolved is resolved in its turn.
-                let mut postures = self.postures();
-                if postures.moved_by_session.get(&context.session_id) != moved.as_ref()
-                    || postures.stores_by_session.get(&context.session_id).copied() != stores
-                {
-                    continue;
-                }
-                postures.by_run.insert(
-                    context.run_id,
-                    LiveRunPosture {
-                        shell_access: None,
-                        follows_session: Some(context.session_id),
-                        posture: resolved,
-                    },
-                );
-                return Ok(());
-            }
-            Err(RunSetupGateError::Failed(Box::new(
-                PostureGateError::Unsettled,
-            )))
-        })
-    }
-
-    /// Forgets the run's resolved posture once the run has ended.
-    fn on_run_terminal<'a>(
-        &'a self,
-        context: &'a RunTerminalContext,
-    ) -> BoxFuture<'a, Result<(), RunSetupGateError>> {
-        self.postures().by_run.remove(&context.run_id);
-        Box::pin(std::future::ready(Ok(())))
     }
 }
 

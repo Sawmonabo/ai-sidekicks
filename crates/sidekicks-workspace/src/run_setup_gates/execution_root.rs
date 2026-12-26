@@ -70,7 +70,9 @@ use self::context::{
 use self::run_workspace::{
     RunBindingReadError, RunWorkspace, read_run_workspace, read_tree_branch,
 };
-use super::{RunSetupContext, RunSetupGate, RunSetupGateError, RunTerminalContext};
+use super::{
+    ChildPostureSource, RunSetupContext, RunSetupGate, RunSetupGateError, RunTerminalContext,
+};
 use crate::errors::{
     WorkspaceRefusal, WorkspaceServiceInvariantError, WorkspaceServiceInvariantKind,
 };
@@ -132,13 +134,13 @@ static SELECT_RUN_ROOT_IDS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// A helper's parent run's live context in the workspace, whose root the helper binds at.
+// New helpers need a live parent. A held helper can reclaim only its own released checkout.
 const SELECT_PARENT_CONTEXT_SQL: &str = "SELECT execution_mode, execution_root, checkout_root,
         git_common_dir, worktree_id, branch_context_id, bound_worktree_id,
         checkout_identity
    FROM run_execution_contexts
   WHERE run_id = @parent_run_id AND session_id = @session_id AND workspace_id = @workspace_id
-    AND released_at IS NULL";
+    AND (released_at IS NOT NULL) = @retained";
 
 /// The session's working-folder moves the gate drives at a run's boundaries, which the session
 /// crate implements. Each fails with the implementation's own failure.
@@ -217,8 +219,8 @@ enum RunWorkspaceAbsence {
     /// The session's workspace went while its run was set up.
     #[error("session {0} lost its workspace while its run was set up")]
     Lost(SessionId),
-    /// A helper's parent run no longer holds a root in its workspace.
-    #[error("parent run {0} holds no live root in workspace {1}")]
+    /// The checkout is no longer available for this admission.
+    #[error("run {0} has no matching checkout in workspace {1}")]
     ParentReleased(RunId, WorkspaceId),
     /// The session works in a chat's own folder, whose runs take no context.
     #[error("session {0} works in a chat's own folder, which takes no run context")]
@@ -541,16 +543,21 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
         Ok(binding)
     }
 
-    // Binds a helper at its parent's root: no sweep, no held move and no preparation, since the
-    // helper starts mid-run in its parent's folder.
-    async fn bind_beside_parent(
+    // A provider helper already runs in the checkout. Never prepare a new one or follow
+    // a folder move here, even if its original parent has since finished.
+    async fn bind_helper(
         &self,
         run: &RunToBind<'_>,
-        parent_run_id: RunId,
+        source_run_id: RunId,
         workspace: &RunWorkspace,
     ) -> Result<RunContextBinding, RunSetupGateError> {
         let parent = self
-            .read_parent_context(run.session_id, parent_run_id, workspace.id)
+            .read_parent_context(
+                run.session_id,
+                source_run_id,
+                workspace.id,
+                run.agent_run_id == Some(source_run_id),
+            )
             .await?;
         run_context_binding(&self.git, &self.workspaces, run, workspace, parent).await
     }
@@ -574,12 +581,13 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
         }
     }
 
-    // The live context the helper's parent run `parent_run_id` holds in `workspace_id`.
+    // Read the inherited or retained identity. The context write checks it again.
     async fn read_parent_context(
         &self,
         session_id: SessionId,
         parent_run_id: RunId,
         workspace_id: WorkspaceId,
+        retained: bool,
     ) -> Result<RootFacts, RunSetupGateError> {
         self.reads
             .read(ReadLength::Short, move |connection| {
@@ -589,6 +597,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
                         .query_row(
                             named_params! {
                                 "@parent_run_id": parent_run_id.text().as_str(),
+                                "@retained": retained,
                                 "@session_id": session_id.text().as_str(),
                                 "@workspace_id": workspace_id.text().as_str(),
                             },
@@ -773,10 +782,16 @@ impl<W: Watcher + Send + Sync + 'static> RunSetupGate for ExecutionRootSetupGate
                 };
             };
             let bound = match context.parent_run {
-                Some(parent) => match self.bind_beside_parent(&run, parent.run_id, &before).await {
-                    Ok(binding) => self.write_context_row(&binding).await,
-                    Err(cause) => Err(cause),
-                },
+                Some(parent) => {
+                    let source = match parent.posture_source {
+                        ChildPostureSource::Retained => context.run_id,
+                        ChildPostureSource::Parent | ChildPostureSource::Agent => parent.run_id,
+                    };
+                    match self.bind_helper(&run, source, &before).await {
+                        Ok(binding) => self.write_context_row(&binding).await,
+                        Err(cause) => Err(cause),
+                    }
+                }
                 None => match self.bind_run(&run, &before).await {
                     // Written under the preparation hold the binding took.
                     Ok((Some(binding), _hold)) => self.write_context_row(&binding).await,

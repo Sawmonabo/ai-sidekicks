@@ -14,8 +14,9 @@ use std::sync::{Arc, Weak};
 
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::run::subagent::SubagentId;
-use sidekicks_provider::run::delivery::{InboundDelivery, InboundOutcome};
+use sidekicks_provider::run::delivery::{InboundDelivery, InboundOutcome, LateEventAbsorbReason};
 use sidekicks_provider::thread_frame_router::{SubagentLifecycleEmission, ThreadFrameRoute};
 
 use super::body::ClaudeFrameBody;
@@ -76,6 +77,14 @@ pub(super) struct ClaudeHelperResume {
     pub(super) is_awaiting_call: bool,
     /// The previous own run and the run it went beneath, where it ended interrupted.
     interrupted: Option<(RunId, RunId)>,
+}
+
+/// Which run may receive the helper invocation Claude Code already started.
+pub(super) enum ClaudeHelperStart {
+    Running(RunId),
+    New,
+    Refused,
+    BeforeCut,
 }
 
 /// A resumed helper's start parked until the call it names is read, or the helper's next frame or
@@ -334,15 +343,14 @@ impl ClaudeDeliveryStream {
         }
     }
 
-    // Continues the helper's interrupted own run `run_id` beneath `carrier`, on its binding;
-    // answers the run where the engine moved it, and `None` where it no longer reads interrupted
-    // or the delivery failed.
+    // A concurrent resume can have admitted this run already. Only a final end leaves
+    // the new invocation needing a fresh run. Dispatch records any failed admission.
     pub(super) async fn continue_helper_run(
         &self,
         session: &ClaudeSessionStream,
         carrier: &ClaudeBoundRun,
         run_id: RunId,
-    ) -> Option<RunId> {
+    ) -> ClaudeHelperStart {
         let delivery = InboundDelivery::RunContinued {
             binding: bound(&ClaudeBoundRun {
                 run_id,
@@ -353,7 +361,34 @@ impl ClaudeDeliveryStream {
         let outcome = self
             .send(session, delivery, Some("system/task_started"))
             .await;
-        matches!(outcome, Some(InboundOutcome::Transitioned { .. })).then_some(run_id)
+        match outcome {
+            Some(
+                InboundOutcome::Transitioned {
+                    state: RunState::Running,
+                }
+                | InboundOutcome::Absorbed {
+                    reason: LateEventAbsorbReason::RunResumed,
+                },
+            ) => ClaudeHelperStart::Running(run_id),
+            Some(InboundOutcome::Absorbed {
+                reason: LateEventAbsorbReason::RunEnded,
+            }) => ClaudeHelperStart::New,
+            Some(InboundOutcome::Absorbed {
+                reason: LateEventAbsorbReason::BeforeCut,
+            }) => ClaudeHelperStart::BeforeCut,
+            None
+            | Some(
+                InboundOutcome::Transitioned { .. }
+                | InboundOutcome::ChildRunStarted { .. }
+                | InboundOutcome::ChildRunRefused { .. }
+                | InboundOutcome::TurnOpened
+                | InboundOutcome::Published
+                | InboundOutcome::AskAdmitted
+                | InboundOutcome::Appended { .. }
+                | InboundOutcome::AppendedStamped { .. }
+                | InboundOutcome::NotSentByPerson,
+            ) => ClaudeHelperStart::Refused,
+        }
     }
 
     // Delivers a parked start beneath `call_run`, the run that read its call, where that run can

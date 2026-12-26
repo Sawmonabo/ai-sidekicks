@@ -24,7 +24,7 @@ use sidekicks_session::queue_store::{
 };
 use sidekicks_session::run::agent::RunAgentReader;
 use sidekicks_session::run::pause::RunPauseError;
-use sidekicks_session::run::read::RunStateReader;
+use sidekicks_session::run::read::{RunStateReader, read_run_through};
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
@@ -195,6 +195,7 @@ impl QueueRunLifecycle {
                     .await?
                     .as_deref()
                     == Some("tokenLimit");
+            let mut continuation_error = None;
             if run.reached_by == Some(ChildRunProvenance::BridgeRun) {
                 self.deps.admission.close_child(run_id).await?;
                 if token_stop {
@@ -213,13 +214,24 @@ impl QueueRunLifecycle {
                 && run.reached_by == Some(ChildRunProvenance::ProviderSubagent)
                 && self.deps.admission.has_held_helper(run_id).await?
             {
-                self.deps
+                let Err(error) = self
+                    .deps
                     .engine
                     .continue_run_with_kept_messages(run_id)
-                    .await?;
-                return Ok(());
+                    .await
+                else {
+                    return Ok(());
+                };
+                if !read_run_through::<QueueError>(&self.deps.pool, run_id)
+                    .await?
+                    .is_some_and(|current| current.state == RunState::Interrupted)
+                {
+                    return Err(error.into());
+                }
+                continuation_error = Some(error);
             }
-            if !waiting.is_empty()
+            if continuation_error.is_none()
+                && !waiting.is_empty()
                 && run.reached_by == Some(ChildRunProvenance::ProviderSubagent)
                 && (token_stop
                     || (run.state == RunState::Interrupted
@@ -234,18 +246,23 @@ impl QueueRunLifecycle {
             {
                 return Ok(());
             }
+            let outcome = match &continuation_error {
+                Some(error) => {
+                    failed_delivery(QueueItemDeliveryFailureCause::ContinueFailed, Some(error))
+                }
+                None => failed_delivery(QueueItemDeliveryFailureCause::RunStopped, None),
+            };
             for item in waiting {
                 delivery.forget(&[item.id]);
                 self.deps
                     .recorder
-                    .record_outcome(
-                        &item,
-                        failed_delivery(QueueItemDeliveryFailureCause::RunStopped, None),
-                        &WireInstant::now(),
-                    )
+                    .record_outcome(&item, outcome.clone(), &WireInstant::now())
                     .await?;
             }
-            return Ok(());
+            return match continuation_error {
+                Some(error) => Err(error.into()),
+                None => Ok(()),
+            };
         }
         {
             let mut state = self.lock();

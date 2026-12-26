@@ -48,6 +48,8 @@ use crate::run::engine::turns::guards::{open_turns_sql, turn_holds_no_end_sql};
 use crate::run::restart::read_is_run_stopping;
 use crate::run::transitions::RUN_TERMINAL_STATES_SQL;
 
+pub mod grants;
+
 // The run's newest started turn that holds no end.
 static SELECT_OPEN_TURN_SQL: LazyLock<String> =
     LazyLock::new(|| open_turns_sql("@run_id", "ORDER BY started.turn_number DESC\n  LIMIT 1"));

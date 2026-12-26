@@ -30,7 +30,9 @@ use crate::git::worktree::carry::{CarryTarget, carry_uncommitted_work};
 use crate::git::worktree::creation::rebuild::{PendingRebuild, RebuildClaim};
 use crate::git::worktree::tree_records::ownership::{RegistrationRead, read_registration};
 use crate::project::test_doubles::NoSessions;
-use crate::run_setup_gates::{ParentRun, RunSetupContext, RunSetupGate, RunSetupGateError};
+use crate::run_setup_gates::{
+    ChildPostureSource, ParentRun, RunSetupContext, RunSetupGate, RunSetupGateError,
+};
 use crate::test_rows::{PARENT_ROWS_AT, project_and_mount_rows};
 
 const OTHER_WORKSPACE_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4ea0";
@@ -308,6 +310,7 @@ async fn a_run_naming_an_older_workspace_is_placed_there_not_in_the_newest(
                 .bind_parent_run(older, &second, &sibling_folder, SIBLING_BOUND_AT)
                 .await;
             context.parent_run = Some(ParentRun {
+                posture_source: ChildPostureSource::Parent,
                 workflow_run_id: None,
                 run_id: parent,
                 workspace_id: Some(older),
@@ -354,6 +357,7 @@ async fn a_run_naming_a_workspace_the_session_does_not_hold_is_refused_not_found
     match naming {
         WorkspaceNaming::StartedIn => {
             context.parent_run = Some(ParentRun {
+                posture_source: ChildPostureSource::Parent,
                 workflow_run_id: None,
                 run_id: test_run_id(),
                 workspace_id: Some(absent),
@@ -392,6 +396,7 @@ async fn a_helper_binds_at_its_parents_root_leaving_the_held_move_for_the_parent
     let helper = test_run_id();
     let mut context = run_context(helper, None);
     context.parent_run = Some(ParentRun {
+        posture_source: ChildPostureSource::Parent,
         workflow_run_id: None,
         run_id: parent,
         workspace_id: Some(workspace_id),

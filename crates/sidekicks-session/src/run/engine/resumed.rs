@@ -3,6 +3,7 @@
 //! before the restart; and finalized after the resume from its state before the restart and what
 //! its provider holds of its turn.
 
+use std::error::Error;
 use std::sync::{Arc, LazyLock};
 
 use rusqlite::{Connection, OptionalExtension as _, named_params};
@@ -10,6 +11,7 @@ use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::events::TurnEndCause;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::session_control::ProviderTurnAnswer;
 use sidekicks_provider::run::state_entry::RunStateEntry;
@@ -18,6 +20,8 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::safe_int_column;
 use sidekicks_store::events::session::append_lock::SessionAppendHold;
 use sidekicks_store::events::session::insert::TOOL_CALL_ID_PAYLOAD_KEY;
+use sidekicks_store::events::session::read::session_read_bound;
+use sidekicks_workspace::run_setup_gates::RunSetupContext;
 
 use crate::console_state::read_session_max_steps_per_turn;
 use crate::run::engine::RunEngine;
@@ -25,6 +29,7 @@ use crate::run::engine::errors::RunEngineError;
 use crate::run::engine::settle::{SettleCaller, daemon_turn_outcome};
 use crate::run::engine::turns::StepCount;
 use crate::run::engine::turns::guards::turn_holds_no_end_sql;
+use crate::run::read::grants::read_run_grant;
 use crate::run::read::{LiveRun, RunStateReader};
 use crate::run::refusals::RunRefusal;
 use crate::run::restart::{
@@ -109,6 +114,39 @@ impl RunEngine {
         Ok(write)
     }
 
+    // Keep the run's own agent, account and checkout. A later correction of a
+    // parent link cannot transfer authority to an existing helper.
+    pub(super) async fn read_retained_context(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        state: RunState,
+    ) -> Result<RunSetupContext, RunEngineError> {
+        let bound = session_read_bound(&*self.read_damaged_from_sequence, &session_id, None);
+        self.pool
+            .read(ReadLength::Short, move |reader| {
+                read_run_grant(reader, session_id, run_id, state, bound)
+            })
+            .await
+    }
+
+    async fn rearm_grant(&self, run: &LiveRun) -> Result<(), RunEngineError> {
+        let run_id = run.run_id;
+        let context = self
+            .read_retained_context(run.run.session_id, run_id, run.run.state)
+            .await?;
+        self.execution_postures
+            .rearm_posture(&context)
+            .await
+            .map_err(|source| RunEngineError::Gate {
+                run_id,
+                source: Box::new(source),
+            })?;
+        Ok(())
+    }
+
+    /// Rechecks the last stamped grant before resuming the conversation. A refusal leaves
+    /// the run without authority but still recovers its existing turn and pending stops.
     /// Re-arms `run`, a live run a restart left, from its log before its conversation is resumed,
     /// as the engine held it before the restart: its newest open turn's step count rebuilt from
     /// the steps since the turn's start against the session's step bound, the limit its log still
@@ -129,6 +167,18 @@ impl RunEngine {
                 ))
             })
             .await?;
+        // Never mint authority from the session alone. A missing stamp or changed
+        // checkout leaves just this run unavailable to helpers and shell requests.
+        if !matches!(run.run.state, RunState::Queued | RunState::Starting)
+            && !run.run.state.is_terminal()
+            && let Err(error) = self.rearm_grant(run).await
+        {
+            tracing::warn!(
+                %run_id,
+                error = &error as &(dyn Error + 'static),
+                "the run's permissions could not be restored"
+            );
+        }
         let mut live = lock(&self.live);
         if let (Some(open_turn), Some(bound)) = (open_turn, step_bound) {
             live.step_counts.insert(

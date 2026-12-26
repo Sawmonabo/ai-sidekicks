@@ -1,9 +1,9 @@
 //! The runs a provider starts itself in a session's open process: a subagent the provider started
 //! beneath a live run, queued beneath its parent with its agent tree node written in the same
 //! append, and the turn it started on an interrupted run with messages it kept from that run's
-//! interrupted turn. Each passes every setup gate at the posture the session's process runs at now
-//! before `running` is written, stamped with the posture the gates resolved: a subagent in its
-//! parent's workspace, a continued run in the session's current one.
+//! interrupted turn. Native helpers inherit a live parent's authority. On continuation
+//! they recheck their own stamped grant and checkout. A continued lead turn runs in the
+//! session's current workspace.
 
 use std::sync::Weak;
 
@@ -19,12 +19,12 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::run_control::InterruptRunRequest;
 use sidekicks_provider::run::delivery::{ChildRunSubagent, RunSetupRefusal};
-use sidekicks_provider::run::posture::ExecutionPostureRejection;
+use sidekicks_provider::run::posture::{ExecutionPostureRejection, PostureGateError};
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::appender::SessionEventDraft;
-use sidekicks_workspace::run_setup_gates::{ParentRun, RunSetupContext, RunSetupGateError};
+use sidekicks_workspace::run_setup_gates::{RunSetupContext, RunSetupGateError};
 
 use crate::agent_tree::projection::{ProviderChildNodeWrite, provider_child_node_statement};
 use crate::agent_tree::store::{find_node, mint_child_handle};
@@ -39,20 +39,33 @@ use crate::run::read::{RunRead, RunStateReader, read_run_provider};
 use crate::run::refusals::RunRefusal;
 use crate::run::state_change::{RunStateChange, RunWriteCompanions};
 
+/// The disposition of a turn the provider already started with kept messages.
+#[derive(Debug)]
+pub enum KeptRunContinuation {
+    /// This call moved the run to running.
+    Continued,
+    /// The same run is already running under a live grant.
+    Running,
+    /// The run ended for good.
+    Ended,
+    /// Another continuation or resume holds the run, or it cannot take this turn.
+    Held,
+}
+
 impl RunEngine {
     /// Starts the run of the subagent `subagent` the provider started beneath `parent_run_id`,
     /// sharing its process and so its provider and account: `agent.run.queued` naming the parent,
     /// the parent's agent, which asked its provider for the subagent, the account the parent was
     /// admitted against and the subagent's node, which the same append writes or binds to this
-    /// run, then `starting`, every setup gate at the posture the session's open process runs at
-    /// now, and `running` stamped with the posture the gates resolved. A gate's refusal ends the
+    /// run, then `starting`, every setup gate at the parent's live posture, and `running`
+    /// stamped with the posture the gates resolved. A gate's refusal ends the
     /// run `failed` with no posture stamped and answers [`SubagentRunStart::Refused`]. Returns
-    /// `None` with nothing written when the parent has ended, and `None`, what its gates took let
-    /// go, when the subagent's run ended some other way while its gates ran; fails with
+    /// `None` when the subagent's own run ended some other way while its gates ran.
+    /// Fails with [`PostureGateError::ParentUnavailable`] when the parent ended before
+    /// admission and no child was queued. Also fails with
     /// [`RunRefusal::NotFound`] for a parent the daemon has no run for, with a driver error for a
-    /// parent with no binding on its chain, with the append's error when the node is refused, with
-    /// [`RunEngineError::NoSessionPosture`], the run ended `failed`, when no posture of the
-    /// session's open process can be read, and when a refused run's end is not written.
+    /// parent with no binding on its chain, with the append's error when the node is refused,
+    /// and when a refused run's end is not written.
     pub(crate) async fn start_provider_subagent_run(
         &self,
         parent_run_id: RunId,
@@ -166,7 +179,12 @@ impl RunEngine {
             })
             .await?;
         if appended.is_none() {
-            return Ok(None);
+            return Err(RunEngineError::Gate {
+                run_id: parent_run_id,
+                source: Box::new(RunSetupGateError::Failed(Box::new(
+                    PostureGateError::ParentUnavailable,
+                ))),
+            });
         }
         self.change(
             RunStateChange {
@@ -177,33 +195,15 @@ impl RunEngine {
             None,
         )
         .await?;
-        // The subagent runs in its session's process, so it is gated at what that process runs at
-        // now, a level move since its parent's start included, and in its parent's workspace.
-        let Some(execution_posture) = self
-            .session_postures
-            .get()
-            .and_then(Weak::upgrade)
-            .and_then(|source| source.opened_execution_posture(&session_id))
-        else {
-            return Err(self
-                .fail_setup(run_id, RunEngineError::NoSessionPosture { run_id })
-                .await);
+        let gated = match self.execution_postures.helper_context(
+            session_id,
+            run_id,
+            parent_run_id,
+            parent_workspace_id,
+        ) {
+            Ok(context) => self.gates.assert_run_ready(&context).await,
+            Err(source) => Err(source),
         };
-        let gated = self
-            .gates
-            .assert_run_ready(&RunSetupContext {
-                run_id,
-                session_id,
-                opening_words: None,
-                workspace_id: None,
-                parent_run: Some(ParentRun {
-                    workflow_run_id: None,
-                    run_id: parent_run_id,
-                    workspace_id: parent_workspace_id,
-                }),
-                execution_posture,
-            })
-            .await;
         if let Err(source) = gated {
             // A run that ended while its gates ran is no refusal: its helper is not stopped, and
             // what a gate took after that end is let go.
@@ -276,10 +276,9 @@ impl RunEngine {
     }
 
     /// Continues the interrupted run `run_id` on the turn its provider started itself with
-    /// messages it kept from the run's interrupted turn: every setup gate at the posture the
-    /// session's open process runs at now, then `running` stamped with the posture the gates
-    /// resolved; returns the run as `running` left it. Answers `None` with nothing written when the
-    /// run no longer reads interrupted, or while another continue or a resume holds it; a run that
+    /// messages it kept from the run's interrupted turn. Recheck a native helper's own
+    /// grant or a lead's current session posture before stamping `running`. Answers
+    /// without writing when another continuation owns this turn. A run that
     /// ended meanwhile has what the gates took released first. Whatever the provider reports on the
     /// run after this call waits for its write. A gate's refusal, a missing posture
     /// ([`RunEngineError::NoSessionPosture`], [`RunEngineError::NoResolvedPosture`]) or a failed
@@ -288,10 +287,10 @@ impl RunEngine {
     pub async fn continue_run_with_kept_messages(
         &self,
         run_id: RunId,
-    ) -> Result<Option<RunRead>, RunEngineError> {
+    ) -> Result<KeptRunContinuation, RunEngineError> {
         // Taken before any await, so a marker the provider sends next waits for the run to run.
         let Some(entry) = lock(&self.live).insert_continuing(run_id, true) else {
-            return Ok(None);
+            return Ok(KeptRunContinuation::Held);
         };
         let _settles_on_exit = ContinuingGuard {
             live: &self.live,
@@ -300,30 +299,39 @@ impl RunEngine {
         };
         // The provider reported the interrupted turn's end just before it started this one.
         self.wait_for_ending_writes(&run_id).await;
-        let run = self.require_run(run_id).await?;
+        let run = self
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                RunStateReader::new(reader)
+                    .read_run_parentage(&run_id)?
+                    .ok_or(RunEngineError::Refused(RunRefusal::NotFound { run_id }))
+            })
+            .await?;
         if run.state != RunState::Interrupted {
-            return Ok(None);
+            return Ok(self.existing_continuation(run_id, run.state));
         }
         let continued = async {
-            // The turn runs in its session's process, so it is gated at what that process runs at
-            // now, a level move since the run was interrupted included.
-            let execution_posture = self
-                .session_postures
-                .get()
-                .and_then(Weak::upgrade)
-                .and_then(|source| source.opened_execution_posture(&run.session_id))
-                .ok_or(RunEngineError::NoSessionPosture { run_id })?;
-            self.gates
-                .assert_run_ready(&RunSetupContext {
+            let context = if run.reached_by == Some(ChildRunProvenance::ProviderSubagent) {
+                self.read_retained_context(run.session_id, run_id, run.state)
+                    .await?
+            } else {
+                let execution_posture = self
+                    .session_postures
+                    .get()
+                    .and_then(Weak::upgrade)
+                    .and_then(|source| source.opened_execution_posture(&run.session_id))
+                    .ok_or(RunEngineError::NoSessionPosture { run_id })?;
+                RunSetupContext {
                     run_id,
                     session_id: run.session_id,
                     opening_words: None,
                     workspace_id: None,
-                    // A continue is a run boundary in the session's process, which follows the
-                    // session's current workspace, not the one the interrupted turn was bound in.
                     parent_run: None,
                     execution_posture,
-                })
+                }
+            };
+            self.gates
+                .assert_run_ready(&context)
                 .await
                 .map_err(|source| RunEngineError::Gate {
                     run_id,
@@ -350,12 +358,12 @@ impl RunEngine {
         }
         .await;
         match continued {
-            Ok(run) => Ok(Some(run)),
-            Err(RunEngineError::Refused(RunRefusal::InvalidTransition { .. })) => {
+            Ok(_) => Ok(KeptRunContinuation::Continued),
+            Err(RunEngineError::Refused(RunRefusal::InvalidTransition { from_state, .. })) => {
                 // A run that ended while its gates ran let go only what they held by then; what a
                 // gate took after that end is let go here, so no resolved posture outlives the run.
                 self.let_go_if_ended(run_id).await?;
-                Ok(None)
+                Ok(self.existing_continuation(run_id, from_state))
             }
             Err(continue_error) => {
                 // The provider already runs the turn, so it is interrupted, the run keeping its
@@ -374,6 +382,21 @@ impl RunEngine {
                      terminal hook failed",
                 ))
             }
+        }
+    }
+
+    fn existing_continuation(&self, run_id: RunId, state: RunState) -> KeptRunContinuation {
+        if state.is_final() {
+            KeptRunContinuation::Ended
+        } else if state == RunState::Running
+            && self
+                .execution_postures
+                .resolved_posture_for(&run_id)
+                .is_some()
+        {
+            KeptRunContinuation::Running
+        } else {
+            KeptRunContinuation::Held
         }
     }
 

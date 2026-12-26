@@ -4,11 +4,10 @@ use std::sync::{Arc, LazyLock};
 
 use rusqlite::{OptionalExtension as _, named_params};
 use serde_json::Value;
-use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::tree::AgentTreeMember;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::events::{AgentRunFailedPayload, AgentRunInterruptedPayload};
-use sidekicks_contracts::run::queued::{RunQueuedResolvedAgentPayload, WorkflowAgentOpening};
+use sidekicks_contracts::run::queued::RunQueuedResolvedAgentPayload;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::AnyValue;
@@ -50,48 +49,6 @@ static READ_OPENING: LazyLock<String> = LazyLock::new(|| {
         readable_event_sql("queued")
     )
 });
-
-static READ_AGENT_OPENING: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT json_extract(queued.payload, '$.workflow') FROM session_events AS queued
-         WHERE queued.session_id = @session_id
-           AND queued.type = '{}' AND {}
-           AND json_extract(queued.payload, '$.workflow.step.workflowRunId') IS NOT NULL
-           AND json_extract(queued.payload, '$.resolvedAgent.agentId') = @agent_id",
-        SessionEventType::AgentRunQueued.as_str(),
-        readable_event_sql("queued")
-    )
-});
-
-impl QueueAdmission {
-    /// The workflow settings of the turn that created this agent, if any. Later messages
-    /// keep its workspace and access level without reviving the step's tools or output schema.
-    pub(in crate::admission) fn read_agent_opening(
-        reader: &rusqlite::Connection,
-        session_id: SessionId,
-        agent_id: AgentId,
-        read_bound: i64,
-    ) -> Result<Option<WorkflowAgentOpening>, PortError> {
-        let saved = reader
-            .prepare_cached(&READ_AGENT_OPENING)?
-            .query_row(
-                named_params! {
-                    "@session_id": session_id.text().as_str(),
-                    "@agent_id": agent_id.text().as_str(),
-                    "@read_bound": read_bound,
-                },
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        let Some(saved) = saved else {
-            return Ok(None);
-        };
-        let mut opening: WorkflowAgentOpening = serde_json::from_str(&saved)?;
-        opening.helpers.clear();
-        opening.output_schema = None;
-        Ok(Some(opening))
-    }
-}
 
 static READ_TERMINAL: LazyLock<String> = LazyLock::new(|| {
     format!(

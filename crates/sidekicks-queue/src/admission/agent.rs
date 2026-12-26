@@ -37,6 +37,7 @@ use sidekicks_session::queue_store::{
     BridgeTask, HelperFollowup, QueueItemReader, QueueItemRecord,
 };
 use sidekicks_session::run::agent::{RunAgentReader, SessionLead, read_session_lead};
+use sidekicks_session::run::read::grants::read_agent_opening;
 use sidekicks_session::run::read::{RunStateReader, read_run_provider, read_run_through};
 use sidekicks_session::run::start_request::{
     DaemonStopRefusal, RunContinueRequest, RunStartRequest, RunTurnStart,
@@ -44,7 +45,7 @@ use sidekicks_session::run::start_request::{
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::session_read_bound;
 use sidekicks_workflow::engine::ports::PortError;
-use sidekicks_workspace::run_setup_gates::ParentRun;
+use sidekicks_workspace::run_setup_gates::{ChildPostureSource, ParentRun};
 use sidekicks_workspace::working_folder::read_working_folder;
 use tokio::sync::oneshot;
 
@@ -162,9 +163,7 @@ impl QueueAdmission {
             .deps
             .pool
             .read(ReadLength::Short, move |reader| -> Result<_, PortError> {
-                if let Some(opening) =
-                    Self::read_agent_opening(reader, session_id, agent_id, bound)?
-                {
+                if let Some(opening) = read_agent_opening(reader, session_id, agent_id, bound)? {
                     return Ok((
                         PathBuf::from(opening.working_folder.as_str()),
                         Some(opening),
@@ -630,6 +629,7 @@ impl AgentStart {
             run_id,
             workspace_id,
             parent_run: Some(ParentRun {
+                posture_source: ChildPostureSource::Agent,
                 run_id: parent,
                 workspace_id,
                 workflow_run_id: self.workflow_run_id,

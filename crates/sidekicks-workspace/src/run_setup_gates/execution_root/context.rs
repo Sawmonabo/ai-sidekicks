@@ -45,7 +45,7 @@ use crate::service::checkout::{
 use crate::service::{WorkspaceService, root_mismatch};
 
 // Root starts take the workspace's current checkout. A child follows the
-// live parent, even when the session has since selected another checkout.
+// live parent, or reclaims its own released context when continuing.
 // Both must still find the verified owner and the same attached repository.
 static UPSERT_RUN_CONTEXT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -74,7 +74,8 @@ static UPSERT_RUN_CONTEXT_SQL: LazyLock<String> = LazyLock::new(|| {
          ELSE EXISTS (
           SELECT 1 FROM run_execution_contexts AS parent
            WHERE parent.run_id = @parent AND parent.workspace_id = @workspace_id
-             AND parent.session_id = @session_id AND parent.released_at IS NULL
+             AND parent.session_id = @session_id
+             AND (parent.released_at IS NOT NULL) = (@parent = @run_id)
              AND parent.execution_mode = @execution_mode
              AND parent.git_common_dir IS @git_common_dir
              AND parent.checkout_identity = @identity
@@ -180,7 +181,7 @@ pub trait SessionRunBinder: Send + Sync {
 pub struct RunContextBinding {
     /// The run's id, an agent run's or a workflow run's, which the row is keyed by.
     pub(super) run_id: String,
-    /// The live parent a helper follows at the context write.
+    /// The live parent, or the same run when reclaiming its released checkout.
     pub(super) parent_run_id: Option<RunId>,
     /// The run's session.
     pub(super) session_id: SessionId,

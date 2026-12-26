@@ -15,9 +15,11 @@ use sidekicks_provider::run::delivery::{
 };
 use sidekicks_provider::run::state_entry::RunStateReport;
 use sidekicks_provider::run::turn_end::ProviderTurnEnd;
+use sidekicks_workspace::run_setup_gates::RunSetupGateError;
 
-use crate::run::engine::SubagentRunStart;
+use crate::run::engine::errors::RunEngineError;
 use crate::run::engine::turns::steers::SteerRecord;
+use crate::run::engine::{KeptRunContinuation, SubagentRunStart};
 use crate::run::epochs::{DeliveryAttribution, EpochBinding};
 use crate::run::inbound::{
     AbsorbedDelivery, InboundDispatchError, RunInboundDispatch, is_ended_run_refusal,
@@ -135,8 +137,22 @@ impl RunInboundDispatch {
             }
             RunWork::Continued { run_id } => {
                 match self.engine.continue_run_with_kept_messages(run_id).await? {
-                    Some(run) => InboundOutcome::Transitioned { state: run.state },
-                    None => run_ended().await?,
+                    KeptRunContinuation::Continued => InboundOutcome::Transitioned {
+                        state: RunState::Running,
+                    },
+                    KeptRunContinuation::Running => InboundOutcome::Absorbed {
+                        reason: LateEventAbsorbReason::RunResumed,
+                    },
+                    KeptRunContinuation::Ended => run_ended().await?,
+                    KeptRunContinuation::Held => {
+                        return Err(RunEngineError::Gate {
+                            run_id,
+                            source: Box::new(RunSetupGateError::Failed(
+                                "the run cannot accept a continuation now".into(),
+                            )),
+                        }
+                        .into());
+                    }
                 }
             }
             RunWork::ChildRun {

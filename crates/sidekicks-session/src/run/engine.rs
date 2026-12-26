@@ -82,6 +82,7 @@ mod live;
 mod model_reroute;
 mod parent_correction;
 mod provider_started;
+pub use provider_started::KeptRunContinuation;
 mod resumed;
 mod running_wait;
 pub mod settle;
@@ -106,12 +107,13 @@ pub(crate) mod usage_tallies;
 /// read of a session's stored leg (the session's runs and their bindings), whether a run ended at
 /// its setup, whether a newer lead run took a run's turn when its driver step was refused for a
 /// turn in flight, a restart's re-arm of a live run (its newest open turn with its steps, and the
-/// session's step bound), a provider subagent's node by its provider's id, the run a provider's
+/// session's step bound), its stamped posture and its agent's workflow grant,
+/// a provider subagent's node by its provider's id, the run a provider's
 /// helper was dispatched beneath, a turn start's reads of the message that opened it and of where
 /// its run stands (the run's rollbacks, and its turn starts and steers), a late row's reads of
 /// the tool call it closes, of its run's superseded turns and of its binding, and a session-long
 /// reroute's read of the session's lead and the last goal of an addressed agent.
-pub const RUN_ENGINE_STATEMENT_CAPACITY: usize = 37 + RUN_AGENT_STATEMENT_CAPACITY;
+pub const RUN_ENGINE_STATEMENT_CAPACITY: usize = 39 + RUN_AGENT_STATEMENT_CAPACITY;
 
 // Reads of a live run before a guarded append gives up on a run that keeps moving under it.
 const LIVE_APPEND_ATTEMPTS: usize = 3;
