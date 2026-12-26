@@ -60,11 +60,11 @@ impl SessionToolExecutor {
         }
         let group = request.group.as_str().to_owned();
         let (existing, members) = self.group_members(sessions, &group).await?;
-        super::acting_level(call)?;
         let groups = &self.actions.groups;
         let id = match existing {
             Some(id) => id,
             None if !add.is_empty() => {
+                super::acting_level(call)?;
                 groups
                     .create(&SessionGroupCreateRequest {
                         session_id: add[0],
@@ -81,45 +81,47 @@ impl SessionToolExecutor {
             }
         };
         if request.delete == Some(true) {
-            groups
+            super::acting_level(call)?;
+            let count = groups
                 .ungroup(&SessionGroupUngroupRequest { group_id: id })
                 .await
                 .map_err(tool_error)?;
-            return Ok(SessionGroupResult::Ungrouped {
-                group,
-                count: members.len(),
-            }
-            .to_string());
+            return Ok(SessionGroupResult::Ungrouped { group, count }.to_string());
         }
         let mut results = Vec::new();
-        if let Some(name) = request.rename_to {
+        let group = if let Some(name) = request.rename_to {
             let to = name.as_str().to_owned();
+            super::acting_level(call)?;
             groups
                 .rename(&SessionGroupRenameRequest { group_id: id, name })
                 .await
                 .map_err(tool_error)?;
             results.push(
                 SessionGroupResult::Renamed {
-                    from: group.clone(),
-                    to,
+                    from: group,
+                    to: to.clone(),
                 }
                 .to_string(),
             );
-        }
-        for &session_id in add.iter().skip(usize::from(existing.is_none())) {
-            groups
+            to
+        } else {
+            group
+        };
+        // Creating a group already moved its first session.
+        let created = usize::from(existing.is_none());
+        let mut count = created;
+        for &session_id in add.iter().skip(created) {
+            super::acting_level(call)?;
+            let moved = groups
                 .move_session(&SessionGroupMoveRequest {
                     session_id,
                     group_id: Some(id),
                 })
                 .await
                 .map_err(tool_error)?;
+            count += usize::from(moved);
         }
         if !add.is_empty() {
-            let count = add
-                .iter()
-                .filter(|session| !members.contains(session))
-                .count();
             results.push(
                 SessionGroupResult::Added {
                     group: group.clone(),
@@ -132,6 +134,7 @@ impl SessionToolExecutor {
             let mut count = 0;
             for &session_id in &remove {
                 if members.contains(&session_id) {
+                    super::acting_level(call)?;
                     groups
                         .remove_member(session_id, id)
                         .await
@@ -152,20 +155,23 @@ impl SessionToolExecutor {
     /// Places a new session in a group of its project, making the group if needed.
     pub(super) async fn file_session(
         &self,
+        call: &CallbackToolInvocation,
         session_id: SessionId,
         name: FreeFormText<SESSION_NAME_MAX_LEN>,
     ) -> ToolResult<()> {
         let (existing, _) = self.group_members(vec![session_id], name.as_str()).await?;
+        super::acting_level(call)?;
         match existing {
-            Some(id) => self
-                .actions
-                .groups
-                .move_session(&SessionGroupMoveRequest {
-                    session_id,
-                    group_id: Some(id),
-                })
-                .await
-                .map_err(tool_error)?,
+            Some(id) => {
+                self.actions
+                    .groups
+                    .move_session(&SessionGroupMoveRequest {
+                        session_id,
+                        group_id: Some(id),
+                    })
+                    .await
+                    .map_err(tool_error)?;
+            }
             None => {
                 self.actions
                     .groups

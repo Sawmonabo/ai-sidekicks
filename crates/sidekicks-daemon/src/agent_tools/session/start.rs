@@ -21,7 +21,6 @@ use sidekicks_contracts::session::directory::{
 use sidekicks_contracts::session::event_cursor::{EventCursor, encode_event_cursor};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::links::SessionLinkKind;
-use sidekicks_contracts::session::methods::SessionRenameRequest;
 use sidekicks_contracts::session::restore::SessionRestoreSkipReason;
 use sidekicks_contracts::session::tool::SessionToolUpdatedPayload;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
@@ -177,20 +176,13 @@ impl SessionToolExecutor {
                 .map_err(tool_error)?
                 .session_id;
             if let Some(name) = request.name.take() {
-                self.actions
-                    .changes
-                    .rename(SessionRenameRequest {
-                        session_id: id,
-                        name: Some(name),
-                    })
-                    .await
-                    .map_err(tool_error)?;
+                self.rename_session(call, id, name).await?;
             }
             id
         };
         let branch = self.bind_folder(call, id, &request).await?;
         if let Some(group) = request.group {
-            self.file_session(id, group).await?;
+            self.file_session(call, id, group).await?;
         }
         let updated = self
             .directory

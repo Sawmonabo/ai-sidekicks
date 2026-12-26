@@ -44,6 +44,7 @@ use sidekicks_store::database::statement::{
 };
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 use sidekicks_store::events::log_service::EventLogService;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventAppender, SessionEventDraft, SessionEventDraftError,
     SessionEventLinkage,
@@ -243,19 +244,17 @@ impl SessionChanges {
         &self.lock
     }
 
-    /// The person's rename: `None` clears the name, which the session's self-naming then names
-    /// again and tells its providers, and a rename to the name the session holds appends nothing.
-    /// It answers once the name is written; the session's name as it then reads is told to each
-    /// provider that ran the session on a task of its own, a failed telling logged once and never
-    /// failing the rename. Refused as [`SessionChangeError::Refused`] says; fails with the read or
-    /// append that failed.
+    /// Rename a session, or clear its name for automatic naming. An unchanged name
+    /// appends nothing. After commit, push the name to each provider in the background.
+    /// Returns a refusal, read error or append failure, including cancellation before enqueue.
     pub async fn rename(
         &self,
         request: SessionRenameRequest,
+        cancel: Option<AppendCancellation>,
     ) -> Result<SessionRenameResponse, SessionChangeError> {
         let SessionRenameRequest { session_id, name } = request;
         let is_written = self
-            .change(session_id, None, |facts| {
+            .change(session_id, None, cancel, |facts| {
                 refuse_unchangeable_session(&session_id, facts.state)?;
                 Ok((facts.name != name).then(|| {
                     renamed_event(
@@ -289,7 +288,7 @@ impl SessionChanges {
             return Ok(false);
         };
         let is_written = self
-            .change(session_id, None, |facts| {
+            .change(session_id, None, None, |facts| {
                 Ok(
                     (!is_unchangeable(facts.state) && facts.name.is_none()).then(|| {
                         renamed_event(
@@ -321,10 +320,15 @@ impl SessionChanges {
 
     /// Moves a session into the archived ones, leaving its provider process as it was: an active
     /// one, and one still `provisioning` whose create never finished, which the activation's
-    /// provisioning guard then refuses. Refused as [`SessionChangeError::Refused`] says.
-    pub async fn archive(&self, session_id: SessionId) -> Result<(), SessionChangeError> {
+    /// provisioning guard then refuses. Returns a refusal, read or append error,
+    /// including cancellation before enqueue.
+    pub async fn archive(
+        &self,
+        session_id: SessionId,
+        cancel: Option<AppendCancellation>,
+    ) -> Result<(), SessionChangeError> {
         let _hold = self.lock.acquire(session_id).await;
-        self.change(session_id, None, |facts| {
+        self.change(session_id, None, cancel, |facts| {
             refuse_unchangeable_session(&session_id, facts.state)?;
             Ok((facts.state != SessionState::Archived).then(|| {
                 lifecycle_event(
@@ -339,13 +343,15 @@ impl SessionChanges {
         Ok(())
     }
 
-    /// Returns an archived session to the live list, `active`, or `provisioning` when its create
-    /// never finished; any other session it leaves as it is. A session returned to `provisioning`
-    /// is handed to the registered [`UnarchivedCreateListener`] on a task of its own once the
-    /// unarchive is written, outside the transition lock, so the unarchive answers at once; a
-    /// finish that fails is logged and leaves it `provisioning`. Refused as
-    /// [`SessionChangeError::Refused`] says.
-    pub async fn reactivate(&self, session_id: SessionId) -> Result<(), SessionChangeError> {
+    /// Restore an archived session to active or, for an unfinished create, provisioning.
+    /// Once written, resume provisioning through the registered [`UnarchivedCreateListener`]
+    /// outside the transition lock. Leave other sessions alone. Returns a refusal,
+    /// withdrawal, read or append error, including cancellation before enqueue.
+    pub async fn reactivate(
+        &self,
+        session_id: SessionId,
+        cancel: Option<AppendCancellation>,
+    ) -> Result<(), SessionChangeError> {
         let is_create_unfinished = {
             let _hold = self.hold_after_withdrawal(session_id).await?;
             // No finish activates an archived session, so the answer holds while the lock is held.
@@ -356,7 +362,7 @@ impl SessionChanges {
                 SessionReactivatedState::Active
             };
             let is_written = self
-                .change(session_id, None, |facts| {
+                .change(session_id, None, cancel, |facts| {
                     refuse_unchangeable_session(&session_id, facts.state)?;
                     Ok((facts.state == SessionState::Archived).then(|| {
                         SessionEvent::SessionReactivated(SessionReactivatedPayload {
@@ -433,7 +439,7 @@ impl SessionChanges {
         refuse_unchangeable_session(&session_id, facts.state)?;
         // The legs end first, so a session never reads closed while its provider still runs it.
         self.end_session_legs(session_id).await?;
-        self.change(session_id, None, |current| {
+        self.change(session_id, None, None, |current| {
             if current.state == SessionState::Closed {
                 return Ok(None);
             }
@@ -472,25 +478,28 @@ impl SessionChanges {
         Ok(())
     }
 
-    /// Pins the session to the top of its group; a pinned session keeps its first pin time.
-    /// Refused as [`SessionChangeError::Refused`] says.
-    pub async fn pin(&self, session_id: SessionId) -> Result<(), SessionChangeError> {
-        self.set_mark(session_id, SessionMark::Pin, true).await
-    }
-
-    /// Unpins the session. Refused as [`SessionChangeError::Refused`] says.
-    pub async fn unpin(&self, session_id: SessionId) -> Result<(), SessionChangeError> {
-        self.set_mark(session_id, SessionMark::Pin, false).await
+    /// Pin or unpin the session, keeping its first pin time on a repeated pin.
+    /// Returns a refusal, read or append error, including cancellation before enqueue.
+    pub async fn set_pinned(
+        &self,
+        session_id: SessionId,
+        pinned: bool,
+        cancel: Option<AppendCancellation>,
+    ) -> Result<(), SessionChangeError> {
+        self.set_mark(session_id, SessionMark::Pin, pinned, cancel)
+            .await
     }
 
     /// Mutes the session's notifications. Refused as [`SessionChangeError::Refused`] says.
     pub async fn mute(&self, session_id: SessionId) -> Result<(), SessionChangeError> {
-        self.set_mark(session_id, SessionMark::Mute, true).await
+        self.set_mark(session_id, SessionMark::Mute, true, None)
+            .await
     }
 
     /// Unmutes the session's notifications. Refused as [`SessionChangeError::Refused`] says.
     pub async fn unmute(&self, session_id: SessionId) -> Result<(), SessionChangeError> {
-        self.set_mark(session_id, SessionMark::Mute, false).await
+        self.set_mark(session_id, SessionMark::Mute, false, None)
+            .await
     }
 
     async fn set_mark(
@@ -498,10 +507,11 @@ impl SessionChanges {
         session_id: SessionId,
         mark: SessionMark,
         is_set: bool,
+        cancel: Option<AppendCancellation>,
     ) -> Result<(), SessionChangeError> {
         // One instant for the payload and the envelope, so the row and its event agree.
         let at = WireInstant::now();
-        self.change(session_id, Some(at.clone()), |facts| {
+        self.change(session_id, Some(at.clone()), cancel, |facts| {
             refuse_unchangeable_session(&session_id, facts.state)?;
             let marked_at = match mark {
                 SessionMark::Pin => &facts.pinned_at,
@@ -532,6 +542,7 @@ impl SessionChanges {
         &self,
         session_id: SessionId,
         occurred_at: Option<WireInstant>,
+        cancel: Option<AppendCancellation>,
         decide: impl Fn(&SessionFacts) -> Result<Option<SessionEvent>, SessionChangeError>,
     ) -> Result<bool, SessionChangeError> {
         loop {
@@ -550,6 +561,7 @@ impl SessionChanges {
             }
             let linkage = SessionEventLinkage {
                 occurred_at: occurred_at.clone(),
+                cancel_before_queue: cancel.clone(),
                 transactional_prelude,
                 ..SessionEventLinkage::default()
             };
@@ -585,7 +597,7 @@ impl SessionTitleListener for SessionChanges {
             let Some(name) = session_name_of(&title).map_err(SessionChangeError::Name)? else {
                 return Ok(());
             };
-            self.change(session_id, None, |facts| {
+            self.change(session_id, None, None, |facts| {
                 if is_unchangeable(facts.state)
                     || facts.name.as_ref() == Some(&name)
                     || facts.name.is_some()
@@ -616,7 +628,7 @@ impl ForgottenProjectSessions for SessionChanges {
         &self,
         session_id: SessionId,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        async move { self.archive(session_id).await.map_err(Into::into) }.boxed()
+        async move { self.archive(session_id, None).await.map_err(Into::into) }.boxed()
     }
 }
 

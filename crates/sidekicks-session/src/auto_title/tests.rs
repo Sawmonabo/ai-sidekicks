@@ -198,10 +198,13 @@ async fn auto_title_names_a_session_whose_lead_completion_landed_during_another_
             .expect("provider name recorded");
     }
     changes
-        .rename(SessionRenameRequest {
-            session_id,
-            name: Some(FreeFormText::new("Mine".to_owned()).expect("a session name")),
-        })
+        .rename(
+            SessionRenameRequest {
+                session_id,
+                name: Some(FreeFormText::new("Mine".to_owned()).expect("a session name")),
+            },
+            None,
+        )
         .await
         .expect("manual rename lands");
     changes

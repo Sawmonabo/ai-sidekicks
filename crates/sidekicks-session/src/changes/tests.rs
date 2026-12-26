@@ -117,14 +117,20 @@ async fn a_change_is_decided_on_the_facts_that_landed(
     let named = tokio::time::timeout(CHANGE_WAIT, async {
         match change {
             Change::Rename(name) => changes
-                .rename(SessionRenameRequest {
-                    session_id,
-                    name: Some(FreeFormText::new(name.to_owned()).expect("a name")),
-                })
+                .rename(
+                    SessionRenameRequest {
+                        session_id,
+                        name: Some(FreeFormText::new(name.to_owned()).expect("a name")),
+                    },
+                    None,
+                )
                 .await
                 .map(|_response| None),
             Change::NameUnnamed(name) => changes.name_unnamed(session_id, name).await.map(Some),
-            Change::Pin => changes.pin(session_id).await.map(|()| None),
+            Change::Pin => changes
+                .set_pinned(session_id, true, None)
+                .await
+                .map(|()| None),
         }
     })
     .await

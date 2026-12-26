@@ -7,7 +7,9 @@ use std::sync::LazyLock;
 use sidekicks_contracts::session::groups::SessionGroupId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+};
 use sidekicks_workspace::project::records::session_project_sql;
 
 // The project of the session bound as `@sessionId`.
@@ -92,6 +94,23 @@ pub(crate) struct NewSessionGroup {
     pub(crate) name_folded: String,
     /// When it was made.
     pub(crate) created_at: String,
+}
+
+/// Require the session and report whether this move changes its group.
+/// The placement follows immediately in the same write.
+pub(crate) fn group_move_guard_statement(
+    session_id: &SessionId,
+    group_id: Option<&SessionGroupId>,
+) -> WriteStatement {
+    let target = group_id.map(SessionGroupId::text);
+    WriteStatement {
+        sql: Cow::Borrowed("SELECT group_id IS NOT @groupId FROM sessions WHERE id = @sessionId"),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@sessionId", session_id.text().as_str()),
+            nullable_text_binding("@groupId", target.as_ref().map(|id| id.as_str())),
+        ]),
+        expected_row_count: Some(1),
+    }
 }
 
 /// Puts the session in the group: one UPDATE of `sessions.group_id` that holds only while the

@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 
-/// The token releases a blocked append. A caller whose authority can change
-/// independently also checks it synchronously at the point of enqueue.
+/// Every append checks the token and any live authority at enqueue.
+/// A batch also wakes on cancellation while waiting for its session locks.
 #[derive(Clone)]
 pub struct AppendCancellation {
     pub(super) token: CancellationToken,

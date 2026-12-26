@@ -36,18 +36,18 @@ pub(crate) fn register_session_changes(
     registry.register::<SessionRename, _>(
         move |request: SessionRenameRequest, _context: HandlerContext| {
             let changes = Arc::clone(&renaming);
-            async move { Ok(changes.rename(request).await?) }.boxed()
+            async move { Ok(changes.rename(request, None).await?) }.boxed()
         },
     )?;
     register_target_change::<SessionArchive>(
         registry,
         Arc::clone(&changes),
-        |changes, session_id| async move { changes.archive(session_id).await }.boxed(),
+        |changes, session_id| async move { changes.archive(session_id, None).await }.boxed(),
     )?;
     register_target_change::<SessionReactivate>(
         registry,
         Arc::clone(&changes),
-        |changes, session_id| async move { changes.reactivate(session_id).await }.boxed(),
+        |changes, session_id| async move { changes.reactivate(session_id, None).await }.boxed(),
     )?;
     let closing = Arc::clone(&changes);
     registry.register::<SessionClose, _>(
@@ -62,12 +62,14 @@ pub(crate) fn register_session_changes(
         },
     )?;
     register_target_change::<SessionPin>(registry, Arc::clone(&changes), |changes, session_id| {
-        async move { changes.pin(session_id).await }.boxed()
+        async move { changes.set_pinned(session_id, true, None).await }.boxed()
     })?;
     register_target_change::<SessionUnpin>(
         registry,
         Arc::clone(&changes),
-        |changes, session_id| async move { changes.unpin(session_id).await }.boxed(),
+        |changes, session_id| {
+            async move { changes.set_pinned(session_id, false, None).await }.boxed()
+        },
     )?;
     register_target_change::<SessionMute>(
         registry,

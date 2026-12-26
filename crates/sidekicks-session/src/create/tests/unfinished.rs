@@ -3,15 +3,16 @@
 
 use std::sync::Arc;
 
-use super::{Fixture, new_key, project_request};
-use crate::changes::{
-    SESSION_CHANGES_STATEMENT_CAPACITY, SessionChanges, UnarchivedCreateListener,
-};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::test_registry::test_driver_services;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+
+use super::{Fixture, new_key, project_request};
+use crate::changes::{
+    SESSION_CHANGES_STATEMENT_CAPACITY, SessionChanges, UnarchivedCreateListener,
+};
 
 // A session whose finish can never succeed is archived, unarchived to `provisioning` with its
 // finish failing again, and closed; a session that was activated unarchives to `active`. Dies to
@@ -45,12 +46,12 @@ async fn a_session_whose_finish_cannot_succeed_is_archived_unarchived_and_closed
 
     for session_id in [stuck, activated] {
         changes
-            .archive(session_id)
+            .archive(session_id, None)
             .await
             .expect("the session is archived");
         assert_eq!(state_of(&fixture, session_id), Some("archived".to_owned()));
         changes
-            .reactivate(session_id)
+            .reactivate(session_id, None)
             .await
             .expect("the archived session is unarchived");
     }

@@ -17,17 +17,18 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::statement::{StatementResult, WriteStatement};
-use sidekicks_store::database::stored_column::returned_parsed;
+use sidekicks_store::database::stored_column::{returned_integer, returned_parsed};
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 
 use crate::directory::list_feed::SessionListFeed;
 use crate::directory::lookups::session_exists_statement;
 use crate::groups::store::{
     NewSessionGroup, delete_group_statement, group_exists_statement, group_members_statement,
-    group_name_free_for_rename_statement, group_name_free_in_session_project_statement,
-    insert_group_statement, leave_group_statement, project_session_statement,
-    release_group_sessions_statement, remove_empty_groups_of_session_project_statement,
-    rename_group_statement, session_group_placement_statement, session_project_kept_statement,
+    group_move_guard_statement, group_name_free_for_rename_statement,
+    group_name_free_in_session_project_statement, insert_group_statement, leave_group_statement,
+    project_session_statement, release_group_sessions_statement,
+    remove_empty_groups_of_session_project_statement, rename_group_statement,
+    session_group_placement_statement, session_project_kept_statement,
 };
 
 /// Why a group verb failed; a refused verb keeps nothing.
@@ -119,38 +120,41 @@ impl SessionGroupService {
     }
 
     /// Moves the session into a group of its own project, or out of any group with `groupId`
-    /// `null`. Fails with [`SessionGroupError::Refused`]: `session.notFound`, or
+    /// `null`. Returns whether the membership changed. Fails with `session.notFound` or
     /// `session.group.refused` for a chat or a group not in the session's project.
     pub async fn move_session(
         &self,
         request: &SessionGroupMoveRequest,
-    ) -> Result<(), SessionGroupError> {
+    ) -> Result<bool, SessionGroupError> {
         let session_id = request.session_id;
         let placement = match &request.group_id {
             Some(group_id) => session_group_placement_statement(&session_id, group_id),
             None => leave_group_statement(&session_id),
         };
-        self.write(
-            vec![
-                session_exists_statement(&session_id),
-                placement,
-                remove_empty_groups_of_session_project_statement(&session_id),
-            ],
-            |statement_index| match (statement_index, request.group_id) {
-                (0, _) => Some(session_not_found(&session_id)),
-                (1, Some(group_id)) => Some(
-                    DomainError::new(
-                        "The session cannot sit in that group.",
-                        RefusalCode::SessionGroupRefused,
-                    )
-                    .with_detail(json!({ "sessionId": session_id, "groupId": group_id })),
-                ),
-                _ => None,
-            },
-        )
-        .await?;
+        let results = self
+            .write(
+                vec![
+                    group_move_guard_statement(&session_id, request.group_id.as_ref()),
+                    placement,
+                    remove_empty_groups_of_session_project_statement(&session_id),
+                ],
+                |statement_index| match (statement_index, request.group_id) {
+                    (0, _) => Some(session_not_found(&session_id)),
+                    (1, Some(group_id)) => Some(
+                        DomainError::new(
+                            "The session cannot sit in that group.",
+                            RefusalCode::SessionGroupRefused,
+                        )
+                        .with_detail(json!({ "sessionId": session_id, "groupId": group_id })),
+                    ),
+                    _ => None,
+                },
+            )
+            .await?;
         self.list_feed.refresh([session_id]);
-        Ok(())
+        Ok(returned_integer(&results[0].rows[0], 0)
+            .expect("a committed move returns one membership comparison")
+            != 0)
     }
 
     /// Removes the session only while it still belongs to this group.
@@ -205,12 +209,12 @@ impl SessionGroupService {
         Ok(())
     }
 
-    /// Puts the group's sessions back loose and removes the group; a group already gone is done.
+    /// Remove the group and return the number of sessions released, zero if it was gone.
     /// Fails with [`SessionGroupError::Write`] when the write is not kept.
     pub async fn ungroup(
         &self,
         request: &SessionGroupUngroupRequest,
-    ) -> Result<(), SessionGroupError> {
+    ) -> Result<usize, SessionGroupError> {
         let results = self
             .write(
                 vec![
@@ -220,8 +224,10 @@ impl SessionGroupService {
                 |_statement_index| None,
             )
             .await?;
-        self.list_feed.refresh(session_ids_of(results.first())?);
-        Ok(())
+        let released = session_ids_of(results.first())?;
+        let count = released.len();
+        self.list_feed.refresh(released);
+        Ok(count)
     }
 
     // Writes `statements` as one write; a statement whose row count refused it answers the refusal
