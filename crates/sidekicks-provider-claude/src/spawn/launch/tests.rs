@@ -31,7 +31,8 @@ use super::ClaudeProcessLauncher;
 use crate::DESCRIPTOR;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{
-    ClaudeProcessEnd, ClaudeProcessLaunch, ClaudeProcessListener, ClaudeStreamFrame,
+    ClaudeProcessEnd, ClaudeProcessLaunch, ClaudeProcessLifetime, ClaudeProcessListener,
+    ClaudeStreamFrame,
 };
 use crate::session::transport::inbound::ClaudeInboundRequestEvent;
 use crate::spawn::environment::{
@@ -476,6 +477,7 @@ fn compose_launcher(
 // `folder`.
 fn compose_launch(folder: &Path, program: PathBuf) -> ClaudeProcessLaunch {
     ClaudeProcessLaunch {
+        lifetime: ClaudeProcessLifetime::Short,
         guest: None,
         start: ProgramStart {
             program,

@@ -1,6 +1,6 @@
 //! The Claude Code processes that keep nothing: brought up only to answer control requests, with
 //! no hooks and no conversation kept, for the sign-in probe, the model catalog and the build's
-//! version, an account's MCP servers and the MCP server probe, each in the daemon's own empty
+//! version, settings, an account's MCP servers and the MCP server probe, each in the daemon's empty
 //! folder unless a read needs another. Each is closed once its reads are done, as a session closes.
 //! A stopped conversation's rename starts the same short process, resuming that conversation.
 
@@ -34,7 +34,8 @@ use crate::session::permission_mode::ClaudePermissionModeRecord;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{
     CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeCodeProcess, ClaudeLaunchToken, ClaudeProcessEnd,
-    ClaudeProcessLaunch, ClaudeProcessListener, ClaudeProcessOutput, ClaudeStreamFrame,
+    ClaudeProcessLaunch, ClaudeProcessLifetime, ClaudeProcessListener, ClaudeProcessOutput,
+    ClaudeStreamFrame,
 };
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::channel::ClaudeProcessChannel;
@@ -381,6 +382,7 @@ impl ClaudeShortProcess {
         }
         Self::in_mode(
             ClaudeProcessLaunch {
+                lifetime: ClaudeProcessLifetime::Short,
                 guest: executable.guest.clone(),
                 start: executable.start.clone(),
                 arguments,
@@ -413,6 +415,7 @@ impl ClaudeShortProcess {
         );
         arguments.extend(["--resume".to_owned(), provider_session_id.clone()]);
         let launch = ClaudeProcessLaunch {
+            lifetime: ClaudeProcessLifetime::Short,
             guest: executable.guest.clone(),
             start: executable.start.clone(),
             arguments,
@@ -483,6 +486,52 @@ impl ClaudeShortProcess {
             .response)
     }
 
+    /// Read settings and any dependent answer on this same process. A failed or canceled read
+    /// stops the process even when its caller has already left.
+    pub(crate) async fn read_settings<T, F>(
+        self,
+        deadline: tokio::time::Instant,
+        inspect: impl FnOnce(ClaudeSettingsReply) -> F + Send + 'static,
+    ) -> Result<T, ClaudeLaunchError>
+    where
+        T: Send + 'static,
+        F: Future<Output = T> + Send + 'static,
+    {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let _cancel = cancel.clone().drop_guard();
+        tokio::spawn(async move {
+            let read = async {
+                self.initialize().await?;
+                let answer = self
+                    .process
+                    .send_control_request(ClaudeControlRequest::GetSettings {})
+                    .await?;
+                let settings = ClaudeSettingsReply::read(answer.response.as_deref());
+                Ok(inspect(settings).await)
+            };
+            let answer = tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(ClaudeLaunchError::Stopping),
+                answer = tokio::time::timeout_at(deadline, read) => {
+                    answer.unwrap_or_else(|_| Err(ClaudeLaunchError::Unanswered {
+                        what: "the settings read".to_owned(),
+                    }))
+                }
+            };
+            if answer.is_ok() {
+                tokio::select! {
+                    () = cancel.cancelled() => self.process.terminate().await,
+                    () = self.process.stop(CLAUDE_REQUEST_DEADLINE, Some(deadline)) => {}
+                }
+            } else {
+                self.process.terminate().await;
+            }
+            answer
+        })
+        .await
+        .map_err(|error| ClaudeLaunchError::Spawn(std::io::Error::other(error)))?
+    }
+
     /// Ends ordered reads, including after a control request failed. Report a queued overflow
     /// in preference to the process exit it caused.
     pub(super) async fn finish_arrivals(&self) -> Result<(), ClaudeLaunchError> {
@@ -523,6 +572,7 @@ pub(super) async fn read_agent_memory_switch(
     let short = ClaudeShortProcess::launch(
         launcher,
         ClaudeProcessLaunch {
+            lifetime: ClaudeProcessLifetime::Short,
             guest: executable.guest.clone(),
             start: executable.start.clone(),
             arguments,
@@ -537,41 +587,14 @@ pub(super) async fn read_agent_memory_switch(
         },
     )
     .await?;
-    // Keep the close alive even if a canceled start drops its caller.
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let _cancel = cancel.clone().drop_guard();
-    tokio::spawn(async move {
-        let read = async {
-            short.initialize().await?;
-            let answer = short
-                .process
-                .send_control_request(ClaudeControlRequest::GetSettings {})
-                .await?;
-            let settings = ClaudeSettingsReply::read(answer.response.as_deref());
+    let process = Arc::clone(&short.process);
+    short
+        .read_settings(deadline, move |settings| async move {
             let (_, memory) =
-                ClaudeMemoryAnswer::from_settings(&*short.process, session_id, &settings).await;
-            Ok(memory.grants_memory())
-        };
-        let answer = tokio::select! {
-            () = cancel.cancelled() => Err(ClaudeLaunchError::Stopping),
-            answer = tokio::time::timeout_at(deadline, read) => {
-                answer.unwrap_or_else(|_| Err(ClaudeLaunchError::Unanswered {
-                    what: "the memory dialog".to_owned(),
-                }))
-            }
-        };
-        if answer.is_ok() {
-            short
-                .process
-                .stop(CLAUDE_REQUEST_DEADLINE, Some(deadline))
-                .await;
-        } else {
-            short.process.terminate().await;
-        }
-        answer
-    })
-    .await
-    .map_err(|error| ClaudeLaunchError::Spawn(std::io::Error::other(error)))?
+                ClaudeMemoryAnswer::from_settings(&*process, session_id, &settings).await;
+            memory.grants_memory()
+        })
+        .await
 }
 
 /// Reads the context usage of the process behind `channel`, a short process or a session's live
@@ -700,6 +723,7 @@ pub(crate) async fn read_claude_model_catalog(
     let short = ClaudeShortProcess::open(
         launcher,
         ClaudeProcessLaunch {
+            lifetime: ClaudeProcessLifetime::Short,
             guest: executable.guest.clone(),
             start: executable.start.clone(),
             arguments,

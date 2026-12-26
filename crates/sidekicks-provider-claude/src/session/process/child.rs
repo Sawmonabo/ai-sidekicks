@@ -1,5 +1,5 @@
-//! A recorded Claude Code process keeps its launch files until its exit. Private
-//! reads also keep their folder until every process in the group or job is stopped.
+//! A short Claude Code process keeps its launch files and any private read folder
+//! until every process in the group or job is stopped.
 
 use std::error::Error;
 use std::io;
@@ -16,6 +16,14 @@ use crate::spawn::settings::private_file::ClaudePrivateFile;
 /// How long a process asked to stop has before it is killed.
 const CLAUDE_STOP_KILL_GRACE: Duration = Duration::from_secs(5);
 
+/// Which native processes a launch owns through cleanup.
+pub(crate) enum ClaudeProcessLifetime {
+    /// A session can leave user processes running.
+    Session,
+    /// A short command owns its helpers even when it needs no private folder.
+    Short,
+}
+
 /// Wait for the native child and retire its record only on confirmed cleanup.
 /// A failed reap or tree end leaves the record and any private folder intact.
 pub(super) async fn own_child(
@@ -23,11 +31,11 @@ pub(super) async fn own_child(
     record: ChildRecord,
     private_files: Vec<ClaudePrivateFile>,
     ends: watch::Receiver<Option<ChildEnd>>,
+    lifetime: ClaudeProcessLifetime,
 ) -> io::Result<ChildExit> {
-    let exit = if record.holds_read_folder() {
-        wait_for_probe(ChildTree::from_process(child), ends).await
-    } else {
-        wait_for_leader(child, ends).await
+    let exit = match lifetime {
+        ClaudeProcessLifetime::Short => wait_for_probe(ChildTree::from_process(child), ends).await,
+        ClaudeProcessLifetime::Session => wait_for_leader(child, ends).await,
     };
     drop(private_files);
     if exit.is_ok() {
@@ -50,7 +58,10 @@ async fn wait_for_probe(
             biased;
             exited = tree.wait_for_exit() => {
                 if let Err(error) = exited {
-                    tracing::warn!(%error, "could not wait for Claude Code, ending its tree");
+                    tracing::warn!(
+                        error = &error as &(dyn Error + 'static),
+                        "could not wait for Claude Code, ending its tree"
+                    );
                     asked = Some(ChildEnd::Kill);
                 }
                 break;
@@ -68,7 +79,10 @@ async fn wait_for_probe(
             .as_mut()
             .reset(tokio::time::Instant::now() + CLAUDE_STOP_KILL_GRACE);
         if let Err(error) = tree.ask_tree_to_stop().await {
-            tracing::warn!(%error, "the Claude Code probe tree could not be asked to stop");
+            tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "the short Claude Code process tree could not be asked to stop"
+            );
         }
     }
     let status = tree.end_tree_with_status().await?;

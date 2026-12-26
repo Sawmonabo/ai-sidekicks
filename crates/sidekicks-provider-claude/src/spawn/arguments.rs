@@ -25,8 +25,13 @@ pub(crate) const NO_BUILT_IN_TOOLS: [&str; 2] = ["--tools", ""];
 /// Deny tools from every server, including those loaded by mandatory policy.
 pub(crate) const NO_MCP_TOOLS: [&str; 2] = ["--disallowedTools", "mcp__*"];
 
+const SETTING_SOURCES: &str = "--setting-sources";
+
 /// An empty list keeps all of the person's settings files out of a process.
-pub(crate) const NO_SETTING_SOURCES: [&str; 2] = ["--setting-sources", ""];
+pub(crate) const NO_SETTING_SOURCES: [&str; 2] = [SETTING_SOURCES, ""];
+
+/// Keep project and local files above a neutral working folder out of an account read.
+pub(crate) const USER_SETTING_SOURCES: [&str; 2] = [SETTING_SOURCES, "user"];
 
 /// The flag that names a file of MCP servers Claude Code loads beside its own sources; given twice,
 /// the later file wins a name both hold.

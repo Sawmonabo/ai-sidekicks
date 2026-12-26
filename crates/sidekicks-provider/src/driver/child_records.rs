@@ -291,12 +291,6 @@ async fn record_child(
 }
 
 impl ChildRecord {
-    /// Whether the child and its descendants share a private read folder that
-    /// must stay in place until the whole tree has ended.
-    pub fn holds_read_folder(&self) -> bool {
-        self.intent.temporary.get().is_some()
-    }
-
     /// Ends jobs that left the launcher's process tree. Wait for this before retiring a
     /// protected terminal so a failed sweep still leaves its record for recovery.
     pub(crate) async fn end_detached_jobs(&self) -> io::Result<()> {

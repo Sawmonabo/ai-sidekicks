@@ -15,7 +15,8 @@ use tokio::time::Instant;
 
 use super::{
     ClaudeCodeProcess, ClaudeOutputReader, ClaudeProcessAccount, ClaudeProcessEnd,
-    ClaudeProcessLaunch, ClaudeProcessListener, ClaudeStreamFrame, wait_out_startup_deadline,
+    ClaudeProcessLaunch, ClaudeProcessLifetime, ClaudeProcessListener, ClaudeStreamFrame,
+    wait_out_startup_deadline,
 };
 use crate::session::control_requests::ClaudeControlRequests;
 use crate::session::transport::inbound::ClaudeInboundRequestEvent;
@@ -53,6 +54,7 @@ async fn a_stop_with_a_deadline_kills_a_process_that_ignores_its_input_and_its_s
     let spawner =
         Spawner::new(tokio::runtime::Handle::current()).expect("the spawner thread starts");
     let launch = ClaudeProcessLaunch {
+        lifetime: ClaudeProcessLifetime::Session,
         guest: None,
         start: ProgramStart {
             program: PathBuf::from("/bin/sh"),

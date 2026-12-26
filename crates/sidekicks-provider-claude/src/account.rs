@@ -13,7 +13,7 @@ use sidekicks_contracts::provider::account::record::{ProviderAccountId, Provider
 use sidekicks_contracts::provider::account::sign_in::ProviderSignInArm;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
-use sidekicks_platforms::PathRules;
+use sidekicks_platforms::{PathRules, Spawner};
 use sidekicks_provider::account::command::preferred_guest;
 use sidekicks_provider::account::credential_home::{CredentialHome, home_account};
 use sidekicks_provider::account::read_folder::{ReadFolder, ReadFolderSelection};
@@ -200,6 +200,23 @@ impl ClaudeProbeFolders {
     }
 }
 
+/// Reject a changed credential store or configuration home before trusting a read.
+pub(crate) async fn verify_account_home(
+    spawner: &Spawner,
+    guest: Option<&GuestHome>,
+    folders: &ProviderAccountFolders,
+) -> Result<(), DriverError> {
+    folders.verify().await.map_err(crate::lifecycle::internal)?;
+    if let Some(guest) = guest {
+        let account =
+            home_account(&folders.configuration_folder).map_err(crate::lifecycle::internal)?;
+        guest
+            .check_account_home(spawner, &DESCRIPTOR, &account)
+            .await?;
+    }
+    Ok(())
+}
+
 impl ClaudeAccountCommand {
     fn selection(
         &self,
@@ -221,14 +238,12 @@ impl ClaudeAccountCommand {
         sources: &ClaudeAccountProcessSources,
         folders: &ProviderAccountFolders,
     ) -> Result<(), DriverError> {
-        folders.verify().await.map_err(crate::lifecycle::internal)?;
-        if let Some(guest) = &self.executable.guest {
-            let account =
-                home_account(&folders.configuration_folder).map_err(crate::lifecycle::internal)?;
-            guest
-                .check_account_home(&sources.0.spawner, &DESCRIPTOR, &account)
-                .await?;
-        }
+        verify_account_home(
+            &sources.0.spawner,
+            self.executable.guest.as_deref(),
+            folders,
+        )
+        .await?;
         if let Some(folder) = &self.temporary {
             let (selected, _) = sources
                 .command_folders(&self.executable, folders)

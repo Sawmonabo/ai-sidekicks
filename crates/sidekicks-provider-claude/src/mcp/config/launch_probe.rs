@@ -37,7 +37,7 @@ use crate::mcp::loads::{CONNECTORS_SWITCH_VARIABLE, read_probe_load};
 use crate::mcp::precedence::claude_reported_server_name;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{
-    CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeLaunchToken, ClaudeProcessLaunch,
+    CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeLaunchToken, ClaudeProcessLaunch, ClaudeProcessLifetime,
 };
 use crate::session::rules::CLAUDE_USER_SETTINGS_FILE;
 use crate::spawn::launch::ClaudeProcessLauncher;
@@ -345,6 +345,7 @@ impl ClaudeLaunchProbe<'_> {
         home.verify().await.map_err(io::Error::other)?;
         let folders = ClaudeProbeFolders::with_temporary(self.payer.clone(), home.selection());
         let launch = ClaudeProcessLaunch {
+            lifetime: ClaudeProcessLifetime::Short,
             guest: self.executable.guest.clone(),
             start: self.executable.start.clone(),
             arguments: compose_claude_control_only_arguments(None),

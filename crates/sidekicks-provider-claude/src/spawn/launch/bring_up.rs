@@ -39,7 +39,8 @@ use crate::session::inspector_reads::ClaudeMemoryAnswer;
 use crate::session::permission_level::claude_permission_mode_for;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{
-    ClaudeCodeProcess, ClaudeProcessLaunch, ClaudeProcessListener, ClaudeTurnHolds,
+    ClaudeCodeProcess, ClaudeProcessLaunch, ClaudeProcessLifetime, ClaudeProcessListener,
+    ClaudeTurnHolds,
 };
 use crate::session::rules::ClaudeRulesError;
 use crate::session::transport::channel::ClaudeProcessChannel;
@@ -323,6 +324,7 @@ pub(crate) async fn bring_up_claude_process(
     let process = launcher
         .start(
             ClaudeProcessLaunch {
+                lifetime: ClaudeProcessLifetime::Session,
                 guest: executable.guest.clone(),
                 start: executable.start.clone(),
                 arguments,

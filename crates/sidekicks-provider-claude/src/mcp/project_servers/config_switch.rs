@@ -22,7 +22,7 @@ use crate::mcp::machine_probe::ClaudeMcpProbeHome;
 use crate::session::errors::{ClaudeSessionError, ClaudeSessionUnavailableReason};
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::process::account::ClaudeProcessAccount;
-use crate::session::process::{ClaudeCodeProcess, ClaudeProcessLaunch};
+use crate::session::process::{ClaudeCodeProcess, ClaudeProcessLaunch, ClaudeProcessLifetime};
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::ClaudeControlRequest;
 use crate::spawn::arguments::{CLAUDE_MCP_CONFIG_FLAG, CLAUDE_NO_MCP_SERVERS, NO_SETTING_SOURCES};
@@ -205,6 +205,7 @@ fn compose_config_switch_launch(
         stand_in.to_string(),
     ]);
     ClaudeProcessLaunch {
+        lifetime: ClaudeProcessLifetime::Short,
         guest,
         start,
         arguments,

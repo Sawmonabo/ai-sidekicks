@@ -45,6 +45,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 pub(crate) use self::account::ClaudeLaunchToken;
 use self::account::ClaudeProcessAccount;
+pub(crate) use self::child::ClaudeProcessLifetime;
 use self::child::own_child;
 use self::stdin::{ClaudeInputWriter, LineGuard};
 use crate::DESCRIPTOR;
@@ -89,6 +90,8 @@ pub(crate) type ClaudeProcessEnd = Result<ProcessExit, Arc<io::Error>>;
 
 /// What one Claude Code process runs and for whom.
 pub(crate) struct ClaudeProcessLaunch {
+    /// Whether helpers may outlive their parent.
+    pub(crate) lifetime: ClaudeProcessLifetime,
     /// The distribution where this process and its files live.
     pub(crate) guest: Option<std::sync::Arc<sidekicks_provider::wsl::GuestHome>>,
     /// The resolved program and the arguments put before the command line.
@@ -507,7 +510,7 @@ impl ClaudeCodeProcess {
                 Ok(process) => Some(process),
                 Err(error) => {
                     tracing::warn!(
-                        %error,
+                        error = &error as &(dyn Error + 'static),
                         "the Claude Code process could not be pinned for its command channel"
                     );
                     None
@@ -537,7 +540,7 @@ impl ClaudeCodeProcess {
                         .expect("the process's standard error is piped"),
                 ),
                 ends: Arc::new(ends_sender),
-                wait: own_child(child, record, private_files, ends).boxed(),
+                wait: own_child(child, record, private_files, ends, launch.lifetime).boxed(),
             }
         };
         let identity = ProviderProcessIdentity {

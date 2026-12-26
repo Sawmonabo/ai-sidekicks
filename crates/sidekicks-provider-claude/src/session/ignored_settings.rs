@@ -1,7 +1,7 @@
 //! The settings a Claude Code process runs without, raised as the session's `settingsIgnored`
 //! notices in Claude Code's own words: each file or key its `get_settings` reply says it dropped,
 //! asked as the process starts and again after each settings file's change; a managed
-//! `cleanupPeriodDays` below the daemon’s retention and each malformed entry `claude doctor` skipped
+//! `cleanupPeriodDays` below app retention and each malformed entry `claude doctor` skipped
 //! while the rest of its file loaded, which no reply names. A notice on the account folder's copy
 //! of the person's settings names the person's own file. Each notice names the lead whose process
 //! reported it. Each start's first reading posts every notice it finds; a reading of an earlier
@@ -44,7 +44,7 @@ use crate::session::ignored_settings::doctor::{
 use crate::session::memory::CLAUDE_AUTO_MEMORY_SETTING;
 use crate::session::permissions::hold_claude_permission_sends;
 use crate::session::person_files::{ClaudePersonFiles, provider_path};
-use crate::session::settings_file::read_claude_managed_setting;
+use crate::session::settings_file::{find_claude_setting, read_claude_managed_setting};
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{
@@ -156,23 +156,20 @@ pub(crate) fn read_claude_settings_report(reply: &ClaudeSettingsReply) -> Claude
         .collect();
     ClaudeSettingsReport {
         dropped,
-        retention: find_deciding_source(reply, CLAUDE_CLEANUP_PERIOD_SETTING, Value::as_f64),
+        retention: find_deciding_source(reply, &[CLAUDE_CLEANUP_PERIOD_SETTING])
+            .and_then(|(source, days)| Some((source.to_owned(), days.as_f64()?))),
         managed_memory: read_claude_managed_memory(reply),
     }
 }
 
 /// The managed value only when the same response says it took effect.
 pub(crate) fn read_claude_managed_memory(reply: &ClaudeSettingsReply) -> Option<bool> {
-    let auto_memory_enabled = reply
-        .effective
-        .as_ref()
-        .and_then(|effective| effective.get(CLAUDE_AUTO_MEMORY_SETTING))
-        .and_then(Value::as_bool);
-    find_deciding_source(reply, CLAUDE_AUTO_MEMORY_SETTING, Value::as_bool)
-        .filter(|(source, value)| {
-            source == POLICY_SETTINGS_SOURCE && Some(*value) == auto_memory_enabled
-        })
-        .map(|(_, value)| value)
+    let (POLICY_SETTINGS_SOURCE, value) =
+        effective_setting_source(reply, &[CLAUDE_AUTO_MEMORY_SETTING])?
+    else {
+        return None;
+    };
+    value.as_bool()
 }
 
 /// The same managed restriction applies on a press and before the next turn.
@@ -180,25 +177,30 @@ pub(super) fn blocking_memory_policy(managed: Option<bool>, requested: bool) -> 
     managed.filter(|setting| *setting != requested)
 }
 
-// The source whose value of `key` is in force, as `reply` lists them, and that value as `select`
-// takes it; `None` where no source sets it. Claude Code lists its sources lowest first, so the
-// last that sets the key decides.
-fn find_deciding_source<Setting>(
-    reply: &ClaudeSettingsReply,
-    key: &str,
-    select: impl Fn(&Value) -> Option<Setting>,
-) -> Option<(String, Setting)> {
-    reply
-        .sources
-        .as_ref()
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .rev()
-        .find_map(|source| {
-            let value = select(source.get("settings")?.get(key)?)?;
-            Some((source.get("source")?.as_str()?.to_owned(), value))
-        })
+/// Attribute a scalar only when the last source setting that exact key agrees with the merge.
+/// An unrelated key in the same object cannot establish the source.
+pub(crate) fn effective_setting_source<'a>(
+    reply: &'a ClaudeSettingsReply,
+    path: &[&str],
+) -> Option<(&'a str, &'a Value)> {
+    let effective = find_claude_setting(reply.effective.as_ref()?.as_object()?, path)?;
+    let (source, value) = find_deciding_source(reply, path)?;
+    (effective == value).then_some((source, effective))
+}
+
+// Claude Code lists sources lowest first. Never skip an unreadable higher source and
+// credit a lower one, even if the two values might be identical.
+fn find_deciding_source<'a>(
+    reply: &'a ClaudeSettingsReply,
+    path: &[&str],
+) -> Option<(&'a str, &'a Value)> {
+    for row in reply.sources.as_ref()?.as_array()?.iter().rev() {
+        let settings = row.get("settings")?.as_object()?;
+        if let Some(value) = find_claude_setting(settings, path) {
+            return Some((row.get("source")?.as_str()?, value));
+        }
+    }
+    None
 }
 
 impl ClaudeSettingsWatch {
