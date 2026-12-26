@@ -1,8 +1,13 @@
-// Whether one of the pane edges around a view is being dragged, carried as React context. The pane
-// layout provides it around the conversation, whose transcript holds its follow of the bottom
-// while it is on, so text arriving mid-drag cannot pull the text under the hand.
-
 import { createContext } from "react";
 
-/** Whether a pane edge or the stack divider is being dragged; `false` outside any pane layout. */
-export const PaneEdgeDragContext: React.Context<boolean> = createContext(false);
+/** Drag state for the views under a divider, including drags outside their own layout. */
+export interface PaneEdgeDrag {
+  readonly isInert: boolean;
+  readonly isResizing: boolean;
+  readonly onResizingChange: (held: boolean) => void;
+}
+
+/** The nearest layout receives each edge's drag and shares its hold with all its readers. */
+export const PaneEdgeDragContext: React.Context<PaneEdgeDrag | undefined> = createContext<
+  PaneEdgeDrag | undefined
+>(undefined);

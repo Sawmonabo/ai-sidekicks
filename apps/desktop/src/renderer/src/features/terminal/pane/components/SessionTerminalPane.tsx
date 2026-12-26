@@ -12,7 +12,7 @@
 // while it was not shown, the pane shut included, carries a quiet mark until it is shown; nothing
 // rings or is said.
 
-import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useId, useLayoutEffect, useMemo, useState } from "react";
 
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { TerminalId, TerminalListEntry } from "@ai-sidekicks/contracts/terminal";
@@ -71,7 +71,6 @@ export function SessionTerminalPane(props: SessionTerminalPaneProps): React.JSX.
     }
   }, [terminals, activeTerminalId, split, history, isFocused]);
   const splitId = useId();
-  const top = useRef<HTMLDivElement>(null);
   const [height, setHeight] = useState<number>();
   const [preview, setPreview] = useState<number>();
   const [isResizing, setIsResizing] = useState(false);
@@ -179,7 +178,6 @@ export function SessionTerminalPane(props: SessionTerminalPaneProps): React.JSX.
               hidden={!isShown}
               className="meridian-terminal-pane__shell"
               id={isTop ? splitId : undefined}
-              ref={isTop ? top : undefined}
               style={isTop ? { flexBasis: preview ?? height ?? "50%" } : undefined}
               data-top={isTop || undefined}
               onFocusCapture={() => {
@@ -206,10 +204,9 @@ export function SessionTerminalPane(props: SessionTerminalPaneProps): React.JSX.
                     growKey="ArrowDown"
                     labelledBy={splitId + "-name"}
                     controls={splitId}
-                    measure={() => {
-                      const sizePx = top.current?.clientHeight ?? 0;
-                      const total = top.current?.parentElement?.clientHeight ?? 0;
-                      return { sizePx, minimumPx: total / 5, maximumPx: total * 0.8 };
+                    measureLimits={(top) => {
+                      const total = top.parentElement?.getBoundingClientRect().height ?? 0;
+                      return { minimumPx: total / 5, maximumPx: total * 0.8 };
                     }}
                     onPreview={setPreview}
                     onSet={setHeight}

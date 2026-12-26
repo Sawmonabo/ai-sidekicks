@@ -32,11 +32,12 @@ import {
 import { NotificationsList } from "../NotificationsList/NotificationsList.js";
 import { AppFrame } from "./AppFrame.js";
 import { useMarkAttentionSeen } from "./hooks/useMarkAttentionSeen.js";
+import { useSessionsTrackWidth } from "./hooks/useSessionsTrackWidth.js";
 import { useRailChords } from "./hooks/useRailChords.js";
 
 /** What the window hands `AppShell`: its store, screens, palette and chords, and the screen. */
 export interface AppShellProps {
-  readonly context: Pick<ScreenContext, "frameStore" | "bridge">;
+  readonly context: Pick<ScreenContext, "frameStore" | "bridge" | "uiStateStore">;
   readonly isActiveWindow: boolean;
   /** The screen registry the window mounts through, for warming a destination on selection. */
   readonly screenRegistry: ScreenRegistry;
@@ -87,6 +88,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
       !palette.open &&
       !isModalDialogOpen,
   );
+  const sessionsTrackWidth = useSessionsTrackWidth(context.uiStateStore);
   const sessionsListId = useId();
   const notificationsListId = useId();
   const railChords = useRailChords(props.readBoundChord);
@@ -146,6 +148,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
         },
         isUpdateStaged: props.isUpdateStaged,
       }}
+      sessionsTrackWidth={sessionsTrackWidth}
       sessionsTrack={
         sessionsTrackList === "sessions" || isSessionDetail ? (
           <section id={sessionsListId} aria-label="Sessions">

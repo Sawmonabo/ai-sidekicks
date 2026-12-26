@@ -8,6 +8,8 @@ import {
   recordRefusedMemberPaths,
   type RefusedMemberIssues,
 } from "#renderer/lib/diagnostic-capture/refused-member-record.js";
+import { Emitter } from "#renderer/lib/emitter.js";
+import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
 import { isWireRecord } from "#renderer/lib/wire/record.js";
 import { isPaneKind, type BlockPaneKind } from "#renderer/routing/panes/kinds.js";
@@ -40,12 +42,24 @@ export interface PaneSizes {
 /** The kept record: each pane kind's sizes, in CSS px, only those a person set. */
 type KeptPaneSizesRecord = Readonly<Record<string, Readonly<Record<string, number>>>>;
 
+interface SizeChange {
+  readonly kind: BlockPaneKind;
+  readonly member: string;
+  readonly sizePx: number | undefined;
+}
+
 /** The sizes before any was set or read: every pane at its opening size. */
 const NO_KEPT_SIZES: KeptPaneSizesRecord = {};
 
 /** The kept pane sizes for this install, durable. One per durable store. */
 export class KeptPaneSizes {
   readonly #state: DurableViewState<KeptPaneSizesRecord>;
+  readonly #changes = new Emitter<void>("kept pane sizes");
+  // At most one pending change per size, including an explicit reset to its default.
+  readonly #pending = new Map<string, SizeChange>();
+  #hydration: Promise<void> | undefined;
+  #isHydrated = false;
+  #draft = NO_KEPT_SIZES;
   #sizesOf: { readonly record: KeptPaneSizesRecord; readonly sizes: PaneSizes } | undefined;
 
   public constructor(store: UiStateStore) {
@@ -56,11 +70,14 @@ export class KeptPaneSizes {
       initial: NO_KEPT_SIZES,
       narrow: narrowKeptPaneSizes,
     });
+    this.#state.subscribe(() => {
+      if (this.#isHydrated) this.#changes.emit();
+    });
   }
 
   /** The sizes now: the same object until the record changes, for `useSyncExternalStore`. */
   public get sizes(): PaneSizes {
-    const record = this.#state.value;
+    const record = this.#isHydrated ? this.#state.value : this.#draft;
     if (this.#sizesOf?.record !== record) {
       this.#sizesOf = { record, sizes: sizesOf(record) };
     }
@@ -74,16 +91,19 @@ export class KeptPaneSizes {
 
   /** Be told when the sizes or the last refusal change. */
   public subscribe(sink: () => void): Unsubscribe {
-    return this.#state.subscribe(sink);
+    return this.#changes.subscribe(sink);
   }
 
   /** Reads the kept record once; a size set before it lands is not overwritten. */
-  public async hydrate(): Promise<void> {
-    await this.#state.hydrate();
+  public hydrate(): Promise<void> {
+    this.#hydration ??= this.#read();
+    return this.#hydration;
   }
 
   /** Released when the durable store is replaced. Terminal. */
   public dispose(): void {
+    this.#pending.clear();
+    this.#changes.clear();
     this.#state.dispose();
   }
 
@@ -102,26 +122,44 @@ export class KeptPaneSizes {
     this.#setMember("terminal", STACKED_HEIGHT_MEMBER, heightPx);
   }
 
+  async #read(): Promise<void> {
+    await this.#state.hydrate();
+    let record = this.#state.value;
+    for (const change of this.#pending.values()) record = withSize(record, change);
+    this.#pending.clear();
+    this.#isHydrated = true;
+    // Publish only the merged record, so no pane briefly reverts to the saved size.
+    if (record === this.#state.value) this.#changes.emit();
+    else await this.#state.commit(record);
+  }
+
   #setMember(kind: BlockPaneKind, member: string, sizePx: number | undefined): void {
-    const record = this.#state.value;
-    if (record[kind]?.[member] === sizePx) {
+    const change = { kind, member, sizePx };
+    if (!this.#isHydrated) {
+      if (this.#pending.size === 0) void pendingSaves.writing(this.hydrate());
+      this.#pending.set(kind + "." + member, change);
+      this.#draft = withSize(this.#draft, change);
+      this.#changes.emit();
       return;
     }
-    const kindSizes: Record<string, number> = { ...record[kind] };
-    if (sizePx === undefined) {
-      delete kindSizes[member];
-    } else {
-      kindSizes[member] = sizePx;
-    }
-    const next: Record<string, Readonly<Record<string, number>>> = { ...record };
-    if (Object.keys(kindSizes).length === 0) {
-      delete next[kind];
-    } else {
-      next[kind] = kindSizes;
-    }
-    // Not awaited: a refused write is kept as the last refusal, which the screen reads.
-    void this.#state.commit(next);
+    const record = this.#state.value;
+    const next = withSize(record, change);
+    if (next !== record) void this.#state.commit(next);
   }
+}
+
+function withSize(
+  record: KeptPaneSizesRecord,
+  { kind, member, sizePx }: SizeChange,
+): KeptPaneSizesRecord {
+  if (record[kind]?.[member] === sizePx) return record;
+  const sizes: Record<string, number> = { ...record[kind] };
+  if (sizePx === undefined) delete sizes[member];
+  else sizes[member] = sizePx;
+  const next: Record<string, Readonly<Record<string, number>>> = { ...record };
+  if (Object.keys(sizes).length === 0) delete next[kind];
+  else next[kind] = sizes;
+  return next;
 }
 
 /** The sizes a record holds, read by kind. */

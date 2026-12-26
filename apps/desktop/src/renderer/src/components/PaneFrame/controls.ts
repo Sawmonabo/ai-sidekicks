@@ -31,7 +31,6 @@ export interface PaneControls {
   readonly fileColumn?: {
     readonly widthPx: number | undefined;
     readonly setWidth: (widthPx: number | undefined) => void;
-    readonly onResizingChange: (isResizing: boolean) => void;
   };
   /** The id the pane's own name carries, which names the host's resize edges for this pane. */
   readonly titleId?: string;

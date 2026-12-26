@@ -5,8 +5,9 @@
 import { memo, useCallback, useId, useMemo, useRef } from "react";
 
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
-import { PaneEdge, type PaneEdgeReading } from "#renderer/components/PaneEdge/PaneEdge.js";
+import { PaneEdge, type PaneEdgeProps } from "#renderer/components/PaneEdge/PaneEdge.js";
 import { PaneControlsContext, type PaneControls } from "#renderer/components/PaneFrame/controls.js";
+import type { ElementResizeWatch } from "#renderer/lib/element-resize.js";
 import { useRootFontSizePx } from "#renderer/hooks/useRootFontSizePx.js";
 import { type PaneContext } from "#renderer/registries/panes/context.js";
 import { type PaneRegistry } from "#renderer/registries/panes/registry.js";
@@ -46,15 +47,15 @@ export interface SessionPaneSlotProps {
   /** Registers the pane's header as the grip it is dragged by; absent while it cannot move. */
   readonly registerDragHandle: ((element: HTMLElement | null) => void) | undefined;
   /** The widest a pane may be dragged, in CSS px, measured at the moment of asking. */
-  readonly measureWidthCeilingPx: () => number;
+  readonly measureWidthCeilingPx: (watch?: ElementResizeWatch) => number;
+  readonly isLastSized: boolean;
   /** The stacked terminal's height and its limits, for the divider between it and the row. */
-  readonly measureTerminalHeight: () => PaneEdgeReading;
+  readonly measureTerminalHeight: PaneEdgeProps["measureLimits"];
   readonly previewTerminalHeight: (heightPx: number | undefined) => void;
   readonly fileColumnWidthPx: number | undefined;
   readonly onSetFileColumnWidth: (widthPx: number | undefined) => void;
   readonly onSetWidth: (kind: BlockPaneKind, widthPx: number | undefined) => void;
   readonly onSetTerminalHeight: (heightPx: number | undefined) => void;
-  readonly onResizingChange: (isResizing: boolean) => void;
   readonly onFocus: (paneId: string) => void;
   readonly onDetach?: ((pane: SessionPane) => void) | undefined;
   readonly onClose: (paneId: string) => void;
@@ -92,7 +93,6 @@ export const SessionPaneSlot: React.NamedExoticComponent<SessionPaneSlotProps> =
               fileColumn: {
                 widthPx: props.fileColumnWidthPx,
                 setWidth: props.onSetFileColumnWidth,
-                onResizingChange: props.onResizingChange,
               },
             }
           : {}),
@@ -125,7 +125,6 @@ export const SessionPaneSlot: React.NamedExoticComponent<SessionPaneSlotProps> =
         pane.kind,
         props.fileColumnWidthPx,
         props.onSetFileColumnWidth,
-        props.onResizingChange,
         onToggleFullWidth,
         pane.paneId,
         props.registerDragHandle,
@@ -139,16 +138,12 @@ export const SessionPaneSlot: React.NamedExoticComponent<SessionPaneSlotProps> =
       onFocus(pane.paneId);
     }, [onFocus, pane.paneId]);
 
-    // A new reading whenever the kept width or the text size changes, so the edge reports it
-    // again. The pane's own width, not what a narrow view draws it at: a press grows what the
-    // person set, from where the edge draws it.
-    const measureWidth = useCallback(
-      (): PaneEdgeReading => ({
-        sizePx: widthPx ?? rule.widthRem * rootPx,
+    const measureWidth = useCallback<PaneEdgeProps["measureLimits"]>(
+      (_pane, watch) => ({
         minimumPx: rule.floorRem * rootPx,
-        maximumPx: measureWidthCeilingPx(),
+        maximumPx: measureWidthCeilingPx(watch),
       }),
-      [rule, widthPx, rootPx, measureWidthCeilingPx],
+      [rule, rootPx, measureWidthCeilingPx],
     );
     const previewWidth = useCallback((previewPx: number | undefined) => {
       if (previewPx === undefined) {
@@ -185,6 +180,7 @@ export const SessionPaneSlot: React.NamedExoticComponent<SessionPaneSlotProps> =
         className="meridian-pane-layout__pane"
         data-pane-id={pane.paneId}
         data-placement={props.placement}
+        data-last-sized={props.isLastSized || undefined}
         data-full-width={isFullWidth ? "" : undefined}
         ref={registerSlot}
         style={style}
@@ -203,10 +199,9 @@ export const SessionPaneSlot: React.NamedExoticComponent<SessionPaneSlotProps> =
             labelledBy={titleId}
             controls={slotId}
             growKey={props.side === "right" ? "ArrowLeft" : "ArrowRight"}
-            measure={measureWidth}
+            measureLimits={measureWidth}
             onPreview={previewWidth}
             onSet={setWidth}
-            onResizingChange={props.onResizingChange}
           />
         ) : null}
         {hasHeightEdge ? (
@@ -214,10 +209,9 @@ export const SessionPaneSlot: React.NamedExoticComponent<SessionPaneSlotProps> =
             labelledBy={titleId}
             controls={slotId}
             growKey={props.terminalPlace === "below" ? "ArrowUp" : "ArrowDown"}
-            measure={props.measureTerminalHeight}
+            measureLimits={props.measureTerminalHeight}
             onPreview={props.previewTerminalHeight}
             onSet={props.onSetTerminalHeight}
-            onResizingChange={props.onResizingChange}
           />
         ) : null}
       </div>

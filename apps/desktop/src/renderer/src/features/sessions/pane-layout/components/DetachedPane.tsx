@@ -1,4 +1,6 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
+import { PaneEdgeDragContext } from "#renderer/components/PaneEdge/drag-context.js";
+import { usePaneEdgeDrag } from "#renderer/components/PaneEdge/hooks/usePaneEdgeDrag.js";
 import { PaneControlsContext } from "#renderer/components/PaneFrame/controls.js";
 import { useRootFontSizePx } from "#renderer/hooks/useRootFontSizePx.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
@@ -46,7 +48,7 @@ export function DetachedPane({
   const sizes = useKeptPaneSizes(uiStateStore);
   const pane = useRef<HTMLDivElement>(null);
   const dismissals = useSessionDismissals(pane);
-  const [isResizing, setResizing] = useState(false);
+  const edgeDrag = usePaneEdgeDrag();
   const root = useRootFontSizePx();
   const descriptor = paneRegistry.descriptorFor(address.kind);
   useEffect(() => {
@@ -71,45 +73,45 @@ export function DetachedPane({
           onReturn();
         }
       }}
-      data-resizing={isResizing || undefined}
       style={{ display: "flex", height: "100%" }}
     >
-      <PaneControlsContext
-        value={{
-          onClose: onReturn,
-          window: {
-            label: returning ? "Returning to session…" : "Return to session",
-            toggle: onReturn,
-          },
-          ...(address.kind === "diff"
-            ? {
-                fileColumn: {
-                  widthPx: sizes.fileColumnWidthPx,
-                  setWidth: sizes.setFileColumnWidth,
-                  onResizingChange: setResizing,
-                },
-              }
-            : {}),
-        }}
-      >
-        <ViewDismissalsContext value={dismissals.view}>
-          <RunningCommands bridge={bridge} sessionStore={showCommands ? sessionStore : undefined}>
-            <PaneBody
-              descriptor={descriptor}
-              context={{
-                ...address,
-                paneId: windowId,
-                bridge,
-                frameStore,
-                sessionStore,
-                uiStateStore,
-                draftStore,
-              }}
-              isSessionOpen={sessionStore !== undefined}
-            />
-          </RunningCommands>
-        </ViewDismissalsContext>
-      </PaneControlsContext>
+      <PaneEdgeDragContext value={edgeDrag}>
+        <PaneControlsContext
+          value={{
+            onClose: onReturn,
+            window: {
+              label: returning ? "Returning to session…" : "Return to session",
+              toggle: onReturn,
+            },
+            ...(address.kind === "diff"
+              ? {
+                  fileColumn: {
+                    widthPx: sizes.fileColumnWidthPx,
+                    setWidth: sizes.setFileColumnWidth,
+                  },
+                }
+              : {}),
+          }}
+        >
+          <ViewDismissalsContext value={dismissals.view}>
+            <RunningCommands bridge={bridge} sessionStore={showCommands ? sessionStore : undefined}>
+              <PaneBody
+                descriptor={descriptor}
+                context={{
+                  ...address,
+                  paneId: windowId,
+                  bridge,
+                  frameStore,
+                  sessionStore,
+                  uiStateStore,
+                  draftStore,
+                }}
+                isSessionOpen={sessionStore !== undefined}
+              />
+            </RunningCommands>
+          </ViewDismissalsContext>
+        </PaneControlsContext>
+      </PaneEdgeDragContext>
     </div>
   );
 }

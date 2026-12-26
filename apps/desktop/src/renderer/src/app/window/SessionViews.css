@@ -17,8 +17,25 @@
   outline: none;
 }
 
-.meridian-session-views__view + .meridian-session-views__view {
-  border-inline-start: 1px solid var(--meridian-edge);
+/* The floor can change with text size or an opening pane while the view
+   itself stays the same width. Its divider watches both neighbors' floors. */
+.meridian-session-views__floor {
+  position: absolute;
+  visibility: hidden;
+  inline-size: 0;
+  min-inline-size: inherit;
+  block-size: 0;
+}
+
+.meridian-session-views__view + .meridian-session-views__view::before {
+  position: absolute;
+  z-index: 1;
+  inset-block: 0;
+  inset-inline-start: 0;
+  inline-size: 1px;
+  background: var(--meridian-edge);
+  pointer-events: none;
+  content: "";
 }
 
 .meridian-session-views__view[data-reorder-lifted] {

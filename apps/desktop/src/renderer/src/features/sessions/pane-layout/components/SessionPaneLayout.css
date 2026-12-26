@@ -7,6 +7,7 @@
  */
 .meridian-pane-layout {
   position: relative;
+  container-type: inline-size;
   display: grid;
   grid-template-columns: minmax(var(--meridian-conversation-floor), 1fr) minmax(0, max-content);
   grid-template-rows: minmax(0, 1fr);
@@ -106,6 +107,17 @@
   inline-size: var(--meridian-pane-width-live, var(--meridian-pane-width));
   min-inline-size: var(--meridian-pane-floor);
   min-height: 0;
+}
+
+/* A preview starts at the drawn width. Shrinking it a second time would make
+   the divider jump on press. Keep the same allocation when the person lets go. */
+.meridian-pane-layout__row > .meridian-pane-layout__pane:has(> [role="separator"][data-held]),
+.meridian-pane-layout__row:not(:has(> .meridian-pane-layout__pane > [role="separator"][data-held]))
+  > .meridian-pane-layout__pane[data-last-sized]:not([data-full-width]) {
+  flex-shrink: 0;
+  /* The row can scroll past the visible block. Cap the held preference against
+     the whole layout less the conversation, even when the row is wider. */
+  max-inline-size: calc(100cqi - var(--meridian-conversation-floor));
 }
 
 /* Alone in the block, the terminal keeps its own width, narrowing toward its floor. */

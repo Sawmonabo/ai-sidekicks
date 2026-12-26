@@ -9,7 +9,7 @@ import { useDiffRowHeightPx } from "../hooks/useDiffRowHeightPx.js";
 import type { ReviewAnnotations } from "../review.js";
 
 import { DIFF_VIEWPORT_FALLBACK_HEIGHT_PX } from "../measures.js";
-import { PaneEdge } from "#renderer/components/PaneEdge/PaneEdge.js";
+import { PaneEdge, type PaneEdgeLimits } from "#renderer/components/PaneEdge/PaneEdge.js";
 import { usePaneControls } from "#renderer/components/PaneFrame/usePaneControls.js";
 import { useRootFontSizePx } from "#renderer/hooks/useRootFontSizePx.js";
 import { observeElementResize } from "#renderer/lib/element-resize.js";
@@ -107,19 +107,25 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
       releaseProbe();
     };
   }, [empty, rowHeight]);
-  const maximumPx = paneWidth * 0.3;
-  const minimumPx = Math.min(maximumPx, 8 * rootSize);
-  const sizePx = Math.min(maximumPx, Math.max(minimumPx, column?.widthPx ?? defaultWidth));
+  const { minimumPx, maximumPx } = columnLimits(paneWidth, rootSize);
+  const sizePx = Math.min(
+    maximumPx,
+    Math.max(minimumPx, liveWidth ?? column?.widthPx ?? defaultWidth),
+  );
   const measureColumn = useCallback(
-    () => ({ sizePx, minimumPx, maximumPx }),
-    [sizePx, minimumPx, maximumPx],
+    (element: HTMLElement) =>
+      columnLimits(element.parentElement?.getBoundingClientRect().width ?? 0, rootSize),
+    [rootSize],
   );
   const autoFold = paneWidth > 0 && paneWidth - sizePx < 28 * rootSize;
   const showNarrowFiles = autoFold && revealedAt?.pane === paneWidth && revealedAt.files === sizePx;
   useLayoutEffect(() => {
-    if (revealedAt && !showNarrowFiles) setRevealedAt(undefined);
-  }, [showNarrowFiles, revealedAt]);
-  const showFiles = !standalone && !viewControls.hideFiles && (!autoFold || showNarrowFiles);
+    if (liveWidth === undefined && revealedAt && !showNarrowFiles) setRevealedAt(undefined);
+  }, [showNarrowFiles, revealedAt, liveWidth]);
+  const showFiles =
+    !standalone &&
+    !viewControls.hideFiles &&
+    (liveWidth !== undefined || !autoFold || showNarrowFiles);
   const { folded, toggleFile, toggleAll } = modelViewState;
   const target = review?.target;
   const clock = useBridgeClock();
@@ -190,7 +196,7 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
             id={columnId}
             hidden={!showFiles}
             className="meridian-diff-pane__column"
-            style={{ width: liveWidth ?? (sizePx || undefined) }}
+            style={{ width: sizePx || undefined }}
           >
             <span id={columnTitleId} className="meridian-visually-hidden">
               Changed files
@@ -205,10 +211,9 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
                 controls={columnId}
                 labelledBy={columnTitleId}
                 growKey="ArrowRight"
-                measure={measureColumn}
+                measureLimits={measureColumn}
                 onPreview={setLiveWidth}
                 onSet={column.setWidth}
-                onResizingChange={column.onResizingChange}
               />
             )}
           </div>
@@ -253,4 +258,9 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
       </div>
     </div>
   );
+}
+
+function columnLimits(paneWidth: number, rootSize: number): PaneEdgeLimits {
+  const maximumPx = paneWidth * 0.3;
+  return { minimumPx: Math.min(maximumPx, 8 * rootSize), maximumPx };
 }

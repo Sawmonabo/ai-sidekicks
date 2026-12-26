@@ -20,6 +20,19 @@
 }
 
 .meridian-frame {
+  /* A wide preference yields to a single view before the list and detail separate. */
+  --meridian-track-maximum: calc(
+    100vw - var(--meridian-frame-rail-track) - var(--meridian-window-width-floor)
+  );
+  --meridian-track-available: clamp(
+    var(--meridian-sessions-track-width),
+    var(
+      --meridian-track-preview,
+      var(--meridian-track-preference, var(--meridian-sessions-track-width))
+    ),
+    var(--meridian-track-maximum)
+  );
+  position: relative;
   display: grid;
   grid-template-rows: minmax(0, 1fr);
   grid-template-columns: var(--meridian-frame-rail-track) 0 minmax(0, 1fr);
@@ -34,7 +47,7 @@
    still holds its content. */
 .meridian-frame:is([data-sessions-track="opening"], [data-sessions-track="open"]) {
   grid-template-columns:
-    var(--meridian-frame-rail-track) var(--meridian-sessions-track-width)
+    var(--meridian-frame-rail-track) var(--meridian-track-available)
     minmax(0, 1fr);
 }
 
@@ -43,6 +56,10 @@
 @container style(--meridian-frame-layout: single) {
   .meridian-frame {
     --meridian-track-available: calc(100vw - var(--meridian-frame-rail-track));
+  }
+
+  .meridian-frame__sessions-edge {
+    display: none;
   }
 
   .meridian-frame:is([data-sessions-track="opening"], [data-sessions-track="open"]) {
@@ -75,8 +92,16 @@
 
 /* The grid itself moves, so the screen column slides over as the sessions track opens or closes.
    Only then: a text-size or full-screen change resizes the tracks at once. */
-.meridian-frame:is([data-sessions-track="opening"], [data-sessions-track="closing"]) {
-  transition: grid-template-columns var(--meridian-motion-settle) var(--meridian-ease-settle);
+@media (prefers-reduced-motion: no-preference) {
+  .meridian-frame:is([data-sessions-track="opening"], [data-sessions-track="closing"]):where(
+      :not(:has([role="separator"][data-held]))
+    ) {
+    transition: grid-template-columns var(--meridian-motion-settle) var(--meridian-ease-settle);
+  }
+}
+
+.meridian-frame[data-resizing] {
+  user-select: none;
 }
 
 /* A frame with no rail holds no control, so the whole window is its drag region: with no title
@@ -105,8 +130,19 @@
 
 .meridian-frame__sessions-track > * {
   box-sizing: border-box;
-  inline-size: var(--meridian-track-available, var(--meridian-sessions-track-width));
+  inline-size: var(--meridian-track-available);
   block-size: 100%;
+}
+
+/* The grab zone lies inside the screen, clear of the list's scrollbar. */
+.meridian-frame__sessions-edge {
+  position: absolute;
+  grid-column: 3;
+  grid-row: 1;
+  inset-block: 0;
+  inset-inline-start: 0;
+  inline-size: var(--meridian-pane-edge-width);
+  z-index: 1;
 }
 
 /* Placed by number, so with no track element the column never falls into the empty track. The
@@ -131,6 +167,12 @@
   visibility: hidden;
   pointer-events: none;
   contain: strict;
+}
+
+/* Read the ceiling and floor in one resize delivery, independent of the animated grid. */
+.meridian-frame__track-limits {
+  inline-size: var(--meridian-track-maximum);
+  block-size: var(--meridian-sessions-track-width);
 }
 
 .meridian-frame__banners {

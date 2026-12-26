@@ -414,7 +414,7 @@ export function writeScrollOffset(
 
 /**
  * Scrolls `container` sideways the least distance that brings `item` wholly into view, for
- * `caller`, gliding unless its window asks for reduced motion, and answers what it asked for;
+ * `caller`, gliding unless correcting a resize or the window asks for reduced motion;
  * `undefined` when the item is already in view. The pane block calls it, and holds no
  * `ScrollController`. Throws for a container whose document has no window.
  */
@@ -422,8 +422,9 @@ export function revealInRow(
   container: Element,
   item: Element,
   caller: ScrollCaller,
+  motion?: "instant",
 ): ScrollOffsetWrite | undefined {
-  return revealAlong(container, item, "horizontal", caller);
+  return revealAlong(container, item, "horizontal", caller, motion);
 }
 
 /**
@@ -444,6 +445,7 @@ function revealAlong(
   item: Element,
   axis: ScrollOffsetWrite["axis"],
   caller: ScrollCaller,
+  motion?: "instant",
 ): ScrollOffsetWrite | undefined {
   const view = container.ownerDocument.defaultView;
   if (view === null) {
@@ -466,7 +468,7 @@ function revealAlong(
   if (shift === 0) {
     return undefined;
   }
-  const behavior = prefersReducedMotion(view) ? "instant" : "smooth";
+  const behavior = motion ?? (prefersReducedMotion(view) ? "instant" : "smooth");
   if (isHorizontal) {
     const requestedOffset = container.scrollLeft + shift;
     container.scrollTo({ left: requestedOffset, behavior });

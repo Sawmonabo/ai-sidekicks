@@ -59,6 +59,7 @@
 }
 
 .meridian-composer-attachments__pane {
+  box-sizing: border-box;
   position: relative;
   grid-area: 1 / 2 / -1 / 3;
   display: grid;

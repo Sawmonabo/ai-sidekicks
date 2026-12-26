@@ -8,6 +8,7 @@
   z-index: 1;
   outline: none;
   touch-action: none;
+  app-region: no-drag;
 }
 
 .meridian-pane-edge::after {
@@ -15,7 +16,12 @@
   content: "";
   opacity: 0;
   pointer-events: none;
-  transition: opacity var(--meridian-motion-quick) var(--meridian-ease-settle);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .meridian-pane-edge:not([data-held])::after {
+    transition: opacity var(--meridian-motion-quick) var(--meridian-ease-settle);
+  }
 }
 
 .meridian-pane-edge[data-orientation="vertical"] {

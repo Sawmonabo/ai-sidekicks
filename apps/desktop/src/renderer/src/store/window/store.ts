@@ -314,16 +314,16 @@ export class WindowStore {
     });
   }
 
-  /** Set the adjacent shares at the end of a divider drag. */
-  public resizeViews(index: number, fraction: number): void {
+  /** Keep the two measured shares on release or a keyboard step. */
+  public resizeViews(index: number, leftShare: number, rightShare: number): void {
     const { layout } = this.getState();
     const views = [...layout.views];
     const left = views[index];
     const right = views[index + 1];
     if (!left || !right) return;
-    const total = left.width + right.width;
-    views[index] = { ...left, width: total * fraction };
-    views[index + 1] = { ...right, width: total * (1 - fraction) };
+    if (left.width === leftShare && right.width === rightShare) return;
+    views[index] = { ...left, width: leftShare };
+    views[index + 1] = { ...right, width: rightShare };
     this.#store.setState({ layout: { ...layout, views } });
   }
 

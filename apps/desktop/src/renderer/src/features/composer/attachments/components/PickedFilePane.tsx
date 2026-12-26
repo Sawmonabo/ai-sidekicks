@@ -45,15 +45,15 @@ export function PickedFilePane({
   const { reply, retry } = useDaemonRead(page === 0 ? undefined : read);
   const current = page === 0 ? first : reply?.status === "served" ? reply.value : undefined;
   const content = current && readFileWindow(current.bytes, offset, current.sizeBytes);
-  const measure = useCallback(() => {
-    const minimumPx = CONVERSATION_FLOOR_REM * rem;
-    const available = pane.current?.parentElement?.clientWidth ?? 0;
-    return {
-      minimumPx,
-      maximumPx: Math.max(minimumPx, available - minimumPx),
-      sizePx: pane.current?.clientWidth ?? preview ?? width ?? REVIEW_PANE_WIDTH_REM * rem,
-    };
-  }, [rem, width, preview]);
+  const measureLimits = useCallback(
+    (element: HTMLElement) => {
+      const floor = CONVERSATION_FLOOR_REM * rem;
+      const available = element.parentElement?.getBoundingClientRect().width ?? 0;
+      const maximumPx = Math.max(available / 2, available - floor);
+      return { minimumPx: Math.min(floor, maximumPx), maximumPx };
+    },
+    [rem],
+  );
   useLayoutEffect(() => {
     const element = pane.current;
     element?.focus({ preventScroll: true });
@@ -70,7 +70,10 @@ export function PickedFilePane({
       className="meridian-composer-attachments__pane"
       data-resizing={resizing}
       style={{
-        inlineSize: preview ?? width ?? REVIEW_PANE_WIDTH_REM * rem,
+        inlineSize: Math.max(
+          CONVERSATION_FLOOR_REM * rem,
+          preview ?? width ?? REVIEW_PANE_WIDTH_REM * rem,
+        ),
         maxInlineSize: `max(50cqi, 100cqi - ${String(CONVERSATION_FLOOR_REM)}rem)`,
       }}
       onKeyDown={(event) => {
@@ -82,7 +85,7 @@ export function PickedFilePane({
       }}
     >
       <PaneEdge
-        measure={measure}
+        measureLimits={measureLimits}
         labelledBy={title}
         controls={id}
         growKey="ArrowLeft"

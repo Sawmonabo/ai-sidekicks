@@ -10,15 +10,16 @@
 
 import "./PaneEdge.css";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 
+import { PaneEdgeDragContext } from "./drag-context.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
+import { watchElementsResize, type ElementResizeWatch } from "#renderer/lib/element-resize.js";
 import { rootFontSizePx } from "#renderer/lib/root-font-size.js";
 import { PANE_EDGE_LARGE_STEP_REM, PANE_EDGE_STEP_REM } from "#renderer/styles/palette.js";
 
-/** A size an edge sets and its two limits, in CSS px. */
-export interface PaneEdgeReading {
-  readonly sizePx: number;
+/** The limits of a divider, in CSS px. */
+export interface PaneEdgeLimits {
   readonly minimumPx: number;
   readonly maximumPx: number;
 }
@@ -33,32 +34,77 @@ export interface PaneEdgeProps {
   /** The id of the pane the separator sizes. */
   readonly controls: string;
   readonly growKey: PaneEdgeGrowKey;
-  /**
-   * The size kept now and its limits, measured at the moment of asking. A new function whenever
-   * what it measures changed, the text size included, so the edge reads it again.
-   */
-  readonly measure: () => PaneEdgeReading;
+  /** The edge watches its pane and the parent. Register any other boxes the limits depend on. */
+  readonly measureLimits: (pane: HTMLElement, watch?: ElementResizeWatch) => PaneEdgeLimits;
   /** Draws a size while the edge is dragged, or clears that drawing with `undefined`. */
   readonly onPreview: (sizePx: number | undefined) => void;
   /** Keeps a size, or returns it to its default with `undefined`. */
   readonly onSet: (sizePx: number | undefined) => void;
-  /** Called as a drag begins and ends, so the layout holds its transitions while it runs. */
-  readonly onResizingChange: (isResizing: boolean) => void;
+  /** Which side holds the handle when it sits across the seam from the pane it sizes. */
+  readonly place?: "start" | "end";
+  /** A local styling change inside the layout, such as the split between two shells. */
+  readonly onResizingChange?: (isResizing: boolean) => void;
 }
 
 /** One drag edge. Its orientation follows its grow key: a width edge stands, a height edge lies. */
 export function PaneEdge(props: PaneEdgeProps): React.JSX.Element {
-  const { measure, onPreview, onSet, onResizingChange, growKey } = props;
+  const { measureLimits, controls, onPreview, onSet, onResizingChange, growKey } = props;
+  const layout = useContext(PaneEdgeDragContext);
+  const reportDrag = layout?.onResizingChange;
+  const edgeRef = useRef<HTMLDivElement>(null);
   const isWidth = growKey === "ArrowLeft" || growKey === "ArrowRight";
   const [reading, setReading] = useState<PaneEdgeReading | undefined>(undefined);
   const [isHeld, setIsHeld] = useState(false);
   const dragRef = useRef<EdgeDrag | undefined>(undefined);
 
-  // Read after every render that changes what is measured, once every element it reads is
-  // drawn, so a set is reported as drawn, held by the floor or the ceiling included.
+  // Pair the press with its own layout, even if that layout goes away during capture.
+  useLayoutEffect(() => {
+    if (!isHeld) return;
+    reportDrag?.(true);
+    onResizingChange?.(true);
+    return () => {
+      reportDrag?.(false);
+      onResizingChange?.(false);
+    };
+  }, [isHeld, reportDrag, onResizingChange]);
+
+  // A kept size can be wider than the flex row will give this pane. Read the same
+  // border box for the spoken size, the start of a drag and each keyboard step.
+  const measure = useCallback(
+    (watch?: ElementResizeWatch): PaneEdgeReading | undefined => {
+      const pane = edgeRef.current?.ownerDocument.getElementById(controls);
+      if (!pane) return undefined;
+      watch?.observe(pane);
+      if (pane.parentElement) watch?.observe(pane.parentElement);
+      const box = pane.getBoundingClientRect();
+      const { minimumPx, maximumPx } = measureLimits(pane, watch);
+      const limits = { minimumPx, maximumPx: Math.max(minimumPx, maximumPx) };
+      return { ...limits, sizePx: clamp(isWidth ? box.width : box.height, limits) };
+    },
+    [controls, isWidth, measureLimits],
+  );
+
+  // A keyboard change or a reset can update the pane before resize delivery.
+  // Report that commit before paint, even on consecutive key presses.
+  useLayoutEffect(() => {
+    if (!reading || isHeld) return;
+    const current = measure();
+    if (
+      current &&
+      (current.sizePx !== reading.sizePx ||
+        current.minimumPx !== reading.minimumPx ||
+        current.maximumPx !== reading.maximumPx)
+    )
+      setReading(current);
+  });
+
   useEffect(() => {
-    setReading(drawnReading(measure()));
-  }, [measure]);
+    const owner = edgeRef.current?.ownerDocument.defaultView;
+    if (!owner) return;
+    const watch = watchElementsResize(owner, () => setReading(measure()));
+    setReading(measure(watch));
+    return () => watch.disconnect();
+  }, [measure, isHeld]);
 
   const endDrag = useCallback(
     (isKept: boolean) => {
@@ -69,20 +115,28 @@ export function PaneEdge(props: PaneEdgeProps): React.JSX.Element {
       dragRef.current = undefined;
       drag.listeners.abort();
       setIsHeld(false);
+      const limits = isKept && drag.sizePx !== drag.start.sizePx ? measure() : undefined;
       onPreview(undefined);
-      onResizingChange(false);
-      if (isKept && drag.sizePx !== drag.start.sizePx) {
-        onSet(drag.sizePx);
-      }
+      if (limits) onSet(clamp(drag.sizePx, limits));
     },
-    [onPreview, onResizingChange, onSet],
+    [measure, onPreview, onSet],
   );
   const endDragRef = useLatestRef(endDrag);
-  const unmountedHandlersRef = useLatestRef({ onPreview, onResizingChange });
+  const previewRef = useLatestRef(onPreview);
+
+  // A modal makes the frame inert. Keep the edge mounted for the focus return, but
+  // release capture so the pointer cannot carry a preview past the dialog.
+  useLayoutEffect(() => {
+    const edge = edgeRef.current;
+    const drag = dragRef.current;
+    if (!layout?.isInert || !drag || !edge) return;
+    endDrag(false);
+    if (edge.hasPointerCapture(drag.pointerId)) edge.releasePointerCapture(drag.pointerId);
+  }, [layout?.isInert, endDrag]);
 
   // An edge taken away mid-drag, its pane closed under the hand, keeps nothing and leaves the
   // layout resizing nothing.
-  useEffect(
+  useLayoutEffect(
     () => () => {
       const drag = dragRef.current;
       if (drag === undefined) {
@@ -90,35 +144,37 @@ export function PaneEdge(props: PaneEdgeProps): React.JSX.Element {
       }
       dragRef.current = undefined;
       drag.listeners.abort();
-      unmountedHandlersRef.current.onPreview(undefined);
-      unmountedHandlersRef.current.onResizingChange(false);
+      previewRef.current(undefined);
     },
-    [unmountedHandlersRef],
+    [previewRef],
   );
 
   const onKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>) => {
-      if (event.key === "Home") {
+      if (dragRef.current || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (event.key === "Home" && !event.shiftKey) {
         event.preventDefault();
         onSet(undefined);
         return;
       }
       const direction = growDirection(growKey, event.key);
-      if (direction === 0 || event.altKey || event.ctrlKey || event.metaKey) {
+      if (direction === 0) {
         return;
       }
       event.preventDefault();
       const stepRem = event.shiftKey ? PANE_EDGE_LARGE_STEP_REM : PANE_EDGE_STEP_REM;
-      const now = drawnReading(measure());
+      const now = measure();
+      if (!now) return;
       const stepPx = stepRem * rootFontSizePx(event.currentTarget.ownerDocument);
-      onSet(clamp(now.sizePx + direction * stepPx, now));
+      const next = clamp(now.sizePx + direction * stepPx, now);
+      if (next !== now.sizePx) onSet(next);
     },
     [growKey, measure, onSet],
   );
 
   const onPointerDown = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
-      if (event.button !== 0) {
+      if (event.button !== 0 || dragRef.current) {
         return;
       }
       event.preventDefault();
@@ -127,6 +183,8 @@ export function PaneEdge(props: PaneEdgeProps): React.JSX.Element {
       if (ownerWindow === null) {
         throw new Error("A pane edge was pressed in a document with no window.");
       }
+      const start = measure();
+      if (!start) return;
       edge.setPointerCapture(event.pointerId);
       const pointerId = event.pointerId;
       const listeners = new ownerWindow.AbortController();
@@ -139,7 +197,6 @@ export function PaneEdge(props: PaneEdgeProps): React.JSX.Element {
         },
         { signal: listeners.signal },
       );
-      const start = drawnReading(measure());
       setReading(start);
       dragRef.current = {
         pointerId,
@@ -148,10 +205,10 @@ export function PaneEdge(props: PaneEdgeProps): React.JSX.Element {
         sizePx: start.sizePx,
         listeners,
       };
+      onPreview(start.sizePx);
       setIsHeld(true);
-      onResizingChange(true);
     },
-    [endDragRef, isWidth, measure, onResizingChange],
+    [endDragRef, isWidth, measure, onPreview],
   );
 
   const onPointerMove = useCallback(
@@ -163,18 +220,23 @@ export function PaneEdge(props: PaneEdgeProps): React.JSX.Element {
       const travel = (isWidth ? event.clientX : event.clientY) - drag.startPointer;
       // The pointer moving the way the grow key points grows the size.
       const grows = growKey === "ArrowLeft" || growKey === "ArrowUp" ? -travel : travel;
-      drag.sizePx = clamp(drag.start.sizePx + grows, drag.start);
+      const limits = measure();
+      if (!limits) return;
+      drag.sizePx = clamp(drag.start.sizePx + grows, limits);
+      setReading({ ...limits, sizePx: drag.sizePx });
       onPreview(drag.sizePx);
     },
-    [growKey, isWidth, onPreview],
+    [growKey, isWidth, measure, onPreview],
   );
 
   return (
     <div
+      ref={edgeRef}
       className="meridian-pane-edge"
       data-orientation={isWidth ? "vertical" : "horizontal"}
-      // The edge lies on the side of its pane its grow key points to.
-      data-place={growKey === "ArrowLeft" || growKey === "ArrowUp" ? "start" : "end"}
+      data-place={
+        props.place ?? (growKey === "ArrowLeft" || growKey === "ArrowUp" ? "start" : "end")
+      }
       data-held={isHeld ? "" : undefined}
       role="separator"
       tabIndex={0}
@@ -187,10 +249,13 @@ export function PaneEdge(props: PaneEdgeProps): React.JSX.Element {
       onKeyDown={onKeyDown}
       // The ceiling moves with the window, so a person arriving reads the limits as they are now.
       onFocus={() => {
-        setReading(drawnReading(measure()));
+        setReading(measure());
       }}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
+      onPointerCancel={(event) => {
+        if (dragRef.current?.pointerId === event.pointerId) endDrag(false);
+      }}
       onPointerUp={(event) => {
         if (dragRef.current?.pointerId === event.pointerId) {
           endDrag(true);
@@ -228,19 +293,10 @@ const OPPOSITE_KEY: Readonly<Record<PaneEdgeGrowKey, PaneEdgeGrowKey>> = {
   ArrowDown: "ArrowUp",
 };
 
-/**
- * A reading as the layout draws it: a ceiling under the floor gives way to the floor, and a kept
- * size past either limit is drawn at that limit, so the value reported never leaves its range and
- * a press moves from what is on screen.
- */
-function drawnReading(reading: PaneEdgeReading): PaneEdgeReading {
-  const limits = {
-    minimumPx: reading.minimumPx,
-    maximumPx: Math.max(reading.minimumPx, reading.maximumPx),
-  };
-  return { ...limits, sizePx: clamp(reading.sizePx, limits) };
+interface PaneEdgeReading extends PaneEdgeLimits {
+  readonly sizePx: number;
 }
 
-function clamp(sizePx: number, limits: Omit<PaneEdgeReading, "sizePx">): number {
+function clamp(sizePx: number, limits: PaneEdgeLimits): number {
   return Math.min(Math.max(sizePx, limits.minimumPx), limits.maximumPx);
 }

@@ -15,7 +15,9 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { isElement } from "@floating-ui/utils/dom";
 
 import { PaneEdgeDragContext } from "#renderer/components/PaneEdge/drag-context.js";
-import { type PaneEdgeReading } from "#renderer/components/PaneEdge/PaneEdge.js";
+import { usePaneEdgeDrag } from "#renderer/components/PaneEdge/hooks/usePaneEdgeDrag.js";
+import type { ElementResizeWatch } from "#renderer/lib/element-resize.js";
+import { type PaneEdgeProps } from "#renderer/components/PaneEdge/PaneEdge.js";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
 import { isEditableTarget } from "#renderer/lib/editable-target.js";
 import { revealInRow } from "#renderer/lib/scroll/chokepoint.js";
@@ -101,7 +103,7 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
   const blockRef = useRef<HTMLDivElement>(null);
   const drawBlockScrollbar = useDrawOverlayScrollbar(blockRef);
   const [isOverConversation, setIsOverConversation] = useState(false);
-  const [isResizing, setIsResizing] = useState(false);
+  const edgeDrag = usePaneEdgeDrag();
   // The pane holding the window's focus, so a pane closed under focus hands it on.
   const focusHolderPaneIdRef = useRef<string | undefined>(undefined);
 
@@ -352,27 +354,39 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
   // edges read their limits again.
   const rootPx = useRootFontSizePx();
   // A pane may be dragged as wide as leaves the conversation its floor.
-  const measureWidthCeilingPx = useCallback((): number => {
-    const element = layoutRef.current;
-    if (element === null) {
-      return 0;
-    }
-    return element.getBoundingClientRect().width - CONVERSATION_FLOOR_REM * rootPx;
-  }, [rootPx]);
+  const measureWidthCeilingPx = useCallback(
+    (watch?: ElementResizeWatch): number => {
+      const element = layoutRef.current;
+      if (element === null) {
+        return 0;
+      }
+      watch?.observe(element);
+      return element.getBoundingClientRect().width - CONVERSATION_FLOOR_REM * rootPx;
+    },
+    [rootPx],
+  );
   const { terminalHeightPx, setPaneWidth, setTerminalHeight } = sizes;
+  // The last edge moved gets its requested share first. Its neighbors still shrink
+  // to their floors and the row can scroll past them.
+  const [lastSized, setLastSized] = useState<SessionPane["kind"]>();
+  const keepWidth = useCallback<typeof setPaneWidth>(
+    (kind, width) => {
+      setLastSized(width === undefined ? undefined : kind);
+      setPaneWidth(kind, width);
+    },
+    [setPaneWidth],
+  );
   // The terminal and the row each keep the height they stop being readable under.
-  const measureTerminalHeight = useCallback((): PaneEdgeReading => {
-    const block = blockRef.current;
-    const stacked = block?.querySelector('[data-placement="terminal-stacked"]');
-    if (block === null || stacked === null || stacked === undefined) {
-      throw new Error("The terminal's height was measured with no terminal stacked in the block.");
-    }
-    return {
-      sizePx: terminalHeightPx ?? stacked.getBoundingClientRect().height,
-      minimumPx: TERMINAL_PANE_HEIGHT_FLOOR_REM * rootPx,
-      maximumPx: block.clientHeight - PANE_ROW_HEIGHT_FLOOR_REM * rootPx,
-    };
-  }, [terminalHeightPx, rootPx]);
+  const measureTerminalHeight = useCallback<PaneEdgeProps["measureLimits"]>(
+    (stacked) => {
+      const height = stacked.parentElement?.getBoundingClientRect().height ?? 0;
+      return {
+        minimumPx: TERMINAL_PANE_HEIGHT_FLOOR_REM * rootPx,
+        maximumPx: height - PANE_ROW_HEIGHT_FLOOR_REM * rootPx,
+      };
+    },
+    [rootPx],
+  );
   const previewTerminalHeight = useCallback((heightPx: number | undefined) => {
     if (heightPx === undefined) {
       blockRef.current?.style.removeProperty(LIVE_TERMINAL_HEIGHT_PROPERTY);
@@ -402,9 +416,9 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
         previewTerminalHeight={previewTerminalHeight}
         fileColumnWidthPx={pane.kind === "diff" ? sizes.fileColumnWidthPx : undefined}
         onSetFileColumnWidth={sizes.setFileColumnWidth}
-        onSetWidth={setPaneWidth}
+        isLastSized={pane.kind === lastSized && sizes.widthsPx[pane.kind] !== undefined}
+        onSetWidth={keepWidth}
         onSetTerminalHeight={setTerminalHeight}
-        onResizingChange={setIsResizing}
         onFocus={focusPane}
         onClose={closePane}
         onDetach={paneWindows && props.isSessionOpen ? detach : undefined}
@@ -429,34 +443,36 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
       className="meridian-pane-layout"
       data-side={state.side}
       data-full-width={isFull ? "" : undefined}
-      data-resizing={isResizing ? "" : undefined}
+      data-resizing={edgeDrag.isResizing ? "" : undefined}
     >
-      <div ref={conversationRef} className="meridian-pane-layout__conversation">
-        <PaneEdgeDragContext value={isResizing}>{props.conversation}</PaneEdgeDragContext>
-      </div>
-      {state.panes.length === 0 ? null : (
-        <div
-          ref={drawBlockScrollbar}
-          className="meridian-pane-layout__block"
-          data-terminal={terminal === undefined ? undefined : isStacked ? "stacked" : "alone"}
-          data-terminal-place={state.terminalPlace}
-          style={blockStyle}
-          role="group"
-          aria-label="Open panes"
-          onKeyDown={onKeyDown}
-          onFocus={onBlockFocus}
-          onBlur={onBlockBlur}
-        >
-          {row.length === 0 ? null : (
-            <div className="meridian-pane-layout__row" ref={terminalDrag.itemRef(ROW_KEY)}>
-              {row.map((pane) => slotFor(pane, "row"))}
-            </div>
-          )}
-          {terminal === undefined
-            ? null
-            : slotFor(terminal, isStacked ? "terminal-stacked" : "terminal-alone")}
+      <PaneEdgeDragContext value={edgeDrag}>
+        <div ref={conversationRef} className="meridian-pane-layout__conversation">
+          {props.conversation}
         </div>
-      )}
+        {state.panes.length === 0 ? null : (
+          <div
+            ref={drawBlockScrollbar}
+            className="meridian-pane-layout__block"
+            data-terminal={terminal === undefined ? undefined : isStacked ? "stacked" : "alone"}
+            data-terminal-place={state.terminalPlace}
+            style={blockStyle}
+            role="group"
+            aria-label="Open panes"
+            onKeyDown={onKeyDown}
+            onFocus={onBlockFocus}
+            onBlur={onBlockBlur}
+          >
+            {row.length === 0 ? null : (
+              <div className="meridian-pane-layout__row" ref={terminalDrag.itemRef(ROW_KEY)}>
+                {row.map((pane) => slotFor(pane, "row"))}
+              </div>
+            )}
+            {terminal === undefined
+              ? null
+              : slotFor(terminal, isStacked ? "terminal-stacked" : "terminal-alone")}
+          </div>
+        )}
+      </PaneEdgeDragContext>
       {isOverConversation ? (
         <div className="meridian-pane-layout__side-mark" aria-hidden="true" />
       ) : null}

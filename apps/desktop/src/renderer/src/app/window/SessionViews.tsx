@@ -1,13 +1,17 @@
 import "./SessionViews.css";
-import { useId, useCallback, useLayoutEffect, useRef, useState } from "react";
+import { isHTMLElement } from "@floating-ui/utils/dom";
+import { useId, useCallback, useContext, useLayoutEffect, useRef, useState } from "react";
 
 import { ErrorBoundary } from "#renderer/components/ErrorBoundary/ErrorBoundary.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import type { BlockPaneAddress } from "#renderer/routing/panes/address.js";
 import type { BlockPaneKind } from "#renderer/routing/panes/kinds.js";
-import { PaneEdge } from "#renderer/components/PaneEdge/PaneEdge.js";
+import { PaneEdgeDragContext } from "#renderer/components/PaneEdge/drag-context.js";
+import { usePaneEdgeDrag } from "#renderer/components/PaneEdge/hooks/usePaneEdgeDrag.js";
+import { PaneEdge, type PaneEdgeProps } from "#renderer/components/PaneEdge/PaneEdge.js";
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
 import { useReorderDrag } from "#renderer/hooks/useReorderDrag.js";
+import { observeElementResize, type ElementResizeWatch } from "#renderer/lib/element-resize.js";
 import { revealInRow } from "#renderer/lib/scroll/chokepoint.js";
 import { routeSessionId } from "#renderer/routing/readers.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -41,7 +45,11 @@ export function SessionViews({
   const isBehindList = useWindowStore(frameStore, isScreenBehindList);
   const isFrameFolded = useWindowStore(frameStore, (state) => state.isFrameFolded);
   const { views, focused } = useWindowStore(frameStore, (state) => state.layout);
+  // Flex grow factors below one can leave space unused once other views
+  // reach their floors. Scale them together without changing the kept shares.
+  const shareUnit = views.reduce((unit, view) => Math.min(unit, view.width), 1);
   const announce = useAnnounce();
+  const edgeDrag = usePaneEdgeDrag();
   const clock = useClock();
   const scroll = useDrawOverlayScrollbar<HTMLDivElement>(undefined, {
     isEnabled: views.length > 1 || isFrameFolded,
@@ -71,21 +79,24 @@ export function SessionViews({
     },
   );
   return (
-    <div ref={scroll} className="meridian-session-views" {...drag.events}>
-      {views.map((view, index) => (
-        <View
-          key={view.id}
-          view={view}
-          index={index}
-          context={context}
-          windows={windows}
-          isFocused={!isBehindList && index === focused}
-          hasNeighbor={index < views.length - 1}
-          register={reorder.itemRef(view.id)}
-          grip={drag.native ? drag.handle(view) : reorder.handleRef(view.id)}
-        />
-      ))}
-    </div>
+    <PaneEdgeDragContext value={edgeDrag}>
+      <div ref={scroll} className="meridian-session-views" {...drag.events}>
+        {views.map((view, index) => (
+          <View
+            key={view.id}
+            view={view}
+            index={index}
+            context={context}
+            windows={windows}
+            isFocused={!isBehindList && index === focused}
+            neighbor={views[index + 1]}
+            shareUnit={shareUnit}
+            register={reorder.itemRef(view.id)}
+            grip={drag.native ? drag.handle(view) : reorder.handleRef(view.id)}
+          />
+        ))}
+      </div>
+    </PaneEdgeDragContext>
   );
 }
 
@@ -95,7 +106,8 @@ interface ViewProps {
   readonly view: SessionView;
   readonly index: number;
   readonly isFocused: boolean;
-  readonly hasNeighbor: boolean;
+  readonly neighbor: SessionView | undefined;
+  readonly shareUnit: number;
   readonly register: (node: HTMLElement | null) => void;
   readonly grip: (node: HTMLElement | null) => void;
 }
@@ -106,11 +118,13 @@ function View({
   view,
   index,
   isFocused,
-  hasNeighbor,
+  neighbor,
+  shareUnit,
   register,
   grip,
 }: ViewProps): React.JSX.Element {
   const actions = useSessionViews();
+  const isResizing = useContext(PaneEdgeDragContext)?.isResizing;
   const clock = useClock();
   const { frameStore } = context;
   const sessionId = routeSessionId(view.route);
@@ -119,6 +133,7 @@ function View({
     context.hasServiceAnswered ? sessionId : undefined,
   );
   const node = useRef<HTMLDivElement>(null);
+  const preview = useRef<ViewSplit | undefined>(undefined);
   const dismissals = useSessionDismissals(node);
   const attach = useCallback(
     (element: HTMLDivElement | null) => {
@@ -144,8 +159,17 @@ function View({
   useLayoutEffect(() => {
     const viewNode = node.current;
     const scroller = viewNode?.parentElement;
-    if (isFocused && viewNode && scroller) revealInRow(scroller, viewNode, "pane-reveal");
-  }, [isFocused, index, paneFloor, hasNeighbor]);
+    if (!isFocused || !viewNode || !scroller) return;
+    revealInRow(scroller, viewNode, "pane-reveal", isResizing ? "instant" : undefined);
+    // A rail drag or a narrower window can push a focused neighbor out of sight
+    // without changing focus. Follow the changing box without restarting a glide.
+    let width = scroller.getBoundingClientRect().width;
+    return observeElementResize(scroller, ([entry]) => {
+      if (!entry || entry.contentRect.width === width) return;
+      width = entry.contentRect.width;
+      if (width > 0) revealInRow(scroller, viewNode, "pane-reveal", "instant");
+    });
+  }, [isFocused, index, paneFloor, neighbor?.id, isResizing]);
   const id = useId();
   const label = useId();
   const focus = (): void => frameStore.focusView(index);
@@ -156,7 +180,7 @@ function View({
       data-session-view={view.id}
       className="meridian-session-views__view"
       style={{
-        flexGrow: view.width,
+        flexGrow: `var(${LIVE_GROW_PROPERTY}, ${String(view.width / shareUnit)})`,
         minWidth: `calc(var(--meridian-conversation-floor) + ${String(sessionId ? paneFloor : 0)}rem)`,
       }}
       tabIndex={-1}
@@ -164,6 +188,7 @@ function View({
       onFocusCapture={focus}
       onKeyDownCapture={isFocused ? dismissals.onKeyDownCapture : undefined}
     >
+      <span className="meridian-session-views__floor" aria-hidden="true" />
       <SessionViewsContext
         value={{
           ...actions,
@@ -186,40 +211,36 @@ function View({
           </ErrorBoundary>
         )}
       </SessionViewsContext>
-      {hasNeighbor ? (
+      {neighbor ? (
         <>
           <span className="meridian-visually-hidden" id={label}>
             Session view {index + 1}
           </span>
           <PaneEdge
+            key={neighbor.id}
             controls={id}
             labelledBy={label}
             growKey="ArrowRight"
-            measure={() => measureViews(node.current)}
+            measureLimits={measureViews}
             onPreview={(width) => {
-              const element = node.current;
-              const neighbor = element?.nextElementSibling;
-              if (!element || !neighbor) return;
-              const next = neighbor as HTMLElement;
-              const right = frameStore.getState().layout.views[index + 1];
-              if (!right) return;
-              const share = view.width + right.width;
-              const total = element.offsetWidth + next.offsetWidth;
-              const left = width === undefined ? view.width : (share * width) / total;
-              element.style.flexGrow = String(left);
-              next.style.flexGrow = String(share - left);
+              if (width === undefined) {
+                preview.current?.left.style.removeProperty(LIVE_GROW_PROPERTY);
+                preview.current?.right.style.removeProperty(LIVE_GROW_PROPERTY);
+                preview.current = undefined;
+                return;
+              }
+              const split = splitViews(node.current, view, neighbor, width, preview.current);
+              if (!split) return;
+              preview.current = split;
+              split.left.style.setProperty(LIVE_GROW_PROPERTY, String(split.leftShare / shareUnit));
+              split.right.style.setProperty(
+                LIVE_GROW_PROPERTY,
+                String(split.rightShare / shareUnit),
+              );
             }}
             onSet={(width) => {
-              const element = node.current;
-              const next = element?.nextElementSibling;
-              if (element && next) {
-                const total = element.offsetWidth + next.getBoundingClientRect().width;
-                if (total > 0)
-                  frameStore.resizeViews(index, width === undefined ? 0.5 : width / total);
-              }
-            }}
-            onResizingChange={(resizing) => {
-              node.current?.parentElement?.toggleAttribute("data-resizing", resizing);
+              const split = splitViews(node.current, view, neighbor, width);
+              if (split) frameStore.resizeViews(index, split.leftShare, split.rightShare);
             }}
           />
         </>
@@ -228,15 +249,73 @@ function View({
   );
 }
 
-function measureViews(view: HTMLElement | null) {
-  const next = view?.nextElementSibling;
-  const owner = view?.ownerDocument.defaultView;
-  if (!view || !next || !owner) return { sizePx: 0, minimumPx: 0, maximumPx: 0 };
-  const floor = (element: Element): number =>
-    Number.parseFloat(owner.getComputedStyle(element).minWidth);
-  return {
-    sizePx: view.offsetWidth,
-    minimumPx: floor(view),
-    maximumPx: view.offsetWidth + next.getBoundingClientRect().width - floor(next),
-  };
+const LIVE_GROW_PROPERTY = "--meridian-view-grow-live";
+
+interface ViewSplit {
+  readonly left: HTMLElement;
+  readonly right: HTMLElement;
+  readonly leftShare: number;
+  readonly rightShare: number;
+  readonly totalPx: number;
+  readonly pixelsPerShare: number;
 }
+
+/**
+ * A floor can only increase the pixels per share. At least one side of a movable
+ * divider is flexible, so the smaller ratio is the rate every flexible view gets.
+ * Reuse that rate to leave all other views at their drawn widths and saved shares.
+ */
+function splitViews(
+  left: HTMLElement | null,
+  view: SessionView,
+  neighbor: SessionView,
+  width: number | undefined,
+  preview?: ViewSplit,
+): ViewSplit | undefined {
+  const right = left?.nextElementSibling;
+  if (!left || !isHTMLElement(right) || right.dataset["sessionView"] !== neighbor.id)
+    return undefined;
+  const { leftPx, rightPx, minimumPx, maximumPx } = viewPair(left, right);
+  if (leftPx <= 0 || rightPx <= 0) return undefined;
+  if (width === undefined && view.width === neighbor.width) return undefined;
+  const totalPx = leftPx + rightPx;
+  // The preview clears before release. A simultaneous resize can change how
+  // much room the original pair has, so clamp to the pair as it stands now.
+  const target = Math.max(minimumPx, Math.min(width ?? totalPx / 2, maximumPx));
+  if (width !== undefined && target === leftPx) return undefined;
+  // Preserve the conversion across moves to avoid accumulating pixel rounding.
+  const pixelsPerShare =
+    preview?.totalPx === totalPx
+      ? preview.pixelsPerShare
+      : Math.min(
+          leftPx / (preview?.leftShare ?? view.width),
+          rightPx / (preview?.rightShare ?? neighbor.width),
+        );
+  // On reset the smaller half sets the equal shares. A wider floor still
+  // claims the rest, leaving neighboring views where they were.
+  const other = totalPx - target;
+  const equal = Math.min(target, other);
+  const leftShare = (width === undefined ? equal : target) / pixelsPerShare;
+  const rightShare = (width === undefined ? equal : other) / pixelsPerShare;
+  if (![leftShare, rightShare].every((share) => Number.isFinite(share) && share > 0))
+    return undefined;
+  return { left, right, leftShare, rightShare, totalPx, pixelsPerShare };
+}
+
+function viewPair(left: Element, right: Element, watch?: ElementResizeWatch) {
+  watch?.observe(right);
+  const floor = (element: Element): number => {
+    const box = element.querySelector(":scope > .meridian-session-views__floor");
+    if (!box) return 0;
+    watch?.observe(box);
+    return box.getBoundingClientRect().width;
+  };
+  const leftPx = left.getBoundingClientRect().width;
+  const rightPx = right.getBoundingClientRect().width;
+  return { leftPx, rightPx, minimumPx: floor(left), maximumPx: leftPx + rightPx - floor(right) };
+}
+
+const measureViews: PaneEdgeProps["measureLimits"] = (view, watch) => {
+  const next = view.nextElementSibling;
+  return next ? viewPair(view, next, watch) : { minimumPx: 0, maximumPx: 0 };
+};

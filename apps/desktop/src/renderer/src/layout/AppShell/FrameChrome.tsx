@@ -10,6 +10,10 @@
 // This is separate from `AppFrame.tsx` because the announcement hook below must run under the
 // announcer provider that `AppFrame` mounts.
 
+import { PaneEdgeDragContext } from "#renderer/components/PaneEdge/drag-context.js";
+import { usePaneEdgeDrag } from "#renderer/components/PaneEdge/hooks/usePaneEdgeDrag.js";
+import { PaneEdge } from "#renderer/components/PaneEdge/PaneEdge.js";
+import type { SessionsTrackWidth } from "./hooks/useSessionsTrackWidth.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { RefusalBanner } from "#renderer/components/Refusal/RefusalBanner.js";
@@ -46,6 +50,8 @@ export interface FrameChromeProps {
   readonly toasts?: React.ReactNode;
   /** What the sessions track holds; with nothing, the track is closed and zero wide. */
   readonly sessionsTrack?: React.ReactNode;
+  /** Both rail lists share a single device preference. */
+  readonly sessionsTrackWidth?: SessionsTrackWidth;
   /** A single column showing a conversation keeps the sessions list mounted behind it. */
   readonly isSessionDetail?: boolean;
   readonly onFoldChange?: (isFolded: boolean) => void;
@@ -61,13 +67,46 @@ export function FrameChrome(props: FrameChromeProps): React.JSX.Element {
   const screenScrollbarRef = useDrawOverlayScrollbar<HTMLElement>(undefined, {
     isEnabled: scrollsAsPage,
   });
-  const sessionsTrack = useAnimateSessionsTrack(props.sessionsTrack);
-  const floorRef = useReportWindowFloor(props.onWindowFloorChange, props.onFoldChange);
+  const { floorRef, trackLimitsRef, trackLimits } = useReportWindowFloor(
+    props.onWindowFloorChange,
+    props.onFoldChange,
+  );
+  const edgeDrag = usePaneEdgeDrag(props.modalOverlayOpen);
+  const trackWidth = props.sessionsTrackWidth;
+  const notifications = props.rail.attention.isExpanded && !props.isSessionDetail;
+  const listId = notifications
+    ? props.rail.attention.controlsId
+    : props.rail.sessionsList.controlsId;
+  const style: FrameStyle =
+    trackWidth?.widthPx === undefined
+      ? {}
+      : { "--meridian-track-preference": `${String(trackWidth.widthPx)}px` };
   const clock = useClock();
+  const listName = notifications ? "Notifications" : "Sessions";
+  // Keep the named target through a failed draw or retry, and retain the closing
+  // list's own boundary until its track has finished moving.
+  const sessionsTrack = useAnimateSessionsTrack(
+    props.sessionsTrack === undefined ? undefined : (
+      <ErrorBoundary
+        subjectKey={listId}
+        regionName={listName.toLowerCase()}
+        clock={clock}
+        frame={(line) => (
+          <section id={listId} aria-label={listName}>
+            {line}
+          </section>
+        )}
+      >
+        {props.sessionsTrack}
+      </ErrorBoundary>
+    ),
+  );
   return (
     <div
       ref={sessionsTrack.frameRef}
       className="meridian-frame"
+      style={style}
+      data-resizing={edgeDrag.isResizing || undefined}
       data-sessions-track={sessionsTrack.state}
       data-session-detail={props.isSessionDetail || undefined}
       onTransitionEnd={sessionsTrack.onTransitionEnd}
@@ -81,67 +120,93 @@ export function FrameChrome(props: FrameChromeProps): React.JSX.Element {
             className="meridian-frame__sessions-track"
             inert={sessionsTrack.state === "closing" || props.isSessionDetail === true}
           >
-            <ErrorBoundary regionName="sessions" clock={clock}>
-              {sessionsTrack.content}
-            </ErrorBoundary>
+            {sessionsTrack.content}
           </div>
         )}
-        <div className="meridian-frame__column">
-          {props.isSessionDetail ? (
-            <button
-              type="button"
-              className="meridian-frame__back meridian-clickable-word"
-              aria-label="Back to sessions"
-              onClick={props.rail.sessionsList.onToggle}
-            >
-              <Glyph name="chevron-left" size={GLYPH_SIZE_CHROME} /> Sessions
-            </button>
-          ) : null}
-          {props.banners.length === 0 ? null : (
-            <div className="meridian-frame__banners">
-              {props.banners.map((banner) => (
-                <div key={banner.id} className="meridian-frame__banner">
-                  {banner.dismissible ? (
-                    <RefusalBanner
-                      code={banner.code}
-                      reason={banner.reason}
-                      detail={banner.detail}
-                      onDismiss={() => {
-                        props.onDismissBanner(banner.id);
-                      }}
-                    />
-                  ) : (
-                    <RefusalBanner
-                      code={banner.code}
-                      reason={banner.reason}
-                      detail={banner.detail}
-                    />
-                  )}
-                </div>
-              ))}
+        <PaneEdgeDragContext value={edgeDrag}>
+          {sessionsTrack.state === "open" && trackWidth && trackLimits && !props.isSessionDetail ? (
+            <div className="meridian-frame__sessions-edge">
+              <PaneEdge
+                key={listId}
+                controls={listId}
+                labelledBy={listId}
+                growKey="ArrowRight"
+                place="start"
+                measureLimits={() => trackLimits}
+                onPreview={(widthPx) => {
+                  const frame = sessionsTrack.frameRef.current;
+                  if (widthPx === undefined) frame?.style.removeProperty(LIVE_WIDTH_PROPERTY);
+                  else frame?.style.setProperty(LIVE_WIDTH_PROPERTY, `${String(widthPx)}px`);
+                }}
+                onSet={trackWidth.setWidth}
+              />
             </div>
-          )}
-          <main
-            className="meridian-frame__screen"
-            ref={screenScrollbarRef}
-            data-scrollable={scrollsAsPage || undefined}
-          >
-            {/* A focus move within the session row keeps every conversation mounted. */}
-            <ErrorBoundary
-              subjectKey={isViewRoute(props.route) ? "views" : formatRoute(props.route)}
-              regionName={screenNameFor(props.route)}
-              clock={clock}
+          ) : null}
+          <div className="meridian-frame__column">
+            {props.isSessionDetail ? (
+              <button
+                type="button"
+                className="meridian-frame__back meridian-clickable-word"
+                aria-label="Back to sessions"
+                onClick={props.rail.sessionsList.onToggle}
+              >
+                <Glyph name="chevron-left" size={GLYPH_SIZE_CHROME} /> Sessions
+              </button>
+            ) : null}
+            {props.banners.length === 0 ? null : (
+              <div className="meridian-frame__banners">
+                {props.banners.map((banner) => (
+                  <div key={banner.id} className="meridian-frame__banner">
+                    {banner.dismissible ? (
+                      <RefusalBanner
+                        code={banner.code}
+                        reason={banner.reason}
+                        detail={banner.detail}
+                        onDismiss={() => {
+                          props.onDismissBanner(banner.id);
+                        }}
+                      />
+                    ) : (
+                      <RefusalBanner
+                        code={banner.code}
+                        reason={banner.reason}
+                        detail={banner.detail}
+                      />
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+            <main
+              className="meridian-frame__screen"
+              ref={screenScrollbarRef}
+              data-scrollable={scrollsAsPage || undefined}
             >
-              {props.children}
-            </ErrorBoundary>
-          </main>
-        </div>
+              {/* A focus move within the session row keeps every conversation mounted. */}
+              <ErrorBoundary
+                subjectKey={isViewRoute(props.route) ? "views" : formatRoute(props.route)}
+                regionName={screenNameFor(props.route)}
+                clock={clock}
+              >
+                {props.children}
+              </ErrorBoundary>
+            </main>
+          </div>
+        </PaneEdgeDragContext>
       </div>
-      <div ref={floorRef} className="meridian-frame__window-floor" aria-hidden="true" />
+      <div ref={floorRef} className="meridian-frame__window-floor" aria-hidden="true">
+        <div ref={trackLimitsRef} className="meridian-frame__track-limits" />
+      </div>
       {props.toasts}
       {props.overlays}
     </div>
   );
+}
+
+const LIVE_WIDTH_PROPERTY = "--meridian-track-preview";
+
+interface FrameStyle extends React.CSSProperties {
+  readonly "--meridian-track-preference"?: string;
 }
 
 /** A name a person would use, for the boundary's copy. Never a route id. */
