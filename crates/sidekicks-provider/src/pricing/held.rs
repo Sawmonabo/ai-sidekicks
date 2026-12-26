@@ -4,9 +4,8 @@
 //!
 //! - **At start** only the distinct keys of the rows no figure names are read, never a row; their
 //!   models join the list's models in use, then each key is passed over.
-//! - **A pass over a key** reads its rows a page at a time only once its provider's pricer prices
-//!   the key under the held copy and, where the rule needs it, under a sign-in kind the account is
-//!   not already held for; a key it cannot price waits, its rows unread.
+//! - **A pass over a key** reads its rows a page at a time once the provider's pricer finds
+//!   rates for it. A request with a recorded sign-in can be priced while others wait for theirs.
 //! - **Triggers** queue keys or accounts and wake one task, which runs what is queued as one pass:
 //!   a new copy passes over every key held for a price, an account's changed sign-in kind over its
 //!   keys, and a request its driver or the observer handed over over its key, a driver's request
@@ -125,7 +124,10 @@ enum KeyOutcome {
     // Nothing of it waits: its rows are priced or gone, or no copy can price it.
     Released,
     HeldForPrice,
-    HeldForSignInKind(Option<ProviderAuthMode>),
+    HeldForSignInKind {
+        sign_in_kind: Option<ProviderAuthMode>,
+        waits_for_price: bool,
+    },
 }
 
 impl HeldRequestRepricing {
@@ -376,21 +378,16 @@ impl HeldRequestRepricing {
                 Err(error) if is_account_not_found(&*error) => return KeyOutcome::Released,
                 Err(error) => {
                     log_held_key(key, &error, "the account's sign-in kind was not read");
-                    return KeyOutcome::HeldForPrice;
+                    None
                 }
             }
         } else {
             None
         };
-        let is_held_under_kind = pricer.needs_sign_in_kind()
-            && lock(&self.held_keys)
-                .kind_held
-                .get(&key.account_id)
-                .is_some_and(|account| account.sign_in_kind == sign_in_kind);
-        if is_held_under_kind {
-            return KeyOutcome::HeldForSignInKind(sign_in_kind);
-        }
-        let mut outcome = KeyOutcome::Released;
+        // A request can carry its own original sign-in even when another request under
+        // this key still needs the account's kind. Retain both reasons to wake the key.
+        let mut waits_for_kind = false;
+        let mut waits_for_price = false;
         let mut after = None;
         loop {
             let page = match self.read_page(key, after.take()).await {
@@ -411,19 +408,27 @@ impl HeldRequestRepricing {
                             .await;
                         if let Err(error) = recorded {
                             log_held_key(key, &error, "a held request's figure was not written");
-                            outcome = KeyOutcome::HeldForPrice;
+                            waits_for_price = true;
                         }
                     }
-                    RequestPricing::HeldForPrice => outcome = KeyOutcome::HeldForPrice,
-                    RequestPricing::HeldForSignInKind => {
-                        return KeyOutcome::HeldForSignInKind(sign_in_kind);
-                    }
+                    RequestPricing::HeldForPrice => waits_for_price = true,
+                    RequestPricing::HeldForSignInKind => waits_for_kind = true,
                 }
             }
             match page.next {
                 Some(next) => after = Some(next),
-                None => return outcome,
+                None => break,
             }
+        }
+        if waits_for_kind {
+            KeyOutcome::HeldForSignInKind {
+                sign_in_kind,
+                waits_for_price,
+            }
+        } else if waits_for_price {
+            KeyOutcome::HeldForPrice
+        } else {
+            KeyOutcome::Released
         }
     }
 
@@ -519,7 +524,13 @@ impl HeldRequestRepricing {
             KeyOutcome::HeldForPrice => {
                 held_keys.price_held.insert(key);
             }
-            KeyOutcome::HeldForSignInKind(sign_in_kind) => {
+            KeyOutcome::HeldForSignInKind {
+                sign_in_kind,
+                waits_for_price,
+            } => {
+                if waits_for_price {
+                    held_keys.price_held.insert(key.clone());
+                }
                 let account = held_keys
                     .kind_held
                     .entry(key.account_id.clone())
@@ -604,6 +615,7 @@ impl RequestHeldListener for HeldRequestRepricing {
                         request.processing_region.as_ref(),
                         request.sighting.as_ref(),
                         request.billing_turn.as_ref(),
+                        request.billing_uses_plan,
                         request.total_tokens,
                     );
                     let record = request.sighting.as_ref().map(|sighting| {
@@ -641,7 +653,9 @@ impl RequestHeldListener for HeldRequestRepricing {
             }
             let mut held_keys = lock(&held_keys);
             for (request, outcome) in requests.into_iter().zip(&outcomes) {
-                if *outcome == SessionlessOutcome::Written && request.billing_turn.is_none() {
+                if *outcome == SessionlessOutcome::Written
+                    && (request.billing_turn.is_none() || request.billing_uses_plan == Some(false))
+                {
                     held_keys.queued_keys.insert(UnpricedUsageKey {
                         provider: request.provider,
                         account_id: request.provider_account_id,

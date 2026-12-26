@@ -224,6 +224,7 @@ impl Bench {
                 None,
                 None,
                 turn,
+                turn.map(|_| true),
                 None,
             )],
         );

@@ -46,7 +46,7 @@ pub enum UsageContainment {
     UnconfirmedUnsubtracted,
 }
 
-/// A provider's whole-turn charge belongs to this conversation and turn.
+/// The provider turn that contains this request, including requests priced individually.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UsageBillingTurn {
@@ -134,7 +134,7 @@ pub struct UsageTokenCountRecordedPayload {
     pub containment: UsageContainment,
     /// The provider the reading came from, kept even if the account is later removed.
     pub provider_name: ProviderId,
-    /// Set while the provider prices a whole turn. The stored identity survives a restart.
+    /// The original billing turn, including requests priced individually.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -142,6 +142,14 @@ pub struct UsageTokenCountRecordedPayload {
     )]
     #[schemars(with = "UsageBillingTurn")]
     pub billing_turn: Option<UsageBillingTurn>,
+    /// True for a plan, false for an API key. Omitted when the sign-in rule was unknown.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "bool")]
+    pub billing_uses_plan: Option<bool>,
     /// The account the turn was charged to: its binding's account when the reading was recorded.
     pub provider_account_id: ProviderAccountId,
     /// The account's credential generation seen with the turn.

@@ -350,7 +350,11 @@ fn a_rebuild_rewrites_event_rows_once_and_keeps_a_sessionless_row() {
                 subagent: None,
                 counts: [10, 4, 0, 0, 0],
             },
-            &json!({"billingTurn": {"threadId": "thread"}, "sighting": sighting}),
+            &json!({
+                "billingTurn": {"threadId": "thread"},
+                "billingUsesPlan": true,
+                "sighting": sighting
+            }),
         ),
         recorded(
             &log,

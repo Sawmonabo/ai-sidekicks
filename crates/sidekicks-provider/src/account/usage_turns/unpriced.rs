@@ -29,26 +29,35 @@ use sidekicks_store::database::stored_column::{
 
 use crate::account::registry::StoredValueRefused;
 
-// Read from the unpriced index alone.
+// Unknown sign-ins on provider turns stay pending until the original pricing rule is known.
 const SELECT_UNPRICED_KEYS_SQL: &str = "
   SELECT DISTINCT provider, account_id, model_id, speed, processing_region
     FROM provider_account_usage_turns
-   WHERE cost_usd_micros IS NULL AND (billing_thread_id IS NULL OR is_held=1)";
+   WHERE cost_usd_micros IS NULL
+     AND (billing_thread_id IS NULL OR billing_uses_plan=0 OR is_held=1)";
 
 // One key's rows with no figure that are held or that another daemon start wrote, a rebuilt row's
 // NULL start among them, in request order; `IS` matches a NULL selector as a value.
 const UNPRICED_ROWS_SQL: &str = "
   SELECT turn_id, session_id, run_id, subagent_id, occurred_at, input_tokens, output_tokens,
          cache_read_tokens, cache_write_tokens, reasoning_tokens, cache_write_extended_tokens,
-         web_search_requests, request_key, thread_speed
+         web_search_requests, request_key, thread_speed, billing_uses_plan
     FROM provider_account_usage_turns
    WHERE cost_usd_micros IS NULL AND provider = @provider AND account_id = @account_id
      AND model_id IS @model_id AND speed IS @speed AND processing_region IS @processing_region
-     AND (is_held = 1 OR (billing_thread_id IS NULL AND daemon_started_at IS NOT @daemon_started_at))";
+     AND (is_held = 1 OR ((billing_thread_id IS NULL OR billing_uses_plan=0)
+                          AND daemon_started_at IS NOT @daemon_started_at))";
 
-// A handed-over request's rows still unpriced; a row a removal took is simply not there.
+// Only turn settlement hands over a named turn with a previously unknown sign-in. It has
+// verified the original plan against the same credentials. Keep that proof with the mark
+// so a delayed list pass cannot use a replacement sign-in.
 const MARK_HELD_SQL: &str = "
-  UPDATE provider_account_usage_turns SET is_held = 1
+  UPDATE provider_account_usage_turns
+     SET is_held = 1,
+         billing_uses_plan = CASE
+           WHEN billing_thread_id IS NOT NULL AND billing_turn_id IS NOT NULL
+                AND billing_uses_plan IS NULL THEN 1
+           ELSE billing_uses_plan END
    WHERE turn_id IN (SELECT value FROM json_each(@turn_ids)) AND cost_usd_micros IS NULL";
 
 static FIRST_PAGE_SQL: LazyLock<String> =
@@ -140,6 +149,8 @@ pub struct UnpricedUsageRow {
     pub web_search_requests: Option<SafeInt<0>>,
     /// The tier the turn's thread declared, which prices the helpers it spawned.
     pub thread_speed: Option<RequestFact>,
+    /// Whether the request ran on a plan or an API key, where known at recording.
+    pub billing_uses_plan: Option<bool>,
 }
 
 /// One held request: the rows sharing its request key, or one keyless row, which is a request of
@@ -295,6 +306,7 @@ fn read_row(row: &Row<'_>) -> rusqlite::Result<(Option<RequestFact>, UnpricedUsa
             cache_write_extended_tokens: optional_safe_int_column(row, 10)?,
             web_search_requests: optional_safe_int_column(row, 11)?,
             thread_speed: optional_text_column(row, 13, request_fact)?,
+            billing_uses_plan: row.get(14)?,
         },
     ))
 }

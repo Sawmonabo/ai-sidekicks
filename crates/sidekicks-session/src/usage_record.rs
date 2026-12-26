@@ -702,6 +702,7 @@ fn usage_row(
         containment: delta.containment,
         provider_name: delta.provider.clone(),
         billing_turn: delta.billing_turn.clone(),
+        billing_uses_plan: delta.billing_uses_plan,
         provider_account_id: target.provider_account_id.clone(),
         credential_generation: target.credential_generation,
         model_id: delta.request.model_id.clone(),

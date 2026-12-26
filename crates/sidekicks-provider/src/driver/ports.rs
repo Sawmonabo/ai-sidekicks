@@ -260,8 +260,10 @@ pub struct SessionlessRequest {
     pub processing_region: Option<BoundedText<1, EVENT_FIELD_MAX_LEN>>,
     /// What it spent, at its model and tier.
     pub spend: WindowTurnSpend,
-    /// The provider's whole-turn charge, which excludes the request from list pricing.
+    /// The provider turn containing this request.
     pub billing_turn: Option<UsageBillingTurn>,
+    /// The original pricing rule, also retained on a request without a billing turn.
+    pub billing_uses_plan: Option<bool>,
     /// The total as the provider counted it, for matching a cumulative charge.
     pub total_tokens: Option<SafeInt<0>>,
     /// The hosted web searches it ran; `None` for none.

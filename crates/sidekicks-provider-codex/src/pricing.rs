@@ -167,15 +167,17 @@ impl CodexRecorderPricing {
                 && delta.request.model_id.is_some()
                 && delta.sighting.is_some()
                 && delta.billing_turn.is_some();
-            let uses_plan = (search || can_settle)
-                && plans
-                    .includes(&self.live, account, accounts.uses_plan(account), report)
-                    .await;
-            if search && uses_plan {
-                continue;
-            }
-            if !uses_plan {
+            if !can_settle {
                 delta.billing_turn = None;
+            }
+            delta.billing_uses_plan = accounts.uses_plan(account);
+            if search || can_settle {
+                delta.billing_uses_plan = plans
+                    .uses_plan(&self.live, account, delta.billing_uses_plan, report)
+                    .await;
+                if search && delta.billing_uses_plan == Some(true) {
+                    continue;
+                }
             }
             kept.push(metered);
         }
@@ -209,7 +211,9 @@ impl CodexRecorderPricing {
                 && let (Some(turn), Some(turns)) = (&delta.billing_turn, turns)
             {
                 turns.recorded(turn);
-                continue;
+                if delta.billing_uses_plan != Some(false) {
+                    continue;
+                }
             }
             match recorded {
                 Ok(Some(recorded)) => {
@@ -282,27 +286,30 @@ impl CodexRecorderPricing {
 
 /// A search and the token readings it accompanies must use one sign-in decision per batch.
 #[derive(Default)]
-pub(crate) struct BatchPlans(HashMap<ProviderAccountId, bool>);
+pub(crate) struct BatchPlans(HashMap<ProviderAccountId, Option<bool>>);
 
 impl BatchPlans {
-    /// Only a confirmed plan suppresses a search or awaits a provider turn price. An unknown
-    /// sign-in stays with ordinary request pricing, which holds the request until it is known.
-    pub(crate) async fn includes(
+    /// Only a confirmed plan suppresses a search. A request with a billing turn waits for
+    /// provider settlement unless it is known to use an API key.
+    pub(crate) async fn uses_plan(
         &mut self,
         live: &LivePricing,
         account: &ProviderAccountId,
         launch_plan: Option<bool>,
         report: &impl Fn(BoxedError),
-    ) -> bool {
+    ) -> Option<bool> {
         // Retried charges can share an account but come from different launches.
-        if let Some(plan) = launch_plan.or_else(|| self.0.get(account).copied()) {
-            return plan;
+        if launch_plan.is_some() {
+            return launch_plan;
+        }
+        if let Some(plan) = self.0.get(account) {
+            return *plan;
         }
         let plan = match live.read_sign_in_kind(account).await {
-            Ok(mode) => is_plan_sign_in(mode) == Some(true),
+            Ok(mode) => is_plan_sign_in(mode),
             Err(error) => {
                 report(error);
-                false
+                None
             }
         };
         self.0.insert(account.clone(), plan);
@@ -359,7 +366,8 @@ impl RequestPricer for CodexRequestPricer {
         request: &UnpricedRequest,
         sign_in_kind: Option<ProviderAuthMode>,
     ) -> RequestPricing {
-        let Some(is_plan) = is_plan_sign_in(sign_in_kind) else {
+        let original = request.rows.iter().find_map(|row| row.billing_uses_plan);
+        let Some(is_plan) = original.or_else(|| is_plan_sign_in(sign_in_kind)) else {
             return RequestPricing::HeldForSignInKind;
         };
         let Some(model_id) = &key.model_id else {
@@ -590,6 +598,7 @@ pub(crate) mod tests {
                 cache_write_extended_tokens: None,
                 web_search_requests: None,
                 thread_speed: None,
+                billing_uses_plan: None,
             }],
         };
         assert!(CodexRequestPricer.prices_key(&table, &key));

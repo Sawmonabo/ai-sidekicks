@@ -494,6 +494,7 @@ impl ObserverShared {
                     None,
                     None,
                     None,
+                    None,
                 )
             })
             .collect();

@@ -38,12 +38,13 @@ impl CodexExports {
     // refused, naming their thread.
     fn read_resource_logs(&self, holder: TelemetryHolderId, resource_logs: &ResourceLogs) {
         let launch = self.export_read(holder, read_resource_tag(resource_logs));
-        if matches!(
-            &launch,
-            CodexLaunchLookup::Read(..) | CodexLaunchLookup::Ended(_)
-        ) && let Some(costs) = self.turn_costs.get()
-        {
-            costs.receive(resource_logs);
+        let charge = match &launch {
+            CodexLaunchLookup::Read(read, _) => Some(&read.charge),
+            CodexLaunchLookup::Ended(charge) => Some(charge),
+            _ => None,
+        };
+        if let (Some(charge), Some(costs)) = (charge, self.turn_costs.get()) {
+            costs.receive(resource_logs, charge.accounts());
         }
         let (read, tracker) = match launch {
             CodexLaunchLookup::Read(read, tracker) => (read, tracker),

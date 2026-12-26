@@ -232,10 +232,9 @@ impl LivePricing {
                         error = &*error as &(dyn Error + 'static),
                         provider = key.provider.as_str(),
                         account_id = key.account_id.as_str(),
-                        "the account's sign-in kind was not read, so a live request is held"
+                        "only requests with a recorded sign-in kind can be priced"
                     );
-                    set_key(row_pricings, RowPricing::Held);
-                    return;
+                    None
                 }
             }
         } else {
@@ -325,6 +324,7 @@ impl LiveUsageRow {
                 cache_write_extended_tokens: figures.cache_write_extended,
                 web_search_requests: figures.web_searches,
                 thread_speed: delta.request.thread_speed.clone(),
+                billing_uses_plan: delta.billing_uses_plan,
             },
         }
     }
@@ -613,6 +613,7 @@ mod tests {
             thread_id: "thread".to_owned(),
             attributed_turn_id: None,
             billing_turn: None,
+            billing_uses_plan: None,
             axis_deltas: axes,
             normalized_input_tokens: axes.input.unwrap_or(0),
             normalized_output_tokens: axes.output.unwrap_or(0),

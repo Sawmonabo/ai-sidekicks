@@ -9,7 +9,9 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::pricing::BoxedError;
 use tokio::time::Instant;
 
-use super::{BillingKey, CODEX_EXPORT_HAND_OFF_DEPTH, Candidate, SETTLE, Worker};
+use super::{
+    BillingKey, CODEX_EXPORT_HAND_OFF_DEPTH, Candidate, Evidence, SETTLE, StoredTurn, Worker,
+};
 use crate::app_server_protocol::{ACCOUNT_USAGE_READ_METHOD, GetAccountTokenUsageParams};
 use crate::auth_status::CODEX_ACCOUNT_READ_TIMEOUT;
 use crate::session::errors::CodexError;
@@ -46,14 +48,13 @@ impl Worker {
         key: &BillingKey,
         support: &mut UsageSupport,
     ) -> Result<(), BoxedError> {
-        let Some(charge) = self.outstanding(key, None).await? else {
+        let Some((charge, estimate)) = self.outstanding(key, None).await? else {
             return Ok(());
         };
         let previous = self.candidates.remove(key);
-        let coverage = self
-            .coverage(key)
-            .await?
-            .filter(|coverage| coverage.tokens > 0);
+        let coverage = self.coverage(key).await?.filter(|coverage| {
+            coverage.turn_tokens > 0 && (estimate.is_some() || coverage.committed.is_some())
+        });
         let account = &charge.row.provider_account_id;
         let scope = (account.clone(), charge.session);
         // An ambiguous cumulative total still permits ordinary pricing if the service
@@ -112,28 +113,51 @@ impl Worker {
             .groups
             .iter()
             .try_fold(0_u64, |sum, group| sum.checked_add(group.total_tokens?));
-        let cumulative = if charge.native {
-            usage.native_usage_usd_micros
-        } else {
-            usage.estimated_usage_usd_micros
-        };
-        let Some(cost) = cumulative
-            .filter(|_| tokens == Some(coverage.tokens))
-            .and_then(|total| total.checked_sub(coverage.committed))
-            .filter(|difference| *difference > 0)
-            .and_then(SafeInt::new)
-            .map(UsdMicros)
-        else {
+        if tokens != Some(coverage.tokens) {
             return Ok(());
+        }
+        // Each reading must cover the whole thread. For a direct export, only the named turn
+        // needs to stay unchanged between readings. Later turns can run on another account.
+        let (cost, evidence) = if let Some(cost) = estimate {
+            (
+                cost,
+                Evidence::Turn {
+                    tokens: coverage.turn_tokens,
+                },
+            )
+        } else {
+            let cumulative = if charge.native {
+                usage.native_usage_usd_micros
+            } else {
+                usage.estimated_usage_usd_micros
+            };
+            let Some(committed) = coverage.committed else {
+                return Ok(());
+            };
+            let Some(cost) = cumulative
+                .and_then(|total| total.checked_sub(committed))
+                .filter(|difference| *difference > 0)
+                .and_then(SafeInt::new)
+                .map(UsdMicros)
+            else {
+                return Ok(());
+            };
+            (cost, Evidence::Thread(coverage))
         };
         if let Some(prior) = previous
             && prior.cost == cost
-            && prior.coverage == coverage
+            && prior.evidence == evidence
+            && prior.charge == charge
         {
             if prior.observed.elapsed() < SETTLE {
                 self.candidates.insert(key.clone(), prior);
-            } else if self.coverage(key).await?.as_ref() == Some(&coverage) {
+            } else if let Some(current) = self.coverage(key).await?
+                && evidence.agrees(&current)
+                && let Some(StoredTurn::Pending(current)) = self.charge(key).await?
+                && current == charge
+            {
                 self.commit(charge, cost).await?;
+                self.early.remove(key);
             }
         } else if self.candidates.len() < CODEX_EXPORT_HAND_OFF_DEPTH {
             self.candidates.insert(
@@ -141,7 +165,8 @@ impl Worker {
                 Candidate {
                     observed: Instant::now(),
                     cost,
-                    coverage,
+                    evidence,
+                    charge,
                 },
             );
         } else {

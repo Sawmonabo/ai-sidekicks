@@ -6,8 +6,9 @@
 //! written for a request no session owns, the observer's window-start turns and the requests a
 //! driver hands the repricing as an account's spend outside any session, carry no session, so a
 //! session's rebuild never clears them, are charged to the generation the account holds at the
-//! write. A provider's whole-turn charge keeps its readings out of list pricing. A second
-//! sighting can identify the original row's turn without writing the request twice.
+//! write. A plan's readings await a whole-turn charge. Individually priced readings keep their
+//! turn identity too, so a handover cannot hide a second payer. A second sighting can identify
+//! the original row's turn without writing the request twice.
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -50,7 +51,7 @@ const INSERT_USAGE_TURN_SQL: &str = "INSERT INTO provider_account_usage_turns
    output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, request_key, speed,
    processing_region, cache_write_extended_tokens, web_search_requests, thread_speed, subagent_id,
    observed_credential_generation, daemon_started_at, billing_thread_id, billing_turn_id,
-   billing_account_plan, total_tokens)
+   billing_account_plan, billing_uses_plan, total_tokens)
 SELECT @turn_id, account.account_id, account.provider, @occurred_at, @session_id, @run_id, @model_id,
   @input_tokens, @output_tokens, @cache_read_tokens, @cache_write_tokens, @reasoning_tokens,
   @request_key, @speed, @processing_region, @cache_write_extended_tokens, @web_search_requests,
@@ -64,22 +65,23 @@ SELECT @turn_id, account.account_id, account.provider, @occurred_at, @session_id
   CASE WHEN @billing_thread IS NOT NULL THEN
     CASE WHEN opener.usage_row_id IS NULL THEN account.observed_account_plan
          ELSE opener.billing_account_plan END
-  END, @total_tokens
+  END, @billing_uses_plan, @total_tokens
 FROM provider_accounts AS account
 LEFT JOIN usage_sightings AS opener ON opener.usage_row_id = @turn_id
 WHERE account.account_id = @account_id";
 
-// A sessionless request goes to list pricing only if the provider supplies no turn price.
+// A sessionless request enters repricing immediately unless a plan awaits a turn charge.
 const INSERT_SESSIONLESS_USAGE_TURN_SQL: &str = "INSERT INTO provider_account_usage_turns
   (turn_id, account_id, provider, occurred_at, model_id, input_tokens, output_tokens,
    cache_read_tokens, cache_write_tokens, reasoning_tokens, speed, processing_region,
    web_search_requests, observed_credential_generation, daemon_started_at, is_held,
-   billing_thread_id, billing_turn_id, billing_account_plan, total_tokens)
+   billing_thread_id, billing_turn_id, billing_account_plan, billing_uses_plan, total_tokens)
 SELECT @turn_id, account_id, provider, @occurred_at, @model_id, @input_tokens, @output_tokens,
   @cache_read_tokens, @cache_write_tokens, @reasoning_tokens, @speed, @processing_region,
-  @web_search_requests, credential_generation, @daemon_started_at, @billing_thread IS NULL,
-  @billing_thread, @billing_turn,
-  CASE WHEN @billing_thread IS NOT NULL THEN observed_account_plan END, @total_tokens
+  @web_search_requests, credential_generation, @daemon_started_at,
+  @billing_thread IS NULL OR @billing_uses_plan IS 0, @billing_thread, @billing_turn,
+  CASE WHEN @billing_thread IS NOT NULL THEN observed_account_plan END,
+  @billing_uses_plan, @total_tokens
 FROM provider_accounts WHERE account_id = @account_id AND removal_intent = 0";
 
 // As a turn no session owns above, written only where its sighting is not passed over.
@@ -169,6 +171,7 @@ pub fn sessionless_usage_turn_statement(
     processing_region: Option<&BoundedText<1, EVENT_FIELD_MAX_LEN>>,
     sighting: Option<&UsageSighting>,
     billing_turn: Option<&UsageBillingTurn>,
+    billing_uses_plan: Option<bool>,
     total_tokens: Option<SafeInt<0>>,
 ) -> WriteStatement {
     let mut bindings = vec![
@@ -191,6 +194,7 @@ pub fn sessionless_usage_turn_statement(
         text_binding("@daemon_started_at", daemon_started_at.as_str()),
     ];
     bindings.extend(billing_bindings(billing_turn));
+    bindings.push(billing_plan_binding(billing_uses_plan));
     let Some(sighting) = sighting else {
         return WriteStatement {
             sql: Cow::Borrowed(INSERT_SESSIONLESS_USAGE_TURN_SQL),
@@ -285,6 +289,7 @@ fn insert_usage_turn_statement(
             count_binding("@total_tokens", recorded.token_count),
             billing_thread,
             billing_turn,
+            billing_plan_binding(recorded.billing_uses_plan),
             text_binding("@account_id", recorded.provider_account_id.as_str()),
             text_binding("@occurred_at", occurred_at),
             text_binding("@session_id", session_id.text().as_str()),
@@ -389,6 +394,13 @@ fn billing_bindings(turn: Option<&UsageBillingTurn>) -> [(Cow<'static, str>, Val
                 .map(BoundedText::as_str),
         ),
     ]
+}
+
+fn billing_plan_binding(uses_plan: Option<bool>) -> (Cow<'static, str>, Value) {
+    (
+        Cow::Borrowed("@billing_uses_plan"),
+        Value::from(uses_plan.map(i64::from)),
+    )
 }
 
 fn model_binding(

@@ -44,7 +44,6 @@ type CodexRegionWord = BoundedText<1, EVENT_FIELD_MAX_LEN>;
 struct CodexSessionlessCharge {
     request: SessionlessRequest,
     response: CodexCompletedResponse,
-    launch_plan: Option<bool>,
 }
 
 /// A completed response no session takes, with its sighting and the hosted web searches it states;
@@ -123,6 +122,11 @@ impl CodexLaunchCharge {
     /// The account the launch's service ran on at `at_ms`, in Unix milliseconds.
     pub(crate) fn account_at(&self, at_ms: u64) -> Option<ProviderAccountId> {
         self.launch.accounts.account_at(at_ms)
+    }
+
+    /// A fixed launch can authenticate a turn's sole payer even after the service has ended.
+    pub(super) fn accounts(&self) -> &CodexAccountTimeline {
+        &self.launch.accounts
     }
 
     /// Charges each of `responses`, which an export stated, with its export sighting.
@@ -241,6 +245,7 @@ impl CodexSessionlessSpend {
             };
             let request = SessionlessRequest {
                 provider: DESCRIPTOR.provider_id(),
+                billing_uses_plan: accounts.uses_plan(&provider_account_id),
                 provider_account_id,
                 occurred_at: observed_instant(response.observed_at_ms),
                 processing_region: processing_region.cloned(),
@@ -257,11 +262,7 @@ impl CodexSessionlessSpend {
                 },
                 total_tokens: response.counts.total.and_then(SafeInt::new),
             };
-            charges.push(CodexSessionlessCharge {
-                launch_plan: accounts.uses_plan(&request.provider_account_id),
-                request,
-                response,
-            });
+            charges.push(CodexSessionlessCharge { request, response });
         }
         if charges.is_empty() {
             return;
@@ -281,11 +282,11 @@ impl CodexSessionlessSpend {
         for mut charge in pending {
             let request = &mut charge.request;
             if request.web_search_requests.is_some() || request.billing_turn.is_some() {
-                let plan = plans
-                    .includes(
+                request.billing_uses_plan = plans
+                    .uses_plan(
                         &self.live,
                         &request.provider_account_id,
-                        charge.launch_plan,
+                        request.billing_uses_plan,
                         &|error| {
                             tracing::warn!(
                                 error = &*error as &(dyn Error + 'static),
@@ -294,11 +295,9 @@ impl CodexSessionlessSpend {
                         },
                     )
                     .await;
-                if plan && request.web_search_requests.is_some() {
+                if request.billing_uses_plan == Some(true) && request.web_search_requests.is_some()
+                {
                     continue;
-                }
-                if !plan {
-                    request.billing_turn = None;
                 }
             }
             charges.push(charge);

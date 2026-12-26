@@ -237,10 +237,9 @@ CREATE TABLE provider_account_usage_windows (
 CREATE UNIQUE INDEX provider_account_usage_windows_key
   ON provider_account_usage_windows(account_id, limit_id, IFNULL(window_mins, label));
 
--- One row per turn, so an account's figures can be cut by a day and by a model: a projection of
--- each usage.tokenCount.recorded event, keyed by its id, beside the turns no session owns, which
--- the observer writes under a minted id. No foreign key to the event log: a session purge must not
--- reach an account's spend.
+-- One row per usage reading. Session readings are keyed by the token event id. The observer
+-- and drivers use a minted id for readings outside sessions. An account's spend survives a
+-- session purge, so the table has no foreign key to the event log.
 CREATE TABLE provider_account_usage_turns (
   turn_id         TEXT NOT NULL PRIMARY KEY,
   account_id      TEXT NOT NULL
@@ -260,6 +259,8 @@ CREATE TABLE provider_account_usage_turns (
   billing_thread_id     TEXT,
   billing_turn_id       TEXT,
   billing_account_plan  TEXT,     -- the plan as observed when the reading was written
+  -- Original sign-in price rule, including searches. NULL when unknown or inapplicable.
+  billing_uses_plan     INTEGER CHECK (billing_uses_plan IN (0, 1)),
   total_tokens          INTEGER,
   -- What a later repricing reads of the turn's request, each NULL where the provider named none.
   request_key       TEXT,     -- the provider's id of the request, shared by its rows
@@ -284,8 +285,7 @@ CREATE TABLE provider_account_usage_turns (
   CHECK (run_id IS NULL OR session_id IS NOT NULL)
 ) STRICT;
 
--- The five reads of the table: the account surface's slices by day and by model, a request's rows
--- by its key, a session's rows by time, and the held requests' rows no figure names yet.
+-- Delayed prices and request handovers use the original provider turn.
 CREATE INDEX idx_provider_account_usage_billing_turn
   ON provider_account_usage_turns(provider, billing_thread_id, billing_turn_id)
   WHERE billing_thread_id IS NOT NULL;

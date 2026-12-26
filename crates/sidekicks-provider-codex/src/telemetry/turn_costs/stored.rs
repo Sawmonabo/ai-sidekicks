@@ -2,9 +2,11 @@
 //! and session come from the usage projection, never the service now answering the read.
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use rusqlite::{OptionalExtension as _, params};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
+use sidekicks_contracts::provider::account::record::ProviderAuthMode;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::account::usage_turns::unpriced::UnpricedUsageKey;
@@ -21,19 +23,71 @@ use crate::DESCRIPTOR;
 
 pub(super) const PAGE: usize = 16;
 
+// Recover a missing sign-in only for an original named plan when that same credential
+// generation confirms OAuth. Both whole-turn settlement and list handoff need this proof.
+const TURN_READINGS: &str = "
+    WITH readings AS (
+        SELECT usage.rowid AS position, session_id, turn_id, account_id, run_id, subagent_id,
+               provider, model_id, speed, processing_region, billing_account_plan,
+               cost_usd_micros, cost_source, is_held,
+               lower(trim(COALESCE(billing_account_plan,'')))='ent26' AS native,
+               COALESCE(billing_uses_plan, CASE
+                   WHEN lower(trim(billing_account_plan)) NOT IN ('','unknown') AND EXISTS (
+                       SELECT 1 FROM provider_accounts AS account
+                        WHERE account.account_id = usage.account_id
+                          AND account.credential_generation = usage.observed_credential_generation
+                          AND account.observed_auth_mode IN (?4,?5)
+                          AND account.removal_intent=0 AND account.token_replacement_pending=0
+                   ) THEN 1 END) AS uses_plan
+          FROM provider_account_usage_turns AS usage
+         WHERE provider=?1 AND billing_thread_id=?2 AND billing_turn_id=?3)";
+
+// Keep a committed receipt first. A turn spanning payers has no attributable aggregate.
+// Only a single payer can use the first reading (the single MIN) as an anchor.
+static CHARGE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{TURN_READINGS}
+         SELECT session_id, turn_id, account_id, run_id, subagent_id, model_id, native,
+                COUNT(*) FILTER (WHERE cost_source='providerReported') > 0,
+                COUNT(DISTINCT account_id)>1 OR COUNT(DISTINCT uses_plan)>1
+                    OR COUNT(*) FILTER (WHERE is_held=1 OR cost_source='derivedExact')>0,
+                COUNT(*) = COUNT(*) FILTER (WHERE uses_plan=1)
+                    AND COUNT(DISTINCT COALESCE(session_id,''))=1
+                    AND COUNT(DISTINCT COALESCE(billing_account_plan,''))=1,
+                MIN(position)
+           FROM readings HAVING COUNT(*)>0"
+    )
+});
+
+static LIST_ROWS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{TURN_READINGS}
+         SELECT provider, account_id, model_id, speed, processing_region, position, turn_id
+           FROM readings WHERE position>?6 AND uses_plan=1 AND native=0
+            AND cost_usd_micros IS NULL AND is_held=0
+          ORDER BY position LIMIT 64"
+    )
+});
+
+pub(super) enum StoredTurn {
+    Charged,
+    ByRequest,
+    Pending(Charge),
+}
+
+#[derive(PartialEq, Eq)]
 pub(super) struct Charge {
     pub(super) session: Option<SessionId>,
     pub(super) row: RecordedUsage,
     pub(super) model: FreeFormText<EVENT_FIELD_MAX_LEN>,
     pub(super) native: bool,
-    pub(super) settled: bool,
-    pub(super) list_priced: bool,
 }
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Coverage {
     pub(super) tokens: u64,
-    pub(super) committed: u64,
+    pub(super) turn_tokens: u64,
+    pub(super) committed: Option<u64>,
 }
 
 impl Worker {
@@ -53,7 +107,9 @@ impl Worker {
                    AND (billing_thread_id,billing_turn_id)>(?2,?3)
                  GROUP BY billing_thread_id,billing_turn_id
                  HAVING COUNT(*) FILTER (WHERE cost_source='providerReported') = 0
-                    AND COUNT(*) FILTER (WHERE cost_usd_micros IS NULL AND is_held=0) > 0
+                    AND COUNT(*) FILTER (
+                        WHERE billing_uses_plan IS NOT 0 AND cost_usd_micros IS NULL AND is_held=0
+                    ) > 0
                  ORDER BY billing_thread_id,billing_turn_id LIMIT ?4",
                 )?;
                 Ok(statement
@@ -76,33 +132,31 @@ impl Worker {
             .await
     }
 
-    pub(super) async fn charge(&self, key: &BillingKey) -> Result<Option<Charge>, BoxedError> {
+    pub(super) async fn charge(&self, key: &BillingKey) -> Result<Option<StoredTurn>, BoxedError> {
         let key = key.clone();
         self.pool
             .read(ReadLength::Short, move |reader| {
-                // The single MIN selects the first reading as the anchor for the whole turn.
-                // A partial list handoff must finish even when a later export arrives.
-                let mut statement = reader.prepare(
-                    "SELECT session_id, turn_id, account_id, run_id, subagent_id, model_id,
-                        lower(COALESCE(billing_account_plan,''))='ent26',
-                        COUNT(*) FILTER (WHERE cost_source='providerReported') > 0,
-                        COUNT(*) FILTER (WHERE is_held=1 OR cost_source='derivedExact') > 0,
-                        MIN(rowid)
-                 FROM provider_account_usage_turns
-                 WHERE provider=?1 AND billing_thread_id=?2 AND billing_turn_id=?3
-                 HAVING COUNT(DISTINCT account_id)=1
-                   AND COUNT(DISTINCT COALESCE(session_id, ''))=1
-                   AND COUNT(DISTINCT COALESCE(billing_account_plan, ''))=1",
-                )?;
+                let mut statement = reader.prepare(&CHARGE_SQL)?;
                 let provider = DESCRIPTOR.provider_id();
                 let params = params![
                     provider.as_str(),
                     key.thread_id.as_str(),
-                    key.turn_id.as_str()
+                    key.turn_id.as_str(),
+                    <&'static str>::from(ProviderAuthMode::OauthSubscription),
+                    <&'static str>::from(ProviderAuthMode::OauthToken)
                 ];
                 Ok(statement
                     .query_row(params, |row| {
-                        Ok(Charge {
+                        if row.get(7)? {
+                            return Ok(Some(StoredTurn::Charged));
+                        }
+                        if row.get(8)? {
+                            return Ok(Some(StoredTurn::ByRequest));
+                        }
+                        if !row.get::<_, bool>(9)? {
+                            return Ok(None);
+                        }
+                        Ok(Some(StoredTurn::Pending(Charge {
                             session: optional_text_column(row, 0, closed_word)?,
                             row: RecordedUsage {
                                 event_id: text_column(row, 1, closed_word)?,
@@ -112,17 +166,18 @@ impl Worker {
                             },
                             model: text_column(row, 5, closed_word)?,
                             native: row.get(6)?,
-                            settled: row.get(7)?,
-                            list_priced: row.get(8)?,
-                        })
+                        })))
                     })
-                    .optional()?)
+                    .optional()?
+                    .flatten())
             })
             .await
     }
 
-    // A cumulative reading is safe to subtract only with a complete prefix and a single
-    // outstanding turn, under the same session and account throughout the thread.
+    // Both kinds of report need complete thread tokens. Only a cumulative subtraction needs
+    // one payer and one price source across the thread, with exactly one outstanding turn.
+    // For a direct report, charge() checks the payer and session on the named turn itself.
+    // That same check confirms the outstanding turn's sign-in before and after a status read.
     pub(super) async fn coverage(&self, key: &BillingKey) -> Result<Option<Coverage>, BoxedError> {
         let key = key.clone();
         self.pool
@@ -131,7 +186,8 @@ impl Worker {
                     "WITH turns AS (
                         SELECT billing_turn_id AS turn, SUM(total_tokens) AS tokens,
                                COUNT(*) - COUNT(total_tokens) AS missing, SUM(cost_usd_micros) AS cost,
-                               MAX(is_held OR COALESCE(cost_source <> 'providerReported', 0))
+                               MAX(billing_uses_plan IS 0 OR is_held
+                                    OR COALESCE(cost_source <> 'providerReported', 0))
                                    AS estimated,
                                MIN(account_id) AS first_account, MAX(account_id) AS last_account,
                                MIN(COALESCE(session_id, '')) AS first_session,
@@ -141,13 +197,15 @@ impl Worker {
                           FROM provider_account_usage_turns
                          WHERE provider = ?1 AND billing_thread_id = ?2
                          GROUP BY billing_turn_id)
-                     SELECT SUM(tokens), COALESCE(SUM(cost), 0) FROM turns
-                     HAVING COUNT(*) = COUNT(turn) AND SUM(missing) = 0 AND MAX(estimated) = 0
-                        AND COUNT(*) - COUNT(cost) = 1
-                        AND MAX(CASE WHEN cost IS NULL THEN turn END) = ?3
-                        AND MIN(first_account) = MAX(last_account)
-                        AND MIN(first_session) = MAX(last_session)
-                        AND MIN(first_plan) = MAX(last_plan)",
+                     SELECT SUM(tokens), SUM(tokens) FILTER (WHERE turn = ?3),
+                            COALESCE(SUM(cost), 0),
+                            COUNT(*) - COUNT(cost) = 1 AND MAX(estimated) = 0
+                                AND MIN(first_account) = MAX(last_account)
+                                AND MIN(first_session) = MAX(last_session)
+                                AND MIN(first_plan) = MAX(last_plan)
+                       FROM turns
+                     HAVING COUNT(*) = COUNT(turn) AND SUM(missing) = 0
+                        AND COUNT(*) FILTER (WHERE turn = ?3 AND cost IS NULL) = 1",
                 )?;
                 Ok(statement
                     .query_row(
@@ -159,7 +217,10 @@ impl Worker {
                         |row| {
                             Ok(Coverage {
                                 tokens: unsigned_integer_column(row, 0)?,
-                                committed: unsigned_integer_column(row, 1)?,
+                                turn_tokens: unsigned_integer_column(row, 1)?,
+                                committed: row.get::<_, bool>(3)?
+                                    .then(|| unsigned_integer_column(row, 2))
+                                    .transpose()?,
                             })
                         },
                     )
@@ -168,7 +229,8 @@ impl Worker {
             .await
     }
 
-    /// Only an unsupported provider operation releases a pending charge to list pricing.
+    /// Release only pending estimates. Ent26 requires a native figure even when an operation
+    /// is unavailable. API keys are already on the live or held list path.
     pub(super) async fn use_list(&self, key: &BillingKey) -> Result<(), BoxedError> {
         let mut last = 0;
         loop {
@@ -176,12 +238,7 @@ impl Worker {
             let rows = self
                 .pool
                 .read(ReadLength::Short, move |reader| {
-                    let mut statement = reader.prepare(
-                        "SELECT provider, account_id, model_id, speed, processing_region, rowid, turn_id
-                     FROM provider_account_usage_turns WHERE provider=?1 AND billing_thread_id=?2
-                       AND billing_turn_id=?3 AND rowid>?4 AND cost_usd_micros IS NULL AND is_held=0
-                     ORDER BY rowid LIMIT 64",
-                    )?;
+                    let mut statement = reader.prepare(&LIST_ROWS_SQL)?;
                     Ok::<_, BoxedError>(
                         statement
                             .query_map(
@@ -189,6 +246,8 @@ impl Worker {
                                     DESCRIPTOR.provider_id().as_str(),
                                     key.thread_id.as_str(),
                                     key.turn_id.as_str(),
+                                    <&'static str>::from(ProviderAuthMode::OauthSubscription),
+                                    <&'static str>::from(ProviderAuthMode::OauthToken),
                                     last
                                 ],
                                 |row| {

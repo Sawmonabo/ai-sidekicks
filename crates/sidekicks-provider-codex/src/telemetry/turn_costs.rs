@@ -10,6 +10,7 @@ use opentelemetry_proto::tonic::logs::v1::ResourceLogs;
 use serde_json::Map;
 use sidekicks_contracts::event::usage::{UsageBillingTurn, UsageCostSource};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::cost::UsdMicros;
 use sidekicks_contracts::wire::text::BoundedText;
 use sidekicks_provider::driver::DriverServices;
@@ -30,7 +31,8 @@ use super::completed_response::{CODEX_EXPORT, CONVERSATION_KEY};
 use super::exports::CODEX_EXPORT_HAND_OFF_DEPTH;
 use crate::DESCRIPTOR;
 use crate::service::registry::CodexServiceRegistry;
-use stored::{Charge, Coverage};
+use crate::service::supervisor::CodexAccountTimeline;
+use stored::{Charge, Coverage, StoredTurn};
 
 mod stored;
 mod thread;
@@ -39,7 +41,9 @@ const COST_EVENT: &str = "codex.turn_cost";
 // Codex's turn-cost worker checks completed turns in batches at this interval.
 const SETTLE: Duration = Duration::from_secs(150);
 // An initial read, one confirmation and one retry for a delayed provider update.
-const CHECK_ROUNDS: usize = 3;
+const CHECK_ROUNDS: u64 = 3;
+// Allow the initial read and both confirmation rounds to use a buffered export.
+const EXPORT_LIFETIME: Duration = Duration::from_secs(SETTLE.as_secs() * (CHECK_ROUNDS + 1));
 
 /// A bounded intake for the original token readings and the provider's delayed dollar reports.
 pub(crate) struct TurnCosts(mpsc::Sender<Message>);
@@ -53,7 +57,13 @@ struct BillingKey {
 
 struct Message {
     turn: BillingKey,
-    estimate: Option<UsdMicros>,
+    estimate: Option<TurnEstimate>,
+}
+
+struct TurnEstimate {
+    cost: UsdMicros,
+    // A switching service can have more than one payer, even within a single turn.
+    fixed_account: Option<ProviderAccountId>,
 }
 
 struct Worker {
@@ -61,14 +71,31 @@ struct Worker {
     registry: Weak<CodexServiceRegistry>,
     usage: Arc<PortRegistration<Arc<dyn UsageSink>>>,
     held: Arc<PortRegistration<Arc<dyn RequestHeldListener>>>,
-    early: HashMap<BillingKey, (Instant, UsdMicros)>,
+    early: HashMap<BillingKey, (Instant, TurnEstimate)>,
     candidates: HashMap<BillingKey, Candidate>,
 }
 
 struct Candidate {
     observed: Instant,
     cost: UsdMicros,
-    coverage: Coverage,
+    evidence: Evidence,
+    charge: Charge,
+}
+
+// Other turns can settle between confirmations without changing a directly reported turn.
+#[derive(PartialEq, Eq)]
+enum Evidence {
+    Turn { tokens: u64 },
+    Thread(Coverage),
+}
+
+impl Evidence {
+    fn agrees(&self, current: &Coverage) -> bool {
+        match self {
+            Self::Turn { tokens } => *tokens == current.turn_tokens,
+            Self::Thread(previous) => previous == current,
+        }
+    }
 }
 
 impl TurnCosts {
@@ -116,7 +143,12 @@ impl TurnCosts {
     }
 
     /// Reads only whole-turn prices from a launch whose export has been authenticated.
-    pub(super) fn receive(&self, logs: &ResourceLogs) {
+    pub(super) fn receive(&self, logs: &ResourceLogs, accounts: &CodexAccountTimeline) {
+        let fixed_account = match accounts {
+            CodexAccountTimeline::Fixed(Some(account)) => Some(account),
+            CodexAccountTimeline::Switching(_) => None,
+            CodexAccountTimeline::Fixed(None) | CodexAccountTimeline::ApiKey(_) => return,
+        };
         for record in logs.scope_logs.iter().flat_map(|scope| &scope.log_records) {
             let fields = &record.attributes;
             if !is_text(fields, "event.name", COST_EVENT) {
@@ -144,7 +176,10 @@ impl TurnCosts {
                     })?;
                 Ok::<_, RecordRefusal>(Message {
                     turn,
-                    estimate: Some(estimate),
+                    estimate: Some(TurnEstimate {
+                        cost: estimate,
+                        fixed_account: fixed_account.cloned(),
+                    }),
                 })
             };
             match read() {
@@ -180,7 +215,8 @@ impl Worker {
                         next = Instant::now() + SETTLE;
                     }
                     remaining = CHECK_ROUNDS;
-                    if let Err(error) = self.report(message).await {
+                    // A second payer unlocks per-request prices even without a turn export.
+                    if let Err(error) = self.outstanding(&message.turn, message.estimate).await {
                         tracing::warn!(
                             error = &*error as &(dyn Error + 'static),
                             "the provider's turn price could not be committed"
@@ -188,7 +224,7 @@ impl Worker {
                     }
                 }
                 () = sleep_until(next), if remaining > 0 => {
-                    self.early.retain(|_, (at, _)| at.elapsed() < 2 * SETTLE);
+                    self.early.retain(|_, (at, _)| at.elapsed() < EXPORT_LIFETIME);
                     let mut support = thread::UsageSupport::default();
                     match self.pending(after.clone()).await {
                         Ok(turns) => {
@@ -231,53 +267,59 @@ impl Worker {
         }
     }
 
-    async fn report(&mut self, message: Message) -> Result<(), BoxedError> {
-        let Message { turn, estimate } = message;
-        if estimate.is_none() && !self.early.contains_key(&turn) {
-            return Ok(());
-        }
-        self.outstanding(&turn, estimate).await?;
-        Ok(())
-    }
-
     // Exports and recovery use the same settlement path. Keep an early price across a failed
     // store operation, and never subtract a cumulative total when an exact report is available.
     async fn outstanding(
         &mut self,
         key: &BillingKey,
-        report: Option<UsdMicros>,
-    ) -> Result<Option<Charge>, BoxedError> {
-        let estimate = report.or_else(|| {
-            self.early
-                .get(key)
-                .filter(|(at, _)| at.elapsed() < 2 * SETTLE)
-                .map(|(_, cost)| *cost)
-        });
-        if let Some(cost) = report {
+        mut report: Option<TurnEstimate>,
+    ) -> Result<Option<(Charge, Option<UsdMicros>)>, BoxedError> {
+        if report.is_some() {
             if self.early.len() >= CODEX_EXPORT_HAND_OFF_DEPTH {
-                self.early.retain(|_, (at, _)| at.elapsed() < 2 * SETTLE);
+                self.early
+                    .retain(|_, (at, _)| at.elapsed() < EXPORT_LIFETIME);
             }
-            if self.early.len() < CODEX_EXPORT_HAND_OFF_DEPTH || self.early.contains_key(key) {
+            if (self.early.len() < CODEX_EXPORT_HAND_OFF_DEPTH || self.early.contains_key(key))
+                && let Some(cost) = report.take()
+            {
                 self.early.insert(key.clone(), (Instant::now(), cost));
             }
         }
-        let Some(charge) = self.charge(key).await? else {
-            if report.is_some() && !self.early.contains_key(key) {
-                tracing::warn!("the turn charge arrived before its row and the buffer is full");
+        if report.is_some() {
+            tracing::warn!("the turn charge buffer is full");
+        }
+        match self.charge(key).await? {
+            None => {
+                self.candidates.remove(key);
+                return Ok(None);
             }
-            self.candidates.remove(key);
-            return Ok(None);
-        };
-        if !charge.settled && charge.list_priced {
-            self.use_list(key).await?;
-        } else if !charge.settled {
-            if let Some(cost) = estimate
-                && !charge.native
-            {
-                self.commit(charge, cost).await?;
-            } else {
-                self.early.remove(key);
-                return Ok(Some(charge));
+            Some(StoredTurn::Charged) => {}
+            Some(StoredTurn::ByRequest) => self.use_list(key).await?,
+            Some(StoredTurn::Pending(charge)) => {
+                let estimate = report.as_ref().or_else(|| {
+                    self.early
+                        .get(key)
+                        .filter(|(at, _)| at.elapsed() < EXPORT_LIFETIME)
+                        .map(|(_, estimate)| estimate)
+                });
+                match estimate.filter(|_| !charge.native) {
+                    Some(TurnEstimate {
+                        cost,
+                        fixed_account: Some(account),
+                    }) if *account == charge.row.provider_account_id => {
+                        self.commit(charge, *cost).await?;
+                    }
+                    Some(TurnEstimate {
+                        cost,
+                        fixed_account: None,
+                    }) => {
+                        return Ok(Some((charge, Some(*cost))));
+                    }
+                    _ => {
+                        self.early.remove(key);
+                        return Ok(Some((charge, None)));
+                    }
+                }
             }
         }
         self.early.remove(key);

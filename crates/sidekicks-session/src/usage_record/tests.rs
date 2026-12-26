@@ -494,6 +494,7 @@ impl Harness {
                 thread_id: THREAD.to_owned(),
                 attributed_turn_id: turn_id.map(str::to_owned),
                 billing_turn: None,
+                billing_uses_plan: None,
                 axis_deltas: UsageAxisCounts {
                     input: Some(input + cache_read),
                     cached_input: Some(cache_read),
