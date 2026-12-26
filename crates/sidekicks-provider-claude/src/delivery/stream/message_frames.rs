@@ -58,9 +58,10 @@ impl ClaudeDeliveryStream {
             readings.has_turn_message = true;
             readings.peer_turn.assistant(frame);
             // Read before the rows move each call's input off the frame.
-            let opened_writes = session
-                .file_tool_writes
-                .open_calls(frame, session.session_id);
+            let opened_writes =
+                session
+                    .file_tool_writes
+                    .open_calls(frame, session.session_id, Some(lead.run_id));
             readings.command_tasks.observe_calls(frame);
             // As Claude Code reads a turn, its last refused message is the turn's refusal.
             if let Some(refusal) = frame.refusal() {
@@ -73,7 +74,7 @@ impl ClaudeDeliveryStream {
                 &mut readings.open_tool_calls,
                 Some((
                     &session.tool_call_arguments,
-                    &mut readings.tool_server_tasks,
+                    readings.tool_server_tasks.for_agent(None),
                 )),
                 own_names,
                 Some(Timestamp::now()),
@@ -154,7 +155,11 @@ impl ClaudeDeliveryStream {
                 frame,
                 session.session_id,
                 &mut readings.open_tool_calls,
-                Some((&readings.tool_server_tasks, &session.file_tool_writes)),
+                Some((
+                    &readings.tool_server_tasks.for_agent(None),
+                    &session.file_tool_writes,
+                    lead.run_id,
+                )),
                 Some(Timestamp::now()),
                 is_tracing,
             );
@@ -204,7 +209,7 @@ impl ClaudeDeliveryStream {
         publish_peer_arrivals(&self.dependencies.session_message_readings, arrivals);
         self.admit_rows(session, rows, "user").await;
         record_claude_traces(&self.dependencies.tool_traces, traces).await;
-        self.send_backgrounded(session, lead, stand_ins).await;
+        self.send_backgrounded(session, lead, None, stand_ins).await;
     }
 
     // A streamed piece waits for its interval, which the session's timer sends; the tokens the

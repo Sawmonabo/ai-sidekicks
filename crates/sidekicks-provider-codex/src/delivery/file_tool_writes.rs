@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 use sidekicks_contracts::provider::tool_call::ToolCallId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_provider::port::file_tool_write::settle_queue::{
     FileToolCall, open_file_tool_writes,
@@ -28,6 +29,7 @@ use crate::delivery::patches::{
 };
 use crate::delivery::rows::CODEX_FAILED_ITEM_STATUSES;
 use crate::exec_relay::RelayedFileChange;
+use crate::exec_relay::session_environments::SessionEnvironment;
 use crate::session::state::CodexSessionRecord;
 use crate::transport::socket::CODEX_MAX_RECEIVED_MESSAGE_BYTES;
 
@@ -64,6 +66,7 @@ impl CodexFrameDelivery {
         item: &Map<String, Value>,
         item_id: &str,
         turn_id: Option<&str>,
+        run: Option<RunId>,
     ) {
         let file_tool_writes = &self.dependencies.file_tool_writes;
         let Ok(call) = ToolCallId::new(item_id.to_owned()) else {
@@ -124,10 +127,12 @@ impl CodexFrameDelivery {
         if paths.is_empty() {
             return;
         }
+        let environment =
+            SessionEnvironment::conversation(session_id, record.thread_settings.agent.as_deref());
         let relayed = record
             .service
             .exec_relay()
-            .map(|relay| relay.track_file_change(session_id, call.clone(), paths));
+            .map(|relay| relay.track_file_change(environment, call.clone(), run, paths));
         if changes.is_empty() && relayed.is_none() {
             return;
         }

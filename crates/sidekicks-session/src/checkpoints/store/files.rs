@@ -1,33 +1,44 @@
 //! The metadata shared by an undo's dry run and the put-back, read on one snapshot.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
-use sidekicks_contracts::repo::mount::VcsType;
+use sidekicks_contracts::repo::mount::{RepoMountId, VcsType};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::{
     SessionRestoreAlsoChanged, SessionRestoreUncoveredWork, SnapshotId,
 };
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_provider::cloud::store::{
+    ACTIVE_BRING_BACKS, PENDING_BRING_BACKS, can_undo_bring_back,
+};
+use sidekicks_std::keyed_lock::read_write::KeyReadHold;
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 use sidekicks_store::events::session::read::readable_event_sql;
-use sidekicks_workspace::working_folder::read_working_folder;
+use sidekicks_workspace::git::worktree::creation::fork::ForkWorktree;
+use sidekicks_workspace::trust_envelope::is_contained_at;
+use sidekicks_workspace::working_folder::{SessionWorkingFolder, read_working_folder};
 
 use super::shadows::{Shadow, ShadowId, VolumeFolder, read_shadow, volume_folders};
 use super::uncovered::{UncoveredWork, uncovered_work};
-use super::{Checkpoint, ReachedBindings, StoredCheckpointVersion, failed_edits, versions_after};
-use crate::checkpoints::after_images::AfterImage;
+use super::{
+    Checkpoint, CheckpointBoundary, CheckpointVersion, ReachedBindings, StoredCheckpointVersion,
+    failed_edits, versions_after,
+};
+use crate::checkpoints::after_images::{AfterImage, RecordedImage};
 use crate::checkpoints::command_windows::CommandWindows;
 use crate::checkpoints::put_back::PutBackError;
 use crate::checkpoints::schema::{
-    CheckpointVersionContent, CheckpointVersionKind, UncapturedTurnCause,
+    CheckpointVersionContent, CheckpointVersionKind, CheckpointVersionLeg, UncapturedTurnCause,
 };
+use crate::run::checkout::RunCheckout;
 use crate::run::turn_capture::LastRunSettled;
 
 static OPENING_WORDS: LazyLock<String> = LazyLock::new(|| {
@@ -94,33 +105,98 @@ const HEAD_MOVES: &str = concat!(
     available_checkpoints!()
 );
 
+/// Patches in the same place that may have been published, including
+/// the current session's. No consent authorizes Undo until they settle.
+pub(in crate::checkpoints) static PENDING_PATHS: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT DISTINCT pending_versions.path
+        FROM ({PENDING_BRING_BACKS}) AS claim
+        JOIN sessions AS owner ON owner.id = claim.session_id
+        JOIN checkpoint_versions AS pending_versions ON pending_versions.checkpoint_id = claim.snapshot_id
+        WHERE owner.place IS (SELECT place FROM sessions WHERE id = @sessionId)"
+    )
+});
+
+/// Which versions from another session are writes available for Undo.
+pub(in crate::checkpoints) static ACTIVE_WRITE: LazyLock<String> = LazyLock::new(|| {
+    let patch = <&str>::from(CheckpointVersionLeg::BringBack);
+    format!(
+        "(changes.leg <> '{patch}' OR EXISTS (
+           SELECT 1 FROM ({ACTIVE_BRING_BACKS}) AS active
+            WHERE active.session_id = other.session_id AND active.snapshot_id = other.checkpoint_id))"
+    )
+});
+
 // Combine the checkpoint's own writes with later changes in the same place. Keep the
 // original image from versions_after, but protect the last result of each path.
-const WRITES: &str = concat!(
-    "WITH own AS (
-        SELECT versions.path, versions.after_image, versions.rowid AS written,
-               versions.kind, versions.copy_hash, versions.permissions, versions.shadow_id
+static WRITES: LazyLock<String> = LazyLock::new(|| {
+    let available = available_checkpoints!();
+    let pending = PENDING_PATHS.as_str();
+    let active = ACTIVE_WRITE.as_str();
+    format!(
+    "WITH pending AS ({pending}), own AS (
+        SELECT versions.path, CASE WHEN pending.path IS NULL THEN versions.after_image END AS after_image,
+               versions.rowid AS written,
+               versions.kind, versions.copy_hash, versions.permissions, versions.shadow_id,
+               versions.leg
         FROM session_checkpoints AS checkpoints
         JOIN checkpoint_versions AS versions ON versions.checkpoint_id = checkpoints.checkpoint_id
-        WHERE ",
-    available_checkpoints!(),
-    ")
-    SELECT NULL AS session_id, path, after_image, written, kind, copy_hash, permissions, shadow_id
+        LEFT JOIN pending ON pending.path = versions.path
+        WHERE {available})
+    SELECT NULL AS session_id, path, after_image, written, kind, copy_hash, permissions,
+           shadow_id, leg
     FROM own
     UNION ALL
     SELECT other.session_id, changes.path, changes.after_image, changes.rowid,
-           changes.kind, changes.copy_hash, changes.permissions, changes.shadow_id
+           changes.kind, changes.copy_hash, changes.permissions, changes.shadow_id, changes.leg
      FROM (SELECT DISTINCT path FROM own) AS paths
      JOIN checkpoint_versions AS changes ON changes.path = paths.path
      JOIN session_checkpoints AS other ON other.checkpoint_id = changes.checkpoint_id
      JOIN sessions AS other_session ON other_session.id = other.session_id
      WHERE other.session_id <> @sessionId
+       AND {active}
        AND other_session.place IS (SELECT place FROM sessions WHERE id = @sessionId)
        AND changes.recorded_at >= (SELECT created_at FROM session_checkpoints
                                   WHERE session_id = @sessionId AND run_id = @runId
                                     AND epoch = @epoch AND position = @position LIMIT 1)
     ORDER BY written"
-);
+)
+});
+
+impl Checkpoint {
+    /// A turn comparison captures the live checkout under its own lock.
+    pub(in crate::checkpoints) fn compares_live_files(&self) -> bool {
+        matches!(
+            self.boundary,
+            CheckpointBoundary::AfterTurn { .. } | CheckpointBoundary::Start
+        )
+    }
+}
+
+/// One reading held from before fork creation through the final live checkout checks.
+pub struct HeldFilePlan {
+    /// The requested point, including the session that owns the copies.
+    pub(in crate::checkpoints) point: Checkpoint,
+    /// Keep an unavailable plan as a file outcome on an otherwise successful fork.
+    pub(in crate::checkpoints) plan: Result<FilePlan, PutBackError>,
+    /// Sweeps cannot reclaim an image before the fork has consumed it.
+    pub(in crate::checkpoints) _copies: KeyReadHold<'static, SessionId>,
+}
+
+impl HeldFilePlan {
+    /// The file names Git can check before running a fork's checkout hooks.
+    pub(crate) fn fork_paths(&self) -> Vec<String> {
+        let Ok(plan) = &self.plan else {
+            return Vec::new();
+        };
+        let Some(root) = &plan.checkout_root else {
+            return Vec::new();
+        };
+        plan.fork_candidates()
+            .filter_map(|path| ForkWorktree::git_name(plan.place.as_ref(), root, path.as_str()))
+            .collect()
+    }
+}
 
 /// A file restore's before-images and the windows and other sessions that can rule them out.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -133,6 +209,12 @@ pub(in crate::checkpoints) struct FilePlan {
     pub(in crate::checkpoints) checkout: Option<PathBuf>,
     /// The checkout above a working subfolder. A fork relocates paths from this root.
     pub(in crate::checkpoints) checkout_root: Option<PathBuf>,
+    /// The attached mount selected for this plan, including for a pending fork.
+    pub(in crate::checkpoints) mount: Option<RepoMountId>,
+    /// One admission per distinct source, shared across the restore and guest transport.
+    pub(in crate::checkpoints) sources: Vec<RunCheckout>,
+    /// Every source that contributed to a continuous chain of writes for each file.
+    pub(in crate::checkpoints) origins: HashMap<FilesystemPath, Vec<usize>>,
     /// One earliest version per path, in path order.
     pub(in crate::checkpoints) versions: Vec<StoredCheckpointVersion>,
     /// The last state recorded for each path. Missing evidence never authorizes a write.
@@ -143,6 +225,8 @@ pub(in crate::checkpoints) struct FilePlan {
     pub(in crate::checkpoints) volumes: Vec<VolumeFolder>,
     /// Whether this checkout has a real Git index.
     pub(in crate::checkpoints) is_git: bool,
+    /// A partial cloud undo can be retried after one or more files succeeded.
+    pub(in crate::checkpoints) bring_back: bool,
     /// Branch changes that may have committed earlier writes without touching their contents.
     pub(in crate::checkpoints) head_moves: Vec<(Option<GitObjectId>, Option<GitObjectId>)>,
     /// Unresolved merges in the index, read only at apply time.
@@ -157,6 +241,96 @@ pub(in crate::checkpoints) struct FilePlan {
     pub(in crate::checkpoints) ignored_folders: Vec<FilesystemPath>,
     /// Work without a complete capture, for the preview.
     pub(in crate::checkpoints) uncovered: Vec<SessionRestoreUncoveredWork>,
+}
+
+impl FilePlan {
+    // A normal session uses its stored after-images. A recovery compares the live
+    // folder, and another session may have written the same path again since preview.
+    pub(in crate::checkpoints) fn comparisons<'plan>(
+        &'plan self,
+        point: &'plan Checkpoint,
+    ) -> impl Iterator<Item = (&'plan FilesystemPath, Sha256Hex)> {
+        let recovery = point.compares_live_files();
+        let shared: HashSet<_> = self
+            .also_changed_by
+            .iter()
+            .flat_map(|row| &row.paths)
+            .collect();
+        self.versions.iter().filter_map(move |stored| {
+            let path = &stored.version.path;
+            if !recovery && !shared.contains(path) {
+                return None;
+            }
+            let image = self.after_images.get(path)?;
+            let sources = self
+                .origins
+                .get(path)?
+                .iter()
+                .map(|index| self.sources.get(*index))
+                .collect::<Option<Vec<_>>>()?;
+            Some((path, image.comparison(&point.checkpoint_id, path, &sources)))
+        })
+    }
+
+    /// A preview's consent covers only that comparison and those sessions' paths.
+    pub(in crate::checkpoints) fn apply_consent(
+        &mut self,
+        point: &Checkpoint,
+        compared_files: &[Sha256Hex],
+        include_also_changed: &[SessionRestoreAlsoChanged],
+    ) {
+        let compared: HashSet<_> = compared_files.iter().collect();
+        let stale: Vec<_> = self
+            .comparisons(point)
+            .filter(|(_, digest)| !compared.contains(digest))
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in stale {
+            self.after_images.insert(path, AfterImage::Unverified);
+        }
+        let approved: HashSet<_> = include_also_changed
+            .iter()
+            .flat_map(|other| other.paths.iter().map(|path| (other.session_id, path)))
+            .collect();
+        for other in &mut self.also_changed_by {
+            other
+                .paths
+                .retain(|path| !approved.contains(&(other.session_id, path)));
+        }
+    }
+
+    /// A previous attempt may already have restored a patch path. Only the
+    /// exact before-image satisfies it, and only after all consent checks.
+    pub(in crate::checkpoints) fn restored_patch_lines(
+        &self,
+        version: &CheckpointVersion,
+        current: &AfterImage,
+        expected: Option<&AfterImage>,
+        fork: bool,
+    ) -> Option<u64> {
+        if fork
+            || !self.bring_back
+            || version.leg != CheckpointVersionLeg::BringBack
+            || !matches!(
+                expected,
+                Some(AfterImage::Regular { .. } | AfterImage::Gone)
+            )
+        {
+            return None;
+        }
+        match (&version.content, current) {
+            (CheckpointVersionContent::Created, AfterImage::Gone) => Some(0),
+            (
+                CheckpointVersionContent::Copy {
+                    hash,
+                    mode,
+                    line_count,
+                },
+                AfterImage::Regular { digest, mode: now },
+            ) if hash.as_str() == digest && mode == now => Some(*line_count),
+            _ => None,
+        }
+    }
 }
 
 /// The oldest capture this undo still needs to see closed, if any.
@@ -195,19 +369,35 @@ pub(in crate::checkpoints) fn read_file_plan(
         .is_some_and(|mount| mount.vcs_type == VcsType::Git);
     let checkout_root = folder
         .repository
+        .as_ref()
         .map(|mount| mount.checkout().to_owned())
         .filter(|root| {
             folder
                 .working_folder
                 .as_ref()
-                .is_some_and(|folder| folder.starts_with(root))
+                .is_some_and(|path| is_contained_at(folder.place.as_ref(), path, root))
         });
     let checkout = match (&checkout_root, point.is_bring_back()) {
         (Some(root), true) => Some(root.clone()),
-        _ => folder.working_folder,
+        _ => folder.working_folder.clone(),
     };
     let later = point.later_runs(&snapshot)?;
     let versions = versions_after(&snapshot, session_id, point, &later)?;
+    if point.is_bring_back()
+        && (versions.is_empty()
+            || versions.iter().any(|stored| {
+                stored.checkpoint_id != point.checkpoint_id
+                    || stored.version.leg != CheckpointVersionLeg::BringBack
+            })
+            || !can_undo_bring_back(
+                &snapshot,
+                session_id,
+                &point.checkpoint_id,
+                Some(versions.len()),
+            )?)
+    {
+        return Err(PutBackError::MissingPatch);
+    }
     let bindings = ReachedBindings::new(session_id, point, &later);
     let branch_moved = snapshot
         .prepare_cached(BRANCH_MOVED)?
@@ -232,25 +422,65 @@ pub(in crate::checkpoints) fn read_file_plan(
         Vec::new()
     };
     let mut after_images = HashMap::new();
+    let mut sources = Vec::new();
+    let mut origins = HashMap::<FilesystemPath, Vec<usize>>::new();
+    let mut resolved = HashMap::new();
     let mut changed = BTreeMap::<SessionId, BTreeSet<FilesystemPath>>::new();
     for row in snapshot
-        .prepare_cached(WRITES)?
+        .prepare_cached(&WRITES)?
         .query_map(bindings.params().as_slice(), |row| {
             Ok((
                 optional_text_column(row, 0, |text| SessionId::new(&text))?,
                 text_column(row, 1, FilesystemPath::new)?,
-                optional_text_column(row, 2, |text| serde_json::from_str::<AfterImage>(&text))?,
+                optional_text_column(row, 2, |text| serde_json::from_str::<RecordedImage>(&text))?,
                 text_column(row, 4, closed_word::<CheckpointVersionKind>)?,
                 row.get::<_, Option<String>>(5)?,
                 row.get::<_, Option<u32>>(6)?,
                 optional_text_column(row, 7, |text| ShadowId::parse(&text))?,
+                text_column(row, 8, closed_word::<CheckpointVersionLeg>)?,
             ))
         })?
     {
-        let (other, path, image, kind, hash, permissions, shadow) = row?;
+        let (other, path, recorded, kind, hash, permissions, shadow, leg) = row?;
         if let Some(other) = other {
             changed.entry(other).or_default().insert(path.clone());
         }
+        let image = if let Some(recorded) = recorded {
+            let shared = other.is_some()
+                && folder
+                    .repository
+                    .as_ref()
+                    .is_some_and(|mount| mount.lineage_id != recorded.checkout.lineage_id);
+            let key = (shared, serde_json::to_string(&recorded.checkout)?);
+            let index = match resolved.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let source = restore_source(&snapshot, &folder, recorded.checkout, shared)?;
+                    *entry.insert(source.map(|source| {
+                        sources.push(source);
+                        sources.len() - 1
+                    }))
+                }
+            };
+            index.and_then(|index| {
+                let source = &sources[index].source;
+                let limit = if leg == CheckpointVersionLeg::BringBack {
+                    &source.checkout_root
+                } else {
+                    &source.execution_root
+                };
+                if !is_contained_at(folder.place.as_ref(), Path::new(path.as_str()), limit) {
+                    return None;
+                }
+                let entries = origins.entry(path.clone()).or_default();
+                if !entries.contains(&index) {
+                    entries.push(index);
+                }
+                Some(recorded.image)
+            })
+        } else {
+            None
+        };
         // A later tool might have picked up an editor's intervening change. Only undo
         // a chain of writes where each before-image matches the previous result.
         let continuous = match (after_images.get(&path), kind) {
@@ -388,11 +618,15 @@ pub(in crate::checkpoints) fn read_file_plan(
         session_id,
         checkout,
         checkout_root,
+        mount: folder.repository.map(|repo| repo.repo_mount_id),
+        sources,
+        origins,
         versions,
         after_images,
         shadows,
         volumes,
         is_git,
+        bring_back: point.is_bring_back(),
         head_moves,
         unmerged: HashSet::new(),
         branch_moved,
@@ -401,4 +635,38 @@ pub(in crate::checkpoints) fn read_file_plan(
         ignored_folders: ignored.into_iter().collect(),
         uncovered,
     })
+}
+
+/// Follow only a verified move of the same repository. A new run, even with the
+/// same run id or path, cannot replace a version's original checkout evidence.
+pub(in crate::checkpoints) fn restore_source(
+    reader: &Connection,
+    folder: &SessionWorkingFolder,
+    mut captured: RunCheckout,
+    shared: bool,
+) -> rusqlite::Result<Option<RunCheckout>> {
+    let Some(repository) = &folder.repository else {
+        return Ok(None);
+    };
+    // Another mount can share the same physical checkout. It must prove that
+    // exact location on disk and can never inherit this mount's relocation.
+    let same_lineage = captured.lineage_id == repository.lineage_id;
+    if captured.place != folder.place
+        || (!same_lineage
+            && (!shared
+                || captured.source.checkout_root.as_os_str() != repository.checkout().as_os_str()))
+    {
+        return Ok(None);
+    }
+    let Some(source) = captured.source.for_restore(
+        reader,
+        folder.place.as_ref(),
+        repository,
+        same_lineage && captured.repo_mount_id != repository.repo_mount_id,
+    )?
+    else {
+        return Ok(None);
+    };
+    captured.source = source;
+    Ok(Some(captured))
 }

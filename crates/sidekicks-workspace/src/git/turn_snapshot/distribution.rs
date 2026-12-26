@@ -22,6 +22,7 @@ use super::refs::RunSnapshotPoint;
 use super::repack::{CaptureFolderPass, CapturePacking, CapturedCommit, SnapshotPoint};
 use super::retention::RunContextKey;
 use super::service::TurnSnapshotCaptureInput;
+use super::source::CheckoutSource;
 use super::uncommitted_work::{RestoreTarget, TreeRunCaptures, put_back_uncommitted_work};
 use crate::folder::canonical_path::folder_key;
 use crate::git::process::GitRunner;
@@ -89,6 +90,8 @@ fn mounted(data: &Path, owner: &Path) -> io::Result<PathBuf> {
 /// Work sent to the private snapshot service.
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Task {
+    /// Compare with a previously bound source on the checkout's disk.
+    Verify,
     /// Admission evidence collected on the checkout's own filesystem.
     Identify {
         execution: PathBuf,
@@ -129,6 +132,22 @@ pub(super) async fn request<T: DeserializeOwned>(
     task: Task,
 ) -> io::Result<T> {
     wsl::request(git.spawner(), distribution, &Request(Work::Snapshot(task))).await
+}
+
+/// Send the original facts in a typed frame, preserving wide file identifiers.
+pub(super) async fn verify(
+    git: &GitRunner,
+    distribution: &WslPlace,
+    source: &CheckoutSource,
+) -> io::Result<()> {
+    let mut stream = wsl::open(
+        git.spawner(),
+        distribution,
+        &Request(Work::Snapshot(Task::Verify)),
+    )
+    .await?;
+    stream.reply(source).await?;
+    stream.read_reply().await
 }
 
 impl CommandCaptureService {
@@ -225,6 +244,11 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
     });
     let data = &wsl::guest_folders(git.spawner())?.mounted_data;
     match task {
+        Task::Verify => {
+            let source: CheckoutSource = stream.read_reply().await?;
+            source.verify_bound(git, None).await?;
+            stream.reply(&()).await
+        }
         Task::Identify {
             execution,
             checkout,
@@ -254,8 +278,8 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
             }
             match operation {
                 Capture::Start => {
-                    recorder.capture_session_start(None, &checkout).await?;
-                    stream.reply(&()).await
+                    let bound = recorder.capture_session_start(None, &checkout).await?;
+                    stream.reply(&bound).await
                 }
                 Capture::Write(point) => {
                     let written = recorder

@@ -604,8 +604,8 @@ impl ClaudeSessionTask {
                 capture: ClaudeToolCapture::Edit(edit),
             } => {
                 let edit_checkpoint = services.edit_checkpoint.port().cloned();
-                let channel = Arc::clone(&live.channel);
-                let account = account.clone();
+                let edit = edit.begin(Some(&self.stream.file_tool_writes));
+                let (channel, account) = (Arc::clone(&live.channel), account.clone());
                 tokio::spawn(async move {
                     keep_copy_then_answer(
                         edit_checkpoint.as_ref(),

@@ -19,7 +19,8 @@ use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_session::checkpoints::resends::{stage_resend_statement, unstage_resend_statement};
 use sidekicks_session::checkpoints::restore_cuts::{
-    FilesPutBack, RecordedCut, read_recorded_cut, record_files_statement, retire_cut_statements,
+    FilesPutBack, RecordedCut, read_recorded_cut, record_files_statement,
+    retire_bring_back_statement, retire_cut_statements,
 };
 use sidekicks_session::checkpoints::snapshot_name;
 use sidekicks_session::checkpoints::store::{insert_restore_statement, read_restore};
@@ -27,17 +28,29 @@ use sidekicks_session::interventions::service::InterventionError;
 use sidekicks_session::queue_store::{CurrentLeadRun, QueueItemReader};
 use sidekicks_session::run::engine::undo::RollbackCompanions;
 use sidekicks_store::database::connection::read_pool::ReadLength;
-
 use sidekicks_store::events::session::appender::SessionEventDraft;
 use sidekicks_store::events::session::read::SessionEventReads;
 
-use super::{UndoPoint, UndoService, UndoSteps};
+use super::{UndoError, UndoPoint, UndoService, UndoSteps};
 use crate::error::QueueError;
 use crate::provider_session::errors::ProviderSessionError;
 use crate::recorder::QueueRecordError;
 use crate::service::undo::reach::ReachRead;
 use crate::service::undo::{ConversationCut, ConversationCutError, ProviderCut, UndoHold};
 use crate::undo::{UndoStopError, UndoStopSet};
+
+/// A pending cut owns its key. Its conversation retry can resume it, while a files-only
+/// request must leave it alone. Fail closed if the recorded point cannot be read.
+pub(super) async fn recorded_cut(
+    steps: &impl UndoSteps,
+    session_id: SessionId,
+    undo_key: &ClientUuid,
+) -> Result<Option<RecordedCut>, UndoError> {
+    steps
+        .read_recorded_cut(session_id, undo_key.clone())
+        .await
+        .map_err(|error| UndoError::RecordedCut(Box::new(error)))
+}
 
 impl UndoSteps for UndoService {
     type Hold = UndoHold;
@@ -87,7 +100,17 @@ impl UndoSteps for UndoService {
                         .pop()
                         .ok_or_else(unreadable)?;
                     let event = SessionEvent::from_envelope(&envelope)?;
-                    let name = if matches!(target, SessionRestoreTarget::AfterTurn { .. })
+                    let name = if let SessionRestoreTarget::BringBack { snapshot_id } = &target {
+                        let SessionEvent::CloudTaskCheckpointed(claim) = event else {
+                            return Err(QueueError::from(unreadable()));
+                        };
+                        if claim.task.session_id != session_id || &claim.snapshot_id != snapshot_id
+                        {
+                            return Err(QueueError::from(unreadable()));
+                        }
+                        NonEmptyText::new("Before bring back".to_owned())
+                            .expect("a named cloud task")
+                    } else if matches!(target, SessionRestoreTarget::AfterTurn { .. })
                         && sequence == 0
                     {
                         NonEmptyText::new("Start of the session".to_owned())
@@ -97,9 +120,6 @@ impl UndoSteps for UndoService {
                     } else if matches!(target, SessionRestoreTarget::AfterTurn { .. }) {
                         NonEmptyText::new("After the last agreed turn".to_owned())
                             .expect("a turn end")
-                    } else if let SessionEvent::CloudTaskCheckpointed(_) = event {
-                        NonEmptyText::new("Before bring back".to_owned())
-                            .expect("a named cloud task")
                     } else if let SessionEvent::AgentTurnStarted(turn) = event {
                         NonEmptyText::new(format!("Before turn {}", i64::from(turn.turn_number)))
                             .expect("the turn number names the point")
@@ -109,16 +129,27 @@ impl UndoSteps for UndoService {
                     Ok::<_, QueueError>((target, name))
                 })
                 .await?;
-            let event = SessionEvent::SessionRestoreCompleted(SessionRestoreCompletedPayload {
+            let receipt = SessionRestoreCompletedPayload {
                 session_id,
                 target,
                 snapshot_name,
                 result: outcome.clone(),
-            });
+            };
+            let mut statements = vec![insert_restore_statement(&undo_key, session_id, outcome)];
+            if matches!(
+                receipt.result,
+                SessionRestoreOutcome::RestoreFinished {
+                    requested: SessionRestoreScope::Files,
+                    ..
+                }
+            ) {
+                statements.extend(retire_bring_back_statement(&receipt));
+            } else {
+                statements.extend(retire_cut_statements(session_id, &undo_key));
+            }
+            let event = SessionEvent::SessionRestoreCompleted(receipt);
             let draft = SessionEventDraft::of_session(session_id, &event)
                 .map_err(QueueRecordError::from)?;
-            let mut statements = vec![insert_restore_statement(&undo_key, session_id, outcome)];
-            statements.extend(retire_cut_statements(session_id, &undo_key));
             self.queue
                 .recorder
                 .append_all(vec![draft], statements)

@@ -10,12 +10,14 @@ use serde::{Deserialize, Serialize};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_platforms::Spawner;
 use sidekicks_platforms::wsl::{self, Operation, WslStream};
-use sidekicks_platforms::{Spawner, real_path};
-use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_workspace::git::process::GitRunner;
+use sidekicks_workspace::git::turn_snapshot::folder_work::OwnerFolderWork;
 use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
+use sidekicks_workspace::git::worktree::creation::fork::ForkRestore;
+use sidekicks_workspace::wsl::distribution_place;
 
 use super::after_images::{AfterImage, checked_images};
 use super::command_windows::inspection::{Inspection, Report};
@@ -29,7 +31,6 @@ use super::sweep::orphans::{self, KeptNames, OrphanCandidate, SessionListing, Se
 use super::volume_folders::{
     VolumeFolderRemoval, VolumeFolderState, read_volume_folder_state, remove_volume_folder,
 };
-use sidekicks_workspace::wsl::distribution_place;
 
 /// Checkpoint operations on a private distribution stream.
 #[derive(Serialize, Deserialize)]
@@ -42,16 +43,8 @@ impl Operation for Request {
 
 #[derive(Serialize, Deserialize)]
 enum Work {
-    Keep {
-        session: SessionId,
-        path: PathBuf,
-        root: Option<PathBuf>,
-    },
-    Restore {
-        checkout: PathBuf,
-        destination: PathBuf,
-        is_fork: bool,
-    },
+    Keep(SessionId),
+    Restore,
     Inspect,
     AfterImages,
     ReadVolume(VolumeFolder),
@@ -68,24 +61,17 @@ enum Work {
 
 impl CopyStore {
     /// Captures the parent and file at the same place. Hold the session's copies lock through
-    /// recording the result. When provided, `root` confines the copy to the checkout.
+    /// recording the result. The guest checks the full path beneath the admitted root.
     pub async fn keep_in_distribution(
         spawner: &Spawner,
         distribution: &WslPlace,
         session: SessionId,
         path: &Path,
-        root: Option<&Path>,
+        source: &CheckoutSource,
     ) -> io::Result<(PathBuf, FileCopyOutcome)> {
-        wsl::request(
-            spawner,
-            distribution,
-            &Request(Work::Keep {
-                session,
-                path: path.into(),
-                root: root.map(Path::to_path_buf),
-            }),
-        )
-        .await
+        let mut stream = wsl::open(spawner, distribution, &Request(Work::Keep(session))).await?;
+        stream.reply(&(source, path)).await?;
+        stream.read_reply().await
     }
 }
 
@@ -236,21 +222,10 @@ pub(super) async fn restore(
     git: &GitRunner,
     place: &WslPlace,
     plan: &FilePlan,
-    checkout: PathBuf,
-    destination: PathBuf,
-    is_fork: bool,
+    fork: Option<ForkRestore>,
 ) -> io::Result<FilesPutBack> {
-    let mut stream = wsl::open(
-        git.spawner(),
-        place,
-        &Request(Work::Restore {
-            checkout,
-            destination,
-            is_fork,
-        }),
-    )
-    .await?;
-    stream.reply(plan).await?;
+    let mut stream = wsl::open(git.spawner(), place, &Request(Work::Restore)).await?;
+    stream.reply(&(plan, fork)).await?;
     stream.read_reply().await
 }
 
@@ -274,41 +249,24 @@ pub async fn serve(
     let Request(work) = serde_json::from_value(arguments)?;
     let data = wsl::guest_folders(git.spawner())?.mounted_data.clone();
     match work {
-        Work::Keep {
-            session,
-            path,
-            root,
-        } => {
+        Work::Keep(session) => {
+            let (source, path): (CheckoutSource, PathBuf) = stream.read_reply().await?;
             absolute(&path)?;
-            let parent = resolve_real_location(
-                path.parent()
-                    .ok_or_else(|| io::Error::other("a copied file must have a parent"))?,
-            )
-            .await?;
-            if root.as_ref().is_some_and(|root| !parent.starts_with(root)) {
-                return Err(io::Error::other("A patch path leaves the checkout."));
-            }
             let copied = tokio::task::spawn_blocking(move || {
                 let copies = CopyStore::open(&session_storage_folder(&data, &session))?;
-                copies.keep_file_copy(&path).map_err(io::Error::other)
+                copies
+                    .keep_file_copy(&source, &path)
+                    .map_err(io::Error::other)
             })
             .await??;
-            stream.reply(&(parent, copied)).await
+            stream.reply(&copied).await
         }
-        Work::Restore {
-            checkout,
-            destination,
-            is_fork,
-        } => {
-            absolute(&checkout)?;
-            absolute(&destination)?;
-            let plan: FilePlan = stream.read_reply().await?;
-            let restored = tokio::task::spawn_blocking(move || {
-                let source = real_path(&checkout)?;
-                let target = real_path(&destination)?;
-                Ok::<_, io::Error>(plan.restore(&data, &source, &target, is_fork))
-            })
-            .await??;
+        Work::Restore => {
+            let (plan, fork): (FilePlan, Option<ForkRestore>) = stream.read_reply().await?;
+            let restored = plan
+                .restore_here(git, data, fork, &OwnerFolderWork::default())
+                .await
+                .map_err(io::Error::other)?;
             stream.reply(&restored).await
         }
         Work::ListClones(session, names, now) => {

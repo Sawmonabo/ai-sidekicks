@@ -6,34 +6,38 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::directory::lookups::read_session_place;
 use futures::future::BoxFuture;
 use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::restore::SnapshotId;
-use sidekicks_platforms::Spawner;
-use sidekicks_provider::port::edit_checkpoint::{EditCheckpoint, EditCheckpointRequest};
-use sidekicks_std::file::real_location::resolve_real_location;
+use sidekicks_provider::port::edit_checkpoint::{
+    AdmittedEdit, EditCapture, EditCheckpoint, EditCheckpointRequest, EditReceipt,
+};
 use sidekicks_std::keyed_lock::read_write::KeyReadHold;
 use sidekicks_store::data_folder::session_storage_folder;
-use sidekicks_store::database::connection::read_pool::{
-    DatabaseReadError, DatabaseReadPool, ReadLength,
-};
+use sidekicks_store::database::connection::read_pool::{DatabaseReadError, DatabaseReadPool};
+use sidekicks_store::database::stored_column::returned_integer;
 use sidekicks_store::database::writer::DatabaseWriter;
+use sidekicks_store::events::session::read::DamagedFromSequenceReader;
+use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::turn_snapshot::folder_work::OwnerFolderWork;
 use tokio::task::JoinError;
 
+use self::admission::Selection;
 use crate::checkpoints::copies::{
     COPIES_LOCK, CopyStore, FileCopyError, FileCopyOutcome, mark_unnamed_keep_session,
 };
 use crate::checkpoints::schema::{CheckpointVersionContent, CheckpointVersionLeg, NotKeptReason};
 use crate::checkpoints::shadows::recorded_path;
-use crate::checkpoints::store::{CheckpointVersion, insert_version_statement, newest_checkpoint};
+use crate::checkpoints::store::{CheckpointVersion, insert_version_statement};
+use crate::run::checkout::RunCheckout;
 
-/// The session's place and newest checkpoint.
-pub const EDIT_CHECKPOINTS_STATEMENT_CAPACITY: usize = 2;
+mod admission;
+mod receipt;
+
+/// The newest checkpoint, caller, live runs, checkout, native helper and managed folder.
+#[cfg(test)]
+const EDIT_CHECKPOINTS_STATEMENT_CAPACITY: usize = 6;
 
 /// Why the checkpoint an edit falls under could not be read; that edit is not recorded.
 #[derive(Debug, thiserror::Error)]
@@ -42,7 +46,7 @@ enum EditCheckpointReadError {
     #[error("the read pool did not run the edit's read")]
     Pool(#[from] DatabaseReadError),
     /// SQLite refused a read, or a stored column does not read as its type.
-    #[error("the session's place or newest checkpoint could not be read")]
+    #[error("the newest checkpoint could not be read")]
     Read(#[from] rusqlite::Error),
 }
 
@@ -50,6 +54,10 @@ enum EditCheckpointReadError {
 /// failed.
 #[derive(Debug, thiserror::Error)]
 enum EditCopyError {
+    #[error("the file is outside the executing checkout")]
+    Outside,
+    #[error("the edit's checkout could not be verified")]
+    Admission(#[from] io::Error),
     /// The session's copies folder could not be made.
     #[error("the session's copies folder could not be made")]
     Folder(#[source] io::Error),
@@ -64,16 +72,24 @@ enum EditCopyError {
     ParentRealPath(#[source] io::Error),
 }
 
-enum EditCopy {
-    Keep,
-    Uncovered,
-}
-
 // The blocking copy can outlive a canceled edit. It keeps its share of the lock and marks
 // anything left unnamed for the next sweep, even if the caller has stopped waiting.
 struct PendingCopy {
     _hold: KeyReadHold<'static, SessionId>,
     unnamed: Option<SessionId>,
+}
+
+impl PendingCopy {
+    fn new(
+        hold: KeyReadHold<'static, SessionId>,
+        copied: &FileCopyOutcome,
+        session_id: SessionId,
+    ) -> Self {
+        Self {
+            _hold: hold,
+            unnamed: matches!(copied, FileCopyOutcome::Copied { .. }).then_some(session_id),
+        }
+    }
 }
 
 impl Drop for PendingCopy {
@@ -87,11 +103,12 @@ impl Drop for PendingCopy {
 /// The edit leg's checkpoint service: it keeps a copy of each file an agent's edit tool is about
 /// to write, in each session's storage folder under the daemon's data folder.
 pub struct EditCheckpoints {
-    spawner: Spawner,
+    git: GitRunner,
     /// The paths shared with file triggers, including repeat edits in one turn.
     pub file_writes: sidekicks_workflow::engine::files::WorkflowFileWrites,
-    /// The pool the session's place and newest checkpoint are read through.
+    /// The pool for the session's checkpoint and checkout.
     reads: Arc<DatabaseReadPool>,
+    read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
     /// The writer each version is recorded through.
     writer: Arc<DatabaseWriter>,
     /// The daemon's data folder, which holds each session's storage folder.
@@ -105,16 +122,18 @@ impl EditCheckpoints {
     /// keeping copies in each session's storage folder under `data_folder`, each copy run as
     /// `folder_work`.
     pub fn new(
-        spawner: Spawner,
+        git: GitRunner,
         reads: Arc<DatabaseReadPool>,
+        read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
         writer: Arc<DatabaseWriter>,
         data_folder: PathBuf,
         folder_work: OwnerFolderWork,
     ) -> Self {
         Self {
-            spawner,
+            git,
             file_writes: sidekicks_workflow::engine::files::WorkflowFileWrites::default(),
             reads,
+            read_damaged_from_sequence,
             writer,
             data_folder,
             folder_work,
@@ -123,100 +142,75 @@ impl EditCheckpoints {
 
     // Keep every edit's own before-image. Undo selects the first one but checks
     // continuity through later writes, including a failed capture of the same path.
-    async fn record(&self, request: EditCheckpointRequest, copy: EditCopy) {
-        let EditCheckpointRequest {
-            session_id,
-            path,
-            tool_call_id,
-        } = request;
+    async fn record(&self, selected: Arc<Selection>, capture: EditCapture) -> Option<EditReceipt> {
+        let request = &selected.request;
+        let session_id = request.session_id;
+        let tool_call_id = &request.tool_call_id;
+        let keep = matches!(capture, EditCapture::Keep { .. });
+        let (path, copy_source, checkout) = match capture {
+            EditCapture::Keep { path, copy_source } => {
+                (path, copy_source, selected.checkout(self).await)
+            }
+            EditCapture::Uncovered => (request.path.clone(), None, None),
+        };
+        let checkpoint_id = &selected.point;
         let tool_call = tool_call_id.as_ref().map(ToolCallId::as_str);
         // A relative path would be opened against the daemon's own folder, and an undo would
         // remove it there.
-        let Some(edited) = EditedPath::of(&path) else {
+        let Some(edited) = EditedPath::of(&path, request.distribution.is_some()) else {
             tracing::warn!(
                 %session_id,
                 tool_call_id = tool_call,
                 path = %path.display(),
                 "an edit's path is not absolute or no row can hold it, so the edit was not recorded"
             );
-            return;
+            return None;
         };
-        let (checkpoint_id, place) = match self.edit_checkpoint(session_id, &edited.recorded).await
+        let root = path.as_os_str() == request.path.as_os_str();
+        if let Some(run_id) = selected.caller
+            && (!root || selected.root_noted.set(()).is_ok())
+            && let Err(error) = self.file_writes.agent_edit(run_id, path.clone()).await
         {
-            Ok(Some(checkpoint_id)) => checkpoint_id,
-            Ok(None) => return,
-            Err(error) => {
-                tracing::error!(
+            tracing::warn!(
+                %session_id,
+                error = &*error as &(dyn Error + 'static),
+                "could not record the edit for workflow review"
+            );
+        }
+        let mut pending = None;
+        let mut admission = None;
+        let (content, parent_real_path) = if let Some(checkout) = checkout {
+            let capture = async {
+                let mut held = receipt::Admission::read(
+                    &self.git,
+                    checkout.clone(),
+                    &path,
+                    copy_source.as_deref(),
+                )
+                .await?;
+                let (copied, parent) = self
+                    .keep(session_id, &path, &held.checkout, &mut pending)
+                    .await?;
+                if let FileCopyOutcome::Gone { creation_mode } = &copied {
+                    held.creation_mode = *creation_mode;
+                }
+                let content = content_of(copied);
+                admission = Some(held);
+                Ok::<_, EditCopyError>((content, parent))
+            };
+            capture.await.unwrap_or_else(|error| {
+                tracing::warn!(
                     %session_id,
                     tool_call_id = tool_call,
                     path = %path.display(),
                     error = &error as &(dyn Error + 'static),
-                    "an edit's checkpoint could not be read, so the edit was not recorded"
+                    "an edit's file could not be kept, so the edit is recorded as failed"
                 );
-                return;
-            }
-        };
-        let distribution = sidekicks_workspace::wsl::distribution_place(place.as_ref());
-        if distribution.is_none() && !path.is_absolute() {
-            tracing::warn!(%session_id,path=%path.display(),"an edit path is not absolute in this session");
-            return;
-        }
-        let mut pending = None;
-        let (content, parent_real_path) = match copy {
-            EditCopy::Keep => {
-                let (content, parent_real_path) = if let Some(distribution) = distribution {
-                    let hold = COPIES_LOCK.read(session_id).await;
-                    match CopyStore::keep_in_distribution(
-                        &self.spawner,
-                        distribution,
-                        session_id,
-                        &path,
-                        None,
-                    )
-                    .await
-                    {
-                        Ok((parent, copied)) => {
-                            pending = Some(PendingCopy {
-                                _hold: hold,
-                                unnamed: matches!(copied, FileCopyOutcome::Copied { .. })
-                                    .then_some(session_id),
-                            });
-                            (
-                                Ok(content_of(copied)),
-                                recorded_path(&parent).map_err(EditCopyError::ParentRealPath),
-                            )
-                        }
-                        Err(error) => (
-                            Err(EditCopyError::Copy(FileCopyError::Io(error))),
-                            Ok(edited.recorded_parent.clone()),
-                        ),
-                    }
-                } else {
-                    let content = self.copy(session_id, &path, &mut pending).await;
-                    (content, parent_real_path(edited.parent).await)
-                };
-                for error in [content.as_ref().err(), parent_real_path.as_ref().err()]
-                    .into_iter()
-                    .flatten()
-                {
-                    tracing::warn!(
-                        %session_id,
-                        tool_call_id = tool_call,
-                        path = %path.display(),
-                        error = error as &(dyn Error + 'static),
-                        "an edit's file could not be kept, so the edit is recorded as failed"
-                    );
-                }
-                match (content, parent_real_path) {
-                    (Ok(content), Ok(parent_real_path)) => (content, parent_real_path),
-                    (_, parent_real_path) => (
-                        failed_copy(),
-                        parent_real_path.unwrap_or(edited.recorded_parent),
-                    ),
-                }
-            }
-            // No file-system work after the driver's deadline.
-            EditCopy::Uncovered => (failed_copy(), edited.recorded_parent),
+                (failed_copy(), edited.recorded_parent)
+            })
+        } else {
+            // No file-system work after the driver's deadline or without an admission.
+            (failed_copy(), edited.recorded_parent)
         };
         let version = CheckpointVersion {
             path: edited.recorded,
@@ -226,99 +220,111 @@ impl EditCheckpoints {
             window_id: None,
             tool_call_id: tool_call_id.clone(),
         };
-        let written = self
-            .writer
-            .write(vec![insert_version_statement(&checkpoint_id, &version)])
-            .await;
+        let mut insert = insert_version_statement(checkpoint_id, &version);
+        insert.sql.to_mut().push_str(" RETURNING sequence");
+        // The writer enqueues the statement on its first poll. Canceling
+        // this wait cannot withdraw it, and only a receipt can verify it.
+        if root && selected.root_submitted.set(()).is_err() {
+            return None;
+        }
+        let written = self.writer.write(vec![insert]).await;
         if written.is_ok()
             && matches!(version.content, CheckpointVersionContent::Copy { .. })
             && let Some(pending) = &mut pending
         {
             pending.unnamed = None;
         }
-        if let Err(error) = written {
-            tracing::error!(
-                %session_id,
-                tool_call_id = tool_call,
-                path = %path.display(),
-                error = &error as &(dyn Error + 'static),
-                "an edit's version could not be written, so the edit was not recorded"
-            );
-        }
+        let results = written
+            .inspect_err(|error| {
+                tracing::error!(
+                    %session_id,
+                    tool_call_id = tool_call,
+                    path = %path.display(),
+                    error = error as &(dyn Error + 'static),
+                    "an edit's version could not be written, so the edit was not recorded"
+                );
+            })
+            .ok()?;
+        let sequence = returned_integer(&results[0].rows[0], 0)
+            .expect("each committed version returns one integer sequence");
+        // A staged call can withdraw only its own provisional row, even when
+        // its copy failed. No receipt can upgrade an uncovered operation.
+        (keep && selected.caller.is_some())
+            .then(|| receipt::for_version(self, &selected, sequence, version, admission))
     }
 
-    async fn copy(
+    async fn keep(
         &self,
         session_id: SessionId,
         path: &Path,
+        checkout: &RunCheckout,
         pending: &mut Option<PendingCopy>,
-    ) -> Result<CheckpointVersionContent, EditCopyError> {
+    ) -> Result<(FileCopyOutcome, FilesystemPath), EditCopyError> {
         let hold = COPIES_LOCK.read(session_id).await;
-        let owner_folder = session_storage_folder(&self.data_folder, &session_id);
-        let path = path.to_path_buf();
-        let (copied, guard) = self
-            .folder_work
-            .run_blocking(move || {
-                let copies = CopyStore::open(&owner_folder).map_err(EditCopyError::Folder)?;
-                let copied = copies.keep_file_copy(&path)?;
-                let guard = PendingCopy {
-                    _hold: hold,
-                    unnamed: matches!(copied, FileCopyOutcome::Copied { .. }).then_some(session_id),
-                };
-                Ok::<_, EditCopyError>((copied, guard))
-            })
-            .await
-            .map_err(EditCopyError::Unfinished)??;
-        *pending = Some(guard);
-        Ok(content_of(copied))
-    }
-
-    async fn edit_checkpoint(
-        &self,
-        session_id: SessionId,
-        path: &FilesystemPath,
-    ) -> Result<Option<(SnapshotId, Option<Place>)>, EditCheckpointReadError> {
-        let newest = self
-            .reads
-            .read(ReadLength::Short, move |reader| {
-                let Some(newest) = newest_checkpoint(reader, session_id)? else {
-                    return Ok::<_, EditCheckpointReadError>(None);
-                };
-                let run_id = newest.checkpoint.run_id;
-                let checkpoint_id = newest.checkpoint.checkpoint_id;
-                Ok(Some((
-                    checkpoint_id,
-                    run_id,
-                    read_session_place(reader, &session_id)?,
-                )))
-            })
-            .await?;
-        let Some((checkpoint_id, run_id, place)) = newest else {
-            // An edit runs inside a turn whose prompt wrote a checkpoint.
-            tracing::warn!(
-                %session_id,
-                "an edit ran in a session with no checkpoint, so it was not recorded"
-            );
-            return Ok(None);
-        };
-        if let Err(error) = self
-            .file_writes
-            .agent_edit(run_id, PathBuf::from(path.as_str()))
-            .await
+        let (parent, copied, guard) = if let Some(distribution) =
+            sidekicks_workspace::wsl::distribution_place(checkout.place.as_ref())
         {
-            tracing::warn!(%session_id, %error, "could not record the edit for workflow review");
-        }
-        Ok(Some((checkpoint_id, place)))
+            let (parent, copied) = CopyStore::keep_in_distribution(
+                self.git.spawner(),
+                distribution,
+                session_id,
+                path,
+                &checkout.source,
+            )
+            .await
+            .map_err(FileCopyError::Io)?;
+            let guard = PendingCopy::new(hold, &copied, session_id);
+            (parent, copied, guard)
+        } else {
+            let owner_folder = session_storage_folder(&self.data_folder, &session_id);
+            let path = path.to_path_buf();
+            let source = checkout.source.clone();
+            self.folder_work
+                .run_blocking(move || {
+                    let copies = CopyStore::open(&owner_folder).map_err(EditCopyError::Folder)?;
+                    let (parent, copied) = copies.keep_file_copy(&source, &path)?;
+                    let guard = PendingCopy::new(hold, &copied, session_id);
+                    Ok::<_, EditCopyError>((parent, copied, guard))
+                })
+                .await
+                .map_err(EditCopyError::Unfinished)??
+        };
+        *pending = Some(guard);
+        Ok((
+            copied,
+            recorded_path(&parent).map_err(EditCopyError::ParentRealPath)?,
+        ))
     }
 }
 
 impl EditCheckpoint for EditCheckpoints {
-    fn keep_before_edit(&self, request: EditCheckpointRequest) -> BoxFuture<'_, ()> {
-        Box::pin(self.record(request, EditCopy::Keep))
-    }
-
-    fn record_uncovered(&self, request: EditCheckpointRequest) -> BoxFuture<'_, ()> {
-        Box::pin(self.record(request, EditCopy::Uncovered))
+    fn admit(&self, request: EditCheckpointRequest) -> BoxFuture<'_, Option<AdmittedEdit<'_>>> {
+        Box::pin(async move {
+            let session_id = request.session_id;
+            let selected = self
+                .select(request)
+                .await
+                .inspect_err(|error| {
+                    tracing::error!(
+                        %session_id,
+                        error = error as &(dyn Error + 'static),
+                        "the edit's checkpoint could not be read"
+                    );
+                })
+                .ok()??;
+            let selected = Arc::new(selected);
+            let walk = Arc::clone(&selected);
+            Some(AdmittedEdit {
+                source: Box::pin(async move {
+                    walk.checkout(self)
+                        .await
+                        .map(|checkout| checkout.source.clone())
+                }),
+                record: Box::new(move |capture| {
+                    Box::pin(self.record(Arc::clone(&selected), capture))
+                }),
+            })
+        })
     }
 }
 
@@ -333,7 +339,7 @@ fn content_of(copied: FileCopyOutcome) -> CheckpointVersionContent {
             line_count,
             mode,
         },
-        FileCopyOutcome::Gone => CheckpointVersionContent::Created,
+        FileCopyOutcome::Gone { .. } => CheckpointVersionContent::Created,
         FileCopyOutcome::Link => CheckpointVersionContent::NotKept {
             reason: NotKeptReason::SymbolicLink,
         },
@@ -350,40 +356,37 @@ fn failed_copy() -> CheckpointVersionContent {
 }
 
 /// An edited path that is absolute with a file name, and that a row can hold.
-struct EditedPath<'path> {
+struct EditedPath {
     /// The path as its row records it.
     recorded: FilesystemPath,
-    /// Its lexical parent.
-    parent: &'path Path,
     /// Its lexical parent as a row records it, where the parent's real path is not named.
     recorded_parent: FilesystemPath,
 }
 
-impl<'path> EditedPath<'path> {
+impl EditedPath {
     // `None` where `path` is not absolute, has no file name, or no row can hold it.
-    fn of(path: &'path Path) -> Option<Self> {
-        if (!path.is_absolute() && !path.to_string_lossy().starts_with('/'))
-            || path.file_name().is_none()
-        {
-            return None;
-        }
-        let parent = path.parent()?;
+    fn of(path: &Path, guest: bool) -> Option<Self> {
+        let parent = if guest {
+            if !path.to_str()?.starts_with('/') {
+                return None;
+            }
+            // The host cannot interpret a guest's literal backslashes.
+            let (folder, name) = path.to_str()?.rsplit_once('/')?;
+            if matches!(name, "" | "." | "..") {
+                return None;
+            }
+            Path::new(if folder.is_empty() { "/" } else { folder })
+        } else {
+            if !path.is_absolute() || path.file_name().is_none() {
+                return None;
+            }
+            path.parent()?
+        };
         Some(Self {
             recorded: recorded_path(path).ok()?,
-            parent,
             recorded_parent: recorded_path(parent).ok()?,
         })
     }
-}
-
-// The real path of the edited file's folder, a missing folder the edit makes resolved through its
-// nearest existing one with the missing names kept, so an undo can tell a moved folder from one
-// the edit made.
-async fn parent_real_path(parent: &Path) -> Result<FilesystemPath, EditCopyError> {
-    resolve_real_location(parent)
-        .await
-        .and_then(|real| recorded_path(&real))
-        .map_err(EditCopyError::ParentRealPath)
 }
 
 #[cfg(test)]
@@ -393,85 +396,86 @@ mod tests {
     use std::sync::Arc;
 
     use rstest::rstest;
-    use rusqlite::Connection;
     use sidekicks_contracts::provider::tool_call::ToolCallId;
     use sidekicks_platforms::{is_superuser, make_unreadable, real_path};
-    use sidekicks_provider::port::edit_checkpoint::{EditCheckpoint as _, EditCheckpointRequest};
+    use sidekicks_provider::port::edit_checkpoint::{
+        EditCaller, EditCapture, EditCheckpoint as _, EditCheckpointRequest,
+    };
     use sidekicks_store::data_folder::session_storage_folder;
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
     use sidekicks_workspace::git::turn_snapshot::folder_work::OwnerFolderWork;
-    use tempfile::TempDir;
 
     use super::{EDIT_CHECKPOINTS_STATEMENT_CAPACITY, EditCheckpoints};
+    use crate::checkpoints::command_windows::test_fixture::Fixture;
     use crate::checkpoints::schema::{
         CheckpointVersionContent, CheckpointVersionLeg, NotKeptReason,
     };
     use crate::checkpoints::shadows::recorded_path;
-    use crate::checkpoints::store::tests::Fixture;
-    use crate::checkpoints::store::{CheckpointVersion, FailedEdit, failed_edits, versions_after};
+    use crate::checkpoints::store::{
+        CheckpointVersion, FailedEdit, failed_edits, newest_checkpoint,
+    };
 
     /// A checkpoint database, the service over it, and the data folder its copies go in.
     struct Edits {
         fixture: Fixture,
         service: EditCheckpoints,
-        data_folder: TempDir,
     }
 
     impl Edits {
-        async fn new() -> Self {
-            let fixture = Fixture::new().await;
-            let data_folder = tempfile::tempdir().expect("a data folder");
+        async fn new(checkpointed: bool) -> Self {
+            let fixture = if checkpointed {
+                Fixture::with_repository(&[]).await
+            } else {
+                let root = tempfile::tempdir().expect("a data folder");
+                let checkout = root.path().to_path_buf();
+                Fixture::open(
+                    root,
+                    sidekicks_workspace::git::process::test_git_runner(),
+                    checkout,
+                )
+                .await
+            };
             let reads = Arc::new(DatabaseReadPool::new(
                 fixture.database.path(),
                 EDIT_CHECKPOINTS_STATEMENT_CAPACITY,
             ));
             let service = EditCheckpoints::new(
-                sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
-                    .expect("the spawner starts"),
+                sidekicks_workspace::git::process::test_git_runner(),
                 reads,
-                Arc::clone(&fixture.writer),
-                data_folder.path().to_path_buf(),
+                Arc::new(|_| None),
+                Arc::clone(&fixture.log.writer),
+                fixture.data_folder.clone(),
                 OwnerFolderWork::default(),
             );
-            Self {
-                fixture,
-                service,
-                data_folder,
-            }
+            Self { fixture, service }
         }
 
         /// Keeps `path` before an edit by the test's tool call.
         async fn keep(&self, path: &Path) {
-            self.service
-                .keep_before_edit(EditCheckpointRequest {
+            if let Some(edit) = self
+                .service
+                .admit(EditCheckpointRequest {
                     session_id: self.fixture.session_id,
                     path: path.to_path_buf(),
+                    caller: EditCaller::Session,
+                    distribution: None,
                     tool_call_id: Some(tool_call()),
                 })
-                .await;
-        }
-
-        /// Per path, the version an undo of the whole session puts back.
-        fn versions(&self) -> Vec<CheckpointVersion> {
-            versions_after(
-                &self.reader(),
-                self.fixture.session_id,
-                &self.fixture.checkpoint(0),
-                &[],
-            )
-            .expect("the versions read")
-            .into_iter()
-            .map(|stored| stored.version)
-            .collect()
-        }
-
-        fn reader(&self) -> Connection {
-            self.fixture.database.reader()
+                .await
+            {
+                drop(
+                    (edit.record)(EditCapture::Keep {
+                        path: path.into(),
+                        copy_source: None,
+                    })
+                    .await,
+                );
+            }
         }
 
         /// The session's storage folder, which the copies folder is made in.
         fn storage_folder(&self) -> PathBuf {
-            session_storage_folder(self.data_folder.path(), &self.fixture.session_id)
+            session_storage_folder(&self.fixture.data_folder, &self.fixture.session_id)
         }
     }
 
@@ -501,31 +505,29 @@ mod tests {
         if is_superuser() {
             return;
         }
-        let edits = Edits::new().await;
-        edits.fixture.record(0, &[]).await;
-        let folder = tempfile::tempdir().expect("a folder");
-        let path = folder.path().join("file");
+        let edits = Edits::new(true).await;
+        let folder_real = real_path(&edits.fixture.checkout).expect("the folder resolves");
+        let path = folder_real.join("file");
         fs::write(&path, b"abc").expect("the file is written");
         let _unreadable = make_unreadable(&path).expect("the file is made unreadable");
 
         edits.keep(&path).await;
 
-        let folder_real = real_path(folder.path()).expect("the folder resolves");
+        let reader = edits.fixture.database.reader();
+        let point = newest_checkpoint(&reader, edits.fixture.session_id)
+            .expect("the checkpoint reads")
+            .expect("the checkpoint exists")
+            .checkpoint;
         let failed = CheckpointVersionContent::NotKept {
             reason: NotKeptReason::Failed,
         };
         assert_eq!(
-            edits.versions(),
+            edits.fixture.versions(),
             vec![edit_version(&path, failed, &folder_real)]
         );
         assert_eq!(
-            failed_edits(
-                &edits.reader(),
-                edits.fixture.session_id,
-                &edits.fixture.checkpoint(0),
-                &[],
-            )
-            .expect("the failed edits read"),
+            failed_edits(&reader, edits.fixture.session_id, &point, &[],)
+                .expect("the failed edits read"),
             vec![FailedEdit {
                 path: recorded_path(&path).expect("a test path"),
                 tool_call_id: Some(tool_call()),
@@ -553,16 +555,12 @@ mod tests {
         #[case] is_checkpointed: bool,
         #[case] edited: fn(&Path) -> PathBuf,
     ) {
-        let edits = Edits::new().await;
-        if is_checkpointed {
-            edits.fixture.record(0, &[]).await;
-        }
-        let folder = tempfile::tempdir().expect("a folder");
-        let path = edited(folder.path());
+        let edits = Edits::new(is_checkpointed).await;
+        let path = edited(&edits.fixture.checkout);
 
         edits.keep(&path).await;
 
-        assert_eq!(edits.versions(), Vec::new());
+        assert_eq!(edits.fixture.versions(), Vec::new());
         assert!(
             !edits
                 .storage_folder()

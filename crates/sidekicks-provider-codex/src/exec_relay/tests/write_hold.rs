@@ -10,8 +10,11 @@ use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{make_file_link, real_path};
 use sidekicks_provider::driver::test_registry::new_session_id;
-use sidekicks_provider::port::edit_checkpoint::{EditCheckpoint, EditCheckpointRequest};
+use sidekicks_provider::port::edit_checkpoint::{
+    AdmittedEdit, EditCapture, EditCheckpoint, EditCheckpointRequest, WRITE_COPY_BOUND,
+};
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 use tokio::sync::{Notify, Semaphore, mpsc};
 use url::Url;
 
@@ -20,7 +23,6 @@ use super::{
 };
 use crate::exec_relay::CodexExecRelay;
 use crate::exec_relay::executor::{CodexExecutor, RelayConnectionId};
-use crate::exec_relay::write_hold::WRITE_COPY_BOUND;
 
 struct GatedEditCheckpoint {
     kept: Mutex<Vec<PathBuf>>,
@@ -74,21 +76,32 @@ impl FileRelay {
 }
 
 impl EditCheckpoint for GatedEditCheckpoint {
-    fn keep_before_edit(&self, request: EditCheckpointRequest) -> BoxFuture<'_, ()> {
+    fn admit(&self, request: EditCheckpointRequest) -> BoxFuture<'_, Option<AdmittedEdit<'_>>> {
         Box::pin(async move {
-            lock(&self.kept).push(request.path);
-            self.entered.notify_one();
-            self.gate
-                .acquire()
-                .await
-                .expect("the gate stays open")
-                .forget();
+            Some(AdmittedEdit {
+                source: Box::pin(std::future::ready(
+                    request.path.parent().map(CheckoutSource::unbound_git),
+                )),
+                record: Box::new(move |capture| {
+                    let request = request.clone();
+                    Box::pin(async move {
+                        match capture {
+                            EditCapture::Keep { path, .. } => {
+                                lock(&self.kept).push(path);
+                                self.entered.notify_one();
+                                self.gate
+                                    .acquire()
+                                    .await
+                                    .expect("the gate stays open")
+                                    .forget();
+                            }
+                            EditCapture::Uncovered => lock(&self.uncovered).push(request),
+                        }
+                        None
+                    })
+                }),
+            })
         })
-    }
-
-    fn record_uncovered(&self, request: EditCheckpointRequest) -> BoxFuture<'_, ()> {
-        lock(&self.uncovered).push(request);
-        Box::pin(async {})
     }
 }
 
@@ -189,8 +202,12 @@ async fn a_copy_past_its_bound_lets_the_write_go_on_uncovered() {
     std::fs::write(&file, "old").expect("the file is written");
     let mut held = FileRelay::new(folder.path()).await;
     let _change = held.relay.track_file_change(
-        held.session_id,
+        crate::exec_relay::session_environments::SessionEnvironment::conversation(
+            held.session_id,
+            None,
+        ),
         ToolCallId::new("patch".to_owned()).expect("a file change id"),
+        None,
         vec![file.clone()],
     );
 

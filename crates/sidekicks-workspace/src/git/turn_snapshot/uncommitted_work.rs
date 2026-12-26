@@ -91,8 +91,8 @@ impl RestoreTarget {
         Ok(())
     }
 
-    // Include files a checkout hook changed even on a fresh rebuild.
-    async fn changed_paths(
+    /// Include files a checkout hook changed even on a fresh tree. Fails on a changed owner.
+    pub(crate) async fn changed_paths(
         &self,
         git: &GitRunner,
     ) -> Result<BTreeSet<PathBuf>, UncommittedWorkError> {
@@ -437,9 +437,8 @@ fn on_scratch_index(
     call
 }
 
-// Whether `path` is kept: it or a folder above it is in `kept`, or a kept path sits below it.
-// Paths order by their components, so the first kept path after `path` is below it if any is.
-fn is_kept(kept: &BTreeSet<PathBuf>, path: &Path) -> bool {
+/// Whether a change at, above or below a path protects it from replacement.
+pub(crate) fn is_kept(kept: &BTreeSet<PathBuf>, path: &Path) -> bool {
     path.ancestors().any(|folder| kept.contains(folder))
         || kept
             .range::<Path, _>((Bound::Excluded(path), Bound::Unbounded))

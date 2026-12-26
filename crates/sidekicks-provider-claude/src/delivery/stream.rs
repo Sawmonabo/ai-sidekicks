@@ -236,7 +236,7 @@ impl ClaudeDeliveryStream {
         self.read_resume_frame(session, &kind, &routed.route, &body, &turn_at_read)
             .await;
         if let ThreadFrameRoute::ChildTranscript { child_thread_id } = &routed.route {
-            self.take_helper_message(session, child_thread_id, &kind, frame_kind, body)
+            self.take_helper_message(session, child_thread_id, &kind, &frame.observation, body)
                 .await;
             return after;
         }

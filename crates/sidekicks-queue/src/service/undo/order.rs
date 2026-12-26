@@ -1,12 +1,6 @@
-//! An undo as one order run in one place, whichever control asks for it, one undo of a session at a
-//! time: the session held, what its key already applied answered as applied, the files of a
-//! recorded cut finished and its resend sent, a pause or resume of the lead already under way
-//! waited out, the person's consent checked, a fork an earlier cut left unrecorded closed, the
-//! provider asked whether its conversation already ends at the point where its cut needs that
-//! asked first, what started after the point stopped and its held calls settled, the lead's turn
-//! ended, the files' after-captures taken, the conversation cut with the caller's companions, the
-//! files put back and recorded, and the hold let go on every exit, each outcome read into what
-//! the undo reports, a failure once something was stopped among them.
+//! Every control runs one undo at a time per session. The key returns a saved result or
+//! resumes a recorded conversation cut. A fresh undo checks consent before stopping work,
+//! captures files, applies the requested legs, and releases the session on every exit.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,6 +36,7 @@ mod restore;
 mod steps;
 
 use self::outcome::{failed_after_stops, reason_of, recorded_files_answer, restore_outcome};
+use self::steps::recorded_cut;
 
 /// How long an undo waits out a pause or a resume of the session's lead already under way.
 pub const UNDO_PAUSE_WAIT_BOUND: Duration = Duration::from_secs(60);
@@ -121,6 +116,12 @@ pub struct UndoRequest<'files> {
 /// session's hold is let go before this answers.
 #[derive(Debug, thiserror::Error)]
 pub enum UndoError {
+    /// A cloud checkpoint has no conversation or message to resend.
+    #[error("Undoing a bring-back can only restore files")]
+    BringBackScope,
+    /// A files-only undo cannot take over a conversation cut awaiting completion.
+    #[error("This request belongs to an unfinished conversation restore")]
+    PendingCut,
     /// The preview could not read its files or coverage.
     #[error(transparent)]
     Files(Box<sidekicks_session::checkpoints::put_back::PutBackError>),
@@ -168,7 +169,9 @@ impl UndoError {
             Self::Lead(error) | Self::RecordedCut(error) => outcome::queue_refusal(error),
             Self::Point(error) | Self::ProviderRead(error) => outcome::cut_refusal(error),
             Self::Superseded => RefusalCode::SessionCheckpointSuperseded,
-            Self::Files(_)
+            Self::BringBackScope
+            | Self::PendingCut
+            | Self::Files(_)
             | Self::Interrupted(_)
             | Self::Session(_)
             | Self::PauseNotSettled { .. }
@@ -429,8 +432,18 @@ async fn run_undo<Steps: UndoSteps>(
     let session_id = request.session_id;
     let _one_undo = undos.acquire(session_id).await;
     let undo_key = request.undo_key.clone();
+    let files_only = matches!(request.scope, UndoScope::Files(_));
+    if matches!(request.target, SessionRestoreTarget::BringBack { .. })
+        && (!files_only || request.resend.is_some())
+    {
+        return Err(UndoError::BringBackScope);
+    }
     if let Some(saved) = steps.read_outcome(session_id, undo_key.clone()).await? {
         return Ok(saved);
+    }
+    // Refuse before the hold, whose release can send or unstage a kept message.
+    if files_only && recorded_cut(steps, session_id, &undo_key).await?.is_some() {
+        return Err(UndoError::PendingCut);
     }
     let target = request.target.clone();
     let device_id = request.device_id.clone();
@@ -521,14 +534,9 @@ async fn run_held<Steps: UndoSteps>(
     } = request;
     let requested = scope.requested();
     let has_conversation = requested != SessionRestoreScope::Files;
-    // A retry after an outcome the daemon could not read: what its key recorded applied, and the
-    // point the cut went back to is the history it cut away, so the files go back to the
-    // checkpoint the key kept.
+    // A recorded cut removed the original point. Resume from the checkpoint the key kept.
     let recorded = if has_conversation {
-        steps
-            .read_recorded_cut(session_id, undo_key.clone())
-            .await
-            .map_err(|error| UndoError::RecordedCut(Box::new(error)))?
+        recorded_cut(steps, session_id, &undo_key).await?
     } else {
         None
     };

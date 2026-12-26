@@ -1,27 +1,57 @@
 //! The copy of the file a Claude Code file-changing call names, kept before its pre-tool hook is
 //! answered.
 
-use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{PathRules, resolve_path_against};
-use sidekicks_provider::port::edit_checkpoint::{EditCheckpoint, EditCheckpointRequest};
+use sidekicks_provider::port::edit_checkpoint::{
+    EditCaller, EditCapture, EditCheckpoint, EditCheckpointRequest, WRITE_COPY_BOUND,
+};
 use sidekicks_provider::record_readers::filter_non_empty;
 
-use crate::delivery::file_tool_writes::ClaudeFileTool;
+use crate::delivery::file_tool_writes::{ClaudeFileTool, ClaudeFileToolWrites, EditSlot};
 use crate::hooks::callbacks::answer_claude_request;
 use crate::hooks::pause::ClaudeHookAnswer;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::inbound::ClaudeInboundRequestId;
 
-/// The edit a pre-tool hook's call of `tool_name` makes, by the call `tool_use_id`: `None` for a
-/// tool that changes no file. The file is a notebook's own `notebook_path`, any other tool's
-/// `file_path`; a relative one is joined onto the hook's `cwd`. A call whose file cannot be named
-/// absolutely is logged and gets `None`, since that edit runs with no copy.
+/// A denied or withdrawn call has no missing copy to report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeEdit {
+    Named(ClaudeFileTool, EditCheckpointRequest),
+    Unnamed {
+        session_id: SessionId,
+        tool: ClaudeFileTool,
+        tool_use_id: Option<String>,
+    },
+}
+
+/// A reserved slot and its original hook.
+pub(crate) struct HeldEdit {
+    edit: ClaudeEdit,
+    confirmation: Option<EditSlot>,
+}
+
+impl ClaudeEdit {
+    /// Reserve the slot before another frame or a detached copy task can run.
+    pub(crate) fn begin(self, writes: Option<&ClaudeFileToolWrites>) -> HeldEdit {
+        let confirmation = match &self {
+            Self::Named(tool, edit) => writes.and_then(|writes| writes.begin_edit(*tool, edit)),
+            Self::Unnamed { .. } => None,
+        };
+        HeldEdit {
+            edit: self,
+            confirmation,
+        }
+    }
+}
+
+/// The tool-specific file resolved against the hook's own working folder.
 pub(super) fn read_claude_edit(
     session_id: &SessionId,
     tool_name: &str,
@@ -29,73 +59,118 @@ pub(super) fn read_claude_edit(
     notebook_path: Option<&str>,
     cwd: Option<&str>,
     tool_use_id: Option<&str>,
-) -> Option<EditCheckpointRequest> {
-    let Some(path) = ClaudeFileTool::of(tool_name)?.select_path(file_path, notebook_path) else {
-        tracing::warn!(
-            %session_id,
-            tool_name,
-            tool_use_id,
-            "a file-changing call names no file, so its edit runs with no copy"
-        );
-        return None;
-    };
-    let path = if PathRules::NATIVE.is_absolute(path) {
-        path.to_owned()
-    } else {
-        let Some(cwd) = filter_non_empty(cwd) else {
-            tracing::warn!(
-                %session_id,
-                tool_name,
-                tool_use_id,
-                "a file-changing call names a relative file and its hook no folder, so its edit \
-                 runs with no copy"
-            );
-            return None;
-        };
-        match resolve_path_against(cwd, path) {
-            Ok(path) => path,
-            Err(error) => {
-                tracing::warn!(
-                    %session_id,
-                    tool_name,
-                    tool_use_id,
-                    error = &error as &(dyn Error + 'static),
-                    "a file-changing call's relative file could not be joined onto its hook's \
-                     folder, so its edit runs with no copy"
-                );
-                return None;
-            }
+    distribution: Option<&WslPlace>,
+) -> Option<ClaudeEdit> {
+    let tool = ClaudeFileTool::of(tool_name)?;
+    let rules = distribution.map_or(PathRules::NATIVE, |_| PathRules::Posix);
+    let path = tool.select_path(file_path, notebook_path).and_then(|path| {
+        if rules.names_complete_location(path) {
+            return Some(path.to_owned());
         }
-    };
-    Some(EditCheckpointRequest {
-        session_id: *session_id,
-        path: PathBuf::from(path),
-        tool_call_id: tool_use_id.and_then(|id| ToolCallId::new(id.to_owned()).ok()),
+        let cwd = filter_non_empty(cwd).filter(|base| rules.names_complete_location(base))?;
+        if rules == PathRules::NATIVE {
+            resolve_path_against(cwd, path).ok()
+        } else {
+            Some(rules.join(cwd, path))
+        }
+    });
+    Some(match path {
+        Some(path) => ClaudeEdit::Named(
+            tool,
+            EditCheckpointRequest {
+                session_id: *session_id,
+                caller: EditCaller::Unidentified,
+                distribution: distribution.cloned(),
+                path: PathBuf::from(path),
+                tool_call_id: tool_use_id.and_then(|id| ToolCallId::new(id.to_owned()).ok()),
+            },
+        ),
+        None => ClaudeEdit::Unnamed {
+            session_id: *session_id,
+            tool,
+            tool_use_id: tool_use_id.map(str::to_owned),
+        },
     })
 }
 
-/// Keeps `edit`'s copy through `edit_checkpoint` where one is registered, then answers the hook
-/// `request_id` through `channel` with no decision, so the call runs only once its file is kept.
-/// The copy never fails; an answer that cannot be written stops the process, as every answer's.
+/// Answer only once the copy is kept. Release the receipt to its own result
+/// only if the provider was told to proceed.
 pub(crate) async fn keep_copy_then_answer(
     edit_checkpoint: Option<&Arc<dyn EditCheckpoint>>,
     channel: &dyn ClaudeProcessChannel,
     provider_account_id: &ProviderAccountId,
     request_id: ClaudeInboundRequestId,
-    edit: EditCheckpointRequest,
+    mut held: HeldEdit,
 ) {
-    let session_id = edit.session_id;
-    if let Some(edit_checkpoint) = edit_checkpoint {
-        edit_checkpoint.keep_before_edit(edit).await;
-    }
-    answer_claude_request(
+    let (session_id, receipt, unnamed) = match held.edit {
+        ClaudeEdit::Named(_, edit) => {
+            let session_id = edit.session_id;
+            let receipt = match edit_checkpoint {
+                Some(service) => {
+                    let path = edit.path.clone();
+                    match service.admit(edit).await {
+                        Some(accepted) => {
+                            // Wait only for results already seen. Waiting for another
+                            // in-flight tool could deadlock a parallel tool group.
+                            if let Some(slot) = &mut held.confirmation {
+                                let prior = async {
+                                    for earlier in &mut slot.earlier {
+                                        earlier.changed().await.expect_err(
+                                            "a recording closes its signal without sending",
+                                        );
+                                    }
+                                };
+                                if tokio::time::timeout(WRITE_COPY_BOUND, prior).await.is_err() {
+                                    tracing::warn!(
+                                        %session_id,
+                                        "a preceding file result is still pending"
+                                    );
+                                }
+                            }
+                            (accepted.record)(EditCapture::Keep {
+                                path,
+                                copy_source: None,
+                            })
+                            .await
+                        }
+                        None => None,
+                    }
+                }
+                None => None,
+            };
+            (session_id, receipt, None)
+        }
+        ClaudeEdit::Unnamed {
+            session_id,
+            tool,
+            tool_use_id,
+        } => (session_id, None, Some((tool, tool_use_id))),
+    };
+    if !answer_claude_request(
         channel,
         &session_id,
         provider_account_id,
         request_id,
         &ClaudeHookAnswer::Pass,
     )
-    .await;
+    .await
+    {
+        return;
+    }
+    if let Some((tool, tool_use_id)) = unnamed {
+        tracing::warn!(
+            %session_id,
+            ?tool,
+            tool_use_id = tool_use_id.as_deref(),
+            "a file-changing call has no usable path and was allowed to run without a copy"
+        );
+    }
+    if let Some((confirmation, receipt)) = held.confirmation.zip(receipt) {
+        // The turn can have ended while the copy was being made.
+        if confirmation.receipt.send(receipt).is_err() {
+            tracing::debug!(%session_id, "the tool result ended before the copy was ready");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -104,7 +179,9 @@ pub(crate) mod tests {
 
     use futures::FutureExt;
     use futures::future::BoxFuture;
-    use sidekicks_provider::port::edit_checkpoint::{EditCheckpoint, EditCheckpointRequest};
+    use sidekicks_provider::port::edit_checkpoint::{
+        AdmittedEdit, EditCheckpoint, EditCheckpointRequest,
+    };
     use sidekicks_std::mutex_lock::lock;
     use tokio::sync::{Notify, oneshot};
 
@@ -148,7 +225,7 @@ pub(crate) mod tests {
     }
 
     impl EditCheckpoint for GatedEditCheckpoint {
-        fn keep_before_edit(&self, request: EditCheckpointRequest) -> BoxFuture<'_, ()> {
+        fn admit(&self, request: EditCheckpointRequest) -> BoxFuture<'_, Option<AdmittedEdit<'_>>> {
             lock(&self.requests).push(request);
             self.recorded.notify_waiters();
             let gate = lock(&self.gate).take();
@@ -157,15 +234,9 @@ pub(crate) mod tests {
                     // A dropped sender opens the gate too.
                     gate.await.unwrap_or(());
                 }
+                None
             }
             .boxed()
-        }
-
-        fn record_uncovered(&self, request: EditCheckpointRequest) -> BoxFuture<'_, ()> {
-            panic!(
-                "a pre-tool hook waits for its copy of {}",
-                request.path.display()
-            )
         }
     }
 

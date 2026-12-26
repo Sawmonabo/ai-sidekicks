@@ -364,7 +364,13 @@ impl WindowRecorder {
                 incomplete |= fresh.unnamable != 0;
                 incomplete |= !results.keep_results(window_id, &mut after_images, &mut statements);
                 statements.extend(after_images.iter().map(|(path, image)| {
-                    record(&window.checkpoint_id, path, Some(window_id), image)
+                    record(
+                        &window.checkpoint_id,
+                        path,
+                        Some(window_id),
+                        checkout,
+                        image,
+                    )
                 }));
                 statements.push(close_command_window_statement(&CommandWindowClosing {
                     window_id,

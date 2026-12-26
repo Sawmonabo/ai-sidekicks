@@ -62,7 +62,7 @@ impl CloudStart {
         })
     }
 
-    /// Registers the cloud methods and returns the poller for startup after recovery.
+    /// Registers the cloud methods and keeps them for startup after projection recovery.
     pub(super) fn register(
         self,
         builder: &mut MethodRegistryBuilder,
@@ -70,7 +70,7 @@ impl CloudStart {
         workspace: &WorkspaceServices,
         creator: &Arc<WorktreeCreator>,
         imports: &Arc<SessionImports>,
-    ) -> Result<Arc<CloudPoller>, RegistrationError> {
+    ) -> Result<Arc<CloudMethods>, RegistrationError> {
         let poller = CloudPoller::new(
             self.store,
             Arc::clone(&session.appender),
@@ -78,27 +78,27 @@ impl CloudStart {
             self.scheduler,
             self.stop,
         );
-        register_cloud(
-            builder,
-            Arc::new(CloudMethods {
-                poller: Arc::clone(&poller),
-                read_bound: self.read_bound,
-                accounts: self.accounts,
-                followers: self.followers,
-                terminal: CloudTerminal {
-                    terminals: Arc::clone(&session.terminals),
-                    shell_start: self.shell_start,
-                },
-                bring_back: BringBack {
-                    git: self.git,
-                    data_folder: self.data_folder,
-                    checkout_lock: self.checkout_lock,
-                    creator: Arc::clone(creator),
-                    removal: Arc::clone(&workspace.worktree_methods.removal),
-                    imports: Arc::clone(imports),
-                },
-            }),
-        )?;
-        Ok(poller)
+        let methods = Arc::new(CloudMethods {
+            poller,
+            read_bound: self.read_bound,
+            accounts: self.accounts,
+            followers: self.followers,
+            terminal: CloudTerminal {
+                terminals: Arc::clone(&session.terminals),
+                shell_start: self.shell_start,
+            },
+            bring_back: BringBack {
+                git: self.git,
+                data_folder: self.data_folder,
+                checkout_lock: self.checkout_lock,
+                folder_work: session.packing.folder_work().clone(),
+                transition_lock: Arc::clone(session.changes.transition_lock()),
+                creator: Arc::clone(creator),
+                removal: Arc::clone(&workspace.worktree_methods.removal),
+                imports: Arc::clone(imports),
+            },
+        });
+        register_cloud(builder, Arc::clone(&methods))?;
+        Ok(methods)
     }
 }

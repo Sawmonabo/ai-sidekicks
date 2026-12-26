@@ -20,7 +20,7 @@ use sidekicks_provider::lenient_object;
 use sidekicks_std::missing_entry::MissingEntry;
 use tokio::io::AsyncReadExt;
 
-use super::{ClaudeHeldCall, ClaudeHeldCallEnd, ClaudeToolServerTasks};
+use super::{CallOwner, ClaudeHeldCall, ClaudeHeldCallEnd, ClaudeToolServerTasks};
 use crate::delivery::messages::{ClaudeOpenToolCall, ClaudeToolCallOutcome};
 use crate::session::conversation_file::find_claude_conversation_file;
 use crate::session::process::CLAUDE_OUTPUT_LINE_MAX_BYTES;
@@ -288,7 +288,9 @@ impl ClaudeToolServerTasks {
             ClaudeHeldCall {
                 tool_use_id,
                 opened,
+                owner: CallOwner::Restored,
                 task_run: Default::default(),
+                notified: false,
                 backgrounded: true,
             },
         );
@@ -308,7 +310,9 @@ impl ClaudeToolServerTasks {
             ClaudeHeldCall {
                 tool_use_id,
                 opened,
+                owner: CallOwner::Restored,
                 task_run: Default::default(),
+                notified: false,
                 backgrounded: true,
             },
         );

@@ -13,13 +13,16 @@ use serde::{Deserialize, Serialize};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::{
-    SessionRestoreFailure, SessionRestoreFileOutcome, SessionRestoreResend,
+    SessionRestoreCompletedPayload, SessionRestoreFailure, SessionRestoreFileOutcome,
+    SessionRestoreResend,
 };
 use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_provider::cloud::projection::restored_bring_back;
 use sidekicks_store::database::statement::{
     DATABASE_NOW_SQL, StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
 
+use super::schema::CheckpointVersionLeg;
 use super::store::Checkpoint;
 
 static RECORD_CUT_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -180,6 +183,28 @@ pub fn read_recorded_cut(
         files,
         is_lead_turn_started_since,
     }))
+}
+
+/// Consume the cloud versions with the receipt. Both the versions here and the task's
+/// saved count in the projection must match or the entire append rolls back. The checkpoint
+/// still identifies the event and the orphan sweep can reclaim any unused copies.
+pub fn retire_bring_back_statement(
+    receipt: &SessionRestoreCompletedPayload,
+) -> Option<WriteStatement> {
+    let (snapshot, count) = restored_bring_back(receipt)?;
+    Some(WriteStatement {
+        sql: Cow::Borrowed(
+            "DELETE FROM checkpoint_versions WHERE checkpoint_id = @id AND leg = @leg
+               AND EXISTS (SELECT 1 FROM session_checkpoints WHERE checkpoint_id = @id
+                            AND session_id = @sessionId AND run_id = checkpoint_id)",
+        ),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@id", snapshot.as_str()),
+            text_binding("@leg", CheckpointVersionLeg::BringBack.into()),
+            text_binding("@sessionId", receipt.session_id.text().as_str()),
+        ]),
+        expected_row_count: Some(count),
+    })
 }
 
 // The cut's own reach, bounded by the log at the rollback so a turn opened by the release cannot

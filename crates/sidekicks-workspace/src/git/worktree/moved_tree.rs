@@ -157,6 +157,10 @@ const MOVED_RUNS_STATEMENT: usize = 1;
 pub struct TreeMoveWrite<'a> {
     /// The verified worktree whose name changed.
     pub tree: WorktreeId,
+    /// The filesystem that owns the checkout.
+    pub place: Option<&'a Place>,
+    /// The tree's name before this verified move.
+    pub old_root: &'a Path,
     /// The verified new name.
     pub new_root: &'a Path,
     /// Move the tree, workspaces and live runs before any pending move events.
@@ -525,6 +529,8 @@ impl<W: Watcher + Send + 'static> MovedTreeFollower<W> {
             tree_move_statements(moved, owner, &next, issued.as_ref(), &workspaces, live);
         let change = TreeMoveWrite {
             tree: moved.worktree_id,
+            place,
+            old_root: &moved.old_root,
             new_root: &moved.new_root,
             statements,
         };

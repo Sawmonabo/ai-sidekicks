@@ -19,6 +19,8 @@ use sidekicks_std::file::real_location::resolve_real_location;
 use crate::folder::list::{FolderListError, FolderListService};
 use crate::git::diff::document::{Document, ReviewTarget};
 use crate::git::process::{GitRunner, transport};
+use crate::git::turn_snapshot::folder_work::OwnerFolderWork;
+use crate::git::turn_snapshot::source::CheckoutSource;
 use crate::repo::errors::RepoRefusal;
 use crate::repo::root_resolver::{
     RepoRootResolver, has_visible_git_entry, refusal_of_filesystem_failure,
@@ -41,6 +43,7 @@ pub(crate) enum Work {
     Git(transport::Command),
     GithubRemote(PathBuf),
     PatchIndex(PathBuf),
+    PatchDrain(Box<CheckoutSource>),
     Copies(crate::git::worktree::copies::Task),
     Snapshot(crate::git::turn_snapshot::distribution::Task),
     Setup(crate::git::worktree::setup::distribution::Task),
@@ -80,6 +83,7 @@ pub(crate) enum Work {
 /// Serves one request using the distribution's own Git runner and home folder.
 pub async fn serve(
     git: &GitRunner,
+    folder_work: &OwnerFolderWork,
     arguments: serde_json::Value,
     mut stream: WslStream,
 ) -> io::Result<()> {
@@ -114,7 +118,12 @@ pub async fn serve(
         }
         Work::PatchIndex(path) => {
             require_absolute(&path)?;
-            crate::git::apply::serve(git, &path, stream).await
+            crate::git::apply::serve(git, folder_work, &path, stream).await
+        }
+        Work::PatchDrain(source) => {
+            require_absolute(&source.checkout_root)?;
+            crate::git::apply::index::drained(git, &source, folder_work).await?;
+            stream.reply(&()).await
         }
         Work::Git(command) => transport::serve(git, command, stream).await,
         Work::Document(document) => document.serve(git, stream).await,

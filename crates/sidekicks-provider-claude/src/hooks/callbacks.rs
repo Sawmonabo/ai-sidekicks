@@ -23,16 +23,17 @@ use sidekicks_provider::driver::diagnostics::{
 use sidekicks_provider::driver::native_helpers::HelperMessages;
 use sidekicks_provider::lenient_json::{LenientElement, read_is_non_empty_text, read_lenient};
 use sidekicks_provider::lenient_object;
-use sidekicks_provider::port::edit_checkpoint::{EditCheckpoint, EditCheckpointRequest};
+use sidekicks_provider::port::edit_checkpoint::{EditCaller, EditCheckpoint};
 use sidekicks_provider::process_identity::ProviderProcessIdentity;
 use sidekicks_std::error_description::describe_error;
 
 use crate::DESCRIPTOR;
+use crate::delivery::stream::ClaudeSessionStream;
 use crate::hooks::command_capture::{
     CLAUDE_BASH_TOOLS, CLAUDE_MONITOR_TOOL_NAME, ClaudeCommandEnd, ClaudeCommandTarget,
     ClaudeCommandWindows, read_claude_command_target,
 };
-use crate::hooks::edit_checkpoint::{keep_copy_then_answer, read_claude_edit};
+use crate::hooks::edit_checkpoint::{ClaudeEdit, keep_copy_then_answer, read_claude_edit};
 use crate::hooks::helper_steers::ClaudeHelperSteers;
 use crate::hooks::pause::{
     ClaudeHookAnswer, ClaudePauseAnswer, ClaudeReleasedCallback, ClaudeRunPauses,
@@ -180,7 +181,7 @@ pub(crate) enum ClaudeRequestRoute {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ClaudeToolCapture {
     /// The copy of the file the call changes.
-    Edit(EditCheckpointRequest),
+    Edit(ClaudeEdit),
     /// The window of the command the call runs with no wrapper, or the note of the shell call
     /// the wrapper runs.
     Command(ClaudeCommandTarget),
@@ -427,16 +428,14 @@ pub(crate) fn route_claude_request(
                     to,
                 }
             } else {
-                let mut capture = read_hooked_capture(
+                let capture = read_hooked_capture(
                     session_id,
                     call_id.as_deref(),
                     input.as_ref(),
                     agent_id.as_deref(),
-                    legs.is_some_and(|legs| legs.command_channel.is_some()),
+                    legs,
+                    executing_run_id,
                 );
-                if let Some(ClaudeToolCapture::Command(target)) = &mut capture {
-                    target.executing_run_id = executing_run_id;
-                }
                 route_before_tool(pauses, session_id, request.request_id, agent_id, capture)
             }
         }
@@ -678,7 +677,10 @@ pub(crate) async fn answer_claude_request(
 /// through `command_windows` as a window of `process`, the rest with their own answers. An answer
 /// that cannot be written stops the process, as [`answer_claude_request`] does.
 pub(crate) async fn answer_released_callbacks(
-    edit_checkpoint: Option<&Arc<dyn EditCheckpoint>>,
+    (edit_checkpoint, stream): (
+        Option<&Arc<dyn EditCheckpoint>>,
+        Option<Arc<ClaudeSessionStream>>,
+    ),
     command_windows: &ClaudeCommandWindows,
     channel: &dyn ClaudeProcessChannel,
     session_id: &SessionId,
@@ -703,7 +705,7 @@ pub(crate) async fn answer_released_callbacks(
                     channel,
                     provider_account_id,
                     callback.request_id,
-                    edit,
+                    edit.begin(stream.as_ref().map(|stream| &stream.file_tool_writes)),
                 )
                 .await;
             }
@@ -794,29 +796,47 @@ fn pause_route(
     }
 }
 
-// The capture the pre-tool hook's call `tool_use_id` by the helper `agent_id` or the lead takes,
-// read from its tool, its input and the hook's folder: the edit it makes, else the command it runs
-// with no wrapper.
+// Preserve the original caller across any pause before the tool is allowed to run.
 fn read_hooked_capture(
     session_id: &SessionId,
     tool_use_id: Option<&str>,
     input: Option<&HookInput>,
     agent_id: Option<&str>,
-    wrapped: bool,
+    legs: Option<&crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs>,
+    executing_run_id: Option<RunId>,
 ) -> Option<ClaudeToolCapture> {
     let input = input?;
-    let tool_name = input.tool_name.as_deref()?;
     let tool_input = input.tool_input.as_ref();
-    if let Some(edit) = read_claude_edit(
+    if let Some(mut edit) = read_claude_edit(
         session_id,
-        tool_name,
+        input.tool_name.as_deref()?,
         tool_input.and_then(|tool_input| tool_input.file_path.as_deref()),
         tool_input.and_then(|tool_input| tool_input.notebook_path.as_deref()),
         input.cwd.as_deref(),
         tool_use_id,
+        legs.and_then(|legs| legs.guest.as_ref())
+            .map(|guest| &guest.place),
     ) {
+        if let (ClaudeEdit::Named(_, edit), Some(run)) = (&mut edit, executing_run_id) {
+            edit.caller = EditCaller::Run(run);
+        }
         return Some(ClaudeToolCapture::Edit(edit));
     }
+    let wrapped = legs.is_some_and(|legs| legs.command_channel.is_some());
+    let mut command = read_hooked_command(session_id, tool_use_id, input, agent_id, wrapped)?;
+    command.executing_run_id = executing_run_id;
+    Some(ClaudeToolCapture::Command(command))
+}
+
+fn read_hooked_command(
+    session_id: &SessionId,
+    tool_use_id: Option<&str>,
+    input: &HookInput,
+    agent_id: Option<&str>,
+    wrapped: bool,
+) -> Option<ClaudeCommandTarget> {
+    let tool_name = input.tool_name.as_deref()?;
+    let tool_input = input.tool_input.as_ref();
     read_claude_command_target(
         session_id,
         tool_name,
@@ -826,7 +846,6 @@ fn read_hooked_capture(
         tool_input.and_then(|tool_input| tool_input.run_in_background),
         wrapped,
     )
-    .map(ClaudeToolCapture::Command)
 }
 
 /// The hook's input, `None` where it carries none or none the hooks read.

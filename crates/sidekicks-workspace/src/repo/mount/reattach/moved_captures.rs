@@ -10,6 +10,7 @@ use std::sync::LazyLock;
 
 use notify::Watcher;
 use rusqlite::{Connection, OptionalExtension, named_params};
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_std::missing_entry::MissingEntry as _;
@@ -32,7 +33,7 @@ use crate::repo::mount::health::read_sessions_on_mount;
 use crate::repo::mount::service::wire_root;
 use crate::row_guards::COMMON_DIR_METADATA_PATH;
 use crate::service::{AttachedMount, WorkspaceServiceError};
-use crate::trust_envelope::components_equal;
+use crate::trust_envelope::{components_equal, same_location};
 
 /// A JSON array of the unfinished moves, oldest first.
 pub(super) const CAPTURES_MOVED_FROM_METADATA_PATH: &str = "$.capturesMovedFrom";
@@ -49,6 +50,8 @@ pub struct CheckpointRelocation {
 
 /// The mount lineage and roots a checkpoint move uses.
 pub struct ProjectMove<'a> {
+    /// The filesystem that owns both path spellings.
+    pub place: Option<&'a Place>,
     /// The project's stable capture lineage.
     pub lineage_id: RepoMountId,
     /// The previous project root.
@@ -184,8 +187,9 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
         let mut statements = reattach_statements(bindings);
         if let Some(checkpoints) = self.checkpoints {
             let to = Path::new(&bindings.canonical_root);
-            if left_behind || !components_equal(to, &mount.canonical_root) {
+            if left_behind || !same_location(mount.place.as_ref(), to, &mount.canonical_root) {
                 statements.extend((checkpoints.statements)(&ProjectMove {
+                    place: mount.place.as_ref(),
                     lineage_id: mount.lineage_id,
                     from: &mount.canonical_root,
                     to: (!left_behind).then_some(to),

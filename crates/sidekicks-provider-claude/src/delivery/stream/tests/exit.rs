@@ -142,6 +142,12 @@ async fn an_unmarked_exit_settles_each_held_call_by_what_claude_code_kept() {
                 Ending::Failed(Some(ToolCallEndCause::ProcessExit)),
                 None,
             ),
+            (
+                "h-export".to_owned(),
+                "afterRunRow",
+                Ending::Completed,
+                Some("exported".to_owned()),
+            ),
         ]
     );
     let mut statuses: Vec<_> = session
@@ -162,7 +168,11 @@ async fn an_unmarked_exit_settles_each_held_call_by_what_claude_code_kept() {
     statuses.sort();
     assert_eq!(
         statuses,
-        [("call-1".to_owned(), None), ("call-3".to_owned(), None)]
+        [
+            ("call-1".to_owned(), None),
+            ("call-3".to_owned(), None),
+            ("h-export".to_owned(), None)
+        ]
     );
     tokio::time::timeout(
         Duration::from_secs(10),

@@ -319,5 +319,6 @@ fn refused_work(feature: GitFeature) -> &'static str {
         GitFeature::SparseCheckoutCheckRules => "a capture in a sparse checkout is refused",
         GitFeature::RepackGeometric => "the capture folders' packs are not folded",
         GitFeature::LsFilesSparse => "a sparse index is read expanded through its folders' trees",
+        GitFeature::AttributeSource => "a fork leaves files with line-ending attributes in place",
     }
 }

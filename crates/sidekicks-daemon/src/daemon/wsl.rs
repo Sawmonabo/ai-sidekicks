@@ -15,6 +15,7 @@ use sidekicks_provider::driver::contract::rules::{GuestFileServices, RuleFileReq
 use sidekicks_session::search::files::service::{SearchFolder, search_in_distribution};
 use sidekicks_std::standard_error::write_error_line;
 use sidekicks_workspace::git::process::{GitLimits, GitRunner};
+use sidekicks_workspace::git::turn_snapshot::folder_work::OwnerFolderWork;
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
@@ -82,7 +83,9 @@ fn start(serving: &mut bool) -> io::Result<()> {
         let environment = LoginEnvironment::new(&sender);
         let git = GitRunner::new(spawner.clone(), environment.clone(), GitLimits::DAEMON);
         wsl::prepare_guest(&spawner, folders, environment)?;
+        let folder_work = OwnerFolderWork::default();
         let guest = Arc::new(Guest {
+            folder_work: folder_work.clone(),
             spawner,
             git,
             usage: ProcessTreeUsageReader::new(),
@@ -91,7 +94,7 @@ fn start(serving: &mut bool) -> io::Result<()> {
         });
         *serving = true;
         let spawner = guest.spawner.clone();
-        wsl::serve(
+        let result = wsl::serve(
             super::release_version::this_build_release_version(),
             &spawner,
             move |service, arguments, stream| {
@@ -99,13 +102,17 @@ fn start(serving: &mut bool) -> io::Result<()> {
                 async move { guest.dispatch(&service, arguments, stream).await }
             },
         )
-        .await
+        .await;
+        folder_work.cut();
+        folder_work.wait_for_index_lock_spans().await;
+        result
     });
     runtime.shutdown_background();
     result
 }
 
 struct Guest {
+    folder_work: OwnerFolderWork,
     spawner: Spawner,
     git: GitRunner,
     usage: ProcessTreeUsageReader,
@@ -203,7 +210,10 @@ impl Guest {
             }
             sidekicks_workspace::wsl::Request::SERVICE => {
                 Box::pin(sidekicks_workspace::wsl::serve(
-                    &self.git, arguments, stream,
+                    &self.git,
+                    &self.folder_work,
+                    arguments,
+                    stream,
                 ))
                 .await
             }

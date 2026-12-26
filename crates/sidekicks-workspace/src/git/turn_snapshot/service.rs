@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use jiff::Timestamp;
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_platforms::{create_private_folder, remove_tree};
@@ -36,7 +37,9 @@ use crate::git::turn_snapshot::capture::{
     CheckoutCaptureInput, EXCLUDE_PER_DIRECTORY_GITIGNORE, GitFloorReports, SparseListingPartition,
     TURN_SNAPSHOT_SUBJECT, WORKFLOW_RUN_SNAPSHOT_SUBJECT, split_nul_terminated_listing_bytes,
 };
-use crate::git::turn_snapshot::capture_folder::{CaptureFolder, plain_capture_folder};
+use crate::git::turn_snapshot::capture_folder::{
+    CaptureFolder, in_git_folder, plain_capture_folder,
+};
 use crate::git::turn_snapshot::capture_steps::{
     CaptureStepError, SnapshotCheckout, at, index_lock_path, joined,
 };
@@ -46,7 +49,7 @@ use crate::git::turn_snapshot::command_capture::{
 use crate::git::turn_snapshot::diagnostics::{CaptureDiagnostic, CaptureStep};
 use crate::git::turn_snapshot::held_checkout::{CaptureStartFailure, HeldCheckout, hold_checkout};
 use crate::git::turn_snapshot::refs::{
-    RunSnapshotPoint, build_session_start_ref, build_snapshot_ref,
+    RunSnapshotPoint, USE_REPLACE_REFS_PIN, build_session_start_ref, build_snapshot_ref,
 };
 use crate::git::turn_snapshot::repack::{CapturePacking, CapturedCommit};
 use crate::git::turn_snapshot::retention::RunContextKey;
@@ -231,12 +234,12 @@ impl TurnSnapshotService {
     }
 
     /// Records the first files of this session and lineage before any copy or provider run.
-    /// Its create-only ref is outside every run's own prefix, so deleting a run keeps it.
+    /// Returns false if the existing start belongs to another checkout.
     pub(crate) async fn capture_session_start(
         &self,
         place: Option<&Place>,
         checkout: &CheckoutCaptureInput,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<bool> {
         if let Some(distribution) = distribution_place(place) {
             return self
                 .recorder
@@ -315,14 +318,44 @@ impl TurnSnapshotService {
     }
 }
 
+impl SnapshotCheckout<'_> {
+    // A failed ref rename can leave an earlier log entry. The latest
+    // successful creator must match both the ref and this admission.
+    async fn matches_binding(
+        &self,
+        snapshot_ref: &str,
+        commit: &GitObjectId,
+        binding: &Sha256Hex,
+    ) -> Result<bool, CaptureStepError> {
+        let call = GitCall::read(in_git_folder(
+            self.capture_folder.folder(),
+            &[&USE_REPLACE_REFS_PIN],
+            &[
+                "log",
+                "--walk-reflogs",
+                "--max-count=1",
+                "--no-color",
+                "--no-show-signature",
+                "--no-notes",
+                "--no-decorate",
+                "--format=tformat:%H%x00%gs",
+                snapshot_ref,
+                "--",
+            ],
+        ));
+        let answer = self.git.run(self.place, call).await?;
+        Ok(answer.stdout == format!("{}\0{}\n", commit.as_str(), binding.as_str()).as_bytes())
+    }
+}
+
 impl CommandCaptureService {
     /// Records the first files of this session and lineage before any copy or provider run.
-    /// Its create-only ref is outside every run's own prefix, so deleting a run keeps it.
+    /// Returns false if the existing start belongs to another checkout.
     pub(crate) async fn capture_session_start(
         &self,
         place: Option<&Place>,
         checkout: &CheckoutCaptureInput,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<bool> {
         let snapshot_ref = build_session_start_ref();
         let owner = &checkout.owner_folder;
         let lineage = checkout.lineage_id;
@@ -338,20 +371,52 @@ impl CommandCaptureService {
             .await
             .map_err(std::io::Error::other)?,
         };
+        let matches = async |store: &CaptureFolder| {
+            let tree = SnapshotCheckout {
+                git: &self.git,
+                place,
+                root: &checkout.source.checkout_root,
+                capture_folder: store,
+            };
+            let Some(commit) = tree.read_ref_if_present(&snapshot_ref).await? else {
+                return Ok::<_, CaptureStepError>(None);
+            };
+            let binding = checkout
+                .source
+                .snapshot_binding(lineage)
+                .ok_or(CaptureStepError::CheckoutMismatch)?;
+            tree.matches_binding(&snapshot_ref, &commit, &binding)
+                .await
+                .map(Some)
+        };
         // Locate through the packing service so a moved repository keeps its existing start.
-        // A packed ref or a concurrent caller still wins the create-only write below.
         if let Some(store) =
             CaptureFolder::open_existing(&self.packing, owner, &repository, lineage).await?
-            && tokio::fs::try_exists(store.folder().join(&snapshot_ref)).await?
+            && let Some(bound) = matches(&store).await.map_err(std::io::Error::other)?
         {
-            return Ok(());
+            return Ok(bound);
         }
         let written = self
-            .write_snapshot(place, checkout, None, snapshot_ref, TURN_SNAPSHOT_SUBJECT)
+            .write_snapshot(
+                place,
+                checkout,
+                None,
+                snapshot_ref.clone(),
+                TURN_SNAPSHOT_SUBJECT,
+            )
             .await;
         match self.pack_written(written) {
             TurnSnapshotCaptureOutcome::Captured { .. }
-            | TurnSnapshotCaptureOutcome::AlreadyCaptured { .. } => Ok(()),
+            | TurnSnapshotCaptureOutcome::AlreadyCaptured { .. } => {
+                let store =
+                    CaptureFolder::open_existing(&self.packing, owner, &repository, lineage)
+                        .await?
+                        .ok_or(std::io::ErrorKind::NotFound)?;
+                matches(&store)
+                    .await
+                    .map_err(std::io::Error::other)?
+                    .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+            }
             TurnSnapshotCaptureOutcome::Failed { cause, .. } => Err(std::io::Error::other(cause)),
         }
     }
@@ -405,10 +470,29 @@ impl CommandCaptureService {
             }
         };
         // Still under the hold, so no other capture of the checkout writes between.
-        let written = held
-            .checkout(&self.git, place)
-            .write_create_only_ref(&snapshot_ref, &committed.snapshot_commit)
-            .await;
+        let binding = (subject == TURN_SNAPSHOT_SUBJECT)
+            .then(|| checkout.source.snapshot_binding(checkout.lineage_id))
+            .flatten();
+        let tree = held.checkout(&self.git, place);
+        let written = async {
+            let prior = tree
+                .write_create_only_ref(&snapshot_ref, &committed.snapshot_commit, binding.as_ref())
+                .await?;
+            if run_key.is_some()
+                && let Some(binding) = binding.as_ref()
+                && !tree
+                    .matches_binding(
+                        &snapshot_ref,
+                        prior.as_ref().unwrap_or(&committed.snapshot_commit),
+                        binding,
+                    )
+                    .await?
+            {
+                return Err(CaptureStepError::CheckoutMismatch);
+            }
+            Ok(prior)
+        }
+        .await;
         match written {
             Ok(None) => {
                 committed.warn_skipped(run_key, Some(&snapshot_ref));

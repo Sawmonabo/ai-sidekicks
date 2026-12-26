@@ -1,23 +1,30 @@
-//! Apply an attempt to the whole checkout, preserving the person's index. Git checks the diff
-//! against a copy of that index. Only the checked paths need checkpoint copies.
+//! Git checks and merges a cloud diff only in private storage. Hold the admitted checkout
+//! through the checkpoint, conditional publication and recording of the actual results.
 
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::folder::canonical_path::folder_key;
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::wire::text::TextError;
 use sidekicks_platforms::wsl::{self, WslStream};
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
-use tempfile::TempDir;
+use tokio::time::timeout;
 
-use crate::git::index_objects::read_stage_entry;
-use crate::git::is_checkout_path;
-use crate::git::process::{GitCall, GitError, GitRunner, in_folder};
-use crate::git::turn_snapshot::held_checkout::read_live_top_level;
-use crate::git::worktree::reads::{read_tree_git_folder, unquote_git_text};
+use self::publication::Publication;
+use crate::folder::canonical_path::folder_key;
+use crate::git::process::{GIT_COMMAND_TIMEOUT, GitError, GitRunner};
+use crate::git::turn_snapshot::capture::LARGE_FILE_BYTES;
+use crate::git::turn_snapshot::folder_work::OwnerFolderWork;
+use crate::git::turn_snapshot::source::CheckoutSource;
+
+pub(crate) mod index;
+
+mod publication;
+mod scratch;
 
 /// What kept a patch from applying.
 #[derive(Debug, thiserror::Error)]
@@ -34,266 +41,222 @@ pub enum PatchError {
     /// The path cannot be stored.
     #[error(transparent)]
     Text(#[from] TextError),
-    /// The index could not be copied or the checkout could not be read.
+    /// The private index or checkout could not be read.
     #[error(transparent)]
     Read(#[from] io::Error),
 }
 
-/// The paths skipped by the check and those left with conflicts by the merge.
-pub struct PatchResult {
-    /// Files Git could not apply, with no change made to them.
-    pub skipped: Vec<FilesystemPath>,
-    /// Files Git merged with conflict markers.
-    pub conflicts: Vec<FilesystemPath>,
+/// A regular file in an admitted checkout or a completed private merge.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchFile {
+    /// SHA-256 over the actual working bytes, including any conflict markers.
+    pub digest: String,
+    /// Permissions to compare or publish, including the executable bits.
+    pub mode: u32,
 }
 
-// A Linux scratch index is released with the channel that owns it.
-enum Scratch {
-    Native { _folder: TempDir },
-    Distribution { _stream: WslStream },
+/// The exact checkpoint and result of a single planned change. Absence means a
+/// missing file, never an inaccessible or unsupported entry.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PatchChange {
+    /// The full name on the disk that owns the checkout.
+    pub path: FilesystemPath,
+    /// The path as Git reports it.
+    pub name: FilesystemPath,
+    /// What must still be there immediately before publication.
+    pub before: Option<PatchFile>,
+    /// What publication will leave there.
+    pub after: Option<PatchFile>,
+    /// Whether Git returned unmerged entries for this file.
+    pub conflict: bool,
 }
 
-async fn copy_index(git: &GitRunner, root: &Path) -> io::Result<(TempDir, PathBuf)> {
-    let git_folder = read_tree_git_folder(git, None, root)
-        .await
-        .map_err(io::Error::other)?;
-    let folder = tempfile::tempdir()?;
-    let index = folder.path().join("index");
-    tokio::fs::copy(git_folder.join("index"), &index).await?;
-    Ok((folder, index))
+enum Pending {
+    Native(Box<Publication>),
+    Distribution(WslStream),
 }
 
-/// Resolves the checkout, then waits for the caller's lock before copying the index.
-pub(crate) async fn serve(git: &GitRunner, folder: &Path, mut stream: WslStream) -> io::Result<()> {
-    let root = read_live_top_level(git, None, folder)
-        .await
-        .map_err(io::Error::other)?;
-    stream.reply(&root).await?;
-    stream.read_reply::<()>().await?;
-    let (_scratch, index) = copy_index(git, &root).await?;
-    stream.reply(&index).await?;
-    tokio::io::copy(&mut stream, &mut tokio::io::sink()).await?;
-    Ok(())
-}
-
-/// A checked patch and its own working index, held from the checks through the merge.
+/// A completed private merge, kept until its checkpoint is durable.
 pub struct CheckedPatch<'hold> {
     _hold: KeyHold<'hold, PathBuf>,
-    git: GitRunner,
-    place: Option<Place>,
-    root: PathBuf,
-    index: PathBuf,
-    _scratch: Scratch,
-    diff: Vec<u8>,
-    paths: BTreeSet<FilesystemPath>,
-    skipped: Vec<FilesystemPath>,
+    pending: Option<Pending>,
+    changes: Vec<PatchChange>,
+    skipped: BTreeSet<FilesystemPath>,
 }
 
 impl<'hold> CheckedPatch<'hold> {
-    /// Resolves the checkout and checks the whole patch, falling back to per-path checks only
-    /// on failure. Fails before changing files if no path can be applied.
+    /// Admit a checkout, then run Git on its owning machine. Fails before any
+    /// publication if there are no safe changes or if a Git call cannot finish.
     pub async fn prepare(
         checkout_lock: &'hold KeyedLock<PathBuf>,
-        git: GitRunner,
-        place: Option<Place>,
-        folder: &Path,
+        git: &GitRunner,
+        place: Option<&Place>,
+        source: &CheckoutSource,
         diff: String,
     ) -> Result<Self, PatchError> {
-        let (root, stream) = if let Some(Place::Wsl(distribution)) = &place {
-            let request = crate::wsl::Request(crate::wsl::Work::PatchIndex(folder.into()));
-            let mut stream = wsl::open(git.spawner(), distribution, &request).await?;
-            (stream.read_reply::<PathBuf>().await?, Some(stream))
-        } else {
-            (
-                read_live_top_level(&git, place.as_ref(), folder)
-                    .await
-                    .map_err(io::Error::other)?,
-                None,
-            )
-        };
+        let root = &source.checkout_root;
         let hold = checkout_lock
-            .acquire(folder_key(&git, place.as_ref(), &root).await?)
+            .acquire(folder_key(git, place, root).await?)
             .await;
-        let (index, scratch) = if let Some(mut stream) = stream {
-            stream.reply(&()).await?;
-            (
-                stream.read_reply().await?,
-                Scratch::Distribution { _stream: stream },
+        let (pending, changes, skipped) = if let Some(Place::Wsl(distribution)) = place {
+            let request = crate::wsl::Request(crate::wsl::Work::PatchIndex(root.clone()));
+            let mut stream = wsl::open(git.spawner(), distribution, &request).await?;
+            timeout(wsl::CALL_DEADLINE, stream.reply(source))
+                .await
+                .map_err(io::Error::other)??;
+            stream.reply_bytes(diff.as_bytes()).await?;
+            let (changes, skipped) = timeout(
+                GIT_COMMAND_TIMEOUT + wsl::CALL_DEADLINE,
+                stream.read_reply(),
             )
+            .await
+            .map_err(io::Error::other)??;
+            (Pending::Distribution(stream), changes, skipped)
         } else {
-            let (folder, index) = copy_index(&git, &root).await?;
-            (index, Scratch::Native { _folder: folder })
+            let (publication, changes, skipped) =
+                prepare_here(git, source, diff.into_bytes()).await?;
+            (Pending::Native(Box::new(publication)), changes, skipped)
         };
-        let mut checked = Self {
+        Ok(Self {
             _hold: hold,
-            git,
-            place,
-            root,
-            index,
-            _scratch: scratch,
-            diff: diff.into_bytes(),
-            paths: BTreeSet::new(),
-            skipped: Vec::new(),
-        };
-        // --check can write loose blobs for the three-way merge, but no checkout files.
-        let check = checked
-            .apply_command(&["--check", "--3way", "--numstat", "-z"], None)
-            .await;
-        match check {
-            Ok(stats) => checked.paths = destinations(&stats)?,
-            Err(GitError::Exited { stderr, .. }) => {
-                let stats = checked.apply_command(&["--numstat", "-z"], None).await?;
-                for path in destinations(&stats)? {
-                    match checked
-                        .apply_command(&["--check", "--3way"], Some(&path))
-                        .await
-                    {
-                        Ok(_) => {
-                            checked.paths.insert(path);
-                        }
-                        Err(GitError::Exited { .. }) => checked.skipped.push(path),
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-                if checked.paths.is_empty() {
-                    return Err(PatchError::Rejected(stderr));
-                }
-            }
-            Err(error) => return Err(error.into()),
-        }
-        if checked.paths.is_empty() {
-            return Err(PatchError::Rejected(
-                "The patch has no changes to apply.".to_owned(),
-            ));
-        }
-        checked.include_rename_sources()?;
-        Ok(checked)
+            pending: Some(pending),
+            changes,
+            skipped,
+        })
     }
 
-    /// Every absolute path the merge can change, including both ends of each rename.
+    /// The files the daemon must checkpoint before allowing publication.
+    pub fn changes(&self) -> &[PatchChange] {
+        &self.changes
+    }
+
+    /// Only files the private merge would change need a checkpoint.
     pub fn paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
-        self.paths
+        self.changes
             .iter()
-            .map(|path| crate::wsl::join(self.place.as_ref(), &self.root, path.as_str()))
+            .map(|change| PathBuf::from(change.path.as_str()))
     }
 
-    /// The top level that contains every path to be saved.
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    /// Applies the checked subset once. A nonzero exit without any unmerged entries in that
-    /// subset is a failed application, even if Git printed some filenames during its checks.
-    pub async fn apply(&mut self) -> Result<PatchResult, PatchError> {
-        let conflicts = match self.apply_command(&["--3way"], None).await {
-            Ok(_) => Vec::new(),
-            Err(GitError::Exited { stderr, .. }) => {
-                let call = GitCall::read(in_folder(&self.root, &["ls-files", "-u", "-z"]))
-                    .with_environment("GIT_INDEX_FILE", self.index.as_os_str());
-                let entries = self.git.run(self.place.as_ref(), call).await?;
-                let mut conflicts = BTreeSet::new();
-                for entry in entries
-                    .stdout
-                    .split(|&byte| byte == 0)
-                    .filter(|entry| !entry.is_empty())
-                {
-                    let entry = read_stage_entry(entry).ok_or(PatchError::Path)?;
-                    if let Ok(name) = std::str::from_utf8(entry.path)
-                        && let Some(path) = self.paths.iter().find(|path| path.as_str() == name)
-                    {
-                        conflicts.insert(path.clone());
-                    }
-                }
-                if conflicts.is_empty() {
-                    return Err(PatchError::Rejected(stderr));
-                }
-                conflicts.into_iter().collect()
-            }
-            Err(error) => return Err(error.into()),
+    /// Receive a checked original in plan order. Only the daemon writes a
+    /// checkpoint copy. Fail on a missing stream, short read or oversized file.
+    pub async fn guest_original(
+        &mut self,
+        index: usize,
+    ) -> io::Result<(PathBuf, Option<(u32, Bytes)>)> {
+        let Some(Pending::Distribution(stream)) = &mut self.pending else {
+            return Err(io::ErrorKind::InvalidInput.into());
         };
-        Ok(PatchResult {
-            skipped: std::mem::take(&mut self.skipped),
-            conflicts,
-        })
-    }
-
-    async fn apply_command(
-        &self,
-        options: &[&str],
-        include: Option<&FilesystemPath>,
-    ) -> Result<Vec<u8>, GitError> {
-        let mut arguments = in_folder(&self.root, &["apply"]);
-        arguments.extend(options.iter().map(std::ffi::OsString::from));
-        if let Some(path) = include {
-            arguments.push(format!("--include={}", literal_pattern(path.as_str())).into());
-        } else if !options.contains(&"--check") {
-            arguments.extend(self.skipped.iter().map(|path| {
-                std::ffi::OsString::from(format!("--exclude={}", literal_pattern(path.as_str())))
-            }));
-        }
-        let call = GitCall::read(arguments)
-            .with_environment("GIT_INDEX_FILE", self.index.as_os_str())
-            .with_input(self.diff.clone());
-        Ok(self.git.run(self.place.as_ref(), call).await?.stdout)
-    }
-
-    // Git's NUL-separated numstat gives a rename's destination alone. Its extended headers
-    // name both ends, C-quoted when needed. Unlike a copy, a rename removes its source.
-    fn include_rename_sources(&mut self) -> Result<(), PatchError> {
-        let mut source = None;
-        for line in self.diff.split(|&byte| byte == b'\n') {
-            if let Some(name) = line
-                .strip_prefix(b"rename from ")
-                .or_else(|| line.strip_prefix(b"rename old "))
-            {
-                source = Some(path_of(&unquote_git_text(name).ok_or(PatchError::Path)?)?);
-            } else if let Some(name) = line
-                .strip_prefix(b"rename to ")
-                .or_else(|| line.strip_prefix(b"rename new "))
-            {
-                let target = path_of(&unquote_git_text(name).ok_or(PatchError::Path)?)?;
-                let from = source.take().ok_or(PatchError::Path)?;
-                if !self.skipped.contains(&target) {
-                    self.paths.insert(from);
-                }
+        let change = self.changes.get(index).ok_or(io::ErrorKind::InvalidInput)?;
+        let parent = timeout(wsl::CALL_DEADLINE, stream.read_reply()).await??;
+        let file = if let Some(before) = &change.before {
+            let bytes = stream.read_bytes_reply().await?;
+            if bytes.len() as u64 > LARGE_FILE_BYTES {
+                return Err(io::ErrorKind::FileTooLarge.into());
             }
-        }
-        if source.is_some() {
-            return Err(PatchError::Path);
-        }
-        Ok(())
+            Some((before.mode, bytes))
+        } else {
+            None
+        };
+        Ok((parent, file))
+    }
+
+    /// Paths excluded before the private merge or ineligible for publication.
+    pub fn skipped(&self) -> Vec<FilesystemPath> {
+        self.skipped.iter().cloned().collect()
+    }
+
+    /// Publish at most once. Any uncertainty about a guest reply propagates to
+    /// the caller without another merge or publication.
+    pub async fn apply(
+        &mut self,
+        work: &OwnerFolderWork,
+    ) -> Result<BTreeSet<FilesystemPath>, PatchError> {
+        let pending = self
+            .pending
+            .take()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let missed = match pending {
+            Pending::Native(publication) => {
+                publication
+                    .publish(self.changes.clone(), work, None)
+                    .await?
+            }
+            Pending::Distribution(mut stream) => {
+                // Do not authorize a delayed publisher unless it already holds
+                // the index lock that recovery will test.
+                timeout(wsl::CALL_DEADLINE, async {
+                    stream.reply(&()).await?;
+                    stream.read_reply::<()>().await
+                })
+                .await
+                .map_err(io::Error::other)??;
+                timeout(wsl::CALL_DEADLINE, async {
+                    stream.reply(&()).await?;
+                    stream.read_reply().await
+                })
+                .await
+                .map_err(io::Error::other)??
+            }
+        };
+        Ok(missed)
     }
 }
 
-fn destinations(stats: &[u8]) -> Result<BTreeSet<FilesystemPath>, PatchError> {
-    stats
-        .split(|&byte| byte == 0)
-        .filter(|entry| !entry.is_empty())
-        .map(|entry| {
-            let path = entry
-                .splitn(3, |&byte| byte == b'\t')
-                .nth(2)
-                .ok_or(PatchError::Path)?;
-            path_of(path)
-        })
-        .collect()
+/// Verify that no publisher holding the original checkout's index lock
+/// can still write. Fail on contention or loss of the checkout binding.
+pub async fn require_drained(
+    git: &GitRunner,
+    place: Option<&Place>,
+    source: &CheckoutSource,
+    work: &OwnerFolderWork,
+) -> io::Result<()> {
+    if let Some(Place::Wsl(distribution)) = place {
+        let request = crate::wsl::Request(crate::wsl::Work::PatchDrain(Box::new(source.clone())));
+        wsl::request(git.spawner(), distribution, &request).await
+    } else {
+        index::drained(git, source, work).await
+    }
 }
 
-fn path_of(bytes: &[u8]) -> Result<FilesystemPath, PatchError> {
-    let name = std::str::from_utf8(bytes).map_err(io::Error::other)?;
-    if !is_checkout_path(Path::new(name)) {
-        return Err(PatchError::Path);
-    }
-    Ok(FilesystemPath::new(name.to_owned())?)
+// The whole sequence, including every per-path check on a partial patch, has one deadline.
+async fn prepare_here(
+    git: &GitRunner,
+    source: &CheckoutSource,
+    diff: Vec<u8>,
+) -> Result<(Publication, Vec<PatchChange>, BTreeSet<FilesystemPath>), PatchError> {
+    timeout(GIT_COMMAND_TIMEOUT, async {
+        source.verify_bound(git, None).await?;
+        let prepared = scratch::merge(git, source, diff).await?;
+        source.verify_bound(git, None).await?;
+        Ok(prepared)
+    })
+    .await
+    .map_err(io::Error::other)?
 }
 
-fn literal_pattern(path: &str) -> String {
-    let mut pattern = String::with_capacity(path.len());
-    for character in path.chars() {
-        if matches!(character, '*' | '?' | '[' | '\\') {
-            pattern.push('\\');
-        }
-        pattern.push(character);
+/// Keep all Git paths, scratch bytes and comparisons on the owning machine. The
+/// guest publishes its own prepared plan only after the checkpoint acknowledgement.
+pub(crate) async fn serve(
+    git: &GitRunner,
+    work: &OwnerFolderWork,
+    root: &Path,
+    mut stream: WslStream,
+) -> io::Result<()> {
+    let source: CheckoutSource = timeout(wsl::CALL_DEADLINE, stream.read_reply()).await??;
+    if source.checkout_root != root {
+        return Err(io::ErrorKind::InvalidInput.into());
     }
-    pattern
+    let diff = stream.read_bytes_reply().await?;
+    let (publication, changes, skipped) = prepare_here(git, &source, diff.to_vec())
+        .await
+        .map_err(io::Error::other)?;
+    timeout(wsl::CALL_DEADLINE, stream.reply(&(&changes, skipped))).await??;
+    publication
+        .send_originals(&changes, work, &mut stream)
+        .await?;
+    timeout(GIT_COMMAND_TIMEOUT, stream.read_reply::<()>()).await??;
+    let missed = publication
+        .publish(changes, work, Some(&mut stream))
+        .await?;
+    timeout(wsl::CALL_DEADLINE, stream.reply(&missed)).await?
 }

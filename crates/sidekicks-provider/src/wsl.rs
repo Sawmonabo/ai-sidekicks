@@ -21,6 +21,7 @@ use crate::account::read_folder::{PrivateSocket, ReadFolderPurpose};
 use crate::driver::{ProviderDescriptor, ProviderDescriptorLookup};
 
 mod command;
+pub mod file_edits;
 mod home;
 mod loopback;
 mod process;
@@ -183,6 +184,8 @@ pub enum Request {
     },
     /// Inspect or sweep a sandbox's Git paths on this distribution's disk.
     GitFolder,
+    /// Resolve one file request and stream the names it can change.
+    FileEdits,
     /// A local command channel or a request to a wrapper it has admitted.
     Commands,
     /// A driver-owned listener, connection or process inbox in this distribution.
@@ -424,6 +427,7 @@ pub async fn serve(
                 .ok_or(io::ErrorKind::Unsupported)?;
             (calibration.serve)(stream).await
         }
+        Request::FileEdits => file_edits::serve(stream).await,
         Request::GitFolder => crate::git_folder::distribution::serve(stream).await,
         Request::Commands => crate::command::channel::guest::serve(spawner, stream).await,
         Request::Inboxes { provider } => {

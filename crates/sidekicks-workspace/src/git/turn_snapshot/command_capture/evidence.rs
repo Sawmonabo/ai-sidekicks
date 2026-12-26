@@ -15,7 +15,7 @@ use sidekicks_platforms::{
 };
 use sidekicks_std::file::checked_file_digest;
 
-use super::{TreeChange, read_diff_tree_side, read_tree_changes, split_at_nul};
+use super::{TreeChange, TreeEntry, read_diff_tree_side, read_tree_changes, split_at_nul};
 use crate::git::is_checkout_path;
 use crate::git::turn_snapshot::capture::{
     LARGE_FILE_BYTES, SizePartition, TURN_SNAPSHOT_SUBJECT, split_nul_terminated_listing_bytes,
@@ -334,43 +334,59 @@ impl SnapshotCheckout<'_> {
             .tree_output(&["ls-tree", "-r", "-z", before_tree.as_str()])
             .await?;
         let mut extra = Vec::new();
-        let mut rest = listing.as_slice();
-        while !rest.is_empty() {
-            let (record, next) = split_at_nul(rest).ok_or(DiffTreeReadError::UnterminatedHeader)?;
-            rest = next;
-            let mut parts = record.splitn(2, |&byte| byte == b'\t');
-            let header = parts.next().ok_or(DiffTreeReadError::MalformedHeader)?;
-            let path = parts.next().ok_or(DiffTreeReadError::MissingPath)?;
-            let path =
-                path_from_program_output(path.to_vec()).map_err(DiffTreeReadError::PathText)?;
+        tree_entries(&listing, before_tree.as_str().len(), |path, entry| {
             let key = name(&path).ok_or(DiffTreeReadError::OutsideCheckout)?;
-            if !changed(&key) {
-                continue;
-            }
             let absolute = format!("{}{key}", before.prefix);
-            if before.excludes(&absolute) || after.excludes(&absolute) {
-                continue;
-            }
-            let mut fields = header.split(|&byte| byte == b' ');
-            let mode = fields.next().ok_or(DiffTreeReadError::MalformedHeader)?;
-            let kind = fields.next().ok_or(DiffTreeReadError::MalformedHeader)?;
-            let object = fields.next().ok_or(DiffTreeReadError::MalformedHeader)?;
-            if fields.next().is_some() || object.len() != before_tree.as_str().len() {
-                return Err(DiffTreeReadError::MalformedHeader.into());
-            }
-            let entry = read_diff_tree_side(mode, object)?.ok_or(DiffTreeReadError::HalfSide)?;
-            if kind == b"blob" && entry.is_regular_file() {
+            if entry.is_regular_file()
+                && changed(&key)
+                && !before.excludes(&absolute)
+                && !after.excludes(&absolute)
+            {
                 extra.push(TreeChange::Modified {
                     path,
                     before: entry.clone(),
                     after: entry,
                 });
             }
-        }
+            Ok(())
+        })?;
         changes.extend(extra);
         changes.sort_unstable_by(|a, b| a.path().as_os_str().cmp(b.path().as_os_str()));
         Ok(changes)
     }
+}
+
+/// Read a complete recursive Git tree listing. A partial record or a name
+/// outside the checkout invalidates even conclusions about absent paths.
+pub(crate) fn tree_entries(
+    mut rest: &[u8],
+    width: usize,
+    mut visit: impl FnMut(PathBuf, TreeEntry) -> Result<(), DiffTreeReadError>,
+) -> Result<(), DiffTreeReadError> {
+    while !rest.is_empty() {
+        let (record, next) = split_at_nul(rest).ok_or(DiffTreeReadError::UnterminatedHeader)?;
+        rest = next;
+        let mut parts = record.splitn(2, |&byte| byte == b'\t');
+        let header = parts.next().ok_or(DiffTreeReadError::MalformedHeader)?;
+        let path = parts.next().ok_or(DiffTreeReadError::MissingPath)?;
+        let path = path_from_program_output(path.to_vec()).map_err(DiffTreeReadError::PathText)?;
+        if !is_checkout_path(&path) {
+            return Err(DiffTreeReadError::OutsideCheckout);
+        }
+        let mut fields = header.split(|&byte| byte == b' ');
+        let mode = fields.next().ok_or(DiffTreeReadError::MalformedHeader)?;
+        let kind = fields.next().ok_or(DiffTreeReadError::MalformedHeader)?;
+        let object = fields.next().ok_or(DiffTreeReadError::MalformedHeader)?;
+        if fields.next().is_some() || object.len() != width {
+            return Err(DiffTreeReadError::MalformedHeader);
+        }
+        let entry = read_diff_tree_side(mode, object)?.ok_or(DiffTreeReadError::HalfSide)?;
+        if (entry.is_gitlink() && kind != b"commit") || (!entry.is_gitlink() && kind != b"blob") {
+            return Err(DiffTreeReadError::MalformedHeader);
+        }
+        visit(path, entry)?;
+    }
+    Ok(())
 }
 
 // Follow the same component spelling as the recorded checkout path.
@@ -444,6 +460,51 @@ impl SizePartition {
     }
 }
 
+/// Visit conversion attributes from Git's NUL-delimited check-attr --all
+/// output without interpreting guest paths on a host.
+pub(crate) fn conversions(
+    answer: &[u8],
+    mut visit: impl FnMut(&[u8], &[u8], &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    attributes(answer, |path, attribute, value| {
+        // An attribute value can itself be a driver named "unset" or
+        // "unspecified". Only the attribute name rules out conversion.
+        if matches!(
+            attribute,
+            b"filter" | b"working-tree-encoding" | b"ident" | b"text" | b"eol" | b"crlf"
+        ) {
+            visit(path, attribute, value)?;
+        }
+        Ok(())
+    })
+}
+
+/// Visit complete path, attribute and value triples from check-attr --all -z.
+/// Fail on a truncated response or a malformed record.
+pub(crate) fn attributes(
+    answer: &[u8],
+    mut visit: impl FnMut(&[u8], &[u8], &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let malformed = || io::Error::other("Git returned an incomplete file attribute");
+    let mut fields = answer.split(|&b| b == 0);
+    loop {
+        let path = fields.next().ok_or_else(malformed)?;
+        if path.is_empty() {
+            if fields.next().is_some() {
+                return Err(malformed());
+            }
+            break;
+        }
+        let attribute = fields.next().ok_or_else(malformed)?;
+        let value = fields.next().ok_or_else(malformed)?;
+        if attribute.is_empty() {
+            return Err(malformed());
+        }
+        visit(path, attribute, value)?;
+    }
+    Ok(())
+}
+
 impl FileEvidence {
     fn read_filtered(&mut self, root: &Path, answer: &[u8]) -> io::Result<()> {
         self.prefix = prefix(root);
@@ -456,33 +517,13 @@ impl FileEvidence {
             .max_by_key(|(_, n)| *n)
             .map(|(mode, _)| mode);
         let mut remaining = FILTER_READ_BYTES;
-        let malformed = || io::Error::other("Git returned an incomplete file attribute");
-        let mut fields = answer.split(|&b| b == 0);
-        loop {
-            let path = fields.next().ok_or_else(malformed)?;
-            if path.is_empty() {
-                if fields.next().is_some() {
-                    return Err(malformed());
-                }
-                break;
-            }
-            let attribute = fields.next().ok_or_else(malformed)?;
-            let _value = fields.next().ok_or_else(malformed)?;
-            // An attribute value can itself be a driver named "unset" or
-            // "unspecified". Only the attribute name rules out conversion.
-            if attribute.is_empty() {
-                return Err(malformed());
-            }
-            if !matches!(
-                attribute,
-                b"filter" | b"working-tree-encoding" | b"ident" | b"text" | b"eol" | b"crlf"
-            ) {
-                continue;
-            }
+        conversions(answer, |path, _, _| {
             let relative = path_from_program_output(path.to_vec())?;
-            let Some(key) = name(&relative) else { continue };
+            let Some(key) = name(&relative) else {
+                return Ok(());
+            };
             let Some(&(size, mode)) = self.observed.get(&key) else {
-                continue;
+                return Ok(());
             };
             if self
                 .saved
@@ -490,12 +531,12 @@ impl FileEvidence {
                 .insert(key.clone(), (size, mode))
                 .is_some()
             {
-                continue;
+                return Ok(());
             }
             if size > LARGE_FILE_BYTES || size > remaining {
                 self.saved.unchecked_filters = true;
                 self.protect(&relative);
-                continue;
+                return Ok(());
             }
             remaining -= size;
             match raw_digest(root, &relative, size, mode) {
@@ -507,7 +548,8 @@ impl FileEvidence {
                     self.protect(&relative);
                 }
             }
-        }
+            Ok(())
+        })?;
         for (key, (size, mode)) in std::mem::take(&mut self.observed) {
             if Some(mode) != self.saved.mode || size > LARGE_FILE_BYTES {
                 self.saved.exceptions.insert(key, (size, mode));

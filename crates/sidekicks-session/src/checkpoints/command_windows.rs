@@ -58,7 +58,7 @@ use crate::checkpoints::store::{
     CommandWindowClosing, CommandWindowId, CommandWindowOpening, close_command_window_statement,
     newest_checkpoint, open_command_window_statement, open_windows,
 };
-use crate::run::checkout::{RunCheckout, read_command_checkout};
+use crate::run::checkout::{RunCheckout, read_command_checkout, uses_checkout};
 
 mod close;
 mod comparison;
@@ -760,8 +760,14 @@ fn read_window_place(
     // The checkpoint still owns the undo images. Missing evidence about a separate
     // caller's checkout disables automatic recovery without losing those images.
     let can_compare = caller.is_some_and(|caller| {
-        comparison::uses_checkout(reader, caller, run_id, &checkout)
-            .inspect_err(|error| tracing::warn!(%session_id, %error, "could not verify the caller's checkout"))
+        uses_checkout(reader, caller, run_id, &checkout)
+            .inspect_err(|error| {
+                tracing::warn!(
+                    %session_id,
+                    error = error as &(dyn std::error::Error + 'static),
+                    "could not verify the caller's checkout"
+                )
+            })
             .unwrap_or(false)
     });
     let main_checkout = operations::main_checkout(reader, session_id, &checkout);

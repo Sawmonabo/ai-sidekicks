@@ -12,8 +12,9 @@ use std::sync::{Arc, Mutex};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::port::edit_checkpoint::{ConfirmedEdit, EditReceipt};
 use crate::port::file_tool_write::{
     FileToolWriteClaim, FileToolWriteOpened, FileToolWriteOutcome, FileToolWritePort,
     FileToolWriteSettled,
@@ -28,7 +29,7 @@ pub struct FileToolSettleQueue {
     admitted: Arc<Mutex<HashSet<(SessionId, String)>>>,
     file_tool_writes: Arc<PortRegistration<Arc<dyn FileToolWritePort>>>,
     claim_bytes_budget: usize,
-    settles: mpsc::Sender<(FileToolWriteSettled, ClaimHold)>,
+    settles: mpsc::Sender<Settlement>,
 }
 
 /// Keeps the queue's claim bytes charged until the intake releases the text, including
@@ -43,13 +44,45 @@ pub struct ClaimHold {
 pub struct PendingFileToolWrite(Arc<AcceptedCall>);
 
 /// One result can consume this opening, including when a provider reuses an id.
-pub struct FileToolCall(Arc<AcceptedCall>);
+pub struct FileToolCall {
+    opening: Arc<AcceptedCall>,
+    confirmation: Option<Confirmation>,
+}
+
+impl FileToolCall {
+    /// Keep the checkpoint's confirmation with its admitted result. Rejected,
+    /// unread and abandoned calls drop the work without running it.
+    pub fn confirm_edit(
+        &mut self,
+        receipt: oneshot::Receiver<EditReceipt>,
+        outcome: ConfirmedEdit,
+        finished: watch::Sender<()>,
+    ) {
+        self.confirmation = Some(Confirmation {
+            receipt,
+            outcome,
+            _finished: finished,
+        });
+    }
+}
+
+struct Confirmation {
+    receipt: oneshot::Receiver<EditReceipt>,
+    outcome: ConfirmedEdit,
+    _finished: watch::Sender<()>,
+}
+
+struct Settlement {
+    settled: FileToolWriteSettled,
+    hold: ClaimHold,
+    confirmation: Option<Confirmation>,
+}
 
 struct AcceptedCall {
     opened: FileToolWriteOpened,
     accepted: AtomicBool,
     hold: Option<CallHold>,
-    settles: mpsc::Sender<(FileToolWriteSettled, ClaimHold)>,
+    settles: mpsc::Sender<Settlement>,
 }
 
 struct CallHold {
@@ -75,10 +108,20 @@ impl FileToolSettleQueue {
     ) -> Self {
         let held_claim_bytes = Arc::new(AtomicUsize::new(0));
         let slots = (claim_bytes_budget / size_of::<FileToolWriteSettled>()).max(1);
-        let (settles, mut receiver) = mpsc::channel::<(FileToolWriteSettled, ClaimHold)>(slots);
+        let (settles, mut receiver) = mpsc::channel::<Settlement>(slots);
         let intake = Arc::clone(&file_tool_writes);
         let drain = tokio::spawn(async move {
-            while let Some((settled, hold)) = receiver.recv().await {
+            while let Some(Settlement {
+                settled,
+                hold,
+                confirmation,
+            }) = receiver.recv().await
+            {
+                if let Some(confirmation) = confirmation
+                    && let Ok(receipt) = confirmation.receipt.await
+                {
+                    receipt(confirmation.outcome).await;
+                }
                 let call_id = settled.call_id.clone();
                 if let Some(port) = intake.port() {
                     let session_id = settled.session_id;
@@ -145,7 +188,13 @@ impl FileToolSettleQueue {
             }),
             settles: self.settles.clone(),
         });
-        Some((PendingFileToolWrite(Arc::clone(&call)), FileToolCall(call)))
+        Some((
+            PendingFileToolWrite(Arc::clone(&call)),
+            FileToolCall {
+                opening: call,
+                confirmation: None,
+            },
+        ))
     }
 
     /// Hands one result to the intake without waiting, returning false on a rejected or
@@ -156,7 +205,7 @@ impl FileToolSettleQueue {
         call: FileToolCall,
         mut outcome: FileToolWriteOutcome,
     ) -> bool {
-        let Ok(mut accepted) = Arc::try_unwrap(call.0) else {
+        let Ok(mut accepted) = Arc::try_unwrap(call.opening) else {
             return false;
         };
         if !*accepted.accepted.get_mut() || accepted.opened.session_id != session_id {
@@ -173,7 +222,13 @@ impl FileToolSettleQueue {
             );
             outcome = FileToolWriteOutcome::Unread;
         }
-        accepted.send(outcome, text)
+        let confirmation = call
+            .confirmation
+            .filter(|confirmation| match confirmation.outcome {
+                ConfirmedEdit::Staged => matches!(outcome, FileToolWriteOutcome::NotWritten),
+                _ => matches!(outcome, FileToolWriteOutcome::Claimed(_)),
+            });
+        accepted.send(outcome, text, confirmation)
     }
 
     /// The bytes of claimed text the settles handed and not yet recorded hold.
@@ -199,7 +254,12 @@ impl FileToolSettleQueue {
 }
 
 impl AcceptedCall {
-    fn send(&mut self, outcome: FileToolWriteOutcome, text: Option<ByteHold>) -> bool {
+    fn send(
+        &mut self,
+        outcome: FileToolWriteOutcome,
+        text: Option<ByteHold>,
+        confirmation: Option<Confirmation>,
+    ) -> bool {
         let Some(call) = self.hold.take() else {
             return false;
         };
@@ -214,7 +274,11 @@ impl AcceptedCall {
             _call: call,
             _text: text,
         };
-        let Err(error) = self.settles.try_send((settled, hold)) else {
+        let Err(error) = self.settles.try_send(Settlement {
+            settled,
+            hold,
+            confirmation,
+        }) else {
             return true;
         };
         report_file_tool_write_failure(
@@ -231,7 +295,7 @@ impl Drop for AcceptedCall {
     fn drop(&mut self) {
         // A driver or its result reader can disappear after the intake opened the path.
         if *self.accepted.get_mut() {
-            self.send(FileToolWriteOutcome::Unread, None);
+            self.send(FileToolWriteOutcome::Unread, None, None);
         }
     }
 }

@@ -3,19 +3,51 @@
 
 use std::sync::{Arc, LazyLock};
 
-use rusqlite::{OptionalExtension as _, Row};
+use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use serde::de::DeserializeOwned;
 use sidekicks_contracts::cloud::{
-    CloudEnvironmentLabel, CloudEnvironmentListResponse, CloudTaskId, CloudTaskSubmission,
+    CloudEnvironmentLabel, CloudEnvironmentListResponse, CloudTaskCheckpointedPayload, CloudTaskId,
+    CloudTaskReported, CloudTaskRevision, CloudTaskState, CloudTaskSubmission,
     CloudTaskSubscribeFrame, CloudWork,
 };
+use sidekicks_contracts::event::envelope::DAEMON_SCOPE_SENTINEL_SESSION_ID;
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::restore::SnapshotId;
+use sidekicks_contracts::wire::integer::count_bound;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::database::stored_column::{closed_word, text_column};
+use sidekicks_store::events::session::read::DamagedFromSequenceReader;
+use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 use sidekicks_workspace::project::records::session_project_sql;
+
+/// The task and frame, two label reads, two polling reads, three recovery reads and Undo.
+pub const CLOUD_STORE_STATEMENT_CAPACITY: usize = 10;
+
+/// The checkpoints whose changes still belong to a session, including after partial Undo.
+pub const ACTIVE_BRING_BACKS: &str =
+    "SELECT session_id, json_extract(work, '$.bringBack.snapshotId') AS snapshot_id, retained_file_count
+     FROM cloud_tasks WHERE bring_back_claim IS NULL AND retained_file_count > 0";
+
+/// Pending versions may have been published but have no durable file result yet.
+pub const PENDING_BRING_BACKS: &str =
+    "SELECT session_id, bring_back_claim AS snapshot_id FROM cloud_tasks
+     WHERE bring_back_claim IS NOT NULL";
+
+/// Sessions that may have kept copies before the first patch checkpoint was committed.
+pub const BRING_BACK_SESSIONS: &str =
+    "SELECT session_id FROM cloud_tasks WHERE environment IS NOT NULL";
+
+/// The event preceding admission of this daemon's writes. Earlier claims may need recovery.
+#[derive(Clone, Copy)]
+pub struct BringBackCutoff(i64);
+
+/// One interrupted claim's event id, used to page without decoding other claims' plans.
+#[derive(Clone)]
+pub struct PendingBringBack(String);
 
 static PROJECT_LABEL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -42,6 +74,9 @@ pub enum CloudReadError {
     /// A stored task could not be read.
     #[error("the session's cloud work could not be read")]
     Database(#[from] rusqlite::Error),
+    /// A checkpoint event disagrees with the claim in the task projection.
+    #[error("the interrupted cloud patch does not match its task")]
+    InconsistentClaim,
 }
 
 /// A task's account and the work to show, absent before the first report.
@@ -50,6 +85,10 @@ pub struct StoredTask {
     pub account: ProviderAccountId,
     /// The latest report.
     pub work: Option<CloudWork>,
+    /// A checkpoint awaits its local file result, even if the provider reports ready.
+    pub has_pending_bring_back: bool,
+    /// The submission or most recent claim, even after Undo.
+    pub revision: CloudTaskRevision,
 }
 
 /// The key of a single cloud list call.
@@ -79,7 +118,10 @@ impl CloudStore {
         self.reads
             .read(ReadLength::Short, move |reader| {
                 Ok(reader
-                    .prepare_cached("SELECT account_id, work FROM cloud_tasks WHERE task_id = ?")?
+                    .prepare_cached(
+                        "SELECT account_id, work, bring_back_claim IS NOT NULL, revision
+                         FROM cloud_tasks WHERE task_id = ?",
+                    )?
                     .query_row([id.as_str()], |row| {
                         Ok(StoredTask {
                             account: text_column(row, 0, closed_word)?,
@@ -88,9 +130,106 @@ impl CloudStore {
                                 1,
                                 |text| serde_json::from_str(&text),
                             )?,
+                            has_pending_bring_back: row.get(2)?,
+                            revision: text_column(row, 3, CloudTaskRevision::new)?,
                         })
                     })
                     .optional()?)
+            })
+            .await
+    }
+
+    /// The startup pass records its attempt before admitting new work. Its daemon-scoped
+    /// row survives session purges and its declared rowid survives vacuum. Fails if absent
+    /// or unreadable, leaving any interrupted claims in place.
+    pub async fn bring_back_cutoff(&self) -> Result<BringBackCutoff, CloudReadError> {
+        self.reads
+            .read(ReadLength::Short, |reader| {
+                Ok(reader
+                    .prepare_cached(
+                        "SELECT rowid FROM session_events WHERE session_id = ? AND type = ?
+                         ORDER BY sequence DESC LIMIT 1",
+                    )?
+                    .query_row(
+                        [
+                            DAEMON_SCOPE_SENTINEL_SESSION_ID.text().as_str(),
+                            SessionEventType::DaemonRecoveryAttempted.as_str(),
+                        ],
+                        |row| row.get(0).map(BringBackCutoff),
+                    )?)
+            })
+            .await
+    }
+
+    /// One page of interrupted applications. Fails on a database read error.
+    pub async fn pending_bring_backs(
+        &self,
+        cutoff: BringBackCutoff,
+        after: Option<PendingBringBack>,
+    ) -> Result<Vec<PendingBringBack>, CloudReadError> {
+        self.reads
+            .read(ReadLength::Short, move |reader| {
+                Ok(reader
+                    .prepare_cached(
+                        "SELECT c.revision FROM cloud_tasks c
+                         JOIN session_events e ON e.id = c.revision AND e.session_id = c.session_id
+                         WHERE c.bring_back_claim IS NOT NULL AND c.revision > ?
+                           AND e.rowid < ? AND e.type = ?
+                         ORDER BY c.revision LIMIT 32",
+                    )?
+                    .query_map(
+                        params![
+                            after.map_or_else(String::new, |id| id.0),
+                            cutoff.0,
+                            SessionEventType::CloudTaskCheckpointed.as_str()
+                        ],
+                        |row| row.get(0).map(PendingBringBack),
+                    )?
+                    .collect::<rusqlite::Result<_>>()?)
+            })
+            .await
+    }
+
+    /// Load a single plan while it still owns its task and checkpoint. A bad event fails
+    /// only this read. Skip damaged sessions and sessions purged since paging.
+    pub async fn pending_bring_back(
+        &self,
+        id: PendingBringBack,
+        read_bound: Arc<DamagedFromSequenceReader>,
+    ) -> Result<Option<CloudTaskCheckpointedPayload>, CloudReadError> {
+        static PLAN: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "SELECT c.session_id, e.payload, c.work, c.bring_back_claim, c.task_id
+                 FROM cloud_tasks c JOIN session_events e ON e.id = c.revision
+                 WHERE c.revision = ? AND c.bring_back_claim IS NOT NULL
+                   AND e.session_id = c.session_id AND {}",
+                outside_skipped_ranges_sql("e")
+            )
+        });
+        self.reads
+            .read(ReadLength::Short, move |reader| {
+                let mut plan = reader.prepare_cached(&PLAN)?;
+                let mut rows = plan.query([id.0])?;
+                let Some(row) = rows.next()? else {
+                    return Ok(None);
+                };
+                let session = text_column(row, 0, |text| SessionId::new(&text))?;
+                if read_bound(&session).is_some() {
+                    return Ok(None);
+                }
+                let claim: CloudTaskCheckpointedPayload = json_column(row, 1)?;
+                if claim.task.session_id != session
+                    || claim.task != json_column::<CloudTaskReported>(row, 2)?
+                    || claim.snapshot_id.as_str() != row.get::<_, String>(3)?
+                    || claim.task.task_id.as_str() != row.get::<_, String>(4)?
+                    || claim.task.state != CloudTaskState::Ready
+                    || claim.task.bring_back.is_some()
+                    || claim.attempt.get() > claim.task.attempts.get()
+                    || claim.planned_paths.is_empty()
+                {
+                    return Err(CloudReadError::InconsistentClaim);
+                }
+                Ok(Some(claim))
             })
             .await
     }
@@ -192,6 +331,32 @@ impl CloudStore {
             })
             .await
     }
+}
+
+/// Only a current local result can authorize Undo, including after a partial restore.
+/// Once the file plan is known it must cover all the versions that result retained.
+/// Fails if the cloud projection cannot be read.
+pub fn can_undo_bring_back(
+    reader: &Connection,
+    session: SessionId,
+    snapshot: &SnapshotId,
+    planned_files: Option<usize>,
+) -> rusqlite::Result<bool> {
+    static CAN_UNDO: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT EXISTS (SELECT 1 FROM ({ACTIVE_BRING_BACKS})
+                 WHERE session_id = ?1 AND snapshot_id = ?2
+                   AND (?3 IS NULL OR retained_file_count = ?3))"
+        )
+    });
+    reader.prepare_cached(&CAN_UNDO)?.query_row(
+        params![
+            session.text().as_str(),
+            snapshot.as_str(),
+            planned_files.map(count_bound)
+        ],
+        |row| row.get(0),
+    )
 }
 
 fn json_column<T: DeserializeOwned>(row: &Row<'_>, index: usize) -> rusqlite::Result<T> {

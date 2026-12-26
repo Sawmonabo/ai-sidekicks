@@ -1,12 +1,18 @@
 //! The checkpoint part of a project move. Earlier unavailable captures keep their first cause
 //! and old folder, even across further moves.
 
+use std::path::Path;
 use std::sync::LazyLock;
 
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_contracts::place::Place;
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+};
+use sidekicks_workspace::git::worktree::moved_tree::TreeMoveWrite;
 use sidekicks_workspace::repo::mount::reattach::moved_captures::{
     CheckpointRelocation, CommonFolderColumn, ProjectMove, RUN_CONTEXT_COMMON_FOLDER,
 };
+use sidekicks_workspace::wsl::join;
 
 use crate::checkpoints::schema::UncapturedTurnCause;
 
@@ -27,9 +33,14 @@ static LEAVE_TURNS_SQL: LazyLock<String> = LazyLock::new(|| {
         "INSERT INTO checkpoint_uncaptured_turns
           (run_id, turn_number, checkpoint_id, cause, left_in, ended_at)
          SELECT point.run_id, point.turn_number, point.checkpoint_id, @cause, @root, @now
-           FROM run_execution_contexts AS context
-           JOIN session_checkpoints AS point ON point.run_id = context.run_id
-          WHERE {} AND context.git_common_dir IS NOT NULL
+           FROM session_checkpoints AS point
+           LEFT JOIN run_execution_contexts AS context ON point.run_id = context.run_id
+          WHERE (({} AND context.git_common_dir IS NOT NULL) OR
+                 (point.run_id = point.checkpoint_id AND EXISTS (
+                    SELECT 1 FROM checkpoint_versions AS version
+                     WHERE version.checkpoint_id = point.checkpoint_id
+                       AND json_extract(version.after_image, '$.checkout.lineage_id')
+                            = @lineage_id)))
             AND point.checkpoint_id = (
               SELECT checkpoint_id FROM session_checkpoints
                WHERE run_id = point.run_id AND turn_number = point.turn_number
@@ -40,7 +51,8 @@ static LEAVE_TURNS_SQL: LazyLock<String> = LazyLock::new(|| {
 });
 
 // Both paths are absolute and canonical. The prefixes include the directory separator so
-// neighboring folders with a longer name remain untouched. The restore rechecks every parent.
+// neighboring folders with a longer name remain untouched. Keep the original identity
+// unchanged. A cloud patch has no run context, and a run can later change folders.
 static MOVE_VERSIONS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE checkpoint_versions
@@ -51,40 +63,75 @@ static MOVE_VERSIONS_SQL: LazyLock<String> = LazyLock::new(|| {
                   THEN @new || substr(parent_real_path, length(@old) + 1)
                   ELSE parent_real_path END
           WHERE substr(path, 1, length(@old)) = @old
-            AND checkpoint_id IN (
-              SELECT point.checkpoint_id
-                FROM run_execution_contexts AS context
-                JOIN session_checkpoints AS point ON point.run_id = context.run_id
-               WHERE {} AND NOT EXISTS (
-                 SELECT 1 FROM checkpoint_uncaptured_turns AS missing
-                  WHERE missing.run_id = point.run_id AND missing.turn_number = point.turn_number
-                    AND missing.left_in IS NOT NULL))",
+            AND (json_extract(after_image, '$.checkout.lineage_id') = @lineage_id
+              OR json_extract(after_image, '$.checkout.source.repository.Project.worktree_id')
+                    = @tree
+              OR (after_image IS NULL AND checkpoint_id IN (
+                  SELECT point.checkpoint_id
+                    FROM run_execution_contexts AS context
+                    JOIN session_checkpoints AS point ON point.run_id = context.run_id
+                   WHERE {} OR coalesce(context.worktree_id, context.bound_worktree_id) = @tree)))
+            AND NOT EXISTS (
+              SELECT 1 FROM session_checkpoints AS point
+                JOIN checkpoint_uncaptured_turns AS missing
+                  ON missing.run_id = point.run_id AND missing.turn_number = point.turn_number
+               WHERE point.checkpoint_id = checkpoint_versions.checkpoint_id
+                 AND missing.left_in IS NOT NULL)",
         RUN_CONTEXT_COMMON_FOLDER.in_lineage
     )
 });
 
-fn move_checkpoints(movement: &ProjectMove<'_>) -> Vec<WriteStatement> {
-    let mut bindings = vec![
-        text_binding("@lineage_id", movement.lineage_id.text().as_str()),
-        text_binding("@root", &movement.from.to_string_lossy()),
-    ];
-    let sql = if let Some(to) = movement.to {
-        bindings.extend([
+fn move_versions(
+    place: Option<&Place>,
+    from: &Path,
+    to: &Path,
+    lineage: Option<&str>,
+    tree: Option<&str>,
+) -> WriteStatement {
+    WriteStatement {
+        sql: MOVE_VERSIONS_SQL.as_str().into(),
+        bindings: StatementBindings::Named(vec![
+            nullable_text_binding("@lineage_id", lineage),
+            nullable_text_binding("@tree", tree),
+            text_binding("@root", &from.to_string_lossy()),
             text_binding("@destination", &to.to_string_lossy()),
-            text_binding("@old", &movement.from.join("").to_string_lossy()),
-            text_binding("@new", &to.join("").to_string_lossy()),
-        ]);
-        MOVE_VERSIONS_SQL.as_str()
-    } else {
-        bindings.extend([
-            text_binding("@cause", UncapturedTurnCause::LeftBehind.into()),
-            text_binding("@now", movement.at.as_str()),
-        ]);
-        LEAVE_TURNS_SQL.as_str()
-    };
-    vec![WriteStatement {
-        sql: sql.into(),
-        bindings: StatementBindings::Named(bindings),
+            text_binding("@old", &join(place, from, "").to_string_lossy()),
+            text_binding("@new", &join(place, to, "").to_string_lossy()),
+        ]),
         expected_row_count: None,
+    }
+}
+
+/// Follow a verified linked tree in the same transaction as its workspace and registration.
+pub(crate) fn move_tree_versions(movement: &TreeMoveWrite<'_>) -> WriteStatement {
+    move_versions(
+        movement.place,
+        movement.old_root,
+        movement.new_root,
+        None,
+        Some(movement.tree.text().as_str()),
+    )
+}
+
+fn move_checkpoints(movement: &ProjectMove<'_>) -> Vec<WriteStatement> {
+    let lineage = movement.lineage_id.text();
+    vec![match movement.to {
+        Some(to) => move_versions(
+            movement.place,
+            movement.from,
+            to,
+            Some(lineage.as_str()),
+            None,
+        ),
+        None => WriteStatement {
+            sql: LEAVE_TURNS_SQL.as_str().into(),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@lineage_id", lineage.as_str()),
+                text_binding("@root", &movement.from.to_string_lossy()),
+                text_binding("@cause", UncapturedTurnCause::LeftBehind.into()),
+                text_binding("@now", movement.at.as_str()),
+            ]),
+            expected_row_count: None,
+        },
     }]
 }

@@ -141,6 +141,24 @@ impl Pair {
     }
 }
 
+impl TreeRegistration {
+    /// Recheck the admission before publishing a file. Blocks and fails if the
+    /// checkout, its Git record or either reciprocal link no longer agrees.
+    pub(crate) fn require_pair(&self, tree: &Path, common: &Path) -> io::Result<()> {
+        let record = self.record_path(common)?;
+        let pair = Pair::read(tree, &record)?;
+        let pointer = tree.join(GIT_ENTRY_NAME);
+        let named = parse_git_file(&pointer, &pair.named)?.ok_or_else(changed)?;
+        let back = parse_gitdir(&record, &pair.back)?.ok_or_else(changed)?;
+        if !components_equal(&real_path(&named)?, &record)
+            || !components_equal(&real_path(&back)?, &pointer)
+        {
+            return Err(changed());
+        }
+        pair.require(self, tree, &record, None)
+    }
+}
+
 fn require_lock(record: &Path, reason: &str) -> io::Result<()> {
     let (_, locked) = read_link(record, RECORD_LOCK_FILE_NAME)?;
     if locked.strip_suffix(b"\n").unwrap_or(&locked) != reason.as_bytes() {

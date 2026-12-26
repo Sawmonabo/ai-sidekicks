@@ -5,7 +5,7 @@
 //! folders are listed with no lock; only the names' second read and the removal of what is still
 //! unnamed run under the session's copies lock held exclusive, so no keeper is between keeping a
 //! file and naming it and no edit waits out a listing. The first walk of a daemon run walks every
-//! session with a checkpoint; each later one walks only the sessions active since the walk before
+//! session with a checkpoint or a cloud task. Later walks take sessions active since the walk before
 //! it, those it marked to walk again for a file too young to go or a step that failed, and those
 //! a keeper's row write failed for.
 
@@ -28,6 +28,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_platforms::entry_changed_at;
+use sidekicks_provider::cloud::store::BRING_BACK_SESSIONS;
 use sidekicks_std::missing_entry::{MissingEntry as _, is_gone};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::budget::run_blocking;
@@ -60,15 +61,18 @@ const ACTIVITY_GRACE: SignedDuration = SignedDuration::from_mins(5);
 // The walk's start on the database clock, which every session's last activity is written by.
 static WALK_START_SQL: LazyLock<String> = LazyLock::new(|| format!("SELECT {DATABASE_NOW_SQL}"));
 
-// Every session with a checkpoint, with a session row or not, for a daemon run's first walk; a
-// session marked for its purge is left to the purge, which removes its folders whole.
+// A cloud patch can crash while keeping copies before the session's first
+// checkpoint. Its task remains durable. Leave purges to remove their own folders.
 static WALKABLE_SESSIONS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT DISTINCT checkpoints.session_id
-  FROM session_checkpoints AS checkpoints
-  LEFT JOIN sessions ON sessions.id = checkpoints.session_id
- WHERE sessions.state IS NULL OR sessions.state <> '{}'",
-        <&'static str>::from(SessionState::PurgeRequested)
+        "SELECT checkpoints.session_id
+           FROM session_checkpoints AS checkpoints
+           LEFT JOIN sessions ON sessions.id = checkpoints.session_id
+          WHERE sessions.state IS NULL OR sessions.state <> '{purging}'
+          UNION
+         SELECT id FROM sessions
+          WHERE state <> '{purging}' AND id IN ({BRING_BACK_SESSIONS})",
+        purging = <&'static str>::from(SessionState::PurgeRequested)
     )
 });
 
@@ -86,13 +90,16 @@ static ACTIVE_WALKABLE_SESSIONS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// Whether the session `?1` holds a checkpoint and is not marked for its purge, for a session marked
-// to walk again whatever its activity.
+// Explicit retries include failed keeps with no checkpoint or recent activity.
+// Probe the one session in each index, excluding purges as on the first walk.
 static IS_WALKABLE_SESSION_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT 1
- WHERE EXISTS (SELECT 1 FROM session_checkpoints WHERE session_id = ?1)
-   AND NOT EXISTS (SELECT 1 FROM sessions WHERE id = ?1 AND state = '{}')",
+          WHERE (EXISTS (SELECT 1 FROM session_checkpoints WHERE session_id = ?1)
+                 OR EXISTS (SELECT 1 FROM sessions
+                             JOIN ({BRING_BACK_SESSIONS}) AS tasks ON tasks.session_id = sessions.id
+                            WHERE sessions.id = ?1))
+            AND NOT EXISTS (SELECT 1 FROM sessions WHERE id = ?1 AND state = '{}')",
         <&'static str>::from(SessionState::PurgeRequested)
     )
 });
@@ -364,7 +371,7 @@ impl CheckpointSweep {
     }
 }
 
-// The walk's start and the sessions due a walk: every session with a checkpoint when
+// The walk's start and the sessions due a walk: each session with a checkpoint or cloud task when
 // `active_since` is `None`, else those active since it and those of `walk_again`, none marked for
 // its purge.
 fn read_due_sessions(

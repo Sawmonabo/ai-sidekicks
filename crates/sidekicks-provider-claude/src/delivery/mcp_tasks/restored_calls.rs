@@ -3,9 +3,8 @@
 
 use std::collections::HashSet;
 
-/// The tasks of the calls a resume held again from the log, awaiting their restored start: the
-/// resumed process's first background list ends those it leaves out, and its first finished reply
-/// ends every one left.
+/// Tasks rebuilt from the log await evidence from the resumed process. Its first list
+/// ends missing tasks and its first finished reply ends any still unconfirmed.
 #[derive(Default)]
 pub(crate) struct ClaudeRestoredCalls {
     awaiting: HashSet<String>,
@@ -18,8 +17,8 @@ impl ClaudeRestoredCalls {
         self.awaiting.insert(task_id);
     }
 
-    /// Stops awaiting the task `task_id`'s restore: its restored start arrived and its call is held
-    /// as any other, or an undo's cut took the call.
+    /// A matching start, list, update or progress confirms the task. An undo also takes
+    /// ownership of any settlement for a task it cuts.
     pub(crate) fn confirm(&mut self, task_id: &str) {
         self.awaiting.remove(task_id);
     }
@@ -31,15 +30,11 @@ impl ClaudeRestoredCalls {
 
     /// Takes the tasks the resumed process's first background list leaves out of `listed`; nothing
     /// at any later list.
-    pub(crate) fn take_unlisted<'a>(
-        &mut self,
-        listed: impl Iterator<Item = &'a str>,
-    ) -> Vec<String> {
+    pub(super) fn take_unlisted(&mut self, listed: &HashSet<&str>) -> Vec<String> {
         if self.is_first_list_taken {
             return Vec::new();
         }
         self.is_first_list_taken = true;
-        let listed: HashSet<&str> = listed.collect();
         let unlisted: Vec<String> = self
             .awaiting
             .iter()

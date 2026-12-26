@@ -25,7 +25,7 @@ pub const GITLINK_MODE: &str = "160000";
 pub const GIT_ENTRY_NAME: &str = ".git";
 
 /// Whether a file name stays relative to its checkout and outside Git's own metadata.
-pub(crate) fn is_checkout_path(path: &std::path::Path) -> bool {
+pub fn is_checkout_path(path: &std::path::Path) -> bool {
     use std::ffi::OsStr;
     use std::path::Component;
 

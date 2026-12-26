@@ -246,9 +246,19 @@ impl<W: Watcher + Send + 'static> SessionStartCapture for ExecutionRootService<W
                 lineage_id: mount.lineage_id,
                 captured_at: jiff::Timestamp::now(),
             };
-            self.snapshots
+            let bound = self
+                .snapshots
                 .capture_session_start(mount.place.as_ref(), &checkout)
-                .await
+                .await?;
+            if !bound {
+                if converting {
+                    return Err(std::io::Error::other(
+                        "The saved starting files could not be verified for this folder.",
+                    ));
+                }
+                tracing::warn!("the original session start does not cover this checkout");
+            }
+            Ok(())
         })
     }
 }

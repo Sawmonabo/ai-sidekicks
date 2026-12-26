@@ -2,11 +2,13 @@
 //! mount lineage of the repository it was mounted from, read from its execution context. A chat's
 //! own folder writes no context, so a chat's run reads none here.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::RepoMountId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_store::database::stored_column::{place_column, text_column};
@@ -14,6 +16,8 @@ use sidekicks_workspace::git::turn_snapshot::capture::CheckoutCaptureInput;
 use sidekicks_workspace::git::turn_snapshot::retention::RunContextKey;
 use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 use sidekicks_workspace::working_folder::{WorkingFolderReadError, read_working_folder};
+
+use super::read::read_helper_lead;
 
 /// The statements [`read_run_checkout`] prepares on a pooled connection: the run's checkout, place,
 /// mount and lineage.
@@ -99,4 +103,52 @@ pub fn read_command_checkout(
             _ => None,
         },
     )
+}
+
+/// A native helper can share the process of its parent, including a separate agent.
+/// An independent run must supply its own checkout even in the same session.
+pub(crate) fn uses_checkout(
+    reader: &Connection,
+    caller: RunId,
+    owner: RunId,
+    selected: &RunCheckout,
+) -> rusqlite::Result<bool> {
+    Ok(
+        checkout_owner(reader, caller, Some(owner))?.is_some_and(|(run, own)| {
+            run == owner || own.is_some_and(|own| own.accepts(selected, false))
+        }),
+    )
+}
+
+/// Find the run that supplied the execution context, stopping at a known owner
+/// or a run dispatched independently. Only native helpers inherit a checkout.
+pub(crate) fn checkout_owner(
+    reader: &Connection,
+    mut run: RunId,
+    owner: Option<RunId>,
+) -> rusqlite::Result<Option<(RunId, Option<RunCheckout>)>> {
+    let mut seen = HashSet::new();
+    while Some(run) != owner {
+        if !seen.insert(run) {
+            return Ok(None);
+        }
+        if let Some(own) = read_run_checkout(reader, run.into())? {
+            return Ok(Some((run, Some(own))));
+        }
+        let Some(parent) = read_helper_lead(reader, &run)? else {
+            break;
+        };
+        run = parent;
+    }
+    Ok(Some((run, None)))
+}
+
+impl RunCheckout {
+    /// Compares an admission against the original captured checkout and its place.
+    pub(crate) fn accepts(&self, original: &RunCheckout, opening: bool) -> bool {
+        self.place == original.place
+            && self.repo_mount_id == original.repo_mount_id
+            && self.lineage_id == original.lineage_id
+            && self.source.accepts(&original.source, opening)
+    }
 }

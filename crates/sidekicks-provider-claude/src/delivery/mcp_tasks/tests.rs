@@ -26,15 +26,17 @@ fn a_level_that_omits_a_held_call_settles_it_stopped_and_its_later_ending_append
     let mut tasks = ClaudeToolServerTasks::default();
     let run = bound_run();
     let mut open_tool_calls = openings(&run, &["call-1", "call-2"]);
-    tasks.observe_start(&start("task-1", "call-1", None), &mut open_tool_calls);
-    tasks.observe_start(&start("task-2", "call-2", None), &mut open_tool_calls);
+    tasks.observe_start(&start("task-1", "call-1", None), &mut open_tool_calls, None);
+    tasks.observe_start(&start("task-2", "call-2", None), &mut open_tool_calls, None);
 
     assert!(open_tool_calls.is_empty());
-    assert!(tasks.holds_call("call-1") && tasks.holds_call("call-2"));
+    assert!(
+        tasks.for_agent(None).holds_call("call-1") && tasks.for_agent(None).holds_call("call-2")
+    );
     assert_eq!(tasks.held_count(), 2);
 
     let level = frame(&json!({"tasks": [{"task_id": "task-2", "task_type": "mcp_task"}]}));
-    let ends = tasks.settle_unlisted(&level, &ClaudeRestoredCalls::default());
+    let ends = tasks.settle_unlisted(&level, &mut ClaudeRestoredCalls::default());
     assert_eq!(ends.len(), 1);
     let end = ends.first().expect("one held call is settled");
     assert_eq!(end.tool_use_id, "call-1");
@@ -43,12 +45,15 @@ fn a_level_that_omits_a_held_call_settles_it_stopped_and_its_later_ending_append
     assert_eq!(end.opened.run(), &run);
     assert!(
         tasks
-            .settle_unlisted(&level, &ClaudeRestoredCalls::default())
+            .settle_unlisted(&level, &mut ClaudeRestoredCalls::default())
             .is_empty()
     );
 
     let end = tasks
-        .release(&notification("task-1", "completed", "Exported", None))
+        .release(
+            &notification("task-1", "completed", "Exported", None),
+            |_| {},
+        )
         .expect("the settled call ends again");
     assert_eq!(end.tool_use_id, "call-1");
     assert_eq!(end.outcome, ClaudeToolCallOutcome::Completed);
@@ -66,35 +71,36 @@ fn a_frame_of_an_earlier_task_run_is_ignored() {
     tasks.observe_start(
         &start("task-1", "call-1", Some("0002")),
         &mut open_tool_calls,
+        None,
     );
     tasks.observe_start(
         &start("task-2", "call-2", Some("0002")),
         &mut open_tool_calls,
+        None,
     );
 
     assert!(
         tasks
-            .release(&notification(
-                "task-1",
-                "completed",
-                "Exported",
-                Some("0001")
-            ))
+            .release(
+                &notification("task-1", "completed", "Exported", Some("0001")),
+                |_| {}
+            )
             .is_none()
     );
-    assert!(tasks.holds_call("call-1"));
+    assert!(tasks.for_agent(None).holds_call("call-1"));
     let end = tasks
-        .release(&notification(
-            "task-1",
-            "completed",
-            "Exported",
-            Some("0002"),
-        ))
+        .release(
+            &notification("task-1", "completed", "Exported", Some("0002")),
+            |_| {},
+        )
         .expect("the newest run's frame ends the call");
     assert_eq!(end.tool_use_id, "call-1");
 
     let end = tasks
-        .release(&notification("task-2", "completed", "Exported", None))
+        .release(
+            &notification("task-2", "completed", "Exported", None),
+            |_| {},
+        )
         .expect("a frame naming no run is never late");
     assert_eq!(end.tool_use_id, "call-2");
 }

@@ -31,7 +31,7 @@ use sidekicks_platforms::{PathRules, entry_identity, real_path};
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::missing_entry::is_missing_entry;
 use sidekicks_std::random_hex::random_hex;
-use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
+use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use unicode_normalization::UnicodeNormalization as _;
 
 use super::editor::{
@@ -41,11 +41,8 @@ use super::{DiffError, FilePatch};
 use crate::git::is_checkout_path;
 use crate::git::process::GitRunner;
 use crate::git::turn_snapshot::capture_folder::CaptureFolder;
-use crate::git::turn_snapshot::source::CheckoutIdentity;
+use crate::git::turn_snapshot::source::CheckoutSource;
 use crate::managed::ManagedFile;
-use crate::service::WorkspaceServiceError;
-use crate::service::checkout::{read_checkout_owners, verify_checkout_path};
-use crate::trust_envelope::same_location;
 use crate::working_folder::{SessionWorkingFolder, WorkingFolderRepository};
 use crate::wsl::{Request, Work, distribution_place, require_absolute};
 
@@ -156,42 +153,14 @@ pub async fn project_registration(
     reads: &DatabaseReadPool,
     folder: &SessionWorkingFolder,
 ) -> io::Result<Option<Sha256Hex>> {
-    let (Some(repo), Some(execution)) = (&folder.repository, &folder.working_folder) else {
+    let Some(source) = CheckoutSource::project(git, reads, folder).await? else {
         return Ok(None);
     };
-    if !repo.is_project() || (repo.vcs_type == VcsType::Git) != repo.common.is_some() {
-        return Ok(None);
-    }
-    let place = folder.place.as_ref();
-    let root = repo.checkout();
-    let common = repo.common.as_deref();
-    match verify_checkout_path(git, place, execution, root, common).await {
-        Ok(()) => {}
-        Err(WorkspaceServiceError::Refused(_)) => return Ok(None),
-        Err(error) => return Err(io::Error::other(error)),
-    }
-    let mut identity = CheckoutIdentity::sample(git, place, execution, root, common).await?;
-    if let Some(tree) = repo.checkout_tree {
-        let mount = repo.repo_mount_id;
-        let owners = reads
-            .read(ReadLength::Short, move |reader| {
-                read_checkout_owners(reader, mount, Some(tree)).map_err(WorkspaceServiceError::from)
-            })
-            .await
-            .map_err(io::Error::other)?;
-        let [owner] = owners.as_slice() else {
-            return Ok(None);
-        };
-        if !same_location(place, &owner.checkout, root)
-            || identity.bind(&owner.registration).is_err()
-        {
-            return Ok(None);
-        }
-    }
+    let repo = folder.repository.as_ref().expect("a project has a mount");
     digest_canonical_json(&serde_json::json!([
         repo.checkout_tree,
-        common,
-        identity.text()
+        source.common(),
+        source.identity().expect("a project was admitted").text()
     ]))
     .map(Some)
     .map_err(io::Error::other)

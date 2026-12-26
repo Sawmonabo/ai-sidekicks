@@ -47,7 +47,7 @@ use self::history::History;
 use self::source::Source;
 use super::{ChatBeingCreated, CreateTarget, SessionCreation, created_prelude};
 use crate::changes::renamed_event;
-use crate::checkpoints::put_back::CheckpointFiles;
+use crate::checkpoints::put_back::{CheckpointFiles, HeldFilePlan};
 use crate::checkpoints::restore_cuts::FilesPutBack;
 use crate::run::agent::SessionLead as StoredLead;
 
@@ -215,9 +215,19 @@ impl SessionForks {
             .project
             .is_none()
             .then(|| ChatBeingCreated::enter(&self.creation.chats_being_created, session_id));
-        let destination = self.prepare_folder(&source, session_id).await?;
+        // Select the file set before checkout hooks or setup can change the
+        // conversion rules. A read failure still belongs to the file outcome.
+        let files = match (&source.project, &source.next) {
+            (Some(_), Some(point)) => Some(self.files.hold_plan(point).await),
+            _ => None,
+        };
+        let paths = files
+            .as_ref()
+            .map(HeldFilePlan::fork_paths)
+            .unwrap_or_default();
+        let destination = self.prepare_folder(&source, session_id, paths).await?;
         let result = match self
-            .make_copy(&source, &destination, history, resume, &request)
+            .make_copy(&source, &destination, history, resume, &request, files)
             .await
         {
             Ok(result) => result,
@@ -267,6 +277,7 @@ impl SessionForks {
         &self,
         source: &Source,
         session_id: SessionId,
+        paths: Vec<String>,
     ) -> Result<Destination, ForkError> {
         let Some(project) = &source.project else {
             let chat = self
@@ -290,6 +301,7 @@ impl SessionForks {
                     .fork_name(&project.mount_id, &source.session.id, &project.prompt)
                     .await?,
                 GitRefName::new(head.as_str().to_owned())?,
+                paths,
             )
             .await?;
         Ok(Destination {
@@ -306,6 +318,7 @@ impl SessionForks {
         history: History,
         resume: ResumeSessionParams,
         request: &SessionForkRequest,
+        files: Option<HeldFilePlan>,
     ) -> Result<SessionForkResponse, ForkError> {
         let session_id = destination.session_id;
         let driver = self
@@ -342,10 +355,11 @@ impl SessionForks {
                 None => SessionForkResponse::Chat { session_id },
                 Some(tree) => {
                     tree.require_current(&self.git).await?;
-                    let (files, failure) = if let Some(point) = &source.next {
+                    let (files, failure) = if let (Some(point), Some(files)) = (&source.next, files)
+                    {
                         match self
                             .files
-                            .put_back(point, Some(destination.folder.clone()), &[], &[])
+                            .put_back(point, Some((tree, files)), &[], &[])
                             .await
                         {
                             FilesPutBack::Restored(files) => (Some(files), None),

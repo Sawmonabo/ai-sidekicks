@@ -162,8 +162,8 @@ pub(crate) struct MethodInputs {
     pub(crate) forks: Arc<sidekicks_session::create::fork::SessionForks>,
     /// Serves the preview and its session's approved browser tools.
     pub(crate) browser: Arc<crate::agent_tools::browser::SessionBrowser>,
-    /// The tasks still awaiting a report after recovery.
-    pub(crate) cloud: Arc<crate::ipc::handlers::cloud::poll::CloudPoller>,
+    /// Reconciles interrupted applications and resumes pending task lists after recovery.
+    pub(crate) cloud: Arc<crate::ipc::handlers::cloud::CloudMethods>,
     /// Restores immediate switches once recovery has settled the runs.
     pub(crate) switches: Arc<crate::orchestration::provider_switch::ProviderSwitches>,
     /// Follows raised limits whose release was interrupted by shutdown.

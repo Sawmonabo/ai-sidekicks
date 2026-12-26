@@ -532,10 +532,10 @@ pub(crate) fn in_git_folder(
         .collect()
 }
 
-// `objects` as one entry of git's alternate list, in the C-style quotes git reads there, so a path
-// holding the list's separator or a quote stays one entry. Fails for a path this system cannot
-// give as bytes.
-fn quote_alternate(objects: &Path) -> io::Result<PathBuf> {
+/// `objects` as one entry of git's alternate list, in the C-style quotes git reads there, so a path
+/// holding the list's separator or a quote stays one entry. Fails for a path this system cannot
+/// give as bytes.
+pub(crate) fn quote_alternate(objects: &Path) -> io::Result<PathBuf> {
     let bytes = os_text_bytes(objects.as_os_str())?;
     let mut quoted = Vec::with_capacity(bytes.len() + 2);
     quoted.push(b'"');

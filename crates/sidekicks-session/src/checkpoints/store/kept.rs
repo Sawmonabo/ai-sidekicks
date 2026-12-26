@@ -23,6 +23,7 @@ use sidekicks_contracts::transcript::turn_attribution::{
 };
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_provider::cloud::store::can_undo_bring_back;
 use sidekicks_store::database::sql_list::sql_list_of;
 use sidekicks_store::database::stored_column::{
     optional_text_column, safe_int_column, text_column,
@@ -409,6 +410,11 @@ pub fn read_checkpoint(
                     )
                     .optional()?
             }
+        }
+        SessionRestoreTarget::BringBack { snapshot_id }
+            if !can_undo_bring_back(connection, session_id, snapshot_id, None)? =>
+        {
+            return Ok(None);
         }
         SessionRestoreTarget::Snapshot { snapshot_id }
         | SessionRestoreTarget::BringBack { snapshot_id } => {

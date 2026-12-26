@@ -504,19 +504,26 @@ mod tests {
 
     use sidekicks_contracts::provider::tool_call::ToolCallId;
     use sidekicks_provider::driver::test_registry::fixed_session_id;
-    use sidekicks_provider::port::edit_checkpoint::EditCheckpointRequest;
+    use sidekicks_provider::port::edit_checkpoint::{EditCaller, EditCheckpointRequest};
 
     use super::{ClaudeHookAnswer, ClaudeReleasedCallback, ClaudeResumedHelper, ClaudeRunPauses};
+    use crate::delivery::file_tool_writes::ClaudeFileTool;
     use crate::hooks::callbacks::ClaudeToolCapture;
+    use crate::hooks::edit_checkpoint::ClaudeEdit;
     use crate::session::transport::inbound::ClaudeInboundRequestId;
 
     // An edit to `path` by the call `tool_call_id` in the fixed session.
-    fn edit_of(path: &str, tool_call_id: &str) -> EditCheckpointRequest {
-        EditCheckpointRequest {
-            session_id: fixed_session_id(),
-            path: PathBuf::from(path),
-            tool_call_id: Some(ToolCallId::new(tool_call_id.to_owned()).expect("a call id")),
-        }
+    fn edit_of(path: &str, tool_call_id: &str) -> ClaudeEdit {
+        ClaudeEdit::Named(
+            ClaudeFileTool::Write,
+            EditCheckpointRequest {
+                caller: EditCaller::Session,
+                distribution: None,
+                session_id: fixed_session_id(),
+                path: PathBuf::from(path),
+                tool_call_id: Some(ToolCallId::new(tool_call_id.to_owned()).expect("a call id")),
+            },
+        )
     }
 
     // A callback Claude Code withdrew from a held helper is lost, not released: the continue

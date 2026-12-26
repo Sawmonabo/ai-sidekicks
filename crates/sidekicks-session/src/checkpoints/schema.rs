@@ -10,7 +10,6 @@
 
 use serde::Deserialize;
 use sidekicks_contracts::release_manifest::Sha256Hex;
-use sidekicks_contracts::session::restore::SessionRestoreSkipReason;
 use sidekicks_store::database::schema::{SchemaPart, SchemaParts};
 use sidekicks_store::database::sql_list::sql_list_of_every;
 use sidekicks_store::database::statement::DATABASE_NOW_SQL;
@@ -55,21 +54,6 @@ pub enum NotKeptReason {
     NotARegularFile,
     /// The file's read or clone failed for another reason.
     Failed,
-}
-
-impl NotKeptReason {
-    /// The skip an undo names for a path that kept no copy for this reason: a large file no clone
-    /// held, or a path that was no regular file. `None` for a failed read or clone, which the undo
-    /// names under its failed files instead.
-    pub fn skip_reason(self) -> Option<SessionRestoreSkipReason> {
-        match self {
-            Self::TooLarge => Some(SessionRestoreSkipReason::TooLarge),
-            Self::NoPlaceOnVolume => Some(SessionRestoreSkipReason::NoPlaceOnVolume),
-            Self::SymbolicLink => Some(SessionRestoreSkipReason::SymbolicLink),
-            Self::NotARegularFile => Some(SessionRestoreSkipReason::NotARegularFile),
-            Self::Failed => None,
-        }
-    }
 }
 
 /// Why a turn end's checkout was not captured, as the `checkpoint_uncaptured_turns.cause` column
@@ -324,7 +308,7 @@ CREATE TABLE checkpoint_versions (
   leg               TEXT NOT NULL CHECK(leg IN ({legs})),
   kind              TEXT NOT NULL CHECK(kind IN ({kinds})),
   recorded_at       TEXT NOT NULL DEFAULT ({DATABASE_NOW_SQL}),
-  after_image       TEXT, -- verified outcome or Unverified, NULL without a confirmed result
+  after_image       TEXT, -- original run checkout and outcome in JSON, NULL until confirmed
   line_count        INTEGER CHECK(line_count >= 0),
   copy_hash         TEXT,                       -- the copy's SHA-256, present exactly on a copy
   permissions       INTEGER CHECK(permissions BETWEEN 0 AND 4095),
@@ -332,8 +316,7 @@ CREATE TABLE checkpoint_versions (
   parent_real_path  TEXT NOT NULL,              -- the parent folder's real path when recorded
   window_id         TEXT REFERENCES checkpoint_commands(window_id), -- NULL on an edit
   shadow_id         TEXT REFERENCES checkpoint_shadows(shadow_id), -- present exactly on a shadow
-  tool_call_id      TEXT,                       -- the provider's tool call that made an \
-    edit version
+  tool_call_id      TEXT,                       -- the edit's tool call, when supplied
   PRIMARY KEY (checkpoint_id, sequence),
   CHECK((kind = '{copy}') = (copy_hash IS NOT NULL)),
   CHECK(kind = '{shadow}' OR (kind = '{copy}') = (line_count IS NOT NULL)),

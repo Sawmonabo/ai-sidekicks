@@ -15,6 +15,7 @@ use sidekicks_contracts::event::declared_variants::{
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::failure_cause::{RunFailureCause, RunRefusedOrigin};
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::list::BoundedVec;
@@ -34,7 +35,7 @@ use sidekicks_store::transcript::whole_patch::{WholePatchFile, omitted_patches_o
 
 use crate::DESCRIPTOR;
 use crate::delivery::file_tool_writes::{ClaudeFileTool, ClaudeFileToolWrites};
-use crate::delivery::mcp_tasks::ClaudeToolServerTasks;
+use crate::delivery::mcp_tasks::ClaudeHeldCalls;
 use crate::delivery::patches::read_claude_patch_file;
 use crate::delivery::peer_arrival::{ClaudeMessageOrigin, read_boxed_origin};
 use crate::delivery::tool_call_action::ClaudeToolHeading;
@@ -203,8 +204,7 @@ pub(crate) struct ClaudeOpenToolCall {
     pub(super) heading: ClaudeToolHeading,
     run: ClaudeBoundRun,
     started_at: Option<Timestamp>,
-    // The call's arguments as Claude Code sent them, moved off its frame and kept until its trace
-    // takes them; none on an opening rebuilt from the session's log.
+    // Live arguments move to the trace once. A log-only opening has none.
     arguments: Option<KeptToolCallArguments>,
 }
 
@@ -264,9 +264,7 @@ pub(crate) enum ClaudeMessageBody {
     },
 }
 
-/// The rows of one `user` frame of the lead, the tool calls it answered with an error and the
-/// held calls it answered with a stand-in. A result naming a call the lead never started carries
-/// no row, since no tool is named.
+/// A lead or helper's results, paired with its own openings or held as stand-ins.
 pub(crate) struct ClaudeUserFrameReading {
     /// The rows.
     pub(crate) rows: Vec<ClaudeMessageRow>,
@@ -325,9 +323,7 @@ impl ClaudeOpenToolCall {
         }
     }
 
-    /// The trace of this call, `call_id` on `session_id`, closing with the result body `result`
-    /// gives, its arguments moved out, so a call is traced once; `None` for a call that holds no
-    /// arguments, rebuilt from the log or already traced.
+    /// Move this call's arguments into its trace once, with the result as sent.
     pub(crate) fn take_trace(
         &mut self,
         session_id: SessionId,
@@ -364,8 +360,7 @@ impl ClaudeOpenToolCall {
 
     /// Only an unambiguous client-side MCP opening can follow a background task.
     pub(super) fn is_mcp(&self) -> bool {
-        self.origin == CallOrigin::Tool
-            && self.tool_name.as_str().starts_with(TOOL_SERVER_TOOL_PREFIX)
+        is_mcp_call(self.origin, self.tool_name.as_str())
     }
 
     /// The called tool's name.
@@ -512,19 +507,22 @@ impl ClaudeMessageFrame {
     }
 }
 
-/// Map the lead's assistant blocks in order. Keep each opening on its run and its live
-/// arguments for tracing. Repeated frames may fill a missing fact on the same call.
+/// Keep each opening on its run, with live arguments for tracing. Live helpers send only
+/// tool rows here. Their full messages stay in their own conversation files.
 pub(crate) fn read_claude_assistant_rows(
     frame: &mut ClaudeMessageFrame,
     session_id: SessionId,
     run: &ClaudeBoundRun,
     open_tool_calls: &mut HashMap<String, ClaudeOpenToolCall>,
-    mut live: Option<(&ToolCallArgumentStore, &mut ClaudeToolServerTasks)>,
+    mut live: Option<(&ToolCallArgumentStore, ClaudeHeldCalls<'_>)>,
     own_names: &ClaudeMcpToolCalls,
     now: Option<Timestamp>,
 ) -> Vec<ClaudeMessageRow> {
     let run_id = run.run_id;
     let mut rows = Vec::new();
+    let helper = live
+        .as_ref()
+        .is_some_and(|(_, held)| held.helper_id.is_some());
     let message_id = frame.provider_message_id().and_then(event_text);
     let provider_message_id = message_id.clone().unwrap_or_else(|| {
         EventText::new(mint_uuid_v7().to_string()).expect("a uuid is a field's text")
@@ -550,7 +548,8 @@ pub(crate) fn read_claude_assistant_rows(
     for block in frame.blocks_mut() {
         let block_type = block.block_type.as_deref();
         // A redacted block carries no text, so it has no row.
-        if block_type == Some("thinking")
+        if !helper
+            && block_type == Some("thinking")
             && let Some(thinking) = block.thinking.as_ref().filter(|text| !text.is_empty())
         {
             rows.push(unpaired(ClaudeMessageRowKind::Thinking {
@@ -559,7 +558,8 @@ pub(crate) fn read_claude_assistant_rows(
             }));
             continue;
         }
-        if block_type == Some("text")
+        if !helper
+            && block_type == Some("text")
             && let Some(text) = block.text.as_ref().filter(|text| !text.is_empty())
         {
             rows.push(unpaired(ClaudeMessageRowKind::Session {
@@ -672,7 +672,7 @@ pub(crate) fn read_claude_user_rows(
     frame: &ClaudeMessageFrame,
     session_id: SessionId,
     open_tool_calls: &mut HashMap<String, ClaudeOpenToolCall>,
-    live: Option<(&ClaudeToolServerTasks, &ClaudeFileToolWrites)>,
+    live: Option<(&ClaudeHeldCalls<'_>, &ClaudeFileToolWrites, RunId)>,
     now: Option<Timestamp>,
     is_tracing: bool,
 ) -> ClaudeUserFrameReading {
@@ -694,7 +694,7 @@ pub(crate) fn read_claude_user_rows(
         };
         let text = text::read_tool_result_text(block.content.as_deref());
         if !open_tool_calls.contains_key(call_id)
-            && live.is_some_and(|(tasks, _)| tasks.holds_call(call_id))
+            && live.is_some_and(|(tasks, _, _)| tasks.holds_call(call_id))
         {
             reading.held_stand_ins.push((call_id.clone(), text));
             continue;
@@ -712,22 +712,18 @@ pub(crate) fn read_claude_user_rows(
         let file_tool = opened
             .as_ref()
             .and_then(|opened| ClaudeFileTool::of(opened.tool_name.as_str()));
-        // Claude Code's structured result rides the frame beside a lone tool result, read once
-        // for the patch and the file tool's write.
-        let reads_structured_result = !is_error
+        // Read a lone structured result once for the patch and the write.
+        let tool_use_result = (!is_error
             && is_lone_result
-            && (file_tool.is_some() || live.is_some_and(|(_, writes)| writes.is_open(call_id)));
-        let tool_use_result: Option<serde_json::Value> = if reads_structured_result {
-            frame
-                .tool_use_result
-                .as_deref()
-                .and_then(|result| serde_json::from_str(result.get()).ok())
-        } else {
-            None
-        };
-        if let Some((_, file_tool_writes)) = live {
+            && (file_tool.is_some()
+                || live.is_some_and(|(_, writes, run)| writes.is_open(call_id, Some(run)))))
+        .then(|| frame.tool_use_result())
+        .flatten()
+        .and_then(|result| serde_json::from_str(result.get()).ok());
+        if let Some((_, file_tool_writes, run)) = live {
             file_tool_writes.settle_result(
                 session_id,
+                Some(run),
                 call_id,
                 is_error,
                 is_lone_result,
@@ -838,6 +834,10 @@ fn unpaired(row: ClaudeMessageRowKind) -> ClaudeMessageRow {
 // A provider's id or name as a row's field; one the field cannot hold reads as absent.
 fn event_text(text: &str) -> Option<EventText> {
     EventText::new(text.to_owned()).ok()
+}
+
+fn is_mcp_call(origin: CallOrigin, name: &str) -> bool {
+    origin == CallOrigin::Tool && name.starts_with(TOOL_SERVER_TOOL_PREFIX)
 }
 
 fn call_origin(block: &ClaudeContentBlock) -> Option<CallOrigin> {

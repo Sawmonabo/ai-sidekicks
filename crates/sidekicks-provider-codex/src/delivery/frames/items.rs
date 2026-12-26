@@ -107,8 +107,14 @@ impl CodexFrameDelivery {
         // A change writes its files whether or not its run shows rows yet, a helper's included.
         if item_type(&item) == Some(FILE_CHANGE_ITEM_TYPE) {
             let turn_id = read_non_empty_string(members, "turnId");
-            self.open_file_changes(record, &item, &item_id, turn_id)
-                .await;
+            self.open_file_changes(
+                record,
+                &item,
+                &item_id,
+                turn_id,
+                run.as_ref().map(|run| run.row.run_id),
+            )
+            .await;
         }
         let Some(run) = run else {
             return;
@@ -604,15 +610,19 @@ impl CodexFrameDelivery {
         {
             match record.child_run_on(thread_id) {
                 ChildRunLookup::Bound { run, .. } => {
-                    if matches!(
-                        read_codex_frame_item(members).and_then(item_type),
+                    let kind = read_codex_frame_item(members).and_then(item_type);
+                    let needs_owner = matches!(
+                        kind,
                         Some(COMMAND_EXECUTION_ITEM_TYPE | WEB_SEARCH_ITEM_TYPE)
-                    ) && record
-                        .delivery
-                        .child_run_by_thread_id
-                        .get(thread_id)
-                        .and_then(|child| child.hook_turn_id.as_deref())
-                        .is_some_and(|turn| turn != turn_id)
+                    ) || (method == ITEM_STARTED_METHOD
+                        && kind == Some(FILE_CHANGE_ITEM_TYPE));
+                    if needs_owner
+                        && record
+                            .delivery
+                            .child_run_by_thread_id
+                            .get(thread_id)
+                            .and_then(|child| child.hook_turn_id.as_deref())
+                            .is_some_and(|turn| turn != turn_id)
                     {
                         return None;
                     }

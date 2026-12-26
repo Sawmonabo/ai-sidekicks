@@ -9,8 +9,8 @@ use sidekicks_provider::process_identity::ProviderProcessIdentity;
 
 use super::helper_calls::ClaudeMessageChecks;
 use super::{
-    ClaudeToolCapture, RegisteredHook, answer_background_work_check, hook_agent_id, hooked_call_id,
-    read_hook_input, read_hooked_capture, read_shell_call,
+    RegisteredHook, answer_background_work_check, hook_agent_id, hooked_call_id, read_hook_input,
+    read_hooked_command, read_shell_call,
 };
 use crate::hooks::command_capture::ClaudeCommandWindows;
 use crate::hooks::pause::ClaudeHookAnswer;
@@ -55,10 +55,10 @@ pub(crate) async fn answer_copy_hook(
     let input = read_hook_input(callback);
     let note = review.and_then(|(windows, process)| {
         let id = hooked_call_id(callback, input.as_ref()?.tool_use_id.as_deref());
-        let capture = read_hooked_capture(
+        let capture = read_hooked_command(
             session_id,
             id.as_deref(),
-            input.as_ref(),
+            input.as_ref()?,
             hook_agent_id(input.as_ref()).as_deref(),
             true,
         );
@@ -67,7 +67,7 @@ pub(crate) async fn answer_copy_hook(
     let call = read_shell_call(input);
     let answer = answer_background_work_check(shell_lines, background_work, call).await;
     if matches!(answer, ClaudeHookAnswer::Pass)
-        && let Some((windows, process, Some(ClaudeToolCapture::Command(target)))) = note
+        && let Some((windows, process, Some(target))) = note
     {
         // Only wrapped Bash and Monitor commands pass this check on a review channel.
         let _note = windows.begin_open(*session_id, process, target);

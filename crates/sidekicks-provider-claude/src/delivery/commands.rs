@@ -179,6 +179,22 @@ impl ClaudeTaskFrame {
             .then(|| self.listed_entries().map(|(task_id, _)| task_id))
     }
 
+    /// Every live MCP task, including one whose process has no run number for it.
+    pub(super) fn listed_mcp_runs(
+        &self,
+    ) -> impl Iterator<Item = (&str, Option<&str>, Option<&str>)> {
+        self.listed_entries().filter_map(|(id, entry)| {
+            if entry.task_type.as_deref() != Some(CLAUDE_TOOL_SERVER_TASK_TYPE) {
+                return None;
+            }
+            Some((
+                id,
+                filter_non_empty(entry.parent_task_id.as_deref()),
+                filter_non_empty(entry.run_id.as_deref()),
+            ))
+        })
+    }
+
     // Each task a background list names by a non-empty id, with its entry.
     fn listed_entries(&self) -> impl Iterator<Item = (&str, &ClaudeListedTask)> {
         self.tasks

@@ -69,6 +69,7 @@ pub enum TurnChangesError {
 
 struct Snapshot {
     evidence: FileEvidence,
+    commit: GitObjectId,
     tree: GitObjectId,
     parent: Option<GitObjectId>,
 }
@@ -138,6 +139,29 @@ impl super::CommandCaptureService {
         let before = self
             .snapshot(place, folder, &root, &snapshot_ref, &mut excluded)
             .await?;
+        // Read the exact creation record, including its commit ID. The
+        // checkout selected for this comparison may have been rebound since
+        // the original turn even if the run, branch and HEAD still match.
+        let binding = input
+            .checkout
+            .source
+            .snapshot_binding(input.checkout.lineage_id)
+            .ok_or(TurnChangesError::Invalid)?;
+        let checkout = SnapshotCheckout {
+            git: &self.git,
+            place,
+            root: &root,
+            capture_folder: folder,
+        };
+        if !checkout
+            .matches_binding(&snapshot_ref, &before.commit, &binding)
+            .await
+            .map_err(|error| TurnChangesError::Compare(error.to_string()))?
+        {
+            return Err(TurnChangesError::Compare(
+                "The saved files belong to a different checkout".into(),
+            ));
+        }
         let after = self
             .snapshot(
                 place,
@@ -153,18 +177,13 @@ impl super::CommandCaptureService {
         {
             return Err(TurnChangesError::Invalid);
         }
-        let changes = SnapshotCheckout {
-            git: &self.git,
-            place,
-            root: &root,
-            capture_folder: folder,
-        }
-        .file_changes(
-            (&before.tree, &before.evidence),
-            (&after.tree, &after.evidence),
-        )
-        .await
-        .map_err(|error| TurnChangesError::Compare(error.to_string()))?;
+        let changes = checkout
+            .file_changes(
+                (&before.tree, &before.evidence),
+                (&after.tree, &after.evidence),
+            )
+            .await
+            .map_err(|error| TurnChangesError::Compare(error.to_string()))?;
         Ok(TurnChanges {
             before: before.evidence,
             evidence: after.evidence,
@@ -187,15 +206,19 @@ impl super::CommandCaptureService {
         let call = GitCall::read(in_git_folder(
             folder.folder(),
             &[&USE_REPLACE_REFS_PIN],
-            &["show", "-s", "--format=%T%n%P%n%B", revision, "--"],
+            &["show", "-s", "--format=%H%n%T%n%P%n%B", revision, "--"],
         ));
         let answer = self.git.run(place, call).await?;
         let text = std::str::from_utf8(&answer.stdout)?;
         let mut lines = text.lines();
-        let tree = lines
-            .next()
-            .and_then(|line| GitObjectId::new(line.to_owned()))
-            .ok_or(TurnChangesError::Invalid)?;
+        let mut id = || {
+            lines
+                .next()
+                .and_then(|line| GitObjectId::new(line.to_owned()))
+                .ok_or(TurnChangesError::Invalid)
+        };
+        let commit = id()?;
+        let tree = id()?;
         let parent = match lines.next() {
             Some("") => None,
             Some(line) => Some(GitObjectId::new(line.to_owned()).ok_or(TurnChangesError::Invalid)?),
@@ -224,6 +247,7 @@ impl super::CommandCaptureService {
             }
         }
         Ok(Snapshot {
+            commit,
             tree,
             parent,
             evidence: evidence.ok_or(TurnChangesError::Invalid)?,

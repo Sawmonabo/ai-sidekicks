@@ -2,8 +2,8 @@
 //! of it while the daemon runs on and no successor took its session, but a call whose task ended
 //! while an undo's stop waited, which closes with that ending: a saved ending closes it as
 //! it ended, traced with that ending while `Record traces` is on, a record keeps it running for the
-//! next process to restore, and a call with neither ended with the process. A helper's held call
-//! has no row, so only its saved ending's trace is written. At the daemon's stop the calls stay
+//! next process to restore, and a call with neither ended with the process. Only helpers without
+//! a bound run are trace-only. At the daemon's stop the calls stay
 //! open for the next start to restore, and only the saved endings' traces are written.
 
 use std::error::Error;
@@ -16,15 +16,13 @@ use crate::delivery::mcp_tasks::{ClaudeHeldCall, ClaudeHeldCallEnd};
 use crate::delivery::messages::{ClaudeHelperToolCall, ClaudeKeptTrace, record_claude_traces};
 use crate::delivery::stream::{ClaudeDeliveryStream, ClaudeSessionStream};
 
-/// The tool-server calls a session's process held as it ended, each by its task: the lead's, and
-/// its helpers', which carry no row.
+/// Calls held at exit, each by its task.
 pub(crate) struct ClaudeExitHolds {
-    /// The lead's held calls.
+    /// Every call held on a known run.
     pub(crate) tool_server_calls: Vec<(String, ClaudeHeldCall)>,
-    /// The lead's calls whose task ended while an undo's stop of it waited, each with its own
-    /// ending.
+    /// Calls whose task ended while an undo's stop waited.
     pub(crate) ended_during_stop: Vec<ClaudeHeldCallEnd>,
-    /// The helpers' held calls.
+    /// Only the calls of helpers without a known run.
     pub(crate) helper_calls: Vec<(String, ClaudeHelperToolCall)>,
 }
 

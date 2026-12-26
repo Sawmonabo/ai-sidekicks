@@ -13,7 +13,7 @@ use sidekicks_contracts::transcript::content::{
     TranscriptPatchAbsentReason, TranscriptPatchUnreadableReason,
 };
 use sidekicks_provider::driver::unified_diff::{count_unified_diff, mark_every_line};
-use sidekicks_provider::record_readers::{read_count, read_non_empty_string};
+use sidekicks_provider::record_readers::read_count;
 use sidekicks_store::transcript::whole_patch::WholePatchFile;
 
 use crate::delivery::file_tool_writes::ClaudeFileTool;
@@ -33,8 +33,7 @@ pub(crate) fn read_claude_patch_file(
     if tool.left_file_unchanged(result) {
         return None;
     }
-    let path = read_non_empty_string(result, "filePath")
-        .or_else(|| read_non_empty_string(result, "notebook_path"))?;
+    let path = tool.result_path(result)?;
     let path = FilesystemPath::new(path.to_owned()).ok()?;
     let patch = read_git_diff(result)
         .or_else(|| read_created_file(result))

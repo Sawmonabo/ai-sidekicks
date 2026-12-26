@@ -138,7 +138,15 @@ async fn a_large_file_a_command_changes_keeps_its_shadow_and_takes_a_fresh_one()
     let plan = read_file_plan(&reader, &point.checkpoint, None).expect("the undo's files read");
     std::fs::hard_link(&linked, fixture.checkout.join("second-link")).expect("a new hard link");
     let checkout = real_path(&fixture.checkout).expect("a real checkout");
-    let restored = plan.restore(&fixture.data_folder, &checkout, &checkout, false);
+    let restored = plan
+        .restore_here(
+            fixture.packing.git(),
+            fixture.data_folder.clone(),
+            None,
+            &sidekicks_workspace::git::turn_snapshot::folder_work::OwnerFolderWork::default(),
+        )
+        .await
+        .expect("the checkout is still registered");
     let FilesPutBack::Restored(outcome) = &restored else {
         panic!("the file restore failed {restored:?}");
     };

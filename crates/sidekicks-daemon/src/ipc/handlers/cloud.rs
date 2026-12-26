@@ -4,14 +4,14 @@
 use std::error::Error;
 use std::sync::Arc;
 
-use futures::FutureExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use serde_json::json;
 use sidekicks_contracts::cloud::{
     CloudAccountNotEntitledDetails, CloudEnvironmentList, CloudEnvironmentListResponse,
     CloudTaskApply, CloudTaskAttempt, CloudTaskAvailability, CloudTaskAvailabilityRead,
-    CloudTaskDiffRead, CloudTaskId, CloudTaskLink, CloudTaskRead, CloudTaskStart,
-    CloudTaskStartRequest, CloudTaskStartResponse, CloudTaskSubmission, CloudTaskSubscribe,
-    CloudTaskSubscribeFrame, CloudTaskUpdatedPayload, CloudWork,
+    CloudTaskDiffRead, CloudTaskId, CloudTaskLink, CloudTaskRead, CloudTaskRevision,
+    CloudTaskStart, CloudTaskStartRequest, CloudTaskStartResponse, CloudTaskSubmission,
+    CloudTaskSubscribe, CloudTaskSubscribeFrame, CloudTaskUpdatedPayload, CloudWork,
 };
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
@@ -32,7 +32,7 @@ use sidekicks_ipc::registry::{
 };
 use sidekicks_ipc::stream::feed::Feed;
 use sidekicks_ipc::stream::latest_value::LatestValueFeed;
-use sidekicks_provider::cloud::store::PollGroup;
+use sidekicks_provider::cloud::store::{BringBackCutoff, CloudReadError, PollGroup};
 use sidekicks_provider::cloud::terminal::CloudTerminal;
 use sidekicks_provider::cloud::{CloudPrompt, ProviderCloudTasks};
 use sidekicks_provider::driver::ProviderAccountReader;
@@ -53,6 +53,7 @@ use sidekicks_workspace::working_folder::{
     SessionWorkingFolder, WorkingFolderReadError, read_working_folder,
 };
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 use super::driver::DriverMethodReadError;
 use bring_back::BringBack;
@@ -89,6 +90,12 @@ enum Access {
     Unsupported(ProviderId),
     Denied(CloudTaskAvailability),
     Allowed(Destination),
+}
+
+#[derive(Clone, Copy)]
+enum WorkUse {
+    Read,
+    Apply,
 }
 
 /// Registers cloud submissions, reports, review and bring-back. Fails on a duplicate method.
@@ -130,7 +137,7 @@ pub(crate) fn register_cloud(
     let reads = Arc::clone(&methods);
     registry.register::<CloudTaskRead, _>(move |request, _: HandlerContext| {
         let methods = Arc::clone(&reads);
-        async move { Ok(methods.work(request.task_id).await?.1) }.boxed()
+        async move { Ok(methods.work(request.task_id, WorkUse::Read).await?.1) }.boxed()
     })?;
     let review = Arc::clone(&methods);
     registry.register::<CloudTaskDiffRead, _>(move |request, _: HandlerContext| {
@@ -141,9 +148,14 @@ pub(crate) fn register_cloud(
     registry.register::<CloudTaskApply, _>(move |request, _: HandlerContext| {
         let methods = Arc::clone(&apply);
         async move {
-            tokio::spawn(async move { methods.apply(request).await })
-                .await
-                .map_err(internal)?
+            // A disconnected client cannot abandon a claimed patch. The
+            // daemon's owner still cuts this task before draining file work.
+            let (reply, result) = tokio::sync::oneshot::channel();
+            let work = methods.bring_back.folder_work.clone();
+            work.spawn(async move {
+                let _ = reply.send(methods.apply(request).await);
+            });
+            result.await.map_err(|_| HandlerError::Canceled)?
         }
         .boxed()
     })?;
@@ -197,6 +209,63 @@ pub(crate) fn register_cloud(
 }
 
 impl CloudMethods {
+    /// Keep this daemon's claims out of recovery. An offline checkout can delay its own
+    /// reconciliation without holding up startup or another task's apply.
+    pub(crate) async fn recover(self: &Arc<Self>, stop: &CancellationToken) {
+        let cutoff = tokio::select! {
+            () = stop.cancelled() => return,
+            result = self.poller.store.bring_back_cutoff() => result,
+        };
+        match cutoff {
+            Ok(cutoff) => {
+                let methods = Arc::clone(self);
+                let stop = stop.clone();
+                self.bring_back.folder_work.spawn(async move {
+                    tokio::select! {
+                        () = stop.cancelled() => {}
+                        result = methods.recover_claims(cutoff) => {
+                            if let Err(error) = result {
+                                recovery_read_failed(&error);
+                            }
+                        }
+                    }
+                });
+            }
+            Err(error) => recovery_read_failed(&error),
+        }
+    }
+
+    async fn recover_claims(&self, cutoff: BringBackCutoff) -> Result<(), CloudReadError> {
+        let store = &self.poller.store;
+        let mut after = None;
+        loop {
+            let page = store.pending_bring_backs(cutoff, after).await?;
+            let Some(last) = page.last() else {
+                return Ok(());
+            };
+            after = Some(last.clone());
+            futures::stream::iter(page)
+                .for_each_concurrent(4, |id| async move {
+                    match store
+                        .pending_bring_back(id, Arc::clone(&self.read_bound))
+                        .await
+                    {
+                        Ok(Some(claim)) => {
+                            if let Err(error) = self.recover_bring_back(claim).await {
+                                tracing::warn!(
+                                    error = &error as &(dyn Error + 'static),
+                                    "could not reconcile an interrupted cloud patch"
+                                );
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => recovery_read_failed(&error),
+                    }
+                })
+                .await;
+        }
+    }
+
     async fn folder(&self, session: SessionId) -> Result<SessionWorkingFolder, HandlerError> {
         Ok(self
             .poller
@@ -302,7 +371,11 @@ impl CloudMethods {
         Ok(response)
     }
 
-    async fn work(&self, id: CloudTaskId) -> Result<(ProviderAccountId, CloudWork), HandlerError> {
+    async fn work(
+        &self,
+        id: CloudTaskId,
+        purpose: WorkUse,
+    ) -> Result<(ProviderAccountId, CloudWork, CloudTaskRevision), HandlerError> {
         let stored = self
             .poller
             .store
@@ -315,7 +388,18 @@ impl CloudMethods {
                     RefusalCode::CloudTaskNotFound,
                 )
             })?;
-        Ok((stored.account, stored.work.ok_or_else(not_ready)?))
+        let work = stored.work.ok_or_else(not_ready)?;
+        if matches!(purpose, WorkUse::Apply)
+            && matches!(work, CloudWork::Task(_))
+            && stored.has_pending_bring_back
+        {
+            return Err(DomainError::new(
+                "Previous bring-back still pending",
+                RefusalCode::CloudTaskApplyFailed,
+            )
+            .into());
+        }
+        Ok((stored.account, work, stored.revision))
     }
 
     async fn start(
@@ -474,10 +558,21 @@ impl CloudMethods {
     }
 }
 
+fn recovery_read_failed(error: &CloudReadError) {
+    tracing::warn!(
+        error = error as &(dyn Error + 'static),
+        "unread interrupted cloud patches remain claimed"
+    );
+}
+
 fn update(session: SessionId, task: CloudWork) -> Result<SessionEventDraft, HandlerError> {
     SessionEventDraft::of_session(
         session,
-        &SessionEvent::CloudTaskUpdated(CloudTaskUpdatedPayload { task }),
+        &SessionEvent::CloudTaskUpdated(CloudTaskUpdatedPayload {
+            task,
+            released_snapshot_id: None,
+            retained_file_count: None,
+        }),
     )
     .map_err(internal)
 }

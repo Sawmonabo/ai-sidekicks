@@ -201,6 +201,7 @@ async fn a_turn_end_whose_capture_fails_is_named_by_the_dry_run_and_a_captured_o
             .log
             .writer
             .write((CHECKPOINT_RELOCATION.statements)(&ProjectMove {
+                place: None,
                 lineage_id: workspace_mount_id(),
                 from,
                 to,

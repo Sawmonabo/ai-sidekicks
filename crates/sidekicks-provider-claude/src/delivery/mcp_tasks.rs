@@ -65,8 +65,8 @@ pub(crate) struct ClaudeHeldCallEnd {
     /// Claude Code's summary, then a line per file the call returned; none for a stopped call,
     /// whose summary is only the task's name.
     pub(crate) text: Option<String>,
-    /// The task notification or saved ending that ended the call, as Claude Code wrote it, kept
-    /// for the call's trace while `Record traces` is on; none for an end with neither.
+    /// A saved ending kept for tracing. Live notifications are traced on arrival, even
+    /// when an undo has deferred the close.
     pub(crate) notification: Option<Box<RawValue>>,
 }
 
@@ -76,8 +76,50 @@ pub(crate) struct ClaudeHeldCall {
     pub(crate) tool_use_id: String,
     /// Its opening, on the run that started it.
     pub(crate) opened: ClaudeOpenToolCall,
+    owner: CallOwner,
     task_run: ClaudeTaskRun,
+    // Only a native terminal notification closes this number. Inferred settlements can
+    // still receive their first notification for the same run.
+    notified: bool,
     backgrounded: bool,
+}
+
+impl ClaudeHeldCall {
+    fn accept_run(&mut self, run_id: Option<&str>) -> bool {
+        let Some(run_id) = run_id else {
+            return true;
+        };
+        match self.task_run.observe(run_id) {
+            Ordering::Less => false,
+            Ordering::Equal => !self.notified,
+            Ordering::Greater => {
+                self.notified = false;
+                true
+            }
+        }
+    }
+}
+
+// Only live frames prove which thread spoke. A restored call is already backgrounded,
+// with its task, call and run pinned by the stored row.
+enum CallOwner {
+    Lead,
+    Helper(String),
+    Restored,
+}
+
+impl CallOwner {
+    fn is_caller(&self, helper_id: Option<&str>) -> bool {
+        match self {
+            Self::Lead => helper_id.is_none(),
+            Self::Helper(id) => helper_id == Some(id.as_str()),
+            Self::Restored => false,
+        }
+    }
+
+    fn accepts_parent(&self, parent: Option<&str>) -> bool {
+        parent.is_none() || matches!(self, Self::Restored) || self.is_caller(parent)
+    }
 }
 
 // A call whose task an undo is stopping, until the stop answers: still running, from the held or
@@ -112,27 +154,60 @@ pub(crate) struct ClaudeToolServerTasks {
     stopping: HashMap<String, ClaudeStoppingCall>,
 }
 
+/// A message can repeat or answer only the openings held for its own thread.
+pub(crate) struct ClaudeHeldCalls<'a> {
+    held: &'a mut HashMap<String, ClaudeHeldCall>,
+    pub(super) helper_id: Option<&'a str>,
+}
+
 impl ClaudeToolServerTasks {
-    /// A task id stays with the opening even while the task is stopping or settled.
-    pub(super) fn task_call_id(&self, task_id: &str) -> Option<&str> {
-        if let Some(call) = self
-            .held
-            .get(task_id)
-            .or_else(|| self.settled.peek(task_id))
-        {
-            return Some(&call.tool_use_id);
-        }
-        match self.stopping.get(task_id)? {
-            ClaudeStoppingCall::Running { call, .. } => Some(&call.tool_use_id),
-            ClaudeStoppingCall::Ended { end, .. } => Some(&end.tool_use_id),
+    /// Restrict message and callback lookups to the lead or one named helper.
+    pub(super) fn for_agent<'a>(&'a mut self, helper_id: Option<&'a str>) -> ClaudeHeldCalls<'a> {
+        ClaudeHeldCalls {
+            held: &mut self.held,
+            helper_id,
         }
     }
 
-    fn accepts_update(&self, frame: &ClaudeTaskFrame) -> bool {
-        frame.parent_task_id().is_none()
-            && frame.tool_use_id().is_none_or(|id| {
-                frame.task_id().and_then(|task| self.task_call_id(task)) == Some(id)
-            })
+    /// A task keeps its owner through settlement or a pending stop.
+    pub(super) fn knows_task(&self, task_id: &str) -> bool {
+        self.held.contains_key(task_id)
+            || self.settled.contains(task_id)
+            || self.stopping.contains_key(task_id)
+    }
+
+    /// Progress is keyed by session and call id. A second live task makes that key ambiguous.
+    pub(super) fn holds_other_call(&self, id: &str, task_id: Option<&str>) -> bool {
+        self.held.iter().any(|(task, call)| {
+            Some(task.as_str()) != task_id && call.tool_use_id == id
+        }) || self.stopping.values().any(|stopping| {
+            matches!(stopping, ClaudeStoppingCall::Running { call, .. } if call.tool_use_id == id)
+        })
+    }
+
+    fn task_mut(&mut self, task_id: &str) -> Option<&mut ClaudeHeldCall> {
+        if let Some(stopping) = self.stopping.get_mut(task_id) {
+            return match stopping {
+                ClaudeStoppingCall::Running { call, .. } => Some(call),
+                ClaudeStoppingCall::Ended { .. } => None,
+            };
+        }
+        self.held
+            .get_mut(task_id)
+            .or_else(|| self.settled.peek_mut(task_id))
+    }
+
+    /// Check every supplied identifier before comparing runs of the same task.
+    fn observe_task_run(&mut self, frame: &ClaudeTaskFrame) -> bool {
+        let Some(call) = frame.task_id().and_then(|task| self.task_mut(task)) else {
+            return false;
+        };
+        frame
+            .task_type()
+            .is_none_or(|kind| kind == CLAUDE_TOOL_SERVER_TASK_TYPE)
+            && call.owner.accepts_parent(frame.parent_task_id())
+            && frame.tool_use_id().is_none_or(|id| id == call.tool_use_id)
+            && call.accept_run(frame.run_id())
     }
 
     /// Holds the call a tool server's task `frame` starts, moving its opening out of
@@ -143,71 +218,75 @@ impl ClaudeToolServerTasks {
         &mut self,
         frame: &ClaudeTaskFrame,
         open_tool_calls: &mut HashMap<String, ClaudeOpenToolCall>,
-    ) {
-        if frame.task_type() != Some(CLAUDE_TOOL_SERVER_TASK_TYPE) {
-            return;
+        helper_id: Option<&str>,
+    ) -> bool {
+        if frame
+            .task_type()
+            .is_some_and(|kind| kind != CLAUDE_TOOL_SERVER_TASK_TYPE)
+        {
+            return false;
         }
         let Some(task_id) = frame.task_id() else {
-            return;
+            return false;
         };
-        let run_id = frame.run_id();
-        if let Some(stopping) = self.stopping.get_mut(task_id) {
-            if let ClaudeStoppingCall::Running { call, .. } = stopping {
-                call.task_run.accept(run_id);
+        let call = if self.knows_task(task_id) {
+            if !self.observe_task_run(frame) {
+                return false;
             }
-            return;
-        }
-        if let Some(held) = self.held.get_mut(task_id) {
-            held.task_run.accept(run_id);
-            return;
-        }
-        let call = if let Some(settled) = self.settled.peek_mut(task_id) {
-            if !settled.task_run.accept(run_id) {
-                return;
-            }
-            self.settled
-                .pop(task_id)
-                .expect("the settled call was just found")
+            let Some(settled) = self.settled.pop(task_id) else {
+                return true;
+            };
+            settled
         } else {
             let Some(tool_use_id) = frame.tool_use_id() else {
-                return;
+                return false;
             };
+            if !open_tool_calls
+                .get(tool_use_id)
+                .is_some_and(ClaudeOpenToolCall::is_mcp)
+            {
+                return false;
+            }
             let Some(opened) = open_tool_calls.remove(tool_use_id) else {
-                return;
+                return false;
             };
             ClaudeHeldCall {
                 tool_use_id: tool_use_id.to_owned(),
                 opened,
-                task_run: ClaudeTaskRun::new(run_id),
+                owner: helper_id.map_or(CallOwner::Lead, |id| CallOwner::Helper(id.to_owned())),
+                task_run: ClaudeTaskRun::new(frame.run_id()),
+                notified: false,
                 backgrounded: false,
             }
         };
         self.held.insert(task_id.to_owned(), call);
-    }
-
-    /// Whether the call `tool_use_id` is held open, so its stand-in result closes nothing.
-    pub(crate) fn holds_call(&self, tool_use_id: &str) -> bool {
-        self.held
-            .values()
-            .any(|held| held.tool_use_id == tool_use_id)
+        true
     }
 
     /// How many calls are held open.
     pub(crate) fn held_count(&self) -> usize {
         self.held.len()
     }
+}
+
+impl<'a> ClaudeHeldCalls<'a> {
+    /// A stand-in cannot close its background task.
+    pub(super) fn holds_call(&self, tool_use_id: &str) -> bool {
+        self.held
+            .values()
+            .any(|call| call.tool_use_id == tool_use_id && call.owner.is_caller(self.helper_id))
+    }
 
     /// A stand-in can arrive on a later turn. Only a reused id needs a unique match
     /// on the opening run and binding.
     pub(crate) fn take_stand_in(
-        &mut self,
+        self,
         tool_use_id: &str,
         run: &ClaudeBoundRun,
-    ) -> Option<(&str, &mut ClaudeOpenToolCall)> {
-        let mut candidates = self
-            .held
-            .iter_mut()
-            .filter(|(_, held)| held.tool_use_id == tool_use_id);
+    ) -> Option<(&'a str, &'a mut ClaudeOpenToolCall)> {
+        let mut candidates = self.held.iter_mut().filter(|(_, held)| {
+            held.tool_use_id == tool_use_id && held.owner.is_caller(self.helper_id)
+        });
         let first = candidates.next()?;
         let (task_id, held) = if let Some(second) = candidates.next() {
             let mut exact = [first, second]
@@ -239,6 +318,8 @@ impl ClaudeToolServerTasks {
     ) -> Option<&mut ClaudeOpenToolCall> {
         let mut calls = self.held.values_mut().filter(|held| {
             held.tool_use_id == tool_use_id
+                && (held.owner.is_caller(self.helper_id)
+                    || (matches!(held.owner, CallOwner::Restored) && held.opened.run() == run))
                 && match (message_id, held.opened.message_id.as_ref()) {
                     (Some(id), Some(original)) => id == original.as_str(),
                     _ => held.opened.run() == run,
@@ -247,7 +328,9 @@ impl ClaudeToolServerTasks {
         let only = calls.next()?;
         calls.next().is_none().then_some(&mut only.opened)
     }
+}
 
+impl ClaudeToolServerTasks {
     /// Takes every held call out, each by its task, as the process ends with them still running,
     /// with each call an undo's stop of its task left open: first those that still run, then those
     /// whose task ended while the stop waited, with their own ending; the settled calls are left.
@@ -340,76 +423,77 @@ impl ClaudeToolServerTasks {
     /// with the summary and the files, `stopped` failed with no body, and any other status
     /// failed with the summary and the files. A completed call is released; a failed or stopped
     /// one is settled. `None` for a frame of an earlier task run, or of any other task, and for a
-    /// call whose task an undo is stopping, which keeps the end for the stop's answer.
-    pub(crate) fn release(&mut self, frame: &ClaudeTaskFrame) -> Option<ClaudeHeldCallEnd> {
-        if !self.accepts_update(frame) {
+    /// call whose task an undo is stopping. The latter keeps the end for the stop's answer,
+    /// but the original notification can take the trace immediately in either case.
+    pub(crate) fn release(
+        &mut self,
+        frame: &ClaudeTaskFrame,
+        on_notification: impl FnOnce(&mut ClaudeHeldCall),
+    ) -> Option<ClaudeHeldCallEnd> {
+        if !self.observe_task_run(frame) {
             return None;
         }
         let task_id = frame.task_id()?;
-        let run_id = frame.run_id();
-        if let Some(stopping) = self.stopping.get_mut(task_id) {
-            let is_ending = match stopping {
-                ClaudeStoppingCall::Running { call, .. } => call.task_run.accept(run_id),
-                ClaudeStoppingCall::Ended { .. } => false,
-            };
-            if is_ending
-                && let Some(ClaudeStoppingCall::Running { call, is_settled }) =
-                    self.stopping.remove(task_id)
-            {
-                let (outcome, text) = read_end_outcome(frame);
-                let end = ClaudeHeldCallEnd {
-                    task_id: task_id.to_owned(),
-                    tool_use_id: call.tool_use_id,
-                    opened: call.opened,
-                    outcome,
-                    text,
-                    notification: None,
-                };
-                self.stopping.insert(
-                    task_id.to_owned(),
-                    ClaudeStoppingCall::Ended { end, is_settled },
-                );
+        let (mut call, pending_stop) = match self.stopping.remove(task_id) {
+            Some(ClaudeStoppingCall::Running { call, is_settled }) => (call, Some(is_settled)),
+            None => (
+                self.held
+                    .remove(task_id)
+                    .or_else(|| self.settled.pop(task_id))?,
+                None,
+            ),
+            Some(ended @ ClaudeStoppingCall::Ended { .. }) => {
+                self.stopping.insert(task_id.to_owned(), ended);
+                return None;
             }
+        };
+        on_notification(&mut call);
+        let (outcome, text) = read_end_outcome(frame);
+        if pending_stop.is_none() && outcome != ClaudeToolCallOutcome::Completed {
+            if frame.run_id().is_some() && matches!(frame.status(), Some("failed" | "stopped")) {
+                call.notified = true;
+            }
+            return Some(self.settle(task_id.to_owned(), call, outcome, text));
+        }
+        let end = ClaudeHeldCallEnd {
+            task_id: task_id.to_owned(),
+            tool_use_id: call.tool_use_id,
+            opened: call.opened,
+            outcome,
+            text,
+            notification: None,
+        };
+        if let Some(is_settled) = pending_stop {
+            self.stopping.insert(
+                task_id.to_owned(),
+                ClaudeStoppingCall::Ended { end, is_settled },
+            );
             return None;
         }
-        let call = if let Some(held) = self.held.get_mut(task_id) {
-            if !held.task_run.accept(run_id) {
-                return None;
-            }
-            self.held.remove(task_id)?
-        } else {
-            if !self.settled.peek_mut(task_id)?.task_run.accept(run_id) {
-                return None;
-            }
-            self.settled.pop(task_id)?
-        };
-        let (outcome, text) = read_end_outcome(frame);
-        if outcome == ClaudeToolCallOutcome::Completed {
-            return Some(ClaudeHeldCallEnd {
-                task_id: task_id.to_owned(),
-                tool_use_id: call.tool_use_id,
-                opened: call.opened,
-                outcome,
-                text,
-                notification: None,
-            });
-        }
-        Some(self.settle(task_id.to_owned(), call, outcome, text))
+        Some(end)
     }
 
-    /// The ends of the held calls a background list `frame` leaves out, each failed as stopped
-    /// with no body and settled; none for a frame that carries no list. A call `restored` still
-    /// awaits the restore of is kept: only its restored start or the first finished reply decides
-    /// it.
+    /// A full list proves which restored calls are live. Missing calls on the first list
+    /// ended with the old process. Later omissions settle as stopped.
     pub(crate) fn settle_unlisted(
         &mut self,
         frame: &ClaudeTaskFrame,
-        restored: &ClaudeRestoredCalls,
+        restored: &mut ClaudeRestoredCalls,
     ) -> Vec<ClaudeHeldCallEnd> {
         let Some(listed) = frame.listed_task_ids() else {
             return Vec::new();
         };
         let listed: HashSet<&str> = listed.collect();
+        let unrestored = restored.take_unlisted(&listed);
+        let mut ends = self.end_unrestored(unrestored.iter().map(String::as_str));
+        for (task_id, parent, run_id) in frame.listed_mcp_runs() {
+            if let Some(call) = self.task_mut(task_id)
+                && call.owner.accepts_parent(parent)
+                && call.accept_run(run_id)
+            {
+                restored.confirm(task_id);
+            }
+        }
         let unlisted: Vec<String> = self
             .held
             .keys()
@@ -418,30 +502,33 @@ impl ClaudeToolServerTasks {
             })
             .cloned()
             .collect();
-        unlisted
-            .into_iter()
-            .filter_map(|task_id| {
-                let call = self.held.remove(&task_id)?;
-                let outcome = ClaudeToolCallOutcome::Failed {
-                    end_cause: Some(ToolCallEndCause::Stopped),
-                };
-                Some(self.settle(task_id, call, outcome, None))
-            })
-            .collect()
+        ends.extend(unlisted.into_iter().filter_map(|task_id| {
+            let call = self.held.remove(&task_id)?;
+            let outcome = ClaudeToolCallOutcome::Failed {
+                end_cause: Some(ToolCallEndCause::Stopped),
+            };
+            Some(self.settle(task_id, call, outcome, None))
+        }));
+        ends
     }
 
-    /// The held call a progress `frame` of its task reports on, by its `tool_use_id`, with the
-    /// frame's summary; `None` for a frame of an earlier task run, of a task not held, or with no
-    /// summary.
-    pub(crate) fn progress_call(&mut self, frame: &ClaudeTaskFrame) -> Option<(String, String)> {
-        if !self.accepts_update(frame) {
+    /// Matching activity confirms a restored task even before its start or first summary.
+    pub(super) fn observe_update(
+        &mut self,
+        frame: &ClaudeTaskFrame,
+        restored: &mut ClaudeRestoredCalls,
+    ) -> Option<(String, String)> {
+        if !self.observe_task_run(frame) {
             return None;
         }
-        let held = self.held.get_mut(frame.task_id()?)?;
-        if !held.task_run.accept(frame.run_id()) {
+        let task_id = frame.task_id()?;
+        let held = self.held.get(task_id)?;
+        restored.confirm(task_id);
+        let summary = frame.summary()?;
+        if self.holds_other_call(&held.tool_use_id, Some(task_id)) {
             return None;
         }
-        Some((held.tool_use_id.clone(), frame.summary()?.to_owned()))
+        Some((held.tool_use_id.clone(), summary.to_owned()))
     }
 
     /// Forgets every held, settled and stopping call: the session's process is gone.
@@ -463,7 +550,9 @@ impl ClaudeToolServerTasks {
         let settled = ClaudeHeldCall {
             tool_use_id: call.tool_use_id.clone(),
             opened: call.opened.without_arguments(),
+            owner: call.owner,
             task_run: call.task_run,
+            notified: call.notified,
             backgrounded: call.backgrounded,
         };
         self.settled.push(task_id.clone(), settled);

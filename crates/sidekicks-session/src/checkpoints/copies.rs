@@ -16,8 +16,8 @@ use std::sync::{LazyLock, Mutex};
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{
-    RegularFileOpen, create_missing_private_folders, create_new_file, file_mode_of, flush_file,
-    flush_folder, flush_open_file, open_regular_file,
+    HeldFolder, PathRules, RegularFileOpen, create_missing_private_folders, create_new_file,
+    file_facts_of, file_mode_of, flush_file, flush_folder, flush_open_file, open_regular_file,
 };
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::file::clone_open_file::{CloneOpenFileError, clone_open_file};
@@ -29,7 +29,9 @@ use sidekicks_std::file::removal_after_failure::remove_file_after_failure;
 use sidekicks_std::keyed_lock::read_write::KeyedReadWriteLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::random_hex::random_hex;
+use sidekicks_workspace::git::is_checkout_path;
 use sidekicks_workspace::git::turn_snapshot::capture_folder::CAPTURES_SEGMENT;
+use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 
 use super::put_back::LineCount;
 
@@ -46,13 +48,12 @@ const TEMPORARY_SUFFIX: &str = ".copying";
 pub static COPIES_LOCK: LazyLock<KeyedReadWriteLock<SessionId>> =
     LazyLock::new(KeyedReadWriteLock::new);
 
-/// The sessions a keeper's row write failed for since the orphans walk last took them: what it
-/// kept may lie unnamed with no later activity to bring the session to a walk.
+/// Sessions with a failed row write or a withdrawn edit since the last orphans walk.
+/// Either can leave a copy unnamed with no later activity to bring the session to a walk.
 static UNNAMED_KEEP_SESSIONS: LazyLock<Mutex<HashSet<SessionId>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
-/// Marks `session_id` for the next orphans walk, whatever its activity, after a keeper's write of
-/// the row naming what it kept failed.
+/// Marks `session_id` for the next orphans walk when a copy may have lost its last name.
 pub(crate) fn mark_unnamed_keep_session(session_id: SessionId) {
     lock(&UNNAMED_KEEP_SESSIONS).insert(session_id);
 }
@@ -92,7 +93,11 @@ pub enum FileCopyOutcome {
         line_count: u64,
     },
     /// Nothing: the path, or a folder on its way, was not found.
-    Gone,
+    Gone {
+        /// The creation mode inferred from the nearest existing parent,
+        /// when its filesystem can establish it.
+        creation_mode: Option<u32>,
+    },
     /// A link, which was not followed.
     Link,
     /// A pipe, a socket, a device or a folder.
@@ -131,38 +136,71 @@ impl CopyStore {
         self.folder.join(hash.as_str())
     }
 
-    /// Keeps a copy of the regular file at the absolute `path`, opened through no link, or answers
-    /// what stood there instead. Fails with `InvalidInput` as [`FileCopyError::Io`] when `path`
-    /// has no parent or no name, and with any other open's error there: only a not-found open is
-    /// [`FileCopyOutcome::Gone`].
-    pub fn keep_file_copy(&self, path: &Path) -> Result<FileCopyOutcome, FileCopyError> {
-        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+    /// Keep the original from the admitted checkout. File tools limit their paths
+    /// to its execution folder, while a patch may span the checkout. Fails on a
+    /// changed binding or file. A link anywhere below the root is never followed.
+    pub fn keep_file_copy(
+        &self,
+        source: &CheckoutSource,
+        path: &Path,
+    ) -> Result<(PathBuf, FileCopyOutcome), FileCopyError> {
+        let root = &source.checkout_root;
+        let Ok(relative) = path.strip_prefix(root) else {
             return Err(FileCopyError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "a copied path has a parent and a name",
+                "The file is outside the checkout",
             )));
         };
-        let file = match open_regular_file(parent, Path::new(name)) {
+        if !root.is_absolute() || !is_checkout_path(relative) {
+            return Err(FileCopyError::Io(io::ErrorKind::InvalidInput.into()));
+        }
+        source.require_original().map_err(FileCopyError::Io)?;
+        let outcome = self.keep_relative(root, relative, || source.require_original())?;
+        if !matches!(&outcome, FileCopyOutcome::Copied { .. }) {
+            source.require_original().map_err(FileCopyError::Io)?;
+        }
+        let parent = path.parent().expect("a checked file path");
+        Ok((parent.to_owned(), outcome))
+    }
+
+    fn keep_relative(
+        &self,
+        root: &Path,
+        relative: &Path,
+        require_original: impl FnOnce() -> io::Result<()>,
+    ) -> Result<FileCopyOutcome, FileCopyError> {
+        let file = match open_regular_file(root, relative) {
             Ok(RegularFileOpen::Opened(file)) => file,
-            Ok(RegularFileOpen::Gone) => return Ok(FileCopyOutcome::Gone),
+            Ok(RegularFileOpen::Gone) => {
+                let creation_mode = HeldFolder::creation_mode_beneath(
+                    root,
+                    relative,
+                    PathRules::WRITABLE_FILE_MODE,
+                )
+                .map_err(FileCopyError::Io)?;
+                return Ok(FileCopyOutcome::Gone { creation_mode });
+            }
             Ok(RegularFileOpen::Link) => return Ok(FileCopyOutcome::Link),
             Ok(RegularFileOpen::SpecialFile) => return Ok(FileCopyOutcome::SpecialFile),
-            // The file's own folder was not found, or is no folder, so the file is absent too.
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(FileCopyOutcome::Gone);
-            }
             Err(error) => return Err(FileCopyError::Io(error)),
         };
+        let facts = file_facts_of(&file).map_err(FileCopyError::Io)?;
         let mode = file_mode_of(&file).map_err(FileCopyError::Io)?;
         let temporary = self.temporary_path()?;
+        let validate = || {
+            require_original()?;
+            if file_facts_of(&file)? != facts
+                || !matches!(open_regular_file(root, relative)?,
+                    RegularFileOpen::Opened(named)
+                        if file_facts_of(&named)? == facts && file_mode_of(&named)? == mode)
+            {
+                return Err(io::Error::other("The file changed while it was copied"));
+            }
+            Ok(())
+        };
         let (hash, line_count) = match clone_open_file(&file, &temporary) {
-            Ok(()) => self.keep_clone(&temporary)?,
-            Err(CloneOpenFileError::Refused(_)) => self.keep_copy_from(&file)?,
+            Ok(()) => self.keep_clone(&temporary, validate)?,
+            Err(CloneOpenFileError::Refused(_)) => self.keep_bytes(&temporary, &file, validate)?,
             // A failed clone leaves nothing at the temporary path.
             Err(CloneOpenFileError::Failed(error)) => return Err(FileCopyError::Clone(error)),
         };
@@ -174,21 +212,36 @@ impl CopyStore {
     }
 
     /// Keeps every byte of `reader`, returning the copy's hash and line count.
-    pub fn keep_copy_from(&self, mut reader: impl Read) -> Result<(Sha256Hex, u64), FileCopyError> {
-        let temporary = self.temporary_path()?;
-        let mut copy = create_new_file(&temporary, BYTE_COPY_MODE).map_err(FileCopyError::Io)?;
-        let (hash, line_count) = copy_hashing(&mut reader, &mut copy).map_err(|failure| {
-            FileCopyError::TemporaryFile(remove_file_after_failure(failure, &temporary, KEEPING))
-        })?;
-        self.publish(&temporary, &hash, move || flush_open_file(&copy))?;
+    pub fn keep_copy_from(&self, reader: impl Read) -> Result<(Sha256Hex, u64), FileCopyError> {
+        self.keep_bytes(&self.temporary_path()?, reader, || Ok(()))
+    }
+
+    fn keep_bytes(
+        &self,
+        temporary: &Path,
+        mut reader: impl Read,
+        validate: impl FnOnce() -> io::Result<()>,
+    ) -> Result<(Sha256Hex, u64), FileCopyError> {
+        let mut copy = create_new_file(temporary, BYTE_COPY_MODE).map_err(FileCopyError::Io)?;
+        let (hash, line_count) = copy_hashing(&mut reader, &mut copy)
+            .and_then(|kept| validate().map(|()| kept))
+            .map_err(|failure| {
+                FileCopyError::TemporaryFile(remove_file_after_failure(failure, temporary, KEEPING))
+            })?;
+        self.publish(temporary, &hash, move || flush_open_file(&copy))?;
         Ok((hash, line_count))
     }
 
     // The clone carries its source's read-only bit, so it is flushed by path, which opens it for
     // writing where a flush needs that.
-    fn keep_clone(&self, temporary: &Path) -> Result<(Sha256Hex, u64), FileCopyError> {
+    fn keep_clone(
+        &self,
+        temporary: &Path,
+        validate: impl FnOnce() -> io::Result<()>,
+    ) -> Result<(Sha256Hex, u64), FileCopyError> {
         let (hash, line_count) = File::open(temporary)
             .and_then(|clone| copy_hashing(&mut &clone, &mut io::sink()))
+            .and_then(|kept| validate().map(|()| kept))
             .map_err(|failure| {
                 FileCopyError::TemporaryFile(remove_file_after_failure(failure, temporary, KEEPING))
             })?;

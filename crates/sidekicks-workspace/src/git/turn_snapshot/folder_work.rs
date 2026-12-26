@@ -61,10 +61,9 @@ impl OwnerFolderWork {
         self.index_lock_spans.wait().await;
     }
 
-    /// Spawns `task` off its caller's path on the current runtime, ended where it stands by
-    /// [`OwnerFolderWork::cut`], and never polled once the cut fired, so no file work begins past
-    /// it.
-    pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+    /// Tracks background capture or checkpoint work until [`OwnerFolderWork::cut`].
+    /// A cut drops the task where it stands, so it must be safe to resume on the next start.
+    pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
         let cut = self.cut.clone();
         self.tracker.spawn(async move {
             tokio::select! {
@@ -78,6 +77,12 @@ impl OwnerFolderWork {
     /// Ends every task [`OwnerFolderWork::spawn`] started where it stands, before the first await.
     pub fn cut(&self) {
         self.cut.cancel();
+    }
+
+    /// Whether shutdown has cut folder work. A blocking call can still check this before
+    /// it publishes a change under the index lock.
+    pub(crate) fn is_cut(&self) -> bool {
+        self.cut.is_cancelled()
     }
 
     /// Cuts as [`OwnerFolderWork::cut`] does, then waits for every task it cut and every blocking

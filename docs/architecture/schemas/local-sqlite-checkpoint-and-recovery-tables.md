@@ -188,7 +188,7 @@ CREATE TABLE checkpoint_versions (
   leg               TEXT NOT NULL CHECK(leg IN ('edit', 'command', 'bringBack')),
   kind              TEXT NOT NULL CHECK(kind IN ('copy', 'created', 'notKept', 'shadow')),
   recorded_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-  after_image       TEXT, -- verified outcome or Unverified, NULL without a confirmed result
+  after_image       TEXT, -- original run checkout and outcome in JSON, NULL until confirmed
   line_count        INTEGER CHECK(line_count >= 0),
   copy_hash         TEXT, -- the copy's SHA-256
   permissions       INTEGER CHECK(permissions BETWEEN 0 AND 4095),
@@ -197,7 +197,7 @@ CREATE TABLE checkpoint_versions (
   parent_real_path  TEXT NOT NULL,
   window_id         TEXT REFERENCES checkpoint_commands(window_id),
   shadow_id         TEXT REFERENCES checkpoint_shadows(shadow_id),
-  tool_call_id      TEXT,
+  tool_call_id      TEXT, -- the edit's tool call, when supplied
   PRIMARY KEY (checkpoint_id, sequence),
   CHECK((kind = 'copy') = (copy_hash IS NOT NULL)),
   CHECK(kind = 'shadow' OR (kind = 'copy') = (line_count IS NOT NULL)),

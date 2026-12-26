@@ -30,7 +30,8 @@ impl ClaudeDeliveryStream {
     pub(super) async fn send_backgrounded(
         &self,
         session: &ClaudeSessionStream,
-        lead: &ClaudeBoundRun,
+        run: &ClaudeBoundRun,
+        helper_id: Option<&str>,
         stand_ins: Vec<(String, String)>,
     ) {
         if stand_ins.is_empty() {
@@ -53,8 +54,10 @@ impl ClaudeDeliveryStream {
             let readings = &mut *guard;
             let mut rows = Vec::with_capacity(stand_ins.len());
             for (tool_use_id, stand_in) in stand_ins {
-                let Some((task_id, opened)) =
-                    readings.tool_server_tasks.take_stand_in(&tool_use_id, lead)
+                let Some((task_id, opened)) = readings
+                    .tool_server_tasks
+                    .for_agent(helper_id)
+                    .take_stand_in(&tool_use_id, run)
                 else {
                     continue;
                 };

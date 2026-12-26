@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_platforms::{
     FileFacts, NULL_DEVICE_PATH, RegularFileOpen, create_new_file, entry_identity, file_facts_of,
@@ -533,24 +534,25 @@ impl SnapshotCheckout<'_> {
         &self,
         snapshot_ref: &str,
         snapshot_commit: &GitObjectId,
+        binding: Option<&Sha256Hex>,
     ) -> Result<Option<GitObjectId>, CaptureStepError> {
         // The empty old value makes this a compare-and-swap against absence. `--no-deref` keeps the
         // check on the built name: without it a planted dangling symref makes git write its
         // referent outside the namespace and exit 0 (git 2.50.1, 2.54.0). With it, 2.50.1 replaces
         // the symref and 2.54.0 refuses; a live referent refuses on both, and the id read back
         // through it is reported as found, not as written here.
-        let arguments = in_git_folder(
-            self.capture_folder.folder(),
-            &[&CORE_FSYNC_PIN],
-            &[
-                "update-ref",
-                "--no-deref",
-                snapshot_ref,
-                snapshot_commit.as_str(),
-                "",
-            ],
-        );
-        let call = self.writing_capture_objects(GitCall::private_ref_write(arguments));
+        let mut update = vec!["update-ref", "--no-deref"];
+        // The first creator records the admission in the ref's own log.
+        // A retry cannot replace either the commit or its original binding.
+        if let Some(digest) = binding {
+            update.extend(["--create-reflog", "-m", digest.as_str()]);
+        }
+        update.extend([snapshot_ref, snapshot_commit.as_str(), ""]);
+        let arguments = in_git_folder(self.capture_folder.folder(), &[&CORE_FSYNC_PIN], &update);
+        let call = self
+            .writing_capture_objects(GitCall::private_ref_write(arguments))
+            .with_environment("GIT_COMMITTER_NAME", SNAPSHOT_IDENTITY_NAME)
+            .with_environment("GIT_COMMITTER_EMAIL", SNAPSHOT_IDENTITY_EMAIL);
         let Err(refusal) = self.git.run(self.place, call).await else {
             return Ok(None);
         };
@@ -566,9 +568,9 @@ impl SnapshotCheckout<'_> {
         }
     }
 
-    // The id `snapshot_ref` records, or `None` when it does not exist; `for-each-ref` exits 0 on a
-    // miss, so a failure is a fault, never an absence.
-    async fn read_ref_if_present(
+    /// The exact id recorded, including a packed ref. A failure to read
+    /// the ref listing never counts as absence.
+    pub(super) async fn read_ref_if_present(
         &self,
         snapshot_ref: &str,
     ) -> Result<Option<GitObjectId>, CaptureStepError> {

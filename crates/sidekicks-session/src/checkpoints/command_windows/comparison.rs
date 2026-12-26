@@ -1,6 +1,5 @@
 //! A command's words alone cannot establish that the checkout was left unchanged.
 
-use std::collections::HashSet;
 use std::error::Error;
 use std::sync::Arc;
 
@@ -15,8 +14,7 @@ use sidekicks_store::database::stored_column::{
 
 use super::{CommandWindows, WindowFailure};
 use crate::checkpoints::store::{CommandComparison, CommandWindowId};
-use crate::run::checkout::{RunCheckout, read_command_checkout, read_run_checkout};
-use crate::run::read::read_helper_lead;
+use crate::run::checkout::{RunCheckout, read_command_checkout, uses_checkout};
 
 // Count all uses of a call id in this session, including uncovered, unowned and
 // shared-process calls. An approval can edit the command without changing its call id.
@@ -41,7 +39,7 @@ impl CommandPrefix {
     fn matches(&self, checkout_run: RunId, other: &CommandComparison) -> bool {
         self.checkout_run == checkout_run
             && self.proof.digest == other.digest
-            && accepts(&self.proof.checkout, &other.checkout, false)
+            && self.proof.checkout.accepts(&other.checkout, false)
     }
 }
 
@@ -134,7 +132,7 @@ impl CommandWindows {
                 else {
                     return Ok(None);
                 };
-                if !accepts(&current, &proof.checkout, true)
+                if !current.accepts(&proof.checkout, true)
                     || !uses_checkout(reader, run_id, checkout_run, &current)?
                 {
                     return Ok(None);
@@ -160,37 +158,6 @@ impl CommandWindows {
             })
             .await
     }
-}
-
-// A native helper can share the process of its parent, including a separate agent.
-// An independent run must supply its own checkout even in the same session.
-pub(super) fn uses_checkout(
-    reader: &Connection,
-    mut caller: RunId,
-    owner: RunId,
-    selected: &RunCheckout,
-) -> rusqlite::Result<bool> {
-    let mut seen = HashSet::new();
-    while caller != owner {
-        if !seen.insert(caller) {
-            return Ok(false);
-        }
-        if let Some(own) = read_run_checkout(reader, caller.into())? {
-            return Ok(accepts(&own, selected, false));
-        }
-        let Some(parent) = read_helper_lead(reader, &caller)? else {
-            return Ok(false);
-        };
-        caller = parent;
-    }
-    Ok(true)
-}
-
-fn accepts(selected: &RunCheckout, original: &RunCheckout, opening: bool) -> bool {
-    selected.place == original.place
-        && selected.repo_mount_id == original.repo_mount_id
-        && selected.lineage_id == original.lineage_id
-        && selected.source.accepts(&original.source, opening)
 }
 
 fn read_comparison(

@@ -6,7 +6,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
@@ -15,7 +14,6 @@ use sidekicks_platforms::{
 };
 use sidekicks_workspace::git::turn_snapshot::capture::LargeFile;
 use sidekicks_workspace::git::turn_snapshot::command_capture::TreeChange;
-use sidekicks_workspace::git::turn_snapshot::command_capture::before_images::BeforeImage;
 use sidekicks_workspace::git::turn_snapshot::command_capture::evidence::FileEvidence;
 use sidekicks_workspace::git::turn_snapshot::repack::CapturedCommit;
 use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
@@ -69,33 +67,14 @@ impl WindowRecorder {
         changes: &[TreeChange],
     ) -> io::Result<HashMap<GitObjectId, (String, u64)>> {
         let ids: HashSet<_> = changes.iter().filter_map(after_file).cloned().collect();
-        let mut blobs = self
-            .captures
+        self.captures
             .read_before_images(place, objects, ids.into_iter().collect())
             .await
-            .map_err(io::Error::other)?;
-        let mut digests = HashMap::new();
-        while let Some(batch) = blobs.next_batch().await.map_err(io::Error::other)? {
-            let hashed = self
-                .packing
-                .folder_work()
-                .run_blocking(move || {
-                    batch
-                        .into_iter()
-                        .filter_map(|(id, image)| {
-                            let BeforeImage::Read(bytes) = image else {
-                                return None;
-                            };
-                            let size = bytes.len() as u64;
-                            let digest = base16ct::lower::encode_string(&Sha256::digest(bytes));
-                            Some((id, (digest, size)))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .await?;
-            digests.extend(hashed);
-        }
-        Ok(digests)
+            .map_err(io::Error::other)?
+            .digests(self.packing.folder_work(), |digest, bytes| {
+                (digest, bytes.len() as u64)
+            })
+            .await
     }
 
     pub(super) async fn inspect(

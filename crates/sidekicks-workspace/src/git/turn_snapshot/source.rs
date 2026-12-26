@@ -8,10 +8,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::release_manifest::Sha256Hex;
+use sidekicks_contracts::repo::mount::{RepoMountId, VcsType};
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
-use sidekicks_platforms::{DirectoryIdentity, FileFacts};
+use sidekicks_platforms::{DirectoryIdentity, FileFacts, real_path};
 use sidekicks_std::file::bounded_read::read_within_ceiling;
+use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::stored_column::{
     StoredJsonFault, optional_text_column, text_column,
 };
@@ -19,11 +23,17 @@ use sidekicks_store::database::stored_column::{
 use super::capture_steps::CaptureStepError;
 use super::distribution::{Task, request};
 use super::held_checkout::{read_live_top_level, resolve_symlinks};
+use crate::folder::moved_path::rebased_path;
 use crate::git::process::{GitRunner, read_git_common_folder};
+use crate::git::worktree::reads::{parse_git_file, read_pointer_here};
 use crate::git::worktree::tree_records::ownership::{
-    RegistrationRead, TreeRegistration, observe_config, read_registration,
+    REPOSITORY_CONFIG, RegistrationRead, TreeRegistration, link_facts, observe_config,
+    read_registration,
 };
+use crate::service::WorkspaceServiceError;
+use crate::service::checkout::{read_checkout_owners, verify_checkout_path};
 use crate::trust_envelope::same_location;
+use crate::working_folder::{SessionWorkingFolder, WorkingFolderRepository};
 use crate::wsl::distribution_place;
 
 /// A conversion has an attached project but no run binding yet.
@@ -218,6 +228,33 @@ impl CheckoutIdentity {
 }
 
 impl CheckoutSource {
+    /// Bind a create-only ref to its checkout without naming a path or
+    /// changing the commit. Evaluate only on the owning filesystem. Verified
+    /// moves can change the root, never the execution folder within it.
+    pub(super) fn snapshot_binding(&self, lineage: RepoMountId) -> Option<Sha256Hex> {
+        let Repository::Project {
+            identity,
+            worktree_id,
+            ..
+        } = &self.repository
+        else {
+            return None;
+        };
+        let execution = self.execution_root.strip_prefix(&self.checkout_root).ok()?;
+        if !execution.as_os_str().is_empty() && !crate::git::is_checkout_path(execution) {
+            return None;
+        }
+        let context = (lineage, worktree_id, execution, identity.nested);
+        let bytes = match &identity.root {
+            CheckoutRoot::Folder(folder) => serde_json::to_vec(&(context, folder)),
+            CheckoutRoot::Linked(owner) => {
+                serde_json::to_vec(&(context, owner.snapshot_identity(worktree_id.is_some())))
+            }
+        }
+        .ok()?;
+        Sha256Hex::new(base16ct::lower::encode_string(&Sha256::digest(bytes)))
+    }
+
     /// A whole Git checkout resolved by the caller outside a project run.
     pub fn unbound_git(root: &Path) -> Self {
         Self {
@@ -225,6 +262,80 @@ impl CheckoutSource {
             checkout_root: root.into(),
             repository: Repository::UnboundGit,
         }
+    }
+
+    /// Admit a project before a comparison or patch. Return none for an unrelated
+    /// or detached checkout. Disk and database errors propagate.
+    pub async fn project(
+        git: &GitRunner,
+        reads: &DatabaseReadPool,
+        folder: &SessionWorkingFolder,
+    ) -> io::Result<Option<Self>> {
+        let (Some(repo), Some(execution)) = (&folder.repository, &folder.working_folder) else {
+            return Ok(None);
+        };
+        if !repo.is_project() || (repo.vcs_type == VcsType::Git) != repo.common.is_some() {
+            return Ok(None);
+        }
+        let place = folder.place.as_ref();
+        let root = repo.checkout();
+        let common = repo.common.as_deref();
+        match verify_checkout_path(git, place, execution, root, common).await {
+            Ok(()) => {}
+            Err(WorkspaceServiceError::Refused(_)) => return Ok(None),
+            Err(error) => return Err(io::Error::other(error)),
+        }
+        let mut identity = CheckoutIdentity::sample(git, place, execution, root, common).await?;
+        if let Some(tree) = repo.checkout_tree {
+            let mount = repo.repo_mount_id;
+            let owners = reads
+                .read(ReadLength::Short, move |reader| {
+                    read_checkout_owners(reader, mount, Some(tree))
+                        .map_err(WorkspaceServiceError::from)
+                })
+                .await
+                .map_err(io::Error::other)?;
+            let [owner] = owners.as_slice() else {
+                return Ok(None);
+            };
+            if !same_location(place, &owner.checkout, root)
+                || identity.bind(&owner.registration).is_err()
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Self::admitted(
+            execution.clone(),
+            root.to_path_buf(),
+            common.map(PathBuf::from),
+            repo.checkout_tree,
+            Box::new(identity),
+        )))
+    }
+
+    /// The identity observed at admission, absent for an unbound Git folder.
+    pub(crate) fn identity(&self) -> Option<&CheckoutIdentity> {
+        match &self.repository {
+            Repository::Project { identity, .. } => Some(identity),
+            Repository::UnboundGit => None,
+        }
+    }
+
+    /// Bind a managed Git folder before a command or file edit. Fails if
+    /// its repository or checkout cannot be identified on the owning disk.
+    pub async fn bind_git(git: &GitRunner, place: Option<&Place>, root: &Path) -> io::Result<Self> {
+        let named = read_git_common_folder(git, place, root, None)
+            .await
+            .map_err(io::Error::other)?;
+        let common = crate::wsl::real_path(git, place, &named).await?;
+        let identity = CheckoutIdentity::sample(git, place, root, root, Some(&common)).await?;
+        Ok(Self::admitted(
+            root.into(),
+            root.into(),
+            Some(common),
+            None,
+            Box::new(identity),
+        ))
     }
 
     /// Bind a managed chat on the owning disk before the process starts. A
@@ -235,25 +346,13 @@ impl CheckoutSource {
         place: Option<&Place>,
         opening: bool,
     ) -> Result<(), CaptureStepError> {
-        if matches!(self.repository, Repository::UnboundGit) {
+        if self.is_unbound_git() {
             if !opening {
                 return Err(CaptureStepError::CheckoutMismatch);
             }
-            let named = read_git_common_folder(git, place, &self.checkout_root, None).await?;
-            let common = resolve_symlinks(named).await?;
-            let identity = CheckoutIdentity::sample_here(
-                git,
-                &self.execution_root,
-                &self.checkout_root,
-                Some(&common),
-            )
-            .await
-            .map_err(CaptureStepError::CheckoutUnresolved)?;
-            self.repository = Repository::Project {
-                common: Some(common),
-                worktree_id: None,
-                identity: Box::new(identity),
-            };
+            *self = Self::bind_git(git, place, &self.checkout_root)
+                .await
+                .map_err(CaptureStepError::CheckoutUnresolved)?;
         }
         Ok(())
     }
@@ -308,6 +407,11 @@ impl CheckoutSource {
         matches!(self.repository, Repository::Project { common: None, .. })
     }
 
+    /// Whether a managed Git folder still needs an opening observation.
+    pub fn is_unbound_git(&self) -> bool {
+        matches!(self.repository, Repository::UnboundGit)
+    }
+
     /// The Git directory admitted at setup, absent outside a Git project.
     pub fn common(&self) -> Option<&Path> {
         match &self.repository {
@@ -321,6 +425,138 @@ impl CheckoutSource {
     pub(crate) fn is_ambiguous(&self) -> bool {
         matches!(&self.repository, Repository::Project { identity, .. }
             if !identity.allows_capture())
+    }
+
+    /// Keep the admission when following a mount carry. A moved linked checkout
+    /// must still have its original record and directory in the owner's rows.
+    /// Returns none on mismatch and fails if the stored owner cannot be read.
+    pub fn for_restore(
+        mut self,
+        reader: &rusqlite::Connection,
+        place: Option<&Place>,
+        mounted: &WorkingFolderRepository,
+        carried: bool,
+    ) -> rusqlite::Result<Option<Self>> {
+        if self.is_ambiguous() {
+            return Ok(None);
+        }
+        let Repository::Project {
+            identity,
+            common,
+            worktree_id,
+        } = &mut self.repository
+        else {
+            return Ok(None);
+        };
+        let root = mounted.checkout();
+        if (mounted.vcs_type == VcsType::Git) != common.is_some()
+            || mounted
+                .checkout_tree
+                .is_some_and(|id| Some(id) != *worktree_id)
+        {
+            return Ok(None);
+        }
+        if let Some(tree) = *worktree_id {
+            let owners = read_checkout_owners(reader, mounted.repo_mount_id, Some(tree))?;
+            let [owner] = owners.as_slice() else {
+                return Ok(None);
+            };
+            if !same_location(place, &owner.checkout, root)
+                || !identity
+                    .linked()
+                    .is_some_and(|old| old.same_moved_tree(&owner.registration))
+            {
+                return Ok(None);
+            }
+            identity.root = CheckoutRoot::Linked(Box::new(owner.registration.clone()));
+        }
+        if self.checkout_root.as_os_str() != root.as_os_str() {
+            if !carried && worktree_id.is_none() && !same_location(place, &self.checkout_root, root)
+            {
+                return Ok(None);
+            }
+            let Some(execution) =
+                rebased_path(place, &self.execution_root, &self.checkout_root, root)
+            else {
+                return Ok(None);
+            };
+            self.checkout_root = root.to_owned();
+            self.execution_root = execution.into();
+        }
+        if let Some(expected) = &mounted.common {
+            if !carried
+                && !common
+                    .as_ref()
+                    .is_some_and(|old| same_location(place, old, expected))
+            {
+                return Ok(None);
+            }
+            *common = Some(expected.clone());
+        }
+        Ok(Some(self))
+    }
+
+    /// Check the bound admission once on its own disk. A path alone never
+    /// authorizes a file edit or restore. Fails on any missing or changed evidence.
+    pub async fn verify_bound(&self, git: &GitRunner, place: Option<&Place>) -> io::Result<()> {
+        if self.identity().is_none() {
+            return Err(io::Error::other(CaptureStepError::CheckoutMismatch));
+        }
+        if let Some(distribution) = distribution_place(place) {
+            return super::distribution::verify(git, distribution, self).await;
+        }
+        self.verify(git, place)
+            .await
+            .map(drop)
+            .map_err(io::Error::other)
+    }
+
+    /// Repeat the identity checks on a blocking worker immediately before publication.
+    /// Fails when a verified folder, registration or fallback anchor has changed.
+    pub fn require_original(&self) -> io::Result<()> {
+        let mismatch = || io::Error::other(CaptureStepError::CheckoutMismatch);
+        let identity = self.identity().ok_or_else(mismatch)?;
+        let root = &self.checkout_root;
+        if real_path(root)? != *root || self.is_ambiguous() {
+            return Err(mismatch());
+        }
+        if let Some(nested) = identity.nested
+            && (real_path(&self.execution_root)? != self.execution_root
+                || DirectoryIdentity::read(&self.execution_root)? != nested)
+        {
+            return Err(mismatch());
+        }
+        match &identity.root {
+            CheckoutRoot::Linked(owner) => {
+                owner.require_pair(root, self.common().ok_or_else(mismatch)?)?;
+            }
+            CheckoutRoot::Folder(folder) => {
+                if DirectoryIdentity::read(root)? != folder.checkout
+                    || self.common().map(DirectoryIdentity::read).transpose()? != folder.common
+                {
+                    return Err(mismatch());
+                }
+                if let Some(common) = self.common() {
+                    // A main checkout can use a separate Git directory. The
+                    // original directory still existing does not prove it is linked.
+                    let entry = root.join(crate::git::GIT_ENTRY_NAME);
+                    if entry != common {
+                        let bytes = read_pointer_here(&entry)?.ok_or_else(mismatch)?;
+                        let named = parse_git_file(&entry, &bytes)?.ok_or_else(mismatch)?;
+                        if real_path(&named)? != common {
+                            return Err(mismatch());
+                        }
+                    }
+                }
+                if let Some(config) = folder.config
+                    && link_facts(self.common().ok_or_else(mismatch)?, REPOSITORY_CONFIG)?
+                        != Some(config)
+                {
+                    return Err(mismatch());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Check a batch of undo evidence on its own disk. Refuse to publish
@@ -348,7 +584,11 @@ impl CheckoutSource {
     ) -> Result<Option<PathBuf>, CaptureStepError> {
         let mismatch = CaptureStepError::CheckoutMismatch;
         let root = &self.checkout_root;
-        if !root.is_absolute() || !self.execution_root.is_absolute() || self.is_ambiguous() {
+        if !root.is_absolute()
+            || !self.execution_root.is_absolute()
+            || self.common().is_some_and(|common| !common.is_absolute())
+            || self.is_ambiguous()
+        {
             return Err(mismatch);
         }
         if resolve_symlinks(root.clone()).await? != *root {

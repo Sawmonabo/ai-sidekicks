@@ -749,19 +749,18 @@ impl DaemonProcess {
                 .turn_capture
                 .start(&followers, async move { recovered.notified().await }),
         );
-        // Settles what the last stop left before any other follow of the log or any folder watch
-        // starts.
+        // Settle the last stop before other log followers or folder watches start.
         let has_recovery_run = self
             .recovery
             .as_ref()
             .expect("the recovery pass is built with the start's inputs")
             .run(&self.work_stop)
             .await;
-        // A recovery pass the stop ended or that failed may have left a damaged session unmarked,
-        // so the capture's pass is left for the stop to cut, and the next start lists those turn
-        // ends.
+        // An incomplete pass can leave damaged sessions unmarked. Defer capture and
+        // interrupted cloud patches to the next start in that case.
         if has_recovery_run {
             recovery_ran.notify_one();
+            inputs.cloud.recover(&self.work_stop).await;
         }
         // Right after the recovery pass, so the sweep reads what the last stop left before the
         // session services' follows begin.
@@ -769,7 +768,7 @@ impl DaemonProcess {
         // After the pass, so no read or window start meets a run the last stop left live.
         provider_accounts.start(&followers).await?;
         self.provider_accounts = Some(provider_accounts);
-        inputs.cloud.resume().await;
+        inputs.cloud.poller.resume().await;
         // After the pass too, so the repricing's start pass meets no run the last stop left live.
         self.pricing = Some(pricing.start(&self.work_stop, !is_isolated));
         // After the sweep, so a delivery the stop left pending is decided before it is sent.

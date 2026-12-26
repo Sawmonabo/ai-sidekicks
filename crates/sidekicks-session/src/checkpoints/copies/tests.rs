@@ -18,7 +18,7 @@ fn an_unreadable_file_is_an_error_never_an_absence() {
     let store = CopyStore::open(owner.path()).expect("the copies folder opens");
 
     let failure = store
-        .keep_file_copy(&source)
+        .keep_relative(owner.path(), std::path::Path::new("source"), || Ok(()))
         .expect_err("an unreadable file is no absence");
     assert!(matches!(failure, FileCopyError::Io(_)), "{failure:?}");
     assert!(copy_names(&store).is_empty(), "nothing is copied");

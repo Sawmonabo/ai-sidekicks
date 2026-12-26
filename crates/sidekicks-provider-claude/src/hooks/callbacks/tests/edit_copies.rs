@@ -11,7 +11,9 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_provider::driver::run_control::HelperStopReason;
 use sidekicks_provider::driver::test_registry::fixed_session_id;
 use sidekicks_provider::port::command_capture::unregistered_capture;
-use sidekicks_provider::port::edit_checkpoint::{EditCheckpoint, EditCheckpointRequest};
+use sidekicks_provider::port::edit_checkpoint::{
+    EditCaller, EditCheckpoint, EditCheckpointRequest,
+};
 use sidekicks_provider::process_identity::TEST_PROVIDER_PROCESS;
 use sidekicks_std::mutex_lock::lock;
 
@@ -40,6 +42,8 @@ fn write_input(agent_id: Option<&str>, path: &Path, tool_use_id: &str) -> Value 
 // The edit of `path` by the call `tool_use_id` in the fixed session.
 fn edit_of(path: PathBuf, tool_use_id: &str) -> EditCheckpointRequest {
     EditCheckpointRequest {
+        caller: EditCaller::Unidentified,
+        distribution: None,
         session_id: fixed_session_id(),
         path,
         tool_call_id: Some(ToolCallId::new(tool_use_id.to_owned()).expect("a call id")),
@@ -112,7 +116,7 @@ async fn a_released_helper_edit_is_copied_before_its_answer_only_when_passed() {
     let command_windows = Arc::new(ClaudeCommandWindows::new(unregistered_capture()));
 
     answer_released_callbacks(
-        Some(&port),
+        (Some(&port), None),
         &command_windows,
         &*channel,
         &session_id,
@@ -133,7 +137,7 @@ async fn a_released_helper_edit_is_copied_before_its_answer_only_when_passed() {
         let channel = Arc::clone(&channel);
         async move {
             answer_released_callbacks(
-                Some(&port),
+                (Some(&port), None),
                 &command_windows,
                 &*channel,
                 &session_id,

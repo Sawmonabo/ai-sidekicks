@@ -574,9 +574,10 @@ impl<W: Watcher + Send + Sync + 'static> PendingFolderMoves for SessionWorkingFo
     fn commit_tree_move<'a>(&'a self, change: TreeMoveWrite<'a>) -> BoxFuture<'a, TreeMoveResult> {
         async move {
             let path = FilesystemPath::new(change.new_root.to_string_lossy().into_owned())?;
-            Ok(self
-                .commit_move(change.tree, &path, change.statements)
-                .await?)
+            let checkpoint = crate::checkpoints::store::relocation::move_tree_versions(&change);
+            let mut statements = change.statements;
+            statements.push(checkpoint);
+            Ok(self.commit_move(change.tree, &path, statements).await?)
         }
         .boxed()
     }

@@ -61,12 +61,23 @@ pub(super) struct ClientParams<'line> {
     /// The destination of a file copy.
     #[serde(borrow)]
     pub(super) destination_path: Option<&'line RawValue>,
+    /// Whether a copy or removal includes directory contents.
+    #[serde(borrow)]
+    pub(super) recursive: Option<&'line RawValue>,
     /// Whether a file operation follows symbolic links.
     #[serde(borrow)]
     pub(super) follow_symlinks: Option<&'line RawValue>,
     /// Whether an open replaces the file or reads it.
     #[serde(borrow)]
     pub(super) mode: Option<&'line RawValue>,
+    /// Whole-file bytes of a write.
+    #[serde(borrow)]
+    pub(super) data_base64: Option<&'line RawValue>,
+    /// Bytes and position of a block in a replacement handle.
+    #[serde(borrow)]
+    pub(super) chunk: Option<&'line RawValue>,
+    #[serde(borrow)]
+    pub(super) offset: Option<&'line RawValue>,
     /// The http request the message names, as raw JSON.
     #[serde(borrow)]
     pub(super) request_id: Option<&'line RawValue>,
@@ -115,6 +126,8 @@ pub(super) struct ExecutorParams<'line> {
 /// An answer's refusal, as far as the relay reads it.
 #[derive(Deserialize)]
 struct RefusedRequest {
+    /// The executor's machine-readable refusal.
+    code: Option<i64>,
     /// The refusal in words.
     message: Option<String>,
 }
@@ -141,6 +154,15 @@ impl<'line, Params> RoutedMessage<'line, Params> {
             result: self.result,
             error: self.error,
         }
+    }
+
+    /// The native executor maps only NotFound to this RPC error.
+    pub(super) fn file_not_found(&self) -> bool {
+        self.result.is_none()
+            && self
+                .error
+                .and_then(|error| serde_json::from_str::<RefusedRequest>(error.get()).ok())
+                .is_some_and(|error| error.code == Some(-32004))
     }
 
     /// The words of an answer's refusal; `None` where it gave none.

@@ -8,6 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::VariantArray;
 
+use crate::event::version::EVENT_FIELD_MAX_LEN;
 use crate::free_form_string::FilesystemPath;
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::method::methods;
@@ -18,7 +19,7 @@ use crate::session::methods::SessionTargetRequest;
 use crate::session::restore::SnapshotId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::web_address::HttpsAddress;
-use crate::wire::integer::BoundedInt;
+use crate::wire::integer::{BoundedInt, SafeInt};
 use crate::wire::literal;
 use crate::wire::text::{FreeFormText, NonBlankText, NonEmptyText, branded_text};
 use crate::wire::{NullableSchema, nullable};
@@ -41,6 +42,9 @@ branded_text! {
 
 /// One attempt of a cloud task, counted from 1.
 pub type CloudTaskAttempt = BoundedInt<1, CLOUD_TASK_ATTEMPTS_MAX>;
+
+/// The event id of the latest claim, or of the submitting message before the first claim.
+pub type CloudTaskRevision = FreeFormText<EVENT_FIELD_MAX_LEN>;
 
 /// The label of a cloud environment, as the account's tasks name it or as typed.
 pub type CloudEnvironmentLabel = FreeFormText<CLOUD_ENVIRONMENT_LABEL_MAX_LEN>;
@@ -410,14 +414,24 @@ pub enum CloudTaskApplyResponse {
     },
 }
 
-/// A file checkpoint saved for a cloud task before Git changes the checkout.
+/// Exclusive claim on one ready attempt before any file is published.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CloudTaskCheckpointedPayload {
-    /// Which task is being brought back.
-    pub task_id: CloudTaskId,
+    /// The exact report reviewed before preparing the patch.
+    pub task: CloudTaskReported,
+    /// The first task read's revision, which an intervening Undo cannot restore.
+    pub revision: CloudTaskRevision,
+    /// Which attempt produced the patch.
+    pub attempt: CloudTaskAttempt,
     /// The checkpoint that can undo this application.
     pub snapshot_id: SnapshotId,
+    /// Checkout-relative paths in checkpoint version order.
+    pub planned_paths: Vec<FilesystemPath>,
+    /// Paths the merge could not prepare.
+    pub skipped_paths: Vec<FilesystemPath>,
+    /// Prepared paths containing conflicts.
+    pub conflicting_paths: Vec<FilesystemPath>,
 }
 
 /// The `cloud.task.updated` payload: cloud work was sent, its provider reported a new state, or it
@@ -428,6 +442,22 @@ pub struct CloudTaskCheckpointedPayload {
 pub struct CloudTaskUpdatedPayload {
     /// The work.
     pub task: CloudWork,
+    /// The claim released after verifying that no file changed.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SnapshotId")]
+    pub released_snapshot_id: Option<SnapshotId>,
+    /// The number of saved versions Undo must account for on an applied or partial result.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<1>")]
+    pub retained_file_count: Option<SafeInt<1>>,
 }
 
 methods! {

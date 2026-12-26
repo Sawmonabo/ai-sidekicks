@@ -119,6 +119,7 @@ pub(super) struct RelayConnectionId(u64);
 // method's table: the one it minted, forgotten when the mint is refused, or the handle a close
 // names, forgotten at its answer; and whether an http request streams its body.
 struct ClientRequest {
+    file_answer: Option<super::write_hold::confirmation::FileAnswer>,
     connection: RelayConnectionId,
     client_id: Box<str>,
     method: ClientMethod,
@@ -509,6 +510,7 @@ impl CodexExecutor {
         client_requests.insert(
             relay_request_id,
             ClientRequest {
+                file_answer: None,
                 connection,
                 client_id: id.get().into(),
                 method,

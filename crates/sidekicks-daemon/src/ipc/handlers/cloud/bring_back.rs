@@ -1,13 +1,14 @@
 //! A task changes the session's checkout under a file checkpoint. A conversation instead
 //! becomes a separate session in a fresh worktree.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sidekicks_contracts::cloud::{
-    CloudBringBack, CloudSession, CloudTaskApplyResponse, CloudTaskAttemptRequest,
-    CloudTaskCheckpointedPayload, CloudTaskDiffReadResponse, CloudTaskId, CloudTaskReported,
-    CloudTaskState, CloudWork,
+    CloudBringBack, CloudSession, CloudTaskApplyResponse, CloudTaskAttempt,
+    CloudTaskAttemptRequest, CloudTaskCheckpointedPayload, CloudTaskDiffReadResponse,
+    CloudTaskReported, CloudTaskRevision, CloudTaskState, CloudTaskUpdatedPayload, CloudWork,
 };
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -16,6 +17,7 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::session::restore::SnapshotId;
 use sidekicks_contracts::transcript::turn_attribution::RUN_START_POSITION;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -24,17 +26,27 @@ use sidekicks_contracts::worktree::lifecycle::{WorktreeId, WorktreeRetireRequest
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::cloud::ProviderCloudTasks;
+use sidekicks_session::checkpoints::after_images::{
+    PendingPatchCopies, complete_patch, record_patch,
+};
 use sidekicks_session::checkpoints::copies::{COPIES_LOCK, CopyStore, FileCopyOutcome};
 use sidekicks_session::checkpoints::schema::{CheckpointVersionContent, CheckpointVersionLeg};
 use sidekicks_session::checkpoints::store::{
     CheckpointVersion, insert_anchor_checkpoint_statement, insert_version_statement,
 };
-use sidekicks_std::file::real_location::resolve_real_location;
-use sidekicks_std::keyed_lock::KeyedLock;
+use sidekicks_session::run::checkout::RunCheckout;
+use sidekicks_std::keyed_lock::read_write::KeyReadHold;
+use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_store::data_folder::session_storage_folder;
-use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
+use sidekicks_store::database::schema::session_directory::read_session_state_through;
+use sidekicks_store::database::writer::WriteError;
+use sidekicks_store::events::log_service::EventAppendError;
+use sidekicks_store::events::session::appender::{
+    SessionEventAppendError, SessionEventDraft, SessionEventLinkage,
+};
 use sidekicks_workspace::git::apply::CheckedPatch;
 use sidekicks_workspace::git::process::GitRunner;
+use sidekicks_workspace::git::turn_snapshot::folder_work::OwnerFolderWork;
 use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 use sidekicks_workspace::git::worktree::creation::{
     CreateWorktreeInput, NameCollision, WorktreeCreator, WorktreeNameRequest,
@@ -42,7 +54,9 @@ use sidekicks_workspace::git::worktree::creation::{
 use sidekicks_workspace::git::worktree::naming::suggest_tail_for;
 use sidekicks_workspace::git::worktree::removal::WorktreeRemoval;
 
-use super::{CloudMethods, first_attempt, internal, not_ready, unavailable, update};
+use super::{
+    CloudMethods, CloudReadError, WorkUse, first_attempt, internal, not_ready, unavailable,
+};
 use crate::ipc::handlers::session::import::SessionImports;
 
 /// Services shared with the ordinary worktree, import and Undo methods.
@@ -51,6 +65,10 @@ pub(crate) struct BringBack {
     pub(crate) git: GitRunner,
     /// The shared checkout hold for a merge and its checkpoint.
     pub(crate) checkout_lock: Arc<KeyedLock<PathBuf>>,
+    /// Exclude a concurrent purge until the claim is durable and settled.
+    pub(crate) transition_lock: Arc<KeyedLock<SessionId>>,
+    /// Keep blocking copy and publication calls under the daemon stop.
+    pub(crate) folder_work: OwnerFolderWork,
     /// Parent of each session's checkpoint copies.
     pub(crate) data_folder: PathBuf,
     /// Makes a clean checkout for a returned conversation.
@@ -67,7 +85,7 @@ impl CloudMethods {
         &self,
         request: CloudTaskAttemptRequest,
     ) -> Result<CloudTaskDiffReadResponse, HandlerError> {
-        let (account, work) = self.work(request.task_id.clone()).await?;
+        let (account, work, _) = self.work(request.task_id.clone(), WorkUse::Read).await?;
         match work {
             CloudWork::Task(task) => self.attempt(account, &task, request).await,
             CloudWork::FailedTask(_) => Err(not_ready().into()),
@@ -118,8 +136,8 @@ impl CloudMethods {
         &self,
         request: CloudTaskAttemptRequest,
     ) -> Result<CloudTaskApplyResponse, HandlerError> {
-        let (account, work) = self.work(request.task_id.clone()).await?;
-        let mut task = match work {
+        let (account, work, revision) = self.work(request.task_id.clone(), WorkUse::Apply).await?;
+        let task = match work {
             CloudWork::Task(task) => task,
             CloudWork::FailedTask(_) => return Err(not_ready().into()),
             CloudWork::Session(session) => return self.pull(account, session).await,
@@ -130,118 +148,226 @@ impl CloudMethods {
             ));
         }
         let diff = self.attempt(account, &task, request).await?;
+        let _transition = self.active_session(task.session_id).await?;
         let folder = self.folder(task.session_id).await?;
-        let root = folder
-            .working_folder
-            .ok_or_else(|| apply_failed("The session has no working folder."))?;
+        let repository = folder
+            .repository
+            .as_ref()
+            .ok_or_else(|| apply_failed("The project is no longer attached"))?;
+        let source =
+            CheckoutSource::project(&self.bring_back.git, &self.poller.store.reads, &folder)
+                .await
+                .map_err(apply_failed)?
+                .ok_or_else(|| apply_failed("Working folder changed"))?;
+        let checkout = RunCheckout {
+            source,
+            place: folder.place.clone(),
+            repo_mount_id: repository.repo_mount_id,
+            lineage_id: repository.lineage_id,
+        };
+        let copies = Arc::new(COPIES_LOCK.read(task.session_id).await);
         let mut patch = CheckedPatch::prepare(
             &self.bring_back.checkout_lock,
-            self.bring_back.git.clone(),
-            folder.place.clone(),
-            &root,
+            &self.bring_back.git,
+            folder.place.as_ref(),
+            &checkout.source,
             diff.diff,
         )
         .await
         .map_err(apply_failed)?;
         // The preceding application may have finished while this one waited for the checkout.
-        if self.work(task.task_id.clone()).await?.1 != CloudWork::Task(task.clone()) {
+        let (_, current, seen) = self.work(task.task_id.clone(), WorkUse::Apply).await?;
+        if seen != revision || current != CloudWork::Task(task.clone()) {
             return Err(apply_failed("The task changed while bringing it back."));
         }
-        let snapshot_id = self
-            .checkpoint(
-                &patch,
-                folder.place.as_ref(),
-                task.session_id,
-                task.task_id.clone(),
-            )
+        let claim = self
+            .checkpoint(&mut patch, &checkout, task, revision, diff.attempt, &copies)
             .await?;
-        let result = patch.apply().await.map_err(apply_failed)?;
-        let writes = patch
-            .paths()
-            .map(|path| Ok((snapshot_id.clone(), stored_path(&path)?)))
-            .collect::<Result<Vec<_>, HandlerError>>()?;
-        let transactional_prelude = sidekicks_session::checkpoints::after_images::capture_writes(
+        if self.folder(claim.task.session_id).await? != folder {
+            let missed = claim.planned_paths.iter().cloned().collect();
+            self.finish(claim, Some(missed)).await?;
+            return Err(apply_failed("Working folder changed"));
+        }
+        // If the guest timed out or the completion append fails, leave the durable
+        // claim for reconciliation. A retry cannot publish this patch again.
+        let missed = patch
+            .apply(&self.bring_back.folder_work)
+            .await
+            .map_err(apply_failed)?;
+        let bring_back = self
+            .finish(claim, Some(missed))
+            .await?
+            .ok_or_else(|| apply_failed("The working files changed."))?;
+        Ok(CloudTaskApplyResponse::Task { bring_back })
+    }
+
+    async fn active_session(
+        &self,
+        session: SessionId,
+    ) -> Result<KeyHold<'_, SessionId>, HandlerError> {
+        let hold = self.bring_back.transition_lock.acquire(session).await;
+        let state = read_session_state_through::<CloudReadError>(&self.poller.store.reads, session)
+            .await
+            .map_err(internal)?;
+        if (self.read_bound)(&session).is_some()
+            || matches!(
+                state,
+                None | Some(SessionState::PurgeRequested | SessionState::Closed)
+            )
+        {
+            return Err(not_ready().into());
+        }
+        Ok(hold)
+    }
+
+    /// Resolve a startup claim without reapplying the patch. An unreadable
+    /// checkout keeps its claim for a later recovery.
+    pub(super) async fn recover_bring_back(
+        &self,
+        claim: CloudTaskCheckpointedPayload,
+    ) -> Result<(), HandlerError> {
+        let _transition = self.active_session(claim.task.session_id).await?;
+        let _copies = COPIES_LOCK.read(claim.task.session_id).await;
+        self.finish(claim, None).await?;
+        Ok(())
+    }
+
+    async fn finish(
+        &self,
+        claim: CloudTaskCheckpointedPayload,
+        missed: Option<BTreeSet<FilesystemPath>>,
+    ) -> Result<Option<CloudBringBack>, HandlerError> {
+        let result = complete_patch(
+            &self.bring_back.checkout_lock,
+            &self.poller.store.reads,
             &self.bring_back.git,
-            folder.place.as_ref(),
-            CheckoutSource::unbound_git(patch.root()),
-            writes,
+            &self.bring_back.folder_work,
+            &claim,
+            missed,
         )
-        .await;
-        let bring_back = if result.skipped.is_empty() && result.conflicts.is_empty() {
-            CloudBringBack::Applied { snapshot_id }
+        .await
+        .map_err(internal)?;
+        let mut task = claim.task;
+        let snapshot_id = claim.snapshot_id;
+        // A successful withdrawal can leave a kept copy without a version.
+        let _removed =
+            (!result.statements.is_empty()).then(|| PendingPatchCopies::new(task.session_id));
+        let (released_snapshot_id, retained_file_count) = if result.untouched {
+            (Some(snapshot_id), None)
         } else {
-            CloudBringBack::Partial {
-                snapshot_id,
-                skipped_paths: result.skipped,
-                conflicting_paths: result.conflicts,
-            }
+            let retained = claim.planned_paths.len() - result.statements.len();
+            let bring_back = if result.skipped.is_empty() && result.conflicts.is_empty() {
+                CloudBringBack::Applied { snapshot_id }
+            } else {
+                CloudBringBack::Partial {
+                    snapshot_id,
+                    skipped_paths: result.skipped,
+                    conflicting_paths: result.conflicts,
+                }
+            };
+            task.bring_back = Some(bring_back);
+            (
+                None,
+                Some(SafeInt::<1>::new(retained as u64).expect("a nonempty file checkpoint")),
+            )
         };
-        task.bring_back = Some(bring_back.clone());
-        let draft = update(task.session_id, CloudWork::Task(task))?;
+        let bring_back = task.bring_back.clone();
+        let draft = SessionEventDraft::of_session(
+            task.session_id,
+            &SessionEvent::CloudTaskUpdated(CloudTaskUpdatedPayload {
+                task: CloudWork::Task(task),
+                released_snapshot_id,
+                retained_file_count,
+            }),
+        )
+        .map_err(internal)?;
         self.poller
             .appender
             .append(
                 draft,
                 SessionEventLinkage {
-                    transactional_prelude,
+                    transactional_prelude: result.statements,
                     ..SessionEventLinkage::default()
                 },
             )
             .await
             .map_err(internal)?;
-        Ok(CloudTaskApplyResponse::Task { bring_back })
+        Ok(bring_back)
     }
 
     async fn checkpoint(
         &self,
-        patch: &CheckedPatch<'_>,
-        place: Option<&Place>,
-        session: SessionId,
-        task_id: CloudTaskId,
-    ) -> Result<SnapshotId, HandlerError> {
-        let _copies = COPIES_LOCK.read(session).await;
-        let paths = if let Some(Place::Wsl(distribution)) = place {
-            let mut kept = Vec::new();
-            for path in patch.paths() {
-                let (parent, copy) = CopyStore::keep_in_distribution(
-                    self.bring_back.git.spawner(),
-                    distribution,
-                    session,
-                    &path,
-                    Some(patch.root()),
-                )
-                .await
-                .map_err(apply_failed)?;
+        patch: &mut CheckedPatch<'_>,
+        checkout: &RunCheckout,
+        task: CloudTaskReported,
+        revision: CloudTaskRevision,
+        attempt: CloudTaskAttempt,
+        copies: &Arc<KeyReadHold<'static, SessionId>>,
+    ) -> Result<CloudTaskCheckpointedPayload, HandlerError> {
+        let session = task.session_id;
+        // Both the sweep hold and failed-keep marker must outlive a
+        // cancelled caller while a blocking copy is completing.
+        let pending = (PendingPatchCopies::new(session), Arc::clone(copies));
+        let folder = session_storage_folder(&self.bring_back.data_folder, &session);
+        let paths: Vec<_> = patch.paths().collect();
+        let (paths, (pending, _copies)) = if matches!(&checkout.place, Some(Place::Wsl(_))) {
+            let mut pending = pending;
+            let mut kept = Vec::with_capacity(paths.len());
+            for (index, path) in paths.into_iter().enumerate() {
+                let (parent, file) = patch.guest_original(index).await.map_err(apply_failed)?;
+                let copy = if let Some((mode, bytes)) = file {
+                    let folder = folder.clone();
+                    let (copy, guard) = self
+                        .bring_back
+                        .folder_work
+                        .run_blocking(move || {
+                            let copies = CopyStore::open(&folder).map_err(apply_failed)?;
+                            let (hash, line_count) = copies
+                                .keep_copy_from(bytes.as_ref())
+                                .map_err(apply_failed)?;
+                            Ok::<_, HandlerError>((
+                                FileCopyOutcome::Copied {
+                                    hash,
+                                    line_count,
+                                    mode,
+                                },
+                                pending,
+                            ))
+                        })
+                        .await
+                        .map_err(internal)??;
+                    pending = guard;
+                    copy
+                } else {
+                    FileCopyOutcome::Gone {
+                        creation_mode: None,
+                    }
+                };
                 kept.push((path, parent, copy));
             }
-            kept
+            (kept, pending)
         } else {
-            let folder = session_storage_folder(&self.bring_back.data_folder, &session);
-            let mut paths = Vec::new();
-            for path in patch.paths() {
-                let parent = resolve_real_location(path.parent().expect("a path in the checkout"))
-                    .await
-                    .map_err(apply_failed)?;
-                if !parent.starts_with(patch.root()) {
-                    return Err(apply_failed("A patch path leaves the checkout."));
-                }
-                paths.push((path, parent));
-            }
-            tokio::task::spawn_blocking(move || {
-                let copies = CopyStore::open(&folder).map_err(apply_failed)?;
-                paths
-                    .into_iter()
-                    .map(|(path, parent)| {
-                        let copy = copies.keep_file_copy(&path).map_err(apply_failed)?;
-                        Ok((path, parent, copy))
-                    })
-                    .collect::<Result<Vec<_>, HandlerError>>()
-            })
-            .await
-            .map_err(internal)??
+            let source = checkout.source.clone();
+            self.bring_back
+                .folder_work
+                .run_blocking(move || {
+                    let copies = CopyStore::open(&folder).map_err(apply_failed)?;
+                    let kept = paths
+                        .into_iter()
+                        .map(|path| {
+                            let (parent, copy) = copies
+                                .keep_file_copy(&source, &path)
+                                .map_err(apply_failed)?;
+                            Ok((path, parent, copy))
+                        })
+                        .collect::<Result<Vec<_>, HandlerError>>()?;
+                    Ok::<_, HandlerError>((kept, pending))
+                })
+                .await
+                .map_err(internal)??
         };
         // A separate run key keeps this point out of the session's active turn. The event,
-        // point and file rows are durable together before Git may change a single file.
+        // point and file rows are durable together before publication.
         let id = mint_uuid_v7();
         let snapshot_id = SnapshotId::new(id.to_string()).expect("a UUID is a snapshot id");
         let run = RunId::try_from(id).expect("a UUID is a run id");
@@ -254,26 +380,31 @@ impl CloudMethods {
             None,
             None,
         )];
-        for (path, parent, copy) in paths {
-            let content = match copy {
-                FileCopyOutcome::Gone => CheckpointVersionContent::Created,
-                FileCopyOutcome::Copied {
-                    hash,
-                    mode,
-                    line_count,
-                } => CheckpointVersionContent::Copy {
-                    hash,
-                    mode,
-                    line_count,
-                },
-                FileCopyOutcome::Link | FileCopyOutcome::SpecialFile => {
+        for ((path, parent, copy), change) in paths.into_iter().zip(patch.changes()) {
+            let content = match (copy, &change.before) {
+                (FileCopyOutcome::Gone { .. }, None) => CheckpointVersionContent::Created,
+                (
+                    FileCopyOutcome::Copied {
+                        hash,
+                        mode,
+                        line_count,
+                    },
+                    Some(file),
+                ) if hash.as_str() == file.digest && mode == file.mode => {
+                    CheckpointVersionContent::Copy {
+                        hash,
+                        mode,
+                        line_count,
+                    }
+                }
+                _ => {
                     return Err(apply_failed(format!(
                         "Cannot keep a copy of {}.",
                         path.display()
                     )));
                 }
             };
-            statements.push(insert_version_statement(
+            let insert = insert_version_statement(
                 &snapshot_id,
                 &CheckpointVersion {
                     path: stored_path(&path)?,
@@ -283,14 +414,31 @@ impl CloudMethods {
                     window_id: None,
                     tool_call_id: None,
                 },
-            ));
+            );
+            statements.push(insert);
+            statements.push(record_patch(&snapshot_id, checkout, change));
         }
+        let claim = CloudTaskCheckpointedPayload {
+            task,
+            revision,
+            attempt,
+            snapshot_id,
+            planned_paths: patch
+                .changes()
+                .iter()
+                .map(|change| change.name.clone())
+                .collect(),
+            skipped_paths: patch.skipped(),
+            conflicting_paths: patch
+                .changes()
+                .iter()
+                .filter(|change| change.conflict)
+                .map(|change| change.name.clone())
+                .collect(),
+        };
         let draft = SessionEventDraft::of_session(
             session,
-            &SessionEvent::CloudTaskCheckpointed(CloudTaskCheckpointedPayload {
-                task_id,
-                snapshot_id: snapshot_id.clone(),
-            }),
+            &SessionEvent::CloudTaskCheckpointed(claim.clone()),
         )
         .map_err(internal)?;
         self.poller
@@ -303,8 +451,14 @@ impl CloudMethods {
                 },
             )
             .await
-            .map_err(internal)?;
-        Ok(snapshot_id)
+            .map_err(|error| match error {
+                SessionEventAppendError::Append(EventAppendError::Write(WriteError::Refused {
+                    ..
+                })) => apply_failed("The task changed while bringing it back."),
+                error => internal(error),
+            })?;
+        pending.recorded();
+        Ok(claim)
     }
 
     async fn pull(

@@ -23,6 +23,7 @@
               scratch volume's `mount`, the boot id's `sysctl`, the \
               Windows host-name, free-room, volume-root (`GetVolumePathNameW`, `GetDriveTypeW`) \
               and file-information calls, Linux directory handles (`name_to_handle_at`), \
+              Linux directory default ACL reads (`fgetxattr`), \
               non-replacing renames on Linux (`renameat2`) and \
               macOS (`renameatx_np`), file moves and removal on Windows (`MoveFileExW`, \
               `SetFileInformationByHandle`), the opening \

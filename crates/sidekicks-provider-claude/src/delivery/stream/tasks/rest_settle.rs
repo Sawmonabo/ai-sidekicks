@@ -42,6 +42,6 @@ impl ClaudeDeliveryStream {
                 })
             })
             .collect();
-        self.close_held_calls_directly(session_id, ends).await;
+        self.close_held_calls_directly(session_id, None, ends).await;
     }
 }

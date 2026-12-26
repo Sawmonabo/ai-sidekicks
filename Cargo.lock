@@ -9489,6 +9489,7 @@ dependencies = [
  "lru 0.19.0",
  "memchr",
  "opentelemetry-proto",
+ "percent-encoding",
  "process-wrap",
  "rstest",
  "rusqlite",

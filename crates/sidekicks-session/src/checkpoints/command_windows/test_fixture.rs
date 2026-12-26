@@ -98,6 +98,20 @@ impl Fixture {
         let run_key = run_id.to_string();
         let session_key = fixture.session_id.to_string();
         let git_common_dir = repository.join(".git");
+        rows.execute(
+            "UPDATE repo_mounts SET canonical_root = ?1, metadata = json_object('commonDir', ?2)
+              WHERE id = (SELECT repo_mount_id FROM workspaces WHERE id = 'workspace')",
+            [utf8(&repository), utf8(&git_common_dir)],
+        )
+        .expect("the mount names the test repository");
+        rows.execute(
+            "INSERT INTO workspaces (id, session_id, repo_mount_id, execution_mode, fs_root,
+                                     state, created_at, updated_at)
+             SELECT ?1, ?2, repo_mount_id, 'boundRoot', ?3, 'ready', created_at, updated_at
+               FROM workspaces WHERE id = 'workspace'",
+            rusqlite::params![mint_uuid_v7().to_string(), session_key, utf8(&repository)],
+        )
+        .expect("the session works in the test repository");
         let identity = CheckoutIdentity::sample(
             fixture.packing.git(),
             None,
@@ -125,7 +139,9 @@ impl Fixture {
     /// The database, the log and the windows over `checkout`, with no row yet.
     pub(crate) async fn open(root: TempDir, git: GitRunner, checkout: PathBuf) -> Self {
         let database = TestDatabase::new(
-            schema_parts().with_parts(sidekicks_workflow::schema::schema_parts()),
+            schema_parts()
+                .with_parts(sidekicks_workflow::schema::schema_parts())
+                .with_part(sidekicks_provider::cloud::projection::schema_part()),
         );
         let log = open_log(&database, None).await;
         let floor_reports = Arc::new(GitFloorReports::default());

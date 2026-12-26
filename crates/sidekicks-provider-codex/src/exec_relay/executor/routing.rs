@@ -65,7 +65,18 @@ impl CodexExecutor {
             && let Some(id) = message.id
         {
             let watching = lock(&self.client_replies).remove(id.get());
-            let request = lock(&self.client_requests).remove(id.get());
+            let mut request = lock(&self.client_requests).remove(id.get());
+            if let Some(answer) = request
+                .as_mut()
+                .and_then(|request| request.file_answer.take())
+            {
+                answer(
+                    message
+                        .result
+                        .filter(|result| message.error.is_none() && result.get().starts_with('{')),
+                    message.file_not_found(),
+                );
+            }
             let (answer, mut unowned) = match &request {
                 Some(request) => {
                     let (answer, unowned) = self.client_answer(line, &message, id, request);
@@ -150,6 +161,21 @@ impl CodexExecutor {
                 length = line.len(),
                 "the Codex executor wrote a message with no method and no id"
             ),
+        }
+    }
+
+    /// Arm the exact outstanding relay request before releasing its line.
+    pub(in crate::exec_relay) fn observe_file(
+        &self,
+        id: &RawValue,
+        opening: Option<&str>,
+        answer: crate::exec_relay::write_hold::confirmation::FileAnswer,
+    ) {
+        if let Some(request) = lock(&self.client_requests).get_mut(id.get())
+            && opening.is_none_or(|handle| request.relay_id.as_deref() == Some(handle))
+            && request.file_answer.is_none()
+        {
+            request.file_answer = Some(answer);
         }
     }
 

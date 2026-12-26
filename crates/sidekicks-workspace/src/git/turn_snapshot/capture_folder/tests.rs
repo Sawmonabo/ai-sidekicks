@@ -93,7 +93,7 @@ async fn a_capture_writes_into_its_folder_and_leaves_the_repository_as_it_was() 
         .await
         .expect("the snapshot is committed");
     let written = checkout
-        .write_create_only_ref(snapshot_ref, &commit)
+        .write_create_only_ref(snapshot_ref, &commit, None)
         .await
         .expect("the ref is written");
 

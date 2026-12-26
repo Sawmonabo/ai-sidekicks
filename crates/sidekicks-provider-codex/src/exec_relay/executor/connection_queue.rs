@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{CodexExecutor, RelayConnectionId};
 use crate::exec_relay::session_environments::SessionEnvironment;
-use crate::exec_relay::write_hold::FileConnection;
+use crate::exec_relay::write_hold::{FileConnection, confirmation::Confirmations};
 
 /// How long a connection's writer may take nothing from its full queue before it is let go.
 pub(in crate::exec_relay) const QUEUE_STALL_BOUND: Duration = Duration::from_secs(10);
@@ -47,6 +47,7 @@ pub(super) struct ConnectionQueue {
     session_environment: Option<SessionEnvironment>,
     // File work waiting for a copy or a preceding request is bounded per connection.
     file_slots: Arc<Semaphore>,
+    confirmations: Arc<Confirmations>,
     spill: VecDeque<String>,
     spill_bytes: usize,
     // Whether a task hands the spill on, holding a line of it the while.
@@ -67,6 +68,7 @@ impl ConnectionQueue {
             closed,
             environment,
             session_environment,
+            confirmations: Arc::default(),
             file_slots: Arc::new(Semaphore::new(FileConnection::CAPACITY)),
             spill: VecDeque::new(),
             spill_bytes: 0,
@@ -133,6 +135,7 @@ impl CodexExecutor {
         let clients = lock(&self.clients);
         let queue = clients.get(&connection)?;
         Some(FileConnection {
+            confirmations: Arc::clone(&queue.confirmations),
             slots: Arc::clone(&queue.file_slots),
             closed: queue.closed.clone(),
             environment: queue.session_environment,

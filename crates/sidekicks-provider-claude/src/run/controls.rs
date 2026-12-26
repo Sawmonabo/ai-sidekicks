@@ -267,7 +267,10 @@ impl ClaudeRunControls {
             let resumed =
                 lock(&self.pauses).resume_helper(&session_id, route.agent_id.as_str(), None);
             answer_released_callbacks(
-                self.edit_checkpoint.port(),
+                (
+                    self.edit_checkpoint.port(),
+                    self.start.streams.get(session_id),
+                ),
                 &self.command_windows,
                 &*live.channel,
                 &session_id,

@@ -111,7 +111,8 @@ impl PartialEq for TreeRegistration {
     }
 }
 
-const REPOSITORY_CONFIG: &str = "config";
+/// The independent repository anchor on disks with ambiguous directory numbers.
+pub(crate) const REPOSITORY_CONFIG: &str = "config";
 
 impl TreeRegistration {
     /// The canonical text used for both the row and conditional writes.
@@ -240,6 +241,17 @@ impl TreeRegistration {
     /// checkout pointer while the checkout and record themselves stay the same.
     pub(crate) fn same_moved_tree(&self, other: &Self) -> bool {
         self.same_record(other) && self.checkout == other.checkout
+    }
+
+    /// The facts that must survive a move. A service-owned worktree may
+    /// renew its pointer under a verified move, a personal checkout may not.
+    pub(crate) fn snapshot_identity(&self, managed: bool) -> impl Serialize {
+        let pointer = if managed {
+            None
+        } else {
+            self.pointer.as_deref()
+        };
+        (&self.git_id, &self.record, self.checkout, pointer)
     }
 
     /// External movement cannot renew a missing birth date by directory

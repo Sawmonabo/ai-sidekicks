@@ -28,6 +28,9 @@ pub(crate) enum GitFeature {
     /// name, so the backup's read of an index and the clone's listing of its submodules never
     /// expand one.
     LsFilesSparse,
+    /// `GIT_ATTR_SOURCE` from 2.41 pins the attributes read by check-attr and
+    /// ls-files --format's eolattr field to the tree that Git checked out.
+    AttributeSource,
 }
 
 impl GitFeature {
@@ -38,6 +41,7 @@ impl GitFeature {
             Self::CoreFsync => 36,
             Self::SparseCheckoutCheckRules => 41,
             Self::LsFilesSparse => 35,
+            Self::AttributeSource => 41,
         };
         GitVersion {
             major: 2,

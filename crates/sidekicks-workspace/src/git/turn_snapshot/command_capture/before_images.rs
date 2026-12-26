@@ -1,11 +1,14 @@
-//! A command's before-images: the bytes each changed file held before the command, read from the
-//! before-capture's folder in groups whose answer stays within a bound, so the daemon holds about
-//! one group at a time. Every read runs against the capture folder with the repository's objects
-//! attached, so it works once the worktree is gone.
+//! Original file bytes from a capture or checkout. Read blobs in bounded groups so the
+//! daemon holds one group at a time. A capture keeps the repository's objects attached,
+//! so those reads still work once the worktree is gone.
 
+use std::collections::HashMap;
+use std::io;
 use std::ops::Range;
+use std::path::Path;
 
 use bytes::Bytes;
+use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 
@@ -14,8 +17,10 @@ use crate::git::cat_file::{
     BlobRequest, CatFileAnswerError, LONGEST_BLOB_FRAME_BYTES, ObjectAnswer, ObjectType,
     object_lines, read_batch_check_answers, read_blob_batch,
 };
-use crate::git::process::{GitCall, GitError, GitRunner};
+use crate::git::process::{GitCall, GitError, GitRunner, in_folder};
+use crate::git::turn_snapshot::capture::LARGE_FILE_BYTES;
 use crate::git::turn_snapshot::capture_folder::{CaptureFolder, in_git_folder};
+use crate::git::turn_snapshot::folder_work::OwnerFolderWork;
 use crate::git::turn_snapshot::refs::USE_REPLACE_REFS_PIN;
 use crate::git::turn_snapshot::repack::CapturedCommit;
 
@@ -64,12 +69,17 @@ pub struct BeforeImages<'read> {
     git: &'read GitRunner,
     /// Where git runs for the project.
     place: Option<&'read Place>,
-    /// The before-capture's folder, which holds or borrows every blob.
-    capture_folder: &'read CaptureFolder,
+    source: BlobSource<'read>,
     /// Each id asked and what git answered of it, in the order asked.
     answers: Vec<(GitObjectId, ObjectAnswer)>,
     /// The groups still to read, as ranges of `answers`.
     groups: std::vec::IntoIter<Range<usize>>,
+}
+
+#[derive(Clone, Copy)]
+enum BlobSource<'a> {
+    Capture(&'a CaptureFolder),
+    Checkout(&'a Path),
 }
 
 impl CommandCaptureService {
@@ -82,12 +92,39 @@ impl CommandCaptureService {
         objects: &'read CapturedCommit,
         blobs: Vec<GitObjectId>,
     ) -> Result<BeforeImages<'read>, BeforeImageReadError> {
-        let capture_folder = objects.capture_folder();
+        BeforeImages::open(
+            &self.git,
+            place,
+            BlobSource::Capture(objects.capture_folder()),
+            blobs,
+        )
+        .await
+    }
+}
+
+impl<'read> BeforeImages<'read> {
+    /// Read the original Git blobs of a checked tree. Fails
+    /// on bad object metadata. Does not fetch missing objects or run filters.
+    pub(crate) async fn in_checkout(
+        git: &'read GitRunner,
+        place: Option<&'read Place>,
+        root: &'read Path,
+        blobs: Vec<GitObjectId>,
+    ) -> Result<Self, BeforeImageReadError> {
+        Self::open(git, place, BlobSource::Checkout(root), blobs).await
+    }
+
+    async fn open(
+        git: &'read GitRunner,
+        place: Option<&'read Place>,
+        source: BlobSource<'read>,
+        blobs: Vec<GitObjectId>,
+    ) -> Result<Self, BeforeImageReadError> {
         let answers = if blobs.is_empty() {
             Vec::new()
         } else {
-            let call = cat_file_call(capture_folder, "--batch-check", object_lines(&blobs));
-            let output = self.git.run(place, call).await?;
+            let call = cat_file_call(source, "--batch-check", object_lines(&blobs));
+            let output = git.run(place, call).await?;
             let ids: Vec<&GitObjectId> = blobs.iter().collect();
             read_batch_check_answers(&output.stdout, &ids)?
         };
@@ -104,21 +141,58 @@ impl CommandCaptureService {
         let answers: Vec<(GitObjectId, ObjectAnswer)> = blobs.into_iter().zip(answers).collect();
         let groups = plan_batches(&answers, READ_GROUP_BYTES).into_iter();
         Ok(BeforeImages {
-            git: &self.git,
+            git,
             place,
-            capture_folder,
+            source,
             answers,
             groups,
         })
     }
-}
 
-impl BeforeImages<'_> {
+    /// Hash each complete blob in its bounded group. Missing or oversized
+    /// objects have no digest. Fails on a malformed reply or an interrupted read.
+    pub async fn digests<T: Send + 'static>(
+        mut self,
+        work: &OwnerFolderWork,
+        measure: fn(String, &[u8]) -> T,
+    ) -> io::Result<HashMap<GitObjectId, T>> {
+        let mut digests = HashMap::new();
+        while let Some(batch) = self
+            .read_group(LARGE_FILE_BYTES)
+            .await
+            .map_err(io::Error::other)?
+        {
+            let hashed = work
+                .run_blocking(move || {
+                    batch
+                        .into_iter()
+                        .filter_map(|(id, image)| {
+                            let BeforeImage::Read(bytes) = image else {
+                                return None;
+                            };
+                            let digest = base16ct::lower::encode_string(&Sha256::digest(&bytes));
+                            Some((id, measure(digest, &bytes)))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await?;
+            digests.extend(hashed);
+        }
+        Ok(digests)
+    }
+
     /// The next group's before-images, each with its id in the order asked, or `None` once every
     /// group is read; a group holding only missing or over-bound blobs runs no git. Fails when git
     /// fails, its answer does not read, or a blob read back is not one.
     pub async fn next_batch(
         &mut self,
+    ) -> Result<Option<Vec<(GitObjectId, BeforeImage)>>, BeforeImageReadError> {
+        self.read_group(READ_GROUP_BYTES).await
+    }
+
+    async fn read_group(
+        &mut self,
+        content_limit: u64,
     ) -> Result<Option<Vec<(GitObjectId, BeforeImage)>>, BeforeImageReadError> {
         let Some(group) = self.groups.next() else {
             return Ok(None);
@@ -130,14 +204,15 @@ impl BeforeImages<'_> {
                 let ObjectAnswer::Found { size, .. } = *answer else {
                     return None;
                 };
-                read_bytes(id, answer, READ_GROUP_BYTES).map(|_| BlobRequest { id, size })
+                (size <= content_limit && read_bytes(id, answer, READ_GROUP_BYTES).is_some())
+                    .then_some(BlobRequest { id, size })
             })
             .collect();
         let answer = if asked.is_empty() {
             Bytes::new()
         } else {
             let ids = object_lines(asked.iter().map(|blob| blob.id));
-            let call = cat_file_call(self.capture_folder, "--batch", ids);
+            let call = cat_file_call(self.source, "--batch", ids);
             Bytes::from(self.git.run(self.place, call).await?.stdout)
         };
         let mut records = read_blob_batch(&answer, &asked)?.into_iter();
@@ -146,7 +221,8 @@ impl BeforeImages<'_> {
             let image = match object_answer {
                 ObjectAnswer::Missing => BeforeImage::Missing,
                 ObjectAnswer::Found { size, .. }
-                    if read_bytes(id, object_answer, READ_GROUP_BYTES).is_none() =>
+                    if *size > content_limit
+                        || read_bytes(id, object_answer, READ_GROUP_BYTES).is_none() =>
                 {
                     BeforeImage::OverBound { size: *size }
                 }
@@ -165,9 +241,18 @@ impl BeforeImages<'_> {
     }
 }
 
-// A `cat-file` call in `mode` against the capture folder with the repository's objects attached
-// and replace refs off, the ids on its input and its answer buffered.
-fn cat_file_call(capture_folder: &CaptureFolder, mode: &str, ids: Vec<u8>) -> GitCall {
+// Read from the original object store with replacements disabled.
+fn cat_file_call(source: BlobSource<'_>, mode: &str, ids: Vec<u8>) -> GitCall {
+    let capture_folder = match source {
+        BlobSource::Checkout(root) => {
+            let mut arguments = in_folder(root, &USE_REPLACE_REFS_PIN);
+            arguments.extend(["cat-file", mode, "--buffer"].map(std::ffi::OsString::from));
+            return GitCall::read(arguments)
+                .with_environment("GIT_ALLOW_PROTOCOL", "")
+                .with_input(ids);
+        }
+        BlobSource::Capture(folder) => folder,
+    };
     let arguments = in_git_folder(
         capture_folder.folder(),
         &[&USE_REPLACE_REFS_PIN],

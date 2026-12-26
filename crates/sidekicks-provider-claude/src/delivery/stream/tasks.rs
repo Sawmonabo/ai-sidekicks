@@ -1,11 +1,6 @@
-//! The task frames Claude Code reports beside a turn, which may come after the turn that started
-//! them ended: a helper's end moves its child run, a shell or Monitor task becomes a row of the
-//! session's running commands on the run that started it, and a tool server's background call
-//! stays open until its own notification closes it, its progress the status line under it; a
-//! helper's such call is held the same way and traced at its notification, with no row; a
-//! background command's end closes its window. Also the usage routing metered off a frame,
-//! recorded on the run whose thread spent it and priced at its process's next lead `result` or its
-//! end.
+//! Background tasks can outlive their opening turn. Keep commands, tool rows and metered
+//! usage on the lead or helper run that started them. A task notification closes its
+//! command window or supplies the result and trace of its held tool call.
 
 use std::sync::Arc;
 
@@ -61,8 +56,8 @@ impl ClaudeDeliveryStream {
     /// started it, the helper's child run where a helper started it and `lead` otherwise, a held
     /// call's end closes it, traced with its notification while `Record traces` is on, and its
     /// progress becomes its status line, a call a resume rebuilt is kept by its restored start or
-    /// ended by the first list that leaves it out, and a helper's held call is dropped by a list
-    /// that leaves its task out.
+    /// ended by the first list that leaves it out. Only helpers without a bound run hold
+    /// traces outside the ordinary task lifecycle.
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "only the task frames reach this read, and a move changes no held call"
@@ -94,41 +89,37 @@ impl ClaudeDeliveryStream {
             .map(|(_, admission)| admission);
         let lead = lead.or_else(|| self.dependencies.routes.lead_run_on(session.session_id));
         let is_tracing = is_recording_tool_traces(&self.dependencies.tool_traces);
-        let (ends, progress, helper_trace) = {
+        let (ends, progress, trace) = {
             let mut guard = session.lock();
             let readings = &mut *guard;
             let held = &mut readings.tool_server_tasks;
             match kind {
                 ClaudeWireFrameKind::SystemTaskStarted => {
                     let helpers = &mut readings.helper_tool_calls;
-                    if task.task_type() == Some(CLAUDE_TOOL_SERVER_TASK_TYPE)
+                    if task
+                        .task_type()
+                        .is_none_or(|kind| kind == CLAUDE_TOOL_SERVER_TASK_TYPE)
                         && let Some(task_id) = task.task_id()
                         && !helpers.observe_task_run(&task)
                     {
-                        let lead_owns = match (
-                            held.task_call_id(task_id),
-                            task.parent_task_id(),
-                            task.tool_use_id().and_then(|id| {
-                                readings.open_tool_calls.get(id).map(|call| (id, call))
-                            }),
-                        ) {
-                            // A restored or retried task keeps its original run.
-                            (Some(original), None, _) => {
-                                task.tool_use_id().is_none_or(|id| id == original)
+                        // A restored or retried task keeps its original opener. A new task
+                        // without a parent can claim only one matching call across threads.
+                        if held.knows_task(task_id) {
+                            if held.observe_start(&task, &mut readings.open_tool_calls, None) {
+                                readings.restored_calls.confirm(task_id);
                             }
-                            (Some(_), Some(_), _) => false,
-                            // A later turn may already hold the lead when this task starts.
-                            (None, None, Some((id, call))) => {
-                                call.is_mcp() && !helpers.contains(id)
+                        } else if let Some(id) = task.tool_use_id()
+                            && task.parent_task_id().is_none()
+                            && readings
+                                .open_tool_calls
+                                .get(id)
+                                .is_some_and(ClaudeOpenToolCall::is_mcp)
+                        {
+                            if !helpers.has_mcp_opening(id) {
+                                held.observe_start(&task, &mut readings.open_tool_calls, None);
                             }
-                            (None, _, _) => {
-                                helpers.observe_start(&task);
-                                false
-                            }
-                        };
-                        if lead_owns {
-                            held.observe_start(&task, &mut readings.open_tool_calls);
-                            readings.restored_calls.confirm(task_id);
+                        } else {
+                            helpers.observe_start(&task, held);
                         }
                     }
                     (Vec::new(), None, None)
@@ -146,37 +137,41 @@ impl ClaudeDeliveryStream {
                     {
                         readings.pending_command_notification = Some(command.start.run_id);
                     }
-                    // The notification is the held call's result as Claude Code sent it.
-                    let end = held.release(&task).map(|mut end| {
-                        if is_tracing {
-                            end.notification = read_traced_ending(session, text);
+                    // Capture the original result even if an undo must defer the close.
+                    let mut trace = None;
+                    let end = held.release(&task, |call| {
+                        if is_tracing && let Some(result) = read_traced_ending(session, text) {
+                            trace = call.opened.take_trace(
+                                session.session_id,
+                                &call.tool_use_id,
+                                || result,
+                            );
                         }
-                        end
                     });
-                    let helper_trace = readings
-                        .helper_tool_calls
-                        .release(&task)
-                        .filter(|_| is_tracing)
-                        .and_then(|call| {
-                            let result = read_traced_ending(session, text)?;
-                            Some(call.into_trace(session.session_id, result))
-                        });
-                    (end.into_iter().collect(), None, helper_trace)
+                    if let Some(call) = readings.helper_tool_calls.release(&task)
+                        && is_tracing
+                        && let Some(result) = read_traced_ending(session, text)
+                    {
+                        trace = Some(call.into_trace(session.session_id, result));
+                    }
+                    (end.into_iter().collect(), None, trace)
                 }
                 ClaudeWireFrameKind::SystemBackgroundTasksChanged => {
-                    // The first list after a resume ends the rebuilt calls it leaves out as ended
-                    // with the process, before the list settles any other call it leaves out.
-                    let unrestored = task
-                        .listed_task_ids()
-                        .map_or_default(|listed| readings.restored_calls.take_unlisted(listed));
-                    let mut ends = held.end_unrestored(unrestored.iter().map(String::as_str));
-                    ends.extend(held.settle_unlisted(&task, &readings.restored_calls));
+                    let ends = held.settle_unlisted(&task, &mut readings.restored_calls);
                     readings.helper_tool_calls.drop_unlisted(&task);
                     (ends, None, None)
                 }
-                ClaudeWireFrameKind::SystemTaskProgress => {
+                ClaudeWireFrameKind::SystemTaskProgress
+                | ClaudeWireFrameKind::SystemTaskUpdated => {
                     readings.helper_tool_calls.observe_task_run(&task);
-                    (Vec::new(), held.progress_call(&task), None)
+                    let progress = held
+                        .observe_update(&task, &mut readings.restored_calls)
+                        .filter(|(id, _)| {
+                            *kind == ClaudeWireFrameKind::SystemTaskProgress
+                                && !readings.open_tool_calls.contains_key(id)
+                                && !readings.helper_tool_calls.contains(id)
+                        });
+                    (Vec::new(), progress, None)
                 }
                 _ => (Vec::new(), None, None),
             }
@@ -190,13 +185,7 @@ impl ClaudeDeliveryStream {
                     let Some(parent) = parent else {
                         return Some((lead.clone()?, ClaudeTaskOwner::Lead(account)));
                     };
-                    let routes = &self.dependencies.routes;
-                    let (run_id, route) = routes.child_route_for(session.session_id, parent)?;
-                    if route.is_refused
-                        || !routes.controls_child(run_id, session.session_id, parent)
-                    {
-                        return None;
-                    }
+                    let (run_id, route) = session.bound_helper(parent)?;
                     Some((
                         ClaudeBoundRun {
                             run_id,
@@ -206,7 +195,7 @@ impl ClaudeDeliveryStream {
                     ))
                 });
         self.close_held_calls(session, ends, frame_kind).await;
-        record_claude_traces(&self.dependencies.tool_traces, helper_trace).await;
+        record_claude_traces(&self.dependencies.tool_traces, trace).await;
         if let (Some((tool_use_id, summary)), Some(statuses)) =
             (progress, self.dependencies.tool_call_statuses.port())
         {
@@ -331,8 +320,8 @@ impl ClaudeDeliveryStream {
 
     /// Closes each held call in `ends`, read off a frame of `wire`, through the reorder buffer.
     /// Each close is appended after its run and unpaired, since its stand-in result already
-    /// answered the call's opening; a call that holds its arguments and ended with its task's
-    /// notification, or the ending Claude Code saved, is traced with that as its result.
+    /// answered the call's opening. A saved ending supplies the trace when no live
+    /// notification already took the arguments.
     pub(super) async fn close_held_calls(
         &self,
         session: &ClaudeSessionStream,
@@ -352,7 +341,7 @@ impl ClaudeDeliveryStream {
             .collect();
         let rows = ends
             .into_iter()
-            .filter_map(|end| self.held_call_close(session.session_id, end))
+            .filter_map(|end| self.held_call_close(session.session_id, Some(session), end))
             .map(|event| ReorderBufferedEvent {
                 tool_call_id: None,
                 pairing_role: ReorderPairingRole::Unpaired,
@@ -371,10 +360,11 @@ impl ClaudeDeliveryStream {
     pub(crate) async fn close_held_calls_directly(
         &self,
         session_id: SessionId,
+        session: Option<&ClaudeSessionStream>,
         ends: Vec<ClaudeHeldCallEnd>,
     ) {
         for end in ends {
-            let Some(close) = self.held_call_close(session_id, end) else {
+            let Some(close) = self.held_call_close(session_id, session, end) else {
                 continue;
             };
             // The close pairs with nothing, since the call's stand-in answered its opening, and no
@@ -395,6 +385,7 @@ impl ClaudeDeliveryStream {
     fn held_call_close(
         &self,
         session_id: SessionId,
+        session: Option<&ClaudeSessionStream>,
         end: ClaudeHeldCallEnd,
     ) -> Option<ClaudeRowDelivery> {
         let ClaudeHeldCallEnd {
@@ -408,7 +399,14 @@ impl ClaudeDeliveryStream {
         if let (Some(statuses), Ok(tool_call_id)) = (
             self.dependencies.tool_call_statuses.port(),
             ToolCallId::new(tool_use_id.clone()),
-        ) {
+        ) && session.is_none_or(|session| {
+            let readings = session.lock();
+            !readings.open_tool_calls.contains_key(&tool_use_id)
+                && !readings.helper_tool_calls.contains(&tool_use_id)
+                && !readings
+                    .tool_server_tasks
+                    .holds_other_call(&tool_use_id, None)
+        }) {
             statuses.clear_tool_call_status(session_id, tool_call_id);
         }
         let binding_id = opened.run().binding_id.clone();

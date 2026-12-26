@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -18,8 +18,8 @@ use sidekicks_contracts::session::restore::{
 use sidekicks_contracts::wire::integer::{MAX_SAFE_INTEGER, SafeInt};
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_platforms::{
-    RegularFileChange, RegularFileOpen, ReplacementMode, file_facts_of, file_mode_of,
-    open_regular_file, real_path, remove_regular_file, replace_regular_file_while,
+    HeldFolder, RegularFileChange, RegularFileOpen, ReplacementMode, file_facts_of, file_mode_of,
+    open_regular_file, real_path, replace_regular_file_while,
 };
 use sidekicks_std::file::hashing_copy::copy_with_sha256;
 use sidekicks_std::keyed_lock::KeyedLock;
@@ -27,19 +27,29 @@ use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
+use sidekicks_workspace::folder::canonical_path::folder_key;
+use sidekicks_workspace::git::diff::DiffError;
 use sidekicks_workspace::git::diff::working::{committed_paths, unmerged_paths};
+use sidekicks_workspace::git::is_checkout_path;
+use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::turn_snapshot::folder_work::OwnerFolderWork;
-use sidekicks_workspace::working_folder::WorkingFolderReadError;
+use sidekicks_workspace::git::worktree::creation::fork::{ForkChanges, ForkRestore, ForkWorktree};
+use sidekicks_workspace::trust_envelope::is_contained_at;
+use sidekicks_workspace::working_folder::{
+    SessionWorkingFolder, WorkingFolderReadError, read_working_folder,
+};
 
 use super::after_images::AfterImage;
+use super::command_windows::versions::checkout_path;
 use super::command_windows::{CommandWindowSettleError, CommandWindows};
 use super::copies::{COPIES_LOCK, copies_folder};
 use super::restore_cuts::FilesPutBack;
-use super::schema::CheckpointVersionContent;
+use super::schema::{CheckpointVersionContent, NotKeptReason};
 use super::shadows::large_folder;
+pub use super::store::files::HeldFilePlan;
 use super::store::files::{FilePlan, read_file_plan};
 use super::store::shadows::{ShadowContent, ShadowId};
-use super::store::{Checkpoint, CheckpointBoundary, CheckpointVersion};
+use super::store::{Checkpoint, CheckpointVersion};
 use super::volume_folders::{VolumeFolderState, read_volume_folder_state, restored_clone_folder};
 use crate::run::turn_capture::{LastRunSettled, LastRunUnreadError, TurnCapture};
 
@@ -87,6 +97,9 @@ pub struct CheckpointFiles {
 /// Why the restore's rows or its checkout could not be read.
 #[derive(Debug, thiserror::Error)]
 pub enum PutBackError {
+    /// The cloud task has no current, recorded application to undo.
+    #[error("The saved changes for this cloud task are unavailable.")]
+    MissingPatch,
     /// The read pool was unavailable.
     #[error(transparent)]
     Pool(#[from] DatabaseReadError),
@@ -123,6 +136,16 @@ pub enum PutBackError {
 }
 
 impl CheckpointFiles {
+    /// Keep the selected copies alive across setup and provider handoff.
+    pub(crate) async fn hold_plan(&self, point: &Checkpoint) -> HeldFilePlan {
+        let copies = COPIES_LOCK.read(point.session_id).await;
+        HeldFilePlan {
+            point: point.clone(),
+            plan: self.read(point, None).await,
+            _copies: copies,
+        }
+    }
+
     /// Adds file counts, skips and capture gaps. Provider-only work needs a fresh comparison.
     pub async fn preview(
         &self,
@@ -131,23 +154,23 @@ impl CheckpointFiles {
         read_bound: i64,
     ) -> Result<(), PutBackError> {
         let settled = self.turn_capture.wait_for_last_run().await?;
-        let _copies = if matches!(
-            point.boundary,
-            CheckpointBoundary::AfterTurn { .. } | CheckpointBoundary::Start
-        ) {
+        let _copies = if point.compares_live_files() {
             Some(COPIES_LOCK.read(point.session_id).await)
         } else {
             None
         };
-        let plan = self.read(point, Some((settled, read_bound))).await?;
+        let mut plan = self.read(point, Some((settled, read_bound))).await?;
+        if point.compares_live_files() {
+            plan.check_recovery_writers(&self.reads, point).await?;
+        }
         let mut counts = Counts::default();
         response.compared_files = plan.comparisons(point).map(|(_, digest)| digest).collect();
         for stored in &plan.versions {
             let version = &stored.version;
-            if let Some(reason) = plan.skip(version) {
-                counts.skip(version, reason);
-            } else {
-                match &version.content {
+            match plan.action(version) {
+                FileAction::Skip(reason) => counts.skip(version, reason),
+                FileAction::Failed => {}
+                FileAction::Restore(_) => match &version.content {
                     CheckpointVersionContent::Copy { line_count, .. } => {
                         counts.restored(*line_count);
                     }
@@ -156,7 +179,7 @@ impl CheckpointFiles {
                     }
                     CheckpointVersionContent::Created => counts.restored(0),
                     CheckpointVersionContent::NotKept { .. } => {}
-                }
+                },
             }
         }
         let outcome = counts.outcome();
@@ -185,7 +208,7 @@ impl CheckpointFiles {
     pub async fn put_back(
         &self,
         point: &Checkpoint,
-        destination: Option<PathBuf>,
+        destination: Option<(&ForkWorktree, HeldFilePlan)>,
         include_also_changed: &[SessionRestoreAlsoChanged],
         compared_files: &[Sha256Hex],
     ) -> FilesPutBack {
@@ -203,10 +226,7 @@ impl CheckpointFiles {
         point: &Checkpoint,
         preview: Option<(LastRunSettled, i64)>,
     ) -> Result<FilePlan, PutBackError> {
-        if matches!(
-            point.boundary,
-            CheckpointBoundary::AfterTurn { .. } | CheckpointBoundary::Start
-        ) {
+        if point.compares_live_files() {
             return self
                 .windows
                 .read_turn_plan(point, self.turn_capture.snapshots())
@@ -222,152 +242,219 @@ impl CheckpointFiles {
             .await
     }
 
+    async fn working_folder(
+        &self,
+        point: &Checkpoint,
+    ) -> Result<SessionWorkingFolder, PutBackError> {
+        let session = point.session_id;
+        self.reads
+            .read(ReadLength::Short, move |reader| {
+                read_working_folder(reader, &session).map_err(PutBackError::from)
+            })
+            .await
+    }
+
     async fn apply(
         &self,
         point: &Checkpoint,
-        destination: Option<PathBuf>,
+        destination: Option<(&ForkWorktree, HeldFilePlan)>,
         include_also_changed: &[SessionRestoreAlsoChanged],
         compared_files: &[Sha256Hex],
     ) -> Result<FilesPutBack, PutBackError> {
-        let _copies = COPIES_LOCK.read(point.session_id).await;
-        let mut plan = self.read(point, None).await?;
-        if destination.is_none() {
-            let compared: HashSet<_> = compared_files.iter().collect();
-            let stale: Vec<_> = plan
-                .comparisons(point)
-                .filter(|(_, digest)| !compared.contains(digest))
-                .map(|(path, _)| path.clone())
-                .collect();
-            for path in stale {
-                plan.after_images.insert(path, AfterImage::Unverified);
+        // A fork selected its copies before creation. Recovery itself locks the
+        // checkout to take the comparison snapshot. Ordinary Undo must instead
+        // read all writers and check consent after acquiring the checkout.
+        let (destination, prepared) = match destination {
+            Some((tree, held)) if &held.point == point => (Some(tree), Some(held)),
+            Some(_) => return Err(PutBackError::NoCheckout),
+            None if point.compares_live_files() => (None, Some(self.hold_plan(point).await)),
+            None => (None, None),
+        };
+        let git = self.turn_capture.snapshots().packing().git();
+        let selected = self.working_folder(point).await?;
+        let mut keys = Vec::new();
+        let place = selected.place.as_ref();
+        if let Some(repo) = &selected.repository {
+            keys.push(folder_key(git, place, repo.checkout()).await?);
+        }
+        let fork = if let Some(tree) = destination {
+            let repo = selected
+                .repository
+                .as_ref()
+                .ok_or(PutBackError::NoCheckout)?;
+            let fork = tree
+                .restore_target(place, repo.repo_mount_id)
+                .ok_or(PutBackError::NoCheckout)?;
+            let target = folder_key(git, place, fork.folder()).await?;
+            if keys.contains(&target) {
+                return Err(PutBackError::NoCheckout);
             }
-        }
-        // Approval is bound to the session and path the preview actually named.
-        let approved: HashSet<_> = include_also_changed
-            .iter()
-            .flat_map(|other| other.paths.iter().map(|path| (other.session_id, path)))
-            .collect();
-        for other in &mut plan.also_changed_by {
-            other
-                .paths
-                .retain(|path| !approved.contains(&(other.session_id, path)));
-        }
-        // A fork writes a fresh checkout and never removes work from the original.
-        let is_fork = destination.is_some();
+            keys.push(target);
+            Some(fork)
+        } else {
+            None
+        };
+        let _held = self.checkout_lock.acquire_all(keys).await;
+        let held = match prepared {
+            Some(held) => held,
+            None => self.hold_plan(point).await,
+        };
+        let mut plan = held.plan?;
         if plan.versions.is_empty() {
             return Ok(FilesPutBack::Restored(Counts::default().outcome()));
         }
-        let checkout = destination
-            .as_ref()
-            .and(plan.checkout_root.as_ref())
-            .or(plan.checkout.as_ref())
-            .cloned()
+        let root = plan
+            .checkout_root
+            .as_deref()
             .ok_or(PutBackError::NoCheckout)?;
-        let destination = destination.unwrap_or_else(|| checkout.clone());
-        let git = self.turn_capture.snapshots().packing().git();
-        let root = if is_fork {
-            &destination
-        } else {
-            plan.checkout_root.as_ref().unwrap_or(&destination)
-        };
-        let key =
-            sidekicks_workspace::folder::canonical_path::folder_key(git, plan.place.as_ref(), root)
-                .await?;
-        let _held = self.checkout_lock.acquire(key).await;
-        if plan.is_git && !is_fork {
-            let place = plan.place.as_ref();
-            let recorded = |path: String| {
-                let full = path.split('/').fold(root.clone(), |folder, part| {
-                    sidekicks_workspace::wsl::join(place, &folder, part)
-                });
-                FilesystemPath::new(full.to_string_lossy().into_owned())
-                    .map_err(sidekicks_workspace::git::diff::DiffError::from)
-            };
-            for path in unmerged_paths(git, place, root, None).await? {
-                plan.unmerged.insert(recorded(path)?);
-            }
-            for (before, after) in plan.head_moves.drain(..) {
-                for path in
-                    committed_paths(git, place, root, before.as_ref(), after.as_ref()).await?
-                {
-                    plan.branch_moved.insert(recorded(path)?);
-                }
-            }
-        }
-        if let Some(place) = sidekicks_workspace::wsl::distribution_place(plan.place.as_ref()) {
-            return Ok(super::distribution::restore(
-                git,
-                place,
-                &plan,
-                checkout,
-                destination,
-                is_fork,
-            )
-            .await?);
-        }
-        let data_folder = self.data_folder.clone();
-        self.folder_work
-            .run_blocking(move || {
-                let source = real_path(&checkout)?;
-                let target = real_path(&destination)?;
-                Ok(plan.restore(&data_folder, &source, &target, is_fork))
+        let mount = plan.mount.ok_or(PutBackError::NoCheckout)?;
+        // A move or detach may have won the lock while the plan was being read.
+        let current = self.working_folder(point).await?;
+        if current != selected
+            || current.place != plan.place
+            || !current.repository.as_ref().is_some_and(|repository| {
+                repository.repo_mount_id == mount
+                    && repository.checkout().as_os_str() == root.as_os_str()
             })
-            .await?
+            || (!point.is_bring_back()
+                && current.working_folder.as_deref().map(Path::as_os_str)
+                    != plan.checkout.as_deref().map(Path::as_os_str))
+        {
+            return Err(PutBackError::NoCheckout);
+        }
+        if point.compares_live_files() {
+            plan.check_recovery_writers(&self.reads, point).await?;
+        }
+        if destination.is_none() {
+            plan.apply_consent(point, compared_files, include_also_changed);
+        }
+        if let Some(distribution) = sidekicks_workspace::wsl::distribution_place(place) {
+            return Ok(super::distribution::restore(git, distribution, &plan, fork).await?);
+        }
+        plan.restore_here(git, self.data_folder.clone(), fork, &self.folder_work)
+            .await
     }
 }
 
 impl FilePlan {
-    // A normal session uses its stored after-images. A recovery compares the live
-    // folder, and another session may have written the same path again since preview.
-    fn comparisons<'plan>(
-        &'plan self,
-        point: &'plan Checkpoint,
-    ) -> impl Iterator<Item = (&'plan FilesystemPath, Sha256Hex)> {
-        let recovery = matches!(
-            point.boundary,
-            CheckpointBoundary::AfterTurn { .. } | CheckpointBoundary::Start
-        );
-        let shared: HashSet<_> = self
-            .also_changed_by
+    /// Select candidates by the same decision before and after checkout verification.
+    pub(in crate::checkpoints) fn fork_candidates(&self) -> impl Iterator<Item = &FilesystemPath> {
+        self.versions
             .iter()
-            .flat_map(|row| &row.paths)
-            .collect();
-        self.versions.iter().filter_map(move |stored| {
-            let path = &stored.version.path;
-            if !recovery && !shared.contains(path) {
-                return None;
-            }
-            let image = self.after_images.get(path)?;
-            Some((path, image.comparison(&point.checkpoint_id, path)))
-        })
+            .filter(|stored| matches!(self.action(&stored.version), FileAction::Restore(_)))
+            .map(|stored| &stored.version.path)
     }
 
-    fn skip(&self, version: &CheckpointVersion) -> Option<SessionRestoreSkipReason> {
+    /// Verify on the filesystem that owns the paths, once per distinct admission.
+    /// A lost source excludes only the files whose versions depend on it.
+    pub(in crate::checkpoints) async fn restore_here(
+        mut self,
+        git: &GitRunner,
+        data_folder: PathBuf,
+        fork: Option<ForkRestore>,
+        work: &OwnerFolderWork,
+    ) -> Result<FilesPutBack, PutBackError> {
+        let root = self
+            .checkout_root
+            .clone()
+            .filter(|root| root.is_absolute())
+            .ok_or(PutBackError::NoCheckout)?;
+        let mut verified = HashSet::new();
+        for (index, checkout) in self.sources.iter().enumerate() {
+            if checkout.place != self.place || checkout.source.checkout_root != root {
+                continue;
+            }
+            match checkout.source.verify_bound(git, None).await {
+                Ok(()) => {
+                    verified.insert(index);
+                }
+                Err(error) => tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "a file's original checkout is no longer available"
+                ),
+            }
+        }
+        self.origins.retain(|_, origins| {
+            !origins.is_empty() && origins.iter().all(|index| verified.contains(index))
+        });
+        let destination = if let Some(fork) = fork {
+            if fork.folder() == root || !fork.folder().is_absolute() {
+                return Err(PutBackError::NoCheckout);
+            }
+            let requested = self
+                .fork_candidates()
+                .filter_map(|path| Path::new(path.as_str()).strip_prefix(&root).ok())
+                .filter(|relative| is_checkout_path(relative))
+                .map(Path::to_owned)
+                .collect();
+            let changes = fork.changes(git, work, requested).await?;
+            Some((fork, changes))
+        } else {
+            if self.is_git && !self.origins.is_empty() {
+                let recorded = |path: String| {
+                    checkout_path(None, &root, Path::new(&path)).ok_or(DiffError::Incomplete)
+                };
+                for path in unmerged_paths(git, None, &root, None).await? {
+                    self.unmerged.insert(recorded(path)?);
+                }
+                for (before, after) in self.head_moves.drain(..) {
+                    for path in
+                        committed_paths(git, None, &root, before.as_ref(), after.as_ref()).await?
+                    {
+                        self.branch_moved.insert(recorded(path)?);
+                    }
+                }
+            }
+            None
+        };
+        Ok(work
+            .run_blocking(move || self.restore(&data_folder, &root, destination.as_ref()))
+            .await?)
+    }
+
+    fn action(&self, version: &CheckpointVersion) -> FileAction<'_> {
+        if let CheckpointVersionContent::NotKept { reason } = version.content {
+            return FileAction::Skip(match reason {
+                NotKeptReason::TooLarge => SessionRestoreSkipReason::TooLarge,
+                NotKeptReason::NoPlaceOnVolume => SessionRestoreSkipReason::NoPlaceOnVolume,
+                NotKeptReason::SymbolicLink => SessionRestoreSkipReason::SymbolicLink,
+                NotKeptReason::NotARegularFile => SessionRestoreSkipReason::NotARegularFile,
+                NotKeptReason::Failed => return FileAction::Failed,
+            });
+        }
         if self.unmerged.contains(&version.path) {
-            return Some(SessionRestoreSkipReason::Unmerged);
+            return FileAction::Skip(SessionRestoreSkipReason::Unmerged);
         }
         if self.branch_moved.contains(&version.path) {
-            return Some(SessionRestoreSkipReason::BranchMovedByCommand);
-        }
-        if let CheckpointVersionContent::NotKept { reason } = version.content {
-            return reason.skip_reason();
+            return FileAction::Skip(SessionRestoreSkipReason::BranchMovedByCommand);
         }
         if matches!(
             self.after_images.get(&version.path),
             None | Some(AfterImage::Unverified | AfterImage::Large { shadow: None, .. })
         ) {
-            return Some(SessionRestoreSkipReason::ChangedSinceCapture);
+            return FileAction::Skip(SessionRestoreSkipReason::ChangedSinceCapture);
         }
-        None
+        if let Some(origins) = self.origins.get(&version.path)
+            && !origins.is_empty()
+            && self.checkout.as_ref().is_some_and(|folder| {
+                is_contained_at(
+                    self.place.as_ref(),
+                    Path::new(version.path.as_str()),
+                    folder,
+                )
+            })
+        {
+            return FileAction::Restore(origins);
+        }
+        FileAction::Skip(SessionRestoreSkipReason::DirectoryMoved)
     }
 
     /// Applies this plan to the checked destination by paths relative to the original checkout.
-    pub(in crate::checkpoints) fn restore(
+    fn restore(
         &self,
         data_folder: &Path,
         source: &Path,
-        target: &Path,
-        is_fork: bool,
+        fork: Option<&(ForkRestore, ForkChanges)>,
     ) -> FilesPutBack {
         let also_changed: HashSet<&FilesystemPath> = self
             .also_changed_by
@@ -378,15 +465,23 @@ impl FilePlan {
         let mut failures = Vec::new();
         for stored in &self.versions {
             let version = &stored.version;
-            if let Some(reason) = self.skip(version) {
-                counts.skip(version, reason);
-            } else if !is_fork && also_changed.contains(&version.path) {
-                counts.skip(version, SessionRestoreSkipReason::AlsoChanged);
-            } else {
-                match self.restore_path(data_folder, source, target, version) {
-                    Ok(PathResult::Restored(lines)) => counts.restored(lines),
-                    Ok(PathResult::Skipped(reason)) => counts.skip(version, reason),
-                    Err(error) => failures.push(format!("{} ({error})", version.path.as_str())),
+            match self.action(version) {
+                FileAction::Failed => failures.push(format!(
+                    "{} (The file could not be captured)",
+                    version.path.as_str()
+                )),
+                FileAction::Skip(reason) => counts.skip(version, reason),
+                FileAction::Restore(_)
+                    if fork.is_none() && also_changed.contains(&version.path) =>
+                {
+                    counts.skip(version, SessionRestoreSkipReason::AlsoChanged);
+                }
+                FileAction::Restore(origins) => {
+                    match self.restore_path(data_folder, source, fork, version, origins) {
+                        Ok(PathResult::Restored(lines)) => counts.restored(lines),
+                        Ok(PathResult::Skipped(reason)) => counts.skip(version, reason),
+                        Err(error) => failures.push(format!("{} ({error})", version.path.as_str())),
+                    }
                 }
             }
         }
@@ -406,10 +501,12 @@ impl FilePlan {
         &self,
         data_folder: &Path,
         source: &Path,
-        target: &Path,
+        fork: Option<&(ForkRestore, ForkChanges)>,
         version: &CheckpointVersion,
+        origins: &[usize],
     ) -> io::Result<PathResult> {
         let moved = PathResult::Skipped(SessionRestoreSkipReason::DirectoryMoved);
+        let target = fork.map_or(source, |(fork, _)| fork.folder());
         let recorded = Path::new(version.path.as_str());
         let Ok(relative) = recorded.strip_prefix(source) else {
             return Ok(moved);
@@ -417,13 +514,27 @@ impl FilePlan {
         let Some(parent) = relative.parent() else {
             return Ok(moved);
         };
-        if !relative
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
+        if !is_checkout_path(relative)
             || source.join(parent) != Path::new(version.parent_real_path.as_str())
             || !parents_stand(target, parent)?
         {
             return Ok(moved);
+        }
+        let require_original = || {
+            for index in origins {
+                let checkout = self.sources.get(*index).ok_or(io::ErrorKind::InvalidData)?;
+                checkout.source.require_original()?;
+            }
+            if let Some((fork, _)) = fork {
+                fork.require_original()?;
+            }
+            Ok::<_, io::Error>(())
+        };
+        require_original()?;
+        if fork.is_some_and(|(_, changes)| changes.protects(relative)) {
+            return Ok(PathResult::Skipped(
+                SessionRestoreSkipReason::ChangedSinceCapture,
+            ));
         }
         let path = target.join(relative);
         match fs::symlink_metadata(&path) {
@@ -459,7 +570,18 @@ impl FilePlan {
         };
         let owner = session_storage_folder(data_folder, &self.session_id);
         let changed = PathResult::Skipped(SessionRestoreSkipReason::ChangedSinceCapture);
-        let expected = self.after_images.get(&version.path);
+        let baseline = fork.map(|(_, changes)| {
+            changes
+                .original(relative)
+                .map_or(AfterImage::Gone, |(digest, mode)| AfterImage::Regular {
+                    digest: digest.clone(),
+                    mode: *mode,
+                })
+        });
+        let expected = baseline
+            .as_ref()
+            .or_else(|| self.after_images.get(&version.path));
+        let satisfied = self.restored_patch_lines(version, &current, expected, fork.is_some());
         let proof = match (&current, expected) {
             (AfterImage::Unverified, _) => return Ok(changed),
             (
@@ -474,38 +596,58 @@ impl FilePlan {
             }
             // A fresh fork has no saved clone of its own current large file.
             (AfterImage::Large { .. }, _) => return Ok(changed),
-            _ if source == target && expected != Some(&current) => return Ok(changed),
+            _ if satisfied.is_none() && expected != Some(&current) => return Ok(changed),
             _ => None,
         };
         // Opening and copying a saved image can take time. Check the target again
         // before removing it or committing the replacement.
-        let was_present = current != AfterImage::Gone;
-        let check_current = move || -> io::Result<RegularFileChange> {
-            match (open_regular_file(target, relative)?, original) {
-                (RegularFileOpen::Gone, None) => Ok(RegularFileChange::Create),
+        let check_current = || -> io::Result<RegularFileChange> {
+            match (open_regular_file(target, relative)?, original.as_ref()) {
+                (RegularFileOpen::Gone, None) => {
+                    require_original()?;
+                    Ok(RegularFileChange::Create)
+                }
                 (RegularFileOpen::Opened(file), Some((held, facts)))
-                    if file_facts_of(&file)? == facts
+                    if file_facts_of(&file)? == *facts
                         && AfterImage::of(&file)? == current
                         && match &proof {
                             Some(clone) => sidekicks_std::file::same_contents(&file, clone)?,
                             None => true,
-                        }
-                        && file_facts_of(&held)? == facts
-                        && matches!(open_regular_file(target, relative)?,
-                            RegularFileOpen::Opened(named) if file_facts_of(&named)? == facts) =>
+                        } =>
                 {
-                    Ok(RegularFileChange::Replace)
+                    require_original()?;
+                    if file_facts_of(held)? == *facts
+                        && matches!(open_regular_file(target, relative)?,
+                            RegularFileOpen::Opened(named) if file_facts_of(&named)? == *facts)
+                    {
+                        Ok(RegularFileChange::Replace)
+                    } else {
+                        Ok(RegularFileChange::Skip)
+                    }
                 }
                 _ => Ok(RegularFileChange::Skip),
             }
         };
+        if let Some(lines) = satisfied {
+            return Ok(if check_current()? == RegularFileChange::Skip {
+                changed
+            } else {
+                PathResult::Restored(lines)
+            });
+        }
         let lines = match &version.content {
             CheckpointVersionContent::Created => {
-                if check_current()? == RegularFileChange::Skip {
+                if let Some((file, _)) = &original {
+                    let folder = target.join(parent);
+                    let name = Path::new(relative.file_name().expect("a checked file path"));
+                    let held = HeldFolder::open(&folder)?;
+                    if !held.remove_regular_file_while(&folder, name, file, || {
+                        Ok(check_current()? == RegularFileChange::Replace)
+                    })? {
+                        return Ok(changed);
+                    }
+                } else if check_current()? != RegularFileChange::Create {
                     return Ok(changed);
-                }
-                if was_present {
-                    remove_regular_file(target, relative)?;
                 }
                 0
             }
@@ -610,6 +752,12 @@ impl FilePlan {
         }
         Ok(file)
     }
+}
+
+enum FileAction<'a> {
+    Restore(&'a [usize]),
+    Skip(SessionRestoreSkipReason),
+    Failed,
 }
 
 enum PathResult {

@@ -36,7 +36,7 @@ use crate::goals::file::ClaudeProcessGoal;
 use crate::hooks::peer_send::ClaudeTurnSenders;
 use crate::pricing::ClaudeResultPricing;
 use crate::run::prompts::ClaudeSentPrompts;
-use crate::run::routes::{ClaudeBoundRun, ClaudeRunRoutes};
+use crate::run::routes::{ClaudeBoundRun, ClaudeChildRunRoute, ClaudeRunRoutes};
 use crate::session::arrivals::{ClaudeArrivalSender, ClaudeTurnAtRead};
 use crate::session::mcp_server_readings::ClaudeMcpCallName;
 use crate::session::permission_mode::ClaudePermissionModeRecord;
@@ -113,7 +113,7 @@ pub(crate) struct ClaudeSessionStream {
     lead_turn_ends: watch::Sender<u64>,
     // The file-tool calls the lead and the helpers opened on a path, each until the chat versions
     // have recorded its settle, off the session's task.
-    pub(super) file_tool_writes: ClaudeFileToolWrites,
+    pub(crate) file_tool_writes: ClaudeFileToolWrites,
     // What the stream reads of the session's compactions, behind a lock never held across an
     // await.
     pub(super) compaction: Mutex<ClaudeCompactionReading>,
@@ -334,11 +334,12 @@ impl ClaudeSessionStream {
             .any(|call| call.tool_name().as_str().starts_with(tool_prefix))
             .then_some(None);
         let mut callers: Vec<Option<String>> = lead.into_iter().collect();
-        for helper_id in readings.helper_tool_calls.helpers_calling(tool_prefix) {
-            if !callers.iter().flatten().any(|caller| caller == helper_id) {
-                callers.push(Some(helper_id.to_owned()));
-            }
-        }
+        callers.extend(
+            readings
+                .helper_tool_calls
+                .helpers_calling(tool_prefix)
+                .map(|id| Some(id.to_owned())),
+        );
         callers
     }
 
@@ -394,6 +395,15 @@ impl ClaudeSessionStream {
         Some(opening)
     }
 
+    /// Only a single accepted route can attribute a helper's rows and callback metadata.
+    pub(super) fn bound_helper(&self, helper_id: &str) -> Option<(RunId, ClaudeChildRunRoute)> {
+        self.routes
+            .child_route_for(self.session_id, helper_id)
+            .filter(|(id, route)| {
+                !route.is_refused && self.routes.controls_child(*id, self.session_id, helper_id)
+            })
+    }
+
     fn update_mcp_call(
         &self,
         thread: ClaudeToolCallThread,
@@ -401,22 +411,40 @@ impl ClaudeSessionStream {
         delivered: Option<&str>,
         update: impl FnOnce(&mut ClaudeToolHeading),
     ) {
-        let Some(run) = self.routes.lead_run_on(self.session_id) else {
-            return;
+        let (run, helper_id) = match &thread {
+            ClaudeToolCallThread::Session(Some(run_id)) => {
+                let Some(run) = self.routes.lead_run_on(self.session_id) else {
+                    return;
+                };
+                if run.run_id != *run_id {
+                    return;
+                }
+                (run, None)
+            }
+            ClaudeToolCallThread::Helper(helper) => {
+                let Some((run_id, route)) = self.bound_helper(helper) else {
+                    return;
+                };
+                let run = ClaudeBoundRun {
+                    run_id,
+                    binding_id: route.binding_id,
+                };
+                (run, Some(helper.as_str()))
+            }
+            ClaudeToolCallThread::Session(None) | ClaudeToolCallThread::UnresolvedParent(_) => {
+                return;
+            }
         };
-        if thread != ClaudeToolCallThread::Session(Some(run.run_id)) {
-            return;
-        }
         let mut guard = self.lock();
         let readings = &mut *guard;
-        if readings.helper_tool_calls.holds(id) {
-            return;
-        }
-        if let Some(call) = readings
-            .open_tool_calls
-            .get_mut(id)
+        let mut held = readings.tool_server_tasks.for_agent(helper_id);
+        let opened = match helper_id {
+            Some(helper) => readings.helper_tool_calls.call_mut(helper, id),
+            None => readings.open_tool_calls.get_mut(id),
+        };
+        if let Some(call) = opened
             .filter(|call| call.run() == &run)
-            .or_else(|| readings.tool_server_tasks.held_call_mut(id, &run, None))
+            .or_else(|| held.held_call_mut(id, &run, None))
             && delivered.is_none_or(|name| name == call.tool_name().as_str())
             && call.is_mcp()
         {
