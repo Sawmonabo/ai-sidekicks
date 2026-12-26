@@ -219,6 +219,7 @@ impl Fixture {
                     id: model.clone(),
                     name: model,
                     capabilities: Vec::new(),
+                    effort_levels_incomplete: false,
                     effort_levels: None,
                     output_speed_levels: None,
                     fast: false,

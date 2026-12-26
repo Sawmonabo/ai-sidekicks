@@ -4,9 +4,7 @@
 
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use sidekicks_contracts::provider::driver::commands::ProviderCommandListResponse;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_platforms::{PathRules, sign_in_move};
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::command::askpass::command_askpass_program_path;
@@ -65,7 +63,7 @@ use crate::session::account_servers::ClaudeAccountServerReads;
 use crate::session::added_folders::ClaudeAddedFolderReports;
 use crate::session::arrivals::task::ClaudeSessionTaskServices;
 use crate::session::context_reading::ClaudeContextReadings;
-use crate::session::controls::{ClaudeCommandListReader, ClaudeSessionControls};
+use crate::session::controls::ClaudeSessionControls;
 use crate::session::establishment::ClaudeSessionEstablishment;
 use crate::session::establishment::figures::ClaudeHeldFigures;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
@@ -575,7 +573,6 @@ impl ClaudeDriver {
                 self.staged_changes.clone(),
                 Arc::clone(&ports.session_rules),
                 Arc::clone(&ports.in_process_tool_servers),
-                compose_command_list_reader(slots.clone(), Arc::clone(&handshakes), &routes),
                 resting_listings.clone(),
                 Arc::clone(&sources.command_channels),
                 ClaudeOneTurnPricing {
@@ -694,26 +691,6 @@ impl ClaudeSessionParts {
     pub(crate) fn slots(&self) -> &ClaudeSessionSlots {
         &self.establishment.slots
     }
-}
-
-// Reads a session's command list as its live process last declared it, the `initialize` list held
-// at bring-up until each `system/init` and `commands_changed` replaces it, stamped with the account
-// it was admitted on and its lead run; `None` with no live process and in the moment before its
-// declaration is held, so its list is read at rest.
-fn compose_command_list_reader(
-    slots: ClaudeSessionSlots,
-    handshakes: Arc<ClaudeHandshakeRegister>,
-    routes: &Arc<ClaudeRunRoutes>,
-) -> ClaudeCommandListReader {
-    let routes = Arc::clone(routes);
-    Box::new(move |session_id: SessionId| {
-        let live = slots.live_session(session_id)?;
-        let run_id = routes.lead_run_on(session_id).map(|lead| lead.run_id);
-        let group = handshakes.declared_command_group(session_id, run_id, &live)?;
-        Some(ProviderCommandListResponse {
-            bindings: BoundedVec::new(vec![group]).expect("one group is within the bounds"),
-        })
-    })
 }
 
 /// A failure the caller cannot act on beyond reporting it.

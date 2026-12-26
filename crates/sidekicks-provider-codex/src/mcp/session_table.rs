@@ -518,6 +518,7 @@ mod tests {
             model: "gpt-5".to_owned(),
             model_context_window: None,
             compaction: crate::compaction::bound::CodexCompactionSettings::default(),
+            personal_effort: None,
             effort: None,
             level: PermissionLevel::Sandboxed,
             profile_folders: folders,

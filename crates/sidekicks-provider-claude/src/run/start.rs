@@ -26,7 +26,7 @@ use sidekicks_provider::driver::run_control::{
     DaemonTurnBindingError, DaemonTurnBindingResolver, DriverRunRefusal,
 };
 use sidekicks_provider::driver::session_control::permission_level_not_offered;
-use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
+use sidekicks_provider::outbound_text::OutboundText;
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::run_host::{DaemonTurnHeld, RunHost};
 use sidekicks_provider::port::session_wake::SessionWaker;
@@ -57,13 +57,16 @@ use crate::session::state::LiveClaudeSession;
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::session::transport::user_message::{
-    CLAUDE_RESET_REFUSAL_SENTENCE, ClaudeContinueWrite, ClaudeUserContentBlock, ClaudeWriteAttempt,
-    ClaudeWriteDelivery, compose_claude_user_frame, is_reset_request, reset_refusal,
+    ClaudeContinueWrite, ClaudeUserContentBlock, ClaudeWriteAttempt, ClaudeWriteDelivery,
+    compose_claude_user_frame,
 };
 use crate::spawn::legs::assert_claude_session_realization;
 
+mod commands;
 mod daemon;
 mod settings;
+
+pub(crate) use commands::ClaudeCommandCheck;
 
 /// The process whose permission applies at delivery.
 pub(crate) enum ClaudeTurnAuthority<'a> {
@@ -154,7 +157,7 @@ impl ClaudeNarrationTarget {
 
 enum OpeningSource<'a> {
     Message(&'a StartRunParams, MessageDispatch),
-    Daemon(&'a RunDelivery),
+    Daemon(&'a RunDelivery, Option<&'static str>),
     Narration(ClaudeNarrationTarget, &'a RunDelivery),
 }
 
@@ -520,14 +523,6 @@ impl ClaudeRunStart {
         }
     }
 
-    /// Whether the handshake of the process `live` runs lists the command `name`, bare; `false`
-    /// before the process declared one.
-    pub(crate) fn lists_command(&self, live: &LiveClaudeSession, name: &str) -> bool {
-        self.handshakes
-            .held_handshake_for(live.session_id, &live.provider_session_id)
-            .is_some_and(|held| held.invocable_command_names.contains(name))
-    }
-
     /// A mode report or a failed correction can arrive while the writer is queued.
     pub(crate) fn accepts_frame(&self, live: &Arc<LiveClaudeSession>) -> bool {
         self.is_live(live)
@@ -617,14 +612,8 @@ impl ClaudeRunStart {
         attachment_blocks: Vec<ClaudeUserContentBlock>,
         source: OpeningSource<'_>,
     ) -> Result<ExecutionPosture, DriverError> {
-        if text.origin != OutboundTextOrigin::SystemNarration
-            && is_reset_request(&text.text, || self.lists_command(live, "new"))
-        {
-            return Err(
-                claude_run_refusal(live, CLAUDE_RESET_REFUSAL_SENTENCE.to_owned())
-                    .unwrap_or_else(|| reset_refusal().into()),
-            );
-        }
+        let command = source.check_command(live, text)?;
+        let admission = live.account.admission();
         let ClaudeBoundRun { run_id, binding_id } = run;
         let session_id = live.session_id;
         self.hold_after_claude_code_opening(session_id, || {
@@ -670,7 +659,7 @@ impl ClaudeRunStart {
         let _permissions = hold_claude_permission_sends(session_id).await;
         let delivery = match &source {
             OpeningSource::Message(params, _) => params.delivery.as_ref(),
-            OpeningSource::Daemon(delivery) | OpeningSource::Narration(_, delivery) => {
+            OpeningSource::Daemon(delivery, _) | OpeningSource::Narration(_, delivery) => {
                 Some(*delivery)
             }
         };
@@ -695,13 +684,14 @@ impl ClaudeRunStart {
                 OpeningSource::Message(params, _) => {
                     matches!(params.opening.item, RunOpeningItem::Review { .. })
                 }
-                OpeningSource::Daemon(_) | OpeningSource::Narration(..) => true,
+                OpeningSource::Daemon(..) | OpeningSource::Narration(..) => true,
             };
             if daemon_opening {
                 prompts.record_daemon_opening(session_id, &message_id);
             }
         }
         let mut frame = compose_claude_user_frame(text, message_id.clone(), attachment_blocks);
+        let delivery = delivery.cloned();
         let target = match source {
             OpeningSource::Narration(target, _) => Some(target),
             _ => None,
@@ -713,7 +703,17 @@ impl ClaudeRunStart {
             move || {
                 process
                     .upgrade()
-                    .is_some_and(|live| start.accepts_frame(&live))
+                    .is_some_and(|live| start.accepts_frame(&live) && command.allowed(&live))
+                    && admission
+                        .as_ref()
+                        .is_some_and(|(_, payer)| payer.strong_count() > 0)
+                    && delivery
+                        .as_ref()
+                        .is_none_or(|d| d.current(run_id) == d.sent())
+                    && start
+                        .routes
+                        .lead_run_on(session_id)
+                        .is_some_and(|lead| lead.run_id == run_id)
                     && target
                         .as_ref()
                         .is_none_or(|target| target.owns_turn(&start, session_id, run_id))

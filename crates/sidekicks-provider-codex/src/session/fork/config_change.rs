@@ -13,6 +13,7 @@ use futures::future::{BoxFuture, Shared};
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_provider::driver::session_control::{RequestedEffort, SelectedModel};
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
 use tokio_util::task::TaskTracker;
@@ -165,14 +166,20 @@ impl CodexSessionRecord {
         &mut self,
         model: Option<&str>,
         larger_window: Option<SafeInt<1>>,
+        effort: Option<&RequestedEffort>,
     ) {
         let Some(model) = model else { return };
-        let window = larger_window.map(SafeInt::get);
         let settings = &self.thread_settings;
-        if settings.model_context_window != window
-            || (model != settings.model && settings.compaction.percent.is_some())
+        if self.model_for_config_fork.is_some()
+            || settings.needs_model_fork(model, larger_window)
+            || (self.is_config_fork_owed
+                && (model != settings.model || settings.effort.as_ref() != effort))
         {
-            self.model_for_config_fork = Some((model.to_owned(), window));
+            self.model_for_config_fork = Some(SelectedModel {
+                model: model.to_owned(),
+                larger_window,
+                effort: effort.cloned(),
+            });
             self.is_config_fork_owed = true;
         }
     }
@@ -184,19 +191,17 @@ pub(crate) async fn fork_codex_model(
     task: &mut CodexSessionTask<'_>,
     dependencies: &CodexForkDependencies,
     before_turn_id: Option<&str>,
-    model: String,
-    window: Option<u64>,
+    selected: &SelectedModel,
     binding_id: Option<RuntimeBindingId>,
 ) -> Result<CodexRoutedFrames, CodexError> {
     let settings = &mut task.record.thread_settings;
-    let previous_model = std::mem::replace(&mut settings.model, model);
-    let previous_window = std::mem::replace(&mut settings.model_context_window, window);
-    let reported_window = settings.compaction.reported_window.take();
+    let previous = settings.selected_model();
+    let reported_window = settings.compaction.reported_window;
+    settings.select_model(selected);
     let forked = establish_codex_fork(task, dependencies, before_turn_id, binding_id).await;
     if forked.is_err() {
         let settings = &mut task.record.thread_settings;
-        settings.model = previous_model;
-        settings.model_context_window = previous_window;
+        settings.select_model(&previous);
         settings.compaction.reported_window = reported_window;
     }
     forked
@@ -231,15 +236,15 @@ pub(crate) async fn run_codex_config_fork(
     // An ordinary config fork opens fresh routes and picks up the switch in the same move.
     let binding_id = task.record.binding_id.clone();
     let thread_id = task.record.thread_id.clone();
-    let forked = match task.record.model_for_config_fork.take() {
-        Some((model, window)) => {
-            fork_codex_model(task, dependencies, None, model, window, binding_id).await
-        }
+    let selection = task.record.model_for_config_fork.take();
+    let forked = match &selection {
+        Some(selected) => fork_codex_model(task, dependencies, None, selected, binding_id).await,
         None => establish_codex_fork(task, dependencies, None, binding_id).await,
     };
     match forked {
         Ok(routed) => Ok((true, routed)),
         Err(error) => {
+            task.record.model_for_config_fork = selection;
             crate::mcp::live_switch::report_failed_reconnects(task.record, &error);
             CodexTransportDiagnostic::ConversationForkFailed {
                 thread_id,

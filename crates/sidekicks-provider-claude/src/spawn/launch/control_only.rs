@@ -26,8 +26,10 @@ use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 
+use crate::handshake_register::commands::ClaudeCommands;
 use crate::session::distribution::Request;
 use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
+use crate::session::permission_mode::ClaudePermissionModeRecord;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{
     CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeCodeProcess, ClaudeLaunchToken, ClaudeProcessEnd,
@@ -36,9 +38,10 @@ use crate::session::process::{
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{
-    ClaudeContextUsageDetail, ClaudeControlRequest, ClaudePermissionMode, ClaudeSettingsReply,
+    ClaudeContextUsageDetail, ClaudeControlRequest, ClaudeControlSubtype, ClaudePermissionMode,
+    ClaudeSettingsReply,
 };
-use crate::session::transport::inbound::ClaudeInboundRequestEvent;
+use crate::session::transport::inbound::{ClaudeControlAnswer, ClaudeInboundRequestEvent};
 use crate::session::transport::readings::{ClaudeCatalogRead, ClaudeModelCatalogReading};
 use crate::spawn::arguments::{CLAUDE_NO_MCP_SERVERS, NO_BUILT_IN_TOOLS, NO_MCP_TOOLS};
 use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher};
@@ -97,6 +100,8 @@ pub(crate) enum ClaudeShortProcessArrival {
 
 /// Hands each arrival of a short process to the one reading it, until that reader is gone.
 pub(crate) struct ForwardedArrivals {
+    commands: Option<Arc<ClaudeCommands>>,
+    mode: Option<(Arc<ClaudePermissionModeRecord>, ProviderAccountId)>,
     sender: mpsc::Sender<ClaudeShortProcessMessage>,
     output: ClaudeProcessOutput,
     bytes: Arc<Semaphore>,
@@ -151,11 +156,13 @@ pub(crate) struct ClaudeSignInSources {
 impl ForwardedArrivals {
     /// A listener forwarding to the receiver it comes with.
     pub(crate) fn open() -> (Arc<Self>, mpsc::Receiver<ClaudeShortProcessMessage>) {
-        Self::for_output(ClaudeProcessOutput::OrderedStream)
+        Self::for_output(ClaudeProcessOutput::OrderedStream, None, None)
     }
 
-    fn for_output(
+    pub(super) fn for_output(
         output: ClaudeProcessOutput,
+        commands: Option<Arc<ClaudeCommands>>,
+        mode: Option<(Arc<ClaudePermissionModeRecord>, ProviderAccountId)>,
     ) -> (Arc<Self>, mpsc::Receiver<ClaudeShortProcessMessage>) {
         // One extra slot for the terminal overflow or exit, even when the stream is full.
         let (sender, mut arrivals) = mpsc::channel(SHORT_PROCESS_PENDING_LIMIT + 1);
@@ -163,6 +170,8 @@ impl ForwardedArrivals {
             arrivals.close();
         }
         let forwarded = Self {
+            commands,
+            mode,
             sender,
             output,
             bytes: Arc::new(Semaphore::new(CLAUDE_OUTPUT_LINE_MAX_BYTES)),
@@ -221,6 +230,24 @@ impl ClaudeProcessListener for ForwardedArrivals {
             },
         ));
         ControlFlow::Break(())
+    }
+
+    fn note_permission_mode(&self, word: &str, kind: &str) {
+        if let Some((mode, account)) = &self.mode {
+            mode.note_report(word, kind, account);
+        }
+    }
+
+    fn observe_answer(&self, subtype: ClaudeControlSubtype, answer: &mut ClaudeControlAnswer) {
+        if subtype == ClaudeControlSubtype::SetPermissionMode
+            && let Some((mode, _)) = &self.mode
+        {
+            answer.permission_reports = Some(mode.report_changes());
+        }
+    }
+
+    fn commands(&self) -> Option<Arc<ClaudeCommands>> {
+        self.commands.clone()
     }
 
     fn take_frame(&self, frame: ClaudeStreamFrame) {
@@ -429,7 +456,17 @@ impl ClaudeShortProcess {
         launch: ClaudeProcessLaunch,
         output: ClaudeProcessOutput,
     ) -> Result<Self, ClaudeLaunchError> {
-        let (listener, arrivals) = ForwardedArrivals::for_output(output);
+        Self::open_with_commands(launcher, launch, output, None).await
+    }
+
+    /// The settings reader also checks for withdrawals up to the local command write.
+    pub(super) async fn open_with_commands(
+        launcher: &ClaudeProcessLauncher,
+        launch: ClaudeProcessLaunch,
+        output: ClaudeProcessOutput,
+        commands: Option<Arc<ClaudeCommands>>,
+    ) -> Result<Self, ClaudeLaunchError> {
+        let (listener, arrivals) = ForwardedArrivals::for_output(output, commands, None);
         let process = launcher.start(launch, listener, None).await?;
         Ok(Self {
             process,

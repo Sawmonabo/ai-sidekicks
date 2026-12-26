@@ -44,7 +44,7 @@ struct CodexSessionView {
     daybreak_enabled: bool,
     model: String,
     run_id: Option<RunId>,
-    reasoning_effort: Option<String>,
+    reasoning_effort: Option<ProviderToken>,
     declared_output_speed: Option<ProviderOutputSpeedState>,
     open_turn_ids: Vec<String>,
     reported_level: Option<ProviderReportedLevel>,
@@ -152,7 +152,8 @@ impl CodexSessionViews {
         let previous = views.insert(record.session_id, CodexSessionView::of(record));
         drop(views);
         if previous.is_none_or(|view| {
-            view.reasoning_effort != record.reasoning_effort
+            view.model != record.thread_settings.model
+                || view.reasoning_effort != record.reasoning_effort
                 || view.declared_output_speed != record.declared_output_speed
         }) && let Some(reports) = self.binding_reports.port()
         {
@@ -263,14 +264,15 @@ impl CodexSessionViews {
     }
 
     /// The level and speed the live conversation last declared.
-    pub(crate) fn observed_binding(&self, session_id: SessionId) -> ObservedBinding {
+    pub(crate) fn observed_binding(&self, session_id: SessionId, model: &str) -> ObservedBinding {
         self.lock()
             .get(&session_id)
             .map_or_default(|view| ObservedBinding {
                 effort: view
                     .reasoning_effort
-                    .clone()
-                    .and_then(|level| ProviderToken::new(level).ok()),
+                    .as_ref()
+                    .filter(|_| view.model == model)
+                    .cloned(),
                 output_speed: view.declared_output_speed.clone(),
                 options: None,
             })

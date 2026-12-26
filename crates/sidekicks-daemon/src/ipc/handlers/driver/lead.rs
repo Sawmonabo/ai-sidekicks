@@ -254,7 +254,7 @@ async fn read_lead(
         if reads_current_model {
             lead.model_id = binding.model_id;
             lead.effort = driver
-                .observed_binding_for(&record.id)
+                .observed_binding_for(&record.id, lead.model_id.as_str())
                 .effort
                 .or(binding.effort)
                 .or(lead.effort);

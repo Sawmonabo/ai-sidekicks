@@ -15,7 +15,8 @@ use sidekicks_provider::driver::contract::known_names::ProviderAgent;
 use sidekicks_provider::driver::ports::require_run_folder;
 use sidekicks_provider::driver::session_control::SubagentDefinition;
 
-use crate::handshake_register::{ClaudeHandshakeRegister, compose_resting_command_entries};
+use crate::handshake_register::ClaudeHandshakeRegister;
+use crate::handshake_register::commands::command_entries;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::spawn::launch::installed_build::ClaudeProcessStarts;
 
@@ -49,10 +50,10 @@ impl ClaudeRestingListingReads {
         let starts = Arc::clone(&self.starts);
         let account = binding.provider_account_id.clone();
         let helpers = offered.to_vec();
+        let folder = require_run_folder(&sources.ports.spawn_contexts, session_id).await?;
+        let run_folder = folder.clone();
         let start = move || {
             async move {
-                let run_folder =
-                    require_run_folder(&sources.ports.spawn_contexts, session_id).await?;
                 let guest = sources.read_guest(Some(session_id), Some(&account)).await?;
                 let environment = sources
                     .account_read_environment(&account, guest.as_deref())
@@ -79,13 +80,19 @@ impl ClaudeRestingListingReads {
             .join_resting_listing_read(
                 session_id,
                 binding.provider_account_id.clone(),
+                folder,
                 offered,
                 start,
             )
             .await?;
         let group = ProviderCommandBindingGroup {
             run_id,
-            entries: compose_resting_command_entries(session_id, &binding, &listing.commands),
+            entries: command_entries(
+                session_id,
+                &binding,
+                listing.commands.as_deref().unwrap_or_default(),
+                |_| None,
+            ),
             binding,
         };
         Ok((group, listing.agents))

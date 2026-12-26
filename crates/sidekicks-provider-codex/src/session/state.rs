@@ -6,9 +6,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::agent_list::CodexCallbackTools;
 use futures::future::{BoxFuture, Shared};
 use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
@@ -21,9 +21,11 @@ use sidekicks_provider::driver::attachments::ProviderAttachment;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusProducer;
 use sidekicks_provider::driver::run_control::{PickedSkill, ResumeRunParams};
+use sidekicks_provider::driver::session_control::SelectedModel;
 use sidekicks_provider::thread_frame_router::ThreadFrameRouterConfig;
 use tokio::sync::oneshot;
 
+use crate::agent_list::CodexCallbackTools;
 use crate::delivery::frames::CodexPromptHookRun;
 use crate::delivery::memory::CodexDeliveryMemory;
 use crate::notification_routing::CodexMcpServerStartups;
@@ -170,8 +172,8 @@ pub(crate) struct CodexSessionRecord {
     /// Whether the conversation still owes a fork onto a config `thread_settings` changed; a turn
     /// never starts while it is set.
     pub(crate) is_config_fork_owed: bool,
-    /// The model and optional larger window in tokens a turn needs to change by fork.
-    pub(crate) model_for_config_fork: Option<(String, Option<u64>)>,
+    /// The settled settings a turn needs to install by fork.
+    pub(crate) model_for_config_fork: Option<SelectedModel>,
     /// The conversations forks moved the session off before it had a binding, oldest first.
     pub(crate) left_thread_ids_awaiting_binding: Vec<String>,
     /// The session's level and roots as they stand now; a turn the daemon starts runs at it.
@@ -189,9 +191,8 @@ pub(crate) struct CodexSessionRecord {
     pub(crate) output_speed_request: Option<String>,
     /// The tier the conversation last declared; held for the binding's life, written nowhere.
     pub(crate) declared_output_speed: Option<ProviderOutputSpeedState>,
-    /// The reasoning effort Codex last reported; a mode sends it only where the session asked for
-    /// none.
-    pub(crate) reasoning_effort: Option<String>,
+    /// The effort Codex reported on this model. An explicit choice takes priority.
+    pub(crate) reasoning_effort: Option<ProviderToken>,
     /// The instruction files and folder the conversation's latest start, resume or fork reply
     /// named; a bare resume keeps them.
     pub(crate) thread_paths: CodexThreadPaths,
@@ -293,7 +294,7 @@ pub(crate) struct CodexEstablishedConversation {
     /// The tier the establishment's reply declared.
     pub(crate) declared_output_speed: Option<ProviderOutputSpeedState>,
     /// The reasoning effort the establishment's reply named.
-    pub(crate) reasoning_effort: Option<String>,
+    pub(crate) reasoning_effort: Option<ProviderToken>,
     /// The instruction files and folder the establishment's reply named.
     pub(crate) thread_paths: CodexThreadPaths,
     /// The status sink the create or resume handed in, bound to the established leg.
@@ -319,6 +320,16 @@ pub(crate) struct CodexWaitingContinue {
 pub(crate) struct InterruptedRouteMemoryFull;
 
 impl CodexSessionRecord {
+    /// A confirmed resume or fork supersedes a model staged for a failed fork.
+    /// Keep unrelated repair work until its own acknowledgement.
+    pub(crate) fn install_thread_settings(
+        &mut self,
+        settings: CodexThreadSettings,
+    ) -> CodexThreadSettings {
+        self.model_for_config_fork = None;
+        std::mem::replace(&mut self.thread_settings, settings)
+    }
+
     /// The record of a conversation just established, under the profile its settings ask for.
     pub(crate) fn new(established: CodexEstablishedConversation) -> Self {
         if let Some(servers) = &established.daemon_tool_servers {

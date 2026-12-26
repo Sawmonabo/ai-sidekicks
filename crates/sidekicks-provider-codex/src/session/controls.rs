@@ -9,12 +9,12 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
-use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::run_control::OverrideDenialParams;
 use sidekicks_provider::driver::session_control::{
-    PermissionCheck, UpdatePermissionLevelParams, UpdateSessionModeParams,
+    PermissionCheck, SelectedModel, UpdatePermissionLevelParams, UpdateSessionModeParams,
     permission_level_not_offered,
 };
 
@@ -38,12 +38,11 @@ use crate::session::slots::CodexSessionSlots;
 use crate::session::starting_level::read_allowed_levels;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::settings::{
-    CodexThreadSettingsUpdateParams, choose_codex_mode_effort, compose_codex_collaboration_mode,
-    compose_codex_level_config,
+    CodexThreadSettingsUpdateParams, compose_codex_collaboration_mode, compose_codex_level_config,
 };
 use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
 
-// The members of a `thread/settings/updated` the effort's read reads.
+// The native settings event names the affected thread.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SettingsUpdatedFrame {
@@ -53,7 +52,10 @@ struct SettingsUpdatedFrame {
 
 #[derive(Deserialize)]
 struct EffortSettings {
-    effort: Option<String>,
+    model: String,
+    // Only an explicit null clears the reading. Ignore incomplete events.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    effort: Option<ProviderToken>,
 }
 
 /// Sends `Allow once` on the blocks Codex's reviewer made.
@@ -117,10 +119,11 @@ impl CodexSessionRecord {
         &mut self,
         params: &UpdateSessionModeParams,
     ) -> Result<(), CodexError> {
-        let destination = params
+        let selected = params
             .check
             .as_ref()
-            .filter(|_| !params.is_provider_reported);
+            .filter(|_| !params.is_provider_reported)
+            .and_then(PermissionCheck::selected_settings);
         let level = self.effective_level();
         if let Some(check) = &params.check {
             self.verify_permission(check, params.is_provider_reported)
@@ -130,9 +133,7 @@ impl CodexSessionRecord {
             }
         }
         if !self.service.is_coming_back() {
-            let model = destination
-                .and_then(PermissionCheck::selected_model)
-                .unwrap_or(&self.thread_settings.model);
+            let model = selected.map_or(&self.thread_settings.model, |choice| &choice.model);
             let connection = self.service.connection()?;
             let _payer = self
                 .service
@@ -142,10 +143,8 @@ impl CodexSessionRecord {
                 &self.thread_id,
                 params.mode,
                 model,
-                choose_codex_mode_effort(
-                    self.thread_settings.effort.as_ref(),
-                    self.reasoning_effort.as_deref(),
-                ),
+                self.thread_settings
+                    .mode_effort(selected, self.reasoning_effort.as_ref()),
                 level,
             )
             .await
@@ -154,8 +153,8 @@ impl CodexSessionRecord {
             })?;
         }
         self.session_mode = params.mode;
-        if let Some(check) = destination {
-            self.accept_permission_model(check);
+        if let Some(choice) = selected {
+            self.accept_selection(choice);
         }
         Ok(())
     }
@@ -171,7 +170,9 @@ impl CodexSessionRecord {
         let model = if reported || check.rolling_back() {
             current.as_str()
         } else {
-            check.selected_model().unwrap_or(current)
+            check
+                .selected_settings()
+                .map_or(current.as_str(), |choice| choice.model.as_str())
         };
         check
             .verify(&self.provider_account_id, model)
@@ -187,19 +188,21 @@ impl CodexSessionRecord {
             .map_err(CodexError::Driver)
     }
 
-    /// Apply the model acknowledged with the reviewer, retaining any window
-    /// and compaction work until the usual pre-turn fork.
-    fn accept_permission_model(&mut self, check: &PermissionCheck) {
-        let Some(model) = check.selected_model() else {
-            return;
-        };
-        if check.rolling_back() {
-            self.model_for_config_fork = None;
+    /// Once a move settles, a resume or rewind must use the whole selection even
+    /// if the current conversation still needs a fork to install its window.
+    pub(crate) fn accept_selection(&mut self, selected: &SelectedModel) {
+        let settings = &mut self.thread_settings;
+        self.is_config_fork_owed |=
+            settings.needs_model_fork(&selected.model, selected.larger_window);
+        self.model_for_config_fork = None;
+        if settings.model != selected.model
+            || (settings.effort != selected.effort
+                && selected.effort.is_none()
+                && self.reasoning_effort != settings.personal_effort)
+        {
+            self.reasoning_effort = None;
         }
-        self.stage_model_change(Some(model), check.selected_window());
-        if model != self.thread_settings.model {
-            self.accept_model(model);
-        }
+        settings.select_model(selected);
     }
 }
 
@@ -209,7 +212,7 @@ fn review_destination(params: &UpdatePermissionLevelParams) -> Option<&Permissio
     params
         .check
         .as_ref()
-        .filter(|check| !params.is_provider_reported && check.selected_model().is_some())
+        .filter(|check| !params.is_provider_reported && check.selected_settings().is_some())
 }
 
 /// Changes the level from the next turn. Leaving full access waits for an idle conversation and
@@ -223,8 +226,8 @@ pub(crate) async fn move_codex_permission_level(
     let record = &mut *task.record;
     let destination = review_destination(params);
     let model = destination
-        .and_then(PermissionCheck::selected_model)
-        .unwrap_or(&record.thread_settings.model);
+        .and_then(PermissionCheck::selected_settings)
+        .map_or(&record.thread_settings.model, |choice| &choice.model);
     // A level move can wait for another turn or a service replacement. The thread's
     // own serving connection must still allow automatic review at dispatch.
     let _payer = if !params.is_provider_reported
@@ -263,14 +266,7 @@ pub(crate) async fn move_codex_permission_level(
                 .service
                 .process_identity()
                 .ok_or_else(|| CodexError::Driver(PermissionCheck::expired().into()))?;
-            check.remember_model(
-                process,
-                &record.thread_settings.model,
-                record
-                    .thread_settings
-                    .model_context_window
-                    .and_then(SafeInt::new),
-            );
+            check.remember_model(process, record.thread_settings.selected_model());
         }
     }
     if !params.is_provider_reported && record.leaves_full_access(level) {
@@ -296,11 +292,13 @@ pub(crate) async fn move_codex_permission_level(
     }
     let moved = move_codex_level_in_place(record, &parts.config_forks, params).await;
     if moved.is_err()
-        && let Some(check) = destination.filter(|check| check.rolling_back())
+        && let Some(selected) = destination
+            .filter(|check| check.rolling_back())
+            .and_then(PermissionCheck::selected_settings)
     {
         // Never resume the uncommitted grant after a rejected rollback. The old
         // conversation cannot take another turn until the safety fork succeeds.
-        record.accept_permission_model(check);
+        record.accept_selection(selected);
         record.thread_settings.level = level;
         record.fallback_level = None;
         record.is_fallback_level_owed = false;
@@ -325,18 +323,18 @@ pub(crate) async fn move_codex_level_in_place(
     let config_after = compose_codex_level_config(level, folders);
     let is_coming_back = record.service.is_coming_back();
     if !is_coming_back && !params.is_provider_reported {
-        let destination = review_destination(params);
-        let next_model = destination
-            .and_then(PermissionCheck::selected_model)
-            .filter(|model| *model != record.thread_settings.model);
-        let collaboration_mode = next_model.map(|model| {
+        let destination = review_destination(params).and_then(PermissionCheck::selected_settings);
+        let next = destination.filter(|choice| {
+            choice.model != record.thread_settings.model
+                || choice.effort != record.thread_settings.effort
+        });
+        let collaboration_mode = next.map(|choice| {
             compose_codex_collaboration_mode(
                 record.session_mode,
-                model.to_owned(),
-                choose_codex_mode_effort(
-                    record.thread_settings.effort.as_ref(),
-                    record.reasoning_effort.as_deref(),
-                ),
+                choice.model.clone(),
+                record
+                    .thread_settings
+                    .mode_effort(Some(choice), record.reasoning_effort.as_ref()),
             )
         });
         let connection = record.service.connection()?;
@@ -363,8 +361,8 @@ pub(crate) async fn move_codex_level_in_place(
                     "Codex refused the permission level",
                 )
             })?;
-        if let Some(check) = destination {
-            record.accept_permission_model(check);
+        if let Some(selected) = destination {
+            record.accept_selection(selected);
         }
     }
     // A resume after a crash sends the level the record holds, and a turn the daemon starts runs
@@ -400,10 +398,13 @@ pub(crate) fn observe_codex_reasoning_effort(
     if updated.thread_id.as_deref() != Some(record.thread_id.as_str()) {
         return;
     }
-    let Some(settings) = updated.thread_settings else {
+    let Some(settings) = updated
+        .thread_settings
+        .filter(|settings| settings.model == record.thread_settings.model)
+    else {
         return;
     };
-    record.reasoning_effort = settings.effort.filter(|effort| !effort.is_empty());
+    record.reasoning_effort = settings.effort;
 }
 
 impl CodexSessionControls {

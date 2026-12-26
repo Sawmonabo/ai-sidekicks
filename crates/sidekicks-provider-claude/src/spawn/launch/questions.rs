@@ -83,7 +83,7 @@ pub(crate) async fn run_question(
         ..ClaudeOneTurnSpend::default()
     };
     let turn = async {
-        send_turn(&short.process, text, None, stop).await?;
+        send_turn(&short.process, text, None, stop, None).await?;
         let mut reading = OneTurnReading::default();
         let mut arrivals = short.arrivals.lock().await;
         while let Some((arrival, _)) = arrivals.recv().await {

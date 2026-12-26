@@ -13,6 +13,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 
 use crate::app_server_protocol::{THREAD_READ_METHOD, ThreadReadParams};
 use crate::service::supervisor::routing::CodexMultiAgentVersion;
@@ -63,7 +64,8 @@ struct ThreadReply {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReasoningEffortReply {
-    reasoning_effort: Option<String>,
+    model: String,
+    reasoning_effort: Option<ProviderToken>,
 }
 
 #[derive(Deserialize)]
@@ -360,11 +362,12 @@ pub(crate) fn read_thread_paths(reply: &RawValue) -> CodexThreadPaths {
     }
 }
 
-/// The reasoning effort a start, resume or fork reply names, or `None` for none or an empty one.
-pub(crate) fn read_thread_reasoning_effort(reply: &RawValue) -> Option<String> {
+/// The effort a start, resume or fork declares for this model. A loaded thread
+/// can still report the previous model when Codex ignored the resume overrides.
+pub(crate) fn read_thread_reasoning_effort(reply: &RawValue, model: &str) -> Option<ProviderToken> {
     read_codex_object::<ReasoningEffortReply>(reply.get())
+        .filter(|reply| reply.model == model)
         .and_then(|reply| reply.reasoning_effort)
-        .filter(|effort| !effort.is_empty())
 }
 
 /// Checks that a start, resume or fork reply names `requested_profile` as the permission profile

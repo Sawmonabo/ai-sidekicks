@@ -40,8 +40,8 @@ use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
 use tokio::runtime::Handle;
 
 use super::{
-    ClaudeBringUpRequest, ClaudePreApprovals, ClaudeProcessAccount, ClaudeRunVisibility,
-    ClaudeSessionSpawn, ClaudeSpawnBoundLegs, bring_up_claude_process,
+    ClaudeBringUpRequest, ClaudeProcessAccount, ClaudeRunVisibility, ClaudeSessionSpawn,
+    ClaudeSpawnBoundLegs, bring_up_claude_process,
 };
 use crate::DESCRIPTOR;
 use crate::delivery::commands::{ClaudeCommandChannels, ClaudeCommandPrograms};
@@ -214,7 +214,6 @@ async fn a_fork_that_fails_before_adoption_leaves_the_channel_on_its_predecessor
             turn_holds: None,
             permission_mode: None,
             messaging_socket: None,
-            pre_approvals: ClaudePreApprovals::Kept,
             visibility: ClaudeRunVisibility::Seen,
         },
     )
@@ -396,7 +395,6 @@ async fn a_session_process_starts_with_the_persons_servers_less_every_switched_o
             turn_holds: None,
             permission_mode: None,
             messaging_socket: None,
-            pre_approvals: ClaudePreApprovals::Kept,
             visibility: ClaudeRunVisibility::Seen,
         },
     );

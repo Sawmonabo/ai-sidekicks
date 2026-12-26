@@ -16,7 +16,7 @@ use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionRe
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::session_control::{
-    RequestedEffort, UpdatePermissionLevelParams, permission_level_not_offered,
+    RequestedEffort, SelectedModel, UpdatePermissionLevelParams, permission_level_not_offered,
 };
 use sidekicks_provider::run::posture::{
     ExecutionPostureService, RunDelivery, compose_execution_posture,
@@ -48,8 +48,7 @@ use crate::session::slots::no_live_session_refusal;
 use crate::session::starting_level::read_allowed_levels;
 use crate::session::state::{CodexSessionRecord, CodexTurnInput, CodexTurnMessage};
 use crate::thread::settings::{
-    CodexTurnStartParams, choose_codex_mode_effort, compose_codex_collaboration_mode,
-    compose_codex_relay_environments,
+    CodexTurnStartParams, compose_codex_collaboration_mode, compose_codex_relay_environments,
 };
 use crate::thread::view::read_turn_id;
 use crate::transport::connection::CodexAppServerConnection;
@@ -287,7 +286,7 @@ pub(crate) async fn begin_codex_turn_start(
             ..
         } => (model, *larger_window, effort),
     };
-    record.stage_model_change(model.as_deref(), larger_window);
+    record.stage_model_change(model.as_deref(), larger_window, effort.as_ref());
     let connection = match record.service.connection() {
         Ok(connection) => connection,
         Err(error) => return CodexTurnBeginAnswer::Refused(error),
@@ -432,15 +431,6 @@ impl CodexSessionRecord {
         self.is_config_fork_owed || self.needs_browser_reopen()
     }
 
-    /// Accept the model only once the provider has applied it. A context
-    /// reading of the previous model cannot carry over to the new one.
-    pub(crate) fn accept_model(&mut self, model: &str) {
-        if model != self.thread_settings.model {
-            model.clone_into(&mut self.thread_settings.model);
-            self.thread_settings.compaction.reported_window = None;
-        }
-    }
-
     /// The provider's effective posture, including a fallback not yet stored by the daemon.
     pub(crate) fn running_posture(&self) -> ExecutionPosture {
         self.fallback_level.map_or_else(
@@ -537,31 +527,29 @@ async fn apply_turn_settings(
     effort: Option<&RequestedEffort>,
     level: PermissionLevel,
 ) -> Result<(), CodexError> {
-    let settings = &mut record.thread_settings;
-    let effort =
-        RequestedEffort::change_for_turn(effort, settings.effort.as_ref(), model.is_some());
+    let settings = &record.thread_settings;
+    let effort_changed =
+        RequestedEffort::changes_for_turn(effort, settings.effort.as_ref(), model.is_some());
     let model = model.filter(|model| *model != settings.model);
-    if model.is_none() && effort.is_none() {
+    if model.is_none() && !effort_changed {
         return Ok(());
     }
+    // Any window change has already passed through the required configuration fork.
+    let selected = SelectedModel {
+        model: model.unwrap_or(&settings.model).to_owned(),
+        effort: effort.cloned(),
+        larger_window: settings.model_context_window.and_then(SafeInt::new),
+    };
     update_codex_session_mode(
         connection,
         &record.thread_id,
         record.session_mode,
-        model.unwrap_or(&settings.model),
-        choose_codex_mode_effort(
-            effort.as_ref().or(settings.effort.as_ref()),
-            record.reasoning_effort.as_deref(),
-        ),
+        &selected.model,
+        settings.mode_effort(Some(&selected), None),
         level,
     )
     .await?;
-    if let Some(effort) = effort {
-        settings.effort = Some(effort);
-    }
-    if let Some(model) = model {
-        record.accept_model(model);
-    }
+    record.accept_selection(&selected);
     Ok(())
 }
 
@@ -614,10 +602,9 @@ pub(crate) async fn compose_run_turn(
         collaboration_mode: Some(compose_codex_collaboration_mode(
             record.session_mode,
             model.clone(),
-            choose_codex_mode_effort(
-                record.thread_settings.effort.as_ref(),
-                record.reasoning_effort.as_deref(),
-            ),
+            record
+                .thread_settings
+                .mode_effort(None, record.reasoning_effort.as_ref()),
         )),
         model: turn.model,
         client_user_message_id: turn.client_message_ids.first().cloned(),

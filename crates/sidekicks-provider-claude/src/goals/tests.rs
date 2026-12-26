@@ -12,7 +12,6 @@ use crate::goals::endings::GoalEndingInput;
 use crate::goals::records::tests::record;
 use crate::session::scripted::{SCRIPTED_PROVIDER_SESSION_ID, ScriptedSession, settle};
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
-use crate::session::transport::declarations::ClaudeHandshakeDeclaration;
 
 // With no goal held before, a read-back showing none is `Applied` only where the conversation
 // file recorded the goal set after the command: Claude Code set it and met it before the
@@ -56,13 +55,14 @@ async fn an_unanswered_goal_met_before_the_read_back_is_applied_where_recorded_s
 // A live session whose handshake lists `/goal`.
 async fn goal_session() -> Arc<ScriptedSession> {
     let session = ScriptedSession::new().await;
-    session.start.handshakes.observe_handshake_declaration(
-        session.session_id,
-        &session.live.provider_session_id,
-        ClaudeHandshakeDeclaration {
-            slash_commands: vec!["goal".to_owned()],
-            ..ClaudeHandshakeDeclaration::default()
-        },
+    session.live.commands.initialize(
+        crate::spawn::launch::initialize_reply::read_claude_initialize_declaration(Some(
+            &serde_json::value::to_raw_value(&serde_json::json!({
+                 "commands": [{"name":"goal", "builtin":true}]
+            }))
+            .expect("Claude declares its builtin"),
+        ))
+        .commands,
     );
     Arc::new(session)
 }

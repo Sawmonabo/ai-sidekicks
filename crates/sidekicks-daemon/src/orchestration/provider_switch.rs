@@ -369,7 +369,7 @@ mod tests {
                     .returning(|_| async { Ok(Vec::new()) }.boxed());
                 driver
                     .expect_observed_binding_for()
-                    .returning(|_| ObservedBinding {
+                    .returning(|_, _| ObservedBinding {
                         effort: Some(test_token("low")),
                         ..ObservedBinding::default()
                     });

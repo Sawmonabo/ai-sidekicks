@@ -37,13 +37,12 @@ use crate::hooks::callbacks::answer_claude_request;
 use crate::run::controls::{ClaudeChoiceSettling, settle_claude_choice};
 use crate::run::prompts::unanswered_message;
 use crate::run::routes::{ClaudeChildRunRoute, ClaudeRunRoute};
-use crate::run::start::ClaudeDaemonTurnOpening;
-use crate::session::controls::{require_review_skill, review_text};
+use crate::run::start::{ClaudeCommandCheck, ClaudeDaemonTurnOpening};
+use crate::session::controls::{CLAUDE_REVIEW_SKILL_NAME, review_text};
 use crate::session::errors::ClaudeSessionError;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::user_message::{
     ClaudeMessagePriority, ClaudeWriteAttempt, ClaudeWriteDelivery, compose_claude_user_frame,
-    is_reset_request, reset_refusal,
 };
 
 impl ClaudeInterventions {
@@ -101,12 +100,7 @@ impl ClaudeInterventions {
             .slots
             .live_session(session_id)
             .ok_or_else(|| no_live_run(run_id))?;
-        if is_reset_request(&content, || start.lists_command(&live, "new")) {
-            return Err(reset_refusal().into());
-        }
-        if review.is_some() {
-            require_review_skill(start, &live)?;
-        }
+        ClaudeCommandCheck::read(&content, review.is_some()).check(&live)?;
         let order = self.steer_order_for(session_id);
         let (place, attachment_blocks) = futures::join!(
             Arc::clone(&order).lock_owned(),
@@ -422,6 +416,8 @@ impl ClaudeSteerWriter {
             }
             .into());
         }
+        let command = ClaudeCommandCheck::read(&steer.content, steer.review.is_some());
+        command.check(live)?;
         let message_uuid = dispatch.provider_id.to_string();
         if let (SteerRank::Priority, Some(stream)) = (steer.rank, &stream) {
             stream.mark_now_steer(&message_uuid);
@@ -451,6 +447,12 @@ impl ClaudeSteerWriter {
             message_uuid.clone(),
             steer.attachment_blocks,
         );
+        // An after-turn message can also follow a compaction or a choice
+        // that has already ended its run. Neither has a lead turn to bind.
+        let run = (!matches!(steer.rank, SteerRank::AfterTurn)
+            || start.routes.lead_run_on(session_id).is_some())
+        .then_some(steer.run_id);
+        frame.continuation = command.guard(start, live, run, |_| {});
         frame.priority = match steer.rank {
             SteerRank::Priority => Some(ClaudeMessagePriority::Now),
             SteerRank::NextStep => None,
@@ -522,19 +524,25 @@ impl ClaudeSteerWriter {
         let sending = &steer;
         let claude_code_run = start
             .retry_after_turn_change(session_id, move || async move {
-                let started = start
-                    .start_daemon_turn(
-                        session_id,
-                        ClaudeDaemonTurnOpening::Text {
-                            text: OutboundText {
-                                text: sending.content.clone(),
-                                origin: OutboundTextOrigin::HumanText,
-                            },
-                            message_id: sending.dispatch.provider_id.to_string(),
-                            attachment_blocks: sending.attachment_blocks.clone(),
-                        },
-                    )
-                    .await;
+                let text = OutboundText {
+                    text: sending.content.clone(),
+                    origin: OutboundTextOrigin::HumanText,
+                };
+                let message_id = sending.dispatch.provider_id.to_string();
+                let opening = if sending.review.is_some() {
+                    ClaudeDaemonTurnOpening::Command {
+                        name: CLAUDE_REVIEW_SKILL_NAME,
+                        text,
+                        message_id,
+                    }
+                } else {
+                    ClaudeDaemonTurnOpening::Text {
+                        text,
+                        message_id,
+                        attachment_blocks: sending.attachment_blocks.clone(),
+                    }
+                };
+                let started = start.start_daemon_turn(session_id, opening).await;
                 let Err(refusal) = started else {
                     return Ok(None);
                 };

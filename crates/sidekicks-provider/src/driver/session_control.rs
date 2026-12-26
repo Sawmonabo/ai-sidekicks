@@ -64,7 +64,7 @@ mod subagent_policy;
 pub use self::effort::RequestedEffort;
 pub use self::fork::{ForkSessionParams, MoveSessionToForkParams, MoveSessionToForkResult};
 pub use self::held_calls::{HeldCallsSettle, SettleHeldToolCallsParams};
-pub use self::permission_check::PermissionCheck;
+pub use self::permission_check::{PermissionCheck, SelectedModel};
 pub use self::starting_level::{StartingLevel, StartingLevelParams};
 pub use self::subagent_policy::{SubagentDefinition, SubagentPolicy};
 

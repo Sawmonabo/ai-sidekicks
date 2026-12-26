@@ -175,7 +175,7 @@ impl ClaudeFrameRouting {
 
     /// Routes one `frame` of `session_id`'s process and hands it back with what the band read off
     /// it and the helper frames it released, as [`route_in_band`] does, once the session thread's
-    /// own handshake and command list are tapped.
+    /// own handshake is tapped.
     pub(crate) fn route_frame(
         &self,
         band: &mut ClaudeSessionRoutingBand,
@@ -187,18 +187,14 @@ impl ClaudeFrameRouting {
         let mut settled_output_speed = None;
         // Only the session's own thread counts; a helper's handshake says nothing about the
         // session's process.
-        if observation.subagent_id.is_none() {
-            if let Some(commands) = &observation.commands_changed {
-                self.handshakes
-                    .replace_commands(session_id, provider_session_id, commands);
-            }
-            if let Some(handshake) = &observation.handshake {
-                settled_output_speed = self.handshakes.observe_handshake_declaration(
-                    session_id,
-                    provider_session_id,
-                    handshake.clone(),
-                );
-            }
+        if observation.subagent_id.is_none()
+            && let Some(handshake) = &observation.handshake
+        {
+            settled_output_speed = self.handshakes.observe_handshake_declaration(
+                session_id,
+                provider_session_id,
+                handshake.clone(),
+            );
         }
         let mut routed = route_in_band(band, session_id, provider_session_id, frame);
         routed.routed.settled_output_speed = settled_output_speed;

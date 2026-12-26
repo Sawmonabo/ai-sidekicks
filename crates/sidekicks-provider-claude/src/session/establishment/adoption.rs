@@ -41,8 +41,8 @@ use crate::spawn::launch::bring_up::{
     open_claude_tool_servers,
 };
 use crate::spawn::launch::installed_build::ClaudeStartedSession;
+use crate::spawn::settings::ClaudeSessionAdvisor;
 use crate::spawn::settings::launch_held::ClaudeLaunchHeld;
-use crate::spawn::settings::{ClaudePreApprovals, ClaudeSessionAdvisor};
 
 impl ClaudeSessionEstablishment {
     pub(super) async fn install_brought_up<BeforeInstall>(
@@ -222,6 +222,7 @@ impl ClaudeSessionEstablishment {
         self.routing
             .bind_session_thread(&mut band, session_id, &provider_session_id, &establishment)
             .await;
+        let commands = Arc::clone(&band.commands);
         let band = Arc::new(Mutex::new(band));
         let listener = Arc::new(ClaudeSessionListener::new(
             provider_session_id.clone(),
@@ -291,11 +292,10 @@ impl ClaudeSessionEstablishment {
                 }),
                 permission_mode: requested_mode,
                 messaging_socket: messaging_socket.as_deref(),
-                pre_approvals: ClaudePreApprovals::Kept,
                 visibility: ClaudeRunVisibility::Seen,
             })
             .await;
-        let started = match started {
+        let mut started = match started {
             Ok(started) => started,
             Err(error) => {
                 callback_tools.roll_back();
@@ -350,7 +350,9 @@ impl ClaudeSessionEstablishment {
             .await;
             return Err(ClaudeEstablishmentError::AdvisorRecord(error));
         }
+        commands.initialize(started.initialize.commands.take());
         let live = Arc::new(LiveClaudeSession {
+            commands,
             interrupt_hooks: crate::hooks::interrupt::ClaudeInterruptHooks::new(Arc::clone(
                 &sources.ports.agent_hooks,
             )),
@@ -389,6 +391,7 @@ impl ClaudeSessionEstablishment {
                 ultracode: ultracode_reading.or(started.settings_readback.ultracode),
                 effort: legs.effort.clone(),
                 applied_effort: started.settings_readback.applied_effort.clone(),
+                pending_settings: None,
             }),
             permission_mode,
             process_identity: started.identity,
@@ -491,11 +494,7 @@ impl ClaudeSessionEstablishment {
             &live.provider_session_id,
             &started.initialize.fast_mode,
         );
-        self.handshakes.hold_initialize_commands(
-            session_id,
-            &live.provider_session_id,
-            &started.initialize.commands,
-        );
+        self.task_services.controls.send_live_list(session_id);
         let account = stream.account();
         let mut task =
             ClaudeSessionTask::new(Arc::clone(&self.task_services), Arc::clone(live), stream);

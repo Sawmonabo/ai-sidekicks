@@ -9,6 +9,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_provider::driver::run_control::SteerTurnEndedError;
+use sidekicks_provider::driver::session_control::SelectedModel;
 use tokio::sync::oneshot;
 
 use crate::app_server_protocol::TurnItemsView;
@@ -452,12 +453,16 @@ pub(crate) async fn run_codex_session_call(
             binding_id,
             reply,
         } => {
+            let selected = SelectedModel {
+                model,
+                larger_window: None,
+                effort: task.record.thread_settings.effort.clone(),
+            };
             let forked = match fork_codex_model(
                 task,
                 &dependencies.forks,
                 Some(&turn_id),
-                model,
-                None,
+                &selected,
                 Some(binding_id),
             )
             .await

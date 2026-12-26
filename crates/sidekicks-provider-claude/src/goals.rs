@@ -151,7 +151,12 @@ impl ClaudeGoalCommands {
         };
         let written = if live.is_some() {
             controls
-                .write_to_lead(session_id, text(), message_uuid.clone())
+                .write_to_lead(
+                    session_id,
+                    text(),
+                    message_uuid.clone(),
+                    Some(CLAUDE_GOAL_COMMAND_NAME),
+                )
                 .await
         } else {
             let started = start
@@ -180,7 +185,12 @@ impl ClaudeGoalCommands {
                                 return Ok(degraded());
                             }
                             controls
-                                .write_to_lead(session_id, text(), message_uuid.clone())
+                                .write_to_lead(
+                                    session_id,
+                                    text(),
+                                    message_uuid.clone(),
+                                    Some(CLAUDE_GOAL_COMMAND_NAME),
+                                )
                                 .await
                         }
                         None => Err(refusal),
@@ -238,7 +248,12 @@ impl ClaudeGoalCommands {
             origin: OutboundTextOrigin::HumanText,
         };
         if let Err(error) = controls
-            .write_to_lead(session_id, text, message_uuid.clone())
+            .write_to_lead(
+                session_id,
+                text,
+                message_uuid.clone(),
+                Some(CLAUDE_GOAL_COMMAND_NAME),
+            )
             .await
         {
             self.let_go(session_id, &message_uuid);

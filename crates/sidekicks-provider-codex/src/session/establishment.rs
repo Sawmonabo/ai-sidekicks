@@ -9,6 +9,7 @@ use std::sync::Arc;
 use serde_json::Map;
 use serde_json::value::RawValue;
 use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::session::id::SessionId;
@@ -283,6 +284,8 @@ impl CodexSessionRecord {
         }
         let resumed = resumed?;
         self.has_daemon_hook_rows = resumed.hooks.has_daemon;
+        self.reasoning_effort =
+            read_thread_reasoning_effort(&resumed.reply, &self.thread_settings.model);
         self.note_resumed_profile(resumed.fallback, true);
         switch.finish_reopen();
         tracing::debug!(
@@ -310,17 +313,10 @@ impl CodexSessionRecord {
         destination: Option<&PermissionCheck>,
     ) -> Result<CodexThreadSettings, CodexError> {
         let mut settings = self.thread_settings.clone();
-        if let Some(check) = destination
-            && let Some(model) = check.selected_model()
-        {
-            let window = check.selected_window().map(|size| size.get());
-            if model != settings.model || window != settings.model_context_window {
-                model.clone_into(&mut settings.model);
-                settings.model_context_window = window;
-                settings.compaction.reported_window = None;
-            }
+        if let Some(selected) = destination.and_then(PermissionCheck::selected_settings) {
+            settings.select_model(selected);
         }
-        settings.compaction = settings
+        (settings.compaction, settings.personal_effort) = settings
             .profile_folders
             .refresh_permissions(
                 services,
@@ -361,7 +357,7 @@ impl CodexProfileFolders {
         account: &ProviderAccountId,
         guest: Option<&Arc<sidekicks_provider::wsl::GuestHome>>,
         compaction: Option<CodexCompactionRequest<'_>>,
-    ) -> Result<CodexCompactionSettings, CodexError> {
+    ) -> Result<(CodexCompactionSettings, Option<ProviderToken>), CodexError> {
         let profile_id = CodexProfileId::new()?;
         let permissions = read_codex_personal_permissions(
             services,
@@ -380,7 +376,7 @@ impl CodexProfileFolders {
         self.personal_denies = permissions.denies;
         self.additional_writable_folders = permissions.writable_roots;
         self.profile_id = profile_id;
-        Ok(permissions.compaction)
+        Ok((permissions.compaction, permissions.personal_effort))
     }
 }
 
@@ -570,7 +566,7 @@ impl CodexSessionEstablishment {
                 .as_ref()
                 .map(|level| level.as_str().to_owned()),
             declared_output_speed: read_codex_declared_tier(params.session_id, &reply),
-            reasoning_effort: read_thread_reasoning_effort(&reply),
+            reasoning_effort: read_thread_reasoning_effort(&reply, params.model.as_str()),
             thread_paths: read_thread_paths(&reply),
             on_mcp_server_status: params.on_mcp_server_status.clone(),
             daemon_tool_servers: tool_servers,

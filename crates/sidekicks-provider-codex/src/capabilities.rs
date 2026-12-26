@@ -263,7 +263,8 @@ impl CodexModelCatalogReader {
                 .chain(tier_ids.into_iter().filter(|tier_id| *tier_id != standard))
                 .collect()
         });
-        let effort_levels = self.read_effort_levels(row, &id, place, diagnostics);
+        let (effort_levels, effort_levels_incomplete) =
+            self.read_effort_levels(row, &id, place, diagnostics);
         let is_default = row.get("isDefault") == Some(&Value::Bool(true));
         if self
             .selected_model
@@ -279,6 +280,7 @@ impl CodexModelCatalogReader {
             name,
             capabilities: Vec::new(),
             effort_levels,
+            effort_levels_incomplete,
             output_speed_levels,
             // A tier list alone is not fast output: a model could list only a slower tier.
             fast,
@@ -348,14 +350,10 @@ impl CodexModelCatalogReader {
         id: &CatalogText,
         place: RowPlace,
         diagnostics: &mut OnceReportedDiagnostics,
-    ) -> Option<Vec<CatalogText>> {
-        let efforts = match row.get("supportedReasoningEfforts") {
-            None | Some(Value::Null) => return None,
-            Some(Value::Array(efforts)) => efforts,
-            Some(_) => {
-                self.report_unreadable_member(diagnostics, "supportedReasoningEfforts", id, place);
-                return None;
-            }
+    ) -> (Option<Vec<CatalogText>>, bool) {
+        let Some(Value::Array(efforts)) = row.get("supportedReasoningEfforts") else {
+            self.report_unreadable_member(diagnostics, "supportedReasoningEfforts", id, place);
+            return (None, true);
         };
         let mut levels = Vec::with_capacity(efforts.len());
         for effort in efforts {
@@ -372,7 +370,8 @@ impl CodexModelCatalogReader {
                 ),
             }
         }
-        (!levels.is_empty()).then_some(levels)
+        let incomplete = levels.len() != efforts.len();
+        ((!levels.is_empty()).then_some(levels), incomplete)
     }
 
     // Reports, once per member on this connection, a row member read as absent.

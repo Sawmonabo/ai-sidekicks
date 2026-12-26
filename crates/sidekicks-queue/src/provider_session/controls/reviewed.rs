@@ -17,7 +17,9 @@ use sidekicks_provider::account::resolver::{
     credential_guard, current_account_guard, select_current_account,
 };
 use sidekicks_provider::driver::contract::params_and_results::ListModesParams;
-use sidekicks_provider::driver::session_control::{PermissionCheck, StartingLevel};
+use sidekicks_provider::driver::session_control::{
+    PermissionCheck, RequestedEffort, SelectedModel, StartingLevel,
+};
 use sidekicks_provider::port::session_level_follower::SessionLevelFollower;
 use sidekicks_session::permission_level::SessionPermission;
 use sidekicks_session::run::agent::{SessionLead, lead_binding_guard};
@@ -129,8 +131,16 @@ impl PermissionTarget {
         PermissionCheck::selection(
             level,
             self.account.clone(),
-            self.lead.binding.model_id.clone(),
-            self.lead.binding.larger_window,
+            SelectedModel {
+                model: self.lead.binding.model_id.as_str().to_owned(),
+                effort: self
+                    .lead
+                    .binding
+                    .effort
+                    .clone()
+                    .map(RequestedEffort::from_token),
+                larger_window: self.lead.binding.larger_window,
+            },
             move || {
                 let pool = Arc::clone(&pool);
                 let damaged = Arc::clone(&damaged);

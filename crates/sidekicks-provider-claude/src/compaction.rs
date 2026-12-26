@@ -103,7 +103,7 @@ pub(crate) async fn compact_claude_context(
     // Newest before the write, since Claude Code may take it first and refuses a cut naming an
     // older message as the last one seen.
     lock(&start.prompts).record_written_command(session_id, &command_uuid.to_string());
-    let frame = compose_claude_user_frame(
+    let mut frame = compose_claude_user_frame(
         &OutboundText {
             text: format!("/{CLAUDE_COMPACTION_COMMAND_NAME}"),
             origin: OutboundTextOrigin::DriverCommand,
@@ -111,6 +111,10 @@ pub(crate) async fn compact_claude_context(
         command_uuid.to_string(),
         Vec::new(),
     );
+    frame.continuation = crate::run::start::ClaudeCommandCheck::Builtin(
+        CLAUDE_COMPACTION_COMMAND_NAME,
+    )
+    .guard(start, live, None, |_| {});
     let write_error = match live.channel.write_user_frame(frame).await {
         ClaudeWriteAttempt::Failed {
             delivery: ClaudeWriteDelivery::Unsent,

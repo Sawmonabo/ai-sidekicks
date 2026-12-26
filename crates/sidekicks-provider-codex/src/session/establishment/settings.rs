@@ -6,6 +6,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
@@ -210,6 +211,7 @@ impl CodexSessionEstablishment {
             model_context_window: request.larger_window.map(SafeInt::get),
             compaction: permissions.compaction,
             effort: request.effort.cloned(),
+            personal_effort: permissions.personal_effort,
             level: posture.permission_level(),
             profile_folders: CodexProfileFolders {
                 profile_id: CodexProfileId::new()?,
@@ -309,6 +311,8 @@ pub(crate) struct CodexPersonalPermissions {
     pub(crate) denies: Vec<CodexPersonalDeny>,
     /// Extra writable folders only the person's settings can add.
     pub(crate) writable_roots: Vec<FilesystemPath>,
+    /// The effort configured for this project in the person's own Codex home.
+    pub(crate) personal_effort: Option<ProviderToken>,
     /// The window and compaction settings from the same account read.
     pub(crate) compaction: CodexCompactionSettings,
 }
@@ -391,6 +395,7 @@ async fn read_selected_permissions_on(
     let mut settings = CodexPersonalPermissions {
         denies,
         writable_roots: Vec::new(),
+        personal_effort: None,
         compaction: CodexCompactionSettings::default(),
     };
     match home {
@@ -398,7 +403,10 @@ async fn read_selected_permissions_on(
             settings.compaction = request.resolve(&service, folder.config.window).await;
         }
         PermissionsHome::Account(None) | PermissionsHome::TerminalCopy => {}
-        PermissionsHome::Personal => settings.writable_roots = folder.personal_writable_roots()?,
+        PermissionsHome::Personal => {
+            settings.writable_roots = folder.personal_writable_roots()?;
+            settings.personal_effort = folder.config.model_reasoning_effort;
+        }
     }
     Ok(settings)
 }

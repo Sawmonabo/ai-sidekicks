@@ -249,11 +249,11 @@ impl CodexSessionEstablishment {
                     )
                     .await?;
             }
-            let continuation = needs_fork.then_some(ContinuationSettings {
-                reservation: &mut reservation,
+            let continuation = ContinuationSettings {
+                reservation: needs_fork.then_some(&mut reservation),
                 settings: &settings,
                 services: &self.dependencies.services,
-            });
+            };
             let (result, fork) = prepare_adoption(
                 record,
                 tool_servers.as_ref().filter(|_| !changed || needs_fork),
@@ -285,7 +285,7 @@ impl CodexSessionEstablishment {
             record.is_config_fork_owed = true;
             record.needs_hook_fork = true;
         }
-        record.thread_settings = settings;
+        record.install_thread_settings(settings);
         record.has_daemon_hook_rows = resumed.has_daemon_hook_rows;
         record.service = service;
         let previous = record

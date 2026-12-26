@@ -25,7 +25,7 @@ use crate::session::scripted::binding_id;
 use crate::session::scripted::channel::{ScriptedAnswer, ScriptedChannel};
 use crate::session::scripted::driver::ScriptedDriver;
 use crate::session::transport::channel::ClaudeProcessChannel;
-use crate::session::transport::declarations::ClaudeHandshakeDeclaration;
+use crate::spawn::launch::initialize_reply::read_claude_initialize_declaration;
 use crate::spawn::launch::one_turn::ClaudeOneTurnReply;
 
 // Lets the session's process run Claude Code's `code-review` skill.
@@ -35,13 +35,14 @@ fn offer_review_skill(fixture: &ScriptedDriver, session_id: SessionId) {
         .slots()
         .live_session(session_id)
         .expect("the session is live");
-    parts.run_start.handshakes.observe_handshake_declaration(
-        session_id,
-        &live.provider_session_id,
-        ClaudeHandshakeDeclaration {
-            skills: vec!["code-review".to_owned()],
-            ..ClaudeHandshakeDeclaration::default()
-        },
+    live.commands.initialize(
+        crate::spawn::launch::initialize_reply::read_claude_initialize_declaration(Some(
+            &serde_json::value::to_raw_value(&serde_json::json!({
+                 "commands": [{"name":"code-review", "builtin":true}]
+            }))
+            .expect("Claude declares its builtin"),
+        ))
+        .commands,
     );
 }
 
@@ -54,6 +55,13 @@ async fn the_stop_waits_out_a_staged_review_mid_turn_and_its_spend_is_recorded()
     fixture.register_running_commands();
     let session_id = fixture.create(&Arc::new(ScriptedChannel::default())).await;
     offer_review_skill(&fixture, session_id);
+    let staged = serde_json::value::to_raw_value(&json!({
+        "commands": [{"name": "code-review", "builtin": true}]
+    }))
+    .expect("the staged process declares its commands");
+    fixture
+        .starts
+        .script_initialize(read_claude_initialize_declaration(Some(&staged)));
     let reported = ClaudeOneTurnReply {
         provider_message_id: Some("review".to_owned()),
         ..one_turn_reply("Nothing to change.")

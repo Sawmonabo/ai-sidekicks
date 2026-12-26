@@ -36,7 +36,7 @@ use crate::hooks::callbacks::{answer_claude_request, answer_copy_hook};
 use crate::hooks::command_capture::ClaudeCommandOwner;
 use crate::session::errors::ClaudeSessionError;
 use crate::session::process::account::ClaudeProcessAccount;
-use crate::session::process::{ClaudeCodeProcess, ClaudeStreamFrame};
+use crate::session::process::{ClaudeCodeProcess, ClaudeProcessOutput, ClaudeStreamFrame};
 use crate::session::tool_server_calls::{ClaudeToolServerCallContext, ClaudeToolServerCalls};
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::ClaudePermissionMode;
@@ -47,7 +47,7 @@ use crate::session::transport::inbound::{
     ClaudeInboundRequest, ClaudeInboundRequestBody, ClaudeInboundRequestEvent,
 };
 use crate::session::transport::user_message::{
-    ClaudeWriteAttempt, ClaudeWriteDelivery, compose_claude_user_frame,
+    ClaudeContinueWrite, ClaudeWriteAttempt, ClaudeWriteDelivery, compose_claude_user_frame,
 };
 use crate::spawn::arguments::ClaudeConversationStart;
 use crate::spawn::launch::bring_up::{
@@ -203,7 +203,13 @@ pub(crate) async fn run_claude_one_turn(
     let apart_run = command_channel
         .as_deref()
         .and_then(ClaudeCommandChannel::apart_run);
-    let (listener, mut arrivals) = ForwardedArrivals::open();
+    let (listener, mut arrivals) = ForwardedArrivals::for_output(
+        ClaudeProcessOutput::OrderedStream,
+        request.staged.map(|opening| Arc::clone(&opening.commands)),
+        request
+            .staged
+            .map(|opening| (Arc::clone(&opening.permission), provider_account_id.clone())),
+    );
     let provider_session_id = mint_uuid_v7().to_string();
     let account = ClaudeProcessAccount::new(Some(provider_account_id.clone()));
     let brought_up = match bring_up_claude_process(
@@ -220,7 +226,6 @@ pub(crate) async fn run_claude_one_turn(
             turn_holds: None,
             permission_mode: request.permission_mode,
             messaging_socket: None,
-            pre_approvals: request.pre_approvals,
             visibility: request.visibility,
         },
     )
@@ -256,7 +261,14 @@ pub(crate) async fn run_claude_one_turn(
             ),
             None => None,
         };
-        send_turn(&process, &request.text, request.hook, &request.stop).await?;
+        send_turn(
+            &process,
+            &request.text,
+            request.hook,
+            &request.stop,
+            request.staged.map(|opening| opening.command_guard()),
+        )
+        .await?;
         drop(permission);
         if let Some(opening) = request.staged {
             opening.written();
@@ -548,8 +560,10 @@ pub(super) async fn send_turn(
     text: &OutboundText,
     hook: Option<HookDispatch>,
     stop: &CancellationToken,
+    guard: Option<ClaudeContinueWrite>,
 ) -> Result<(), ClaudeLaunchError> {
-    let frame = compose_claude_user_frame(text, mint_uuid_v7().to_string(), Vec::new());
+    let mut frame = compose_claude_user_frame(text, mint_uuid_v7().to_string(), Vec::new());
+    frame.continuation = guard;
     if stop.is_cancelled() {
         return Err(ClaudeLaunchError::TurnStopped);
     }

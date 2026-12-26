@@ -13,10 +13,12 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::agent_run::AgentSettings;
 use sidekicks_provider::driver::session_control::{
-    RequestedEffort, SessionToolServer, SubagentPolicy,
+    RequestedEffort, SelectedModel, SessionToolServer, SubagentPolicy,
 };
 use sidekicks_std::file::real_location::resolve_real_location;
 
@@ -102,10 +104,11 @@ pub(crate) struct CodexThreadSettings {
     pub(crate) model_context_window: Option<u64>,
     /// The effective window settings and the provider's per-conversation limit.
     pub(crate) compaction: crate::compaction::bound::CodexCompactionSettings,
-    /// The effort the model reasons at, which every collaboration mode carries. A level is sent as
-    /// `model_reasoning_effort`, since a request naming the model restores no saved effort; the
-    /// model's default and `None` send none.
+    /// The session's choice. An explicit Auto uses the model default even if the
+    /// person configured an effort in their own home.
     pub(crate) effort: Option<RequestedEffort>,
+    /// The person's layered setting for this project, outside the isolated service home.
+    pub(crate) personal_effort: Option<ProviderToken>,
     /// The session's permission level.
     pub(crate) level: PermissionLevel,
     /// The folders and denies the level's profiles are built from.
@@ -425,16 +428,72 @@ pub(crate) fn compose_codex_collaboration_mode(
     }
 }
 
-/// The effort a collaboration mode carries: the level the session asked for, none for the model's
-/// default, and the level Codex `reported` only where the session asked for none.
-pub(crate) fn choose_codex_mode_effort<'effort>(
-    asked: Option<&'effort RequestedEffort>,
-    reported: Option<&'effort str>,
-) -> Option<&'effort str> {
-    match asked {
+impl CodexThreadSettings {
+    /// Capture the previous selection together for a checked rollback.
+    pub(crate) fn selected_model(&self) -> SelectedModel {
+        SelectedModel {
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+            larger_window: self.model_context_window.and_then(SafeInt::new),
+        }
+    }
+
+    /// A new window or a model-dependent compaction point needs a configuration fork.
+    pub(crate) fn needs_model_fork(&self, model: &str, larger_window: Option<SafeInt<1>>) -> bool {
+        self.model_context_window != larger_window.map(SafeInt::get)
+            || (model != self.model && self.compaction.percent.is_some())
+    }
+
+    /// Keep the model, effort and window together through the next resume or fork.
+    pub(crate) fn select_model(&mut self, selected: &SelectedModel) {
+        let window = selected.larger_window.map(|size| size.get());
+        if selected.model != self.model || window != self.model_context_window {
+            self.model.clone_from(&selected.model);
+            self.model_context_window = window;
+            self.compaction.reported_window = None;
+        }
+        self.effort.clone_from(&selected.effort);
+    }
+
+    /// A mode replaces model and effort together. Keep a native reading only
+    /// while that same model and request are selected.
+    pub(crate) fn mode_effort<'a>(
+        &'a self,
+        destination: Option<&'a SelectedModel>,
+        reported: Option<&'a ProviderToken>,
+    ) -> Option<&'a str> {
+        if let Some(selected) = destination
+            && (selected.model != self.model || selected.effort != self.effort)
+        {
+            return resolve_effort(selected.effort.as_ref(), self.personal_effort.as_ref());
+        }
+        resolve_effort(
+            self.effort.as_ref(),
+            reported.or(self.personal_effort.as_ref()),
+        )
+    }
+}
+
+/// Auto selects the model default. Only omission can reuse a native reading or personal setting.
+fn resolve_effort<'a>(
+    requested: Option<&'a RequestedEffort>,
+    native: Option<&'a ProviderToken>,
+) -> Option<&'a str> {
+    match requested {
         Some(RequestedEffort::Level(level)) => Some(level.as_str()),
         Some(RequestedEffort::ModelDefault) => None,
-        None => reported,
+        None => native.map(ProviderToken::as_str),
+    }
+}
+
+/// Apply the conversation's choice to a start, resume or independent copy.
+pub(crate) fn apply_thread_effort(
+    config: &mut Map<String, Value>,
+    requested: Option<&RequestedEffort>,
+    personal: Option<&ProviderToken>,
+) {
+    if let Some(level) = resolve_effort(requested, personal) {
+        config.insert(REASONING_EFFORT_KEY.to_owned(), json!(level));
     }
 }
 
@@ -503,9 +562,11 @@ fn compose_thread_config(
     if let Some(window) = settings.model_context_window {
         config.insert("model_context_window".to_owned(), json!(window));
     }
-    if let Some(RequestedEffort::Level(level)) = &settings.effort {
-        config.insert(REASONING_EFFORT_KEY.to_owned(), json!(level.as_str()));
-    }
+    apply_thread_effort(
+        &mut config,
+        settings.effort.as_ref(),
+        settings.personal_effort.as_ref(),
+    );
     config.insert("model_reasoning_summary".to_owned(), json!("auto"));
     settings.apply_lead_access(&mut config);
     // The service attaches hook rows only after it can read the final server policy.
@@ -632,18 +693,18 @@ fn into_object(members: &impl Serialize) -> Map<String, Value> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use rstest::rstest;
     use serde_json::{Map, Value, json};
     use sidekicks_contracts::agent::definition::binding::ProviderToken;
     use sidekicks_contracts::session::controls::methods::SessionMode;
     use sidekicks_provider::driver::context_window::CompactionSetting;
     use sidekicks_provider::driver::session_control::RequestedEffort;
-    use std::sync::Arc;
 
     use super::{
-        CodexThreadSettings, choose_codex_mode_effort, compose_codex_collaboration_mode,
-        compose_codex_thread_fork_params, compose_codex_thread_resume_params,
-        compose_codex_thread_start_params,
+        CodexThreadSettings, compose_codex_collaboration_mode, compose_codex_thread_fork_params,
+        compose_codex_thread_resume_params, compose_codex_thread_start_params,
     };
     use crate::exec_relay::CODEX_RELAY_ENVIRONMENT_ID;
     use crate::lifecycle::naming::REASONING_EFFORT_KEY;
@@ -721,12 +782,17 @@ mod tests {
         #[case] reported: Option<&str>,
         #[case] sent: Value,
     ) {
-        let asked = asked.map(read_stored_effort);
+        let settings = CodexThreadSettings {
+            effort: asked.map(read_stored_effort),
+            ..test_thread_settings()
+        };
 
+        let reported =
+            reported.map(|level| ProviderToken::new(level.to_owned()).expect("a reported level"));
         let mode = compose_codex_collaboration_mode(
             SessionMode::Build,
-            "gpt-5".to_owned(),
-            choose_codex_mode_effort(asked.as_ref(), reported),
+            settings.model.clone(),
+            settings.mode_effort(None, reported.as_ref()),
         );
 
         let wire = serde_json::to_value(&mode).expect("a mode serializes");

@@ -25,8 +25,7 @@ pub struct ProviderModel {
     pub name: FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>,
     /// What the model can do, in the provider's words.
     pub capabilities: Vec<FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>>,
-    /// The model's reasoning-effort levels, as the installed build offers them; absent means the
-    /// model has no effort axis, which an empty list would deny.
+    /// The readable effort levels the installed build offers. Absent when none can be shown.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -34,6 +33,10 @@ pub struct ProviderModel {
     )]
     #[schemars(with = "Vec<FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>>")]
     pub effort_levels: Option<Vec<FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>>>,
+    /// Only a fresh driver read decides whether missing levels can retire a previous choice.
+    /// This evidence stays with the service when it sends the picker its readable levels.
+    #[serde(skip)]
+    pub effort_levels_incomplete: bool,
     /// The model's output-speed levels where its provider publishes them per model; absent means
     /// the model exposes no speed selection.
     #[serde(

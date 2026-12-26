@@ -20,7 +20,6 @@ use sidekicks_provider::run::state_entry::RunStateEntry;
 use crate::session::scripted::channel::{ScriptedAnswer, ScriptedWrite};
 use crate::session::scripted::held_calls::init;
 use crate::session::scripted::{SCRIPTED_PROVIDER_SESSION_ID, ScriptedSession, settle};
-use crate::session::transport::declarations::ClaudeHandshakeDeclaration;
 use crate::session::transport::user_message::ClaudeWriteDelivery;
 fn steer(
     run_id: RunId,
@@ -254,13 +253,14 @@ async fn a_review_behind_a_message_opens_and_runs_only_its_own_turn() {
     session.frame(&command_lifecycle(&opening, "started"));
     session.frame(&init());
     settle().await;
-    session.start.handshakes.observe_handshake_declaration(
-        session.session_id,
-        &session.live.provider_session_id,
-        ClaudeHandshakeDeclaration {
-            skills: vec!["code-review".to_owned()],
-            ..ClaudeHandshakeDeclaration::default()
-        },
+    session.live.commands.initialize(
+        crate::spawn::launch::initialize_reply::read_claude_initialize_declaration(Some(
+            &serde_json::value::to_raw_value(&serde_json::json!({
+                 "commands": [{"name":"code-review", "builtin":true}]
+            }))
+            .expect("Claude declares its builtin"),
+        ))
+        .commands,
     );
     let message = new_message_id();
     let review = new_message_id();

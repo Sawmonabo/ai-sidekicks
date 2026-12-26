@@ -217,23 +217,8 @@ fn read_catalog_row(row: CatalogRow) -> Result<(ProviderModel, bool), DriverErro
             id.as_str()
         )));
     };
-    // Copied, never defaulted: absent means the model has no effort selection.
-    let effort_levels = row
-        .effort
-        .into_levels()
-        .map(|levels| {
-            levels
-                .into_iter()
-                .map(|level| CatalogText::new(level).ok())
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| {
-                    catalog_unreadable(&format!(
-                        "model {:?} has an effort level past the text bound",
-                        id.as_str()
-                    ))
-                })
-        })
-        .transpose()?;
+    let (effort_levels, effort_levels_incomplete) =
+        row.effort.into_levels(|level| CatalogText::new(level).ok());
     let from_pointer = row.value.as_deref() == Some(CLAUDE_DEFAULT_MODEL_POINTER);
     let model = ProviderModel {
         // Read from the id alone, never the name, which is display text.
@@ -242,6 +227,7 @@ fn read_catalog_row(row: CatalogRow) -> Result<(ProviderModel, bool), DriverErro
         name,
         capabilities: Vec::new(),
         effort_levels,
+        effort_levels_incomplete,
         output_speed_levels: None,
         fast: row.supports_fast_mode.unwrap_or(false),
         // Marked once the whole catalog is read, since the pointer may follow its named row.

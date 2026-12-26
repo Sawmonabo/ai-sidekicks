@@ -1,7 +1,6 @@
 //! One live Claude Code process: started on the daemon's spawner thread, written through one
-//! ordered input queue, read by one output reader, and owned by one task that ends it as asked
-//! and reads its exit once both its exit and its error output have ended. The exit closes the
-//! control table and the input, then reaches the session's listener last, after every frame.
+//! ordered input queue and read by one output reader. The owner waits for exit and stderr,
+//! closes the control table and input, then reports exit after the last frame.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
@@ -57,9 +56,7 @@ use crate::session::control_requests::ClaudeControlRequests;
 use crate::session::errors::{ClaudeSessionError, ClaudeUnansweredCause};
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::channel::{ClaudeControlGuard, ClaudeProcessChannel};
-use crate::session::transport::control::{
-    ClaudeControlRequest, ClaudeControlSubtype, ClaudePermissionMode,
-};
+use crate::session::transport::control::{ClaudeControlRequest, ClaudeControlSubtype};
 use crate::session::transport::inbound::{
     ClaudeControlAnswer, ClaudeInboundRequestEvent, ClaudeInboundRequestId,
 };
@@ -134,18 +131,21 @@ pub(crate) enum ClaudeProcessOutput {
 /// Takes what one process writes, on its reader and in the order read; every call returns at
 /// once, never waiting on the session's task, so control answers keep settling.
 pub(crate) trait ClaudeProcessListener: Send + Sync {
-    /// Sessions always receive every frame and request, including permission checks.
+    /// Sessions receive every frame and request.
     fn output(&self) -> ClaudeProcessOutput {
         ClaudeProcessOutput::OrderedStream
+    }
+
+    /// Command ownership observed by this reader.
+    fn commands(&self) -> Option<Arc<crate::handshake_register::commands::ClaudeCommands>> {
+        None
     }
 
     /// A mode observed on the reader, before any wait to deliver the frame.
     fn note_permission_mode(&self, _word: &str, _kind: &str) {}
 
-    /// A session's permission watch at the instant the reader accepts an answer.
-    fn permission_reports(&self) -> Option<watch::Receiver<Option<ClaudePermissionMode>>> {
-        None
-    }
+    /// Accept a matched reply on the reader, before a later frame can overtake it.
+    fn observe_answer(&self, _subtype: ClaudeControlSubtype, _answer: &mut ClaudeControlAnswer) {}
 
     /// Accounts for the next frame or request and the IDs the reader still holds. A short
     /// reader with no room reports the overflow and stops the process instead of waiting.

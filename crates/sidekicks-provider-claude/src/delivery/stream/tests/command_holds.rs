@@ -18,7 +18,6 @@ use sidekicks_provider::run::delivery::LateAppendableRow;
 use super::result;
 use crate::session::scripted::held_calls::init;
 use crate::session::scripted::{SCRIPTED_PROVIDER_SESSION_ID, ScriptedSession, settle};
-use crate::session::transport::declarations::ClaudeHandshakeDeclaration;
 use crate::session::transport::user_message::ClaudeWriteDelivery;
 
 // Killed by opening no run for a turn Claude Code starts while the session's own `/compact` holds
@@ -34,13 +33,14 @@ async fn a_turn_claude_code_starts_while_its_compaction_waits_keeps_its_rows(
     #[case] is_settled_between: bool,
 ) {
     let session = Arc::new(ScriptedSession::new().await);
-    session.start.handshakes.observe_handshake_declaration(
-        session.session_id,
-        &session.live.provider_session_id,
-        ClaudeHandshakeDeclaration {
-            slash_commands: vec!["compact".to_owned()],
-            ..ClaudeHandshakeDeclaration::default()
-        },
+    session.live.commands.initialize(
+        crate::spawn::launch::initialize_reply::read_claude_initialize_declaration(Some(
+            &serde_json::value::to_raw_value(&serde_json::json!({
+                 "commands": [{"name":"compact", "builtin":true}]
+            }))
+            .expect("Claude declares its builtin"),
+        ))
+        .commands,
     );
     let compacting = {
         let session = Arc::clone(&session);
@@ -141,13 +141,14 @@ async fn a_steer_for_the_run_a_compaction_runs_first_for_follows_the_written_com
     #[case] is_command_written: bool,
 ) {
     let session = Arc::new(ScriptedSession::new().await);
-    session.start.handshakes.observe_handshake_declaration(
-        session.session_id,
-        &session.live.provider_session_id,
-        ClaudeHandshakeDeclaration {
-            slash_commands: vec!["compact".to_owned()],
-            ..ClaudeHandshakeDeclaration::default()
-        },
+    session.live.commands.initialize(
+        crate::spawn::launch::initialize_reply::read_claude_initialize_declaration(Some(
+            &serde_json::value::to_raw_value(&serde_json::json!({
+                 "commands": [{"name":"compact", "builtin":true}]
+            }))
+            .expect("Claude declares its builtin"),
+        ))
+        .commands,
     );
     let run_id = new_run_id();
     let message_id = new_message_id();

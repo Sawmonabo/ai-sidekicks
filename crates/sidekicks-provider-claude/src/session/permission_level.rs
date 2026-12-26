@@ -196,7 +196,9 @@ impl LiveClaudeSession {
             .account
             .admission()
             .ok_or_else(PermissionCheck::expired)?;
-        let selected = check.selected_model().unwrap_or(&model);
+        let selected = check
+            .selected_settings()
+            .map_or(model.as_str(), |choice| choice.model.as_str());
         check.verify(&account, selected).await?;
         if admitted.upgrade().is_none() || lock(&self.settings).running_model != model {
             return Err(PermissionCheck::expired().into());

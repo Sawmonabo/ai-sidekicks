@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::event_normalizer::{ClaudeHelperOutcome, ClaudeSubagentLifecycleSignal};
 use crate::session::transport::control::ClaudePermissionMode;
+use crate::spawn::launch::initialize_reply::ClaudeCommandRows;
 
 /// A fast-mode declaration as sent: `fast_mode_state` and `fast_mode_disabled_reason`, as the
 /// `initialize` reply and each `system/init` report them; `None` where the frame carries none.
@@ -28,19 +29,13 @@ pub(crate) struct ClaudeFastModeDeclaration {
     pub(crate) fast_mode_disabled_reason: Option<String>,
 }
 
-/// The `system/init` declaration, as sent and whole.
+/// The `system/init` facts routed after the reader observes its commands.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ClaudeHandshakeDeclaration {
     /// Whether the process runs this turn's commands in its sandbox.
     pub(crate) sandbox_enabled: Option<bool>,
     /// The fast mode it reports.
     pub(crate) fast_mode: ClaudeFastModeDeclaration,
-    /// `slash_commands`: invocable here, names without a leading `/`.
-    pub(crate) slash_commands: Vec<String>,
-    /// The skills.
-    pub(crate) skills: Vec<String>,
-    /// Commands run in the provider's own terminal screen, not invocable here.
-    pub(crate) terminal_slash_commands: Vec<String>,
     /// The open `capabilities` set, each token as sent, such as `interrupt_cancel_queued_v1`.
     pub(crate) capabilities: Vec<String>,
     /// The readings of the MCP servers `mcp_servers` lists, with the rows refused; `None` where
@@ -86,7 +81,7 @@ pub(crate) struct ClaudeInitializeDeclaration {
     /// The output style the process runs with, where the reply names one.
     pub(crate) output_style: Option<String>,
     /// The commands it lists, by name without the `/`, in its order.
-    pub(crate) commands: Vec<String>,
+    pub(crate) commands: Option<ClaudeCommandRows>,
     /// The agents the process offers, in its order, each with its description.
     pub(crate) agents: Vec<ProviderAgent>,
 }
@@ -199,8 +194,6 @@ pub(crate) struct ClaudeInboundFrameObservation {
     pub(crate) cumulative_usage: Option<ClaudeCumulativeUsageObservation>,
     /// An assistant message's usage.
     pub(crate) message_usage: Option<ClaudeMessageUsageObservation>,
-    /// The whole `/` list a `system/commands_changed` frame carries again.
-    pub(crate) commands_changed: Option<Vec<String>>,
     /// The helper lifecycle signal it carries.
     pub(crate) subagent_lifecycle: Option<ClaudeSubagentLifecycleSignal>,
     /// Absent run ids leave attribution by task id alone.

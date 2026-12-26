@@ -246,16 +246,19 @@ impl ClaudeProcessChannel for ScriptedChannel {
             }
             match answer {
                 None => Ok(ClaudeControlAnswer::default()),
-                Some(ScriptedAnswer::Reply(response)) => Ok(ClaudeControlAnswer {
-                    response: Some(
-                        serde_json::value::to_raw_value(&response)
-                            .expect("a scripted response serializes"),
-                    ),
-                    pending_user_dialog_requests: None,
-                    permission_reports: lock(&self.listener)
-                        .as_ref()
-                        .and_then(|listener| listener.permission_reports()),
-                }),
+                Some(ScriptedAnswer::Reply(response)) => {
+                    let mut answer = ClaudeControlAnswer {
+                        response: Some(
+                            serde_json::value::to_raw_value(&response)
+                                .expect("a scripted response serializes"),
+                        ),
+                        ..ClaudeControlAnswer::default()
+                    };
+                    if let Some(listener) = lock(&self.listener).as_ref() {
+                        listener.observe_answer(control_subtype, &mut answer);
+                    }
+                    Ok(answer)
+                }
                 Some(ScriptedAnswer::Refused) => Err(ClaudeSessionError::ControlRequestRefused {
                     subtype: control_subtype,
                     provider_error: "refused".to_owned(),

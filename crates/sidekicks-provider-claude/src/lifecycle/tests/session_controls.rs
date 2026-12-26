@@ -122,8 +122,10 @@ async fn a_close_ends_the_run_in_flight_through_the_engines_close() {
     let driver: Arc<dyn ProviderDriver> = fixture.driver.clone();
     let channel = Arc::new(ScriptedChannel::default());
     fixture.starts.script_session(Arc::clone(&channel));
+    let create = create_params(session_id);
+    let model = create.model.clone();
     driver
-        .create_session(create_params(session_id))
+        .create_session(create)
         .await
         .expect("the session opens");
     fixture.next_start().await;
@@ -138,7 +140,9 @@ async fn a_close_ends_the_run_in_flight_through_the_engines_close() {
         request["subtype"] == "apply_flag_settings" && request["settings"]["effortLevel"] == "xhigh"
     }));
     assert_eq!(
-        driver.observed_binding_for(&session_id).effort,
+        driver
+            .observed_binding_for(&session_id, model.as_str())
+            .effort,
         Some(test_token("high"))
     );
 
@@ -156,7 +160,12 @@ async fn a_close_ends_the_run_in_flight_through_the_engines_close() {
         [EngineCall::EndTurnOnClose(run_id)]
     );
     assert_eq!(run_ends(&fixture, run_id), []);
-    assert!(driver.observed_binding_for(&session_id).effort.is_none());
+    assert!(
+        driver
+            .observed_binding_for(&session_id, model.as_str())
+            .effort
+            .is_none()
+    );
 }
 
 // Killed by a close that stops taking its process's frames once the channel closes (the wait on

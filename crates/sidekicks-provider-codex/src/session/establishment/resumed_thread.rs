@@ -3,6 +3,7 @@
 
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
@@ -40,7 +41,7 @@ use crate::thread::settings::memories::compose_codex_memory_config;
 use crate::thread::settings::tool_servers::CodexDaemonToolServers;
 use crate::thread::settings::tool_servers::recovery::live_route;
 use crate::thread::settings::{
-    CodexServiceTierChange, CodexThreadSettings, MCP_SERVERS_KEY, choose_codex_mode_effort,
+    CodexServiceTierChange, CodexThreadSettings, MCP_SERVERS_KEY,
     compose_codex_bare_thread_resume_params, compose_codex_level_config,
     compose_codex_thread_resume_params, set_codex_project_config,
 };
@@ -174,7 +175,7 @@ pub(super) struct CodexResumedThread {
     /// The tier the reply declares.
     pub(super) declared_output_speed: Option<ProviderOutputSpeedState>,
     /// The effort the reply names.
-    pub(super) reasoning_effort: Option<String>,
+    pub(super) reasoning_effort: Option<ProviderToken>,
     /// The instruction files and folder the reply names.
     pub(super) thread_paths: CodexThreadPaths,
     /// The profile Codex fell back to, `None` where it runs the one the level asked for.
@@ -357,7 +358,7 @@ pub(super) async fn read_resumed_thread(
         has_daemon_hook_rows: accepted.hooks.has_daemon,
         status: thread.status,
         declared_output_speed: read_codex_declared_tier(record.session_id, reply),
-        reasoning_effort: read_thread_reasoning_effort(reply),
+        reasoning_effort: read_thread_reasoning_effort(reply, &record.thread_settings.model),
         thread_paths: read_thread_paths(reply),
         profile_fallback: accepted.fallback,
     })
@@ -372,10 +373,10 @@ impl CodexResumedThread {
     }
 }
 
-/// The settings to install on a continuation fork.
+/// The settings prepared for a resume and its optional continuation fork.
 pub(super) struct ContinuationSettings<'a> {
     /// Tracks the checked fork with its source through the remaining waits.
-    pub(super) reservation: &'a mut Reservation,
+    pub(super) reservation: Option<&'a mut Reservation>,
     /// Settings prepared for this resume.
     pub(super) settings: &'a CodexThreadSettings,
     /// The services used to compose the fork's tool table.
@@ -391,7 +392,7 @@ pub(super) async fn prepare_adoption(
     resumed: &CodexResumedThread,
     binding_id: &RuntimeBindingId,
     runs: Vec<ResumedRunAnswer>,
-    continuation: Option<ContinuationSettings<'_>>,
+    continuation: ContinuationSettings<'_>,
 ) -> Result<(DriverResumeResult, Option<CodexRecoveryFork>), CodexError> {
     call.check()?;
     let service = call.service;
@@ -403,16 +404,17 @@ pub(super) async fn prepare_adoption(
         });
     };
     let connection = call.connection;
-    let fork = if let Some(continuation) = continuation {
+    let settings = continuation.settings;
+    let fork = if let Some(reservation) = continuation.reservation {
         Some(
             CodexRecoveryFork::prepare(
                 record,
-                continuation.settings,
+                settings,
                 continuation.services,
                 servers,
                 service,
                 connection,
-                continuation.reservation,
+                reservation,
             )
             .await?,
         )
@@ -422,16 +424,13 @@ pub(super) async fn prepare_adoption(
             connection,
             &record.thread_id,
             record.session_mode,
-            &record.thread_settings.model,
-            choose_codex_mode_effort(
-                record.thread_settings.effort.as_ref(),
-                resumed.reasoning_effort.as_deref(),
-            ),
+            &settings.model,
+            settings.mode_effort(None, resumed.reasoning_effort.as_ref()),
             resumed
                 .profile_fallback
                 .as_ref()
                 .and_then(|fallback| fallback.level)
-                .unwrap_or(record.thread_settings.level),
+                .unwrap_or(settings.level),
         )
         .await?;
         None

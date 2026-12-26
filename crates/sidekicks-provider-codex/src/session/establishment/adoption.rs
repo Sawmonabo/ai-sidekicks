@@ -278,11 +278,11 @@ impl CodexSessionEstablishment {
             if needs_fork && matches!(opening, ToolServerOpening::Adopt(_)) {
                 self.reopen_tool_servers(&mut record, &service).await?;
             }
-            let continuation = needs_fork.then_some(ContinuationSettings {
-                reservation: &mut reservation,
+            let continuation = ContinuationSettings {
+                reservation: needs_fork.then_some(&mut reservation),
                 settings: &record.thread_settings,
                 services: &self.dependencies.services,
-            });
+            };
             let (result, fork) = prepare_adoption(
                 &record,
                 record.daemon_tool_servers.as_ref(),

@@ -14,7 +14,7 @@ use crate::hooks::registration::compose_claude_agents;
 use crate::session::transport::control::ClaudeControlRequest;
 use crate::spawn::launch::control_only::ClaudeShortProcess;
 use crate::spawn::launch::initialize_reply::{
-    ClaudeListedCommand, read_claude_initialize_declaration, read_claude_listed_command_rows,
+    ClaudeListedCommand, read_claude_initialize_declaration,
 };
 use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher};
 
@@ -23,7 +23,7 @@ use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher};
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ClaudeSessionListing {
     /// The commands and skills.
-    pub(crate) commands: Vec<ClaudeListedCommand>,
+    pub(crate) commands: Option<Vec<ClaudeListedCommand>>,
     /// The agents, the session's helpers among them.
     pub(crate) agents: Vec<ProviderAgent>,
 }
@@ -61,9 +61,9 @@ pub(crate) async fn read_claude_session_listing(
     }
     let reply = short.process.send_initialize(request).await;
     short.close().await;
-    let reply = reply?.response;
+    let reply = read_claude_initialize_declaration(reply?.response.as_deref());
     Ok(ClaudeSessionListing {
-        commands: read_claude_listed_command_rows(reply.as_deref()),
-        agents: read_claude_initialize_declaration(reply.as_deref()).agents,
+        commands: reply.commands.map(|rows| rows.entries),
+        agents: reply.agents,
     })
 }

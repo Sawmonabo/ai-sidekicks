@@ -688,8 +688,8 @@ impl ProviderDriver for CodexDriver {
         .boxed()
     }
 
-    fn observed_binding_for(&self, session_id: &SessionId) -> ObservedBinding {
-        self.sessions.views.observed_binding(*session_id)
+    fn observed_binding_for(&self, session_id: &SessionId, model: &str) -> ObservedBinding {
+        self.sessions.views.observed_binding(*session_id, model)
     }
 
     // Codex reports a level only where it fell back from the profile the session's level asked for.

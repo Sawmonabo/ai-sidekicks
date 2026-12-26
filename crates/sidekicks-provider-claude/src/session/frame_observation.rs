@@ -42,6 +42,7 @@ use crate::session::transport::declarations::{
     ClaudeInboundFrameObservation, ClaudeMcpTool, ClaudeMcpToolCalls, ClaudeMessageRequestFacts,
     ClaudeMessageUsageObservation, ClaudeModelCost,
 };
+use crate::spawn::launch::initialize_reply::{ClaudeCommandRows, read_command_rows};
 use crate::tools::normalize_claude_mcp_server_init_census;
 
 // The `inference_geo` words that name no region: `global`, and `not_available`, which Claude Code
@@ -102,14 +103,14 @@ pub(crate) struct ClaudeStreamFrameRead {
     tool_use_meta: Option<LenientList<ClaudeToolUseMetadata>>,
     #[serde(default, deserialize_with = "read_lenient")]
     usage: Option<ClaudeTokenUsage>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    commands: Option<LenientList<ClaudeChangedCommand>>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    slash_commands: Option<LenientList<String>>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    skills: Option<LenientList<String>>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    terminal_slash_commands: Option<LenientList<String>>,
+    #[serde(default, deserialize_with = "read_command_rows")]
+    commands: Option<ClaudeCommandRows>,
+    #[serde(default, deserialize_with = "read_command_names")]
+    slash_commands: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "read_command_names")]
+    skills: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "read_command_names")]
+    terminal_slash_commands: Option<Vec<String>>,
     #[serde(default, deserialize_with = "read_lenient")]
     capabilities: Option<LenientList<String>>,
     #[serde(default)]
@@ -273,13 +274,6 @@ struct ClaudeServerToolUse {
     web_search_requests: Option<Box<RawValue>>,
 }
 
-// One entry of the whole `/` list a `system/commands_changed` frame carries.
-#[derive(Deserialize)]
-struct ClaudeChangedCommand {
-    #[serde(default, deserialize_with = "read_lenient")]
-    name: Option<String>,
-}
-
 lenient_object!(
     ClaudeStreamFrameRead,
     ClaudeFrameMessage,
@@ -292,7 +286,6 @@ lenient_object!(
     ClaudeTokenUsage,
     ClaudeCacheCreation,
     ClaudeServerToolUse,
-    ClaudeChangedCommand,
     ClaudeModelUsageEntry
 );
 
@@ -350,18 +343,37 @@ impl ClaudeStreamFrameRead {
         self.frame_type.as_deref().unwrap_or_default()
     }
 
-    /// Observe this process's mode before raw recording or delivery can wait.
-    pub(crate) fn report_permission_mode(&self, listener: &dyn ClaudeProcessListener) {
-        if self.agent_id.is_none()
-            && self.parent_tool_use_id.is_none()
-            && matches!(
-                (self.frame_type(), self.subtype.as_deref()),
-                ("system", Some("init" | "status"))
-            )
+    /// A helper's reports never alter the lead. Update both send guards before
+    /// recording, admission or routing can wait.
+    pub(crate) fn report_declarations(&self, listener: &dyn ClaudeProcessListener) {
+        if self.agent_id.is_some()
+            || self.parent_tool_use_id.is_some()
+            || self.frame_type() != "system"
+        {
+            return;
+        }
+        if matches!(self.subtype.as_deref(), Some("init" | "status"))
             && let Some(word) = filter_non_empty(self.permission_mode.as_deref())
         {
             let kind = compose_claude_wire_frame_kind(self.frame_type(), self.subtype.as_deref());
             listener.note_permission_mode(word, &kind);
+        }
+        match self.subtype.as_deref() {
+            Some("init") => {
+                if let Some(commands) = listener.commands() {
+                    commands.observe(
+                        self.slash_commands.as_deref(),
+                        self.skills.as_deref(),
+                        self.terminal_slash_commands.as_deref(),
+                    );
+                }
+            }
+            Some("commands_changed") => {
+                if let Some(commands) = listener.commands() {
+                    commands.replace(self.commands.clone().unwrap_or_default());
+                }
+            }
+            _ => {}
         }
     }
 
@@ -410,16 +422,6 @@ impl ClaudeStreamFrameRead {
                     counts: read_token_counts(usage)?,
                     request: read_request_facts(message.model.as_deref(), usage),
                 })
-            });
-        let commands_changed = (frame_kind == "system/commands_changed")
-            .then_some(self.commands.as_ref())
-            .flatten()
-            .map(|commands| {
-                commands
-                    .0
-                    .iter()
-                    .filter_map(|command| filter_non_empty(command.name.clone()))
-                    .collect()
             });
         let subagent_lifecycle = self.read_helper_lifecycle(&frame_kind);
         let helper_task_runs = self.read_helper_task_runs(&frame_kind);
@@ -485,7 +487,6 @@ impl ClaudeStreamFrameRead {
             frame_kind,
             cumulative_usage,
             message_usage,
-            commands_changed,
             subagent_lifecycle,
             helper_task_runs,
             backgrounded_helper_id,
@@ -519,10 +520,10 @@ impl ClaudeStreamFrameRead {
                 fast_mode_state: filter_non_empty(self.fast_mode_state.clone()),
                 fast_mode_disabled_reason: filter_non_empty(self.fast_mode_disabled_reason.clone()),
             },
-            slash_commands: list_of(self.slash_commands.as_ref()),
-            skills: list_of(self.skills.as_ref()),
-            terminal_slash_commands: list_of(self.terminal_slash_commands.as_ref()),
-            capabilities: list_of(self.capabilities.as_ref()),
+            capabilities: self
+                .capabilities
+                .as_ref()
+                .map_or_default(|list| list.0.clone()),
             mcp_servers: self
                 .mcp_servers
                 .as_ref()
@@ -701,6 +702,20 @@ fn read_count(member: Option<&RawValue>) -> Option<u64> {
     member.and_then(|member| serde_json::from_str::<u64>(member.get()).ok())
 }
 
-fn list_of(list: Option<&LenientList<String>>) -> Vec<String> {
-    list.map_or_default(|list| list.0.clone())
+// Only an actual empty list clears a declaration. A malformed row cannot erase
+// other names, and an entirely unreadable list is not a replacement.
+fn read_command_names<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    let Some(LenientList(rows)) =
+        read_lenient::<_, LenientList<LenientElement<String>>>(deserializer)?
+    else {
+        return Ok(None);
+    };
+    let empty = rows.is_empty();
+    let names: Vec<_> = rows
+        .into_iter()
+        .filter_map(|entry| filter_non_empty(entry.0))
+        .collect();
+    Ok((empty || !names.is_empty()).then_some(names))
 }

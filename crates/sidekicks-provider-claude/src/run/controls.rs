@@ -48,7 +48,9 @@ use crate::intervention::{
     stop_on_cut_write,
 };
 use crate::run::routes::{ClaudeChildRunRoute, ClaudeRunRoute, ClaudeTurnOpener};
-use crate::run::start::{ClaudeRunStart, claude_attachment_failure, claude_session_unavailable};
+use crate::run::start::{
+    ClaudeCommandCheck, ClaudeRunStart, claude_attachment_failure, claude_session_unavailable,
+};
 use crate::session::errors::{
     ClaudeSessionError, ClaudeSessionUnavailableReason, ClaudeUnansweredCause, is_unavailable_for,
     record_unheard_claude_failure,
@@ -58,7 +60,6 @@ use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{ClaudeControlRequest, ClaudeControlSubtype};
 use crate::session::transport::user_message::{
     ClaudeUserFrame, ClaudeWriteAttempt, ClaudeWriteDelivery, compose_claude_user_frame,
-    is_reset_request, reset_refusal,
 };
 
 mod lead_writes;
@@ -358,12 +359,8 @@ impl ClaudeRunControls {
         }
         // A waiting message that would reset the session refuses the continue before any of them
         // is written, so none lands ahead of the refusal.
-        if params.messages.iter().any(|message| {
-            is_reset_request(message.content.as_str(), || {
-                self.start.lists_command(&live, "new")
-            })
-        }) {
-            return Err(reset_refusal().into());
+        for message in &params.messages {
+            ClaudeCommandCheck::read(message.content.as_str(), false).check(&live)?;
         }
         let blocks = try_join_all(params.messages.iter().map(|message| {
             compose_claude_attachment_blocks(attachments, &session_id, &message.attachments)
@@ -417,7 +414,8 @@ impl ClaudeRunControls {
         {
             let dispatch = dispatches[index];
             lock(&self.start.prompts).bind_dispatch(session_id, dispatch);
-            let frame = compose_claude_user_frame(
+            let command = ClaudeCommandCheck::read(message.content.as_str(), false);
+            let mut frame = compose_claude_user_frame(
                 &OutboundText {
                     text: message.content.into_string(),
                     origin: OutboundTextOrigin::HumanText,
@@ -425,6 +423,14 @@ impl ClaudeRunControls {
                 dispatch.provider_id.to_string(),
                 attachment_blocks,
             );
+            if !matches!(command, ClaudeCommandCheck::Ordinary) {
+                frame.continuation = command.guard(
+                    &self.start,
+                    &live,
+                    Some(params.run_id),
+                    self.settle_guarded_message(session_id, &frame.uuid),
+                );
+            }
             let written = self.write_message(&live, params.run_id, frame, false).await;
             if let Err(failure) = written {
                 let uncertain = index
@@ -568,7 +574,7 @@ impl ClaudeRunControls {
             text: sentence,
             origin: OutboundTextOrigin::HumanText,
         };
-        self.write_to_lead(params.session_id, text, mint_uuid_v7().to_string())
+        self.write_to_lead(params.session_id, text, mint_uuid_v7().to_string(), None)
             .await
     }
 
@@ -799,6 +805,7 @@ impl ClaudeRunControls {
                         text.clone(),
                         message_uuid.clone(),
                         recipient.clone(),
+                        None,
                     )
                 })
                 .await;

@@ -45,7 +45,6 @@ use crate::spawn::launch::control_only::{
 };
 use crate::spawn::launch::one_turn::answer_unwatched;
 use crate::spawn::legs::{ClaudeCallbackToolRegistry, bind_claude_callback_tools};
-use crate::spawn::settings::ClaudePreApprovals;
 
 /// How long a person's close, or an undo, waits for Claude Code to take its held tasks' stops; at
 /// rest, from the moment the resumed process is up to the last answer.
@@ -454,7 +453,6 @@ impl ClaudeDriver {
                 // tool, so no call runs and no allow rule decides anything. Its stops are control
                 // requests.
                 permission_mode: Some(ClaudePermissionMode::DontAsk),
-                pre_approvals: ClaudePreApprovals::Kept,
                 visibility: ClaudeRunVisibility::Hidden {
                     offers_tools: false,
                 },

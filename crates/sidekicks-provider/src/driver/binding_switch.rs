@@ -1,5 +1,5 @@
 //! The boundary, effort and context window of a binding switch. The provider decides an explicit
-//! effort. Its model catalog guides the default when moving to another model.
+//! effort. On a model-only move its catalog guides whether a previous level carries over.
 
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::{
@@ -108,12 +108,14 @@ pub async fn check_binding_switch(
         };
         if let Some(row) = find_provider_model_row(&rows, model_id.as_str(), is_larger_window) {
             context_window = row.context_window;
-            if target.effort.is_none() && (model_id != &current.model_id || is_provider_moved) {
+            if target.effort.is_none()
+                && !row.effort_levels_incomplete
+                && (model_id != &current.model_id || is_provider_moved)
+                && let Some(previous) = &current.effort
+            {
                 effort = match row.effort_levels.as_deref() {
                     None | Some([]) => None,
-                    Some(levels) if effort.as_ref().is_some_and(|level| levels.contains(level)) => {
-                        effort
-                    }
+                    Some(levels) if levels.contains(previous) => effort,
                     Some(_) => Some(ProviderToken::new(AUTO_EFFORT.to_owned()).expect("auto fits")),
                 };
             }
@@ -227,6 +229,7 @@ mod tests {
             id: test_token(model_id),
             name: test_token(model_id),
             capabilities: Vec::new(),
+            effort_levels_incomplete: false,
             effort_levels: Some(
                 effort_levels
                     .iter()
@@ -413,15 +416,7 @@ mod tests {
         let answered = check_binding_switch(&providers, agent_id, session_id, &current, &target)
             .await
             .map(|checked| {
-                if target.effort.is_some() {
-                    assert_eq!(checked.effort, target.effort);
-                } else if target
-                    .provider_name
-                    .as_ref()
-                    .is_some_and(|id| *id != first_provider())
-                {
-                    assert_eq!(checked.effort, Some(test_token("auto")));
-                }
+                assert_eq!(checked.effort, target.effort);
                 checked.applies_at
             })
             .map_err(|error| {

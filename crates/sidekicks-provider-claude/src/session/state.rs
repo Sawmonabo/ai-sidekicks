@@ -40,9 +40,11 @@ use crate::compaction::bound::ClaudeCompaction;
 use crate::delivery::mcp_tasks::ClaudeTaskRun;
 use crate::event_normalizer::ClaudeHelperOutcome;
 use crate::frame_routing::ClaudeThreadUsageTally;
+use crate::handshake_register::commands::ClaudeCommands;
 use crate::inbox::distribution::ProcessSocket;
 use crate::session::added_folders::ClaudeAddedFolderReports;
 use crate::session::answered_commands::{ClaudeAttachedAdvisor, ClaudeCommandChoices};
+use crate::session::controls::claude_full_model_id;
 use crate::session::mcp_server_readings::ClaudeMcpServerReadings;
 use crate::session::naming::ClaudeSessionTitles;
 use crate::session::permission_mode::ClaudePermissionModeRecord;
@@ -75,8 +77,6 @@ pub(crate) struct ClaudeHeldHandshake {
     pub(crate) provider_session_id: String,
     /// The declaration.
     pub(crate) declaration: ClaudeHandshakeDeclaration,
-    /// The command names invocable over this transport: `slash_commands` only.
-    pub(crate) invocable_command_names: HashSet<String>,
 }
 
 /// One frame as the thread-frame router sees it. Claude Code's frames carry no thread id, so the
@@ -97,6 +97,8 @@ pub(crate) struct ClaudeRoutableFrame {
 
 /// A session's router and accountant, held together so no frame routes to an unmetered thread.
 pub(crate) struct ClaudeSessionRoutingBand {
+    /// Shared only with this process's reader and session.
+    pub(crate) commands: Arc<ClaudeCommands>,
     /// The router.
     pub(crate) router: ThreadFrameRouter<ClaudeRoutableFrame>,
     /// The accountant.
@@ -214,10 +216,59 @@ pub(crate) struct ClaudeLiveSettings {
     pub(crate) effort: Option<RequestedEffort>,
     /// The effort level Claude Code last reported applying; `None` where it reported none.
     pub(crate) applied_effort: Option<String>,
+    /// Work still owed after a successful control. A read belongs to one change,
+    /// even if Claude reroutes away from a model and back while it waits.
+    pub(crate) pending_settings: Option<Arc<PendingSettings>>,
+}
+
+/// The next operation after Claude acknowledged a settings change.
+#[derive(Debug)]
+pub(crate) enum PendingSettings {
+    /// A model chosen by the person also needs the thinking display restored.
+    ThinkingDisplay,
+    /// Read the provider's actual effort and Ultracode state.
+    Read,
+}
+
+impl ClaudeLiveSettings {
+    /// Match a selected alias and its resolved id on this particular process.
+    pub(crate) fn runs_model(&self, initialize: &ClaudeInitializeDeclaration, model: &str) -> bool {
+        self.running_model == model
+            || claude_full_model_id(initialize, model)
+                == claude_full_model_id(initialize, &self.running_model)
+    }
+
+    /// A reroute or accepted model switch supersedes the previous observation.
+    pub(crate) fn accept_model(
+        &mut self,
+        model: String,
+        next: PendingSettings,
+    ) -> Arc<PendingSettings> {
+        self.running_model = model;
+        self.settings_changed(next)
+    }
+
+    /// Invalidate readings immediately. A failed follow-up cannot undo an accepted setting.
+    pub(crate) fn settings_changed(&mut self, next: PendingSettings) -> Arc<PendingSettings> {
+        self.applied_effort = None;
+        self.ultracode = None;
+        let pending = Arc::new(next);
+        self.pending_settings = Some(Arc::clone(&pending));
+        pending
+    }
+
+    /// A late reply cannot describe a newer selection, even on the same model.
+    pub(crate) fn awaits_settings(&self, reading: &Arc<PendingSettings>) -> bool {
+        self.pending_settings
+            .as_ref()
+            .is_some_and(|pending| Arc::ptr_eq(pending, reading))
+    }
 }
 
 /// A session whose Claude Code process is running, with the legs it was started with.
 pub(crate) struct LiveClaudeSession {
+    /// Shared only with this process's reader and session.
+    pub(crate) commands: Arc<ClaudeCommands>,
     /// What this process itself fires on interruption.
     pub(crate) interrupt_hooks: crate::hooks::interrupt::ClaudeInterruptHooks,
     /// Names reported by this process, including echoes of the daemon's own requests.
@@ -371,6 +422,7 @@ impl ClaudeSessionRoutingBand {
     /// A band for one process, with no thread registered yet.
     pub(crate) fn new() -> Self {
         Self {
+            commands: Arc::default(),
             router: ThreadFrameRouter::new(
                 DESCRIPTOR.provider_id(),
                 CLAUDE_THREAD_FRAME_ROUTER_CONFIG,

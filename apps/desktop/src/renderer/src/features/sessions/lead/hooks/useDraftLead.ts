@@ -104,7 +104,8 @@ export function useDraftLead(input: DraftLeadInput): DraftLead {
   });
   const permissionLevel = permittedLevel(chosen.permissionLevel, resolved);
   const sessionMode = chosen.sessionMode ?? resolved?.sessionMode;
-  const effort = requested === null ? (resolved?.effort ?? null) : requested.effort;
+  // A displayed default is not a saved choice, even after changing model or speed.
+  const effort = requested?.effort ?? null;
   const lead: SessionLead | undefined =
     permissionLevel === undefined || provider === undefined || modelId === undefined
       ? undefined
@@ -160,7 +161,7 @@ export function useDraftLead(input: DraftLeadInput): DraftLead {
       model: controls.model,
       modelId,
       largerWindow,
-      effort,
+      effort: effort ?? resolved?.effort ?? null,
       speedLevels: controls.speedLevels,
       sessionMode,
       permissionLevel,

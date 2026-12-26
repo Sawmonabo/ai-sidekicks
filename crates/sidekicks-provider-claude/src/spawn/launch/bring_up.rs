@@ -101,8 +101,6 @@ pub(crate) struct ClaudeBringUpRequest<'a> {
     /// The socket the process listens on for other sessions' messages; `None` for a process
     /// no inbox passes messages to.
     pub(crate) messaging_socket: Option<&'a Path>,
-    /// The session's permissions. A question with only deny rules has a separate launch.
-    pub(crate) pre_approvals: ClaudePreApprovals<'a>,
     /// Whether the person sees the process, which decides whether their hooks run in it.
     pub(crate) visibility: ClaudeRunVisibility,
 }
@@ -175,8 +173,7 @@ pub(crate) async fn bring_up_claude_process(
     let git = if legs.execution_posture.as_ref().is_some_and(|posture| {
         posture.permission_level()
             == sidekicks_contracts::session::controls::methods::PermissionLevel::Sandboxed
-    }) && matches!(request.pre_approvals, ClaudePreApprovals::Kept)
-    {
+    }) {
         ProtectedGitNames::read(
             &legs.working_directory,
             legs.git_common_folder.as_deref(),
@@ -187,8 +184,12 @@ pub(crate) async fn bring_up_claude_process(
     } else {
         None
     };
-    let start_permissions =
-        compose_claude_session_start_permissions(&spawn, request.pre_approvals, &[], git.as_ref())?;
+    let start_permissions = compose_claude_session_start_permissions(
+        &spawn,
+        ClaudePreApprovals::Kept,
+        &[],
+        git.as_ref(),
+    )?;
     let mut settings = compose_claude_spawn_settings(legs);
     let mut launch_held_rules = settings.hold_from_launch(legs, &start_permissions);
     let has_managed_mcp_file = launcher.has_managed_mcp_file(executable).await?;
@@ -365,7 +366,7 @@ pub(crate) async fn bring_up_claude_process(
         |added_folders| {
             compose_claude_session_start_permissions(
                 &spawn,
-                request.pre_approvals,
+                ClaudePreApprovals::Kept,
                 added_folders,
                 git.as_ref(),
             )

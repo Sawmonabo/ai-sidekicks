@@ -1,6 +1,6 @@
 //! The user message a Claude Code process reads on its input in streaming-input mode: the words,
 //! with any pictures as their own blocks, under the uuid a withdraw and a conversation cut address
-//! it by; the reset words refused before one is written; and how far a failed write of one got.
+//! it by, and how far a failed write of one got.
 
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -12,10 +12,6 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::session_control::held_run_continue::ContinueDispatch;
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_std::mutex_lock::lock;
-
-/// The first tokens Claude Code runs as its own command that clears the conversation, matched
-/// whole and in this case.
-const CLAUDE_RESET_WORDS: [&str; 3] = ["/clear", "/reset", "/new"];
 
 /// The sentence a message refused as a reset carries.
 pub(crate) const CLAUDE_RESET_REFUSAL_SENTENCE: &str =
@@ -265,19 +261,6 @@ pub(crate) fn compose_claude_user_frame(
         origin: (outbound_text.origin == OutboundTextOrigin::HumanText)
             .then_some(ClaudeMessageOrigin::Human),
     }
-}
-
-/// Whether unmarked text, a person's or a driver command's, would reset the session: its whole
-/// first token, ending at the text's end or at whitespace, is a reset word. Leading whitespace,
-/// another case or a longer word reaches the model as written, as does narration, whose composed
-/// mark stops a command from running, so a caller skips the check for narration.
-pub(crate) fn is_reset_request(text: &str, has_new_command: impl FnOnce() -> bool) -> bool {
-    text.split(char::is_whitespace)
-        .next()
-        .is_some_and(|first_token| {
-            CLAUDE_RESET_WORDS.contains(&first_token)
-                && !(first_token == "/new" && has_new_command())
-        })
 }
 
 /// The `session.message.resetRefused` refusal of a message that would reset the session, which

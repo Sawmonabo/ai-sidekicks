@@ -718,8 +718,8 @@ pub trait ProviderDriver:
     }
 
     /// Reads the live session's applied effort, speed and options without a provider request.
-    /// No live process means no observations.
-    fn observed_binding_for(&self, session_id: &SessionId) -> ObservedBinding;
+    /// The effort belongs to the named model only. No live process means no observations.
+    fn observed_binding_for(&self, session_id: &SessionId, model: &str) -> ObservedBinding;
 
     /// The level and session mode the provider itself moved the session's live process to, read
     /// from its newest report; `None` with no live process, no report, or a report the daemon's

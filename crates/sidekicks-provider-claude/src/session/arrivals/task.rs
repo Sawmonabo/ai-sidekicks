@@ -1,15 +1,6 @@
-//! What one live process's task does with each arrival, in order: a frame of a process the slot
-//! still binds opens a turn Claude Code started by itself, feeds the goal, helper and stream
-//! readings, and leaves the running model and the cut of a turn too long for the window behind it,
-//! which hands that turn's run its failure once answered; a turn end settles
-//! the turn; a request goes through the daemon's hooks or on to the requests, an edit's copy or a
-//! command's window and its answer spawned off the task, a command's window closed off it at its
-//! post-tool hook, and a shell call the background-work hook denies left with no note or window;
-//! the exit forgets everything the process held. A resumed process's lead frames wait until one
-//! names the session it runs: one naming another conversation, or none named in time, fails the
-//! run holding the turn and stops the process, and nothing of it is taken. What no closer reached
-//! is closed at its caller's end: the lead's foreground commands at its turn's end, a helper's at
-//! the helper's end, and every command of the process, background ones too, at the process's end.
+//! Processes one session's frames, requests, turn settlements and exits in arrival order.
+//! A resumed process must confirm its conversation before any lead frame reaches the run.
+//! Holds close with their owner. Settings reads and command replies run off the frame task.
 
 use std::sync::{Arc, Mutex};
 
@@ -357,19 +348,22 @@ impl ClaudeSessionTask {
         }
         let mut context_read = after.context_read;
         if let Some(running_model) = after.running_model {
-            let mut settings = lock(&live.settings);
-            settings.running_model = running_model;
-            // Read the new window after the old model's cap has been replaced.
-            if settings.compaction.setting.is_some() {
-                let figures = Arc::clone(&services.figures);
-                let readings = Arc::clone(&services.context_readings);
-                let live = Arc::clone(live);
-                let run = context_read.take().flatten();
-                tokio::spawn(async move {
-                    reapply_claude_compaction_bound(&figures, &live).await;
-                    readings.request_read(&live, run);
-                });
-            }
+            let start = &services.self_started.start;
+            let (has_bound, reading) = start.accept_reroute(live, running_model);
+            let services = Arc::clone(services);
+            let live = Arc::clone(live);
+            let run = has_bound.then(|| context_read.take().flatten());
+            tokio::spawn(async move {
+                if let Some(run) = run {
+                    reapply_claude_compaction_bound(&services.figures, &live).await;
+                    services.context_readings.request_read(&live, run);
+                }
+                services
+                    .self_started
+                    .start
+                    .read_rerouted_settings(&live, &reading)
+                    .await;
+            });
         }
         if let Some(run) = context_read {
             services.context_readings.request_read(live, run);
@@ -841,6 +835,11 @@ impl ClaudeSessionTask {
         lock(&services.pauses).forget_session(&session_id);
         if let Some(live) = slots.release_exited(session_id, &self.live.channel) {
             services.restarts.process_exited(live, exit).await;
+        }
+        if !services.restarts.is_stopped() {
+            services
+                .controls
+                .refresh_resting_list(session_id, self.live.admitted_provider_account_id());
         }
     }
 }

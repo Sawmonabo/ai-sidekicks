@@ -159,6 +159,7 @@ pub(crate) async fn command(
     };
     let description = format!("{action} broader access for cybersecurity work");
     Ok(Some(ProviderCommandEntry::Command {
+        declaration: None,
         name: FreeFormText::new("daybreak".to_owned()).expect("a fixed short command"),
         description: Some(FreeFormText::new(description).expect("a fixed short description")),
         argument_hint: None,

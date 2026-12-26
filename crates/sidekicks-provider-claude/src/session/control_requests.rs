@@ -47,7 +47,7 @@ pub(crate) struct ClaudeControlRequests {
 }
 
 struct RequestTable {
-    pending: HashMap<u64, oneshot::Sender<ClaudeControlOutcome>>,
+    pending: HashMap<u64, (ClaudeControlSubtype, oneshot::Sender<ClaudeControlOutcome>)>,
     next_id: u64,
     // Why the table closed: the process exited, with the exit's words.
     exit_detail: Option<String>,
@@ -88,7 +88,7 @@ impl ClaudeControlRequests {
         let id = table.next_id;
         table.next_id += 1;
         let (sender, receiver) = oneshot::channel();
-        table.pending.insert(id, sender);
+        table.pending.insert(id, (subtype, sender));
         Ok(PendingControlRequest {
             id,
             subtype,
@@ -101,7 +101,8 @@ impl ClaudeControlRequests {
     pub(crate) fn settle(
         &self,
         request_id: &str,
-        outcome: ClaudeControlOutcome,
+        mut outcome: ClaudeControlOutcome,
+        observe: impl FnOnce(ClaudeControlSubtype, &mut ClaudeControlAnswer),
     ) -> ClaudeControlSettlement {
         // Matched as text, so an id written back in another spelling is never mistaken for ours.
         let Some(id) = request_id
@@ -113,8 +114,11 @@ impl ClaudeControlRequests {
         };
         let mut table = lock(&self.table);
         match table.pending.remove(&id) {
-            Some(sender) => {
+            Some((subtype, sender)) => {
                 drop(table);
+                if let ClaudeControlOutcome::Success(answer) = &mut outcome {
+                    observe(subtype, answer);
+                }
                 match sender.send(outcome) {
                     Ok(()) => ClaudeControlSettlement::Settled,
                     // The caller stopped waiting between the answer's arrival and its delivery.
@@ -337,7 +341,8 @@ mod tests {
         assert_eq!(
             requests.settle(
                 &pending.request_id(),
-                ClaudeControlOutcome::Success(ClaudeControlAnswer::default())
+                ClaudeControlOutcome::Success(ClaudeControlAnswer::default()),
+                |_, _| {},
             ),
             ClaudeControlSettlement::Settled
         );

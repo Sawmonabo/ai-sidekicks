@@ -554,7 +554,11 @@ impl ClaudeDriver {
     }
 
     /// Reads the settings and speed declared by the same live process.
-    pub(crate) fn observed_binding_for(&self, session_id: SessionId) -> Option<ObservedBinding> {
+    pub(crate) fn observed_binding_for(
+        &self,
+        session_id: SessionId,
+        model: &str,
+    ) -> Option<ObservedBinding> {
         let parts = self.composed_parts()?;
         let live = parts.slots().live_session(session_id)?;
         let output_speed = parts
@@ -565,7 +569,9 @@ impl ClaudeDriver {
         Some(ObservedBinding {
             effort: settings
                 .applied_effort
-                .clone()
+                .as_ref()
+                .filter(|_| settings.runs_model(&live.initialize, model))
+                .cloned()
                 .and_then(|level| ProviderToken::new(level).ok()),
             output_speed,
             options: settings.ultracode.map(observe_claude_options),

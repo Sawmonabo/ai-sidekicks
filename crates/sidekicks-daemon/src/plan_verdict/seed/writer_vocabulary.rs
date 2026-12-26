@@ -201,6 +201,7 @@ mod tests {
         ProviderKnownNames {
             entries: vec![
                 ProviderCommandEntry::Command {
+                    declaration: None,
                     name: text("review"),
                     description: Some(text("Review the diff")),
                     argument_hint: None,

@@ -418,6 +418,7 @@ mod tests {
             id: test_token(MODEL),
             name: test_token(MODEL),
             capabilities: Vec::new(),
+            effort_levels_incomplete: false,
             effort_levels: Some(vec![test_token("low")]),
             output_speed_levels: None,
             fast: false,

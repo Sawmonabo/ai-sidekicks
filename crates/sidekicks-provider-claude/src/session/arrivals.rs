@@ -30,8 +30,9 @@ use crate::run::routes::continuation::ClaudeContinuationOpening;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{ClaudeProcessEnd, ClaudeProcessListener, ClaudeStreamFrame};
 use crate::session::state::ClaudeSessionRoutingBand;
-use crate::session::transport::control::ClaudePermissionMode;
-use crate::session::transport::inbound::ClaudeInboundRequestEvent;
+use crate::session::transport::control::ClaudeControlSubtype;
+use crate::session::transport::inbound::{ClaudeControlAnswer, ClaudeInboundRequestEvent};
+use crate::spawn::launch::initialize_reply::read_reloaded_commands;
 
 pub(crate) mod task;
 
@@ -379,14 +380,23 @@ impl ClaudeSessionListener {
 }
 
 impl ClaudeProcessListener for ClaudeSessionListener {
+    fn commands(&self) -> Option<Arc<crate::handshake_register::commands::ClaudeCommands>> {
+        Some(Arc::clone(&lock(&self.band).commands))
+    }
+
     fn note_permission_mode(&self, word: &str, kind: &str) {
         self.stream
             .permission_mode()
             .note_report(word, kind, &self.stream.provider_account_id());
     }
 
-    fn permission_reports(&self) -> Option<watch::Receiver<Option<ClaudePermissionMode>>> {
-        Some(self.stream.permission_mode().report_changes())
+    fn observe_answer(&self, subtype: ClaudeControlSubtype, answer: &mut ClaudeControlAnswer) {
+        answer.permission_reports = Some(self.stream.permission_mode().report_changes());
+        if subtype == ClaudeControlSubtype::ReloadPlugins
+            && let Some(commands) = read_reloaded_commands(answer.response.as_deref())
+        {
+            lock(&self.band).commands.replace(commands);
+        }
     }
 
     fn take_frame(&self, frame: ClaudeStreamFrame) {

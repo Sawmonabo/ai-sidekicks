@@ -10,7 +10,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::future::BoxFuture;
 use serde_json::{Map, Value};
-use sidekicks_contracts::provider::driver::commands::ProviderCommandListResponse;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::controls::events::{
     SessionNotice, SessionNoticePostedPayload, SessionSideQuestionAnsweredPayload,
@@ -85,12 +84,8 @@ mod command_list;
 mod review;
 mod staged_review;
 
-pub(crate) use review::{require_review_skill, review_text};
+pub(crate) use review::{CLAUDE_REVIEW_SKILL_NAME, require_review_skill, review_text};
 pub(crate) use staged_review::ClaudeStagedOpening;
-
-/// Reads a session's command list as the driver answers it now; `None` before it holds one.
-pub(crate) type ClaudeCommandListReader =
-    Box<dyn Fn(SessionId) -> Option<ProviderCommandListResponse> + Send + Sync>;
 
 // A review running as the session's own turn: its finish waits for its start notice, so the two
 // always land in that order.
@@ -117,7 +112,6 @@ pub(crate) struct ClaudeSessionControls {
     staged_changes: StagedChangesWorktrees,
     session_rules: Arc<PortRegistration<Arc<dyn SessionRulePort>>>,
     in_process_tool_servers: Arc<PortRegistration<Arc<dyn InProcessToolServers>>>,
-    read_commands: ClaudeCommandListReader,
     // Reads the command list of a session with no live list, the one process it starts shared.
     resting_listings: ClaudeRestingListingReads,
     command_channels: Arc<ClaudeCommandChannels>,
@@ -199,7 +193,6 @@ impl ClaudeSessionControls {
         staged_changes: StagedChangesWorktrees,
         session_rules: Arc<PortRegistration<Arc<dyn SessionRulePort>>>,
         in_process_tool_servers: Arc<PortRegistration<Arc<dyn InProcessToolServers>>>,
-        read_commands: ClaudeCommandListReader,
         resting_listings: ClaudeRestingListingReads,
         command_channels: Arc<ClaudeCommandChannels>,
         one_turn_pricing: ClaudeOneTurnPricing,
@@ -214,7 +207,6 @@ impl ClaudeSessionControls {
             staged_changes,
             session_rules,
             in_process_tool_servers,
-            read_commands,
             resting_listings,
             command_channels,
             one_turn_pricing: Arc::new(one_turn_pricing),

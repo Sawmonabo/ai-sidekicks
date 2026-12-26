@@ -256,30 +256,39 @@ impl ClaudeDriver {
         DriverError,
     > {
         let parts = self.parts()?;
-        let source = match independent {
-            Some(agent) => self
-                .agents
-                .live(agent)
-                .filter(|(id, _)| *id == session_id)
-                .map(|(_, parts)| parts),
-            None => Some(Arc::clone(parts)),
-        };
-        if let Some(source) = source
-            && let Some(live) = source.slots().live_after_transitions(session_id).await
-            && live.admitted_provider_account_id() == binding.provider_account_id
-        {
-            let group = source
-                .run_start
-                .handshakes
-                .enumerate_provider_commands(session_id, binding, run_id, &live)?;
-            let agents = live.initialize.agents.clone();
-            return Ok((group, agents, Some(live)));
+        let mut resting = None;
+        loop {
+            let source = match independent {
+                Some(agent) => self
+                    .agents
+                    .live(agent)
+                    .filter(|(id, _)| *id == session_id)
+                    .map(|(_, parts)| parts),
+                None => Some(Arc::clone(parts)),
+            };
+            if let Some(source) = source
+                && let Some(live) = source.slots().live_after_transitions(session_id).await
+                && let Some((payer, admission)) = live.account.admission()
+                && payer == binding.provider_account_id
+            {
+                let group = live.command_group(run_id, Some(&payer))?;
+                if source.run_start.is_live(&live) && admission.strong_count() > 0 {
+                    let agents = live.initialize.agents.clone();
+                    return Ok((group, agents, Some(live)));
+                }
+            }
+            // Recheck the live slot after the short read, even when that read failed.
+            if let Some(read) = resting {
+                let (group, agents) = read?;
+                return Ok((group, agents, None));
+            }
+            resting = Some(
+                parts
+                    .resting_listings
+                    .read(session_id, binding.clone(), run_id, offered)
+                    .await,
+            );
         }
-        let (group, agents) = parts
-            .resting_listings
-            .read(session_id, binding, run_id, offered)
-            .await?;
-        Ok((group, agents, None))
     }
 
     /// Sends a goal command to the selected conversation. Only the lead can open a

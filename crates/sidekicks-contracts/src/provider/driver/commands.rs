@@ -45,6 +45,29 @@ pub struct ProviderPromptArgument {
     pub description: Option<String>,
 }
 
+/// Details carried by a provider's command declaration. A names-only report
+/// cannot say whether a matching command belongs to the provider.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProviderCommandDeclaration {
+    /// Alternate spellings. An exact command name takes precedence over an alias.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "Vec<FreeFormText<PROVIDER_COMMAND_NAME_MAX_LEN>>")]
+    pub aliases: Option<Vec<FreeFormText<PROVIDER_COMMAND_NAME_MAX_LEN>>>,
+    /// Whether the provider marked this exact name as its own.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "bool")]
+    pub builtin: Option<bool>,
+}
+
 /// Declares [`ProviderCommandEntry`]: per kind, the members every entry carries, then the kind's
 /// own server and title members.
 macro_rules! provider_command_entry {
@@ -107,6 +130,10 @@ macro_rules! provider_command_entry {
 provider_command_entry! {
     /// A provider's command.
     Command {
+        /// The provider's declaration, absent for a name alone.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+        #[schemars(with = "ProviderCommandDeclaration")]
+        declaration: Option<ProviderCommandDeclaration>,
         /// Only a prompt names a server.
         #[serde(
             default,
@@ -196,6 +223,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     definitions: &[
         Definition::read::<ProviderCommandBinding>(),
         Definition::read::<ProviderPromptArgument>(),
+        Definition::read::<ProviderCommandDeclaration>(),
         Definition::read::<ProviderCommandEntry>(),
         Definition::read::<ProviderCommandBindingGroup>(),
         Definition::read::<ProviderCommandListResponse>(),

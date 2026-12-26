@@ -16,6 +16,7 @@ use crate::service::home::CodexConversationHome;
 use crate::session::errors::CodexError;
 use crate::session::history::{CodexSoughtMessage, CodexTurnListing, find_codex_turn};
 use crate::session::slots::{CODEX_LET_GO_TIMEOUT, request_unsubscribe};
+use crate::thread::settings::apply_thread_effort;
 use crate::thread::view::read_thread;
 
 impl CodexSessionEstablishment {
@@ -61,7 +62,8 @@ impl CodexSessionEstablishment {
             };
             turn_id
         };
-        let config = compose_quiet_thread_config(&connection, &params.working_folder).await?;
+        let mut config = compose_quiet_thread_config(&connection, &params.working_folder).await?;
+        apply_thread_effort(&mut config, source.effort.as_ref(), None);
         let claim = service.begin_thread_claim();
         call.check()?;
         let reply = connection

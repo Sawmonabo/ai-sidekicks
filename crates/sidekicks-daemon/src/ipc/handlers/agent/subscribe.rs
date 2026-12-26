@@ -161,8 +161,9 @@ impl AgentFeed {
                 .first()
                 .and_then(|lead| {
                     self.providers.drivers().find_map(|(provider, driver)| {
-                        (provider == &lead.binding.provider_name)
-                            .then(|| driver.observed_binding_for(&session_id))
+                        (provider == &lead.binding.provider_name).then(|| {
+                            driver.observed_binding_for(&session_id, lead.binding.model_id.as_str())
+                        })
                     })
                 })
                 .unwrap_or_default();

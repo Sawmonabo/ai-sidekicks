@@ -15,7 +15,6 @@ use crate::DESCRIPTOR;
 use crate::lifecycle::{ClaudeDriver, ClaudeSessionParts};
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::control::{ClaudeControlRequest, ClaudeFlagSettings};
-use crate::spawn::launch::initialize_reply::read_reloaded_commands;
 use crate::spawn::settings::ClaudeSpawnSettings;
 
 /// Claude Code qualifies a nested skill whose bare name already occurs above it.
@@ -123,18 +122,11 @@ impl ClaudeDriver {
                     })
                     .await?;
             }
-            let answer = live
-                .channel
+            live.channel
                 .send_control_request(ClaudeControlRequest::ReloadPlugins {})
                 .await?;
-            if let Some(commands) = read_reloaded_commands(answer.response.as_deref()) {
-                parts.establishment.handshakes.replace_commands(
-                    live.session_id,
-                    &live.provider_session_id,
-                    &commands,
-                );
-                parts.session_controls.send_live_list(live.session_id);
-            }
+            // The process reader already applied this reply and any later pushes in order.
+            parts.session_controls.send_live_list(live.session_id);
             *lock(held) = pack;
             if plugins_changed {
                 live.read_mcp_status().await;

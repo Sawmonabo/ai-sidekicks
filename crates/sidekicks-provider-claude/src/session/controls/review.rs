@@ -15,12 +15,12 @@ use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 
 use super::{ClaudeReviewProgress, ClaudeSessionControls};
 use crate::run::routes::ClaudeBoundRun;
-use crate::run::start::{ClaudeRunStart, claude_session_unavailable};
+use crate::run::start::claude_session_unavailable;
 use crate::session::errors::ClaudeSessionUnavailableReason;
 use crate::session::state::LiveClaudeSession;
 
-// The bundled skill Claude Code's review runs, by the name the build's skill list gives it.
-const CLAUDE_REVIEW_SKILL_NAME: &str = "code-review";
+/// The exact name of Claude Code's bundled review.
+pub(crate) const CLAUDE_REVIEW_SKILL_NAME: &str = "code-review";
 
 impl ClaudeSessionControls {
     /// Starts Claude Code's own review of `target` as the turn of the run the queue admitted in
@@ -36,15 +36,22 @@ impl ClaudeSessionControls {
         let opening = &params.opening;
         let session_id = opening.session_id;
         let live = self.run_start.live_session(session_id)?;
-        require_review_skill(&self.run_start, &live)?;
+        require_review_skill(&live)?;
         if target == SessionReviewTarget::Staged {
+            let (_, admission) = live.account.admission().ok_or_else(|| {
+                claude_session_unavailable(
+                    ClaudeSessionUnavailableReason::ProviderAccountAmbiguous,
+                    session_id,
+                    Some(params.run_id),
+                )
+            })?;
             self.run_start.apply_turn_settings(&live, params).await?;
             let run = ClaudeBoundRun {
                 run_id: params.run_id,
                 binding_id: opening.binding_id.clone(),
             };
             return self
-                .start_queued_staged_review(&live, run, params.delivery.clone())
+                .start_queued_staged_review(&live, run, admission, params.delivery.clone())
                 .await;
         }
         let text = review_text(target);
@@ -120,20 +127,8 @@ impl ClaudeSessionControls {
 
 /// Refuses a review on the process `live` runs when its build lists no `code-review` skill, as
 /// `ReviewSkillAbsent`.
-pub(crate) fn require_review_skill(
-    start: &ClaudeRunStart,
-    live: &LiveClaudeSession,
-) -> Result<(), DriverError> {
-    let has_skill = start
-        .handshakes
-        .held_handshake_for(live.session_id, &live.provider_session_id)
-        .is_some_and(|held| {
-            held.declaration
-                .skills
-                .iter()
-                .any(|skill| skill == CLAUDE_REVIEW_SKILL_NAME)
-        });
-    if has_skill {
+pub(crate) fn require_review_skill(live: &LiveClaudeSession) -> Result<(), DriverError> {
+    if live.commands.builtin(CLAUDE_REVIEW_SKILL_NAME) {
         return Ok(());
     }
     Err(claude_session_unavailable(

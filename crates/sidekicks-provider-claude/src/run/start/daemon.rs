@@ -12,7 +12,7 @@ use super::{
     claude_session_unavailable,
 };
 use crate::run::routes::{ClaudeBoundRun, ClaudeTurnOpener};
-use crate::session::errors::{ClaudeSessionError, ClaudeSessionUnavailableReason};
+use crate::session::errors::ClaudeSessionUnavailableReason;
 use crate::session::permissions::hold_claude_permission_sends;
 
 impl ClaudeRunStart {
@@ -39,8 +39,8 @@ impl ClaudeRunStart {
             run_id,
             binding_id: binding.binding_id,
         };
-        let mut source = OpeningSource::Daemon(&binding.delivery);
-        let (text, message_id, attachment_blocks, command_name) = match opening {
+        let mut source = OpeningSource::Daemon(&binding.delivery, None);
+        let (text, message_id, attachment_blocks) = match opening {
             Some(
                 opening
                 @ (ClaudeDaemonTurnOpening::Provider | ClaudeDaemonTurnOpening::Peer { .. }),
@@ -84,19 +84,22 @@ impl ClaudeRunStart {
                 text,
                 message_id,
                 attachment_blocks,
-            }) => (text, message_id, attachment_blocks, None),
+            }) => (text, message_id, attachment_blocks),
             Some(ClaudeDaemonTurnOpening::Command {
                 name,
                 text,
                 message_id,
-            }) => (text, message_id, Vec::new(), Some(name)),
+            }) => {
+                source = OpeningSource::Daemon(&binding.delivery, Some(name));
+                (text, message_id, Vec::new())
+            }
             Some(ClaudeDaemonTurnOpening::Narration {
                 text,
                 message_id,
                 target,
             }) => {
                 source = OpeningSource::Narration(target, &binding.delivery);
-                (text, message_id, Vec::new(), None)
+                (text, message_id, Vec::new())
             }
             // The engine starts each run's turn once.
             None => {
@@ -119,7 +122,7 @@ impl ClaudeRunStart {
             .live_session(session_id)
             .filter(|live| match &source {
                 OpeningSource::Narration(target, _) => target.owns(live),
-                OpeningSource::Message(..) | OpeningSource::Daemon(_) => true,
+                OpeningSource::Message(..) | OpeningSource::Daemon(..) => true,
             })
         else {
             if process == DaemonTurnProcess::LiveOnly {
@@ -134,17 +137,6 @@ impl ClaudeRunStart {
             )
             .into());
         };
-        if let Some(name) = command_name
-            && !self.lists_command(&live, name)
-        {
-            return Err(ClaudeSessionError::Unavailable {
-                reason: ClaudeSessionUnavailableReason::CommandAbsent,
-                detail: Some(format!("/{name}")),
-                session_id: Some(session_id),
-                run_id: Some(run_id),
-            }
-            .into());
-        }
         self.open_turn(&live, run, &text, message_id, attachment_blocks, source)
             .await
             .map_err(Into::into)

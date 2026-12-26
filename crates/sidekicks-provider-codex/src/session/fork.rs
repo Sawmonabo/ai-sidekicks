@@ -57,8 +57,8 @@ use crate::session::state::CodexSessionRecord;
 use crate::thread::settings::tool_servers::recovery::live_route;
 use crate::thread::settings::tool_servers::{CodexDaemonToolServers, CodexToolHost};
 use crate::thread::settings::{
-    CodexServiceTierChange, CodexThreadSettings, choose_codex_mode_effort,
-    compose_codex_thread_fork_params, set_codex_project_config,
+    CodexServiceTierChange, CodexThreadSettings, compose_codex_thread_fork_params,
+    set_codex_project_config,
 };
 use crate::thread::view::{
     assert_active_permission_profile, read_thread, read_thread_paths, read_thread_reasoning_effort,
@@ -137,10 +137,11 @@ impl CodexForkReply {
         record.thread_id = self.thread_id;
         record.has_daemon_hook_rows = self.hooks.has_daemon;
         record.needs_hook_fork = false;
-        let previous = std::mem::replace(&mut record.thread_settings, self.settings);
+        let previous = record.install_thread_settings(self.settings);
         record.note_running_profile(fallback);
         record.declared_output_speed = read_codex_declared_tier(record.session_id, &self.reply);
-        record.reasoning_effort = read_thread_reasoning_effort(&self.reply);
+        record.reasoning_effort =
+            read_thread_reasoning_effort(&self.reply, &record.thread_settings.model);
         record.thread_paths = read_thread_paths(&self.reply);
         record.turn_id_by_client_message_id.clear();
         record.cut_client_message_ids.clear();
@@ -519,9 +520,9 @@ async fn read_codex_fork(
         &forked.thread_id,
         record.session_mode,
         &settings.model,
-        choose_codex_mode_effort(
-            settings.effort.as_ref(),
-            read_thread_reasoning_effort(&forked.reply).as_deref(),
+        settings.mode_effort(
+            None,
+            read_thread_reasoning_effort(&forked.reply, &settings.model).as_ref(),
         ),
         profile_fallback
             .as_ref()

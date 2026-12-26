@@ -174,6 +174,7 @@ pub(crate) fn scripted_live_session(
     let execution_posture = scripted_posture();
     let choices = unreadable_claude_command_choices("unread");
     LiveClaudeSession {
+        commands: Arc::default(),
         interrupt_hooks: crate::hooks::interrupt::ClaudeInterruptHooks::new(Arc::new(
             sidekicks_std::port_registration::PortRegistration::new("agent hooks"),
         )),
@@ -245,6 +246,7 @@ pub(crate) fn scripted_live_session(
             ultracode: None,
             effort: None,
             applied_effort: None,
+            pending_settings: None,
         }),
         permission_mode: Arc::new(ClaudePermissionModeRecord::new(claude_permission_mode_for(
             Some(PermissionLevel::Ask),
@@ -492,7 +494,7 @@ pub(crate) fn hand_scripted_frame(
 ) {
     let text = frame.to_string();
     let read = ClaudeStreamFrameRead::read(&text).expect("a test frame is an object");
-    read.report_permission_mode(listener);
+    read.report_declarations(listener);
     let observation = read.into_observation();
     let frame = ClaudeStreamFrame { text, observation };
     release_ended_turn(listener, routes, session_id, &frame);

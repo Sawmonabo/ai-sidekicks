@@ -711,8 +711,9 @@ impl ProviderDriver for ClaudeDriver {
         async move { self.stop_child_run(&params).await }.boxed()
     }
 
-    fn observed_binding_for(&self, session_id: &SessionId) -> ObservedBinding {
-        self.observed_binding_for(*session_id).unwrap_or_default()
+    fn observed_binding_for(&self, session_id: &SessionId, model: &str) -> ObservedBinding {
+        self.observed_binding_for(*session_id, model)
+            .unwrap_or_default()
     }
 
     fn reported_level(&self, session_id: &SessionId) -> Option<ProviderReportedLevel> {

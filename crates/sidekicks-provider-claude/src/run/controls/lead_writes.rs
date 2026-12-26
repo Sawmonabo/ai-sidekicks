@@ -17,7 +17,7 @@ use sidekicks_std::mutex_lock::lock;
 use crate::run::controls::ClaudeRunControls;
 use crate::run::routes::continuation::ClaudeContinuationOpening;
 use crate::run::start::{
-    ClaudeDaemonTurnOpening, ClaudeNarrationTarget, claude_session_unavailable,
+    ClaudeCommandCheck, ClaudeDaemonTurnOpening, ClaudeNarrationTarget, claude_session_unavailable,
 };
 use crate::session::errors::{ClaudeSessionUnavailableReason, record_unheard_claude_failure};
 use crate::session::establishment::resume::{ClaudeHeldLead, submitted_continue};
@@ -173,10 +173,17 @@ impl ClaudeRunControls {
         session_id: SessionId,
         text: OutboundText,
         message_uuid: String,
+        command: Option<&'static str>,
     ) -> Result<(), DriverError> {
         self.start
             .retry_after_turn_change(session_id, move || {
-                self.write_to_lead_once(session_id, text.clone(), message_uuid.clone(), None)
+                self.write_to_lead_once(
+                    session_id,
+                    text.clone(),
+                    message_uuid.clone(),
+                    None,
+                    command,
+                )
             })
             .await
     }
@@ -191,6 +198,7 @@ impl ClaudeRunControls {
         text: OutboundText,
         message_uuid: String,
         target: Option<ClaudeNarrationTarget>,
+        command: Option<&'static str>,
     ) -> Result<(), DriverError> {
         let lead = if let Some(lead) = self.start.routes.lead_run_on(session_id) {
             lead
@@ -198,6 +206,12 @@ impl ClaudeRunControls {
             let opening = if let Some(target) = target.clone() {
                 ClaudeDaemonTurnOpening::Narration {
                     target,
+                    text: text.clone(),
+                    message_id: message_uuid.clone(),
+                }
+            } else if let Some(name) = command {
+                ClaudeDaemonTurnOpening::Command {
+                    name,
                     text: text.clone(),
                     message_id: message_uuid.clone(),
                 }
@@ -222,26 +236,45 @@ impl ClaudeRunControls {
         let mut frame = compose_claude_user_frame(&text, message_uuid, Vec::new());
         if let Some(target) = target {
             let start = self.start.clone();
-            let prompts = Arc::clone(&self.start.prompts);
-            let uuid = frame.uuid.clone();
-            let stream = self.start.streams.get(session_id);
             let run_id = lead.run_id;
             frame.continuation = Some(ClaudeContinueWrite::new(
                 None,
                 move || target.owns_turn(&start, session_id, run_id),
-                move |sent| {
-                    if !sent
-                        && lock(&prompts).record_dropped(session_id, &uuid).is_some()
-                        && let Some(stream) = stream
-                    {
-                        stream.release_carried_turn(run_id);
-                    }
-                },
+                self.settle_guarded_message(session_id, &frame.uuid),
             ));
+        } else if let Some(name) = command {
+            let required = ClaudeCommandCheck::Builtin(name);
+            required.check(&live)?;
+            frame.continuation = required.guard(
+                &self.start,
+                &live,
+                Some(lead.run_id),
+                self.settle_guarded_message(session_id, &frame.uuid),
+            );
         }
         self.write_message(&live, lead.run_id, frame, true)
             .await
             .map_err(DriverError::from)
+    }
+
+    // A guarded write can settle after its caller stopped waiting. Only the
+    // writer knows whether to undo the prompt and its carried turn.
+    pub(super) fn settle_guarded_message(
+        &self,
+        session_id: SessionId,
+        uuid: &str,
+    ) -> impl FnOnce(bool) + Send + use<> {
+        let prompts = Arc::clone(&self.start.prompts);
+        let uuid = uuid.to_owned();
+        let stream = self.start.streams.get(session_id);
+        move |sent| {
+            if !sent
+                && let Some(run) = lock(&prompts).record_dropped(session_id, &uuid)
+                && let Some(stream) = stream
+            {
+                stream.release_carried_turn(run);
+            }
+        }
     }
 }
 
@@ -285,7 +318,7 @@ mod tests {
                 session
                     .parts
                     .run_controls
-                    .write_to_lead(session.session_id, text, message_uuid)
+                    .write_to_lead(session.session_id, text, message_uuid, None)
                     .await
             })
         };

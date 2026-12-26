@@ -37,8 +37,7 @@ use crate::session::process::{
 };
 use crate::session::transport::declarations;
 use crate::session::transport::inbound::{
-    ClaudeControlFrameReader, ClaudeControlOutcome, ClaudeInboundRequestBody,
-    ClaudeInboundRequestEvent,
+    ClaudeControlFrameReader, ClaudeInboundRequestBody, ClaudeInboundRequestEvent,
 };
 
 /// One stream frame the process wrote, with the facts it is routed by.
@@ -206,7 +205,7 @@ impl ClaudeOutputReader {
         let text = decode_inbound_json(stripped);
         let frame = ClaudeStreamFrameRead::read(&text);
         if let Some(frame) = &frame {
-            frame.report_permission_mode(&*self.listener);
+            frame.report_declarations(&*self.listener);
         }
         let output = self.listener.output();
         // Invalidate old answers before either raw recording or ordered delivery can wait.
@@ -214,6 +213,10 @@ impl ClaudeOutputReader {
             frame.as_ref().map(ClaudeStreamFrameRead::frame_type),
             output,
         ) {
+            (Some("control_response"), _) => {
+                self.settle_answer(&text);
+                None
+            }
             (Some("control_request"), ClaudeProcessOutput::OrderedStream) => {
                 self.control_frames.read_request(&text)
             }
@@ -238,7 +241,7 @@ impl ClaudeOutputReader {
             return ControlFlow::Continue(());
         };
         match (frame.frame_type(), output) {
-            ("control_response", _) => self.settle_answer(&text),
+            ("control_response", _) => {}
             // A listener that never answers requests cannot produce echoes. Do not
             // retain provider-supplied request or hook IDs for discarded arrivals.
             (_, ClaudeProcessOutput::ControlReplies)
@@ -311,19 +314,18 @@ impl ClaudeOutputReader {
     }
 
     fn settle_answer(&mut self, text: &str) {
-        let Some(mut answer) = self.control_frames.read_response(text) else {
+        let Some(answer) = self.control_frames.read_response(text) else {
             return;
         };
         // The replay of the daemon's own answer to one of the process's requests settles nothing.
         if self.asked_ids.remove(&answer.request_id).is_some() {
             return;
         }
-        // Only the matched waiter knows whether this was a mode request. Give it
-        // the watch position now, before the next line can report another change.
-        if let ClaudeControlOutcome::Success(reply) = &mut answer.outcome {
-            reply.permission_reports = self.listener.permission_reports();
-        }
-        match self.requests.settle(&answer.request_id, answer.outcome) {
+        match self
+            .requests
+            .settle(&answer.request_id, answer.outcome, |subtype, reply| {
+                self.listener.observe_answer(subtype, reply);
+            }) {
             ClaudeControlSettlement::Settled
             | ClaudeControlSettlement::Late
             | ClaudeControlSettlement::Echoed => {}

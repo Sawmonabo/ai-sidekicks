@@ -5,13 +5,13 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
-use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::domain_error::DomainError;
 
+use super::RequestedEffort;
 use crate::driver::contract::error::DriverError;
 use crate::driver::contract::params_and_results::ProviderReportedLevel;
 use crate::process_identity::ProviderProcessIdentity;
@@ -32,21 +32,30 @@ enum ReportCheck {
     },
 }
 
+/// The model, effort and context window that must move together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectedModel {
+    /// The provider model id, before resolving aliases.
+    pub model: String,
+    /// The selected level or Auto. Absence keeps the personal default.
+    pub effort: Option<RequestedEffort>,
+    /// A larger context window selected for this model.
+    pub larger_window: Option<SafeInt<1>>,
+}
+
 #[derive(Clone)]
 struct Selection {
     level: PermissionLevel,
     prior: Arc<OnceLock<PriorModel>>,
     rolling_back: bool,
     account: ProviderAccountId,
-    model: ProviderToken,
-    larger_window: Option<SafeInt<1>>,
+    settings: SelectedModel,
     current: Arc<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>,
 }
 
 struct PriorModel {
     process: ProviderProcessIdentity,
-    model: String,
-    window: Option<SafeInt<1>>,
+    settings: SelectedModel,
 }
 
 impl fmt::Debug for Selection {
@@ -56,8 +65,7 @@ impl fmt::Debug for Selection {
             .field("level", &self.level)
             .field("rolling_back", &self.rolling_back)
             .field("account", &self.account)
-            .field("model", &self.model)
-            .field("larger_window", &self.larger_window)
+            .field("settings", &self.settings)
             .finish_non_exhaustive()
     }
 }
@@ -67,8 +75,7 @@ impl PartialEq for Selection {
         self.level == other.level
             && self.rolling_back == other.rolling_back
             && self.account == other.account
-            && self.model == other.model
-            && self.larger_window == other.larger_window
+            && self.settings == other.settings
             && Arc::ptr_eq(&self.current, &other.current)
     }
 }
@@ -79,8 +86,7 @@ impl PermissionCheck {
     pub fn selection(
         level: PermissionLevel,
         account: ProviderAccountId,
-        model: ProviderToken,
-        larger_window: Option<SafeInt<1>>,
+        settings: SelectedModel,
         current: impl Fn() -> BoxFuture<'static, bool> + Send + Sync + 'static,
     ) -> Self {
         Self {
@@ -89,8 +95,7 @@ impl PermissionCheck {
                 prior: Arc::default(),
                 rolling_back: false,
                 account,
-                model,
-                larger_window,
+                settings,
                 current: Arc::new(current),
             }),
             report: None,
@@ -98,20 +103,11 @@ impl PermissionCheck {
     }
 
     /// The prior model stays local to the move until the guarded write settles.
-    pub fn remember_model(
-        &self,
-        process: ProviderProcessIdentity,
-        model: &str,
-        window: Option<SafeInt<1>>,
-    ) {
+    pub fn remember_model(&self, process: ProviderProcessIdentity, settings: SelectedModel) {
         if let Some(scope) = &self.selection
             && !scope.rolling_back
         {
-            scope.prior.get_or_init(|| PriorModel {
-                process,
-                model: model.to_owned(),
-                window,
-            });
+            scope.prior.get_or_init(|| PriorModel { process, settings });
         }
     }
 
@@ -169,16 +165,6 @@ impl PermissionCheck {
         }
     }
 
-    /// The window accompanying a pending model choice.
-    pub fn selected_window(&self) -> Option<SafeInt<1>> {
-        let scope = self.selection.as_ref()?;
-        if scope.rolling_back {
-            scope.prior.get()?.window
-        } else {
-            scope.larger_window
-        }
-    }
-
     /// An expired decision must never be retried as a provider refusal.
     pub fn expired() -> DomainError {
         DomainError::new(
@@ -187,13 +173,13 @@ impl PermissionCheck {
         )
     }
 
-    /// The selected model before the live provider resolves aliases.
-    pub fn selected_model(&self) -> Option<&str> {
+    /// The destination settings, or the original selection for rollback.
+    pub fn selected_settings(&self) -> Option<&SelectedModel> {
         let scope = self.selection.as_ref()?;
         if scope.rolling_back {
-            Some(&scope.prior.get()?.model)
+            Some(&scope.prior.get()?.settings)
         } else {
-            Some(scope.model.as_str())
+            Some(&scope.settings)
         }
     }
 
@@ -205,7 +191,7 @@ impl PermissionCheck {
     ) -> Result<(), DriverError> {
         if let Some(scope) = &self.selection
             && (&scope.account != account
-                || scope.model.as_str() != model
+                || scope.settings.model.as_str() != model
                 || (!scope.rolling_back && !(scope.current)().await))
         {
             return Err(Self::expired().into());
