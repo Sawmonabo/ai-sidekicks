@@ -5,13 +5,15 @@
 use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use sidekicks_contracts::worktree::copy_progress::WorktreeCopy;
 use sidekicks_contracts::worktree::lifecycle::RemovedWorktreeId;
 use sidekicks_platforms::{
-    EntryIdentity, RegularFileOpen, create_new_file, entry_identity, flush_open_file,
+    EntryIdentity, HeldFolder, RegularFileOpen, create_new_file, entry_identity, flush_open_file,
     open_regular_file, remove_regular_file, rename_without_replacing,
 };
+use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::missing_entry::MissingEntry as _;
 
@@ -62,11 +64,6 @@ pub(super) fn changed() -> io::Error {
     io::Error::other("the put-back's folder or Git record changed")
 }
 
-fn create_folder(path: &Path) -> io::Result<EntryStamp> {
-    fs::create_dir(path)?;
-    EntryStamp::folder(path)
-}
-
 impl Reservation {
     /// Takes a free checkout name and records its identity. Fails on a busy name,
     /// a changed copy or a failed write. Never adopts a pre-existing directory.
@@ -87,41 +84,67 @@ impl Reservation {
                 if copy.names.is_some_and(|names| names.placement.is_none()) {
                     return Err(changed());
                 }
-                let names = NameClaims {
-                    placement: None,
-                    target: create_folder(&target)?,
-                    target_number: number,
-                    record: None,
-                };
-                let next = Self::save_folder(&copy, &kept, &names, &target, names.target)?;
+                let parent = target.parent().ok_or_else(changed)?;
+                let owner = HeldFolder::open_stored(parent, parent)?;
+                let next =
+                    Self::create_folder(&copy, &kept, &owner, &target, |stamp| NameClaims {
+                        placement: None,
+                        target: stamp,
+                        target_number: number,
+                        record: None,
+                    })?;
                 Ok(Self { kept, copy: next })
             })
             .await,
         )
     }
 
-    fn save_folder(
+    // Hold the created directory through the claim write. A later lookup
+    // supplies the change time and size only for that same directory.
+    fn create_folder(
         copy: &CopyIdentity,
         kept: &Path,
-        names: &NameClaims,
+        owner: &HeldFolder,
         path: &Path,
-        stamp: EntryStamp,
+        claim: impl FnOnce(EntryStamp) -> NameClaims,
     ) -> io::Result<CopyIdentity> {
-        let mut next = *copy;
-        next.names = Some(*names);
-        if let Err(error) = next.update(kept, copy) {
-            if EntryStamp::folder(path)? == stamp {
-                fs::remove_dir(path)?;
+        let parent = path.parent().ok_or_else(changed)?;
+        let folder = owner.create_held_child(parent, path.file_name().ok_or_else(changed)?)?;
+        let stamp = EntryStamp::folder(path);
+        let observed = stamp.as_ref().ok().copied();
+        let saved = stamp.and_then(|stamp| {
+            if stamp.identity != folder.identity()? {
+                return Err(changed());
             }
-            return Err(error);
-        }
-        Ok(next)
+            owner.require_named_entry(parent)?;
+            let mut next = *copy;
+            next.names = Some(claim(stamp));
+            next.update(kept, copy)?;
+            Ok(next)
+        });
+        saved.map_err(|error| {
+            let cleanup = owner.require_named_entry(parent).and_then(|()| {
+                if let Some(stamp) = observed
+                    && directory_stamp(path)? != Some(stamp)
+                {
+                    return Ok(());
+                }
+                folder.remove_empty(path)
+            });
+            CleanupFailures::new(
+                error,
+                cleanup.err().into_iter().collect(),
+                "claiming the put-back directory",
+            )
+            .into_io_error()
+        })
     }
 
     /// Takes the free Git record under the repository hold. Fails if occupied,
     /// or if the directory or its reservation cannot be written.
     pub(in super::super) async fn take_record(
         &mut self,
+        owner: Arc<HeldFolder>,
         path: &Path,
         number: u64,
     ) -> io::Result<()> {
@@ -131,13 +154,14 @@ impl Reservation {
         self.copy = joined(
             tokio::task::spawn_blocking(move || {
                 let mut names = copy.names.ok_or_else(changed)?;
-                let folder = create_folder(&path)?;
-                names.record = Some(RecordClaim {
-                    folder,
-                    number,
-                    lock: None,
-                });
-                Self::save_folder(&copy, &kept, &names, &path, folder)
+                Self::create_folder(&copy, &kept, &owner, &path, |folder| {
+                    names.record = Some(RecordClaim {
+                        folder,
+                        number,
+                        lock: None,
+                    });
+                    names
+                })
             })
             .await,
         )?;
@@ -345,7 +369,7 @@ impl NameClaims {
 
     pub(super) fn remove_empty_target(&self, target: &Path) -> io::Result<()> {
         if directory_stamp(target)? == Some(self.target) {
-            let held = sidekicks_platforms::HeldFolder::open_stored(target, target)?;
+            let held = HeldFolder::open_stored(target, target)?;
             if directory_stamp(target)? == Some(self.target) {
                 held.remove_empty(target)?;
             }

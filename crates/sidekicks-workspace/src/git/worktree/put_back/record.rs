@@ -411,7 +411,7 @@ pub(super) async fn take_record_folder(
     let separate = payload.map(|payload| payload.folder.clone());
     let reftable = refs.reftable;
     let config = repository.config;
-    let (parents, branch_store) = joined(
+    let (parents, records, branch_store) = joined(
         tokio::task::spawn_blocking(move || {
             let mut parents = FolderWrites::default();
             for path in [kept, target] {
@@ -419,7 +419,9 @@ pub(super) async fn take_record_folder(
                 parents.ensure(&root, &path)?;
             }
             parents.ensure(&root, &common)?;
-            parents.ensure(&root, &common.join(LINKED_RECORDS_FOLDER_NAME))?;
+            let records = common.join(LINKED_RECORDS_FOLDER_NAME);
+            parents.ensure(&root, &records)?;
+            let records = Arc::new(parents.selected(&records)?);
             let external = if let Some(store) = separate {
                 let root = FolderWrites::existing_root(&store)?;
                 parents.ensure(&root, &store)?;
@@ -432,6 +434,7 @@ pub(super) async fn take_record_folder(
             let anchor = if common.is_ambiguous() { config } else { None };
             Ok((
                 Arc::new(parents),
+                records,
                 BranchStore {
                     common,
                     external,
@@ -458,7 +461,10 @@ pub(super) async fn take_record_folder(
             }
         }
         let record_folder = records_folder.join(&candidate);
-        match reservation.take_record(&record_folder, ordinal - 1).await {
+        match reservation
+            .take_record(Arc::clone(&records), &record_folder, ordinal - 1)
+            .await
+        {
             Ok(()) => {
                 return Ok(TakenRecord {
                     record_folder,

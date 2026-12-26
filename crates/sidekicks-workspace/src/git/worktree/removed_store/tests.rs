@@ -4,8 +4,8 @@
 use std::error::Error;
 use std::fs;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
 use rstest::rstest;
@@ -17,6 +17,7 @@ use sidekicks_contracts::worktree::lifecycle::{RemovedWorktreeId, WorktreeId};
 use sidekicks_contracts::worktree::removed::{
     WorktreeRemovedListRequest, WorktreeRestoreRefusal, WorktreeRestoreResponse,
 };
+use sidekicks_platforms::HeldFolder;
 use tokio_util::sync::CancellationToken;
 
 use super::RemovedWorktreeStoreError;
@@ -301,8 +302,10 @@ async fn a_cleanup_removes_the_names_a_put_back_cut_short_before_its_mark_left()
     )
     .await
     .expect("the crash left the empty folder");
+    let records = HeldFolder::open_stored(&records_folder, &records_folder)
+        .expect("the Git records folder is held");
     reservation
-        .take_record(&record, 0)
+        .take_record(Arc::new(records), &record, 0)
         .await
         .expect("the crash left the record");
     reservation
