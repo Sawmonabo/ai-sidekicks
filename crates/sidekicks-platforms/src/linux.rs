@@ -32,6 +32,7 @@ use crate::spawner::Spawner;
 
 pub(crate) mod address_opening;
 pub(crate) mod caller_process;
+mod creation_mode;
 pub(crate) mod descriptor_path;
 pub(crate) mod desktop_banners;
 pub(crate) mod directory_handle;

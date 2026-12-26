@@ -32,6 +32,9 @@ pub const COMMAND_TERMINAL_END_OF_INPUT: &str = PathRules::NATIVE.terminal_end_o
 pub struct ShellWordRefused;
 
 impl PathRules {
+    /// Permission ceiling for a newly created ordinary writable file.
+    pub const WRITABLE_FILE_MODE: u32 = 0o666;
+
     /// The rules of the system this program runs on, so no caller checks which system that is.
     pub const NATIVE: Self = if cfg!(windows) {
         Self::Windows

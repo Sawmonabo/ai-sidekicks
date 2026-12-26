@@ -24,8 +24,13 @@ const UNIX_EPOCH_INTERVALS: i128 = 116_444_736_000_000_000;
 // The mode of a file whose read-only attribute is set: read for everyone.
 const READ_ONLY_MODE: u32 = 0o444;
 
-// The mode of a file whose read-only attribute is clear: read and write for everyone.
-const WRITABLE_MODE: u32 = 0o666;
+impl crate::HeldFolder {
+    /// New regular files are writable regardless of the requested Unix mode.
+    /// Directory ACLs do not set the file's read-only attribute. Never fails.
+    pub fn creation_mode(&self, _requested: u32) -> io::Result<Option<u32>> {
+        Ok(Some(crate::PathRules::WRITABLE_FILE_MODE))
+    }
+}
 
 /// The disk blocks allocated to a regular file, in bytes. Fails with the system's read error.
 pub fn allocated_file_bytes(path: &Path) -> io::Result<u64> {
@@ -81,7 +86,7 @@ pub fn file_mode_from_metadata(metadata: &Metadata) -> u32 {
     if metadata.permissions().readonly() {
         READ_ONLY_MODE
     } else {
-        WRITABLE_MODE
+        crate::PathRules::WRITABLE_FILE_MODE
     }
 }
 

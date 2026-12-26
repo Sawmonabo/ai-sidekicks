@@ -4,7 +4,7 @@
 //! and one whose trash could not be read reads as not readable, never as standing: following it
 //! could put its owner in the trash.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -18,7 +18,9 @@ use crate::macos::descriptor_path::open_held_folder;
 #[cfg(target_os = "macos")]
 use crate::macos::trash::is_in_trash;
 #[cfg(unix)]
-use crate::posix::file_system::{create_held_child, remove_held_folder};
+use crate::posix::file_system::{
+    create_held_child, entry_names, open_folder_beneath, remove_held_folder,
+};
 #[cfg(unix)]
 use crate::posix::private_folder::verify_private_file;
 use crate::read_descriptor_path;
@@ -26,7 +28,7 @@ use crate::read_descriptor_path;
 #[cfg(target_os = "windows")]
 use crate::windows::entry_identity::open_entry as open_held_folder;
 #[cfg(target_os = "windows")]
-use crate::windows::file_system::children::create_held_child;
+use crate::windows::file_system::children::{create_held_child, entry_names, open_folder_beneath};
 #[cfg(target_os = "windows")]
 use crate::windows::file_system::remove_held_folder;
 #[cfg(target_os = "windows")]
@@ -38,7 +40,8 @@ use crate::windows::recycle_bin::is_in_trash;
 /// renamed, moved and deleted meanwhile.
 #[derive(Debug)]
 pub struct HeldFolder {
-    folder: File,
+    /// The retained native handle, used by platform-specific directory operations.
+    pub(crate) folder: File,
 }
 
 /// Which contents, if any, the owner permits the native operation to remove.
@@ -78,6 +81,57 @@ impl HeldFolder {
         Ok(Self {
             folder: open_held_folder(path)?,
         })
+    }
+
+    /// Open a folder for listing below a trusted root without following any link.
+    /// An empty path selects the root itself. Missing and non-directory entries
+    /// return none, other filesystem errors propagate.
+    pub fn open_beneath(root: &Path, relative: &Path) -> io::Result<Option<Self>> {
+        crate::regular_file_open::check_stays_beneath(relative)?;
+        match open_folder_beneath(root, relative) {
+            Ok(folder) => Ok(folder.map(|folder| Self { folder })),
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Project a file's creation permissions from its nearest existing parent.
+    /// Missing directories inherit the creation policy. Never walk through a link
+    /// or file. Unknown permissions return none, other filesystem errors propagate.
+    pub fn creation_mode_beneath(
+        root: &Path,
+        relative: &Path,
+        requested: u32,
+    ) -> io::Result<Option<u32>> {
+        crate::regular_file_open::check_stays_beneath(relative)?;
+        if relative.file_name().is_none() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        for parent in relative.ancestors().skip(1) {
+            match open_folder_beneath(root, parent) {
+                Ok(Some(folder)) => {
+                    let selected = Self { folder };
+                    let mode = selected.creation_mode(requested)?;
+                    selected.require_named_entry(&root.join(parent))?;
+                    return Ok(mode);
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) if error.kind() == ErrorKind::NotADirectory => return Ok(None),
+                Err(error) => return Err(error),
+                Ok(None) => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    /// List one entry at a time from this same open directory, skipping dot
+    /// entries. Fails if the handle lacks list access or a directory read fails.
+    pub fn entry_names(self) -> io::Result<impl Iterator<Item = io::Result<OsString>> + Send> {
+        entry_names(self.folder)
     }
 
     /// Identify the open folder even if its path no longer names it.

@@ -3,7 +3,7 @@
 //! `rename_replacing` renames over what is at the destination, and `remove_tree` removes a path
 //! and everything under it, as `rm -rf` does.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -98,6 +98,39 @@ fn open_in_folder(
         return Ok(RegularFileOpen::SpecialFile);
     }
     Ok(RegularFileOpen::Opened(file))
+}
+
+/// Select a directory through its trusted root, refusing links in every component.
+pub(crate) fn open_folder_beneath(root: &Path, relative: &Path) -> io::Result<Option<File>> {
+    let folder = open_directory(root)?;
+    if relative.as_os_str().is_empty() {
+        return Ok(Some(folder));
+    }
+    let flags = OFlag::O_DIRECTORY | OFlag::O_RDONLY | OFlag::O_CLOEXEC;
+    match open_through_no_link(&folder, relative, flags, MountPolicy::Allow) {
+        Ok(descriptor) => Ok(Some(File::from(descriptor))),
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Consume the open descriptor as a directory stream.
+pub(crate) fn entry_names(
+    folder: File,
+) -> io::Result<impl Iterator<Item = io::Result<OsString>> + Send> {
+    let entries = Dir::from_fd(folder.into())?;
+    Ok(entries.into_iter().filter_map(|entry| {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => return Some(Err(error.into())),
+        };
+        let bytes = entry.file_name().to_bytes();
+        if matches!(bytes, b"." | b"..") {
+            return None;
+        }
+        let name = OsStr::from_bytes(bytes);
+        Some(check_child_name(name).map(|()| name.to_owned()))
+    }))
 }
 
 /// Reports whether a real directory stands beneath the root, following no links.

@@ -6,8 +6,25 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
+use std::sync::OnceLock;
 
 use nix::unistd::ROOT;
+
+impl crate::HeldFolder {
+    /// Darwin masks the requested permissions independently of inherited ACLs.
+    /// Observe that process-wide mask once in private storage, without changing
+    /// it even briefly. Blocks and fails on a creation or metadata error.
+    pub fn creation_mode(&self, requested: u32) -> io::Result<Option<u32>> {
+        static PERMISSIONS: OnceLock<u32> = OnceLock::new();
+        if let Some(bits) = PERMISSIONS.get() {
+            return Ok(Some(requested & bits));
+        }
+        let folder = tempfile::tempdir()?;
+        let file = crate::create_new_file(&folder.path().join("mode"), 0o777)?;
+        let bits = crate::file_mode_of(&file)?;
+        Ok(Some(requested & PERMISSIONS.get_or_init(|| bits)))
+    }
+}
 
 // `FILESEC_ACL` of the SDK's `filesec_property_t`: the access list a file security description
 // carries.

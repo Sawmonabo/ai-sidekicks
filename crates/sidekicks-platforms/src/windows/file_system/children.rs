@@ -5,7 +5,9 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
 use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::path::Path;
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
@@ -18,9 +20,9 @@ use windows_sys::Win32::Foundation::{
     UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ,
-    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, SYNCHRONIZE,
+    DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -51,6 +53,37 @@ pub(super) fn next_child(
     records: &mut [FILE_DIRECTORY_INFORMATION],
     reserved_child: Option<&OsStr>,
 ) -> io::Result<Option<File>> {
+    let Some((name, attributes)) = next_entry(folder, records)? else {
+        return Ok(None);
+    };
+    if let Some(reserved) = reserved_child
+        && OsString::from_wide(name).eq_ignore_ascii_case(reserved)
+    {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    let list = attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+        == FILE_ATTRIBUTE_DIRECTORY;
+    let child = open_child(folder, name, ChildAccess::Remove { list })?;
+    if let Some(reserved) = reserved_child {
+        // Check short names and case aliases while the entry is pinned, before
+        // descending into a directory or setting a delete disposition.
+        match open_child(
+            folder,
+            &mut wide_text(reserved)?,
+            ChildAccess::CheckReserved,
+        ) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+        }
+    }
+    Ok(Some(child))
+}
+
+fn next_entry<'a>(
+    folder: &File,
+    records: &'a mut [FILE_DIRECTORY_INFORMATION],
+) -> io::Result<Option<(&'a mut [u16], u32)>> {
     let capacity = size_of_val(records);
     let offset = std::mem::offset_of!(FILE_DIRECTORY_INFORMATION, FileName);
     loop {
@@ -96,29 +129,50 @@ pub(super) fn next_child(
         if matches!(name, [46] | [46, 46]) {
             continue;
         }
-        if let Some(reserved) = reserved_child
-            && OsString::from_wide(name).eq_ignore_ascii_case(reserved)
-        {
-            return Err(io::ErrorKind::AlreadyExists.into());
-        }
-        let list = attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
-            == FILE_ATTRIBUTE_DIRECTORY;
-        let child = open_child(folder, name, ChildAccess::Remove { list })?;
-        if let Some(reserved) = reserved_child {
-            // Check short names and case aliases while the entry is pinned, before
-            // descending into a directory or setting a delete disposition.
-            match open_child(
-                folder,
-                &mut wide_text(reserved)?,
-                ChildAccess::CheckReserved,
-            ) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-                Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
-            }
-        }
-        return Ok(Some(child));
+        return Ok(Some((name, attributes)));
     }
+}
+
+/// Open the directory through retained parent handles. A reparse point never
+/// names a directory to enumerate.
+pub(crate) fn open_folder_beneath(root: &Path, relative: &Path) -> io::Result<Option<File>> {
+    let file = if relative.as_os_str().is_empty() {
+        File::options()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(root)?
+    } else {
+        let parents = super::hold_parents(root, relative, false)?;
+        open_for_read(
+            parents.last().expect("a root is held"),
+            relative.file_name().ok_or(io::ErrorKind::InvalidInput)?,
+        )?
+    };
+    let metadata = file.metadata()?;
+    Ok(
+        (metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+            .then_some(file),
+    )
+}
+
+/// Read individual names through the same retained directory handle.
+pub(crate) fn entry_names(
+    folder: File,
+) -> io::Result<impl Iterator<Item = io::Result<OsString>> + Send> {
+    let mut records = vec![FILE_DIRECTORY_INFORMATION::default(); 64];
+    Ok(std::iter::from_fn(move || {
+        next_entry(&folder, &mut records)
+            .and_then(|entry| {
+                entry
+                    .map(|(name, _)| {
+                        let name = OsString::from_wide(name);
+                        crate::held_folder::check_child_name(&name)?;
+                        Ok(name)
+                    })
+                    .transpose()
+            })
+            .transpose()
+    }))
 }
 
 fn open_child(folder: &File, name: &mut [u16], mode: ChildAccess) -> io::Result<File> {
