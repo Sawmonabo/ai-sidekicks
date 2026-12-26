@@ -2,13 +2,21 @@
 // while closed and the clear after the commit.
 
 import type { Combobox } from "@base-ui/react/combobox";
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
 
 import { useFuzzyMatcher } from "#renderer/hooks/useFuzzyMatcher.js";
+import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import type { RowWindow } from "#renderer/hooks/useRowWindow.js";
 import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import type { CommandRegistry } from "#renderer/registries/commands/registry.js";
 import type { CommandSearchResult } from "#renderer/registries/commands/ranking.js";
 import { type KeybindingTable } from "#renderer/registries/keybindings/table.js";
 import type { WhenClauseContext } from "#renderer/registries/commands/when-clause/semantics.js";
@@ -18,27 +26,16 @@ import {
   type CommandResultGroup,
   type PaletteListRow,
 } from "../group-results.js";
-import type { CommandFolder } from "#renderer/registries/commands/definition.js";
-import { capturePaletteScope, type LatchedPaletteScope } from "../latch.js";
+import { capturePaletteScope, type LatchedPaletteScope, type PaletteScopeInput } from "../latch.js";
 
 /** What the mount hands the palette overlay: the registry, the live context, and the acts. */
-export interface CommandPaletteProps {
-  readonly registry: CommandRegistry;
-  /**
-   * The context keys, captured at the open transition so recomputing them on every route change
-   * moves nothing under a person mid-keystroke. Drives visibility, printed chords and the run.
-   */
-  readonly context: WhenClauseContext;
+export interface CommandPaletteProps extends PaletteScopeInput {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   /** Which system's keyboard to print chords in. Passed in so a fixture can pin it. */
   readonly convention: KeyboardConvention;
   /** Supplies each row's chord. Omit and rows print no chord rather than a wrong one. */
   readonly bindings?: KeybindingTable;
-  /** What these commands act on. Read once at open, together with `context`, as one reading. */
-  readonly scopeLabel?: string | undefined;
-  /** A folder targeted by the session's palette, captured alongside its commands. */
-  readonly folder?: CommandFolder | undefined;
   /** Where popups portal. The frame's overlay root; `undefined` is its own window's body. */
   readonly overlayContainer?: HTMLElement | null;
 }
@@ -54,6 +51,7 @@ export interface CommandPaletteState {
   readonly capturedScopeLabel: string | undefined;
   readonly capturedContext: WhenClauseContext;
   readonly inputRef: React.RefObject<HTMLInputElement | null>;
+  readonly finalFocus: () => false;
   readonly runResult: (result: CommandSearchResult) => void;
   readonly highlightResult: (
     highlighted: CommandSearchResult | undefined,
@@ -64,26 +62,26 @@ export interface CommandPaletteState {
 
 /** Owns the palette's state, effects and derivations; the component only renders the result. */
 export function useCommandPalette(props: CommandPaletteProps): CommandPaletteState {
-  const { registry, context, open, onOpenChange, scopeLabel, folder } = props;
+  const { context, open, onOpenChange } = props;
+  const owner = useOwnerWindow().document;
 
   const [query, setQuery] = useState("");
   const inputRef = useRef<HTMLInputElement | null>(null);
   const rowWindowRef = useRef<RowWindow | null>(null);
 
-  // Capture during the opening render. A query change searches the same commands even if a
-  // contributor withdraws a row. Release the captured handlers and folder when the palette closes.
-  const [scope, setScope] = useState<LatchedPaletteScope | undefined>(() =>
-    open ? capturePaletteScope(registry, context, scopeLabel, folder) : undefined,
-  );
-  if (open !== (scope !== undefined)) {
-    setScope(open ? capturePaletteScope(registry, context, scopeLabel, folder) : undefined);
+  // A reopen during the fade keeps the original opener, but needs a fresh command list.
+  const [wasOpen, setWasOpen] = useState(false);
+  const [scope, setScope] = useState<LatchedPaletteScope>();
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (open) setScope(capturePaletteScope(props, owner, scope?.opener));
   }
   const [revision, refresh] = useReducer((value: number) => value + 1, 0);
-  useEffect(() => scope?.subscribe(refresh), [scope]);
+  useEffect(() => (open ? scope?.subscribe(refresh) : undefined), [open, scope]);
   const matcher = useFuzzyMatcher(query, open);
   const results = useMemo(
-    () => scope?.search(query) ?? NO_RESULTS,
-    [scope, query, matcher, revision],
+    () => (open && scope ? scope.search(query) : NO_RESULTS),
+    [open, scope, query, matcher, revision],
   );
   const groups = useMemo(() => groupResults(results), [results]);
   const { rows, rowIndexByItemIndex } = useMemo(() => paletteRowsFromGroups(groups), [groups]);
@@ -97,13 +95,37 @@ export function useCommandPalette(props: CommandPaletteProps): CommandPaletteSta
     }
   }, [open]);
 
+  const selected = useRef<CommandSearchResult | undefined>(undefined);
+  const closing = useRef<LatchedPaletteScope | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (open) selected.current = undefined;
+    else closing.current = scope;
+    return () => {
+      closing.current = undefined;
+    };
+  }, [open, scope]);
+
+  // Dialog asks for final focus during unmount. Let the frame release inert in that commit,
+  // then hand back the opener before any command takes focus or closes its pane.
+  const finalFocus = useCallback((): false => {
+    queueMicrotask(() => {
+      if (!scope || closing.current !== scope || inputRef.current) return;
+      closing.current = undefined;
+      const result = selected.current;
+      selected.current = undefined;
+      setScope((current) => (current === scope ? undefined : current));
+      scope.close(result);
+    });
+    return false;
+  }, [scope]);
+
   const runResult = useCallback(
     (result: CommandSearchResult): void => {
-      if (result.command.disabledReason !== undefined) return;
+      if (!open || result.command.disabledReason !== undefined) return;
+      selected.current = result;
       onOpenChange(false);
-      queueMicrotask(() => scope?.run(result));
     },
-    [onOpenChange, scope],
+    [onOpenChange, open],
   );
 
   // Warm the highlighted row, not the hover: the highlight is where intent is legible before the
@@ -149,6 +171,7 @@ export function useCommandPalette(props: CommandPaletteProps): CommandPaletteSta
     capturedScopeLabel: scope?.scopeLabel,
     capturedContext: scope?.context ?? context,
     inputRef,
+    finalFocus,
     runResult,
     highlightResult,
     resultCountLabel,

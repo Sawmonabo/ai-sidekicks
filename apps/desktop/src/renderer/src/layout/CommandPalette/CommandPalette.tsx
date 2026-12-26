@@ -1,5 +1,5 @@
-// The command palette: `Combobox.Root` in `inline` mode wrapping a `Dialog.Root`, with their
-// `open` / `onOpenChange` bound together so the combobox resets its transient state on close.
+// The inline combobox follows the dialog. During the exit animation only the window's
+// palette shortcut can reopen it, so typing cannot cancel a command already chosen.
 // Combobox owns the roles, active descendant and keyboard navigation; Dialog owns the focus trap,
 // Escape, outside press and portal.
 //
@@ -41,6 +41,7 @@ export function CommandPalette(props: CommandPaletteProps): React.JSX.Element {
     capturedScopeLabel,
     capturedContext,
     inputRef,
+    finalFocus,
     runResult,
     highlightResult,
     resultCountLabel,
@@ -50,13 +51,14 @@ export function CommandPalette(props: CommandPaletteProps): React.JSX.Element {
     <Combobox.Root
       items={groups}
       open={open}
-      onOpenChange={onOpenChange}
+      onOpenChange={open ? onOpenChange : undefined}
+      readOnly={!open}
       inline
       virtualized
       autoHighlight
       filter={null}
       inputValue={query}
-      onInputValueChange={setQuery}
+      onInputValueChange={open ? setQuery : undefined}
       onItemHighlighted={highlightResult}
     >
       <Dialog.Root open={open} onOpenChange={onOpenChange} modal="trap-focus">
@@ -67,6 +69,7 @@ export function CommandPalette(props: CommandPaletteProps): React.JSX.Element {
           className="command-palette__popup meridian-palette__popup"
           label="Command palette"
           initialFocus={inputRef}
+          finalFocus={finalFocus}
         >
           {capturedScopeLabel === undefined ? null : (
             <div className="command-palette__scope">

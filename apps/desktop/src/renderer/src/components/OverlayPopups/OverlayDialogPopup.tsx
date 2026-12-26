@@ -22,6 +22,8 @@ export interface OverlayDialogPopupProps {
   readonly label?: string | undefined;
   /** What takes focus when the dialog opens, where the caller owns a better answer. */
   readonly initialFocus?: React.RefObject<HTMLElement | null> | undefined;
+  /** A caller that hands focus to a command can take over the dialog's focus return. */
+  readonly finalFocus?: Dialog.Popup.Props["finalFocus"];
   readonly children: React.ReactNode;
 }
 
@@ -42,6 +44,7 @@ export function OverlayDialogPopup(props: OverlayDialogPopupProps): React.JSX.El
         className={overlayClassName(props.className)}
         aria-label={props.label}
         initialFocus={props.initialFocus}
+        finalFocus={props.finalFocus}
       >
         {props.children}
       </Dialog.Popup>

@@ -5,6 +5,7 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { plainSessionFolder } from "#renderer/features/repos/index.js";
+import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
 import { type WindowWhenClauseContext } from "#renderer/registries/commands/when-clause/vocabulary.js";
@@ -34,6 +35,8 @@ export interface WindowCommandsInput {
   /** Whether the window takes chords; not under the boot cover, where the console is inert. */
   readonly canTakeChords: boolean;
   readonly cycleAccounts: (event: KeyboardEvent) => boolean;
+  /** Align the receiving view before a new palette opens. */
+  readonly preparePalette: () => void;
 }
 
 /** One window's palette props and its reading of the chords bound now. */
@@ -122,6 +125,7 @@ export function useWindowCommands(input: WindowCommandsInput): WindowCommands {
 
   const cycle = useRef(input.cycleAccounts);
   cycle.current = input.cycleAccounts;
+  const preparePalette = useLatestRef(paletteOpen ? undefined : input.preparePalette);
   // Draw each palette hint from the same table the layout effect installs for this render.
   const keyBindings = useMemo(() => {
     const table = new KeybindingTable({
@@ -133,13 +137,14 @@ export function useWindowCommands(input: WindowCommandsInput): WindowCommands {
       onWindowKey: (commandId, event) => {
         if (commandId === "app.cycleAccounts") return cycle.current(event);
         if (commandId !== "app.palette") return false;
+        preparePalette.current?.();
         setPaletteOpen((open) => !open);
         return true;
       },
     });
     table.setBindings(keybindingSnapshot.bindings);
     return table;
-  }, [ownerWindow, keybindingSnapshot.bindings]);
+  }, [ownerWindow, keybindingSnapshot.bindings, preparePalette]);
 
   // Absent while a chord is recorded: it listens in the capture phase, so recording `$mod+b`
   // would navigate to Sessions instead of binding it. Absent under the boot cover too, so no

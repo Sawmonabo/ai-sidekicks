@@ -261,6 +261,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           <SessionSearch bridge={context.bridge} frameStore={frameStore} />
           <CommandPalette
             {...palette}
+            frameStore={frameStore}
             registry={commandRegistry}
             convention={HOST_KEYBOARD_CONVENTION}
             scopeLabel={describePaletteScope(route)}

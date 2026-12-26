@@ -62,6 +62,20 @@ export class WindowStores {
     return (id && this.showing(id)) || current;
   }
 
+  /** A detached pane can keep native focus while its console selects a neighboring view. */
+  public detachedSessionSelection(): (() => void) | undefined {
+    const focused = this.#usedLastFirst[0]?.store;
+    const id = focused?.activeSessionId;
+    if (!focused?.getState().detachedPane || !id) return undefined;
+    const source = this.commandWindow()?.store;
+    if (!source || !isViewRoute(source.getState().route) || source.activeSessionId === id)
+      return undefined;
+    const index = source
+      .getState()
+      .layout.views.findIndex((view) => routeSessionId(view.route) === id);
+    return () => source.focusView(index);
+  }
+
   /** The last window that can host the sessions list. */
   public lastConsole(): OpenWindowStore | undefined {
     return this.#usedLastFirst.find(({ openWindow }) => isConsoleWindowId(openWindow.windowId));
@@ -321,16 +335,7 @@ export class WindowStores {
       ) {
         this.#requests.retireInspector(previous.activeSessionId);
       }
-      const id = focused?.activeSessionId;
-      if (focused?.getState().detachedPane && id) {
-        const source = this.showing(id)?.store;
-        if (source && isViewRoute(source.getState().route)) {
-          const index = source
-            .getState()
-            .layout.views.findIndex((view) => routeSessionId(view.route) === id);
-          source.focusView(index);
-        }
-      }
+      this.detachedSessionSelection()?.();
       for (const pane of closed) this.returnPane(pane);
     };
     hold();

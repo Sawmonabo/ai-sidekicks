@@ -104,6 +104,8 @@ function openPaletteOverSession(ledger: RunLedger): {
   readonly registry: RecordingCommandRegistry;
   readonly openChanges: boolean[];
   readonly moveRouteToSettings: () => void;
+  readonly close: () => void;
+  readonly reopenOverSession: () => void;
 } {
   const registry = new RecordingCommandRegistry();
   registry.registerAll([sessionCommand(ledger), settingsCommand(ledger)]);
@@ -126,6 +128,14 @@ function openPaletteOverSession(ledger: RunLedger): {
     moveRouteToSettings: () => {
       rerender(<CommandPalette {...shared} context={ON_SETTINGS} scopeLabel="Settings" />);
     },
+    close: () => {
+      rerender(
+        <CommandPalette {...shared} open={false} context={ON_SETTINGS} scopeLabel="Settings" />,
+      );
+    },
+    reopenOverSession: () => {
+      rerender(<CommandPalette {...shared} context={ON_SESSION} scopeLabel="Session mercury" />);
+    },
   };
 }
 
@@ -141,21 +151,25 @@ describe("the palette — the captured command context", () => {
     await settle();
 
     pressRow(SESSION_COMMAND_TITLE);
+    expectAskedToClose(palette.openChanges);
+    palette.close();
     await settle();
 
     expect(ledger.ran).toStrictEqual([SESSION_COMMAND_ID]);
     expect(palette.registry.invokedContexts).toStrictEqual([ON_SESSION]);
-    expectAskedToClose(palette.openChanges);
 
-    // This controlled palette is still open. A replacement cannot take the displayed row's press.
+    // A replacement cannot take the displayed row's press.
+    palette.reopenOverSession();
+    await settle();
     palette.registry.unregister(SESSION_COMMAND_ID);
     palette.registry.register(sessionCommand(ledger));
     fireEvent.change(screen.getByLabelText("Search commands"), { target: { value: "Interrupt" } });
     await settle();
     palette.openChanges.length = 0;
     pressRow(SESSION_COMMAND_TITLE);
-    await settle();
     expectAskedToClose(palette.openChanges);
+    palette.close();
+    await settle();
     expect(ledger.ran).toStrictEqual([SESSION_COMMAND_ID]);
   });
 });

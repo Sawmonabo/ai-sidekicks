@@ -9,7 +9,7 @@
 // Everything below reads the window it is in from `OwnerWindowProvider`, and runs its frame work
 // on that window's own paint through `WindowClockProvider`.
 
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 
 import { WindowHoverLabel } from "#renderer/components/HoverLabel/WindowHoverLabel.js";
 import { OwnerWindowProvider } from "#renderer/components/OwnerWindow/OwnerWindowProvider.js";
@@ -174,6 +174,12 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
   );
   const { palette, previewContext, readBoundChord } = useWindowCommands({
     cycleAccounts: cycle.press,
+    preparePalette: () => {
+      if (!detachedPane) return;
+      // Let the selected view publish its commands before the palette captures them.
+      const select = windows.detachedSessionSelection();
+      if (select) flushSync(select);
+    },
     route,
     lastOpenedSessionId,
     ownerWindow,
@@ -246,6 +252,8 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
                 />
                 <CommandPalette
                   {...palette}
+                  frameStore={frameStore}
+                  commandFrame={windows.commandWindow()?.store}
                   registry={commandRegistry}
                   convention={HOST_KEYBOARD_CONVENTION}
                   scopeLabel={describePaletteScope(route)}
