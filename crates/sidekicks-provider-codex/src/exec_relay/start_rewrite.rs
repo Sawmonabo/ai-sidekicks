@@ -34,7 +34,9 @@ use sidekicks_workspace::git::process::environment::{
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::exec_relay::channel::ChannelReservation;
 use crate::exec_relay::executor::{CodexExecutor, ProcessEnd, RelayConnectionId, WatchedAnswer};
+use crate::exec_relay::session_environments::SessionEnvironmentKind;
 use crate::exec_relay::{CodexExecRelay, CommandRecord, RelayedCommand, RelayedThread, forward};
 use crate::session::inbound::CodexSessionInbound;
 use crate::session::lifecycle_call::CodexLifecycleCall;
@@ -53,21 +55,65 @@ const LINE_FLAG: &str = "-c";
 /// The refusal a held start that was stopped before it ran is answered with.
 const STOPPED_START_MESSAGE: &str = "The command was stopped before it started.";
 
-/// A start held until its before-capture: the connection that sent it, the token its stop, a
-/// terminate or that connection's drop cancels, and the end of its hold, which a stop waits for.
+/// A start held through capture and enqueue. The stop token belongs to its exact
+/// connection, including across restarts where an executor can reuse a connection id.
 pub(super) struct HeldStart {
-    connection: RelayConnectionId,
     stopped: CancellationToken,
     settled: oneshot::Receiver<()>,
 }
 
 /// The start's task's side of a hold: the token a stop cancels, and the sender it drops once the
 /// hold settled, its window closed empty where it was stopped.
-pub(super) struct StartHold {
-    owner: RelayedThread,
-    service_start: u64,
+struct StartHold {
     stopped: CancellationToken,
-    settled: oneshot::Sender<()>,
+    _settled: oneshot::Sender<()>,
+}
+
+// The request's connection, thread and original reservation, captured before spawning.
+// A retry receives its own admission. No wait can move this start to another channel.
+struct StartAdmission {
+    closed: CancellationToken,
+    kind: SessionEnvironmentKind,
+    channel: Option<Arc<ChannelReservation>>,
+    hold: Option<StartHold>,
+}
+
+impl StartAdmission {
+    // Do not keep the channel lock across a provider, capture or filesystem wait.
+    // Both publishing a command and delivering its start serialize with retirement.
+    fn commit<T>(
+        &self,
+        relay: &CodexExecRelay,
+        executor: &CodexExecutor,
+        command: &RelayedCommand,
+        commit: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let current = (relay.thread_sessions)(&command.thread_id, command.turn_id.as_deref())?;
+        if current.session_id != command.session_id || current.kind != self.kind {
+            return None;
+        }
+        let channels = lock(&relay.channels);
+        if let Some(expected) = &self.channel {
+            let slot = channels.get(&command.session_id)?;
+            if !Arc::ptr_eq(expected, slot) || slot.opened.get()?.ended.is_cancelled() {
+                return None;
+            }
+        }
+        if self.closed.is_cancelled()
+            || self
+                .hold
+                .as_ref()
+                .is_some_and(|hold| hold.stopped.is_cancelled())
+            || command.service_start != relay.current_service_start()
+            || !executor.is_running()
+            || !lock(&relay.executor)
+                .as_deref()
+                .is_some_and(|live| std::ptr::eq(live, executor))
+        {
+            return None;
+        }
+        Some(commit())
+    }
 }
 
 // How a held start's hold ended.
@@ -91,12 +137,6 @@ struct StartRead {
     tty: bool,
     #[serde(default)]
     pipe_stdin: bool,
-}
-
-// A start as the relay reads it before its task runs.
-#[derive(Deserialize)]
-struct StartMessage {
-    params: StartRead,
 }
 
 #[derive(Deserialize)]
@@ -196,203 +236,291 @@ pub(super) fn wrap_start(params: &mut Map<String, Value>, wrapped: &WrappedStart
 }
 
 impl CodexExecRelay {
-    /// Passes the start in `line`, under the relay's own id for its process, on to `executor`,
-    /// rewritten as this module says, keeping the command under its call so the person's acts
-    /// reach it until its start is refused or its process ends; `is_minted` is whether this start
-    /// minted its relay id, so a refusal of a start that reused a live process's id leaves that
-    /// process's exit watched. A start held by `held`, the token
-    /// [`Self::hold_session_start`] answered, waits until its window's before-capture is written,
-    /// its window told it began once the executor took it, and
-    /// closed at its process's end, or empty where no start ran. A start that cannot be read
-    /// passes as it came.
-    pub(super) async fn forward_process_start(
+    /// Capture the request's owner and install its stop hold before returning the task.
+    /// A service process has no session grant. It can still report a command for observation.
+    pub(super) fn forward_process_start(
         self: Arc<Self>,
         executor: Arc<CodexExecutor>,
         line: String,
         is_minted: bool,
-        held: Option<StartHold>,
-    ) {
-        // No send below holds the executor, so one that stays alive and never reads lets go of it.
-        let Ok(mut message) = serde_json::from_str::<Map<String, Value>>(&line) else {
-            let sent = forward(&executor, line);
-            drop(executor);
-            sent.await;
-            return;
-        };
-        let Some(read) = message
-            .get("params")
-            .and_then(|params| StartRead::deserialize(params).ok())
-        else {
-            let sent = forward(&executor, line);
-            drop(executor);
-            sent.await;
-            return;
-        };
-        let mut started = self.relayed_start(&read);
-        if let Some(hold) = &held {
-            // A delayed start cannot be reattributed after its session or
-            // service changes. A turn change alone keeps the original owner.
-            let Some((command, _)) = started.as_mut().filter(|(command, _)| {
-                command.session_id == hold.owner.session_id
-                    && command.service_start == hold.service_start
-            }) else {
-                lock(&self.held_starts).remove(&read.process_id);
-                if let Some(id) = message.get("id") {
-                    executor.refuse_client_request(&id.to_string(), STOPPED_START_MESSAGE);
+        connection: RelayConnectionId,
+    ) -> impl Future<Output = ()> + Send {
+        let mut message = serde_json::from_str::<Map<String, Value>>(&line).ok();
+        let read = message
+            .as_ref()
+            .and_then(|message| message.get("params"))
+            .filter(|params| params.is_object())
+            .and_then(|params| StartRead::deserialize(params).ok());
+        let started = read.as_ref().and_then(|read| self.relayed_start(read));
+        let client = executor.process_connection(connection);
+        let admission = started.as_ref().and_then(|(command, owner)| {
+            let (environment, closed) = client.as_ref()?;
+            if closed.is_cancelled() {
+                return None;
+            }
+            let mut channel = None;
+            let mut hold = None;
+            if let Some(environment) = environment {
+                if environment.session_id != command.session_id || environment.kind != owner.kind {
+                    return None;
                 }
+                if owner.kind != SessionEnvironmentKind::Copy {
+                    if self.dependencies.command_output.port().is_some()
+                        && executor.process().is_some()
+                    {
+                        channel = Some(self.channel_for_start(command.session_id)?);
+                    }
+                    if is_minted && self.dependencies.command_capture.port().is_some() {
+                        hold = Some(self.hold_start(&command.executor_process_id, closed));
+                    }
+                }
+            }
+            Some(StartAdmission {
+                closed: closed.clone(),
+                kind: owner.kind,
+                channel,
+                hold,
+            })
+        });
+        async move {
+            let Some(id) = message
+                .as_ref()
+                .and_then(|message| message.get("id"))
+                .map(Value::to_string)
+            else {
+                let sent = forward(&executor, line);
+                drop(executor);
+                sent.await;
                 return;
             };
-            command.executing_run_id = hold.owner.executing_run_id;
-        }
-        if let Some(Value::Object(params)) = message.get_mut("params") {
-            let is_wrapped = match &started {
-                Some((command, thread)) if !thread.is_side_question => {
-                    self.wrap_relayed_start(params, &executor, command).await
+            let Some((command, _)) = started else {
+                // Service tools can start without a thread. A session start naming a
+                // conversation and a tool call must still have that registered owner.
+                let named = read
+                    .as_ref()
+                    .and_then(|read| read.metadata.as_ref())
+                    .is_some_and(|meta| meta.thread_id.is_some() && meta.tool_call_id.is_some());
+                if client
+                    .as_ref()
+                    .is_none_or(|(env, closed)| closed.is_cancelled() || (named && env.is_some()))
+                {
+                    executor.refuse_client_request(&id, STOPPED_START_MESSAGE);
+                    return;
                 }
-                _ => false,
+                if let Some(Value::Object(params)) = message
+                    .as_mut()
+                    .and_then(|message| message.get_mut("params"))
+                {
+                    add_no_prompt_environment(params);
+                }
+                let sent = forward(
+                    &executor,
+                    message.map_or(line, |message| Value::Object(message).to_string()),
+                );
+                drop(executor);
+                sent.await;
+                return;
             };
-            if !is_wrapped {
+            let Some(admission) = admission else {
+                executor.refuse_client_request(&id, STOPPED_START_MESSAGE);
+                return;
+            };
+            let mut message = message.expect("a named start has a message");
+            let read = read.expect("a named start has parameters");
+            let call = read
+                .metadata
+                .and_then(|metadata| metadata.tool_call_id)
+                .expect("a relayed command has a call");
+            let process_id = command.executor_process_id.clone();
+            let session_id = command.session_id;
+            let params = message
+                .get_mut("params")
+                .and_then(Value::as_object_mut)
+                .expect("the start was read from an object");
+            if let Some(slot) = &admission.channel {
+                if let Err(error) = self
+                    .wrap_relayed_start(params, &executor, &command, slot)
+                    .await
+                {
+                    tracing::warn!(
+                        %session_id,
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "a Codex command could not use its reserved channel"
+                    );
+                    if admission.hold.is_some() {
+                        lock(&self.held_starts).remove(&process_id);
+                    }
+                    executor.refuse_client_request(&id, STOPPED_START_MESSAGE);
+                    return;
+                }
+            } else {
                 add_no_prompt_environment(params);
             }
-        }
-        let call = read.metadata.and_then(|metadata| metadata.tool_call_id);
-        let id = message.get("id").map(Value::to_string);
-        let Some((((command, thread), call), id)) = started.zip(call).zip(id) else {
-            let sent = forward(&executor, Value::Object(message).to_string());
-            drop(executor);
-            sent.await;
-            return;
-        };
-        let process_id = command.executor_process_id.clone();
-        let session_id = command.session_id;
-        // Watched before the start goes out, so an end that comes first is kept.
-        let mut exited = executor.watch_exit(&process_id);
-        let answered = executor.watch_client_answer(id.clone());
-        let held = held.map(|hold| {
-            let capture = self.dependencies.command_capture.port().cloned();
-            (
-                hold,
-                capture.expect("a capture held a start and stays registered"),
-            )
-        });
-        let service_start = self.current_service_start();
-        self.record_command(call.clone(), command.clone(), exited.clone());
-        let held_end = match held {
-            Some((
-                StartHold {
-                    stopped,
-                    settled,
-                    owner,
-                    service_start: admitted,
-                },
-                capture,
-            )) => {
-                let start = CommandWindowStart {
-                    session_id,
-                    apart_run: None,
-                    // A delayed task must never adopt the next caller on a reused thread.
-                    executing_run_id: owner
-                        .executing_run_id
-                        .filter(|_| owner == thread && admitted == service_start),
-                    command: compose_window_command(
-                        &read.argv,
-                        &self.dependencies.shells.snapshot().line_shells,
-                    ),
-                    tool_call_id: ToolCallId::new(call.clone())
-                        .inspect_err(|error| {
-                            tracing::warn!(
-                                error = error as &(dyn std::error::Error + 'static),
-                                "a relayed command's window names no tool call"
-                            );
-                        })
-                        .ok(),
-                };
-                let held_end = self
-                    .capture_before_start(&executor, &id, &process_id, stopped, capture, start)
-                    .await;
-                // The stop that waits on the hold hears it settled.
-                drop(settled);
-                held_end
-            }
-            None => HeldStartEnd::Released(None),
-        };
-        let (sent, window) = match held_end {
-            HeldStartEnd::Released(window) => (
-                Some(forward(&executor, Value::Object(message).to_string())),
-                window,
-            ),
-            // Already answered with an error, so it is never sent on.
-            HeldStartEnd::Stopped => (None, None),
-        };
-        // An executor whose service let it go while it never answers the start is still ended.
-        let executor = {
-            let held = Arc::downgrade(&executor);
-            drop(executor);
-            held
-        };
-        let relay = Arc::downgrade(&self);
-        drop(self);
-        if let Some(sent) = sent {
-            sent.await;
-        }
-        let answer = answered.await;
-        // Told began only once the executor took the start; with no answer, its end came first
-        // and nothing ran, so the window closes empty.
-        let window = match (window, &answer) {
-            (Some((capture, window)), Ok(WatchedAnswer::Taken | WatchedAnswer::TakenUnowned)) => {
-                capture.command_began(&window, true).await;
-                Some((capture, window))
-            }
-            (Some((capture, window)), Ok(WatchedAnswer::Refused) | Err(_)) => {
-                capture.close_window(window, CommandWindowEnd::Unrun).await;
-                None
-            }
-            (None, _answer) => None,
-        };
-        let terminate = match answer {
-            Ok(WatchedAnswer::Refused) => {
-                // A refused start runs nothing, so nothing of it is kept.
-                if is_minted && let Some(executor) = executor.upgrade() {
-                    executor.forget_exit(&process_id);
+            // Install the exit watch before publishing the row, even if capture is disabled.
+            let mut exited = executor.watch_exit(&process_id);
+            let answered = executor.watch_client_answer(id.clone());
+            let published = admission.commit(&self, &executor, &command, || {
+                self.record_command(call.clone(), command.clone(), exited.clone())
+            });
+            let held_end = if let Some(inserted) = published {
+                if inserted && let Some(service) = self.service.upgrade() {
+                    let _closed = service.push_thread_item(
+                        &session_id,
+                        &command.thread_id,
+                        CodexSessionInbound::Lifecycle(CodexLifecycleCall::RefreshCommand {
+                            item_id: call.clone(),
+                        }),
+                    );
                 }
-                if let Some(relay) = relay.upgrade() {
-                    relay.forget_command(&call, &command);
+                if let Some(hold) = &admission.hold {
+                    let capture = self
+                        .dependencies
+                        .command_capture
+                        .port()
+                        .cloned()
+                        .expect("capture stays registered through its hold");
+                    let start = CommandWindowStart {
+                        session_id,
+                        apart_run: None,
+                        executing_run_id: command.executing_run_id,
+                        command: compose_window_command(
+                            &read.argv,
+                            &self.dependencies.shells.snapshot().line_shells,
+                        ),
+                        tool_call_id: ToolCallId::new(call.clone())
+                            .inspect_err(|error| {
+                                tracing::warn!(
+                                    error = error as &(dyn std::error::Error + 'static),
+                                    "a relayed command's window names no tool call"
+                                );
+                            })
+                            .ok(),
+                    };
+                    self.capture_before_start(&executor, &id, hold.stopped.clone(), capture, start)
+                        .await
+                } else {
+                    HeldStartEnd::Released(None)
                 }
-                return;
-            }
-            // Answered once no connection owned it: it runs on only as a command the relay still
-            // holds under its call, as a hold's end judges one.
-            Ok(WatchedAnswer::TakenUnowned) => {
-                let is_command = relay
-                    .upgrade()
-                    .is_some_and(|relay| relay.runs_command(&process_id));
-                executor.upgrade().filter(|_| !is_command).map(|executor| {
-                    forward(&executor, executor.compose_process_terminate(&process_id))
-                })
-            }
-            Ok(WatchedAnswer::Taken) | Err(_) => None,
-        };
-        if let Some(terminate) = terminate {
-            terminate.await;
-        }
-        let end = exited
-            .wait_for(Option::is_some)
-            .await
-            .ok()
-            .and_then(|end| *end);
-        if let Some(relay) = relay.upgrade() {
-            relay.command_exited(&call, &command, end);
-        }
-        // The exit, or the executor's end, closes the window, which takes the after-capture.
-        if let Some((capture, window)) = window {
-            let window_end = match end.and_then(|end| end.exit_code) {
-                Some(exit_code) => CommandWindowEnd::Exited {
-                    exit_code: Some(exit_code),
-                    signal: None,
-                },
-                None => CommandWindowEnd::Untold,
+            } else {
+                executor.refuse_client_request(&id, STOPPED_START_MESSAGE);
+                HeldStartEnd::Stopped
             };
-            capture.close_window(window, window_end).await;
+            // A full input queue cannot retain the executor or move a start to a later grant.
+            let stopped = admission
+                .hold
+                .as_ref()
+                .map(|hold| hold.stopped.clone())
+                .unwrap_or_default();
+            let reserved = executor.reserve_line(admission.closed.clone(), stopped);
+            let relay = Arc::downgrade(&self);
+            let weak = Arc::downgrade(&executor);
+            drop(self);
+            drop(executor);
+            let executor = weak;
+            let window = match held_end {
+                HeldStartEnd::Released(window) => {
+                    let line = Value::Object(message).to_string();
+                    let permit = reserved.await;
+                    let live = executor.upgrade();
+                    let relay = relay.upgrade();
+                    let sent =
+                        if let (Some(relay), Some(live), Some(permit)) = (&relay, &live, permit) {
+                            admission.commit(relay, live, &command, || {
+                                if admission.hold.is_some()
+                                    && lock(&relay.held_starts).remove(&process_id).is_none()
+                                {
+                                    return false;
+                                }
+                                permit.send(line);
+                                true
+                            }) == Some(true)
+                        } else {
+                            false
+                        };
+                    if !sent {
+                        if admission.hold.is_some()
+                            && let Some(relay) = relay
+                        {
+                            lock(&relay.held_starts).remove(&process_id);
+                        }
+                        if let Some(live) = live {
+                            live.refuse_client_request(&id, STOPPED_START_MESSAGE);
+                        }
+                    }
+                    window
+                }
+                HeldStartEnd::Stopped => {
+                    if admission.hold.is_some()
+                        && let Some(relay) = relay.upgrade()
+                    {
+                        lock(&relay.held_starts).remove(&process_id);
+                    }
+                    None
+                }
+            };
+            let answer = answered.await;
+            // Told began only once the executor took the start; with no answer, its end came first
+            // and nothing ran, so the window closes empty.
+            let window = match (window, &answer) {
+                (
+                    Some((capture, window)),
+                    Ok(WatchedAnswer::Taken | WatchedAnswer::TakenUnowned),
+                ) => {
+                    capture.command_began(&window, true).await;
+                    Some((capture, window))
+                }
+                (Some((capture, window)), Ok(WatchedAnswer::Refused) | Err(_)) => {
+                    capture.close_window(window, CommandWindowEnd::Unrun).await;
+                    None
+                }
+                (None, _answer) => None,
+            };
+            drop(admission);
+            let terminate = match answer {
+                Ok(WatchedAnswer::Refused) => {
+                    // A refused start runs nothing, so nothing of it is kept.
+                    if is_minted && let Some(executor) = executor.upgrade() {
+                        executor.forget_exit(&process_id);
+                    }
+                    if let Some(relay) = relay.upgrade() {
+                        relay.forget_command(&call, &command);
+                    }
+                    return;
+                }
+                // Answered once no connection owned it: it runs on only as a command the relay still
+                // holds under its call, as a hold's end judges one.
+                Ok(WatchedAnswer::TakenUnowned) => {
+                    let is_command = relay
+                        .upgrade()
+                        .is_some_and(|relay| relay.runs_command(&process_id));
+                    executor.upgrade().filter(|_| !is_command).map(|executor| {
+                        forward(&executor, executor.compose_process_terminate(&process_id))
+                    })
+                }
+                Ok(WatchedAnswer::Taken) | Err(_) => None,
+            };
+            if let Some(terminate) = terminate {
+                terminate.await;
+            }
+            let end = exited
+                .wait_for(Option::is_some)
+                .await
+                .ok()
+                .and_then(|end| *end);
+            if let Some(relay) = relay.upgrade() {
+                relay.command_exited(&call, &command, end);
+            }
+            // The exit, or the executor's end, closes the window, which takes the after-capture.
+            if let Some((capture, window)) = window {
+                let window_end = match end.and_then(|end| end.exit_code) {
+                    Some(exit_code) => CommandWindowEnd::Exited {
+                        exit_code: Some(exit_code),
+                        signal: None,
+                    },
+                    None => CommandWindowEnd::Untold,
+                };
+                capture.close_window(window, window_end).await;
+            }
         }
     }
 
@@ -408,58 +536,20 @@ impl CodexExecRelay {
         Some(held.settled)
     }
 
-    /// Stops, as [`Self::stop_held_start`] does, every start the connection `connection` sent
-    /// that is still held.
-    pub(super) fn stop_held_starts_of(&self, connection: RelayConnectionId) {
-        lock(&self.held_starts).retain(|_process, held| {
-            let is_kept = held.connection != connection;
-            if !is_kept {
-                held.stopped.cancel();
-            }
-            is_kept
-        });
-    }
-
-    /// Holds the start in `line`, the relayed request the connection `connection` of a session's
-    /// conversation sent under a minted id, until its before-capture, answering the task's side of
-    /// the hold; `None`, holding nothing, for a start no session's call made or while no capture is
-    /// registered. Taken before the start's task runs, so a terminate or a drop handled first
-    /// finds it.
-    pub(super) fn hold_session_start(
-        &self,
-        connection: RelayConnectionId,
-        line: &str,
-    ) -> Option<StartHold> {
-        self.dependencies.command_capture.port()?;
-        let read = serde_json::from_str::<StartMessage>(line).ok()?.params;
-        let (command, owner) = self.relayed_start(&read)?;
-        Some(self.hold_start(&read.process_id, connection, owner, command.service_start))
-    }
-
-    // Holds the start of the relay's process `process_id`, which the connection `connection`
-    // sent, answering the task's side of the hold.
-    fn hold_start(
-        &self,
-        process_id: &str,
-        connection: RelayConnectionId,
-        owner: RelayedThread,
-        service_start: u64,
-    ) -> StartHold {
-        let stopped = CancellationToken::new();
+    // Dropping the connection queue cancels exactly its children.
+    fn hold_start(&self, process_id: &str, closed: &CancellationToken) -> StartHold {
+        let stopped = closed.child_token();
         let (settled, settling) = oneshot::channel();
         lock(&self.held_starts).insert(
             process_id.to_owned(),
             HeldStart {
-                connection,
                 stopped: stopped.clone(),
                 settled: settling,
             },
         );
         StartHold {
             stopped,
-            settled,
-            owner,
-            service_start,
+            _settled: settled,
         }
     }
 
@@ -472,7 +562,6 @@ impl CodexExecRelay {
         &self,
         executor: &CodexExecutor,
         id: &str,
-        process_id: &str,
         stopped: CancellationToken,
         capture: Arc<dyn CommandCapture>,
         start: CommandWindowStart,
@@ -482,9 +571,8 @@ impl CodexExecRelay {
             opened = &mut opening => Some(opened),
             () = stopped.cancelled() => None,
         };
-        // Whichever takes the hold out first decides: the open going on, or a stop.
-        let is_released = lock(&self.held_starts).remove(process_id).is_some();
-        match (opened, is_released) {
+        // Keep the hold through any remaining wait on the executor's queue.
+        match (opened, !stopped.is_cancelled()) {
             (Some(opened), true) => HeldStartEnd::Released(
                 opened_window(opened).map(|window| (Arc::clone(&capture), window)),
             ),
@@ -509,10 +597,8 @@ impl CodexExecRelay {
         call: String,
         command: RelayedCommand,
         exited: watch::Receiver<Option<ProcessEnd>>,
-    ) {
-        let session = command.session_id;
-        let thread = command.thread_id.clone();
-        let key = (session, call.clone());
+    ) -> bool {
+        let key = (command.session_id, call);
         {
             let mut commands = lock(&self.commands);
             if let Some(previous) = commands.get(&key) {
@@ -521,23 +607,15 @@ impl CodexExecRelay {
                     || prior.service_start != command.service_start
                     || command.executing_run_id.is_none()
                     || prior.executing_run_id != command.executing_run_id
-                    || prior.thread_id != thread
+                    || prior.thread_id != command.thread_id
                     || prior.turn_id != command.turn_id
                 {
-                    return;
+                    return false;
                 }
             }
             commands.insert(key, CommandRecord { command, exited });
         }
-        if let Some(service) = self.service.upgrade() {
-            let _closed = service.push_thread_item(
-                &session,
-                &thread,
-                CodexSessionInbound::Lifecycle(CodexLifecycleCall::RefreshCommand {
-                    item_id: call,
-                }),
-            );
-        }
+        true
     }
 
     // The command a start a session's call made runs and its admitted thread;
@@ -562,36 +640,21 @@ impl CodexExecRelay {
         ))
     }
 
-    // Wraps the start in `params` for its session's channel, answering whether it did: left as it
-    // is, logged, where the channel cannot be opened, or while no running commands are registered
-    // or no executor runs.
+    // Only the known absence of a process or running commands allows this path
+    // to run unwrapped. A failed channel never grants a different way to run.
     async fn wrap_relayed_start(
         &self,
         params: &mut Map<String, Value>,
         executor: &CodexExecutor,
         command: &RelayedCommand,
-    ) -> bool {
-        let session_id = command.session_id;
-        let channel = match self.session_channel(session_id, executor).await {
-            Ok(Some(channel)) => channel,
-            Ok(None) => {
-                tracing::debug!(
-                    %session_id,
-                    "a Codex session's command channel has no running commands or executor to \
-                     follow; its command runs unwrapped"
-                );
-                return false;
-            }
-
-            Err(error) => {
-                tracing::warn!(
-                    %session_id,
-                    error = &error as &(dyn std::error::Error + 'static),
-                    "a Codex session's command channel could not be opened; its command runs \
-                     unwrapped"
-                );
-                return false;
-            }
+        slot: &Arc<ChannelReservation>,
+    ) -> std::io::Result<()> {
+        let Some(channel) = self
+            .session_channel(command.session_id, executor, slot)
+            .await?
+        else {
+            add_no_prompt_environment(params);
+            return Ok(());
         };
         let (wrapper_program, askpass_program) = channel.channel.programs(
             &self.dependencies.wrapper_program,
@@ -608,7 +671,7 @@ impl CodexExecRelay {
                 executor_process_id: &command.executor_process_id,
             },
         );
-        true
+        Ok(())
     }
 }
 

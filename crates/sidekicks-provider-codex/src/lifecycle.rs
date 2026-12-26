@@ -132,8 +132,6 @@ pub(crate) struct CodexDriver {
     /// Daemon services shared with each driver, including raw provider message recording.
     pub(super) ports: Arc<DriverPorts>,
     helper_roles_folder: PathBuf,
-    // The folder each session's command channel opens under.
-    command_channel_root: PathBuf,
     /// The Codex service of each credential home.
     pub(super) registry: Arc<CodexServiceRegistry>,
     /// The browser's temporary hold on the catalog service and its plugin addresses.
@@ -297,7 +295,10 @@ impl CodexSessions {
             Arc::clone(&ports.provider_accounts),
         );
         let stopped_helpers = Arc::new(CodexStoppedHelpers::new(tasks.clone()));
-        let run_routes = Arc::new(CodexRunRoutes::new(Arc::clone(&ports.background_tasks)));
+        let run_routes = Arc::new(CodexRunRoutes::new(
+            Arc::clone(&ports.background_tasks),
+            agent.as_ref().map(|agent| agent.agent_id),
+        ));
         let runs = Arc::new(CodexEngineCallRuns::new(
             Arc::clone(&run_routes),
             Arc::clone(&ports.run_engine),
@@ -345,7 +346,6 @@ impl CodexDriver {
         let link = Arc::new(CodexDriverLink::default());
         let shells = Arc::new(CodexShellLookup::new(services.base_environment.clone()));
         let release = Arc::new(CodexConversationRelease::default());
-        let command_channel_root = command_channel_root(&services.data_folder);
         let link_folder = program_link_folder(&services.data_folder);
         let exec_relay = Arc::new(CodexExecRelayDependencies {
             shells: Arc::clone(&shells),
@@ -358,7 +358,7 @@ impl CodexDriver {
                 })
             },
             spawner: services.spawner.clone(),
-            command_channel_root: command_channel_root.clone(),
+            command_channel_root: command_channel_root(&services.data_folder),
             caller_processes: Arc::clone(&services.caller_processes),
             input_waits: Arc::clone(&services.input_waits),
             command_output: Arc::clone(&services.ports.command_output),
@@ -471,7 +471,6 @@ impl CodexDriver {
             processes: Arc::clone(&services.processes),
             ports: Arc::clone(&services.ports),
             helper_roles_folder: services.data_folder.join(CODEX_HELPER_ROLES_FOLDER_NAME),
-            command_channel_root,
             project_rules: Arc::new(CodexProjectRuleFiles {
                 home_folder: services.home_folder.clone(),
                 repositories: Arc::clone(&services.ports.repositories),
@@ -622,7 +621,6 @@ impl CodexDriver {
                 provider_commands: Arc::clone(&sessions.provider_commands),
                 processes,
                 reviewer_denials: Arc::clone(&ports.reviewer_denials),
-                command_channel_root: self.command_channel_root.clone(),
             },
         ));
         let rate_limits = self.rate_limits.clone();
@@ -789,22 +787,25 @@ impl CodexDriver {
         self.read_rate_limits_once(parts, service);
     }
 
-    // Retires `session_id`'s relay tokens, closes its relayed command channel and forgets its
-    // relayed commands on every service, once the session has closed; a channel whose folder
-    // cannot be removed is logged.
-    async fn forget_relayed_commands(&self, session_id: SessionId) {
-        for relay in self
+    // Retire on every service before releasing the session claim. Only closing the
+    // retired watches and their own directories can run alongside a later opening.
+    fn forget_relayed_commands(&self, session_id: SessionId) -> impl Future<Output = ()> + use<> {
+        let cleanups: Vec<_> = self
             .registry
-            .services()
+            .lasting_services()
             .iter()
             .filter_map(|service| service.exec_relay())
-        {
-            if let Err(error) = relay.forget_session(session_id).await {
-                tracing::warn!(
-                    error = &error as &(dyn std::error::Error + 'static),
-                    %session_id,
-                    "a closed codex session's relayed command channel could not be removed"
-                );
+            .map(|relay| relay.forget_commands(Some(session_id)))
+            .collect();
+        async move {
+            for cleanup in cleanups {
+                if let Err(error) = cleanup.await {
+                    tracing::warn!(
+                        error = &error as &(dyn std::error::Error + 'static),
+                        %session_id,
+                        "a closed codex session's relayed command channel could not be removed"
+                    );
+                }
             }
         }
     }

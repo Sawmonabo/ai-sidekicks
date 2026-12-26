@@ -37,9 +37,16 @@ const ACCEPT_RETRY_LONGEST: Duration = Duration::from_secs(1);
 // One environment the relay admits: the token its connections present, its id, and the session
 // environment it is, `None` for the service's own.
 struct AdmittedEnvironment {
+    retired: CancellationToken,
     token: BearerToken,
     environment_id: Arc<str>,
     session_environment: Option<SessionEnvironment>,
+}
+
+impl Drop for AdmittedEnvironment {
+    fn drop(&mut self) {
+        self.retired.cancel();
+    }
 }
 
 // The environments the relay admits now, each by its own token.
@@ -114,6 +121,7 @@ impl RelayEndpoint {
         let mut environments = lock(&self.environments);
         environments.retain(|admitted| &*admitted.environment_id != environment_id);
         environments.push(AdmittedEnvironment {
+            retired: self.closed.child_token(),
             token,
             environment_id: environment_id.into(),
             session_environment,
@@ -208,6 +216,7 @@ async fn serve_connection(
                 (
                     Arc::clone(&environment.environment_id),
                     environment.session_environment,
+                    environment.retired.child_token(),
                 )
             });
         if admitted.is_some() {
@@ -234,10 +243,14 @@ async fn serve_connection(
             return;
         }
     };
-    let (Some(attached), Some((environment, session_environment))) = (relay.upgrade(), admitted)
+    let (Some(attached), Some((environment, session_environment, closed))) =
+        (relay.upgrade(), admitted)
     else {
         return;
     };
+    if closed.is_cancelled() {
+        return;
+    }
     let (to_client, mut for_client) = mpsc::channel::<String>(CLIENT_QUEUE_CAPACITY);
     // The executor keeps the queue's only sender, so its detach or end closes the connection.
     let Some((executor, connection)) =
@@ -266,11 +279,11 @@ async fn serve_connection(
     });
     loop {
         let incoming = tokio::select! {
-            incoming = source.next() => incoming,
+            biased;
+            () = closed.cancelled() => break,
             // The executor let the queue go or the client can no longer be written.
             _written = &mut writing => break,
-            // The endpoint closed or the client fell behind its queue's bound.
-            () = closed.cancelled() => break,
+            incoming = source.next() => incoming,
         };
         let text = match incoming {
             Some(Ok(Message::Text(text))) => text.as_str().to_owned(),

@@ -148,6 +148,17 @@ impl CodexServiceEvents for CodexDriverServiceEvents {
     // Called on the retiring task itself, so the exit kept for a service no recovery reads again
     // is dropped as the service goes.
     fn retired(&self, service: &Arc<CodexService>) {
+        if let Some(relay) = service.exec_relay() {
+            let cleanup = relay.forget_commands(None);
+            service.dependencies().exec_relay.tasks.spawn(async move {
+                if let Err(error) = cleanup.await {
+                    tracing::warn!(
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "could not remove a retired Codex service's command channel"
+                    );
+                }
+            });
+        }
         if let Some(parts) = self.link.parts() {
             parts.voice_calls.service_closed(service, &parts.tasks);
             parts.recovery.forget_retired(service);

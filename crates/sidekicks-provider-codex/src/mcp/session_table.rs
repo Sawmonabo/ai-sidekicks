@@ -515,7 +515,10 @@ mod tests {
             personal_denies: Vec::new(),
             additional_writable_folders: Vec::new(),
             memory_folders: Vec::new(),
-            command_channel_folder: PathBuf::from("/work/channel"),
+            command_channel: Some(crate::exec_relay::CodexChannelFolders::new(
+                PathBuf::from("/work/channel"),
+                false,
+            )),
         };
         let settings = CodexThreadSettings {
             skill_pack: Arc::default(),
@@ -715,7 +718,10 @@ mod tests {
             personal_denies: Vec::new(),
             additional_writable_folders: Vec::new(),
             memory_folders: Vec::new(),
-            command_channel_folder: PathBuf::from("/work/channel"),
+            command_channel: Some(crate::exec_relay::CodexChannelFolders::new(
+                PathBuf::from("/work/channel"),
+                false,
+            )),
         };
         let repository_root = codex_repository_root(&folders);
         let unloaded: Vec<(McpServerBindingRef, McpServerEntry)> =

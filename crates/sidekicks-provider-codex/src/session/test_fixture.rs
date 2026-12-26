@@ -405,7 +405,7 @@ impl TestCodexSession {
 
 impl TestCodexSession {
     /// An establishment on the session's service and delivery, every conversation it composes
-    /// running in `folder`'s `work` on the test's account, its command channels under `folder`.
+    /// running in `folder`'s `work` on the test's account with its service's command relay.
     pub(crate) fn establishment(&self, folder: &Path) -> CodexSessionEstablishment {
         self.establishment_on(folder, CodexServiceRegistry::holding(&self.scripted))
     }
@@ -446,7 +446,6 @@ impl TestCodexSession {
             provider_commands,
             processes: Arc::clone(&self.processes),
             reviewer_denials: Arc::new(PortRegistration::new("reviewer denial")),
-            command_channel_root: folder.join("command-channels"),
         })
     }
 
@@ -731,7 +730,10 @@ pub(crate) fn test_thread_settings() -> CodexThreadSettings {
             personal_denies: Vec::new(),
             additional_writable_folders: Vec::new(),
             memory_folders: Vec::new(),
-            command_channel_folder: PathBuf::from("/data/command-channels/session"),
+            command_channel: Some(crate::exec_relay::CodexChannelFolders::new(
+                PathBuf::from("/data/command-channels/session"),
+                false,
+            )),
         },
         command_environment: Arc::default(),
         subagent_policy: None,

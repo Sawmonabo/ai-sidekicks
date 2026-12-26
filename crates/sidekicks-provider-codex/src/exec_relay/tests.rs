@@ -146,7 +146,11 @@ fn session_threads(session_id: SessionId) -> CodexThreadSessions {
             .then_some(RelayedThread {
                 session_id,
                 executing_run_id: None,
-                is_side_question: thread_id == COPY_THREAD,
+                kind: if thread_id == COPY_THREAD {
+                    SessionEnvironmentKind::Copy
+                } else {
+                    SessionEnvironmentKind::Conversation
+                },
             })
     })
 }

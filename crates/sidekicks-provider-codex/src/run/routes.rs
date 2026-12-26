@@ -106,6 +106,8 @@ pub(crate) enum CodexGoalReplaceEnd {
 /// The run routes of one Codex driver, shared by its sessions.
 #[derive(Default)]
 pub(crate) struct CodexRunRoutes {
+    /// Non-lead roots and their native helpers use their own relay environment.
+    pub(crate) independent_agent: Option<AgentId>,
     routes: Mutex<Routes>,
     helper_controls: KeyedLock<RunId>,
     /// The daemon's handles for tools on these runs.
@@ -263,8 +265,12 @@ impl Routes {
 
 impl CodexRunRoutes {
     /// Routes the daemon's background tasks to their original runs.
-    pub(crate) fn new(background_tasks: Arc<BackgroundCalls>) -> Self {
+    pub(crate) fn new(
+        background_tasks: Arc<BackgroundCalls>,
+        independent_agent: Option<AgentId>,
+    ) -> Self {
         Self {
+            independent_agent,
             background_tasks,
             ..Self::default()
         }

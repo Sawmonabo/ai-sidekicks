@@ -233,7 +233,7 @@ impl CodexSideQuestions {
             let reply = request_copy_fork(
                 &connection,
                 hook.as_ref(),
-                &settings,
+                &mut settings,
                 &record.thread_id,
                 is_project_untrusted_for(params.purpose),
                 &payment.guards(&stop),
@@ -640,17 +640,17 @@ fn is_project_untrusted_for(purpose: SideQuestionPurpose) -> bool {
     }
 }
 
-// `thread/fork` of `thread_id` into a throwaway copy under `settings` on `connection`, sent over
-// the servers the fork's own read loads, the session's folder untrusted where
-// `is_project_untrusted`, and the reply. Fails as the reads or the request do.
+// A copy runs unwrapped. Remove its channel grant before the first fork or a resend.
 async fn request_copy_fork(
     connection: &CodexAppServerConnection,
     hook: Option<&ThreadHooks>,
-    settings: &CodexThreadSettings,
+    settings: &mut CodexThreadSettings,
     thread_id: &str,
     is_project_untrusted: bool,
     guards: &[&CancellationToken],
 ) -> Result<Box<RawValue>, CodexError> {
+    settings.profile_folders.command_channel = None;
+    let settings: &CodexThreadSettings = settings;
     let purpose = if is_project_untrusted {
         CodexServerRead::UntrustedCopy
     } else {

@@ -3,9 +3,9 @@
 //! by a token of its own and added on the service at its first ask after each start of the
 //! service, so a connection's environment, read at its handshake as the typed environment its
 //! token was admitted for, tells which session it serves and whether it is a copy's. A session
-//! holds at most these two per start of its service; its close retires both tokens and closes the
-//! connections they admitted, and an environment held for a copy of a session at rest, whose close
-//! already ran, or for a start that failed, is retired once let go.
+//! retires both tokens at close. Each independent agent retires its own token with its thread.
+//! Retirement closes the admitted connections. A copy of a session at rest, whose close
+//! already ran, or a start that failed, retires its environment once let go.
 
 use std::sync::Arc;
 
@@ -207,9 +207,8 @@ pub(crate) async fn hold_codex_session_environment(
     })
 }
 
-// `service`'s relay, which every service a session runs on makes at its start. Fails with
-// `CodexError::Transport` for one that holds none.
-fn require_relay(service: &CodexService) -> Result<Arc<CodexExecRelay>, CodexError> {
+/// The selected service's relay. Fails with `CodexError::Transport` for one that holds none.
+pub(crate) fn require_relay(service: &CodexService) -> Result<Arc<CodexExecRelay>, CodexError> {
     service.exec_relay().ok_or_else(|| CodexError::Transport {
         detail: "The Codex service has no relay for its commands.".to_owned(),
         cause: None,

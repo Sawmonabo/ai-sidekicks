@@ -414,7 +414,10 @@ mod tests {
             personal_denies: Vec::new(),
             additional_writable_folders: Vec::new(),
             memory_folders: Vec::new(),
-            command_channel_folder: PathBuf::from("/data/command-channels/session"),
+            command_channel: Some(crate::exec_relay::CodexChannelFolders::new(
+                PathBuf::from("/data/command-channels/session"),
+                false,
+            )),
         };
         CodexThreadSettings {
             skill_pack: Arc::default(),

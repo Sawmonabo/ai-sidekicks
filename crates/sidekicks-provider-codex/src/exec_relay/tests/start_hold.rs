@@ -112,11 +112,11 @@ async fn a_sessions_start_reaches_the_executor_only_after_its_before_capture() {
     held.opens.send_replace(Some(true));
     let sent = next_forwarded(&mut held.fake).await;
     assert_eq!(sent["method"], "process/start");
+    let relay_process = held.answer_start(&sent).await;
     assert_eq!(
         next_call(&mut held.called).await,
         CaptureCall::Began(1, true)
     );
-    let relay_process = held.answer_start(&sent).await;
     held.fake.write(&exited(&relay_process)).await;
 
     assert_eq!(
@@ -226,11 +226,11 @@ async fn an_executor_ending_mid_command_closes_the_window() {
     assert_eq!(next_call(&mut held.called).await, CaptureCall::Open(1));
     held.opens.send_replace(Some(true));
     let sent = next_forwarded(&mut held.fake).await;
+    held.answer_start(&sent).await;
     assert_eq!(
         next_call(&mut held.called).await,
         CaptureCall::Began(1, true)
     );
-    held.answer_start(&sent).await;
 
     drop(held.fake);
 

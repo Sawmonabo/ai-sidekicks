@@ -180,7 +180,7 @@ async fn a_closed_sessions_tokens_are_refused() {
     initialize(&mut held).await;
 
     relay
-        .forget_session(session_id)
+        .forget_commands(Some(session_id))
         .await
         .expect("the closed session is forgotten");
 

@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Serialize, Serializer};
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -12,7 +13,6 @@ use sidekicks_contracts::provider::driver::capabilities::ProviderMode;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::wsl::process_path;
-use sidekicks_provider::command::channel::REQUESTS_FOLDER;
 use sidekicks_provider::git_folder::protected_set::{ProtectedGitNames, SessionCheckout};
 use sidekicks_std::random_hex::random_hex;
 use sidekicks_workspace::git::worktree::reads::{
@@ -24,6 +24,7 @@ use crate::config_read::permission_profiles::{
     CODEX_FULL_ACCESS_PROFILE, CODEX_READ_ONLY_PROFILE, CODEX_WORKSPACE_PROFILE,
     SCOPED_ROOT_SUBPATH,
 };
+use crate::exec_relay::CodexChannelFolders;
 use crate::session::errors::CodexError;
 
 /// The settings file in a linked worktree's own record, which git reads for that worktree alone.
@@ -179,9 +180,8 @@ pub(crate) struct CodexProfileFolders {
     pub(crate) additional_writable_folders: Vec<FilesystemPath>,
     /// The saved agents' own note folders at every permission level.
     pub(crate) memory_folders: Vec<PathBuf>,
-    /// The session's command channel folder, absolute, which the commands' wrapper and askpass
-    /// write their records in at every level.
-    pub(crate) command_channel_folder: PathBuf,
+    /// The selected relay's grant. Unwrapped copies need no channel access.
+    pub(crate) command_channel: Option<Arc<CodexChannelFolders>>,
 }
 
 /// The thread members one level sets on start, resume, fork and a level move.
@@ -362,9 +362,8 @@ pub(crate) fn list_codex_modes(offers: impl Fn(PermissionLevel) -> bool) -> Vec<
 }
 
 /// The daemon's own profile for a level, or `None` at YOLO, which runs under Codex's full access.
-/// Every level lets the commands write the channel folder but not its requests folder; the deny
-/// paths and then the person's own denies are written last, so a deny wins over every other entry
-/// for its path.
+/// Wrapped commands write the channel folder but cannot write requests. Credential and
+/// personal denies are applied last, so a deny wins over every other entry for its path.
 fn compose_codex_daemon_profile(
     level: PermissionLevel,
     folders: &CodexProfileFolders,
@@ -398,18 +397,12 @@ fn compose_codex_daemon_profile(
             .map(|path| (compose_path_key(path), CodexPathAccess::Write)),
     );
     // The daemon alone writes its requests, so no command forges one to another party.
-    let channel = [
-        (
-            compose_path_key(&folders.command_channel_folder),
-            CodexPathAccess::Write,
-        ),
-        (
-            compose_path_key(&folders.command_channel_folder.join(REQUESTS_FOLDER)),
-            CodexPathAccess::Read,
-        ),
-    ];
+    if let Some(channel) = &folders.command_channel {
+        entries.push((compose_path_key(&channel.folder), CodexPathAccess::Write));
+        entries.push((compose_path_key(&channel.requests), CodexPathAccess::Read));
+    }
     let mut filesystem = BTreeMap::new();
-    for (path, access) in entries.into_iter().chain(channel) {
+    for (path, access) in entries {
         filesystem.insert(path, CodexFilesystemPermission::Access(access));
     }
     apply_denies(
@@ -591,7 +584,10 @@ mod tests {
             personal_denies: Vec::new(),
             additional_writable_folders: Vec::new(),
             memory_folders: Vec::new(),
-            command_channel_folder: PathBuf::from(COMMAND_CHANNEL_FOLDER),
+            command_channel: Some(crate::exec_relay::CodexChannelFolders::new(
+                PathBuf::from(COMMAND_CHANNEL_FOLDER),
+                false,
+            )),
         }
     }
 

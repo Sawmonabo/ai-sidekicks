@@ -21,6 +21,7 @@ use sidekicks_provider::driver::test_registry::{new_run_id, new_session_id};
 use sidekicks_provider::port::running_command_publisher::{
     CommandStart, RunningCommandPublisher as _,
 };
+use sidekicks_std::mutex_lock::lock;
 
 use super::{
     CALL, EXECUTOR_PROCESS, command_id, exited, initialized_executor, relay_reporting_to,
@@ -79,8 +80,10 @@ async fn a_terminate_goes_to_the_owner_of_the_commands_tree() {
     );
     let (executor, mut fake) = initialized_executor().await;
     relay.take_executor(Arc::clone(&executor));
+    let _folders = relay.reserve_channel(session_id, None);
+    let slot = Arc::clone(&lock(&relay.channels)[&session_id]);
     let channel = relay
-        .session_channel(session_id, &executor)
+        .session_channel(session_id, &executor, &slot)
         .await
         .expect("the session's channel opens")
         .expect("the running commands are registered");

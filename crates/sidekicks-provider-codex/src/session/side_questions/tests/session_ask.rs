@@ -252,7 +252,10 @@ async fn a_session_ask_copy_refuses_a_pre_approved_write_and_leaves_no_file() {
             personal_denies: Vec::new(),
             additional_writable_folders: Vec::new(),
             memory_folders: Vec::new(),
-            command_channel_folder: command_channel,
+            command_channel: Some(crate::exec_relay::CodexChannelFolders::new(
+                command_channel,
+                false,
+            )),
         },
         command_environment: environment.into(),
         ..test_thread_settings()
@@ -292,9 +295,10 @@ async fn a_session_ask_copy_refuses_a_pre_approved_write_and_leaves_no_file() {
         settings.level = PermissionLevel::Readonly;
         let read_only_profile =
             compose_codex_profile_name(settings.level, &settings.profile_folders);
-        let forked = request_copy_fork(&connection, None, &settings, &session_thread, true, &[])
-            .await
-            .expect("the copy forks");
+        let forked =
+            request_copy_fork(&connection, None, &mut settings, &session_thread, true, &[])
+                .await
+                .expect("the copy forks");
         let copy_thread = read_thread(&forked, THREAD_FORK_METHOD)
             .expect("the fork names its copy")
             .id;

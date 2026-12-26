@@ -57,18 +57,28 @@ impl From<FolderArrivalWatch> for CommandWatch {
 
 impl CommandEndpoint {
     /// Opens the channel in a distribution. Only the server supplies the program paths and the
-    /// channel root. Dropping the watch ends admission and removes its folder.
+    /// channel root. Dropping the watch ends admission and removes its folder. An
+    /// existing executor requires a live guest and its original registration.
+    /// Fails on a lost registration, transport error or channel creation failure.
     pub async fn open_guest(
         spawner: &Spawner,
         place: &sidekicks_contracts::place::WslPlace,
         session: sidekicks_contracts::session::id::SessionId,
-        name: &str,
+        name: uuid::Uuid,
+        executor: Option<uuid::Uuid>,
     ) -> io::Result<(Self, CommandWatch)> {
-        let mut stream = wsl::open(spawner, place, &Request::Commands).await?;
+        let mut stream = if executor.is_some() {
+            wsl::observe(spawner, place, &Request::Commands)
+                .await?
+                .ok_or(io::ErrorKind::NotConnected)?
+        } else {
+            wsl::open(spawner, place, &Request::Commands).await?
+        };
         stream
             .reply(&Call::Open {
                 session,
-                name: name.to_owned(),
+                name,
+                executor,
             })
             .await?;
         let launch = stream.read_reply::<Launch>().await?;
@@ -135,8 +145,18 @@ impl CommandEndpoint {
 
     /// Binds a guest child while the server still holds the pin from its launch.
     pub async fn bind_guest(&self, key: uuid::Uuid) -> io::Result<()> {
+        if self.rebind_guest(key).await? {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::NotConnected.into())
+        }
+    }
+
+    /// Returns false only if the distribution has lost the old channel. A missing
+    /// child pin or a failed transport is an error, never permission to replace a watch.
+    pub async fn rebind_guest(&self, key: uuid::Uuid) -> io::Result<bool> {
         let guest = self.guest().ok_or(io::ErrorKind::InvalidInput)?;
-        guest.request(Operation::Bind(key)).await
+        guest.open(Operation::Bind(key)).await?.read_reply().await
     }
 
     /// The process a local test's launch is bound to.
@@ -227,7 +247,11 @@ impl CommandEndpoint {
     pub async fn close(&self) -> io::Result<()> {
         match &self.0 {
             Owner::Native(channel) => channel.close().await,
-            Owner::Distribution(guest) => guest.request(Operation::Close).await,
+            Owner::Distribution(guest) => {
+                guest
+                    .request(Operation::Close(guest.launch.opened.clone()))
+                    .await
+            }
         }
     }
 }

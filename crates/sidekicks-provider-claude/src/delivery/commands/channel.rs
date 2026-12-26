@@ -217,11 +217,14 @@ impl ClaudeCommandChannels {
         let Some(sets) = self.command_output.port().cloned() else {
             return Ok(None);
         };
-        let name = mint_uuid_v7().to_string();
+        let name = mint_uuid_v7();
         let (channel, watch) = if let Some((spawner, guest)) = distribution {
-            CommandEndpoint::open_guest(spawner, &guest.place, session_id, &name).await?
+            CommandEndpoint::open_guest(spawner, &guest.place, session_id, name, None).await?
         } else {
-            let folder = self.root.join(session_id.to_string()).join(name);
+            let folder = self
+                .root
+                .join(session_id.to_string())
+                .join(name.to_string());
             let caller_processes = Arc::clone(&self.caller_processes);
             let wrapper = self.programs.wrapper_program.clone();
             let askpass = self.programs.askpass_program.clone();

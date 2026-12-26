@@ -25,6 +25,7 @@ use crate::account::api_key::{log_in_with_api_key, read_codex_api_key};
 use crate::app_server_protocol::{
     INITIALIZE_METHOD, THREAD_LOADED_LIST_METHOD, ThreadLoadedListParams,
 };
+use crate::exec_relay::session_environments::SessionEnvironmentKind;
 use crate::exec_relay::{CodexExecRelay, RelayedThread};
 use crate::native_program::CodexNativeCommand;
 use crate::privacy::CodexPrivacyReading;
@@ -305,19 +306,24 @@ pub(crate) fn compose_exec_relay(service: &Arc<CodexService>) -> Arc<CodexExecRe
                     threads.is_side_question(thread_id),
                 )
             };
-            let executing_run_id = if is_side_question {
-                None
+            let (kind, routes) = if is_side_question {
+                (SessionEnvironmentKind::Copy, None)
+            } else if let Some(agent) = service.agent_hooks(thread_id) {
+                (
+                    SessionEnvironmentKind::Agent(agent.routes.independent_agent?),
+                    Some(Arc::clone(&agent.routes)),
+                )
             } else {
-                let routes = match service.agent_hooks(thread_id) {
-                    Some(agent) => Some(Arc::clone(&agent.routes)),
-                    None => (service.dependencies().exec_relay.lead_routes)(session_id, &service),
-                };
-                routes.and_then(|routes| routes.command_run(session_id, thread_id, turn_id))
+                (
+                    SessionEnvironmentKind::Conversation,
+                    (service.dependencies().exec_relay.lead_routes)(session_id, &service),
+                )
             };
             Some(RelayedThread {
                 session_id,
-                executing_run_id,
-                is_side_question,
+                executing_run_id: routes
+                    .and_then(|routes| routes.command_run(session_id, thread_id, turn_id)),
+                kind,
             })
         }),
         Arc::new(move || {

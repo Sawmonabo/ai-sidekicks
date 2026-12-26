@@ -141,8 +141,6 @@ pub(crate) struct CodexSessionEstablishmentDependencies {
     pub(crate) processes: Arc<ProviderProcessRegistry>,
     /// The approval pipeline's reviewer blocks, whose held presses a retired binding lets go.
     pub(crate) reviewer_denials: Arc<PortRegistration<Arc<dyn ReviewerDenialPort>>>,
-    /// The folder each session's command channel folder sits in, named by the session.
-    pub(crate) command_channel_root: PathBuf,
 }
 
 /// A conversation established and not yet open: its record and queue, the claim that holds its

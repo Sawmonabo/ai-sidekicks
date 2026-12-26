@@ -35,7 +35,7 @@ use crate::capabilities::read_codex_service_model_catalog;
 use crate::compaction::bound::{CodexCompactionRequest, CodexCompactionSettings};
 use crate::config_read::permission_profiles::{CodexPermissionRequirements, resolve_active_denies};
 use crate::config_read::{read_codex_config, read_codex_requirements};
-use crate::exec_relay::compose_codex_command_channel_folder;
+use crate::exec_relay::session_environments::require_relay;
 use crate::mcp::session_table::CodexLoadedServers;
 use crate::output_speed::{
     choose_speed, compose_codex_service_tier, needs_speed_catalog, resolve_codex_output_speed_level,
@@ -141,7 +141,7 @@ impl CodexSessionEstablishment {
         session_id: SessionId,
         call: CodexCall<'_>,
     ) -> Result<(), CodexError> {
-        call.prepare_memory(
+        call.prepare_profile(
             settings,
             session_id,
             &self.dependencies.helper_roles_folder,
@@ -250,18 +250,6 @@ impl CodexSessionEstablishment {
                 credential_homes: &credential_homes,
             })
             .map_err(|error| config_error("environment", "the commands' environment", error))?;
-        let command_channel_folder = match guest {
-            Some(guest) => PathRules::NATIVE
-                .posix_form(&compose_codex_command_channel_folder(
-                    &sidekicks_provider::command::channel::command_channel_root(&guest.data),
-                    request.session_id,
-                ))
-                .into(),
-            None => compose_codex_command_channel_folder(
-                &dependencies.command_channel_root,
-                request.session_id,
-            ),
-        };
         let thread_settings = CodexThreadSettings {
             skill_pack: Arc::default(),
             agent: dependencies.agent.clone(),
@@ -289,7 +277,7 @@ impl CodexSessionEstablishment {
                 personal_denies: permissions.denies,
                 additional_writable_folders: permissions.writable_roots,
                 memory_folders: Vec::new(),
-                command_channel_folder,
+                command_channel: None,
             },
             agent_settings: request.agent_settings.cloned(),
             command_environment: command_environment.into(),
@@ -356,8 +344,8 @@ impl CodexCall<'_> {
         Ok(reason)
     }
 
-    /// Stage memory only after the destination service, connection and payer are known.
-    async fn prepare_memory(
+    /// Stage memory and the channel grant on the confirmed service and payer.
+    async fn prepare_profile(
         self,
         settings: &mut CodexThreadSettings,
         session_id: SessionId,
@@ -379,7 +367,11 @@ impl CodexCall<'_> {
         settings
             .apply_agent_memory(session_id, roles, guest, replace_roles)
             .await?;
-        self.check()
+        self.check()?;
+        settings.profile_folders.command_channel = Some(
+            require_relay(self.service)?.reserve_channel(session_id, service.guest.as_deref()),
+        );
+        Ok(())
     }
 }
 
@@ -419,7 +411,7 @@ impl CodexSessionRecord {
             .dependencies()
             .data_folder
             .join(crate::lifecycle::CODEX_HELPER_ROLES_FOLDER_NAME);
-        call.prepare_memory(&mut settings, self.session_id, &roles, false)
+        call.prepare_profile(&mut settings, self.session_id, &roles, false)
             .await?;
         Ok(settings)
     }

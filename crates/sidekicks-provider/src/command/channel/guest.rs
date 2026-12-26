@@ -14,8 +14,8 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_ipc::caller_process::system_reader::ProcessTableReader;
 use sidekicks_platforms::wsl::{self, WslStream};
 use sidekicks_platforms::{
-    FileAppendWatch, FolderArrivalWatch, InputTerminal, PinnedProcess, Spawner, limit_tool_memory,
-    pin_child_process,
+    DirectoryIdentity, FileAppendWatch, FolderArrivalWatch, HeldFolder, InputTerminal,
+    PinnedProcess, Spawner, limit_tool_memory, pin_child_process,
 };
 use sidekicks_std::mutex_lock::lock;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -71,8 +71,15 @@ impl Drop for ChildRegistration {
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Call {
-    Open { session: SessionId, name: String },
-    Control { channel: Uuid, operation: Operation },
+    Open {
+        session: SessionId,
+        name: Uuid,
+        executor: Option<Uuid>,
+    },
+    Control {
+        channel: Uuid,
+        operation: Operation,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -83,12 +90,22 @@ pub(super) enum Operation {
     LimitMemory(PartyId, u64),
     Tail(PartyId),
     Forget(PartyId),
-    Close,
+    Close(OpenedFolder),
+}
+
+// Only the guest selects the data root. On a new server the launch identity
+// distinguishes an interrupted watch from a later channel at the same name.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct OpenedFolder {
+    session: SessionId,
+    name: Uuid,
+    identity: DirectoryIdentity,
 }
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Launch {
     id: Uuid,
+    pub(super) opened: OpenedFolder,
     pub(super) folder: PathBuf,
     pub(super) key: String,
     pub(super) wrapper: PathBuf,
@@ -103,7 +120,14 @@ pub(super) struct GuestChannel {
 
 impl GuestChannel {
     pub(super) async fn open(&self, operation: Operation) -> io::Result<WslStream> {
-        let mut stream = wsl::open(&self.spawner, &self.place, &Request::Commands).await?;
+        let mut stream = match &operation {
+            Operation::Bind(_) | Operation::Close(_) => {
+                wsl::observe(&self.spawner, &self.place, &Request::Commands)
+                    .await?
+                    .ok_or(io::ErrorKind::NotConnected)?
+            }
+            _ => wsl::open(&self.spawner, &self.place, &Request::Commands).await?,
+        };
         stream
             .reply(&Call::Control {
                 channel: self.launch.id,
@@ -142,24 +166,42 @@ impl Drop for Registration {
 
 pub(crate) async fn serve(spawner: &Spawner, mut stream: WslStream) -> io::Result<()> {
     match stream.read_reply::<Call>().await? {
-        Call::Open { session, name } => {
+        Call::Open {
+            session,
+            name,
+            executor,
+        } => {
             // The transport drops its operation on disconnect. Keep the folder's owner alive
             // through cleanup even if the disconnect races a blocking open.
             let spawner = spawner.clone();
             let close = CancellationToken::new();
             let _guard = close.clone().drop_guard();
-            tokio::spawn(async move { open(&spawner, stream, session, &name, close).await }).await?
+            tokio::spawn(
+                async move { open(&spawner, stream, session, name, executor, close).await },
+            )
+            .await?
         }
         Call::Control { channel, operation } => {
             let entry = lock(&CHANNELS).get(&channel).and_then(Weak::upgrade);
             let Some(entry) = entry else {
-                if matches!(operation, Operation::Close) {
-                    return stream.reply(&()).await;
+                match operation {
+                    Operation::Close(opened) => {
+                        let data = wsl::guest_folders(spawner)?.data.clone();
+                        tokio::task::spawn_blocking(move || opened.remove_abandoned(&data))
+                            .await
+                            .map_err(io::Error::other)??;
+                        return stream.reply(&()).await;
+                    }
+                    Operation::Bind(_) => return stream.reply(&false).await,
+                    _ => {}
                 }
                 return Err(io::ErrorKind::NotConnected.into());
             };
             match operation {
-                Operation::Bind(key) => entry.channel.bind(guest_child_process(key)?),
+                Operation::Bind(key) => {
+                    entry.channel.bind(guest_child_process(key)?);
+                    return stream.reply(&true).await;
+                }
                 Operation::Send(party, request) => {
                     entry.channel.send_request(party, &request).await?
                 }
@@ -193,7 +235,7 @@ pub(crate) async fn serve(spawner: &Spawner, mut stream: WslStream) -> io::Resul
                     lock(&entry.tails).remove(&party);
                     entry.channel.forget_party(party).await;
                 }
-                Operation::Close => {
+                Operation::Close(_) => {
                     let mut removed = entry.removed.subscribe();
                     entry.close.cancel();
                     let result = removed
@@ -208,41 +250,51 @@ pub(crate) async fn serve(spawner: &Spawner, mut stream: WslStream) -> io::Resul
     }
 }
 
+fn channel_folder(data: &Path, session: SessionId, name: Uuid) -> PathBuf {
+    command_channel_root(data)
+        .join(session.to_string())
+        .join(name.to_string())
+}
+
+impl OpenedFolder {
+    fn remove_abandoned(&self, data: &Path) -> io::Result<()> {
+        let folder = channel_folder(data, self.session, self.name);
+        let held = match HeldFolder::open_stored(data, &folder) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            result => result?,
+        };
+        if self.identity.is_ambiguous() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        held.require_identity(&folder, self.identity)?;
+        held.remove_tree(&folder, None)
+    }
+}
+
 async fn open(
     spawner: &Spawner,
     mut stream: WslStream,
     session: SessionId,
-    name: &str,
+    name: Uuid,
+    executor: Option<Uuid>,
     close: CancellationToken,
 ) -> io::Result<()> {
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-    {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
     let data = &wsl::guest_folders(spawner)?.data;
     let programs = sidekicks_store::data_folder::program_link_folder(data);
-    let folder = command_channel_root(data)
-        .join(session.to_string())
-        .join(name);
-    let (channel, wrapper, askpass) = tokio::task::spawn_blocking(move || {
+    let folder = channel_folder(data, session, name);
+    let (channel, wrapper, askpass, identity) = tokio::task::spawn_blocking(move || {
         let reader = ProcessTableReader::for_this_program().map_err(io::Error::other)?;
         let wrapper = command_wrapper_program_path(&programs);
         let askpass = command_askpass_program_path(&programs);
         let channel = CommandChannel::open(folder, Arc::new(reader), &wrapper, &askpass)?;
-        Ok::<_, io::Error>((channel, wrapper, askpass))
+        let identity = DirectoryIdentity::read(channel.folder()).and_then(|identity| {
+            channel.held.require_identity(channel.folder(), identity)?;
+            Ok(identity)
+        });
+        Ok::<_, io::Error>((channel, wrapper, askpass, identity))
     })
     .await??;
     let id = mint_uuid_v7();
-    let launch = Launch {
-        id,
-        folder: channel.folder.clone(),
-        key: public_key_hex(&channel.keys.1),
-        wrapper,
-        askpass,
-    };
     let entry = Arc::new(LiveChannel {
         channel,
         tails: Mutex::default(),
@@ -251,7 +303,22 @@ async fn open(
     });
     let _registration = Registration(id);
     let result = async {
+        let launch = Launch {
+            id,
+            opened: OpenedFolder {
+                session,
+                name,
+                identity: identity?,
+            },
+            folder: entry.channel.folder.clone(),
+            key: public_key_hex(&entry.channel.keys.1),
+            wrapper,
+            askpass,
+        };
         let mut watch = entry.channel.watch().await?;
+        if let Some(key) = executor {
+            entry.channel.bind(guest_child_process(key)?);
+        }
         lock(&CHANNELS).insert(id, Arc::downgrade(&entry));
         stream.reply(&launch).await?;
         tokio::select! {

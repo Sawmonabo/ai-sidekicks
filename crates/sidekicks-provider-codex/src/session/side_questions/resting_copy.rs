@@ -335,7 +335,7 @@ pub(crate) async fn fork_resting_copy(
     let reply = request_copy_fork(
         &connection,
         hook.as_ref(),
-        &settings,
+        &mut settings,
         &resume.resume_handle,
         is_project_untrusted,
         &guards,

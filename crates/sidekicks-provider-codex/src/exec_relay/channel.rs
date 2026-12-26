@@ -1,95 +1,374 @@
 //! The wrapper channel of a session on the relay's executor.
 
+use std::io::{self, ErrorKind};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::command::channel::CommandChannel;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_platforms::{HeldFolder, PathRules};
 use sidekicks_provider::command::channel::endpoint::{CommandEndpoint, CommandWatch};
 use sidekicks_provider::command::channel::follower::CommandChannelFollower;
 use sidekicks_provider::command::channel::records::LineCapture;
+use sidekicks_provider::command::channel::{CommandChannel, REQUESTS_FOLDER, command_channel_root};
 use sidekicks_provider::command::running_set::RunningCommandSets;
+use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::mutex_lock::lock;
-use std::sync::Arc;
+use tokio::sync::OnceCell;
+use tokio_util::sync::CancellationToken;
 
 use super::executor::{CodexExecutor, ExecutorProcess};
-use super::{
-    CodexExecRelay, RELAY_CHANNEL_FOLDER, SessionChannel, compose_codex_command_channel_folder,
-};
+use super::{CodexExecRelay, SessionChannel};
+
+/// The paths shared by the conversation's profiles and its selected relay.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CodexChannelFolders {
+    /// The wrapper and askpass publish records here.
+    pub(crate) folder: PathBuf,
+    /// Only the channel owner writes requests here.
+    pub(crate) requests: PathBuf,
+}
+
+impl CodexChannelFolders {
+    /// Spell both paths on the executor's machine, including the last separator.
+    pub(crate) fn new(folder: PathBuf, guest: bool) -> Arc<Self> {
+        let requests = folder.join(REQUESTS_FOLDER);
+        if guest {
+            Arc::new(Self {
+                folder: PathRules::NATIVE.posix_form(&folder).into(),
+                requests: PathRules::NATIVE.posix_form(&requests).into(),
+            })
+        } else {
+            Arc::new(Self { folder, requests })
+        }
+    }
+}
+
+/// The service selects the grant before launch and opens it lazily on the first command.
+pub(super) struct ChannelReservation {
+    folders: Arc<CodexChannelFolders>,
+    previous: Mutex<Option<Arc<SessionChannel>>>,
+    /// Rebind an opened channel when its service replaces the executor.
+    pub(super) opened: OnceCell<Arc<SessionChannel>>,
+}
+
+enum ChannelClose {
+    ReplacingWatch,
+    RetiringGrant,
+}
+
+impl ChannelReservation {
+    // Called under the reservation lock. A start already holding the old slot
+    // can only be refused. New arrivals agree on one successor and one close.
+    fn replace_ended(slot: &mut Arc<Self>) {
+        if let Some(channel) = slot.opened.get()
+            && channel.ended.is_cancelled()
+        {
+            *slot = Arc::new(Self {
+                folders: Arc::clone(&slot.folders),
+                previous: Mutex::new(Some(Arc::clone(channel))),
+                opened: OnceCell::new(),
+            });
+        }
+    }
+
+    async fn close_previous(&self) -> io::Result<()> {
+        let previous = lock(&self.previous).clone();
+        if let Some(channel) = previous {
+            channel.close(ChannelClose::ReplacingWatch).await?;
+            lock(&self.previous).take_if(|held| Arc::ptr_eq(held, &channel));
+        }
+        Ok(())
+    }
+}
+
+impl SessionChannel {
+    // Prune the session parent only at final close. Other services may still
+    // hold channels there. Replacing a watcher keeps the parent for reuse.
+    async fn close(&self, reason: ChannelClose) -> io::Result<()> {
+        match self.follower.close_channel().await {
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+            Err(_) => return Ok(()),
+            Ok(()) => {}
+        }
+        if let ChannelClose::RetiringGrant = reason
+            && let Some(parent) = self.native_parent.clone()
+            && let Some(path) = self.channel.folder().parent().map(PathBuf::from)
+            && let Err(error) = tokio::task::spawn_blocking(move || parent.remove_empty(&path))
+                .await
+                .map_err(io::Error::other)?
+            && !matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
+            )
+        {
+            return Err(error);
+        }
+        Ok(())
+    }
+}
 
 impl CodexExecRelay {
-    /// `session_id`'s channel for its relayed commands, opened and followed at its first command,
-    /// once for the session however many commands start at once; `None` while the running
-    /// commands are not registered or no executor runs.
+    /// Retire a closed session, or every channel at permanent service teardown.
+    /// Remove authority synchronously. Await only the retired channels' own cleanup.
+    pub(crate) fn forget_commands(
+        &self,
+        session: Option<SessionId>,
+    ) -> impl Future<Output = io::Result<()>> + use<> {
+        if let Some(session_id) = session {
+            self.retire_session_environments(session_id);
+        } else {
+            lock(&self.endpoint).take();
+            lock(&self.session_environments).clear();
+        }
+        let removed: Vec<_> = {
+            let mut channels = lock(&self.channels);
+            let mut commands = lock(&self.commands);
+            if let Some(session_id) = session {
+                commands.retain(|(id, _), _| *id != session_id);
+                channels.remove(&session_id).into_iter().collect()
+            } else {
+                commands.clear();
+                channels.drain().map(|(_, channel)| channel).collect()
+            }
+        };
+        async move {
+            let closed = futures::future::join_all(removed.into_iter().map(|slot| async move {
+                slot.close_previous().await?;
+                if let Some(channel) = slot.opened.get() {
+                    channel.close(ChannelClose::RetiringGrant).await?;
+                }
+                Ok::<_, io::Error>(())
+            }))
+            .await;
+            closed.into_iter().collect()
+        }
+    }
+
+    /// Select once before a start can wait. An ended watcher retires even if
+    /// the same executor is still serving this session.
+    pub(super) fn channel_for_start(&self, session: SessionId) -> Option<Arc<ChannelReservation>> {
+        let mut channels = lock(&self.channels);
+        let slot = channels.get_mut(&session)?;
+        ChannelReservation::replace_ended(slot);
+        Some(Arc::clone(slot))
+    }
+
+    /// Bind only channels still registered on this machine. A lost watch retires its
+    /// own endpoint. The next launch must create the reserved path exclusively again.
+    pub(super) async fn rebind_channels(&self, process: &ExecutorProcess) -> io::Result<()> {
+        let opened: Vec<_> = lock(&self.channels)
+            .iter()
+            .filter_map(|(session, slot)| {
+                slot.opened
+                    .get()
+                    .map(|channel| (*session, Arc::clone(slot), Arc::clone(channel)))
+            })
+            .collect();
+        for (session, slot, channel) in opened {
+            if !self.keeps_channel(session, &slot) {
+                continue;
+            }
+            let bound = if channel.ended.is_cancelled() {
+                Ok(false)
+            } else {
+                match process {
+                    ExecutorProcess::Guest(_, key) => channel.channel.rebind_guest(*key).await,
+                    ExecutorProcess::Local(pin) => {
+                        channel.channel.bind(pin.clone());
+                        Ok(true)
+                    }
+                }
+            };
+            let replacement = {
+                let mut channels = lock(&self.channels);
+                let Some(kept) = channels
+                    .get_mut(&session)
+                    .filter(|kept| Arc::ptr_eq(kept, &slot))
+                else {
+                    continue;
+                };
+                if !channel.ended.is_cancelled() && bound? {
+                    continue;
+                }
+                channel.ended.cancel();
+                ChannelReservation::replace_ended(kept);
+                Arc::clone(kept)
+            };
+            if let Err(error) = replacement.close_previous().await {
+                tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    %session,
+                    "could not retire a disconnected command channel"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn keeps_channel(&self, session: SessionId, slot: &Arc<ChannelReservation>) -> bool {
+        lock(&self.channels)
+            .get(&session)
+            .is_some_and(|kept| Arc::ptr_eq(kept, slot))
+    }
+
+    /// Retain this service's channel through a reconnect. Another service or a reopened
+    /// session gets a different name even if the first channel is still shutting down.
+    pub(crate) fn reserve_channel(
+        &self,
+        session_id: SessionId,
+        guest: Option<&GuestHome>,
+    ) -> Arc<CodexChannelFolders> {
+        let mut channels = lock(&self.channels);
+        // A failed opening may never have installed a record. Reclaim its unused grant
+        // once neither a prepared profile nor an opening command holds it.
+        channels.retain(|_, slot| {
+            slot.opened.initialized()
+                || lock(&slot.previous).is_some()
+                || Arc::strong_count(slot) > 1
+                || Arc::strong_count(&slot.folders) > 1
+        });
+        let slot = channels.entry(session_id).or_insert_with(|| {
+            let root = guest.map_or_else(
+                || self.dependencies.command_channel_root.clone(),
+                |home| command_channel_root(&home.data),
+            );
+            let folder = root
+                .join(session_id.to_string())
+                .join(mint_uuid_v7().to_string());
+            Arc::new(ChannelReservation {
+                folders: CodexChannelFolders::new(folder, guest.is_some()),
+                previous: Mutex::new(None),
+                opened: OnceCell::new(),
+            })
+        });
+        Arc::clone(&slot.folders)
+    }
+
+    /// Open only the channel already selected for the session's profile. Return `None`
+    /// before command registration or without an executor, and an error on a stale grant.
     pub(super) async fn session_channel(
         &self,
         session_id: SessionId,
         executor: &CodexExecutor,
-    ) -> std::io::Result<Option<Arc<SessionChannel>>> {
+        slot: &Arc<ChannelReservation>,
+    ) -> io::Result<Option<Arc<SessionChannel>>> {
         let (Some(sets), Some(process)) = (
             self.dependencies.command_output.port().cloned(),
             executor.process().cloned(),
         ) else {
             return Ok(None);
         };
-        let cell = Arc::clone(lock(&self.channels).entry(session_id).or_default());
-        let channel = Arc::clone(
-            cell.get_or_try_init(|| self.open_session_channel(session_id, sets, process))
-                .await?,
-        );
-        // Read once the cell holds the channel: a session forgotten before then keeps none, so
-        // nothing else would close it.
-        let is_kept = lock(&self.channels)
-            .get(&session_id)
-            .is_some_and(|kept| Arc::ptr_eq(kept, &cell));
-        if is_kept {
-            return Ok(Some(channel));
+        if !self.keeps_channel(session_id, slot) {
+            return Err(ErrorKind::NotConnected.into());
         }
-        self.close_session_channel(session_id, &channel).await?;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
+        let is_current = || {
+            executor.is_running()
+                && lock(&self.executor)
+                    .as_deref()
+                    .is_some_and(|current| std::ptr::eq(current, executor))
+        };
+        // Keep service restart out only between checking the pinned executor and
+        // publishing this channel for its next rebind. Open and close can wait on a guest.
+        let mut publication = None;
+        let channel = slot
+            .opened
+            .get_or_try_init(|| async {
+                slot.close_previous().await?;
+                if !is_current() || !self.keeps_channel(session_id, slot) {
+                    return Err(io::Error::from(ErrorKind::NotConnected));
+                }
+                let channel = self
+                    .open_session_channel(session_id, &slot.folders, sets, process)
+                    .await?;
+                let starting = self.starting.lock().await;
+                if !is_current() {
+                    drop(starting);
+                    // Retain the opened identity if the guest disconnected before
+                    // publication. A later start can retire only that proven leaf.
+                    *lock(&slot.previous) = Some(channel);
+                    slot.close_previous().await?;
+                    return Err(io::Error::from(ErrorKind::NotConnected));
+                }
+                publication = Some(starting);
+                Ok(channel)
+            })
+            .await?;
+        drop(publication);
+        // When close won before publication it had no open channel to clean up.
+        if self.keeps_channel(session_id, slot) {
+            if !is_current() || channel.ended.is_cancelled() {
+                return Err(ErrorKind::NotConnected.into());
+            }
+            return Ok(Some(Arc::clone(channel)));
+        }
+        channel.close(ChannelClose::RetiringGrant).await?;
+        Err(io::Error::new(
+            ErrorKind::NotFound,
             "the session closed while its command channel opened",
         ))
     }
 
-    // Opens `session_id`'s channel for the pinned executor and follows its records into
-    // `sets`; a channel that cannot be followed takes its folder with it.
     async fn open_session_channel(
         &self,
         session_id: SessionId,
+        folders: &CodexChannelFolders,
         sets: Arc<RunningCommandSets>,
         process: ExecutorProcess,
-    ) -> std::io::Result<Arc<SessionChannel>> {
-        let (channel, watch) = if let ExecutorProcess::Guest(place, key) = process {
-            let (channel, watch) = CommandEndpoint::open_guest(
-                &self.dependencies.spawner,
-                &place,
-                session_id,
-                RELAY_CHANNEL_FOLDER,
-            )
-            .await?;
-            channel.bind_guest(key).await?;
-            (channel, watch)
-        } else {
-            let folder = compose_codex_command_channel_folder(
-                &self.dependencies.command_channel_root,
-                session_id,
-            );
-            let caller_processes = Arc::clone(&self.dependencies.caller_processes);
-            let wrapper = self.dependencies.wrapper_program.clone();
-            let askpass = self.dependencies.askpass_program.clone();
-            let channel = tokio::task::spawn_blocking(move || {
-                CommandChannel::open(folder, caller_processes, &wrapper, &askpass)
-            })
-            .await
-            .map_err(std::io::Error::other)??;
-            let watch = channel.watch().await?;
-            if let ExecutorProcess::Local(pin) = process {
-                channel.bind(pin);
+    ) -> io::Result<Arc<SessionChannel>> {
+        let (channel, watch, native_parent) = match process {
+            ExecutorProcess::Guest(place, key) => {
+                let name = folders
+                    .folder
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| uuid::Uuid::parse_str(name).ok())
+                    .ok_or(ErrorKind::InvalidInput)?;
+                let (channel, watch) = CommandEndpoint::open_guest(
+                    &self.dependencies.spawner,
+                    &place,
+                    session_id,
+                    name,
+                    Some(key),
+                )
+                .await?;
+                if channel.folder().as_os_str() != folders.folder.as_os_str()
+                    || channel.requests_folder().as_os_str() != folders.requests.as_os_str()
+                {
+                    channel.close().await?;
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "the distribution opened a different command channel",
+                    ));
+                }
+                (channel, watch, None)
             }
-            (
-                CommandEndpoint::from(Arc::new(channel)),
-                CommandWatch::from(watch),
-            )
+            ExecutorProcess::Local(pin) => {
+                let folder = folders.folder.clone();
+                let caller_processes = Arc::clone(&self.dependencies.caller_processes);
+                let wrapper = self.dependencies.wrapper_program.clone();
+                let askpass = self.dependencies.askpass_program.clone();
+                let (channel, parent) = tokio::task::spawn_blocking(move || {
+                    CommandChannel::open_with_parent(folder, caller_processes, &wrapper, &askpass)
+                })
+                .await
+                .map_err(io::Error::other)??;
+                let watch = match channel.watch().await {
+                    Ok(watch) => watch,
+                    Err(error) => {
+                        channel.close().await?;
+                        return Err(error);
+                    }
+                };
+                channel.bind(pin);
+                (
+                    CommandEndpoint::from(Arc::new(channel)),
+                    CommandWatch::from(watch),
+                    Some(Arc::new(parent)),
+                )
+            }
         };
-        match self.follow_session_channel(session_id, &channel, sets, watch) {
+        match self.follow_session_channel(session_id, &channel, sets, watch, native_parent) {
             Ok(followed) => Ok(followed),
             Err(error) => {
                 if let Err(close_error) = channel.close().await {
@@ -111,6 +390,7 @@ impl CodexExecRelay {
         channel: &CommandEndpoint,
         sets: Arc<RunningCommandSets>,
         watch: CommandWatch,
+        native_parent: Option<Arc<HeldFolder>>,
     ) -> std::io::Result<Arc<SessionChannel>> {
         let environment = channel
             .environment()
@@ -140,7 +420,10 @@ impl CodexExecRelay {
                 noted_calls: None,
             },
         );
+        let ended = CancellationToken::new();
+        let completion = ended.clone().drop_guard();
         let follower = tokio::spawn(async move {
+            let _completion = completion;
             // The watch failing ends the following; the rows keep what Codex reports of them.
             if let Err(error) = followed.await {
                 tracing::error!(
@@ -153,6 +436,8 @@ impl CodexExecRelay {
         Ok(Arc::new(SessionChannel {
             channel: channel.clone(),
             environment,
+            ended,
+            native_parent,
             follower: CommandChannelFollower::new(channel.clone(), Some(follower)),
         }))
     }

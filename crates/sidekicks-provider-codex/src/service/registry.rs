@@ -144,6 +144,16 @@ struct RegisteredServices {
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) struct OneHome(pub(crate) CodexServiceHome);
 
+impl RegisteredServices {
+    // A replacement can hold a relay or log before publication or while draining.
+    fn lasting(&self) -> impl Iterator<Item = &Arc<CodexService>> {
+        self.by_home
+            .values()
+            .chain(self.replacing.values())
+            .chain(&self.replaced)
+    }
+}
+
 impl CodexServiceRegistry {
     /// Gets the project-only server with no trip through a personal config file.
     pub(crate) async fn private_mcp_entry(
@@ -186,6 +196,11 @@ impl CodexServiceRegistry {
     /// Every service the registry holds, the replaced ones left out.
     pub(crate) fn services(&self) -> Vec<Arc<CodexService>> {
         self.lock().by_home.values().cloned().collect()
+    }
+
+    /// All lasting services, including the previous and next owners during a move.
+    pub(crate) fn lasting_services(&self) -> Vec<Arc<CodexService>> {
+        self.lock().lasting().cloned().collect()
     }
 
     /// Wait until an earlier login cannot still publish the key we are
@@ -645,10 +660,7 @@ impl CodexServiceRegistry {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             services
-                .by_home
-                .values()
-                .chain(services.replacing.values())
-                .chain(&services.replaced)
+                .lasting()
                 .filter_map(|service| service.active_log_file())
                 .collect()
         };

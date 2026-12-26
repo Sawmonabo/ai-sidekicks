@@ -142,6 +142,26 @@ impl CodexExecutor {
         })
     }
 
+    /// Reserve space without keeping the executor alive. The caller rechecks ownership
+    /// before committing a pending file request or process start to the input queue.
+    pub(in crate::exec_relay) fn reserve_line(
+        &self,
+        closed: CancellationToken,
+        stopped: CancellationToken,
+    ) -> impl Future<Output = Option<mpsc::OwnedPermit<String>>> + Send + use<> {
+        let lines = self.lines.clone();
+        let mut ended = self.ended();
+        async move {
+            tokio::select! {
+                biased;
+                _ = ended.wait_for(|ended| *ended) => None,
+                () = closed.cancelled() => None,
+                () = stopped.cancelled() => None,
+                permit = lines.reserve_owned() => permit.ok(),
+            }
+        }
+    }
+
     /// Enqueues a held request only while its connection still owns it. A full input queue
     /// must not keep either the executor or a dropped connection's file holds alive.
     pub(in crate::exec_relay) fn send_file_line(
@@ -152,16 +172,9 @@ impl CodexExecutor {
         stopped: CancellationToken,
     ) -> impl Future<Output = ()> + Send + use<> {
         let executor = self.me.clone();
-        let lines = self.lines.clone();
-        let mut ended = self.ended();
+        let reserved = self.reserve_line(closed.clone(), stopped.clone());
         async move {
-            let permit = tokio::select! {
-                biased;
-                _ = ended.wait_for(|ended| *ended) => return,
-                () = closed.cancelled() => None,
-                () = stopped.cancelled() => None,
-                permit = lines.reserve() => permit.ok(),
-            };
+            let permit = reserved.await;
             let Some(executor) = executor.upgrade() else {
                 return;
             };
@@ -223,15 +236,15 @@ impl CodexExecutor {
         }
     }
 
-    /// The session environment whose token admitted the connection `connection`; `None` for the
-    /// service's own environment, or once the connection went.
-    pub(in crate::exec_relay) fn session_environment_of(
+    /// The exact environment and lifetime of this connection when the start arrived.
+    /// An admitted service connection carries no session.
+    pub(in crate::exec_relay) fn process_connection(
         &self,
         connection: RelayConnectionId,
-    ) -> Option<SessionEnvironment> {
-        lock(&self.clients)
-            .get(&connection)
-            .and_then(|queue| queue.session_environment)
+    ) -> Option<(Option<SessionEnvironment>, CancellationToken)> {
+        let clients = lock(&self.clients);
+        let queue = clients.get(&connection)?;
+        Some((queue.session_environment, queue.closed.clone()))
     }
 
     // Lets the connection `connection` go, its writer having taken nothing for the stall bound.

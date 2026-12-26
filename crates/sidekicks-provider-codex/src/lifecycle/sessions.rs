@@ -364,23 +364,29 @@ impl CodexDriver {
             .forget_session(&session_id, parts.independent_agent)
             .await;
         claim.close();
-        drop(claim);
         parts.adoptions.forget_session(session_id);
         parts.stopped_helpers.forget_session(session_id);
         parts.call_checks.forget_session(session_id);
-        if parts.independent_agent.is_none() {
-            self.forget_relayed_commands(session_id).await;
+        // Clean up all state keyed solely by session while the close still owns it.
+        parts.views.forget_thread_paths(session_id);
+        let cleanup = if parts.independent_agent.is_none() {
+            let cleanup = self.forget_relayed_commands(session_id);
             if let Err(error) = crate::session::helper_roles::remove_codex_helper_roles(
                 &self.helper_roles_folder,
                 session_id,
             )
             .await
             {
-                tracing::warn!(%error,%session_id,"could not remove private helper files");
+                tracing::warn!(error = &error as &(dyn std::error::Error + 'static), %session_id, "could not remove private helper files");
             }
+            Some(cleanup)
+        } else {
+            None
+        };
+        drop(claim);
+        if let Some(cleanup) = cleanup {
+            cleanup.await;
         }
-        // After the record's let-go, so no later showing of it keeps them again.
-        parts.views.forget_thread_paths(session_id);
     }
 
     /// Shuts the driver down as the daemon stops, every step ended by `deadline` and the first one

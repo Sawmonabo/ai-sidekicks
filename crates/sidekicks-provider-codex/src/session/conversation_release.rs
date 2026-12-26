@@ -109,10 +109,11 @@ impl CodexConversationRelease {
     ) {
         let key = (service.id(), thread_id);
         // Reconnects only observe existing commands. No agent resumes work on this
-        // subscription, so it must never carry forward a writable memory grant.
+        // subscription, so it needs neither memory nor command channel writes.
         let auto_memory = settings.effective_auto_memory();
         let mut folders = settings.profile_folders;
         folders.memory_folders.clear();
+        folders.command_channel = None;
         let subscription = self.subscriptions.acquire(key.clone()).await;
         let Some(generation) = service.hold_thread(sender, &key.1, || {
             let mut state = self.lock();

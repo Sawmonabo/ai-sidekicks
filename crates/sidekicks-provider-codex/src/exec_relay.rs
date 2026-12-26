@@ -24,8 +24,7 @@
 //! answers its connections itself, as `executor_end` says, and asks its service to start again.
 
 use std::collections::HashMap;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -36,7 +35,7 @@ use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::caller_process::contract::CallerProcessReader;
-use sidekicks_platforms::Spawner;
+use sidekicks_platforms::{HeldFolder, Spawner};
 use sidekicks_provider::bearer_token::BearerToken;
 use sidekicks_provider::command::channel::endpoint::CommandEndpoint;
 use sidekicks_provider::command::channel::follower::CommandChannelFollower;
@@ -53,6 +52,7 @@ use tokio::sync::{OnceCell, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use self::channel::ChannelReservation;
 use self::endpoint::RelayEndpoint;
 use self::executor::{
     CodexExecutor, ConnectionHold, DETACHED_CONNECTION_HOLD, DetachedClient, ProcessEnd,
@@ -82,14 +82,12 @@ mod start_rewrite;
 mod terminate_hold;
 mod write_hold;
 
+pub(crate) use self::channel::CodexChannelFolders;
 pub(crate) use self::write_hold::RelayedFileChange;
 
 /// The id of the service's own environment on the relay, which each session's environment's id
 /// begins with.
 pub(crate) const CODEX_RELAY_ENVIRONMENT_ID: &str = "sidekicks-relay";
-
-/// The folder under a session's channel folder that its relayed commands' channel opens in.
-const RELAY_CHANNEL_FOLDER: &str = "codex-relay";
 
 /// The lead's routes only while the session belongs to this service.
 pub(crate) type LeadRoutes =
@@ -135,8 +133,8 @@ pub(crate) struct RelayedThread {
     pub(crate) session_id: SessionId,
     /// The unique admitted run on the requested conversation and turn.
     pub(crate) executing_run_id: Option<RunId>,
-    /// Whether it is a side question's read-only copy, whose commands ask the person nothing.
-    pub(crate) is_side_question: bool,
+    /// The conversation, independent agent or read-only copy that owns the thread.
+    pub(crate) kind: SessionEnvironmentKind,
 }
 
 /// A command the relay started under its call's id: its session and the executor's process. Its
@@ -199,6 +197,8 @@ struct SessionChannel {
     channel: CommandEndpoint,
     environment: Vec<(String, String)>,
     follower: CommandChannelFollower,
+    native_parent: Option<Arc<HeldFolder>>,
+    ended: CancellationToken,
 }
 
 /// One service's relay.
@@ -213,7 +213,7 @@ pub(crate) struct CodexExecRelay {
     endpoint: Mutex<Option<RelayEndpoint>>,
     service_start: AtomicU64,
     commands: Mutex<HashMap<(SessionId, String), CommandRecord>>,
-    channels: Mutex<HashMap<SessionId, Arc<OnceCell<Arc<SessionChannel>>>>>,
+    channels: Mutex<HashMap<SessionId, Arc<ChannelReservation>>>,
     // The sessions' environments, each set once it was added since the service's start.
     session_environments: Mutex<HashMap<SessionEnvironment, Arc<OnceCell<()>>>>,
     // The starts held until their before-capture, by the relay's id for their process.
@@ -231,17 +231,6 @@ pub(crate) fn compose_codex_executor_arguments(kind: &CodexHomeKind) -> Vec<Stri
     let mut arguments = home_exec_switches(kind);
     arguments.extend(["exec-server", "--listen", "stdio"].map(str::to_owned));
     arguments
-}
-
-/// The channel folder of `session_id`'s relayed commands under `command_channel_root`, which the
-/// session's command sandbox lets commands write.
-pub(crate) fn compose_codex_command_channel_folder(
-    command_channel_root: &Path,
-    session_id: SessionId,
-) -> PathBuf {
-    command_channel_root
-        .join(session_id.to_string())
-        .join(RELAY_CHANNEL_FOLDER)
 }
 
 impl CodexExecRelay {
@@ -287,8 +276,12 @@ impl CodexExecRelay {
         let distribution = command.distribution.clone();
         let guest = distribution.as_deref();
         let _starting = self.starting.lock().await;
-        self.service_start.fetch_add(1, Ordering::AcqRel);
         let ended: Vec<_> = {
+            let _channels = lock(&self.channels);
+            if let Some(endpoint) = lock(&self.endpoint).as_ref() {
+                endpoint.retire_every_token();
+            }
+            self.service_start.fetch_add(1, Ordering::AcqRel);
             let mut commands = lock(&self.commands);
             let calls: Vec<_> = commands
                 .iter()
@@ -313,20 +306,14 @@ impl CodexExecRelay {
                 }
                 None => CodexExecutor::start(&self.dependencies.spawner, command).await?,
             };
-            if let Some(executor::ExecutorProcess::Guest(_, key)) = executor.process() {
-                let channels: Vec<_> = lock(&self.channels)
-                    .values()
-                    .filter_map(|cell| cell.get().cloned())
-                    .collect();
-                for channel in channels {
-                    channel.channel.bind_guest(*key).await.map_err(|error| {
-                        CodexError::Transport {
-                            detail: "The Codex command channel could not attach to its executor."
-                                .to_owned(),
-                            cause: Some(Box::new(error)),
-                        }
+            if let Some(process) = executor.process() {
+                self.rebind_channels(process)
+                    .await
+                    .map_err(|error| CodexError::Transport {
+                        detail: "The Codex command channel could not attach to its executor."
+                            .to_owned(),
+                        cause: Some(Box::new(error)),
                     })?;
-                }
             }
             self.take_executor(executor);
         }
@@ -347,8 +334,6 @@ impl CodexExecRelay {
                     })?;
             }
             *lock(&self.endpoint) = Some(endpoint);
-        } else if let Some(endpoint) = lock(&self.endpoint).as_ref() {
-            endpoint.retire_every_token();
         }
         lock(&self.session_environments).clear();
         self.environment(None)
@@ -435,20 +420,6 @@ impl CodexExecRelay {
         }
     }
 
-    /// Retires `session_id`'s tokens, so a connection presenting one is refused at its handshake,
-    /// and closes the connections they admitted, closes its channel, removing the session's folder
-    /// once nothing else is in it, and forgets its commands, once the session has closed.
-    /// Fails with the system's error when a folder cannot be removed.
-    pub(crate) async fn forget_session(&self, session_id: SessionId) -> std::io::Result<()> {
-        self.retire_session_environments(session_id);
-        lock(&self.commands).retain(|_call, record| record.command.session_id != session_id);
-        let channel = lock(&self.channels).remove(&session_id);
-        let Some(channel) = channel.and_then(|cell| cell.get().cloned()) else {
-            return Ok(());
-        };
-        self.close_session_channel(session_id, &channel).await
-    }
-
     /// Attaches `client`, the queue of a connection `environment`'s token admitted, the session
     /// environment `session_environment` or the service's own for `None`, onto the running
     /// executor, answering the executor and the connection's id; `None` while no executor runs.
@@ -472,7 +443,6 @@ impl CodexExecRelay {
     /// Each start it sent that is still held for its before-capture is refused and never runs.
     async fn let_go(&self, executor: &Arc<CodexExecutor>, connection: RelayConnectionId) {
         let detached = executor.detach_client(connection);
-        self.stop_held_starts_of(connection);
         match detached {
             DetachedClient::Held(hold) => self.end_hold_at_its_window(executor, hold),
             DetachedClient::Released(processes) => {
@@ -587,22 +557,11 @@ impl CodexExecRelay {
             ClientMethod::ProcessStart => {
                 #[cfg(test)]
                 self.process_starts.fetch_add(1, Ordering::Relaxed);
-                // A start under a live process's id, which the executor refuses, is not held, so
-                // a stop of that process never takes it for this start.
-                let is_held = is_minted
-                    && executor
-                        .session_environment_of(connection)
-                        .is_some_and(|environment| {
-                            environment.kind != SessionEnvironmentKind::Copy
-                        });
-                let held = is_held
-                    .then(|| relay.hold_session_start(connection, &line))
-                    .flatten();
                 tokio::spawn(relay.forward_process_start(
                     Arc::clone(executor),
                     line,
                     is_minted,
-                    held,
+                    connection,
                 ));
             }
             ClientMethod::ProcessTerminate => {
@@ -618,38 +577,6 @@ impl CodexExecRelay {
             | ClientMethod::HttpRequest
             | ClientMethod::WatchMissing
             | ClientMethod::Passed => forward(executor, line).await,
-        }
-    }
-
-    // Closes `session_id`'s `channel`, which a session's close and an open that found its session
-    // gone can both reach, and removes the session's folder once nothing else is in it; a folder
-    // the other already removed is no failure.
-    async fn close_session_channel(
-        &self,
-        session_id: SessionId,
-        channel: &SessionChannel,
-    ) -> std::io::Result<()> {
-        match channel.follower.close_channel().await {
-            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
-            Err(_) | Ok(()) => {}
-        }
-        let session_folder = compose_codex_command_channel_folder(
-            &self.dependencies.command_channel_root,
-            session_id,
-        );
-        match session_folder.parent().map(tokio::fs::remove_dir) {
-            Some(removed) => match removed.await {
-                Err(error)
-                    if !matches!(
-                        error.kind(),
-                        ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
-                    ) =>
-                {
-                    Err(error)
-                }
-                _ => Ok(()),
-            },
-            None => Ok(()),
         }
     }
 
@@ -721,15 +648,9 @@ impl CodexExecRelay {
         );
     }
 
-    // Makes `executor` the relay's: every open channel admits the parties under it, and its end
-    // starts the service again and settles its connections. The former executor's commands end as
-    // its connection did.
+    // Installs the bound executor. Its end starts the service again and settles
+    // its connections. The former executor's commands end as its connection did.
     fn take_executor(&self, executor: Arc<CodexExecutor>) {
-        if let Some(executor::ExecutorProcess::Local(process)) = executor.process() {
-            for channel in lock(&self.channels).values().filter_map(|cell| cell.get()) {
-                channel.channel.bind(process.clone());
-            }
-        }
         let mut ended = executor.ended();
         // Weak, so a relay let go of with its executor running still drops it, which ends it.
         let watched = Arc::downgrade(&executor);

@@ -9,11 +9,14 @@ use sidekicks_contracts::command::CommandId;
 use sidekicks_provider::command::running_set::unbound_running_command_sets;
 use sidekicks_provider::driver::test_registry::new_session_id;
 use sidekicks_workspace::git::process::environment::NO_PROMPT_ENVIRONMENT;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use super::{
-    CALL, COPY_THREAD, EXECUTOR_PROCESS, THREAD, command_id, initialized_executor,
-    relay_reporting_to, session_threads,
+    CALL, COPY_THREAD, EXECUTOR_PROCESS, THREAD, command_id, conversation, relay_reporting_to,
+    session_threads,
 };
+use crate::exec_relay::session_environments::{SessionEnvironment, SessionEnvironmentKind};
 
 // A session's start runs under the wrapper even where it asks the executor for its own snapshot,
 // which it then no longer asks for; a side question's copy's start runs unwrapped with the whole
@@ -29,8 +32,21 @@ async fn wraps_a_sessions_start_and_gives_a_copy_s_start_no_way_to_ask() {
         Some(unbound_running_command_sets()),
         session_threads(session_id),
     );
-    let (executor, mut fake) = initialized_executor().await;
-    relay.take_executor(Arc::clone(&executor));
+    let (executor, connection, _answers, mut fake) = conversation(&relay, session_id).await;
+    let copy = SessionEnvironment {
+        session_id,
+        kind: SessionEnvironmentKind::Copy,
+    };
+    let (client, _copies) = mpsc::channel(16);
+    let (_, copy_connection) = relay
+        .attach_client(
+            client,
+            CancellationToken::new(),
+            copy.environment_id().into(),
+            Some(copy),
+        )
+        .expect("the copy attaches to its own environment");
+    let _folders = relay.reserve_channel(session_id, None);
     let start = |id: u64, thread: &str, call: &str, process: &str, is_tty: bool| {
         json!({ "id": id, "method": "process/start", "params": {
             "processId": process,
@@ -53,14 +69,14 @@ async fn wraps_a_sessions_start_and_gives_a_copy_s_start_no_way_to_ask() {
         Arc::clone(&executor),
         start(1, THREAD, CALL, EXECUTOR_PROCESS, true),
         true,
-        None,
+        connection,
     ));
     let wrapped = fake.next_sent().await;
     let copy_start = tokio::spawn(Arc::clone(&relay).forward_process_start(
         Arc::clone(&executor),
         start(2, COPY_THREAD, "call-copy", "8-copy", true),
         true,
-        None,
+        copy_connection,
     ));
     let unwrapped = fake.next_sent().await;
     fake.write(&json!({
@@ -93,11 +109,11 @@ async fn wraps_a_sessions_start_and_gives_a_copy_s_start_no_way_to_ask() {
     assert!(relay.relayed_command(session_id, &command_id()).is_some());
     session_start.abort();
 
-    let pipe_start = tokio::spawn(relay.forward_process_start(
+    let pipe_start = tokio::spawn(Arc::clone(&relay).forward_process_start(
         executor,
         start(3, THREAD, "call-pipe", "9-pipe", false),
         true,
-        None,
+        connection,
     ));
     let piped = fake.next_sent().await;
     assert_eq!(piped["params"]["argv"][0], wrapped["params"]["argv"][0]);

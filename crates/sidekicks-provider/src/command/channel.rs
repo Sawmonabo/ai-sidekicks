@@ -1,5 +1,5 @@
 //! The sealed channel between the daemon and the parties a conversation's commands start, the
-//! command wrapper and the askpass: one folder per conversation, the parties' records renamed into
+//! command wrapper and the askpass: one folder per channel, the parties' records renamed into
 //! it and the daemon's requests into its `requests` folder, each record sealed on its own with HPKE
 //! in its authenticated mode and carrying a sequence number that only rises. A party is admitted
 //! once, at its first record, by the public key its own arguments hold and its place under the
@@ -20,9 +20,9 @@ use serde::{Deserialize, Serialize};
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_ipc::caller_process::contract::CallerProcessReader;
 use sidekicks_platforms::{
-    EntryIdentity, FolderArrivalWatch, PinnedProcess, ProcessClaim, TerminalDevice,
-    TerminalMasterReading, command_party_monitor, create_private_folder, open_file_identity,
-    read_verified_helper_arguments,
+    EntryIdentity, FolderArrivalWatch, HeldFolder, PinnedProcess, ProcessClaim, TerminalDevice,
+    TerminalMasterReading, command_party_monitor, create_missing_private_folders,
+    open_file_identity, read_verified_helper_arguments,
 };
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::mutex_lock::lock;
@@ -219,6 +219,7 @@ pub(crate) struct ReceivedRecord {
 /// every party must sit under once one is bound, and the parties admitted so far.
 pub struct CommandChannel {
     folder: PathBuf,
+    held: Arc<HeldFolder>,
     keys: (ChannelPrivateKey, ChannelPublicKey),
     monitor: Option<OsString>,
     wrapper_program: PartyProgram,
@@ -286,23 +287,59 @@ pub(crate) fn mint_party_id() -> PartyId {
 }
 
 impl CommandChannel {
-    /// Opens the channel in `folder`, made private with its `requests` folder, for the parties
+    /// Creates a new private channel in `folder` with its `requests` folder for the parties
     /// read through `reader`; a new key pair each time. It admits no party until [`Self::bind`]
     /// names the provider's process, so it opens before the provider starts and its
     /// [`Self::environment`] goes into the provider's. Blocks; fails with the system's error when
-    /// a folder cannot be made.
+    /// the channel already exists or a folder cannot be made.
     pub fn open(
         folder: PathBuf,
         reader: Arc<dyn CallerProcessReader>,
         wrapper_program: &Path,
         askpass_program: &Path,
     ) -> io::Result<Self> {
+        Self::open_with_parent(folder, reader, wrapper_program, askpass_program)
+            .map(|(channel, _parent)| channel)
+    }
+
+    /// Create the channel as in [`Self::open`], retaining the directory in which
+    /// it was created for a session that removes its empty parent at close.
+    /// Fails if either directory cannot be created or its identity changes.
+    pub fn open_with_parent(
+        folder: PathBuf,
+        reader: Arc<dyn CallerProcessReader>,
+        wrapper_program: &Path,
+        askpass_program: &Path,
+    ) -> io::Result<(Self, HeldFolder)> {
         let wrapper_program = PartyProgram::open(wrapper_program)?;
         let askpass_program = PartyProgram::open(askpass_program)?;
         let monitor = command_party_monitor()?;
-        create_private_folder(&folder.join(REQUESTS_FOLDER))?;
-        Ok(Self {
+        // Never publish a second set of keys in a folder another watch may still own.
+        let parent = folder.parent().ok_or(ErrorKind::InvalidInput)?;
+        let name = folder.file_name().ok_or(ErrorKind::InvalidInput)?;
+        let create = || -> io::Result<_> {
+            create_missing_private_folders(parent)?;
+            let owner = HeldFolder::open_stored(parent, parent)?;
+            let held = owner.create_held_private_child(parent, name)?;
+            Ok((held, owner))
+        };
+        let (held, owner) = match create() {
+            // The preceding watch may have just removed its empty session parent.
+            Err(error) if error.kind() == ErrorKind::NotFound => create()?,
+            result => result?,
+        };
+        if let Err(error) = held.create_private_child(&folder, OsStr::new(REQUESTS_FOLDER)) {
+            if let Err(cleanup) = held.remove_empty(&folder) {
+                tracing::warn!(
+                    error = &cleanup as &(dyn std::error::Error + 'static),
+                    "could not remove an unopened command channel"
+                );
+            }
+            return Err(error);
+        }
+        let channel = Self {
             folder,
+            held: Arc::new(held),
             keys: ChannelKem::gen_keypair(),
             monitor,
             wrapper_program,
@@ -310,7 +347,8 @@ impl CommandChannel {
             provider: Mutex::new(None),
             reader,
             parties: Mutex::default(),
-        })
+        };
+        Ok((channel, owner))
     }
 
     /// Binds the channel to the provider's process once its spawn returned, so the parties under
@@ -497,7 +535,11 @@ impl CommandChannel {
     /// Removes the channel folder after the conversation ended and the folder watch has stopped.
     /// Fails with the system's error when the folder cannot be removed.
     pub async fn close(&self) -> io::Result<()> {
-        tokio::fs::remove_dir_all(&self.folder).await
+        let held = Arc::clone(&self.held);
+        let folder = self.folder.clone();
+        tokio::task::spawn_blocking(move || held.remove_tree(&folder, None))
+            .await
+            .map_err(io::Error::other)?
     }
 
     // Authenticate before doing any process lookup. Only a party's first record carries a
