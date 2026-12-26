@@ -33,7 +33,7 @@ export function useReviewMenu(
     entry.sessionId === store?.sessionId
       ? entry.sessionId
       : undefined;
-  const { state, read } = useWorkingChanges(bridge, store, sessionId, false);
+  const { state, refresh, retry } = useWorkingChanges(bridge, store, sessionId, false);
   const { isCommandTarget } = useSessionViews();
   const scope = useReadScope(store ?? frame, isCommandTarget ? sessionId : undefined);
   const host = useChangeRequests(
@@ -44,14 +44,14 @@ export function useReviewMenu(
   );
   const newest = host.requests?.find((request) => request.state === "open");
   const summary = state.kind === "loaded" ? state.value : undefined;
-  const canRetry = state.kind === "failed" && sessionId !== undefined;
+  const failure = state.kind === "failed" ? "Couldn't load review" : undefined;
   const reason =
     entry?.shape === "chat"
       ? "Chats keep files, not changes. Convert to a project to review changes."
-      : canRetry
+      : retry
         ? undefined
         : summary === undefined
-          ? "Loading…"
+          ? (failure ?? "Loading…")
           : summary.files === 0
             ? "Nothing changed in this worktree yet."
             : undefined;
@@ -85,17 +85,18 @@ export function useReviewMenu(
             );
           },
           restoreFocus: () => button.current?.focus({ preventScroll: true }),
-          refresh: () => read?.refresh("user-request"),
+          refresh,
         },
       );
       if (owner.isCurrent && current.current === store)
         frame.reportAct("open Review", refusal, sessionId);
     },
-    [store, sessionId, bridge, current, frame, layout, read, scope],
+    [store, sessionId, bridge, current, frame, layout, refresh, scope],
   );
   const toggle = useCallback(() => {
-    if (canRetry) {
-      read?.refresh("user-request");
+    if (reason !== undefined) return;
+    if (retry) {
+      retry();
       return;
     }
     const pane = layout
@@ -107,20 +108,20 @@ export function useReviewMenu(
       );
     if (pane) layout.close(pane.paneId);
     else void open();
-  }, [canRetry, read, layout, open]);
+  }, [reason, retry, layout, open]);
   const words = requestWords(host.hostKind);
   return useMemo(
     () => ({
       button,
       summary,
       reason,
-      canRetry,
+      failure: failure ? { label: failure, retry } : undefined,
       run: toggle,
       request: newest && {
         label: `${words.short} ${words.prefix}${newest.number}`,
         open: () => void open(newest.number),
       },
     }),
-    [summary, reason, canRetry, toggle, newest, words.short, words.prefix, open],
+    [summary, reason, failure, retry, toggle, newest, words.short, words.prefix, open],
   );
 }

@@ -26,7 +26,7 @@ export function ChangesSection({
   const clock = useClock();
   const bridge = usePlatformBridge();
   const sessionId = heldIdAsWireId<SessionId>(session.sessionId);
-  const { state, read } = useWorkingChanges(bridge, session, sessionId, true);
+  const { state, refresh, retry } = useWorkingChanges(bridge, session, sessionId, true);
   const summary = state.kind === "loaded" ? state.value : undefined;
   const scope = useReadScope(session, summary?.checkout?.version);
   const { value: failure, publish } = useSubjectScopedState<
@@ -43,7 +43,7 @@ export function ChangesSection({
       : unavailableFile();
     if (refusal && !signal.aborted) {
       publish({ path, refusal });
-      read?.refresh("user-request");
+      refresh();
     }
   }
   return (
@@ -58,7 +58,8 @@ export function ChangesSection({
         <InlineRefusal
           code={state.refusal.code}
           detail={refusedActWords("load changes", state.refusal)}
-          onTryAgain={() => read?.refresh("user-request")}
+          isQuiet
+          onTryAgain={retry}
         />
       ) : state.value.files === 0 ? (
         <span>Nothing changed here yet.</span>

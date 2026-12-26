@@ -187,18 +187,23 @@ function* attemptFiles(
 ): Generator<{ file: DiffFile; section: string }> {
   for (const section of markedSections(text)) {
     const parsed = parseFilePatch(section, comparedStates);
-    if (parsed?.length === 1 && parsed[0]) {
+    // diff 9 can assign a plain sibling's headers to a preceding binary file.
+    const hasHeadersAfterBinary = parsed?.[0]?.binary && /\n---\s/u.test(section);
+    if (parsed?.length === 1 && parsed[0] && !hasHeadersAfterBinary) {
       yield { file: parsed[0], section };
       continue;
     }
-    const parts = /(?:^|\n)diff --git /u.test(section) ? [section] : plainSections(section);
+    // Even a Git section can be followed by a plain file without another diff marker.
+    // Slice the original text for copying and reuse the parser's files when they line up.
+    const parts = plainSections(section);
     if (parts.length === 1) {
       yield { file: failedSection(section), section };
       continue;
     }
-    for (const part of parts) {
-      const file = parseFilePatch(part, comparedStates)?.[0] ?? failedSection(part);
-      yield { file, section: part };
+    for (const [index, part] of parts.entries()) {
+      const file =
+        parsed?.length === parts.length ? parsed[index] : parseFilePatch(part, comparedStates)?.[0];
+      yield { file: file ?? failedSection(part), section: part };
     }
   }
 }
@@ -239,7 +244,12 @@ function plainSections(text: string): string[] {
     // instead names a new file after a truncated hunk.
     const startsFile =
       next && (oldLeft !== 1 || newLeft !== 1 || next.oldStart < oldEnd || next.newStart < newEnd);
-    if (header) {
+    if (line.startsWith("Binary files ") || /^GIT binary patch\r?$/u.test(line)) {
+      // A binary change is complete without file headers or a hunk.
+      named = true;
+    } else if (header) {
+      // A Git marker can supply the path without a separate pair of file headers.
+      named = true;
       oldLeft = header.oldLines;
       newLeft = header.newLines;
       oldEnd = header.oldStart + oldLeft;

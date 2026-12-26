@@ -8,6 +8,7 @@ import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { TITLE_BY_PANE_KIND } from "#renderer/components/PaneFrame/PaneFrame.js";
+import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { SessionConversion } from "../../components/SessionConversion.js";
 import { SessionName } from "../../components/SessionName.js";
@@ -65,13 +66,9 @@ export function SessionHeader(props: SessionHeaderProps): React.JSX.Element {
           </button>
         )}
         {review && (
-          <PaneButton
-            kind="diff"
-            control={review}
-            hint={review.canRetry ? "Couldn't load review · Try again" : undefined}
-          >
-            {review.canRetry ? (
-              "Try again"
+          <PaneButton kind="diff" control={review} failure={review.failure?.label}>
+            {review.failure ? (
+              review.failure.label
             ) : summary === undefined && entry?.shape !== "chat" ? (
               "+… −…"
             ) : (
@@ -86,6 +83,7 @@ export function SessionHeader(props: SessionHeaderProps): React.JSX.Element {
             )}
           </PaneButton>
         )}
+        {review?.failure?.retry && <TryAgainButton onPress={review.failure.retry} />}
         {controls && (
           <PaneButton kind="browser" control={controls.preview}>
             <Glyph name="globe" />
@@ -120,17 +118,17 @@ export function SessionHeader(props: SessionHeaderProps): React.JSX.Element {
 function PaneButton({
   kind,
   control,
-  hint,
+  failure,
   children,
 }: {
   readonly kind: "diff" | "browser" | "terminal";
-  readonly hint?: string | undefined;
+  readonly failure?: string | undefined;
   readonly control: SessionPaneControl;
   readonly children: ReactNode;
 }): React.JSX.Element {
   const { paneWindows } = useSessionViews();
   const title = TITLE_BY_PANE_KIND[kind];
-  const help = control.reason ?? hint;
+  const help = control.reason ?? failure;
   const label =
     help === undefined && paneWindows?.detachedAddress(kind)
       ? `${title} · in its own window`
@@ -142,10 +140,8 @@ function PaneButton({
         type="button"
         aria-label={help === undefined ? undefined : label}
         className="meridian-session-header__pane"
-        aria-disabled={control.reason !== undefined}
-        onClick={
-          control.reason === undefined ? (event) => control.run(event.currentTarget) : undefined
-        }
+        aria-disabled={help !== undefined}
+        onClick={help === undefined ? (event) => control.run(event.currentTarget) : undefined}
       >
         {children}
       </button>
