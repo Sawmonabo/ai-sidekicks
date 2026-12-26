@@ -133,7 +133,7 @@ impl SelectedEdit {
         let admitted = || {
             self.original_selected()
                 && self.directory.verify(directory).is_ok()
-                && login.is_none_or(|login| login.verify().is_ok())
+                && login.is_none_or(|login| login.verify().is_ok() && login.verify_root().is_ok())
                 && !cancelled.is_cancelled()
         };
         let parent = &self.directory.parent;

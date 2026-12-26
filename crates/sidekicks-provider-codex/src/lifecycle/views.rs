@@ -33,10 +33,12 @@ use crate::mcp::proxy::CodexProxy;
 use crate::service::supervisor::CodexService;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::view::CodexThreadPaths;
+use crate::transport::connection::CodexAppServerConnection;
 
 /// One live session's view.
 struct CodexSessionView {
     agent_id: AgentId,
+    connection: Weak<CodexAppServerConnection>,
     service: Arc<CodexService>,
     proxy: Option<Weak<CodexProxy>>,
     tools: tokio::sync::watch::Sender<()>,
@@ -45,7 +47,7 @@ struct CodexSessionView {
     working_directory: PathBuf,
     skill_pack: Arc<SkillPack>,
     cwd: Option<String>,
-    daybreak_enabled: bool,
+    daybreak: crate::daybreak::Daybreak,
     memory_restriction: Option<ComposedText>,
     loaded_memory: Option<bool>,
     requested_memory: Option<bool>,
@@ -105,19 +107,35 @@ pub(crate) struct CodexSessionViews {
 }
 
 impl CodexSessionView {
+    fn same_command_source(
+        &self,
+        record: &CodexSessionRecord,
+        connection: &Weak<CodexAppServerConnection>,
+    ) -> bool {
+        self.connection.ptr_eq(connection)
+            && self.same_caller(record)
+            && self.daybreak == record.daybreak
+            && Arc::ptr_eq(&self.skill_pack, &record.thread_settings.skill_pack)
+    }
+
     fn command_source(&self, session_id: SessionId) -> CodexCommandSource {
         CodexCommandSource {
             session_id,
             service: Arc::clone(&self.service),
             provider_account_id: self.provider_account_id.clone(),
             working_directory: Some(self.working_directory.to_string_lossy().into_owned()),
-            daybreak: Some((self.model.clone(), self.daybreak_enabled)),
+            connection: self.connection.clone(),
+            daybreak: Some(crate::daybreak::CommandThread::Live(
+                self.thread_id.clone(),
+                self.daybreak,
+            )),
             run_id: self.run_id,
         }
     }
 
-    fn of(record: &CodexSessionRecord) -> Self {
+    fn of(record: &CodexSessionRecord, connection: Weak<CodexAppServerConnection>) -> Self {
         Self {
+            connection,
             agent_id: record.lead_agent_id,
             service: Arc::clone(&record.service),
             proxy: record.mcp_proxy().map(Arc::downgrade),
@@ -127,7 +145,7 @@ impl CodexSessionView {
             working_directory: record.thread_settings.working_directory.clone(),
             skill_pack: Arc::clone(&record.thread_settings.skill_pack),
             cwd: record.thread_paths.cwd.clone(),
-            daybreak_enabled: record.daybreak_enabled,
+            daybreak: record.daybreak,
             memory_restriction: record.thread_settings.memory_restriction.clone(),
             loaded_memory: record.thread_settings.effective_auto_memory(),
             requested_memory: record.thread_settings.auto_memory,
@@ -158,12 +176,14 @@ impl CodexSessionView {
             && self.working_directory == record.thread_settings.working_directory
     }
 
-    fn shows(&self, record: &CodexSessionRecord) -> bool {
-        self.same_caller(record)
-            && Arc::ptr_eq(&self.skill_pack, &record.thread_settings.skill_pack)
+    fn shows(
+        &self,
+        record: &CodexSessionRecord,
+        connection: &Weak<CodexAppServerConnection>,
+    ) -> bool {
+        self.same_command_source(record, connection)
             && self.cwd == record.thread_paths.cwd
             && self.model == record.thread_settings.model
-            && self.daybreak_enabled == record.daybreak_enabled
             && self.requested_memory == record.thread_settings.auto_memory
             && (record.is_config_fork_owed
                 || (self.loaded_memory == record.thread_settings.effective_auto_memory()
@@ -189,17 +209,25 @@ impl CodexSessionViews {
         }
     }
 
-    /// Shows `record` as it stands, where its view or its paths changed.
-    pub(crate) fn show(&self, record: &CodexSessionRecord) {
+    /// Publish the latest view and report when its command source needs a new list.
+    pub(crate) fn show(&self, record: &CodexSessionRecord) -> bool {
         self.keep_thread_paths(record);
+        let connection = record
+            .service
+            .connection()
+            .map(|dial| Arc::downgrade(&dial))
+            .unwrap_or_default();
         let mut views = self.lock();
         if views
             .get(&record.session_id)
-            .is_some_and(|view| view.shows(record))
+            .is_some_and(|view| view.shows(record, &connection))
         {
-            return;
+            return false;
         }
-        let mut next = CodexSessionView::of(record);
+        let refresh_commands = views
+            .get(&record.session_id)
+            .is_none_or(|view| !view.same_command_source(record, &connection));
+        let mut next = CodexSessionView::of(record, connection);
         if record.is_config_fork_owed
             && let Some(view) = views.get(&record.session_id)
             && view.thread_id == record.thread_id
@@ -219,12 +247,14 @@ impl CodexSessionViews {
         drop(views);
         if previous.is_none_or(|view| {
             view.model != record.thread_settings.model
+                || view.daybreak != record.daybreak
                 || view.reasoning_effort != record.thread_settings.applied_effort
                 || view.declared_output_speed != record.declared_output_speed
         }) && let Some(reports) = self.binding_reports.port()
         {
             reports.binding_changed(record.session_id);
         }
+        refresh_commands
     }
 
     /// Takes `session_id`'s view away as its record is let go; its kept paths stay.
@@ -360,7 +390,7 @@ impl CodexSessionViews {
                     _ => None,
                 },
                 output_speed: view.declared_output_speed.clone(),
-                options: None,
+                options: view.daybreak.observed(),
             })
     }
 

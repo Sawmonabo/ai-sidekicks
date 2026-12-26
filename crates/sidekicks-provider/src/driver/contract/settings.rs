@@ -23,8 +23,9 @@ fn auto_memory_id() -> ProviderDeclarationId {
     ProviderDeclarationId::new(AUTO_MEMORY_ROW_ID.to_owned()).expect("a valid setting id")
 }
 
-fn read_auto_memory(rows: &ProviderRowValues) -> Option<bool> {
-    let ProviderRowValue::Value(Some(value)) = rows.as_map().get(&auto_memory_id())? else {
+/// Read a shared On or Off choice, preserving an unset provider default.
+pub fn read_boolean_choice(rows: &ProviderRowValues, id: &ProviderDeclarationId) -> Option<bool> {
+    let ProviderRowValue::Value(Some(value)) = rows.as_map().get(id)? else {
         return None;
     };
     value.as_str().parse().ok()
@@ -37,12 +38,30 @@ pub fn resolve_auto_memory(
     settings: &ProviderSettingValues,
     provider: &ProviderId,
 ) -> Option<bool> {
-    session.or_else(|| settings.as_map().get(provider).and_then(read_auto_memory))
+    session.or_else(|| read_boolean_choice(settings.as_map().get(provider)?, &auto_memory_id()))
 }
 
 /// The same global choice for each driver that supports session memory. A per-place switch
 /// would tie a preference to the command that runs the session.
 pub fn auto_memory_row(rows: &ProviderRowValues) -> ProviderRow {
+    boolean_choice_row(
+        rows,
+        auto_memory_id(),
+        "Auto memory",
+        "Applies across accounts when a session starts without its own choice",
+        None,
+    )
+}
+
+/// One On or Off choice across all places. An unset default follows the provider.
+pub fn boolean_choice_row(
+    rows: &ProviderRowValues,
+    id: ProviderDeclarationId,
+    label: &str,
+    line: &str,
+    default: Option<bool>,
+) -> ProviderRow {
+    let selected = read_boolean_choice(rows, &id).or(default);
     let text =
         |words: &str| ProviderDeclarationText::new(words.to_owned()).expect("short setting text");
     let value = |enabled: bool| {
@@ -58,14 +77,12 @@ pub fn auto_memory_row(rows: &ProviderRowValues) -> ProviderRow {
         })
         .collect();
     ProviderRow::Setting {
-        id: auto_memory_id(),
-        label: text("Auto memory"),
-        line: Some(text(
-            "Applies across accounts when a session starts without its own choice",
-        )),
+        id,
+        label: text(label),
+        line: Some(text(line)),
         control: ProviderSettingControl::Choice {
-            value: read_auto_memory(rows).map(value),
-            none_label: Some(text("Use provider settings")),
+            value: selected.map(value),
+            none_label: default.is_none().then(|| text("Use provider settings")),
             options: ProviderChoiceOptions::new(options).expect("two choices fit a setting"),
         },
     }

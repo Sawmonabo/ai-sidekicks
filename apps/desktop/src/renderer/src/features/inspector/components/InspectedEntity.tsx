@@ -35,6 +35,7 @@ export function InspectedEntity({
   projectName,
   muted,
   providerName,
+  settings,
   accountName,
 }: {
   readonly session: SessionStore;
@@ -44,6 +45,11 @@ export function InspectedEntity({
   readonly projectName: string | undefined;
   readonly muted: boolean | undefined;
   readonly providerName: string | undefined;
+  readonly settings: readonly {
+    readonly id: string;
+    readonly label: string;
+    readonly enabled: boolean;
+  }[];
   readonly accountName: string | undefined;
 }): React.JSX.Element {
   const heading = useInspectorHeading<HTMLHeadingElement>(session, "status");
@@ -121,6 +127,11 @@ export function InspectedEntity({
           <Text value={accountName} />
         </Fact>
       ) : null}
+      {settings.map(({ id, label, enabled }) => (
+        <Fact key={id} label={label}>
+          <span>{enabled ? "on" : "off"}</span>
+        </Fact>
+      ))}
       {identity ? (
         <>
           <Fact label="Notifications">

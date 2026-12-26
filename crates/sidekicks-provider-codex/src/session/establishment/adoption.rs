@@ -349,7 +349,7 @@ impl CodexSessionEstablishment {
             .iter()
             .map(|listed| listed.id.clone())
             .collect();
-        record.daybreak_enabled = resumed.daybreak_enabled;
+        record.daybreak = resumed.daybreak;
         record.declared_output_speed = resumed.declared_output_speed.take();
         record.thread_paths = std::mem::take(&mut resumed.thread_paths);
         record.note_resumed_profile(resumed.profile_fallback.take(), record.is_config_fork_owed);

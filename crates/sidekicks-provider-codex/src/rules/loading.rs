@@ -25,6 +25,7 @@ use crate::plugins::accounts::files::{
     CONTENT_LIMIT, FileHomes, OriginalRules, copied_rules, generation,
 };
 use crate::service::supervisor::CodexService;
+use crate::service::supervisor::running_turns::CodexTurnLease;
 use crate::session::errors::CodexError;
 use crate::transport::connection::CodexAppServerConnection;
 
@@ -63,7 +64,7 @@ pub(super) enum RuleFileOrigin {
 pub(super) struct RuleFileText {
     /// The rule file.
     pub(super) path: PathBuf,
-    /// Resolved original entry, when the user layer maps to a managed copy.
+    /// Resolved original entry for direct and copied personal rules.
     pub(super) selected: Option<PathBuf>,
     /// Apply the one-time migration during evaluation only.
     pub(super) legacy: bool,
@@ -75,19 +76,18 @@ pub(super) struct RuleFileText {
 
 /// The folders Codex reads rule files in for sessions working in `cwd`, or in no folder, on
 /// `connection`'s service, low to high, as `codex_rule_folders` reads them from Codex's
-/// `config/read` reply. Fails as the read fails and as that reading fails.
+/// `config/read` reply. Retain the payer through the edit. Fails on a changed login,
+/// connection or unreadable configuration.
 pub(crate) async fn read_codex_rule_folders(
-    service: &CodexService,
+    service: &Arc<CodexService>,
     connection: &CodexAppServerConnection,
     cwd: Option<&Path>,
-) -> Result<Vec<CodexRuleFolder>, CodexError> {
+) -> Result<(Vec<CodexRuleFolder>, Option<CodexTurnLease>), CodexError> {
+    let (login, payer) = super::RuleLogin::begin_read(service, connection)?;
     let read = read_codex_config::<IgnoredAny>(connection, cwd, true).await?;
-    service.check_personal_home()?;
-    codex_rule_folders(
-        &read,
-        FileHomes::selected(service).as_ref(),
-        &super::RuleLogin::selected(service),
-    )
+    login.confirm_read(service, connection)?;
+    let layers = codex_rule_folders(&read, FileHomes::selected(service).as_ref(), &login)?;
+    Ok((layers, payer))
 }
 
 /// The rule folders a `config/read` reply's layers name, low to high: one per enabled layer, a
@@ -128,6 +128,10 @@ pub(super) fn codex_rule_folders<Config>(
         if origin == RuleFileOrigin::Project
             && homes.is_some_and(|homes| folder == homes.personal || folder == homes.account)
         {
+            continue;
+        }
+        if origin == RuleFileOrigin::Home && homes.is_none() && login.missing() {
+            // A temporary stand-in has no personal rules to open or revoke.
             continue;
         }
         let personal = if origin == RuleFileOrigin::Home
@@ -173,7 +177,16 @@ pub(super) async fn read_rule_file_texts(
         } else {
             None
         };
+        let login = rule_folder.login.clone();
         let mut layer = read_within_ceiling(&rule_folder.folder, move |home| {
+            let direct = origin == RuleFileOrigin::Home && disk.is_none();
+            if let Some(login) = &login {
+                if direct {
+                    login.verify_original(home)?;
+                } else {
+                    login.verify_root()?;
+                }
+            }
             // Read account names, copy proofs and file contents under the same
             // hold, including on the distribution responsible for publication.
             let folder = home.join(CODEX_RULES_FOLDER);
@@ -192,6 +205,13 @@ pub(super) async fn read_rule_file_texts(
                 if !copied.contains(&path) {
                     let text = read_rule_file(&dir, &path)?.ok_or(io::ErrorKind::NotFound)?;
                     let name = PathBuf::from(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+                    let (path, selected) = match login.as_ref().filter(|_| direct) {
+                        Some(login) => (
+                            login.selected.join(CODEX_RULES_FOLDER).join(&name),
+                            Some(path),
+                        ),
+                        None => (path, None),
+                    };
                     entries.push((
                         name,
                         RuleFileText {
@@ -199,12 +219,15 @@ pub(super) async fn read_rule_file_texts(
                             text,
                             origin,
                             legacy: false,
-                            selected: None,
+                            selected,
                         },
                     ));
                 }
             }
             dir.verify(&folder)?;
+            if let Some(login) = &login {
+                login.verify_root()?;
+            }
             Ok(entries)
         })
         .await

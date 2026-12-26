@@ -286,6 +286,7 @@ impl CodexSessions {
         let views = Arc::new(CodexSessionViews::new(Arc::clone(&ports.binding_reports)));
         let source_views = Arc::clone(&views);
         let provider_commands = CodexProviderCommandCache::new(
+            Arc::clone(&ports.run_engine),
             Arc::clone(&ports.server_prompts),
             Arc::new(move |session_id: SessionId| -> Option<CodexCommandSource> {
                 source_views.command_source(session_id)

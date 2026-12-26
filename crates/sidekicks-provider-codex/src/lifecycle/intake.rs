@@ -35,8 +35,8 @@ use crate::session::calls::{CodexSessionTask, run_codex_session_call};
 use crate::session::context_reading::{CodexContextStart, CodexSessionContextReadings};
 use crate::session::controls::observe_codex_reasoning_effort;
 use crate::session::inbound::{
-    CodexAccountMove, CodexSessionCall, CodexSessionInboundHandler, CodexSessionInboundReceiver,
-    drain_codex_session_inbound,
+    CodexAccountMove, CodexSessionCall, CodexSessionInbound, CodexSessionInboundHandler,
+    CodexSessionInboundReceiver, drain_codex_session_inbound,
 };
 use crate::session::level_fallback::follow_owed_fallback_level;
 use crate::session::lifecycle_call::CodexLifecycleCall;
@@ -126,6 +126,22 @@ impl CodexUnfiledPlace {
     }
 }
 
+impl CodexDriverParts {
+    fn publish_session(&self, record: &CodexSessionRecord) {
+        if self.views.show(record) {
+            self.provider_commands.refresh(record.session_id);
+        }
+    }
+
+    // A confirmed payer can list skills and disable an enabled preference even
+    // when its Daybreak access is still absent after the login hold.
+    async fn publish_login(&self, record: &mut CodexSessionRecord) {
+        record.observe_daybreak().await;
+        self.views.show(record);
+        self.provider_commands.refresh(record.session_id);
+    }
+}
+
 impl CodexSessionIntake {
     /// Publishes the session's live view and any fallback level before its opening returns,
     /// then creates its task with the current routing and context readings.
@@ -135,7 +151,7 @@ impl CodexSessionIntake {
         parts: Arc<CodexDriverParts>,
         context_start: CodexContextStart,
     ) -> Self {
-        parts.views.show(&record);
+        parts.publish_session(&record);
         follow_owed_fallback_level(&parts, &mut record);
         let session_id = record.session_id;
         let sessionless = Arc::clone(record.service.dependencies().exports.sessionless_spend());
@@ -360,6 +376,14 @@ impl CodexSessionIntake {
             .as_mut()
             .map(|record| (&mut record.provider_account_id, record.binding_id.as_ref()));
         let binding_move = CodexBindingMove::plan(self.session_id, record, account_move);
+        if let Some(record) = &mut self.record {
+            record.invalidate_daybreak();
+            // Retire the previous payer's reads now. Discovery waits for the new login.
+            self.parts.views.show(record);
+            self.parts
+                .provider_commands
+                .discard_listing(record.session_id);
+        }
         self.refresh_account_tools(changed);
         // Keep the write on this task. LetGo closes the receiver before releasing the record,
         // so a detached move can bypass this queue as soon as the next item starts.
@@ -376,6 +400,32 @@ impl CodexSessionIntake {
                 &self.parts.ports.session_account_moves,
             )
             .await;
+        let Some(record) = &mut self.record else {
+            return;
+        };
+        // The login queues this move before releasing its hold. Keep the session
+        // queue free while the switch finishes, then recheck this exact connection.
+        let dependencies = record.service.dependencies();
+        if record.service.uses_handed_login()
+            && let Some(mut held) = dependencies.switching.held_login()
+            && let Ok(connection) = record.service.connection()
+        {
+            let account = record.provider_account_id.clone();
+            let inbound = record.inbound.clone();
+            dependencies.tasks.spawn(async move {
+                if held.wait_for(|count| *count == 0).await.is_ok() {
+                    let _closed = inbound.push(CodexSessionInbound::Lifecycle(
+                        CodexLifecycleCall::LoginRestored {
+                            refresh_tools: false,
+                            account,
+                            connection,
+                        },
+                    ));
+                }
+            });
+        } else {
+            self.parts.publish_login(record).await;
+        }
     }
 
     // A confirmed login on the same account can replace a retired grant. An intervening
@@ -387,7 +437,6 @@ impl CodexSessionIntake {
         if !account_changed && !record.mcp_proxy().is_some_and(|proxy| proxy.is_retired()) {
             return;
         }
-        self.parts.views.show(record);
         if let Some(proxy) = record.mcp_proxy() {
             proxy.leave_account();
         }
@@ -408,7 +457,7 @@ impl CodexSessionIntake {
                     .await;
             }
             self.waiters.settle(record);
-            self.parts.views.show(record);
+            self.parts.publish_session(record);
             follow_owed_fallback_level(&self.parts, record);
             self.context_readings
                 .publish_settings_change(&self.parts, record);
@@ -477,6 +526,13 @@ impl CodexSessionIntake {
             parts.provider_commands.refresh(self.session_id);
         }
         observe_codex_session_frame(record, &method, &params);
+        if method == THREAD_SETTINGS_UPDATED_METHOD
+            && read_codex_object::<TurnFrame>(params.get())
+                .and_then(|frame| frame.thread_id)
+                .is_some_and(|thread| thread == record.thread_id)
+        {
+            record.observe_daybreak().await;
+        }
         for settled in observe_codex_output_speed_frame(record, &method, &params) {
             parts.run_start.record_settled_output_speed(settled).await;
         }

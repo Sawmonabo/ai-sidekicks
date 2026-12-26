@@ -6,14 +6,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::settings::rules::{
-    ProviderIgnoredSettings, ProviderProtectedPath, ProviderRuleEffect, ProviderStandingRule,
-    ProviderStandingRuleId, ProviderStandingRuleRevokeOutcome,
+    ProviderProtectedPath, ProviderRuleEffect, ProviderStandingRule, ProviderStandingRuleId,
+    ProviderStandingRuleRevokeOutcome,
 };
 use sidekicks_platforms::wsl::{guest_folders, process_path};
 use sidekicks_platforms::{DirectoryIdentity, HeldFolder, PathRules, distribution_of};
@@ -27,18 +27,19 @@ use sidekicks_provider::driver::contract::rules::{
 use sidekicks_provider::wsl::{GuestHome, GuestTarget};
 use sidekicks_std::port_registration::PortRegistration;
 
+use self::reading::{HomeReads, StandingRead};
 use super::listing::{
     CodexRuleAccountHome, CodexRuleListingSources, HomeRuleFolders, list_codex_standing_rules,
     revoke_listed_rule,
 };
-use super::loading::{CodexRuleFolder, codex_rule_folders};
+use super::loading::CodexRuleFolder;
 use super::login::{GuestFolders, RuleLogin, guest_personal_home};
-use super::protected_paths::list_home_rows;
+use super::protected_paths::{list_home_rows, push_once};
 use super::{CodexProjectRuleFiles, CodexRulesError, RULE_EVALUATION_TIME_LIMIT};
 use crate::DESCRIPTOR;
+use crate::config_read::CodexConfigRead;
 use crate::config_read::permission_profiles::{CodexPermissionConfig, CodexPermissionRequirements};
 use crate::config_read::roles::RoleHome;
-use crate::config_read::{CodexConfigRead, read_codex_config, read_codex_requirements};
 use crate::delivery::asks::{CodexProjectRules, save_project_rule};
 use crate::lifecycle::{CodexDriver, internal};
 use crate::mcp::config::distribution::{ProjectReply, ProjectRequest};
@@ -47,11 +48,13 @@ use crate::plugins::accounts::files::FileHomes;
 use crate::privacy::LaunchSettings;
 use crate::service::home::{CodexHomeKind, CodexServiceKind};
 use crate::service::registry::personal_folder::read::{
-    FolderReading, PersonalFolderRead, ReadFolderAction, check_guest_personal_folder,
+    FolderReading, ReadFolderAction, check_guest_personal_folder,
 };
 use crate::service::registry::{personal_folder, switching_home};
 use crate::service::supervisor::{CodexService, CodexServiceDependencies};
-use crate::session::errors::{CodexError, read_codex_failure_words};
+use crate::session::errors::CodexError;
+
+mod reading;
 
 pub(super) struct HomeReplies<Config> {
     pub(super) home: CodexConfigRead<Config>,
@@ -395,15 +398,25 @@ impl ProjectEdit {
                 ))
             })?;
         service.check_personal_home()?;
+        // All layers of a project revoke come from the same config/read.
+        let login = match &self {
+            Self::Revoke { rule_folders, .. } => {
+                rule_folders.iter().find_map(|layer| layer.login.clone())
+            }
+            Self::Grant { .. } => None,
+        };
         let request = Request::Project {
             personal: selected_folder(guest, &service.launch_personal_home())?,
             home_folder: guest.user_home.clone(),
             codex_home: PathBuf::from(home.linux_path),
             edit: self,
         };
-        running_guest(service.dependencies(), guest, request)
-            .await
-            .map_err(DriverError::from)
+        RuleLogin::guest_edit(login.iter(), async {
+            running_guest(service.dependencies(), guest, request)
+                .await
+                .map_err(DriverError::from)
+        })
+        .await
     }
 }
 
@@ -421,19 +434,19 @@ impl ProviderRules for CodexDriver {
         sources: RuleSources,
     ) -> BoxFuture<'_, Result<RuleReading<ProviderStandingRule>, DriverError>> {
         Box::pin(async move {
-            let (files, ignored) = self.read_rule_folders(&sources).await?;
-            let rows = if let Some(guest) = &sources.guest {
-                RuleFileRequest::send(
-                    &sources.spawner,
-                    guest,
-                    DESCRIPTOR.provider_id(),
-                    &Request::List(files),
-                )
-                .await?
-            } else {
-                files.list().await.map_err(internal)?
-            };
-            Ok(RuleReading { rows, ignored })
+            let mut read = StandingRead::new(&self.registry, &sources).await?;
+            loop {
+                let files = read.files(&self.project_rules.home_folder).await?;
+                let result = files.list_in_place(&sources).await;
+                // Deduplication depends on all readers. Rebuild only if at least one
+                // account withdrew during evaluation. Removed accounts never reenter.
+                if !read.lost_account() {
+                    return Ok(RuleReading {
+                        rows: result?,
+                        ignored: read.ignored,
+                    });
+                }
+            }
         })
     }
 
@@ -443,19 +456,26 @@ impl ProviderRules for CodexDriver {
         id: ProviderStandingRuleId,
     ) -> BoxFuture<'_, Result<RuleRevoke, DriverError>> {
         Box::pin(async move {
-            let (files, ignored) = self.read_rule_folders(&sources).await?;
-            let result = if let Some(guest) = &sources.guest {
-                RuleFileRequest::send(
-                    &sources.spawner,
-                    guest,
-                    DESCRIPTOR.provider_id(),
-                    &Request::Revoke(files, id),
+            let mut read = StandingRead::new(&self.registry, &sources).await?;
+            let files = read.files(&self.project_rules.home_folder).await?;
+            let result = if files.homes.is_empty() {
+                ProviderStandingRuleRevokeOutcome::AlreadyAbsent
+            } else if let Some(guest) = &sources.guest {
+                let request = Request::Revoke(files, id);
+                RuleLogin::guest_edit(
+                    read.logins(),
+                    RuleFileRequest::send(
+                        &sources.spawner,
+                        guest,
+                        DESCRIPTOR.provider_id(),
+                        &request,
+                    ),
                 )
                 .await?
             } else {
                 files.revoke(&id).await?
             };
-            Ok(RuleRevoke::from_read(result, &ignored))
+            Ok(RuleRevoke::from_read(result, &read.ignored))
         })
     }
 
@@ -464,7 +484,7 @@ impl ProviderRules for CodexDriver {
         sources: RuleSources,
     ) -> BoxFuture<'_, Result<RuleReading<ProviderProtectedPath>, DriverError>> {
         Box::pin(async move {
-            let mut rows = Vec::new();
+            let mut pending = Vec::new();
             let mut ignored = Vec::new();
             let listing = CodexRuleListingSources {
                 account_homes: &[],
@@ -477,13 +497,25 @@ impl ProviderRules for CodexDriver {
                 },
                 evaluation_time_limit: RULE_EVALUATION_TIME_LIMIT,
             };
+            // Session permissions include the independent personal denies even when
+            // a managed user layer supplies all of the person's standing rules.
+            let reads = HomeReads::new(&self.registry, &sources).await?;
             for account in sources.accounts.iter().map(Some).chain([None]) {
-                if let Some(ready) = self
-                    .read_rule_home::<CodexPermissionConfig>(&sources, account, &mut ignored, true)
-                    .await?
+                if let Some(ready) = reads
+                    .read::<CodexPermissionConfig>(account, &mut ignored, true)
+                    .await
                 {
-                    list_home_rows(&mut rows, &listing, &ready.replies, &ready.requirements)
+                    let mut paths = Vec::new();
+                    list_home_rows(&mut paths, &listing, &ready.replies, &ready.requirements)
                         .map_err(internal)?;
+                    pending.push((account, ready.login, paths));
+                }
+            }
+            let mut rows = Vec::new();
+            reads.accept(&mut pending, &mut ignored).await?;
+            for (_, _, paths) in pending {
+                for path in paths {
+                    push_once(&mut rows, path);
                 }
             }
             Ok(RuleReading { rows, ignored })
@@ -491,164 +523,26 @@ impl ProviderRules for CodexDriver {
     }
 }
 
-impl CodexDriver {
-    async fn read_rule_folders(
-        &self,
-        sources: &RuleSources,
-    ) -> Result<(Files, Vec<ProviderIgnoredSettings>), DriverError> {
-        let mut ignored = Vec::new();
-        let mut homes = Vec::new();
-        let mut folders = Vec::new();
-        let mut has_personal = false;
-        for account in sources.accounts.iter().map(Some).chain([None]) {
-            if account.is_none() && has_personal {
-                break;
-            }
-            let Some(RuleHome {
-                replies,
-                selected,
-                login,
-                ..
-            }) = self
-                .read_rule_home::<IgnoredAny>(sources, account, &mut ignored, false)
-                .await?
-            else {
-                continue;
-            };
-            homes.push(CodexRuleAccountHome {
-                account_id: account.cloned(),
-                home_folder: sources.guest.as_ref().map_or_else(
-                    || self.project_rules.home_folder.clone(),
-                    |guest| guest.user_home.clone(),
-                ),
-            });
-            let home = codex_rule_folders(&replies.home, selected.as_ref(), &login)?;
-            has_personal |= home.iter().any(|layer| layer.personal.is_some());
-            folders.push(HomeRuleFolders {
-                home,
-                projects: replies
-                    .projects
-                    .iter()
-                    .map(|reply| {
-                        reply
-                            .as_ref()
-                            .map(|reply| codex_rule_folders(reply, selected.as_ref(), &login))
-                            .transpose()
-                            .map(Option::unwrap_or_default)
-                    })
-                    .collect::<Result<_, CodexError>>()?,
-            });
-        }
-        Ok((
-            Files {
-                homes,
-                projects: sources.projects.clone(),
-                folders,
-                place: sources.place.clone(),
-            },
-            ignored,
-        ))
-    }
-
-    async fn read_rule_home<Config: DeserializeOwned>(
-        &self,
-        sources: &RuleSources,
-        account: Option<&ProviderAccountId>,
-        ignored: &mut Vec<ProviderIgnoredSettings>,
-        needs_requirements: bool,
-    ) -> Result<Option<RuleHome<Config>>, DriverError> {
-        let read = |service: Arc<CodexService>| async move {
-            let connection = service.connection()?;
-            let home = read_codex_config(&connection, None, true).await?;
-            let requirements = if needs_requirements {
-                read_codex_requirements(&connection)
-                    .await?
-                    .unwrap_or_default()
-            } else {
-                CodexPermissionRequirements::default()
-            };
-            let mut projects = Vec::new();
-            for project in &sources.projects {
-                let read =
-                    read_codex_config(&connection, Some(&project.project_folder), true).await;
-                projects.push(read);
-            }
-            let selected = if needs_requirements {
-                None
-            } else {
-                FileHomes::selected(&service)
-            };
-            if selected.is_some() {
-                service.check_personal_home()?;
-            }
-            Ok::<_, CodexError>((
-                home,
-                projects,
-                requirements,
-                selected,
-                RuleLogin::selected(&service),
-            ))
-        };
-        let guest = match &sources.guest {
-            Some(distribution) => Some(
-                sources
-                    .guest_for_account(distribution, &DESCRIPTOR, account)
-                    .await?,
-            ),
-            None => None,
-        };
-        let result = if let Some(id) = account {
-            self.registry
-                .read_on_account_home(id, guest.as_ref(), read)
-                .await
-        } else {
-            self.registry
-                .read_on_personal_folder(guest.as_ref(), PersonalFolderRead::Config, read)
-                .await
-        };
-        let mut skipped = |error: CodexError| -> Result<(), DriverError> {
-            let Some(message) = read_codex_failure_words(&error) else {
-                return Err(error.into());
-            };
-            let row = ProviderIgnoredSettings {
-                file: None,
-                open_path: None,
-                account_id: account.cloned(),
-                place: sources.place.clone(),
-                message,
-            };
-            if !ignored.contains(&row) {
-                ignored.push(row);
-            }
-            Ok(())
-        };
-        let (home, replies, requirements, selected, login) = match result {
-            Ok(reading) => reading,
-            Err(error) => {
-                skipped(error)?;
-                return Ok(None);
-            }
-        };
-        let mut projects = Vec::new();
-        for reply in replies {
-            match reply {
-                Ok(reply) => projects.push(Some(reply)),
-                Err(error) => {
-                    skipped(error)?;
-                    projects.push(None);
-                }
-            }
-        }
-        Ok(Some(RuleHome {
-            replies: HomeReplies { home, projects },
-            requirements,
-            selected,
-            login,
-        }))
-    }
-}
-
 impl Files {
+    async fn list_in_place(
+        self,
+        sources: &RuleSources,
+    ) -> Result<Vec<ProviderStandingRule>, DriverError> {
+        if self.homes.is_empty() {
+            Ok(Vec::new())
+        } else if let Some(guest) = &sources.guest {
+            RuleFileRequest::send(
+                &sources.spawner,
+                guest,
+                DESCRIPTOR.provider_id(),
+                &Request::List(self),
+            )
+            .await
+        } else {
+            self.list().await.map_err(internal)
+        }
+    }
+
     fn bind_login(&mut self, services: &GuestFileServices) -> io::Result<()> {
         for layer in self.folders.iter_mut().flat_map(|home| {
             home.home

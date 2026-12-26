@@ -30,7 +30,7 @@ use sidekicks_std::error_description::describe_error;
 use sidekicks_std::port_registration::PortRegistration;
 
 use crate::agent_list::CodexCallbackTools;
-use crate::app_server_protocol::THREAD_START_METHOD;
+use crate::app_server_protocol::{THREAD_RESUME_METHOD, THREAD_START_METHOD};
 use crate::auth_status::classify_codex_resume_recovery_condition;
 use crate::commands::CodexProviderCommandCache;
 use crate::compaction::bound::CodexCompactionRequest;
@@ -303,6 +303,15 @@ impl CodexSessionRecord {
             return Ok(false);
         }
         let resumed = resumed?;
+        let thread = read_thread(&resumed.reply, THREAD_RESUME_METHOD)?;
+        self.daybreak = crate::daybreak::Daybreak::read(
+            &self.service,
+            &self.provider_account_id,
+            &connection,
+            &thread,
+            &settings.working_directory,
+        )
+        .await;
         self.thread_settings = settings;
         self.thread_settings.applied_effort = self
             .settle_opening_settings(call, &resumed.reply, None)
@@ -432,9 +441,6 @@ impl CodexSessionEstablishment {
             SessionEnvironment::conversation(params.session_id, settings.agent.as_deref()),
         )
         .await?;
-        let can_use_daybreak = crate::daybreak::access(&service, &params.provider_account_id)
-            .await?
-            .is_some();
         let claim = service.begin_thread_start_claim(params.session_id);
         // Opened once, so a start sent again carries the same secret.
         let tool_servers = self
@@ -508,9 +514,8 @@ impl CodexSessionEstablishment {
                     .as_ref()
                     .filter(|_| service_tier.is_none());
                 start.service_tier = service_tier;
-                if can_use_daybreak {
-                    start.daybreak_enabled = loaded.daybreak_enabled;
-                }
+                // This persistent preference grants no program access.
+                start.daybreak_enabled = Some(crate::daybreak::initial_choice(&params.row_values));
                 // The servers' read answered first, after every warning of `initialize`.
                 start_claim
                     .send_start(async {
@@ -550,7 +555,6 @@ impl CodexSessionEstablishment {
             on_mcp_server_status: params.on_mcp_server_status.clone(),
             daemon_tool_servers: tool_servers,
         });
-        record.daybreak_enabled = thread.daybreak_enabled;
         record.has_daemon_hook_rows = hooks.has_daemon;
         // Queue account moves immediately. Binding and usage reads can outlast
         // the next switch, and the queue opens only once those reads finish.
@@ -561,6 +565,14 @@ impl CodexSessionEstablishment {
             adoption::registration::Opening::Adopt(std::slice::from_ref(&thread.id)),
         )?;
         let prepared = async {
+            record.daybreak = crate::daybreak::Daybreak::read(
+                &service,
+                &params.provider_account_id,
+                &connection,
+                &thread,
+                &record.thread_settings.working_directory,
+            )
+            .await;
             let settings = &mut record.thread_settings;
             confirm_environment(
                 &connection,

@@ -114,6 +114,7 @@ pub(crate) enum CodexForkBoundary<'turn> {
 struct CodexForkReply {
     reply: Box<RawValue>,
     thread_id: String,
+    daybreak: crate::daybreak::Daybreak,
     settings: CodexThreadSettings,
     hooks: ThreadHooks,
 }
@@ -132,6 +133,7 @@ impl CodexForkReply {
             hooks.bind_lead(&self.thread_id);
         }
         record.thread_id = self.thread_id;
+        record.daybreak = self.daybreak;
         record.has_daemon_hook_rows = self.hooks.has_daemon;
         record.needs_hook_fork = false;
         let previous = record.install_thread_settings(self.settings);
@@ -445,11 +447,20 @@ async fn request_codex_fork(
         },
     )
     .await?;
-    let thread_id = read_thread(&reply, THREAD_FORK_METHOD)?.id;
+    let thread = read_thread(&reply, THREAD_FORK_METHOD)?;
+    let daybreak = crate::daybreak::Daybreak::read(
+        service,
+        &record.provider_account_id,
+        connection,
+        &thread,
+        &next.working_directory,
+    )
+    .await;
     next.applied_effort = next.restored_effort(&reply);
     Ok(CodexForkReply {
         reply,
-        thread_id,
+        thread_id: thread.id,
+        daybreak,
         settings: next,
         hooks,
     })

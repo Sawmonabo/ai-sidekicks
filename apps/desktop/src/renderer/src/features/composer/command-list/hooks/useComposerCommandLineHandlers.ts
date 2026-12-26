@@ -20,7 +20,11 @@ import type { FollowedSessionContext } from "../../followed-session-context.js";
 import { useRegisterCommands } from "#renderer/registries/commands/hooks/useRegisterCommands.js";
 import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
 import { compactCommandDefinition } from "../compaction.js";
-import { composerLineHandlers, type ComposerCommandLineHandlers } from "../line-handlers.js";
+import {
+  composerLineHandlers,
+  daybreakUnavailable,
+  type ComposerCommandLineHandlers,
+} from "../line-handlers.js";
 import type { WorkflowStartOperations } from "../workflow/start-from-line.js";
 
 /** Contribute the composer's line commands while mounted, and hand back their line handlers. */
@@ -91,7 +95,7 @@ export function useComposerCommandLineHandlers(
         const result = reply.value;
         switch (result.status) {
           case "notAnswered":
-            return { status: "send-as-typed" };
+            return word === "daybreak" ? daybreakUnavailable() : { status: "send-as-typed" };
           case "applyControl": {
             const handler = handlers.get(result.word);
             return handler === undefined || result.word === word

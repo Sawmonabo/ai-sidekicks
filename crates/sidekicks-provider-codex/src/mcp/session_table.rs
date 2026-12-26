@@ -51,8 +51,6 @@ pub(crate) struct CodexLoadedServers {
     pub(crate) model_pending: bool,
     /// Window overrides for the same folder and login.
     pub(crate) window: CodexWindowConfig,
-    /// The default for a new conversation from the same config read.
-    pub(crate) daybreak_enabled: Option<bool>,
     servers: BTreeMap<String, McpServerEntry>,
     // Whole entries stay separate until the call has selected a binding.
     transports: BTreeMap<String, Vec<(LayerRole, McpServerEntry)>>,

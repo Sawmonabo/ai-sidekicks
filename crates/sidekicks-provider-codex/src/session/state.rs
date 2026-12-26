@@ -139,8 +139,8 @@ pub(crate) struct CodexUnechoedSteers {
 /// Everything the driver keeps for one live Codex session. The session's task holds it and every
 /// change to it is made there, in the order the session's frames and calls arrive.
 pub(crate) struct CodexSessionRecord {
-    /// The access setting Codex persists on the conversation.
-    pub(crate) daybreak_enabled: bool,
+    /// The saved thread preference and the current payer's access.
+    pub(crate) daybreak: crate::daybreak::Daybreak,
     /// The number of managed plugin IDs excluded by the last config or settings update.
     pub(crate) excluded_plugin_count: usize,
     /// The session.
@@ -370,7 +370,7 @@ impl CodexSessionRecord {
             execution_posture: established.execution_posture,
             session_mode: established.session_mode,
             output_speed_request: established.output_speed_request,
-            daybreak_enabled: false,
+            daybreak: Default::default(),
             declared_output_speed: established.declared_output_speed,
             thread_paths: established.thread_paths,
             unsettled_output_speed_runs: HashMap::new(),

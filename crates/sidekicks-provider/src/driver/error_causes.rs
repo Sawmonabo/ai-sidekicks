@@ -214,7 +214,7 @@ struct ActiveGoal {
 /// Refuse a resume that could continue a goal before the conversation is ready.
 /// A direct caller can act on the lead. A notice needs the actual target instead.
 pub fn active_goal_refusal(provider: &ProviderDescriptor) -> DriverError {
-    goal_failure_refusal(
+    actionable_refusal(
         &provider.provider_id(),
         "Use /goal pause before reopening. Use /goal resume once it opens.",
         RefusalCode::ProviderUnavailable,
@@ -278,11 +278,11 @@ impl DriverError {
     }
 }
 
-/// A goal command's local explanation belongs in `fallbackAction`. Only the provider's
+/// A local explanation belongs in `fallbackAction`. Only the provider's
 /// words already carried by the failure can populate `providerFailureDetail`.
-pub fn goal_failure_refusal(
+pub fn actionable_refusal(
     provider: &ProviderId,
-    explanation: &'static str,
+    explanation: &str,
     code: RefusalCode,
     error: impl Error + Send + Sync + 'static,
 ) -> DomainError {

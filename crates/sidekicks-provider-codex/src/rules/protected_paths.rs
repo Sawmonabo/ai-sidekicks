@@ -134,7 +134,7 @@ fn list_row(
     })
 }
 
-fn push_once(rows: &mut Vec<ProviderProtectedPath>, row: ProviderProtectedPath) {
+pub(super) fn push_once(rows: &mut Vec<ProviderProtectedPath>, row: ProviderProtectedPath) {
     if !rows.contains(&row) {
         rows.push(row);
     }

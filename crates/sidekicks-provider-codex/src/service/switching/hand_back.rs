@@ -359,6 +359,7 @@ impl CodexSwitchingAccount {
         {
             let _closed = session.push(CodexSessionInbound::Lifecycle(
                 CodexLifecycleCall::LoginRestored {
+                    refresh_tools: true,
                     account: restored.clone(),
                     connection: Arc::clone(connection),
                 },

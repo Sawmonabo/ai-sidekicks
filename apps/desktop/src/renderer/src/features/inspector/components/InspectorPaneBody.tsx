@@ -18,7 +18,7 @@ import { useSessionAgentList } from "#renderer/store/agents/hooks/useSessionAgen
 import { findSessionLead, sessionAgentLists } from "#renderer/store/agents/list.js";
 import { useSessionProject } from "#renderer/store/projects/hooks/useSessionProject.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
-import { providerNameOf } from "#renderer/store/providers/name.js";
+import { providerSectionOf } from "#renderer/store/providers/name.js";
 import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import { selectSessionShape } from "#renderer/store/session/selectors.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
@@ -74,11 +74,18 @@ function SessionDetails({
   const providers = useProviderSections();
   const feed = agentListFeedFor(bridge);
   const agents = useSessionAgentList(feed, sessionId);
-  const binding = findSessionLead(agents)?.binding;
+  const lead = findSessionLead(agents);
+  const binding = lead?.binding;
   const registry = useProviderAccountRead(bridge, clock);
   const accounts = registry.state.kind === "loaded" ? registry.state.value : undefined;
   const provider = binding?.providerName;
-  const providerName = provider === undefined ? undefined : providerNameOf(providers, provider);
+  const section = provider === undefined ? undefined : providerSectionOf(providers, provider);
+  const settings = (lead?.observedOptions ?? []).flatMap(({ id, isAvailable, value }) => {
+    if (!isAvailable || typeof value !== "boolean") return [];
+    // The row names the setting. Only the live conversation can supply its value.
+    const row = section?.rows.find((entry) => entry.kind === "setting" && entry.id === id);
+    return row ? [{ id, label: row.label, enabled: value }] : [];
+  });
   const accountId =
     binding?.providerAccountId ??
     accounts?.readiness.find((entry) => entry.provider === provider)?.resolvedAccountId;
@@ -117,7 +124,8 @@ function SessionDetails({
         repository={repository}
         projectName={project?.name}
         muted={listing?.muted}
-        providerName={providerName}
+        providerName={section?.name}
+        settings={settings}
         accountName={accountName}
       />
       {agents.status === "failed" ? (
@@ -140,7 +148,7 @@ function SessionDetails({
         requests={frameStore.paneOpenRequests}
         registry={accounts}
       />
-      <ContextSection session={session} providerName={providerName} />
+      <ContextSection session={session} providerName={section?.name} />
       {!isChat ? <ChangesSection session={session} frameStore={frameStore} /> : null}
       <ArtifactsSection session={session} isChat={isChat} frameStore={frameStore} />
       {checkout ? (

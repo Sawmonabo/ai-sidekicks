@@ -73,7 +73,6 @@ impl Preferences {
             choices.select(config, name, |entry| entry.as_integer().map(Value::from));
         }
         for name in [
-            "daybreak",
             "allow_login_shell",
             "analytics.enabled",
             "feedback.enabled",

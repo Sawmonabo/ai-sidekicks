@@ -182,8 +182,8 @@ impl CodexSessionEstablishment {
 /// tier, its effort, the profile Codex runs it under in place of the one its level asked for, and
 /// the instruction files and folder the reply names.
 pub(super) struct CodexResumedThread {
-    /// The conversation’s own setting survives a change of account defaults.
-    pub(super) daybreak_enabled: bool,
+    /// The conversation's saved setting with access checked on this service.
+    pub(super) daybreak: crate::daybreak::Daybreak,
     /// The conversation's turns, oldest first, each with its items not loaded.
     pub(super) listed_turns: Vec<CodexListedTurn>,
     /// The newest turn the resume's reply named, the live one where a turn runs.
@@ -452,7 +452,14 @@ pub(super) async fn read_resumed_thread(
     }
     let thread = read_thread(reply, THREAD_RESUME_METHOD)?;
     Ok(CodexResumedThread {
-        daybreak_enabled: thread.daybreak_enabled,
+        daybreak: crate::daybreak::Daybreak::read(
+            service,
+            &record.provider_account_id,
+            connection,
+            &thread,
+            &record.thread_settings.working_directory,
+        )
+        .await,
         listed_turns,
         newest_turn_id,
         was_held,

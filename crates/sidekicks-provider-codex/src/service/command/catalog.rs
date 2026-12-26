@@ -402,18 +402,20 @@ impl CatalogLogin {
         Ok(result)
     }
 
+    /// Guards that outlive the service used for a temporary read.
+    pub(crate) fn credential_guards(&self) -> impl Iterator<Item = &CancellationToken> {
+        self.key
+            .iter()
+            .chain(self.admission.as_deref())
+            .chain(self.credential.as_ref().map(|login| login.active.as_ref()))
+    }
+
     /// A picker or draft may outlive its temporary service, never a revoked registration,
     /// key or browser login. Missing evidence for a supplemental command is independent.
     pub(crate) fn verify_credential(&self) -> Result<(), CodexError> {
         if self
-            .credential
-            .as_ref()
-            .is_some_and(|login| login.active.is_cancelled())
-            || self
-                .key
-                .as_ref()
-                .is_some_and(CancellationToken::is_cancelled)
-            || self.admission.as_ref().is_some_and(|id| id.is_cancelled())
+            .credential_guards()
+            .any(CancellationToken::is_cancelled)
         {
             return Err(changed_command_home());
         }
@@ -423,9 +425,7 @@ impl CatalogLogin {
     /// A scratch calibration may outlive a temporary reader, never an account withdrawal.
     pub(crate) fn guards(&self, keep_dial: bool) -> Vec<&CancellationToken> {
         let mut guards = vec![&self.payment];
-        guards.extend(self.key.as_ref());
-        guards.extend(self.admission.as_deref());
-        guards.extend(self.credential.as_ref().map(|login| login.active.as_ref()));
+        guards.extend(self.credential_guards());
         if keep_dial {
             guards.push(&self.disconnected);
         }

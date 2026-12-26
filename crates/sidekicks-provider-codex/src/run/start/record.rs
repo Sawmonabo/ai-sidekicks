@@ -556,23 +556,22 @@ async fn apply_turn_settings(
 /// environment, added first where the service has not had it since its start. Fails as the
 /// catalog read or the environment's add fails.
 pub(crate) async fn compose_run_turn(
-    record: &CodexSessionRecord,
+    record: &mut CodexSessionRecord,
     connection: &CodexAppServerConnection,
     turn: CodexTurnRequest,
 ) -> Result<(CodexTurnStartParams, CodexAcceptedRunTurn), CodexError> {
     let model = record.thread_settings.model.clone();
-    let access = crate::daybreak::access(&record.service, &record.provider_account_id).await?;
+    record.prepare_daybreak(connection).await?;
     let output_speed_for_turn = turn.output_speed_for_turn;
     let (speed, programs) = prepare_turn_speed(
         connection,
         record,
         turn.output_speed,
         output_speed_for_turn.as_deref(),
-        access.is_some(),
+        record.daybreak.can_use(),
     )
     .await?;
-    let cyber_access_program =
-        crate::daybreak::choose_program(access, record.daybreak_enabled, programs, &model)?;
+    let cyber_access_program = record.daybreak.choose_program(programs, &model)?;
     let environment_id = add_codex_session_environment(
         &record.service,
         connection,

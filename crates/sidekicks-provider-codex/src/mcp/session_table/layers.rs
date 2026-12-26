@@ -33,7 +33,6 @@ impl CodexLoadedServers {
             window: CodexWindowConfig::deserialize(&read.config)
                 .unwrap_or_default()
                 .for_thread(read.layers.as_deref(), false),
-            daybreak_enabled: read.config.get("daybreak").and_then(Value::as_bool),
             is_legacy_memories_key_set,
             ..Self::of_config(read.config)
         };

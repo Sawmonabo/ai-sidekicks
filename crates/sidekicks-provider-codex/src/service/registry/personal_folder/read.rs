@@ -60,7 +60,12 @@ pub(crate) enum ReadFolderAction {
 #[derive(Serialize, Deserialize)]
 pub(crate) enum FolderReading {
     /// An existing home for an ordinary read.
-    Present(DirectoryIdentity),
+    Present {
+        /// Resolved by the operating system where Codex runs.
+        root: PathBuf,
+        /// Identity on that same disk.
+        identity: DirectoryIdentity,
+    },
     /// The selected location and any existing home for an MCP mutation.
     Selection {
         /// The resolved path and the identity of its parent, including for an absent home.
@@ -125,9 +130,10 @@ impl ReadFolderAction {
                         if sidekicks_platforms::distribution_of(&folder).is_some() {
                             return Err(io::ErrorKind::InvalidInput.into());
                         }
-                        Ok(Some(FolderReading::Present(DirectoryIdentity::read(
-                            &folder,
-                        )?)))
+                        Ok(Some(FolderReading::Present {
+                            identity: DirectoryIdentity::read(&folder)?,
+                            root: folder,
+                        }))
                     })
                     .await;
                 }
@@ -201,6 +207,8 @@ pub(crate) struct PersonalFolder {
     home: CodexServiceHome,
     /// The login's own spelling on the disk where the provider runs.
     source: PathBuf,
+    /// Resolved root at selection, before a writer may create an absent folder.
+    resolved: Option<PathBuf>,
     /// The selected directory, absent when reads use an empty stand-in.
     identity: Option<DirectoryIdentity>,
     /// Pinned for MCP mutations before startup can create the home or follow a new link.
@@ -208,6 +216,16 @@ pub(crate) struct PersonalFolder {
 }
 
 impl PersonalFolder {
+    /// The login's spelling on its own disk, including while the folder is absent.
+    pub(crate) fn source(&self) -> &Path {
+        &self.source
+    }
+
+    /// Where a reader must find the user layer. A stand-in supplies no personal files.
+    pub(crate) fn original(&self) -> Option<(&Path, DirectoryIdentity)> {
+        self.resolved.as_deref().zip(self.identity)
+    }
+
     /// Bind a read to the installation, the provider's own spelling and its directory.
     /// For a missing home the read-only stand-in never becomes a write destination.
     pub(crate) async fn selection(
@@ -322,17 +340,18 @@ impl CodexServiceRegistry {
             let folder = home.codex_home.clone();
             (home, folder)
         };
-        let identity = match ReadFolderAction::Present(source.clone())
+        let (resolved, identity) = match ReadFolderAction::Present(source.clone())
             .apply(&self.dependencies, guest.map(AsRef::as_ref))
             .await?
         {
-            Some(FolderReading::Present(identity)) => Some(identity),
+            Some(FolderReading::Present { root, identity }) => (Some(root), Some(identity)),
             Some(FolderReading::Selection { .. }) => return Err(changed_folder()),
-            None => None,
+            None => (None, None),
         };
         Ok(PersonalFolder {
             home,
             source,
+            resolved,
             identity,
             location: None,
         })

@@ -76,6 +76,8 @@ struct CodexModelCatalogReader {
     selected_effort: Option<CatalogText>,
     selected_visible: bool,
     programs: Option<crate::daybreak::Programs>,
+    has_daybreak: bool,
+    lacks_program_evidence: bool,
     seen_ids: HashSet<String>,
     seen_cursors: CodexPageCursors,
     pages_read: usize,
@@ -112,7 +114,7 @@ pub(crate) async fn read_codex_service_model_catalog<'a>(
     let thread_id = loaded
         .filter(|_| provider.is_some())
         .map(|(_, id)| id.to_owned());
-    let mut models = read_catalog(connection, None, provider.as_deref())
+    let mut models = read_catalog(connection, None, provider.as_deref(), false)
         .await?
         .models;
     crate::output_speed::filter_enabled_tiers(connection, thread_id, &mut models).await;
@@ -136,7 +138,7 @@ pub(crate) async fn read_codex_model_choices(
         folder,
     )
     .await;
-    let mut models = read_catalog(connection, None, provider.as_deref())
+    let mut models = read_catalog(connection, None, provider.as_deref(), false)
         .await?
         .models;
     crate::output_speed::allow_unlisted_flex(service, account, provider.as_deref(), &mut models);
@@ -168,7 +170,7 @@ pub(crate) async fn read_codex_lead_model(
             listed: None,
         });
     }
-    let catalog = read_catalog(connection, selected, None).await?;
+    let catalog = read_catalog(connection, selected, None, false).await?;
     let Some(model) = catalog.selected_model else {
         return Err(catalog.unreadable("the catalog names no default model"));
     };
@@ -189,8 +191,21 @@ pub(crate) async fn read_codex_turn_catalog<'a>(
     if model.is_some() && selected.is_none() {
         return Ok((Vec::new(), None));
     }
-    let read = read_catalog(connection.into(), selected, provider).await?;
+    let read = read_catalog(connection.into(), selected, provider, model.is_some()).await?;
     Ok((read.models, read.programs))
+}
+
+/// Command availability is account-wide. Only a complete catalog with explicit
+/// programs on every model can confirm that none offer Daybreak.
+pub(crate) async fn read_daybreak_availability(
+    connection: CodexRequests<'_>,
+    provider: &str,
+) -> Result<Option<bool>, DriverError> {
+    let read = read_catalog(connection, None, Some(provider), true).await?;
+    if read.has_daybreak {
+        return Ok(Some(true));
+    }
+    Ok((!read.models.is_empty() && !read.lacks_program_evidence).then_some(false))
 }
 
 /// Resolve Codex's suggested model and its own effort on the same visible row. A missing
@@ -200,7 +215,7 @@ pub(crate) async fn read_lower_credit_model(
 ) -> Result<Option<(ProviderModel, CatalogText)>, DriverError> {
     let target = CatalogText::new(LOWER_CREDIT_MODEL.to_owned())
         .expect("the built-in model slug fits the provider token");
-    let catalog = read_catalog(connection, Some(target), Some(OPENAI_PROVIDER_ID)).await?;
+    let catalog = read_catalog(connection, Some(target), Some(OPENAI_PROVIDER_ID), false).await?;
     if !catalog.selected_visible {
         return Ok(None);
     }
@@ -215,6 +230,7 @@ async fn read_catalog(
     connection: CodexRequests<'_>,
     selected_model: Option<CatalogText>,
     provider: Option<&str>,
+    include_hidden: bool,
 ) -> Result<CodexModelCatalogReader, DriverError> {
     let mut reader = CodexModelCatalogReader {
         selected_model,
@@ -228,7 +244,7 @@ async fn read_catalog(
                 MODEL_LIST_METHOD,
                 &ModelListParams {
                     cursor,
-                    include_hidden: None,
+                    include_hidden: include_hidden.then_some(true),
                     limit: None,
                     model_provider: provider.map(str::to_owned),
                 },
@@ -272,6 +288,7 @@ impl CodexModelCatalogReader {
                 row: index + 1,
             };
             if self.rows_read == CODEX_MODEL_CATALOG_MAX_ROWS {
+                self.lacks_program_evidence = true;
                 self.report_catalog_fault(
                     diagnostics,
                     "data",
@@ -283,6 +300,7 @@ impl CodexModelCatalogReader {
             }
             self.rows_read += 1;
             if let Err(reason) = self.read_row(row, place, diagnostics) {
+                self.lacks_program_evidence = true;
                 self.report_catalog_fault(diagnostics, "data[]", place, None, reason);
             }
         }
@@ -295,6 +313,7 @@ impl CodexModelCatalogReader {
             Ok(None) => Ok(None),
             Ok(Some(cursor)) if page < CODEX_MODEL_CATALOG_MAX_PAGES => Ok(Some(cursor)),
             Ok(Some(_)) => {
+                self.lacks_program_evidence = true;
                 self.report_catalog_fault(
                     diagnostics,
                     "nextCursor",
@@ -305,6 +324,7 @@ impl CodexModelCatalogReader {
                 Ok(None)
             }
             Err(_) => {
+                self.lacks_program_evidence = true;
                 self.report_catalog_fault(
                     diagnostics,
                     "nextCursor",
@@ -337,12 +357,24 @@ impl CodexModelCatalogReader {
         let (effort_levels, effort_levels_incomplete) =
             self.read_effort_levels(row, &id, place, diagnostics);
         let is_default = row.get("isDefault") == Some(&Value::Bool(true));
+        let programs = crate::daybreak::Programs::read(row);
+        self.has_daybreak |= programs
+            .as_ref()
+            .is_some_and(crate::daybreak::Programs::offers_daybreak);
+        self.lacks_program_evidence |= programs.is_none();
+        // A program belongs to the request's model slug. A picker id may be an alias.
+        if self
+            .selected_model
+            .as_ref()
+            .is_some_and(|selected| read_non_empty_string(row, "model") == Some(selected.as_str()))
+        {
+            self.programs = programs;
+        }
         if self
             .selected_model
             .as_ref()
             .map_or(is_default, |selected| selected == &id)
         {
-            self.programs = crate::daybreak::Programs::read(row);
             self.selected_model = Some(id.clone());
             self.selected_effort = read_catalog_text(row, "defaultReasoningEffort");
             self.selected_visible = row.get("hidden") == Some(&Value::Bool(false))
@@ -527,6 +559,8 @@ impl Default for CodexModelCatalogReader {
             selected_effort: None,
             selected_visible: false,
             programs: None,
+            has_daybreak: false,
+            lacks_program_evidence: false,
             seen_ids: HashSet::new(),
             seen_cursors: CodexPageCursors::default(),
             pages_read: 0,

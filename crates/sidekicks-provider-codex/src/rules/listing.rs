@@ -77,7 +77,7 @@ struct RuleReading {
 
 // The rule folders one account home's service reports: for no working folder, then for each
 // attached project's folder, in the projects' order.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct HomeRuleFolders {
     pub(super) home: Vec<CodexRuleFolder>,
     pub(super) projects: Vec<Vec<CodexRuleFolder>>,

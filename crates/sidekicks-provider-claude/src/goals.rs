@@ -22,7 +22,7 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
 use sidekicks_provider::driver::error_causes::{
-    RequestUnanswered, goal_failure_refusal, provider_failure_refusal,
+    RequestUnanswered, actionable_refusal, provider_failure_refusal,
 };
 use sidekicks_provider::driver::session_control::{
     DriverGoalResult, SessionGoalAction, SessionGoalTarget,
@@ -77,7 +77,7 @@ pub(crate) fn check_saved_goal(
     } else {
         return Ok(());
     };
-    Err(goal_failure_refusal(
+    Err(actionable_refusal(
         &DESCRIPTOR.provider_id(),
         reason,
         RefusalCode::ProviderUnavailable,

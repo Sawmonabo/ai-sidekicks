@@ -418,6 +418,7 @@ impl TestCodexSession {
     ) -> CodexSessionEstablishment {
         let spawn_contexts = one_folder::one_folder_spawn_contexts(folder.join("work"));
         let provider_commands = CodexProviderCommandCache::new(
+            Arc::clone(&self.task.ports.run_engine),
             Arc::new(PortRegistration::new("server prompts")),
             Arc::new(|_session_id| None),
             Arc::clone(&services),

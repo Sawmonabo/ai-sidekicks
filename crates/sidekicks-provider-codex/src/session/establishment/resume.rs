@@ -377,7 +377,7 @@ impl CodexSessionEstablishment {
             .iter()
             .map(|listed| listed.id.clone())
             .collect();
-        record.daybreak_enabled = resumed.daybreak_enabled;
+        record.daybreak = resumed.daybreak;
         record.declared_output_speed = resumed.declared_output_speed;
         record.note_resumed_profile(resumed.profile_fallback.take(), resumed.was_held);
         record.thread_paths = resumed.thread_paths;

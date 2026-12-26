@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::{Map, Value};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -20,18 +20,14 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
-use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::contract::params_and_results::ProviderCommandsSubscription;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, OnceReportedDiagnostics,
 };
-use sidekicks_provider::driver::ports::resolve_run_folder;
 use sidekicks_provider::driver::run_control::PickedSkill;
 use sidekicks_provider::driver::session_control::ProviderCommandsListener;
 use sidekicks_provider::driver::session_pack::SkillPack;
-use sidekicks_provider::driver::{
-    ProviderAccountReader, SessionSpawnContextResolver, read_current_account,
-};
+use sidekicks_provider::driver::{ProviderAccountReader, SessionSpawnContextResolver};
+use sidekicks_provider::port::run_host::RunHost;
 use sidekicks_provider::port::server_prompts::ServerPromptPort;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
@@ -39,11 +35,13 @@ use tokio::task::AbortHandle;
 
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{SKILLS_LIST_METHOD, SkillsListParams};
+use crate::service::home::CodexServiceKind;
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 use crate::transport::connection::CodexAppServerConnection;
-use crate::transport::diagnostics::CodexTransportDiagnostic;
+
+mod subscriptions;
 
 /// What one session's list is read from: its service, the account it runs on, its folder and the
 /// run whose list it is.
@@ -62,11 +60,52 @@ pub(crate) struct CodexCommandSource {
     pub(crate) working_directory: Option<String>,
     /// The session's one live run, where one runs.
     pub(crate) run_id: Option<RunId>,
-    /// The live conversation’s model and access setting.
-    pub(crate) daybreak: Option<(String, bool)>,
+    /// The exact connection that supplied the live session's view.
+    pub(crate) connection: Weak<CodexAppServerConnection>,
+    /// A live session or the recorded thread on its own home.
+    pub(crate) daybreak: Option<crate::daybreak::CommandThread>,
 }
 
 impl CodexCommandSource {
+    fn binding(&self) -> ProviderCommandBinding {
+        ProviderCommandBinding {
+            provider_name: DESCRIPTOR.provider_id(),
+            provider_account_id: self.provider_account_id.clone(),
+        }
+    }
+
+    fn list(
+        &self,
+        binding: ProviderCommandBinding,
+        entries: Vec<ProviderCommandEntry>,
+    ) -> ProviderCommandListResponse {
+        let group = ProviderCommandBindingGroup {
+            run_id: self.run_id,
+            binding,
+            entries,
+        };
+        ProviderCommandListResponse {
+            bindings: BoundedVec::new(vec![group]).expect("one group is within the bounds"),
+        }
+    }
+
+    fn is_current(&self) -> bool {
+        self.connection
+            .upgrade()
+            .is_some_and(|dial| match self.service.kind() {
+                CodexServiceKind::Account | CodexServiceKind::Transient => self
+                    .service
+                    .serves_account_on(&self.provider_account_id, &dial),
+                CodexServiceKind::Terminal | CodexServiceKind::Joined => {
+                    !dial.is_closed()
+                        && self
+                            .service
+                            .connection()
+                            .is_ok_and(|current| Arc::ptr_eq(&current, &dial))
+                }
+            })
+    }
+
     /// The source of a session with no live process: `service` on `provider_account_id`'s
     /// account, over `run_folder`, the folder the session's runs work in, `None` where it names
     /// none yet, with no run.
@@ -78,6 +117,10 @@ impl CodexCommandSource {
     ) -> Self {
         Self {
             session_id,
+            connection: service
+                .connection()
+                .map(|dial| Arc::downgrade(&dial))
+                .unwrap_or_default(),
             service,
             provider_account_id,
             working_directory: run_folder.map(|folder| folder.to_string_lossy().into_owned()),
@@ -104,6 +147,7 @@ pub(crate) struct CodexSkillListing {
 /// and the listeners that follow each session's list and, for a session with no live record, a
 /// read at rest on a service the registry holds or starts for that read alone.
 pub(crate) struct CodexProviderCommandCache {
+    run_engine: Arc<PortRegistration<Arc<dyn RunHost>>>,
     server_prompts: Arc<PortRegistration<Arc<dyn ServerPromptPort>>>,
     source_for: CodexCommandSourceLookup,
     registry: Arc<CodexServiceRegistry>,
@@ -112,8 +156,7 @@ pub(crate) struct CodexProviderCommandCache {
     /// The generation a held listing must be read under, counted for the whole cache and never
     /// reset, so a reused session id never matches an earlier read's.
     next_generation: AtomicU64,
-    /// The ticket each send of a list takes as it starts, counted for the whole cache, so a
-    /// listener is handed a list only when it is newer than the last one it was handed.
+    /// A ticket expires as soon as the listener requests a replacement, even if the read fails.
     next_ticket: AtomicU64,
     state: Mutex<CacheState>,
     /// The entry faults already logged, each logged once per kind.
@@ -137,9 +180,12 @@ struct CacheState {
     failing_sessions: HashMap<SessionId, String>,
 }
 
-// The session and the account its listeners named, `None` for the provider's current one, that one
-// read at rest runs for.
-type RestingReadKey = (SessionId, Option<ProviderAccountId>);
+// Each read resolves the latest handle on the relevant home.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct RestingReadKey {
+    session_id: SessionId,
+    account: Option<ProviderAccountId>,
+}
 
 // One read at rest in flight: each listener waiting on it, whether a change came after the read
 // began, so it reads once more before it answers, and its task, dropped with its last waiter.
@@ -167,11 +213,8 @@ enum ListSendReason {
 struct CommandListener {
     id: u64,
     listener: ProviderCommandsListener,
-    /// The account it was subscribed with, which a read at rest reads on; `None` for the
-    /// provider's current one.
-    provider_account_id: Option<ProviderAccountId>,
-    /// The ticket of the last list it was handed, `0` before the first.
-    delivered_ticket: u64,
+    resting: RestingReadKey,
+    requested_ticket: u64,
     stop_watching: Option<Box<dyn FnOnce() + Send>>,
 }
 
@@ -223,6 +266,7 @@ impl CodexProviderCommandCache {
     /// services, in the folder `spawn_contexts` resolves, on the account `provider_accounts` makes
     /// current where the listener names none.
     pub(crate) fn new(
+        run_engine: Arc<PortRegistration<Arc<dyn RunHost>>>,
         server_prompts: Arc<PortRegistration<Arc<dyn ServerPromptPort>>>,
         source_for: CodexCommandSourceLookup,
         registry: Arc<CodexServiceRegistry>,
@@ -230,6 +274,7 @@ impl CodexProviderCommandCache {
         provider_accounts: Arc<PortRegistration<Arc<dyn ProviderAccountReader>>>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            run_engine,
             server_prompts,
             source_for,
             registry,
@@ -249,10 +294,7 @@ impl CodexProviderCommandCache {
         source: &CodexCommandSource,
         live: bool,
     ) -> Result<ProviderCommandListResponse, CodexError> {
-        let binding = ProviderCommandBinding {
-            provider_name: DESCRIPTOR.provider_id(),
-            provider_account_id: source.provider_account_id.clone(),
-        };
+        let binding = source.binding();
         let mut entries = if live {
             self.held_listing_for(source).await?
         } else {
@@ -260,21 +302,30 @@ impl CodexProviderCommandCache {
             self.read_listing(source, &pack, false).await?
         }
         .entries;
-        entries.extend(crate::daybreak::command(source, &binding).await?);
+        entries.extend(
+            crate::daybreak::command(source, &binding)
+                .await
+                .inspect_err(crate::daybreak::report_access_error)
+                .unwrap_or_default(),
+        );
         if let Some(port) = self.server_prompts.port() {
             entries.extend(
                 port.read_prompts(source.session_id, binding.clone(), None)
                     .await,
             );
         }
-        let group = ProviderCommandBindingGroup {
-            run_id: source.run_id,
-            binding,
-            entries,
-        };
-        Ok(ProviderCommandListResponse {
-            bindings: BoundedVec::new(vec![group]).expect("one group is within the bounds"),
-        })
+        if !source.is_current()
+            || (live
+                && (self.source_for)(source.session_id).is_none_or(|now| {
+                    !source.connection.ptr_eq(&now.connection)
+                        || source.provider_account_id != now.provider_account_id
+                        || source.working_directory != now.working_directory
+                        || source.daybreak != now.daybreak
+                }))
+        {
+            return Err(CodexError::Driver(crate::account::switch::changed_service()));
+        }
+        Ok(source.list(binding, entries))
     }
 
     /// Reads the provider after installing `pack`. A pick can arrive before a live list refresh.
@@ -298,139 +349,16 @@ impl CodexProviderCommandCache {
         )
     }
 
-    /// Follows a session's list, idle or busy: `listener` gets the current list once it is read
-    /// and each new one after Codex's skills or a tool server's prompts change, until the
-    /// subscription drops. A session with no live record is read at rest, on
-    /// `provider_account_id`'s account or the provider's current one with none, each time.
-    pub(crate) fn subscribe(
-        self: &Arc<Self>,
-        session_id: SessionId,
-        provider_account_id: Option<ProviderAccountId>,
-        listener: ProviderCommandsListener,
-    ) -> ProviderCommandsSubscription {
-        let id = {
-            let mut state = lock(&self.state);
-            state.next_listener_id += 1;
-            state.next_listener_id
-        };
-        let stop_watching = self.server_prompts.port().map(|port| {
-            let cache = Arc::downgrade(self);
-            let watched_account = provider_account_id.clone();
-            port.watch_prompts(
-                session_id,
-                Arc::new(move || {
-                    if let Some(cache) = cache.upgrade() {
-                        cache.send_list(
-                            session_id,
-                            id,
-                            watched_account.clone(),
-                            ListSendReason::Change,
-                        );
-                    }
-                }),
-            )
-        });
-        lock(&self.state)
-            .listeners
-            .entry(session_id)
-            .or_default()
-            .push(CommandListener {
-                id,
-                listener,
-                provider_account_id: provider_account_id.clone(),
-                delivered_ticket: 0,
-                stop_watching,
-            });
-        self.send_list(
-            session_id,
-            id,
-            provider_account_id,
-            ListSendReason::Subscribe,
-        );
-        let cache = Arc::downgrade(self);
-        ProviderCommandsSubscription::new(move || {
-            let Some(cache) = cache.upgrade() else {
-                return;
-            };
-            let removed = {
-                let mut state = lock(&cache.state);
-                let listeners = state.listeners.entry(session_id).or_default();
-                let removed = listeners
-                    .iter()
-                    .position(|kept| kept.id == id)
-                    .map(|at| listeners.remove(at));
-                if listeners.is_empty() {
-                    state.listeners.remove(&session_id);
-                }
-                // A read at rest no listener waits on any more is dropped, its service with it.
-                state.reads_at_rest.retain(|key, read| {
-                    if key.0 == session_id {
-                        read.waiters.retain(|waiter| waiter.listener_id != id);
-                    }
-                    let is_waited_on = !read.waiters.is_empty();
-                    if !is_waited_on {
-                        read.task.abort();
-                    }
-                    is_waited_on
-                });
-                removed
-            };
-            if let Some(stop_watching) = removed.and_then(|removed| removed.stop_watching) {
-                stop_watching();
-            }
-        })
-    }
-
-    /// Discards a session's held listing after Codex's skills changed, then reads it again for
-    /// its listeners.
-    pub(crate) fn refresh(self: &Arc<Self>, session_id: SessionId) {
-        self.discard_listing(session_id);
-        let listeners: Vec<(u64, Option<ProviderAccountId>)> = lock(&self.state)
-            .listeners
-            .get(&session_id)
-            .map_or_default(|listeners| {
-                listeners
-                    .iter()
-                    .map(|kept| (kept.id, kept.provider_account_id.clone()))
-                    .collect()
-            });
-        for (listener_id, provider_account_id) in listeners {
-            self.send_list(
-                session_id,
-                listener_id,
-                provider_account_id,
-                ListSendReason::Change,
-            );
-        }
-    }
-
-    /// Forgets a closed session: its listing, its generation, its listeners and their watches, and
-    /// its reads at rest, stopped with their services.
-    pub(crate) fn forget_session(&self, session_id: SessionId) {
-        let listeners = {
-            let mut state = lock(&self.state);
-            state.listings.remove(&session_id);
-            state.generation_by_session.remove(&session_id);
-            state.failing_sessions.remove(&session_id);
-            state.reads_at_rest.retain(|key, read| {
-                let is_session_read = key.0 == session_id;
-                if is_session_read {
-                    read.task.abort();
-                }
-                !is_session_read
-            });
-            state.listeners.remove(&session_id).unwrap_or_default()
-        };
-        for stop_watching in listeners.into_iter().filter_map(|kept| kept.stop_watching) {
-            stop_watching();
-        }
-    }
-
     /// Clears a session's listing and generation together; a read in flight then stores nothing.
     pub(crate) fn discard_listing(&self, session_id: SessionId) {
         let mut state = lock(&self.state);
         state.listings.remove(&session_id);
         state.generation_by_session.remove(&session_id);
+        if let Some(listeners) = state.listeners.get_mut(&session_id) {
+            for listener in listeners {
+                listener.requested_ticket = 0;
+            }
+        }
     }
 
     // The held listing, read from the provider if absent. The generation taken before the request
@@ -451,8 +379,9 @@ impl CodexProviderCommandCache {
         };
         let pack = source.service.load_skill_pack(source.session_id).await?;
         let listing = self.read_listing(source, &pack, false).await?;
+        let current = source.is_current();
         let mut state = lock(&self.state);
-        if state.generation_by_session.get(&source.session_id) == Some(&generation) {
+        if current && state.generation_by_session.get(&source.session_id) == Some(&generation) {
             state.listings.insert(source.session_id, listing.clone());
         }
         Ok(listing)
@@ -472,213 +401,6 @@ impl CodexProviderCommandCache {
             reported.report(&rejection.record(session_id));
         }
         Ok(reading.listing)
-    }
-
-    // Reads the session's list and hands it to the listener `listener_id`: a live session's from
-    // its own source, else through the one read at rest in flight for the session on the account
-    // the listener named, begun if none is, which a change marks stale. The ticket taken as the
-    // send starts lets only a list newer than the listener's last one through; a failed read is
-    // reported once until the session's list reads again, and the listener waits for the next
-    // list.
-    fn send_list(
-        self: &Arc<Self>,
-        session_id: SessionId,
-        listener_id: u64,
-        provider_account_id: Option<ProviderAccountId>,
-        reason: ListSendReason,
-    ) {
-        let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
-        if let Some(source) = (self.source_for)(session_id) {
-            let cache = Arc::clone(self);
-            tokio::spawn(async move {
-                let read = cache.compose_provider_command_list(&source, true).await;
-                if let Some(list) = cache.settle_list_read(session_id, read.map_err(Into::into)) {
-                    cache.deliver(session_id, listener_id, ticket, list);
-                }
-            });
-            return;
-        }
-        let key = (session_id, provider_account_id);
-        {
-            let mut state = lock(&self.state);
-            // A listener gone since the send was asked for, its session's close among the ways,
-            // starts no read.
-            let is_listening = state
-                .listeners
-                .get(&session_id)
-                .is_some_and(|listeners| listeners.iter().any(|kept| kept.id == listener_id));
-            if !is_listening {
-                return;
-            }
-            if let Some(read) = state.reads_at_rest.get_mut(&key) {
-                // A listener already waiting takes the newer ticket, so its answer goes out once.
-                let waiting = read
-                    .waiters
-                    .iter_mut()
-                    .find(|held| held.listener_id == listener_id);
-                match waiting {
-                    Some(held) => held.ticket = ticket,
-                    None => read.waiters.push(RestingWaiter {
-                        listener_id,
-                        ticket,
-                    }),
-                }
-                read.is_stale |= reason == ListSendReason::Change;
-                return;
-            }
-            // Spawned under the lock, so the handle kept is this read's: the task waits on the
-            // lock before it can settle.
-            let cache = Arc::clone(self);
-            let task_key = key.clone();
-            let task = tokio::spawn(async move { cache.run_read_at_rest(task_key).await });
-            let read = RestingRead {
-                waiters: vec![RestingWaiter {
-                    listener_id,
-                    ticket,
-                }],
-                is_stale: false,
-                task: task.abort_handle(),
-            };
-            state.reads_at_rest.insert(key, read);
-        }
-    }
-
-    // Runs the read at rest `key` names to its end while any listener waits on it, once more where
-    // a change came after it began, then forgets it and hands its answer to every listener that
-    // waited on it, each under its own ticket, or reports its failure once. A change after that
-    // second read began starts a read of its own once the answer is out, so changes that keep
-    // coming hold no answer back and never run two reads at once.
-    async fn run_read_at_rest(self: &Arc<Self>, key: RestingReadKey) {
-        let (session_id, provider_account_id) = key.clone();
-        let mut has_read_again = false;
-        loop {
-            let read = self
-                .read_list_at_rest(session_id, provider_account_id.clone())
-                .await;
-            let settled = {
-                let mut state = lock(&self.state);
-                if let Some(held) = state.reads_at_rest.get_mut(&key)
-                    && held.is_stale
-                    && !has_read_again
-                {
-                    held.is_stale = false;
-                    has_read_again = true;
-                    continue;
-                }
-                state.reads_at_rest.remove(&key)
-            };
-            let (waiters, is_stale) = settled.map_or_default(|held| (held.waiters, held.is_stale));
-            if let Some(list) = self.settle_list_read(session_id, read) {
-                for waiter in &waiters {
-                    self.deliver(session_id, waiter.listener_id, waiter.ticket, list.clone());
-                }
-            }
-            if is_stale {
-                for waiter in waiters {
-                    self.send_list(
-                        session_id,
-                        waiter.listener_id,
-                        provider_account_id.clone(),
-                        ListSendReason::Subscribe,
-                    );
-                }
-            }
-            return;
-        }
-    }
-
-    // The session's whole list read at rest in the folder its runs work in, Codex's own default
-    // where the session names none yet, with no run, on `provider_account_id`'s home: through the
-    // account's lasting service while it serves, else a service started for the read alone and
-    // stopped once it settles. With no account the provider's current one is read on, on the
-    // switching service where it is up now, which the read never starts, stops or waits for, else
-    // on that account's home. Fails as the folder or the current account cannot be read, as a
-    // service's start fails and as the read fails, a service that goes down mid-read among them.
-    async fn read_list_at_rest(
-        &self,
-        session_id: SessionId,
-        provider_account_id: Option<ProviderAccountId>,
-    ) -> Result<ProviderCommandListResponse, DriverError> {
-        let run_folder = resolve_run_folder(&self.spawn_contexts, session_id).await?;
-        let follows_current = provider_account_id.is_none();
-        let provider_account_id = match provider_account_id {
-            Some(bound) => bound,
-            None => read_current_account(&self.provider_accounts, DESCRIPTOR.provider_id()).await?,
-        };
-        let account = &provider_account_id;
-        let guest = self.registry.session_guest(session_id, account).await?;
-        let folder = run_folder.as_deref();
-        // The `skills/list` and the compose, everything the read sends to the service.
-        let read = |service: Arc<CodexService>| async move {
-            let source = CodexCommandSource::at_rest(session_id, service, account.clone(), folder);
-            Ok::<_, DriverError>(self.compose_provider_command_list(&source, false).await?)
-        };
-        if follows_current
-            && let Some(service) = self.registry.serving_switching_service(guest.as_deref())
-            && !service.is_coming_back()
-        {
-            return Box::pin(read(service)).await;
-        }
-        Box::pin(
-            self.registry
-                .read_on_account_home(account, guest.as_ref(), |service| Box::pin(read(service))),
-        )
-        .await
-    }
-
-    // The list `read` answered for `session_id`; a failure is reported where the session's last
-    // read did not fail too, and answers none, its listeners waiting for the next list.
-    fn settle_list_read(
-        &self,
-        session_id: SessionId,
-        read: Result<ProviderCommandListResponse, DriverError>,
-    ) -> Option<ProviderCommandListResponse> {
-        let error = match read {
-            Ok(list) => {
-                lock(&self.state).failing_sessions.remove(&session_id);
-                return Some(list);
-            }
-            Err(error) => error,
-        };
-        let words = error.to_string();
-        let is_new = {
-            let mut state = lock(&self.state);
-            // A session no one listens to any more, a closed one among them, keeps no entry.
-            !state.listeners.contains_key(&session_id)
-                || state
-                    .failing_sessions
-                    .insert(session_id, words.clone())
-                    .is_none_or(|reported| reported != words)
-        };
-        if is_new {
-            CodexTransportDiagnostic::ProviderCommandListFailed {
-                session_id,
-                error: Box::new(error),
-            }
-            .report();
-        }
-        None
-    }
-
-    // Hands `list` to the listener `listener_id` while it still listens and `ticket` is newer than
-    // the last list it was handed, under the state lock, so an older list never lands after it.
-    fn deliver(
-        &self,
-        session_id: SessionId,
-        listener_id: u64,
-        ticket: u64,
-        list: ProviderCommandListResponse,
-    ) {
-        let mut state = lock(&self.state);
-        if let Some(kept) = state
-            .listeners
-            .get_mut(&session_id)
-            .and_then(|listeners| listeners.iter_mut().find(|held| held.id == listener_id))
-            && ticket > kept.delivered_ticket
-        {
-            kept.delivered_ticket = ticket;
-            (kept.listener)(list);
-        }
     }
 }
 

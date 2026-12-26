@@ -46,9 +46,11 @@ impl CodexChangeAdmission {
 /// A driver call on a session's record. When a call expects an answer, a dropped
 /// `reply` means the session's task let the record go first.
 pub(crate) enum CodexLifecycleCall {
-    /// A refused switch signed out the current payer and a fresh login restored it.
+    /// Recheck payer-dependent facts once a switch or restoration releases its hold.
     LoginRestored {
-        /// The restored account.
+        /// Only a sign-out followed by restoration still owes a tool grant refresh.
+        refresh_tools: bool,
+        /// The confirmed account.
         account: ProviderAccountId,
         /// The connection that acknowledged the new login.
         connection: Arc<CodexAppServerConnection>,

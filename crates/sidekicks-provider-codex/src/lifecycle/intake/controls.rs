@@ -42,6 +42,7 @@ impl CodexSessionIntake {
         let parts = Arc::clone(&self.parts);
         match call {
             CodexLifecycleCall::LoginRestored {
+                refresh_tools,
                 account,
                 connection,
             } => {
@@ -54,7 +55,10 @@ impl CodexSessionIntake {
                         .connection()
                         .is_ok_and(|live| Arc::ptr_eq(&live, &connection))
                 {
-                    self.refresh_account_tools(false);
+                    parts.publish_login(record).await;
+                    if refresh_tools {
+                        self.refresh_account_tools(false);
+                    }
                 }
             }
             CodexLifecycleCall::ReopenAgent { connection, reply } => {
@@ -118,12 +122,8 @@ impl CodexSessionIntake {
                 let _unheard = reply.send(());
             }
             CodexLifecycleCall::ToggleDaybreak { reply } => {
-                let enabled = record.daybreak_enabled;
                 let answer = crate::daybreak::toggle(record).await;
-                if enabled != record.daybreak_enabled {
-                    parts.views.show(record);
-                    parts.provider_commands.refresh(record.session_id);
-                }
+                parts.publish_session(record);
                 let _unheard = reply.send(answer);
             }
             CodexLifecycleCall::MoveLevel {
@@ -182,7 +182,7 @@ impl CodexSessionIntake {
                 if retry || record.thread_settings.auto_memory != Some(switch) {
                     record.thread_settings.auto_memory = Some(switch);
                     parts.config_forks.owe(record);
-                    parts.views.show(record);
+                    parts.publish_session(record);
                 }
                 let _unheard = reply.send(());
             }

@@ -107,8 +107,12 @@ impl CodexDriver {
         &self,
         params: AnswerSessionCommandParams,
     ) -> Result<SessionCommandAnswer, DriverError> {
-        if params.text.trim() != "/daybreak" {
+        let mut words = params.text.split_whitespace();
+        if words.next() != Some("/daybreak") {
             return Ok(SessionCommandAnswer::NotAnswered {});
+        }
+        if words.next().is_some() {
+            return Err(crate::daybreak::refused("Use /daybreak without arguments.").into());
         }
         let session_id = params.session_id;
         self.sessions.config_forks.join(session_id).await;
@@ -364,7 +368,7 @@ impl CodexDriver {
         let rule = &params.rule;
         let read = |service: Arc<CodexService>| async move {
             let connection = service.connection()?;
-            let rule_folders =
+            let (rule_folders, _payer) =
                 read_codex_rule_folders(&service, &connection, Some(project_folder.as_path()))
                     .await?;
             if let Some(guest) = &service.dependencies().guest {
@@ -778,6 +782,7 @@ impl ProviderSettings for CodexDriver {
                 .collect();
             Ok(vec![
                 auto_memory_row(&app_values),
+                crate::daybreak::setting(&app_values),
                 ProviderRow::Setting {
                     id: terminal_reach_row_id(),
                     label: written_text(TERMINAL_REACH_ROW_LABEL),

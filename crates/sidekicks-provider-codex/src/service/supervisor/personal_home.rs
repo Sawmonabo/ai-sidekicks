@@ -187,7 +187,8 @@ impl CodexService {
     }
 
     /// Keep one authorization through a sequence of guarded settings requests.
-    pub(super) fn settings_admission(&self) -> Result<CancellationToken, CodexError> {
+    /// Fail if this launch has not confirmed the current login's policy.
+    pub(crate) fn settings_admission(&self) -> Result<CancellationToken, CodexError> {
         lock(&self.launch_personal_home).login.admission().cloned()
     }
 

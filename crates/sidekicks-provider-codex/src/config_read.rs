@@ -10,7 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::Value;
 use sidekicks_platforms::{HeldFolder, PathRules, real_path, wsl};
 use sidekicks_std::file::bounded_read::{FileSnapshot, read_within_ceiling};
@@ -182,6 +182,7 @@ pub(crate) struct CodexEndpointConfig {
     openai_base_url: Option<String>,
     #[serde(default)]
     model_providers: HashMap<String, CodexModelProviderEndpoint>,
+    features: Option<CodexEndpointFeatures>,
 }
 
 impl CodexEndpointConfig {
@@ -189,12 +190,48 @@ impl CodexEndpointConfig {
     pub(crate) fn provider_id(&self) -> &str {
         self.model_provider.as_deref().unwrap_or(OPENAI_PROVIDER_ID)
     }
+
+    /// A custom endpoint must explicitly use the managed login and forward programs.
+    /// A provider's own bearer credentials take precedence over the account.
+    /// The built-in OpenAI provider allows only catalog URL overrides.
+    pub(crate) fn supports_cyber_access_programs(&self, provider: &str) -> bool {
+        provider == OPENAI_PROVIDER_ID
+            || self.model_providers.get(provider).is_some_and(|entry| {
+                entry.requires_openai_auth == Some(true)
+                    && entry.env_key.is_none()
+                    && entry.experimental_bearer_token.is_none()
+                    && entry.capabilities.as_ref().is_some_and(|capabilities| {
+                        capabilities.cyber_access_programs == Some(true)
+                    })
+            })
+    }
+
+    /// Whether this configuration explicitly enables programs for API keys.
+    pub(crate) fn key_programs_enabled(&self) -> bool {
+        self.features
+            .as_ref()
+            .is_some_and(|features| features.api_key_cyber_access_programs == Some(true))
+    }
+}
+
+#[derive(Deserialize)]
+struct CodexEndpointFeatures {
+    api_key_cyber_access_programs: Option<bool>,
 }
 
 #[derive(Deserialize)]
 struct CodexModelProviderEndpoint {
     #[serde(default)]
     base_url: Option<String>,
+    capabilities: Option<CodexEndpointCapabilities>,
+    requires_openai_auth: Option<bool>,
+    env_key: Option<IgnoredAny>,
+    experimental_bearer_token: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct CodexEndpointCapabilities {
+    cyber_access_programs: Option<bool>,
 }
 
 /// Codex's settings for `cwd` as `connection`'s service resolves them, each layer listed in the

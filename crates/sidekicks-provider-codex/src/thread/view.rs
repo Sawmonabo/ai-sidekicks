@@ -33,7 +33,7 @@ const THREAD_SPAWN_PATH_POINTER: &str = "/subAgent/thread_spawn/agent_path";
 #[derive(Debug)]
 pub(crate) struct CodexThreadView {
     /// The conversation’s saved choice of access program.
-    pub(crate) daybreak_enabled: bool,
+    pub(crate) daybreak_enabled: Option<bool>,
     /// The thread's id, never empty.
     pub(crate) id: String,
     /// The Codex session the thread belongs to.
@@ -150,6 +150,8 @@ struct ThreadMembers {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ThreadReadingMembers {
+    daybreak_enabled: Option<Box<RawValue>>,
+    model_provider: Option<Box<RawValue>>,
     environments: Option<Box<RawValue>>,
     id: Option<Box<RawValue>>,
     name: Option<Box<RawValue>>,
@@ -179,6 +181,10 @@ pub(crate) struct ThreadEnvironment {
 /// A thread as `thread/read` names it, without its turns.
 #[derive(Debug)]
 pub(crate) struct CodexThreadReading {
+    /// The stored Daybreak choice, if Codex reports one.
+    pub(crate) daybreak_enabled: Option<bool>,
+    /// The provider id recorded on this conversation.
+    pub(crate) model_provider: Option<String>,
     /// A missing or unreadable selection cannot prove the executor of a live thread.
     pub(crate) environments: Option<Vec<ThreadEnvironment>>,
     /// The conversation the reply describes.
@@ -245,6 +251,12 @@ pub(crate) fn read_thread_reading(reply: &RawValue) -> Option<CodexThreadReading
         .ephemeral
         .and_then(|ephemeral| serde_json::from_str::<bool>(ephemeral.get()).ok());
     Some(CodexThreadReading {
+        daybreak_enabled: thread
+            .daybreak_enabled
+            .and_then(|value| serde_json::from_str(value.get()).ok()),
+        model_provider: thread
+            .model_provider
+            .and_then(|value| read_codex_given_text(&value)),
         environments: thread
             .environments
             .and_then(|rows| serde_json::from_str(rows.get()).ok()),
@@ -373,7 +385,7 @@ pub(crate) fn read_thread(reply: &RawValue, method: &str) -> Result<CodexThreadV
         .status
         .and_then(|status| read_codex_object::<CodexThreadStatus>(status.get()));
     Ok(CodexThreadView {
-        daybreak_enabled: thread.daybreak_enabled.unwrap_or_default(),
+        daybreak_enabled: thread.daybreak_enabled,
         id,
         session_id,
         status,

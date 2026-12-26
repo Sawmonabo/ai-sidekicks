@@ -12,7 +12,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::search as words;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::error_causes::{RequestUnanswered, goal_failure_refusal};
+use sidekicks_provider::driver::error_causes::{RequestUnanswered, actionable_refusal};
 use sidekicks_provider::driver::ports::{GoalConversation, StartAccount};
 use sidekicks_provider::driver::session_control::{DriverGoalResult, SessionGoalTarget};
 use sidekicks_provider::run::delivery::GoalObservation;
@@ -271,7 +271,7 @@ impl CodexSessionGoals {
 /// would lose this detail.
 pub(super) fn goal_refused(reason: &'static str) -> CodexError {
     CodexError::Driver(
-        goal_failure_refusal(
+        actionable_refusal(
             &crate::DESCRIPTOR.provider_id(),
             reason,
             RefusalCode::ProviderUnavailable,
@@ -524,7 +524,7 @@ pub(super) fn restored_error(error: CodexError, paused: Option<&'static str>) ->
     };
     let recovery = paused.unwrap_or("Previous goal restored · Usage may have reset");
     let unanswered = matches!(failure, DriverError::Unanswered(_));
-    let refusal = goal_failure_refusal(&crate::DESCRIPTOR.provider_id(), recovery, code, failure);
+    let refusal = actionable_refusal(&crate::DESCRIPTOR.provider_id(), recovery, code, failure);
     CodexError::Driver(if unanswered {
         RequestUnanswered { refusal }.into()
     } else {
