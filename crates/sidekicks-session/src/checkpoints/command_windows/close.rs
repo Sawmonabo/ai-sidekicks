@@ -15,7 +15,6 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::port::command_capture::CommandWindowEnd;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_workspace::git::turn_snapshot::command_capture::CommandCaptureAfter;
@@ -575,7 +574,7 @@ impl WindowRecorder {
         let (store, temporary) = match usage {
             ImageUse::Preview => (None, None),
             ImageUse::Record(session_id) | ImageUse::Temporary(session_id, _) => {
-                let owner_folder = session_storage_folder(&self.data_folder, &session_id);
+                let data = self.data_folder.clone();
                 let temporary = match usage {
                     ImageUse::Temporary(_, hold) => Some((session_id, hold)),
                     _ => None,
@@ -586,7 +585,7 @@ impl WindowRecorder {
                     .folder_work()
                     .run_blocking(move || {
                         let _copies = opening;
-                        CopyStore::open(&owner_folder)
+                        CopyStore::open(&data, session_id)
                     })
                     .await
                 {
@@ -763,7 +762,10 @@ fn keep_image(
                 match measure(&candidate) {
                     Ok((hash, _)) => Some((hash, candidate.len() as u64)),
                     Err(error) => {
-                        tracing::warn!(%error, "the CRLF copy could not be kept");
+                        tracing::warn!(
+                            error = &error as &(dyn Error + 'static),
+                            "the CRLF copy could not be kept"
+                        );
                         None
                     }
                 }

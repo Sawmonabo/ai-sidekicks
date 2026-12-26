@@ -2,44 +2,37 @@
 //! `captures/copies` folder, so a content copied twice is kept once. A copy is a clone where the
 //! volume makes one and a byte copy where it cannot; it is written under a temporary name, flushed,
 //! and given its hash's name only whole, never over a copy already there. A copy already there is
-//! taken as it stands, its times untouched, so every keeper holds the session's [`COPIES_LOCK`]
+//! verified without changing its bytes or modification time. Every keeper holds [`COPIES_LOCK`]
 //! shared until a row names its copy, and the orphans walk removes none meanwhile.
 
 use std::collections::HashSet;
-use std::ffi::OsStr;
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, Read, Seek as _, Write};
 use std::mem;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{
-    HeldFolder, PathRules, RegularFileOpen, create_missing_private_folders, create_new_file,
-    file_facts_of, file_mode_of, flush_file, flush_folder, flush_open_file, open_regular_file,
+    HeldFolder, PathRules, RegularFileOpen, file_facts_of, file_mode_of, open_file_identity,
+    open_regular_file,
 };
 use sidekicks_std::cleanup_failures::CleanupFailures;
-use sidekicks_std::file::clone_open_file::{CloneOpenFileError, clone_open_file};
+use sidekicks_std::file::clone_open_file::clone_bytes;
 use sidekicks_std::file::hashing_copy::copy_with_sha256;
-use sidekicks_std::file::publish_without_replacing::{
-    PublishOutcome, blocking_publish_without_replacing,
-};
-use sidekicks_std::file::removal_after_failure::remove_file_after_failure;
 use sidekicks_std::keyed_lock::read_write::{KeyReadHold, KeyedReadWriteLock};
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_std::random_hex::random_hex;
+use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_workspace::git::is_checkout_path;
 use sidekicks_workspace::git::turn_snapshot::capture_folder::CAPTURES_SEGMENT;
 use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 
 use super::put_back::LineCount;
+use super::shadows::{CaptureRoot, ensure_capture_folder};
 
 /// The folder under the captures folder that holds the copies.
 const COPIES_SEGMENT: &str = "copies";
-
-/// The suffix of a copy's temporary name, `.<random>.copying`.
-const TEMPORARY_SUFFIX: &str = ".copying";
 
 /// Each session's copies lock: held shared by every keeper of a copy or a clone, from before it
 /// keeps it until the write of the row that names it returns, and exclusive by the orphans walk
@@ -90,12 +83,6 @@ pub(crate) fn take_unnamed_keep_sessions() -> HashSet<SessionId> {
     mem::take(&mut *lock(&UNNAMED_KEEP_SESSIONS))
 }
 
-/// The mode a byte copy is made with: its owner's alone.
-const BYTE_COPY_MODE: u32 = 0o600;
-
-/// The random bytes in a copy's temporary name, so two copies being written never meet.
-const TEMPORARY_NAME_RANDOM_BYTES: usize = 8;
-
 /// What keeping a copy names as its operation when cleaning up after it fails too.
 const KEEPING: &str = "keeping a checkpoint copy";
 
@@ -103,8 +90,12 @@ const KEEPING: &str = "keeping a checkpoint copy";
 /// runs it off the async workers.
 #[derive(Clone, Debug)]
 pub struct CopyStore {
+    /// The trusted root on this disk, including a guest's mounted data root.
+    data: CaptureRoot,
     /// `<owner>/captures/copies`.
     folder: PathBuf,
+    /// Shared by the disk workers recording a window.
+    held: Arc<HeldFolder>,
 }
 
 /// What stood at a path a copy was asked of.
@@ -131,36 +122,41 @@ pub enum FileCopyOutcome {
     SpecialFile,
 }
 
-/// Why a copy could not be kept. No failure leaves a temporary file behind unless its removal
-/// failed too, which the failure then carries.
+/// Why a copy could not be kept. An unconfirmed publication may leave a
+/// complete unnamed copy for the next orphan walk.
 #[derive(Debug, thiserror::Error)]
 pub enum FileCopyError {
-    /// Opening or reading the file, reading its mode, or making the copy's temporary file, failed
-    /// before anything was written; or flushing the copies folder failed once a copy had its name.
+    /// Selection, reading, verification or the directory flush failed.
     #[error("the checkpoint copy could not be made")]
     Io(#[source] io::Error),
-    /// A step on the copy's temporary file failed once it existed (hashing it, checking for a
-    /// copy already named, flushing or publishing it), with the temporary file's removal's own
-    /// failure beside it.
+    /// Staging or publishing failed, including any failure to remove the payload.
     #[error("the checkpoint copy could not be kept")]
     TemporaryFile(#[source] CleanupFailures<io::Error>),
-    /// The clone failed for a reason other than the volume refusing it.
-    #[error("the file could not be cloned")]
-    Clone(#[source] io::Error),
 }
 
 impl CopyStore {
-    /// Opens the copies folder under `owner_folder`, making it and any missing folder above it
-    /// readable by their owner alone. Fails with the make's error.
-    pub fn open(owner_folder: &Path) -> io::Result<Self> {
-        let folder = copies_folder(owner_folder);
-        create_missing_private_folders(&folder)?;
-        Ok(Self { folder })
+    /// Hold this session's copies directory below the trusted data root, creating
+    /// missing private folders. Fail on links, mount crossings or displacement.
+    pub fn open(data: &Path, session: SessionId) -> io::Result<Self> {
+        Self::open_at(CaptureRoot::Native(data.to_owned()), session)
     }
 
-    /// Where the copy of the content hashed `hash` is kept.
-    pub fn copy_path(&self, hash: &Sha256Hex) -> PathBuf {
-        self.folder.join(hash.as_str())
+    /// Check the store selected by the worker before creating any folder.
+    pub(super) fn open_at(data: CaptureRoot, session: SessionId) -> io::Result<Self> {
+        data.verify()?;
+        let folder = copies_folder(&session_storage_folder(data.path(), &session));
+        let held = ensure_capture_folder(&data, &folder)?;
+        Ok(Self {
+            data,
+            folder,
+            held: Arc::new(held),
+        })
+    }
+
+    fn require_folder(&self) -> io::Result<()> {
+        let selected = self.data.open_folder(&self.folder)?;
+        selected.require_named_entry(&self.folder)?;
+        self.held.require_named_entry(&self.folder)
     }
 
     /// Keep the original from the admitted checkout. File tools limit their paths
@@ -186,6 +182,7 @@ impl CopyStore {
         if !matches!(&outcome, FileCopyOutcome::Copied { .. }) {
             source.require_original().map_err(FileCopyError::Io)?;
         }
+        self.data.verify().map_err(FileCopyError::Io)?;
         let parent = path.parent().expect("a checked file path");
         Ok((parent.to_owned(), outcome))
     }
@@ -194,7 +191,7 @@ impl CopyStore {
         &self,
         root: &Path,
         relative: &Path,
-        require_original: impl FnOnce() -> io::Result<()>,
+        require_original: impl Fn() -> io::Result<()>,
     ) -> Result<FileCopyOutcome, FileCopyError> {
         let file = match open_regular_file(root, relative) {
             Ok(RegularFileOpen::Opened(file)) => file,
@@ -213,7 +210,6 @@ impl CopyStore {
         };
         let facts = file_facts_of(&file).map_err(FileCopyError::Io)?;
         let mode = file_mode_of(&file).map_err(FileCopyError::Io)?;
-        let temporary = self.temporary_path()?;
         let validate = || {
             require_original()?;
             if file_facts_of(&file)? != facts
@@ -225,12 +221,18 @@ impl CopyStore {
             }
             Ok(())
         };
-        let (hash, line_count) = match clone_open_file(&file, &temporary) {
-            Ok(()) => self.keep_clone(&temporary, validate)?,
-            Err(CloneOpenFileError::Refused(_)) => self.keep_bytes(&temporary, &file, validate)?,
-            // A failed clone leaves nothing at the temporary path.
-            Err(CloneOpenFileError::Failed(error)) => return Err(FileCopyError::Clone(error)),
-        };
+        let (hash, line_count) = hash_file(&file, facts.size).map_err(FileCopyError::Io)?;
+        self.publish(
+            &hash,
+            facts.size,
+            Some(&file),
+            |stage| {
+                (&file).rewind()?;
+                io::copy(&mut (&file).take(facts.size), stage)?;
+                Ok(())
+            },
+            validate,
+        )?;
         Ok(FileCopyOutcome::Copied {
             hash,
             mode,
@@ -238,104 +240,121 @@ impl CopyStore {
         })
     }
 
-    /// Keeps every byte of `reader`, returning the copy's hash and line count.
-    pub fn keep_copy_from(&self, reader: impl Read) -> Result<(Sha256Hex, u64), FileCopyError> {
-        self.keep_bytes(&self.temporary_path()?, reader, || Ok(()))
+    /// Keep the complete image and return its content name and line count.
+    /// Fail on a damaged prior copy, displacement or a write error.
+    pub fn keep_copy_from(&self, bytes: &[u8]) -> Result<(Sha256Hex, u64), FileCopyError> {
+        let mut reader = bytes;
+        let image = copy_hashing(&mut reader, &mut io::sink()).map_err(FileCopyError::Io)?;
+        self.publish(
+            &image.0,
+            bytes.len() as u64,
+            None,
+            |stage| stage.write_all(bytes),
+            || Ok(()),
+        )?;
+        Ok(image)
     }
 
-    fn keep_bytes(
-        &self,
-        temporary: &Path,
-        mut reader: impl Read,
-        validate: impl FnOnce() -> io::Result<()>,
-    ) -> Result<(Sha256Hex, u64), FileCopyError> {
-        let mut copy = create_new_file(temporary, BYTE_COPY_MODE).map_err(FileCopyError::Io)?;
-        let (hash, line_count) = copy_hashing(&mut reader, &mut copy)
-            .and_then(|kept| validate().map(|()| kept))
-            .map_err(|failure| {
-                FileCopyError::TemporaryFile(remove_file_after_failure(failure, temporary, KEEPING))
-            })?;
-        self.publish(temporary, &hash, move || flush_open_file(&copy))?;
-        Ok((hash, line_count))
-    }
-
-    // The clone carries its source's read-only bit, so it is flushed by path, which opens it for
-    // writing where a flush needs that.
-    fn keep_clone(
-        &self,
-        temporary: &Path,
-        validate: impl FnOnce() -> io::Result<()>,
-    ) -> Result<(Sha256Hex, u64), FileCopyError> {
-        let (hash, line_count) = File::open(temporary)
-            .and_then(|clone| copy_hashing(&mut &clone, &mut io::sink()))
-            .and_then(|kept| validate().map(|()| kept))
-            .map_err(|failure| {
-                FileCopyError::TemporaryFile(remove_file_after_failure(failure, temporary, KEEPING))
-            })?;
-        self.publish(temporary, &hash, || flush_file(temporary))?;
-        Ok((hash, line_count))
-    }
-
-    // Gives the whole file at `temporary` its hash's name, or removes it when a copy already has
-    // that name. Only a newly named copy is flushed, through `flush`; the folder is flushed either
-    // way, so a copy another writer named is on disk before a row names it.
+    // An existing name, including a competing publication, needs independent
+    // proof of its contents. A new copy must still be the exact staged file.
     fn publish(
         &self,
-        temporary: &Path,
         hash: &Sha256Hex,
-        flush: impl FnOnce() -> io::Result<()>,
+        size: u64,
+        source: Option<&File>,
+        write: impl FnOnce(&mut File) -> io::Result<()>,
+        validate: impl Fn() -> io::Result<()>,
     ) -> Result<(), FileCopyError> {
-        let target = self.copy_path(hash);
-        match target.try_exists() {
-            Ok(true) => {
-                fs::remove_file(temporary).map_err(|removal_failure| {
+        let name = Path::new(hash.as_str());
+        let open = || self.held.open_isolated_file(&self.folder, name);
+        self.require_folder().map_err(FileCopyError::Io)?;
+        let (file, facts) = if let Some(existing) = open().map_err(FileCopyError::Io)? {
+            existing
+        } else {
+            let staged = self
+                .held
+                .create_private_file_while(
+                    &self.folder,
+                    name,
+                    source,
+                    clone_bytes,
+                    |copy, cloned| {
+                        if !cloned {
+                            write(copy)?;
+                            copy.rewind()?;
+                        }
+                        let before = file_facts_of(copy)?;
+                        if before.link_count != 1
+                            || hash_file(copy, size)?.0 != *hash
+                            || file_facts_of(copy)? != before
+                        {
+                            return Err(io::ErrorKind::InvalidData.into());
+                        }
+                        Ok(())
+                    },
+                    || {
+                        self.require_folder()?;
+                        validate()
+                    },
+                )
+                .map_err(|error| {
                     FileCopyError::TemporaryFile(CleanupFailures::new(
-                        removal_failure,
-                        Vec::new(),
+                        error.failure,
+                        error.removal_failure.into_iter().collect(),
                         KEEPING,
                     ))
                 })?;
-                flush_folder(&self.folder).map_err(FileCopyError::Io)?;
-                return Ok(());
+            let (file, opened) = open()
+                .map_err(FileCopyError::Io)?
+                .ok_or_else(|| FileCopyError::Io(io::ErrorKind::NotFound.into()))?;
+            if let Some(stage) = staged {
+                if open_file_identity(&stage).map_err(FileCopyError::Io)? != opened.identity {
+                    return Err(FileCopyError::Io(io::ErrorKind::InvalidData.into()));
+                }
+                // Windows can settle timestamps as the last writer closes.
+                drop(stage);
             }
-            Ok(false) => {}
-            Err(failure) => {
-                return Err(FileCopyError::TemporaryFile(remove_file_after_failure(
-                    failure, temporary, KEEPING,
-                )));
-            }
+            let facts = file_facts_of(&file).map_err(FileCopyError::Io)?;
+            (file, facts)
+        };
+        let check_access = || {
+            self.held
+                .verify_record_target(&self.folder, name, Some(&file))
+        };
+        check_access().map_err(FileCopyError::Io)?;
+        if facts.size != size
+            || facts.link_count != 1
+            || hash_file(&file, size).map_err(FileCopyError::Io)?.0 != *hash
+        {
+            return Err(FileCopyError::Io(io::ErrorKind::InvalidData.into()));
         }
-        if let Err(failure) = flush() {
-            return Err(FileCopyError::TemporaryFile(remove_file_after_failure(
-                failure, temporary, KEEPING,
-            )));
+        self.held.flush(&self.folder).map_err(FileCopyError::Io)?;
+        self.require_folder().map_err(FileCopyError::Io)?;
+        validate().map_err(FileCopyError::Io)?;
+        check_access().map_err(FileCopyError::Io)?;
+        if file_facts_of(&file).map_err(FileCopyError::Io)? != facts {
+            return Err(FileCopyError::Io(io::ErrorKind::InvalidData.into()));
         }
-        // Published or found named by another writer, the copy is flushed with its folder.
-        let (PublishOutcome::Published | PublishOutcome::TargetExists) =
-            blocking_publish_without_replacing(temporary, &target)
-                .map_err(FileCopyError::TemporaryFile)?;
-        flush_folder(&self.folder).map_err(FileCopyError::Io)?;
         Ok(())
     }
+}
 
-    // A new name in the copies folder: `.<random>` and the temporary suffix.
-    fn temporary_path(&self) -> Result<PathBuf, FileCopyError> {
-        let random = random_hex(TEMPORARY_NAME_RANDOM_BYTES)
-            .map_err(|failure| FileCopyError::Io(io::Error::other(failure)))?;
-        Ok(self.folder.join(format!(".{random}{TEMPORARY_SUFFIX}")))
+// The source can change during capture. Never chase a growing file.
+fn hash_file(file: &File, size: u64) -> io::Result<(Sha256Hex, u64)> {
+    if file.metadata()?.len() != size {
+        return Err(io::ErrorKind::InvalidData.into());
     }
+    let mut reader = file.take(size);
+    let image = copy_hashing(&mut reader, &mut io::sink())?;
+    if reader.limit() != 0 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(image)
 }
 
 /// `<owner>/captures/copies`, the folder of `owner_folder`'s copies, made or not.
 pub fn copies_folder(owner_folder: &Path) -> PathBuf {
     owner_folder.join(CAPTURES_SEGMENT).join(COPIES_SEGMENT)
-}
-
-/// Whether `name` in the copies folder is a copy's temporary file, written before the copy has
-/// its hash's name.
-pub fn is_copy_temporary(name: &OsStr) -> bool {
-    name.to_str()
-        .is_some_and(|name| name.starts_with('.') && name.ends_with(TEMPORARY_SUFFIX))
 }
 
 // Writes every byte of `reader` to `writer` and counts the lines as they pass.

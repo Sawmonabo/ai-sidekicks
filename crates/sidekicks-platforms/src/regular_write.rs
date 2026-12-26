@@ -25,6 +25,12 @@ use crate::{
 
 const STAGE_PREFIX: &str = ".write-";
 
+/// The single payload in a directory stage, including writes on a guest mount.
+pub(crate) const STAGE_CONTENTS: &str = "contents";
+
+/// A copy sweep rechecks the listed payload while the native owner holds it.
+pub(crate) type StageCheck<'a> = Option<&'a dyn Fn(&File) -> io::Result<bool>>;
+
 /// Keep the original handle for platforms where mode bits cannot represent access.
 #[derive(Clone, Copy)]
 pub(crate) enum WritePermissions<'a> {
@@ -34,6 +40,9 @@ pub(crate) enum WritePermissions<'a> {
     Regular(ReplacementMode),
     /// Keep the selected file's access list unless private publication was requested.
     Conditional(ConditionalWrite<'a>, Option<u32>),
+    /// On macOS a clone creates the staged file itself, before the writer runs.
+    #[cfg(target_os = "macos")]
+    PrivateClone(&'a File, &'a std::cell::Cell<bool>),
 }
 
 /// The result of checking the destination after the staged file is flushed.
@@ -58,6 +67,8 @@ impl WritePermissions<'_> {
         match self {
             Self::RunFile(_) => Ok(ReplacementMode::Create(crate::RUN_FOLDER_FILE_MODE)),
             Self::Regular(mode) => Ok(mode),
+            #[cfg(target_os = "macos")]
+            Self::PrivateClone(..) => Ok(ReplacementMode::Create(0o600)),
             Self::Conditional(ConditionalWrite::Private(_), _) => {
                 Ok(ReplacementMode::Create(0o600))
             }
@@ -97,6 +108,14 @@ pub fn is_regular_write_stage(name: &str) -> bool {
         && bytes[..middle.start].eq_ignore_ascii_case(STAGE_PREFIX.as_bytes())
         && bytes[middle.end..].eq_ignore_ascii_case(TEMPORARY_SUFFIX.as_bytes())
         && bytes[middle].iter().all(u8::is_ascii_hexdigit)
+}
+
+// Reserve aliases in record directories, but only select the exact spelling
+// created by staging_name for inspection or cleanup.
+fn is_canonical_stage(name: &Path) -> bool {
+    name.to_str().is_some_and(|name| {
+        is_regular_write_stage(name) && !name.bytes().any(|byte| byte.is_ascii_uppercase())
+    })
 }
 
 /// Check the opened directory itself against any earlier selection, then its name.
@@ -169,19 +188,125 @@ pub fn replace_regular_file_while(
 }
 
 impl HeldFolder {
+    /// Create a private file without replacing any entry. A supported clone
+    /// initializes the stage before `fill`. Otherwise `fill` receives an empty
+    /// file. The final check follows the flush. Return the still-open file,
+    /// or none if another entry won. Preserve any cleanup error on failure.
+    pub fn create_private_file_while(
+        &self,
+        parent: &Path,
+        name: &Path,
+        source: Option<&File>,
+        clone_into: impl FnOnce(&File, &File) -> io::Result<()>,
+        fill: impl FnOnce(&mut File, bool) -> io::Result<()>,
+        check: impl FnOnce() -> io::Result<()>,
+    ) -> Result<Option<File>, AtomicWriteError> {
+        use std::io::Seek as _;
+
+        check_child_name(name.as_os_str())?;
+        self.verify_record_target(parent, name, None)?;
+        let permissions = WritePermissions::Conditional(ConditionalWrite::Private(None), None);
+        #[cfg(target_os = "macos")]
+        let cloned = std::cell::Cell::new(false);
+        #[cfg(target_os = "macos")]
+        let permissions = {
+            let _ = clone_into;
+            source.map_or(permissions, |file| {
+                WritePermissions::PrivateClone(file, &cloned)
+            })
+        };
+        let mut staged = None;
+        let written = write_regular_file(
+            parent,
+            name,
+            permissions,
+            Some(self),
+            |file| {
+                #[cfg(target_os = "macos")]
+                let cloned = cloned.get();
+                #[cfg(not(target_os = "macos"))]
+                let cloned = if let Some(source) = source {
+                    match clone_into(source, file) {
+                        Ok(()) => true,
+                        Err(error) => {
+                            crate::read_clone_refusal(source, &parent.join(name), error)?;
+                            file.set_len(0)?;
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                file.rewind()?;
+                fill(file, cloned)?;
+                staged = Some(file.try_clone()?);
+                Ok(())
+            },
+            || {
+                self.verify_record_target(parent, name, None)?;
+                check()?;
+                Ok(RegularFileChange::Create)
+            },
+            |_| Ok(true),
+        )?;
+        Ok(staged.filter(|_| written))
+    }
+
     /// Sweep only in a dedicated app directory where every writer uses
     /// [`ConditionalWrite::Private`] and the stage namespace is reserved.
     /// Skip live, missing or unrecognized stages. Fail on an unsafe parent,
     /// a displaced entry or a filesystem error.
     pub fn remove_idle_write_stage(&self, parent: &Path, name: &Path) -> io::Result<bool> {
+        self.remove_checked_stage(parent, name, None)
+    }
+
+    /// Select an interrupted private copy for the age check. A mounted guest
+    /// can leave a directory stage alongside the host's single-file stages.
+    /// Fail if the stage is displaced, linked or unsafe to read.
+    pub fn open_copy_stage(
+        &self,
+        parent: &Path,
+        name: &Path,
+    ) -> io::Result<Option<(File, crate::FileFacts)>> {
         check_child_name(name.as_os_str())?;
-        if !name.to_str().is_some_and(|name| {
-            is_regular_write_stage(name) && !name.bytes().any(|byte| byte.is_ascii_uppercase())
-        }) {
+        if !is_canonical_stage(name) {
+            return Ok(None);
+        }
+        self.verify_record_target(parent, name, None)?;
+        let path = parent.join(name);
+        if !crate::entry_identity(&path)?.is_folder {
+            return self.open_isolated_file(parent, name);
+        }
+        let stage = HeldFolder::open_stored(parent, &path)?;
+        let opened = stage.open_isolated_file(&path, Path::new(STAGE_CONTENTS))?;
+        self.require_named_entry(parent)?;
+        Ok(opened)
+    }
+
+    /// Remove an idle private copy only if its payload still passes the listing
+    /// check. The caller excludes all keepers, including outstanding guest writes.
+    /// Return false for a missing or busy stage, and fail on unsafe storage.
+    pub fn remove_idle_copy_stage(
+        &self,
+        parent: &Path,
+        name: &Path,
+        check: impl Fn(&File) -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        self.remove_checked_stage(parent, name, Some(&check))
+    }
+
+    fn remove_checked_stage(
+        &self,
+        parent: &Path,
+        name: &Path,
+        check: StageCheck<'_>,
+    ) -> io::Result<bool> {
+        check_child_name(name.as_os_str())?;
+        if !is_canonical_stage(name) {
             return Ok(false);
         }
         self.verify_record_target(parent, name, None)?;
-        match remove_idle_stage(self, parent, name) {
+        match remove_idle_stage(self, parent, name, check) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 self.require_named_entry(parent)?;
                 Ok(false)

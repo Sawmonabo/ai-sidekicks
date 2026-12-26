@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -46,7 +46,7 @@ use super::command_windows::{CommandWindowSettleError, CommandWindows};
 use super::copies::{COPIES_LOCK, copies_folder};
 use super::restore_cuts::FilesPutBack;
 use super::schema::{CheckpointVersionContent, NotKeptReason};
-use super::shadows::ShadowFiles;
+use super::shadows::{CaptureRoot, ShadowFiles};
 pub use super::store::files::HeldFilePlan;
 use super::store::files::{CopyHold, FilePlan, FileRead, read_file_plan};
 use super::store::shadows::ShadowId;
@@ -354,8 +354,13 @@ impl CheckpointFiles {
         if let Some(distribution) = sidekicks_workspace::wsl::distribution_place(place) {
             return Ok(super::distribution::restore(git, distribution, &plan, fork).await?);
         }
-        plan.restore_here(git, self.data_folder.clone(), fork, &self.folder_work)
-            .await
+        plan.restore_here(
+            git,
+            CaptureRoot::Native(self.data_folder.clone()),
+            fork,
+            &self.folder_work,
+        )
+        .await
     }
 }
 
@@ -373,7 +378,7 @@ impl FilePlan {
     pub(in crate::checkpoints) async fn restore_here(
         mut self,
         git: &GitRunner,
-        data_folder: PathBuf,
+        data: CaptureRoot,
         fork: Option<ForkRestore>,
         work: &OwnerFolderWork,
     ) -> Result<FilesPutBack, PutBackError> {
@@ -431,8 +436,11 @@ impl FilePlan {
             None
         };
         Ok(work
-            .run_blocking(move || self.restore(&data_folder, &root, destination.as_ref()))
-            .await?)
+            .run_blocking(move || {
+                data.verify()?;
+                Ok::<_, io::Error>(self.restore(&data, &root, destination.as_ref()))
+            })
+            .await??)
     }
 
     fn action(&self, version: &CheckpointVersion) -> FileAction<'_> {
@@ -477,7 +485,7 @@ impl FilePlan {
     /// Applies this plan to the checked destination by paths relative to the original checkout.
     fn restore(
         &self,
-        data_folder: &Path,
+        data: &CaptureRoot,
         source: &Path,
         fork: Option<&(ForkRestore, ForkChanges)>,
     ) -> FilesPutBack {
@@ -509,7 +517,7 @@ impl FilePlan {
                     counts.skip(version, SessionRestoreSkipReason::AlsoChanged);
                 }
                 FileAction::Restore(origins) => {
-                    match self.restore_path(data_folder, source, fork, version, origins) {
+                    match self.restore_path(data, source, fork, version, origins) {
                         Ok(PathResult::Restored(lines)) => counts.restored(lines),
                         Ok(PathResult::Skipped(reason)) => counts.skip(version, reason),
                         Err(error) => {
@@ -518,6 +526,11 @@ impl FilePlan {
                     }
                 }
             }
+        }
+        // A detached guest store cannot acknowledge the entire plan. Retain
+        // the actual results of paths that already completed.
+        if let Err(error) = data.verify() {
+            failures.push(error.to_string());
         }
         let outcome = counts.outcome();
         if failures.is_empty() {
@@ -533,7 +546,7 @@ impl FilePlan {
 
     fn restore_path(
         &self,
-        data_folder: &Path,
+        data: &CaptureRoot,
         source: &Path,
         fork: Option<&(ForkRestore, ForkChanges)>,
         version: &CheckpointVersion,
@@ -555,6 +568,9 @@ impl FilePlan {
             return Ok(moved);
         }
         let require_original = || {
+            if let CaptureRoot::Mounted(folders) = data {
+                folders.open_mounted_folder(&folders.mounted_data)?;
+            }
             for index in origins {
                 let checkout = self.sources.get(*index).ok_or(io::ErrorKind::InvalidData)?;
                 checkout.source.require_original()?;
@@ -602,7 +618,7 @@ impl FilePlan {
                 (AfterImage::of(&file)?, Some((file, facts)))
             }
         };
-        let owner = session_storage_folder(data_folder, &self.session_id);
+        let owner = session_storage_folder(data.path(), &self.session_id);
         let changed = PathResult::Skipped(SessionRestoreSkipReason::ChangedSinceCapture);
         let baseline = fork.map(|(_, changes)| {
             changes
@@ -626,7 +642,7 @@ impl FilePlan {
                     shadow: Some(id),
                 }),
             ) if facts == seen && mode == permissions && source == target => {
-                Some(self.open_clone(data_folder, *id)?)
+                Some(self.open_clone(data, *id)?)
             }
             // A fresh fork has no saved clone of its own current large file.
             (AfterImage::Large { .. }, _) => return Ok(changed),
@@ -693,14 +709,21 @@ impl FilePlan {
                 mode,
                 line_count,
             } => {
-                let mut copy = open_image(&copies_folder(&owner), hash.as_str())?;
+                let folder = copies_folder(&owner);
+                let held = data.open_folder(&folder)?;
+                let (copy, facts) = held
+                    .open_isolated_file(&folder, Path::new(hash.as_str()))?
+                    .ok_or(io::ErrorKind::NotFound)?;
+                held.verify_record_target(&folder, Path::new(hash.as_str()), Some(&copy))?;
                 if !replace_regular_file_while(
                     target,
                     relative,
                     ReplacementMode::Exact(*mode),
                     |file| {
-                        let digest = copy_with_sha256(&mut copy, file, |_| {})?;
-                        if base16ct::lower::encode_string(&digest) != hash.as_str() {
+                        let digest = copy_with_sha256(&mut (&copy).take(facts.size), file, |_| {})?;
+                        if base16ct::lower::encode_string(&digest) != hash.as_str()
+                            || file_facts_of(&copy)? != facts
+                        {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 "The saved file is damaged",
@@ -718,7 +741,7 @@ impl FilePlan {
                 shadow_id,
                 line_count,
             } => {
-                let mut image = self.open_clone(data_folder, *shadow_id)?;
+                let mut image = self.open_clone(data, *shadow_id)?;
                 let mut lines = *line_count;
                 if !replace_regular_file_while(
                     target,
@@ -742,7 +765,7 @@ impl FilePlan {
         Ok(PathResult::Restored(lines))
     }
 
-    fn open_clone(&self, data_folder: &Path, id: ShadowId) -> io::Result<File> {
+    fn open_clone(&self, data: &CaptureRoot, id: ShadowId) -> io::Result<File> {
         let shadow = self
             .shadows
             .get(&id)
@@ -753,7 +776,7 @@ impl FilePlan {
             return Err(io::ErrorKind::InvalidData.into());
         }
         ShadowFiles {
-            data: data_folder,
+            data,
             session: self.session_id,
             volumes: &self.volumes,
         }
@@ -784,15 +807,6 @@ fn parents_stand(target: &Path, parent: &Path) -> io::Result<bool> {
         }
     }
     Ok(real_path(&path)? == path)
-}
-
-fn open_image(folder: &Path, name: &str) -> io::Result<File> {
-    match open_regular_file(folder, Path::new(name))? {
-        RegularFileOpen::Opened(file) => Ok(file),
-        RegularFileOpen::Link | RegularFileOpen::Gone | RegularFileOpen::SpecialFile => Err(
-            io::Error::other("The saved file is missing or no longer a regular file"),
-        ),
-    }
 }
 
 /// Stream a clone into the destination while counting its lines.

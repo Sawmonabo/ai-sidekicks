@@ -29,7 +29,7 @@ use crate::checkpoints::after_images::{AfterImage, read_images, read_path};
 use crate::checkpoints::put_back::copy_counting_lines;
 use crate::checkpoints::schema::NotKeptReason;
 use crate::checkpoints::shadows::{
-    ShadowComparison, ShadowFiles, compare_shadow, compare_shadow_prefix,
+    CaptureRoot, ShadowComparison, ShadowFiles, compare_shadow, compare_shadow_prefix,
 };
 use crate::checkpoints::store::shadows::{Shadow, ShadowContent, ShadowId, VolumeFolder};
 
@@ -95,7 +95,7 @@ impl WindowRecorder {
             )
             .await;
         }
-        let data = self.data_folder.clone();
+        let data = CaptureRoot::Native(self.data_folder.clone());
         let source = inspection.source.clone();
         source
             .read_checked(self.packing.git(), async {
@@ -110,7 +110,7 @@ impl WindowRecorder {
 
 impl Inspection {
     /// Use the checkout's own path rules even for names that resemble separators elsewhere.
-    pub(in crate::checkpoints) fn read(self, data: &Path) -> io::Result<Report> {
+    pub(in crate::checkpoints) fn read(self, data: &CaptureRoot) -> io::Result<Report> {
         let files = ShadowFiles {
             data,
             session: self.session,

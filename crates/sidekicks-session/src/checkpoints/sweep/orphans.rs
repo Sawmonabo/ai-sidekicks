@@ -13,7 +13,7 @@ use std::error::Error;
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 use jiff::{SignedDuration, Timestamp};
@@ -25,7 +25,8 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_platforms::{
-    DirectoryIdentity, EntryIdentity, HeldFolder, entry_changed_at, open_file_identity, wsl,
+    DirectoryIdentity, EntryIdentity, HeldFolder, entry_changed_at, is_regular_write_stage,
+    open_file_identity, wsl,
 };
 use sidekicks_provider::cloud::store::BRING_BACK_SESSIONS;
 use sidekicks_std::missing_entry::{MissingEntry as _, is_gone};
@@ -38,9 +39,7 @@ use sidekicks_store::database::stored_column::text_column;
 use tokio_util::sync::CancellationToken;
 
 use super::{CheckpointSweep, CheckpointSweepCounts, CheckpointSweepError};
-use crate::checkpoints::copies::{
-    COPIES_LOCK, copies_folder, is_copy_temporary, take_unnamed_keep_sessions,
-};
+use crate::checkpoints::copies::{COPIES_LOCK, copies_folder, take_unnamed_keep_sessions};
 use crate::checkpoints::distribution;
 use crate::checkpoints::shadows::large_folder;
 use crate::checkpoints::store::copy_hashes;
@@ -52,6 +51,10 @@ use crate::checkpoints::volume_folders::{
 /// How long since its last change a file no row names waits before it is taken for an orphan.
 /// Keepers also hold the copies lock through the write that names each file.
 const ORPHAN_AGE: Duration = Duration::from_hours(1);
+
+// Removal is opportunistic. Do not consume a foreground edit's copy deadline
+// waiting for a congested writer. An unfinished walk retries next sweep.
+const REMOVAL_FLUSH_BOUND: Duration = Duration::from_millis(100);
 
 /// How far before the previous walk's start a session's last activity still has it walked, past
 /// any lag between an activity's time and its row's write.
@@ -316,6 +319,15 @@ impl CheckpointSweep {
         let Some(hold) = COPIES_LOCK.try_write(session_id) else {
             return Ok(true);
         };
+        // Cancellation releases a keeper's hold, but cannot withdraw an enqueued
+        // version or cloud claim. Settle those writes before rereading the names
+        // of old copies that may just have been reused.
+        if tokio::time::timeout(REMOVAL_FLUSH_BOUND, self.deps.writer.flush())
+            .await
+            .is_err()
+        {
+            return Ok(true);
+        }
         let mut names = self.read_kept_names(session_id).await?;
         let remote = names.take_volume_names();
         if wsl::check_writes(spawner, Some(&owner)).is_err() {
@@ -323,11 +335,18 @@ impl CheckpointSweep {
         }
         let data = self.deps.data_folder.clone();
         let candidates = listing.candidates;
+        // Cancellation of the walk cannot release a stage to a keeper while
+        // the disk worker is still removing it.
+        let hold = Arc::new(hold);
+        let removing = hold.clone();
         let removed = self
             .deps
             .packing
             .folder_work()
-            .run_blocking(move || remove_unnamed(session_id, candidates, &names, Some(&data)))
+            .run_blocking(move || {
+                let _hold = removing;
+                remove_unnamed(session_id, candidates, &names, Some(&data))
+            })
             .await;
         let mut retry_remote = false;
         if !clones.candidates.is_empty()
@@ -572,14 +591,17 @@ fn list_folder(
             continue;
         }
         let path = folder.join(&entry);
-        let listed = match held
-            .open_isolated_file(folder, Path::new(&entry))
-            .and_then(|opened| {
-                let Some((file, facts)) = opened else {
-                    return Ok(None);
-                };
-                Ok(Some((facts.identity, entry_changed_at(&file.metadata()?)?)))
-            }) {
+        let opened = if place.is_stage(&entry) {
+            held.open_copy_stage(folder, Path::new(&entry))
+        } else {
+            held.open_isolated_file(folder, Path::new(&entry))
+        };
+        let listed = match opened.and_then(|opened| {
+            let Some((file, facts)) = opened else {
+                return Ok(None);
+            };
+            Ok(Some((facts.identity, entry_changed_at(&file.metadata()?)?)))
+        }) {
             Ok(listed) => listed,
             Err(gone) if is_gone(&gone) => None,
             Err(failure) => {
@@ -647,10 +669,18 @@ fn remove_unnamed(
                 &local
             };
             held.require_identity(parent, candidate.parent)?;
-            remove_kept_file(held, parent, Path::new(name), |file| {
+            let unchanged = |file: &std::fs::File| {
                 Ok(open_file_identity(file)? == candidate.identity
                     && entry_changed_at(&file.metadata()?)? == candidate.changed_at)
-            })
+            };
+            if candidate.place.is_stage(name) {
+                if !held.remove_idle_copy_stage(parent, Path::new(name), unchanged)? {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                Ok(())
+            } else {
+                remove_kept_file(held, parent, Path::new(name), unchanged)
+            }
         };
         match remove() {
             Ok(()) => removal.entries_removed += 1,
@@ -680,12 +710,16 @@ fn log_unread(session_id: SessionId, path: &Path, failure: &io::Error) {
 }
 
 impl PlaceNaming {
+    fn is_stage(self, name: &OsStr) -> bool {
+        matches!(self, Self::Copy) && name.to_str().is_some_and(is_regular_write_stage)
+    }
+
     // Whether `names` names the file `name` of a place of this naming: `None` for a name not of
     // the store's naming, `Some(false)` for an unnamed one, a copy's temporary included.
     fn is_named(self, names: &KeptNames, name: &OsStr) -> Option<bool> {
         match self {
             Self::Copy => {
-                if is_copy_temporary(name) {
+                if self.is_stage(name) {
                     return Some(false);
                 }
                 let name = name.to_str()?;

@@ -13,7 +13,6 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::port::edit_checkpoint::{
     AdmittedEdit, EditCapture, EditCheckpoint, EditCheckpointRequest, EditReceipt,
 };
-use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, DatabaseReadPool};
 use sidekicks_store::database::stored_column::returned_integer;
 use sidekicks_store::database::writer::DatabaseWriter;
@@ -265,11 +264,12 @@ impl EditCheckpoints {
                 .await
                 .map_err(FileCopyError::Io)??
         } else {
-            let owner_folder = session_storage_folder(&self.data_folder, &session_id);
+            let data = self.data_folder.clone();
             self.folder_work
                 .run_blocking(move || {
                     let _capture = capture;
-                    let copies = CopyStore::open(&owner_folder).map_err(EditCopyError::Folder)?;
+                    let copies =
+                        CopyStore::open(&data, session_id).map_err(EditCopyError::Folder)?;
                     let (parent, copied) = copies.keep_file_copy(&source, &path)?;
                     Ok::<_, EditCopyError>((parent, copied, guard))
                 })

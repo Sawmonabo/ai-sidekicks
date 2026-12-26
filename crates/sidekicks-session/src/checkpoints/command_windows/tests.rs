@@ -5,6 +5,7 @@ use super::bare_opening;
 use super::test_fixture::Fixture;
 use crate::checkpoints::restore_cuts::FilesPutBack;
 use crate::checkpoints::schema::{CheckpointVersionContent, NotKeptReason};
+use crate::checkpoints::shadows::CaptureRoot;
 use crate::checkpoints::store::files::read_file_plan;
 use crate::checkpoints::store::kept::read_kept_checkpoint;
 use crate::checkpoints::store::shadows::{
@@ -141,7 +142,7 @@ async fn a_large_file_a_command_changes_keeps_its_shadow_and_takes_a_fresh_one()
     let restored = plan
         .restore_here(
             fixture.packing.git(),
-            fixture.data_folder.clone(),
+            CaptureRoot::Native(fixture.data_folder.clone()),
             None,
             &sidekicks_workspace::git::turn_snapshot::folder_work::OwnerFolderWork::default(),
         )

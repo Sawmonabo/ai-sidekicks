@@ -144,7 +144,7 @@ impl HeldFolder {
 
     /// Confirm ownership of the destination folder and any selected record.
     /// Refuse changes of identity, extra links or another account's write access.
-    pub(crate) fn verify_record_target(
+    pub fn verify_record_target(
         &self,
         folder: &Path,
         name: &Path,

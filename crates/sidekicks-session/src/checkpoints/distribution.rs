@@ -26,7 +26,7 @@ use super::command_windows::inspection::{Inspection, Report};
 use super::command_windows::large::{ShadowUpdate, UpdatedShadows, register_volume};
 use super::copies::{CopyStore, FileCopyOutcome};
 use super::restore_cuts::FilesPutBack;
-use super::shadows::ShadowPlaces;
+use super::shadows::{CaptureRoot, ShadowPlaces};
 use super::store::files::FilePlan;
 use super::store::shadows::{Shadow, VolumeFolder};
 use super::sweep::orphans::{self, KeptNames, OrphanCandidate, SessionListing, SessionRemoval};
@@ -264,12 +264,12 @@ fn check_guest_path(folder: &VolumeFolder, session: SessionId) -> io::Result<()>
 // to a different folder, or let a partial frame precede a completion reply.
 fn take_on_volume(
     mut stream: WslStream,
-    data: &Path,
+    data: CaptureRoot,
     session: SessionId,
     folders: Vec<VolumeFolder>,
     update: ShadowUpdate,
 ) -> io::Result<(WslStream, UpdatedShadows)> {
-    let mut places = ShadowPlaces::open(data, session, folders)?;
+    let mut places = ShadowPlaces::open_at(data, session, folders)?;
     let rows = update.take(&mut places, |folder| {
         tokio::runtime::Handle::current().block_on(async {
             tokio::time::timeout(wsl::CALL_DEADLINE, async {
@@ -291,13 +291,13 @@ pub async fn serve(
     mut stream: WslStream,
 ) -> io::Result<()> {
     let Request(work) = serde_json::from_value(arguments)?;
-    let data = wsl::guest_folders(git.spawner())?.mounted_data.clone();
+    let data = CaptureRoot::Mounted(wsl::guest_folders(git.spawner())?.clone());
     match work {
         Work::Keep(session) => {
             let (source, path): (CheckoutSource, PathBuf) = stream.read_reply().await?;
             absolute(&path)?;
             let copied = tokio::task::spawn_blocking(move || {
-                let copies = CopyStore::open(&session_storage_folder(&data, &session))?;
+                let copies = CopyStore::open_at(data, session)?;
                 copies
                     .keep_file_copy(&source, &path)
                     .map_err(io::Error::other)
@@ -344,7 +344,13 @@ pub async fn serve(
             let source = input.source.clone();
             let report = source
                 .read_checked(git, async {
-                    tokio::task::spawn_blocking(move || input.read(&data)).await?
+                    tokio::task::spawn_blocking(move || {
+                        data.verify()?;
+                        let report = input.read(&data)?;
+                        data.verify()?;
+                        Ok(report)
+                    })
+                    .await?
                 })
                 .await?;
             stream.reply(&report).await
@@ -353,10 +359,11 @@ pub async fn serve(
             let (folders, update): (Vec<VolumeFolder>, ShadowUpdate) = stream.read_reply().await?;
             let source = update.source.clone();
             let mut reply = None;
+            let selected = data.clone();
             let rows = source
                 .read_checked(git, async {
                     let (stream, rows) = tokio::task::spawn_blocking(move || {
-                        take_on_volume(stream, &data, session, folders, update)
+                        take_on_volume(stream, selected, session, folders, update)
                     })
                     .await??;
                     reply = Some(stream);
@@ -366,6 +373,15 @@ pub async fn serve(
             let Some(mut stream) = reply else {
                 return rows.map(drop);
             };
+            // A registration check may already have sent a frame. On a lost
+            // mount still send a complete failure, so the host can settle the write.
+            let rows = match rows {
+                Ok(rows) => tokio::task::spawn_blocking(move || data.verify().map(|()| rows))
+                    .await
+                    .map_err(io::Error::other)
+                    .flatten(),
+                Err(error) => Err(error),
+            };
             stream.finish_write::<VolumeFolder, _>(rows).await
         }
         Work::Reclaim {
@@ -374,8 +390,9 @@ pub async fn serve(
             unused,
         } => {
             tokio::task::spawn_blocking(move || {
-                let places = ShadowPlaces::open(&data, session, folders)?;
-                super::command_windows::large::reclaim(&places, &unused)
+                let places = ShadowPlaces::open_at(data.clone(), session, folders)?;
+                super::command_windows::large::reclaim(&places, &unused)?;
+                data.verify()
             })
             .await??;
             stream.reply(&()).await

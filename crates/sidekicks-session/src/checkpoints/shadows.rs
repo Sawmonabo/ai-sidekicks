@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_platforms::wsl::GuestFolders;
 use sidekicks_platforms::{
     CloneRefusal, FILE_CHANGE_TIMES_MAY_MISS_WRITES, FileFacts, HeldFolder, RegularFileOpen,
     Volume, VolumeId, check_mount_path, check_private_run_folder, contains_location,
@@ -35,6 +36,41 @@ use crate::checkpoints::volume_folders::{
 /// The folder under the captures folder that holds the clones on the owner's volume.
 const LARGE_SEGMENT: &str = "large";
 
+/// The data root selected for checkpoint work on this disk. Guest workers
+/// retain the same mount handles as the connection that admitted the work.
+#[derive(Clone, Debug)]
+pub(super) enum CaptureRoot {
+    Native(PathBuf),
+    Mounted(GuestFolders),
+}
+
+impl CaptureRoot {
+    /// The base path used to derive the session's folder names.
+    pub(super) fn path(&self) -> &Path {
+        match self {
+            Self::Native(data) => data,
+            Self::Mounted(folders) => &folders.mounted_data,
+        }
+    }
+
+    /// Confirm the guest runtime and store at the boundaries of a disk operation.
+    pub(super) fn verify(&self) -> io::Result<()> {
+        match self {
+            Self::Native(_) => Ok(()),
+            Self::Mounted(folders) => folders.verify(),
+        }
+    }
+
+    /// Open through the original root, refusing links, changed mounts or a
+    /// folder that no longer belongs to the mounted Windows store.
+    pub(super) fn open_folder(&self, path: &Path) -> io::Result<HeldFolder> {
+        match self {
+            Self::Native(data) => HeldFolder::open_stored(data, path),
+            Self::Mounted(folders) => folders.open_mounted_folder(path),
+        }
+    }
+}
+
 /// Where one session's shadows are cloned: the owner's `captures/large` folder, and the session's
 /// own folders on other volumes with each clone folder's time precision once probed. Made once per
 /// session and kept for its life, so a folder is found or made and probed once.
@@ -43,7 +79,7 @@ pub struct ShadowPlaces {
     /// The session whose shadows these are.
     session_id: SessionId,
     /// The trusted root used to select this session's local folders on each access.
-    data_folder: PathBuf,
+    data: CaptureRoot,
     /// `<owner>/captures/large`.
     capture_folder: PathBuf,
     /// The session's folders, `<user folder>/<session id>`, on each volume other than the owner's.
@@ -72,8 +108,22 @@ impl ShadowPlaces {
         session_id: SessionId,
         volume_folders: Vec<VolumeFolder>,
     ) -> io::Result<Self> {
-        let capture_folder = large_folder(&session_storage_folder(data_folder, &session_id));
-        ensure_capture_folder(data_folder, &capture_folder)?;
+        Self::open_at(
+            CaptureRoot::Native(data_folder.to_owned()),
+            session_id,
+            volume_folders,
+        )
+    }
+
+    /// Bind the selected store before creating or reading any local ancestor.
+    pub(super) fn open_at(
+        data: CaptureRoot,
+        session_id: SessionId,
+        volume_folders: Vec<VolumeFolder>,
+    ) -> io::Result<Self> {
+        data.verify()?;
+        let capture_folder = large_folder(&session_storage_folder(data.path(), &session_id));
+        ensure_capture_folder(&data, &capture_folder)?;
         let mut session_folders: HashMap<VolumeId, Vec<VolumeFolder>> = HashMap::new();
         for known in volume_folders {
             if known.session_id != session_id {
@@ -86,7 +136,7 @@ impl ShadowPlaces {
         }
         Ok(Self {
             session_id,
-            data_folder: data_folder.to_owned(),
+            data,
             capture_folder,
             session_folders,
             time_precisions: HashMap::new(),
@@ -182,7 +232,9 @@ impl ShadowPlaces {
                 return Some(not_kept(NotKeptReason::Failed, None));
             }
         };
-        let in_capture_folder = HeldFolder::open_stored(&self.data_folder, &self.capture_folder)
+        let in_capture_folder = self
+            .data
+            .open_folder(&self.capture_folder)
             .map_err(CloneOpenFileError::Failed)
             .and_then(|held| {
                 let path = clone_into(&file, &held, &self.capture_folder, shadow_id)?;
@@ -380,7 +432,7 @@ impl ShadowPlaces {
             };
             Ok(held)
         } else if parent == self.capture_folder {
-            HeldFolder::open_stored(&self.data_folder, parent)
+            self.data.open_folder(parent)
         } else {
             return Err(ErrorKind::InvalidInput.into());
         };
@@ -417,12 +469,13 @@ impl ShadowPlaces {
     }
 }
 
-// Create missing ancestors only through their selected parent. A concurrent
-// creator can win the name, so open the result again from the trusted root.
-fn ensure_capture_folder(data: &Path, path: &Path) -> io::Result<HeldFolder> {
-    match HeldFolder::open_stored(data, path) {
+/// Create missing ancestors only through their selected parent. A concurrent
+/// creator can win the name, so open the result again from the trusted root.
+/// Refuse unsafe or unreadable ancestors.
+pub(super) fn ensure_capture_folder(data: &CaptureRoot, path: &Path) -> io::Result<HeldFolder> {
+    match data.open_folder(path) {
         Ok(held) => return Ok(held),
-        Err(error) if error.kind() == ErrorKind::NotFound && path != data => {}
+        Err(error) if error.kind() == ErrorKind::NotFound && path != data.path() => {}
         Err(error) => return Err(error),
     }
     let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
@@ -433,7 +486,7 @@ fn ensure_capture_folder(data: &Path, path: &Path) -> io::Result<HeldFolder> {
     {
         return Err(error);
     }
-    HeldFolder::open_stored(data, path)
+    data.open_folder(path)
 }
 
 /// `<owner>/captures/large`, the folder of `owner_folder`'s clones on its own volume, made or not.
@@ -471,7 +524,7 @@ const SHADOW_PREFIX_BYTES: usize = 4096;
 
 /// The session's clone locations for inspection and Undo.
 pub(super) struct ShadowFiles<'a> {
-    pub(super) data: &'a Path,
+    pub(super) data: &'a CaptureRoot,
     pub(super) session: SessionId,
     pub(super) volumes: &'a [VolumeFolder],
 }
@@ -492,7 +545,9 @@ impl ShadowFiles<'_> {
         let name = shadow.shadow_id.text();
         let name = Path::new(name.as_str());
         let local = |folder: PathBuf| -> io::Result<File> {
-            let (file, _) = HeldFolder::open_stored(self.data, &folder)?
+            let (file, _) = self
+                .data
+                .open_folder(&folder)?
                 .open_isolated_file(&folder, name)?
                 .ok_or(ErrorKind::NotFound)?;
             Ok(file)
@@ -506,11 +561,15 @@ impl ShadowFiles<'_> {
                 name,
             )? {
                 Some(file) => file,
-                None => local(restored_clone_folder(self.data, &self.session, volume))?,
+                None => local(restored_clone_folder(
+                    self.data.path(),
+                    &self.session,
+                    volume,
+                ))?,
             }
         } else {
             local(large_folder(&session_storage_folder(
-                self.data,
+                self.data.path(),
                 &self.session,
             )))?
         };

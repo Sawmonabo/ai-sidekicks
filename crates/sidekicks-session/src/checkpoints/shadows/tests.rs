@@ -13,8 +13,8 @@ use sidekicks_std::file::time_precision::COARSEST_TIME_PRECISION;
 use sidekicks_store::data_folder::session_storage_folder;
 
 use super::{
-    ShadowComparison, ShadowFiles, ShadowPlaces, compare_shadow, compare_shadow_prefix,
-    large_folder,
+    CaptureRoot, ShadowComparison, ShadowFiles, ShadowPlaces, compare_shadow,
+    compare_shadow_prefix, large_folder,
 };
 use crate::checkpoints::schema::NotKeptReason;
 use crate::checkpoints::store::shadows::{Shadow, ShadowContent, ShadowId, VolumeFolder};
@@ -134,12 +134,12 @@ fn a_coarse_timestamp_collision_requires_byte_evidence_before_saving_a_version()
     let scratch = tempfile::tempdir().expect("a scratch folder");
     let path = scratch.path().join("large");
     let files = ShadowFiles {
-        data: scratch.path(),
+        data: &CaptureRoot::Native(scratch.path().to_owned()),
         session: session_id(),
         volumes: &[],
     };
     let shadow_id = ShadowId::mint();
-    let folder = large_folder(&session_storage_folder(files.data, &files.session));
+    let folder = large_folder(&session_storage_folder(files.data.path(), &files.session));
     create_missing_private_folders(&folder).expect("the capture folder is made");
     let clone = folder.join(shadow_id.text().as_str());
     fs::write(&clone, b"before").expect("the capture keeps the original bytes");

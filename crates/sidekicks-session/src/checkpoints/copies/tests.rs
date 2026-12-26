@@ -1,6 +1,8 @@
 use std::ffi::OsString;
 use std::fs;
 
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::{is_superuser, make_unreadable};
 
 use super::{CopyStore, FileCopyError};
@@ -15,7 +17,8 @@ fn an_unreadable_file_is_an_error_never_an_absence() {
     let source = owner.path().join("source");
     fs::write(&source, b"abc").expect("the source is written");
     let _unreadable = make_unreadable(&source).expect("the source is made unreadable");
-    let store = CopyStore::open(owner.path()).expect("the copies folder opens");
+    let session = SessionId::try_from(mint_uuid_v7()).expect("a session id");
+    let store = CopyStore::open(owner.path(), session).expect("the copies folder opens");
 
     let failure = store
         .keep_relative(owner.path(), std::path::Path::new("source"), || Ok(()))

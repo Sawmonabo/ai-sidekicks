@@ -464,15 +464,14 @@ pub(crate) fn write_regular_file(
     }
     let staging = StagingFolder::for_write(&folder, permissions)?;
     let temporary = private_stage::CONTENTS;
-    let flags = OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC | OFlag::O_WRONLY;
-    let initial_mode = match mode {
-        ReplacementMode::Exact(_) => Mode::S_IRUSR | Mode::S_IWUSR,
-        ReplacementMode::Create(bits) => Mode::from_bits_truncate(bits),
-    };
-    let descriptor =
-        openat(&staging.folder, temporary, flags, initial_mode).map_err(io::Error::from)?;
-    let mut file = File::from(descriptor);
+    let mut file = staging.create_payload(permissions, mode)?;
     let written = (|| -> io::Result<bool> {
+        #[cfg(target_os = "macos")]
+        if let WritePermissions::PrivateClone(_, cloned) = permissions
+            && cloned.get()
+        {
+            staging.protect_clone(&file)?;
+        }
         permissions.verify_payload_access(&file)?;
         write(&mut file)?;
         if let ReplacementMode::Exact(bits) = mode {
@@ -496,6 +495,7 @@ pub(crate) fn write_regular_file(
         }
         verify_private_parent(&staging.folder)?;
         permissions.verify_payload_access(&file)?;
+        require_entry(&folder, &staging.name, &staging.folder)?;
         require_entry(&staging.folder, temporary, &file)?;
         if let Some((parent, original)) = preserve
             && !parent.matches_replacement_access(original, &file)?

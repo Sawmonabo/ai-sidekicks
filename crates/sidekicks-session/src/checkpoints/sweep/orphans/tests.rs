@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_platforms::{
-    VolumeId, create_missing_private_folders, file_facts, read_volume, real_path,
+    VolumeId, create_missing_private_folders, create_new_file, file_facts, read_volume, real_path,
     volume_user_folder_name,
 };
 use sidekicks_std::mutex_lock::lock;
@@ -50,18 +50,17 @@ async fn a_walk_removes_what_no_row_names_an_hour_on_and_keeps_the_rest() {
     let large = large_folder(&owner);
     let restored = restored_clone_folder(&fixture.data_folder, &fixture.session_id, &volume_id);
     for folder in [&copies, &large, &restored] {
-        fs::create_dir_all(folder).expect("the folder is made");
+        create_missing_private_folders(folder).expect("the folder is made");
     }
-    let [named_copy, unnamed_copy, temporary] = [
-        copy_name('a'),
-        copy_name('b'),
-        ".0123456789abcdef.copying".to_owned(),
-    ]
-    .map(|name| {
+    let [named_copy, unnamed_copy] = [copy_name('a'), copy_name('b')].map(|name| {
         let copy = copies.join(name);
         fs::write(&copy, "copy").expect("a copy is written");
         copy
     });
+    // An interrupted directory stage can also reach a Windows host from a guest.
+    let temporary = copies.join(".write-0123456789abcdef.tmp");
+    create_missing_private_folders(&temporary).expect("the private stage is made");
+    create_new_file(&temporary.join("contents"), 0o600).expect("the stage holds a copy");
     let (large_shadow, named_large) = cloned_shadow(&fixture, &large, "large.bin", None);
     let (volume_shadow, named_on_volume) = cloned_shadow(
         &fixture,

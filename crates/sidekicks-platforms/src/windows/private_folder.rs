@@ -15,6 +15,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use crate::HeldFolder;
+use crate::regular_write::StageCheck;
 use crate::windows::file_facts::file_facts_of;
 use crate::windows::folder_security::{FolderSecurity, is_admitted};
 use crate::windows::process_user::{ProcessUser, UserOnlyDescriptor, read_user_sid_text};
@@ -86,19 +87,68 @@ pub(crate) fn verify_record_access(entry: &File) -> io::Result<()> {
 
 /// A private writer holds DELETE without sharing it until the rename.
 /// Skip a sharing refusal and fail on unsafe permissions or a removal error.
-pub(crate) fn remove_idle_stage(parent: &HeldFolder, root: &Path, name: &Path) -> io::Result<bool> {
+pub(crate) fn remove_idle_stage(
+    parent: &HeldFolder,
+    root: &Path,
+    name: &Path,
+    check: StageCheck<'_>,
+) -> io::Result<bool> {
+    if let Some(check) = check
+        && crate::entry_identity(&root.join(name))?.is_folder
+    {
+        return remove_guest_copy(parent, root, name, check);
+    }
     let Some((file, facts)) = parent.open_isolated_file(root, name)? else {
         return Ok(false);
     };
     let removed = parent.remove_regular_file_while(root, name, &file, || {
         FolderSecurity::check_private_file(&file)?;
         parent.verify_record_target(root, name, Some(&file))?;
-        Ok(file_facts_of(&file)? == facts)
+        Ok(file_facts_of(&file)? == facts && check.map_or(Ok(true), |check| check(&file))?)
     });
     match removed {
         Err(error) if crate::is_resource_busy(&error) => Ok(false),
         result => result,
     }
+}
+
+// The host has excluded pending guest writes. A mounted guest makes the same
+// directory and payload as a Linux keeper. Claim only that isolated payload
+// and let the filesystem refuse to remove a directory that acquired a child.
+fn remove_guest_copy(
+    parent: &HeldFolder,
+    root: &Path,
+    name: &Path,
+    check: &dyn Fn(&File) -> io::Result<bool>,
+) -> io::Result<bool> {
+    let path = root.join(name);
+    let stage = HeldFolder::open_stored(root, &path)?;
+    let contents = Path::new(crate::regular_write::STAGE_CONTENTS);
+    let Some((file, facts)) = stage.open_isolated_file(&path, contents)? else {
+        return Ok(false);
+    };
+    let entries = HeldFolder::open_stored(root, &path)?;
+    if entries.identity()? != stage.identity()? {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut names = entries.entry_names()?;
+    if names.next().transpose()?.as_deref() != Some(contents.as_os_str())
+        || names.next().transpose()?.is_some()
+    {
+        return Ok(false);
+    }
+    drop(names);
+    if !stage.remove_regular_file_while(&path, contents, &file, || {
+        parent.verify_record_target(root, name, None)?;
+        stage.verify_record_target(&path, contents, Some(&file))?;
+        Ok(file_facts_of(&file)? == facts && check(&file)?)
+    })? {
+        return Ok(false);
+    }
+    drop(file);
+    parent.require_named_entry(root)?;
+    stage.remove_empty(&path)?;
+    Ok(true)
 }
 
 /// A service run file can also belong to SYSTEM or the elevated Administrators group.

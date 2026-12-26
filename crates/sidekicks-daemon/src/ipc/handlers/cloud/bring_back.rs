@@ -37,7 +37,6 @@ use sidekicks_session::checkpoints::store::{
 use sidekicks_session::run::checkout::RunCheckout;
 use sidekicks_std::keyed_lock::read_write::KeyReadHold;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
-use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::database::schema::session_directory::read_session_state_through;
 use sidekicks_store::database::writer::WriteError;
 use sidekicks_store::events::log_service::EventAppendError;
@@ -308,7 +307,7 @@ impl CloudMethods {
         // Both the sweep hold and failed-keep marker must outlive a
         // cancelled caller while a blocking copy is completing.
         let pending = (PendingPatchCopies::new(session), Arc::clone(copies));
-        let folder = session_storage_folder(&self.bring_back.data_folder, &session);
+        let data = self.bring_back.data_folder.clone();
         let paths: Vec<_> = patch.paths().collect();
         let (paths, (pending, _copies)) = if matches!(&checkout.place, Some(Place::Wsl(_))) {
             let mut pending = pending;
@@ -316,12 +315,12 @@ impl CloudMethods {
             for (index, path) in paths.into_iter().enumerate() {
                 let (parent, file) = patch.guest_original(index).await.map_err(apply_failed)?;
                 let copy = if let Some((mode, bytes)) = file {
-                    let folder = folder.clone();
+                    let data = data.clone();
                     let (copy, guard) = self
                         .bring_back
                         .folder_work
                         .run_blocking(move || {
-                            let copies = CopyStore::open(&folder).map_err(apply_failed)?;
+                            let copies = CopyStore::open(&data, session).map_err(apply_failed)?;
                             let (hash, line_count) = copies
                                 .keep_copy_from(bytes.as_ref())
                                 .map_err(apply_failed)?;
@@ -351,7 +350,7 @@ impl CloudMethods {
             self.bring_back
                 .folder_work
                 .run_blocking(move || {
-                    let copies = CopyStore::open(&folder).map_err(apply_failed)?;
+                    let copies = CopyStore::open(&data, session).map_err(apply_failed)?;
                     let kept = paths
                         .into_iter()
                         .map(|path| {

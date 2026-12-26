@@ -9,6 +9,10 @@ use sidekicks_platforms::{CloneRefusal, HeldFolder, read_clone_refusal};
 
 use crate::cleanup_failures::CleanupFailures;
 
+/// Initialize an already open stage without changing its access permissions.
+/// The platform creates the entry instead on systems where cloning requires it.
+pub use reflink_copy::reflink_file as clone_bytes;
+
 // What a failed clone names as its operation when removing what it left fails too.
 const CLONING: &str = "cloning the file";
 
@@ -66,7 +70,7 @@ pub fn clone_open_file_in(
 }
 
 fn clone_contents(source: &File, copy: &File) -> io::Result<()> {
-    reflink_copy::reflink_file(source, copy)?;
+    clone_bytes(source, copy)?;
     copy.set_permissions(source.metadata()?.permissions())
 }
 

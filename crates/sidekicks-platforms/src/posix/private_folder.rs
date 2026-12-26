@@ -166,7 +166,8 @@ pub(crate) fn verify_private_file(file: &File) -> io::Result<()> {
     verify_private_parent(file)
 }
 
-fn verify_owned_file(file: &File) -> io::Result<()> {
+/// Require a regular file belonging to this user with only one link.
+pub(super) fn verify_owned_file(file: &File) -> io::Result<()> {
     let metadata = file.metadata()?;
     // A provider can create its lock with the user's umask, including mode 0664.
     // The private parent and single link keep it out of reach of other accounts.

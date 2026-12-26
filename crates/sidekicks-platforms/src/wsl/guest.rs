@@ -93,6 +93,21 @@ pub fn runtime_folders() -> io::Result<GuestFolders> {
 }
 
 impl GuestFolders {
+    /// Select a folder under this guest's original Windows mount on a disk
+    /// worker. Between full verifications, check the opened directory's mount
+    /// and the retained root's name without rereading the entire mount table.
+    /// Fail on a link, a mount crossing or a detached or replaced store.
+    pub fn open_mounted_folder(&self, path: &Path) -> io::Result<HeldFolder> {
+        self.mounted_root.require_named_entry(&self.mounted_data)?;
+        let folder = HeldFolder::open_stored(&self.mounted_data, path)?;
+        #[cfg(target_os = "linux")]
+        if folder.mount_id()? != self.mounted_root.mount_id()? {
+            return Err(invalid_data("the WSL data mounts changed"));
+        }
+        self.mounted_root.require_named_entry(&self.mounted_data)?;
+        Ok(folder)
+    }
+
     /// Recheck the original open directories and their mounts on a disk worker.
     /// Reject a moved runtime, an overmount or a replacement under the same name.
     pub fn verify(&self) -> io::Result<()> {
