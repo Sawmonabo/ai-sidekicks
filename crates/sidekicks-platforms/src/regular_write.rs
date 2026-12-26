@@ -44,6 +44,8 @@ pub enum StageSelection<'a> {
     Record(&'a str),
     /// The keeper excludes all writers, including guest copies.
     Copies,
+    /// The backup holds the destination lock and preserves each clone's mode.
+    Mirror,
 }
 
 /// Keep the original handle for platforms where mode bits cannot represent access.

@@ -3,7 +3,7 @@
 //! under that owner is different from losing the owner itself.
 
 use std::collections::{BTreeSet, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::path::{Component, Path, PathBuf};
@@ -14,9 +14,10 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_platforms::{
     DirectoryIdentity, FileFacts, HeldFolder, RegularFileOpen, VolumeId, check_mount_path,
-    check_no_nested_mounts, create_new_file, create_new_private_folder, entry_identity, file_facts,
-    file_facts_of, file_mode_of, flush_folder, is_regular_write_stage, open_regular_file,
-    real_path, remove_tree, rename_without_replacing,
+    check_no_nested_mounts, create_missing_private_folders, create_new_file,
+    create_new_private_folder, entry_identity, file_facts, file_facts_of, file_mode_of,
+    flush_folder, is_regular_write_stage, open_regular_file, real_path, remove_tree,
+    rename_without_replacing,
 };
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::missing_entry::MissingEntry as _;
@@ -25,8 +26,9 @@ use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
 use super::{
-    LevelStop, Leveling, MirrorCopySource, MirrorError, MirrorReport, UnwrittenGitFolders,
-    copy_file, in_progress_path, is_in_progress_name, is_unchanged_copy, level_with_git_folders,
+    LevelStop, Leveling, MIRROR_OWNER, MirrorCopySource, MirrorError, MirrorReport,
+    UnwrittenGitFolders, copy_file, in_progress_path, is_in_progress_name, is_unchanged_copy,
+    level_with_git_folders,
 };
 use crate::data_folder::check_clone_volume;
 
@@ -36,6 +38,58 @@ mod clones;
 const SWAP: &str = "swap-";
 const PREVIOUS: &str = "previous";
 const NEXT: &str = "next";
+
+pub(super) enum Destination<'a> {
+    Mirror(&'a Path, &'a dyn Fn() -> io::Result<()>),
+    Restore(&'a Path),
+}
+
+/// The original mirror selected before reading the previous root listing.
+pub struct MirrorFolder {
+    path: PathBuf,
+    held: HeldFolder,
+}
+
+impl MirrorFolder {
+    /// The location selected by the backup generation.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Fail if the mirror was removed, redirected or replaced during the run.
+    pub fn verify(&self) -> io::Result<()> {
+        self.held.require_named_entry(&self.path)
+    }
+}
+
+/// Claims an empty mirror or checks an existing one before any writes. Refuses a linked folder,
+/// a mount, or a nonempty folder without the writer's marker.
+pub fn prepare_mirror_folder(folder: &Path) -> io::Result<MirrorFolder> {
+    create_missing_private_folders(folder)?;
+    let held = HeldFolder::open_stored(folder, folder)?;
+    let owner = folder.join(MIRROR_OWNER);
+    let is_empty = fs::read_dir(folder)?.next().transpose()?.is_none();
+    if !is_empty
+        && !fs::symlink_metadata(&owner)
+            .none_if_missing()?
+            .is_some_and(|entry| entry.is_file() && entry.len() == 0)
+    {
+        return Err(io::Error::other(
+            "the folder holds files outside the backup mirror",
+        ));
+    }
+    check_no_nested_mounts(&real_path(folder)?)?;
+    held.require_named_entry(folder)?;
+    if is_empty {
+        fs::File::create_new(owner)?.sync_all()?;
+        flush_folder(folder)?;
+    }
+    held.require_named_entry(folder)?;
+    Ok(MirrorFolder {
+        path: folder.to_owned(),
+        held,
+    })
+}
 
 /// Only the current run holds this selection. The backup's own list cannot
 /// supply a directory identity or authorize reading any other source.
@@ -196,11 +250,7 @@ impl MirrorDirectory {
             ));
         }
         Ok(Box::new(self.hold_clones()?.entry_names()?.filter(
-            |entry| {
-                !entry.as_ref().is_ok_and(|name| {
-                    is_in_progress_name(name) || name.to_str().is_some_and(is_regular_write_stage)
-                })
-            },
+            |entry| !entry.as_ref().is_ok_and(|name| reserved_clone_name(name)),
         )))
     }
 
@@ -756,7 +806,7 @@ impl Interrupted {
         }
         level_with_git_folders(
             &self.previous,
-            &destination,
+            Destination::Restore(&destination),
             precision,
             &UnwrittenGitFolders,
             &MirrorCopySource::Place,
@@ -766,6 +816,10 @@ impl Interrupted {
         self.check().map_err(|error| self.failed(error))?;
         Ok(())
     }
+}
+
+fn reserved_clone_name(name: &OsStr) -> bool {
+    is_in_progress_name(name) || name.to_str().is_some_and(is_regular_write_stage)
 }
 
 fn identify(path: &Path) -> io::Result<DirectoryIdentity> {

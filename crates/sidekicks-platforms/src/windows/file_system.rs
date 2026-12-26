@@ -319,8 +319,7 @@ pub(super) fn stage_task_file(
     staged
 }
 
-/// Keep the checked parents in place and bind both the final move and cleanup to the
-/// temporary file that received the contents.
+/// Bind publication and cleanup to the checked parents and the temporary file we wrote.
 pub(crate) fn write_regular_file(
     root: &Path,
     relative: &Path,
@@ -337,8 +336,7 @@ pub(crate) fn write_regular_file(
     let destination = root.join(relative);
     let parent = destination.parent().expect("a file has a parent");
     verify_parent(selected, parent, opened)?;
-    // Keep DELETE access exclusively until the temporary file takes its final name or
-    // is disposed of. Neither operation reopens the temporary by name.
+    // Hold DELETE exclusively through rename or disposal, including for swept writes.
     let stage = parent.join(permissions.stage_name(relative)?);
     let mut file = access.create(&stage, permissions.should_flush())?;
     let mut original_permissions = None;
@@ -351,7 +349,9 @@ pub(crate) fn write_regular_file(
             return Ok(false);
         }
         write(&mut file)?;
-        let (ReplacementMode::Exact(bits) | ReplacementMode::Create(bits)) = mode;
+        let (ReplacementMode::Exact(bits)
+        | ReplacementMode::Create(bits)
+        | ReplacementMode::CreateSwept(bits)) = mode;
         if bits & 0o222 == 0 {
             let mut permissions = file.metadata()?.permissions();
             permissions.set_readonly(true);

@@ -106,7 +106,11 @@ pub(crate) fn remove_idle_stage(
         return Ok(false);
     };
     let removed = parent.remove_regular_file_while(root, name, &file, || {
-        FolderSecurity::check_private_file(&file)?;
+        // Ordinary mirror stages inherit the directory grants. Verify the
+        // owner and grants on both open entries even for inherited access.
+        if !matches!(selection, StageSelection::Mirror) {
+            FolderSecurity::check_private_file(&file)?;
+        }
         parent.verify_record_target(root, name, Some(&file))?;
         Ok(file_facts_of(&file)? == facts
             && check(facts.identity, crate::entry_changed_at(&file.metadata()?)?)?)

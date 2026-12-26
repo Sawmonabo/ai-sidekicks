@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     CopiedIndex, CopiedIndexCheck, LiveGitFolders, MirrorCopySource, MirrorDirectory, MirrorError,
     MirrorReport, MirrorRoot, UnwrittenGitFolders, bring_level, copy_file, in_progress_path,
-    mirror_roots, probe_time_precision,
+    mirror_roots, prepare_mirror_folder, probe_time_precision,
 };
 
 thread_local! {
@@ -46,13 +46,21 @@ fn a_run_copies_what_changed_and_deletes_what_is_gone() {
     let settings = scratch.path().join("machine-settings.json");
     fs::write(&settings, b"{}").expect("written");
     let mirror = scratch.path().join("backups/mirror");
+    let destination = prepare_mirror_folder(&mirror).expect("a private mirror");
     let roots = [
         MirrorRoot::new("workspace".to_owned(), Path::new("workspace")).expect("a root"),
         MirrorRoot::new("settings".to_owned(), Path::new("machine-settings.json")).expect("a root"),
     ];
     let stop = CancellationToken::new();
-    let first = mirror_roots(&mirror, home, &roots, &UnwrittenGitFolders, &stop)
-        .expect("the first run copies");
+    let first = mirror_roots(
+        &destination,
+        || Ok(()),
+        home,
+        &roots,
+        &UnwrittenGitFolders,
+        &stop,
+    )
+    .expect("the first run copies");
     assert_eq!(first.copied_files, 4);
     assert_eq!(fs::read(mirror.join("settings")).expect("read"), b"{}");
 
@@ -69,8 +77,15 @@ fn a_run_copies_what_changed_and_deletes_what_is_gone() {
     fs::remove_file(workspace.join("gone.md")).expect("removed");
     let listed = [roots[0].clone()];
 
-    let second = mirror_roots(&mirror, home, &listed, &UnwrittenGitFolders, &stop)
-        .expect("the second run copies");
+    let second = mirror_roots(
+        &destination,
+        || Ok(()),
+        home,
+        &listed,
+        &UnwrittenGitFolders,
+        &stop,
+    )
+    .expect("the second run copies");
 
     assert_eq!(
         second,
@@ -94,8 +109,15 @@ fn a_run_copies_what_changed_and_deletes_what_is_gone() {
     assert!(!mirror.join("workspace/gone.md").exists());
     assert!(!mirror.join("settings").exists());
     assert_eq!(
-        mirror_roots(&mirror, home, &listed, &UnwrittenGitFolders, &stop)
-            .expect("the third run reads"),
+        mirror_roots(
+            &destination,
+            || Ok(()),
+            home,
+            &listed,
+            &UnwrittenGitFolders,
+            &stop
+        )
+        .expect("the third run reads"),
         MirrorReport::default()
     );
 }
@@ -105,7 +127,20 @@ fn a_run_leaves_unrelated_folders_and_link_targets_untouched() {
     let scratch = tempfile::tempdir().expect("a scratch folder");
     let home = scratch.path();
     let stop = CancellationToken::new();
-    let run = |folder: &Path| mirror_roots(folder, home, &[], &UnwrittenGitFolders, &stop);
+    let run = |folder: &Path| {
+        let destination = prepare_mirror_folder(folder).map_err(|source| MirrorError::Io {
+            path: folder.to_owned(),
+            source,
+        })?;
+        mirror_roots(
+            &destination,
+            || Ok(()),
+            home,
+            &[],
+            &UnwrittenGitFolders,
+            &stop,
+        )
+    };
     let mirror = home.join("mirror");
     fs::create_dir(&mirror).expect("the person's folder is made");
     let note = mirror.join("note.md");
@@ -193,6 +228,7 @@ fn a_root_copied_from_another_folder_is_restored_to_its_own_place() {
     fs::write(volume_folder.join("first"), b"first clone").expect("written");
     fs::write(volume_folder.join("second"), b"second clone").expect("written");
     let mirror = scratch.path().join("backups/mirror");
+    let destination = prepare_mirror_folder(&mirror).expect("a private mirror");
     let roots = [
         MirrorRoot::under_home("restored-clones-s-v".to_owned(), &home, &place)
             .expect("a root")
@@ -207,8 +243,15 @@ fn a_root_copied_from_another_folder_is_restored_to_its_own_place() {
     ];
     let stop = CancellationToken::new();
 
-    let first = mirror_roots(&mirror, &home, &roots, &UnwrittenGitFolders, &stop)
-        .expect("the first run copies");
+    let first = mirror_roots(
+        &destination,
+        || Ok(()),
+        &home,
+        &roots,
+        &UnwrittenGitFolders,
+        &stop,
+    )
+    .expect("the first run copies");
 
     assert_eq!(first.copied_files, 2);
     let copy = mirror.join("restored-clones-s-v");
@@ -245,8 +288,15 @@ fn a_root_copied_from_another_folder_is_restored_to_its_own_place() {
     );
 
     fs::remove_file(volume_folder.join("second")).expect("removed");
-    let second = mirror_roots(&mirror, &home, &roots, &UnwrittenGitFolders, &stop)
-        .expect("the second run copies");
+    let second = mirror_roots(
+        &destination,
+        || Ok(()),
+        &home,
+        &roots,
+        &UnwrittenGitFolders,
+        &stop,
+    )
+    .expect("the second run copies");
 
     assert_eq!(second.removed_entries, 1);
     assert!(copy.join("first").exists());
@@ -254,15 +304,23 @@ fn a_root_copied_from_another_folder_is_restored_to_its_own_place() {
 
     fs::remove_dir_all(&volume_folder).expect("the volume folder is gone");
     let kept = mirror_roots(
-        &mirror,
+        &destination,
+        || Ok(()),
         &home,
         &[roots[0].clone().kept_as_is()],
         &UnwrittenGitFolders,
         &stop,
     )
     .expect("a root marked as kept is skipped");
-    let away = mirror_roots(&mirror, &home, &roots, &UnwrittenGitFolders, &stop)
-        .expect("a root whose source is away is skipped");
+    let away = mirror_roots(
+        &destination,
+        || Ok(()),
+        &home,
+        &roots,
+        &UnwrittenGitFolders,
+        &stop,
+    )
+    .expect("a root whose source is away is skipped");
 
     assert_eq!(kept, MirrorReport::default());
     assert_eq!(away.skipped_folders, [volume_folder]);
@@ -327,6 +385,7 @@ fn a_folder_taken_away_during_the_copy_keeps_its_copy() {
     let volume_folder = scratch.path().join("volume/s");
     make_repository(&volume_folder.join("clone"));
     let mirror = scratch.path().join("backups/mirror");
+    let destination = prepare_mirror_folder(&mirror).expect("a private mirror");
     let roots = [
         MirrorRoot::under_home("restored-clones-s-v".to_owned(), &home, &place)
             .expect("a root")
@@ -337,8 +396,15 @@ fn a_folder_taken_away_during_the_copy_keeps_its_copy() {
             ),
     ];
     let stop = CancellationToken::new();
-    mirror_roots(&mirror, &home, &roots, &UnwrittenGitFolders, &stop)
-        .expect("the first run copies");
+    mirror_roots(
+        &destination,
+        || Ok(()),
+        &home,
+        &roots,
+        &UnwrittenGitFolders,
+        &stop,
+    )
+    .expect("the first run copies");
     let taken_away = volume_folder.clone();
     let unplugged = OnFirstHold {
         on_hold: Box::new(move || {
@@ -348,7 +414,8 @@ fn a_folder_taken_away_during_the_copy_keeps_its_copy() {
         is_run: AtomicBool::new(false),
     };
 
-    let away = mirror_roots(&mirror, &home, &roots, &unplugged, &stop).expect("the run reads");
+    let away = mirror_roots(&destination, || Ok(()), &home, &roots, &unplugged, &stop)
+        .expect("the run reads");
 
     assert_eq!(away.skipped_folders, [volume_folder]);
     assert_eq!(away.removed_entries, 0);
@@ -371,6 +438,7 @@ fn a_held_folders_refs_moved_before_its_hold_are_read_again() {
     git_in(&place, &["commit", "--quiet", "-m", "topic"]);
     git_in(&place, &["switch", "--quiet", "main"]);
     let mirror = scratch.path().join("backups/mirror");
+    let destination = prepare_mirror_folder(&mirror).expect("a private mirror");
     let roots = [MirrorRoot::under_home("repository".to_owned(), &home, &place).expect("a root")];
     let pruned: PathBuf = place;
     let moved = OnFirstHold {
@@ -383,8 +451,15 @@ fn a_held_folders_refs_moved_before_its_hold_are_read_again() {
         is_run: AtomicBool::new(false),
     };
 
-    mirror_roots(&mirror, &home, &roots, &moved, &CancellationToken::new())
-        .expect("the run copies");
+    mirror_roots(
+        &destination,
+        || Ok(()),
+        &home,
+        &roots,
+        &moved,
+        &CancellationToken::new(),
+    )
+    .expect("the run copies");
 
     let copied = mirror.join("repository");
     assert_eq!(
@@ -410,6 +485,7 @@ fn a_repository_whose_packs_expire_during_its_copy_is_copied_whole() {
     git_in(&place, &["commit", "--quiet", "-m", "second"]);
     git_in(&place, &["repack", "-q"]);
     let mirror = scratch.path().join("backups/mirror");
+    let destination = prepare_mirror_folder(&mirror).expect("a private mirror");
     let roots = [MirrorRoot::under_home("repository".to_owned(), &home, &place).expect("a root")];
     let stop = CancellationToken::new();
     let pack_folder = place.join(".git/objects/pack");
@@ -435,7 +511,14 @@ fn a_repository_whose_packs_expire_during_its_copy_is_copied_whole() {
         }
     })));
 
-    let report = mirror_roots(&mirror, &home, &roots, &UnwrittenGitFolders, &stop);
+    let report = mirror_roots(
+        &destination,
+        || Ok(()),
+        &home,
+        &roots,
+        &UnwrittenGitFolders,
+        &stop,
+    );
     ON_OBJECT_LISTING.set(None);
 
     assert_eq!(

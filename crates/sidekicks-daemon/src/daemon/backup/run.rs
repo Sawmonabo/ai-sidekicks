@@ -45,8 +45,8 @@ use sidekicks_std::scheduler::budget::{
 };
 use sidekicks_std::text_cut::cut_to_code_points;
 use sidekicks_store::backup_mirror::{
-    LiveGitFolders, MIRROR_FOLDER_NAME, MIRROR_ROOTS_FILE_NAME, MirrorError, MirrorRoot,
-    mirror_roots,
+    LiveGitFolders, MIRROR_FOLDER_NAME, MIRROR_ROOTS_FILE_NAME, MirrorError, MirrorFolder,
+    MirrorRoot, mirror_roots, prepare_mirror_folder,
 };
 use sidekicks_store::data_folder::data_folder;
 use sidekicks_store::database::connection::read_pool::{
@@ -494,7 +494,7 @@ impl Backups {
         };
         let home = self.deps.home_folder.clone();
         let checking = Arc::clone(active);
-        let (checked, sources) =
+        let (checked, sources, mirror) =
             run_blocking(move || check_and_place(checking, &home, &staged, held))
                 .await
                 .map_err(BackupRunError::Interrupted)??;
@@ -503,20 +503,16 @@ impl Backups {
         let roots = (self.deps.read_mirror_roots)(Arc::clone(&sources))
             .await
             .map_err(BackupRunError::MirrorRoots)?;
-        let mirror_folder = active.destination().join(MIRROR_FOLDER_NAME);
-        let mirrored_folder = mirror_folder.clone();
+        let mirrored_folder = Arc::clone(&mirror);
         let mirrored_roots = roots.clone();
         let home = self.deps.home_folder.clone();
         let git_folders = Arc::clone(&self.deps.git_folders);
         let mirror_stop = stop.clone();
         let selected = Arc::clone(&checked);
         let mirrored = run_blocking(move || {
-            selected.verify().map_err(|source| MirrorError::Io {
-                path: selected.active.folder.clone(),
-                source,
-            })?;
             mirror_roots(
                 &mirrored_folder,
+                || selected.verify(),
                 &home,
                 &mirrored_roots,
                 &*git_folders,
@@ -544,10 +540,11 @@ impl Backups {
             "the backup's mirror was brought level"
         );
         let roots_list = serde_json::to_vec(&roots).map_err(BackupRunError::MirrorList)?;
-        let roots_file = mirror_folder.join(MIRROR_ROOTS_FILE_NAME);
+        let roots_file = mirror.path().join(MIRROR_ROOTS_FILE_NAME);
         let listing = Arc::clone(&checked);
         run_blocking(move || {
             listing.verify().map_err(at(&listing.active.folder))?;
+            mirror.verify().map_err(at(mirror.path()))?;
             write_and_flush(&roots_file, &roots_list, BACKUP_FILE_MODE)
                 .map_err(BackupRunError::Write)
         })
@@ -755,7 +752,7 @@ fn check_and_place(
     home: &Path,
     staged: &Path,
     held: Arc<File>,
-) -> Result<(Arc<CheckedCopy>, Arc<MirrorSources>), BackupRunError> {
+) -> Result<(Arc<CheckedCopy>, Arc<MirrorSources>, Arc<MirrorFolder>), BackupRunError> {
     let folder = &active.folder;
     active.verify_stage().map_err(at(folder))?;
     let staging_name = staged
@@ -805,7 +802,11 @@ fn check_and_place(
         )));
     }
     let copy = CheckedCopy::finish(active, placed, home).map_err(at(&database))?;
-    Ok((copy, Arc::new(sources)))
+    // Keep the first selection through reading the previous listing and
+    // updating the mirror. A later preparation cannot grant a new owner.
+    let mirror = prepare_mirror_folder(&copy.active.destination().join(MIRROR_FOLDER_NAME))
+        .map_err(BackupRunError::MirrorRoots)?;
+    Ok((copy, Arc::new(sources), Arc::new(mirror)))
 }
 
 fn read_integrity_check(connection: &Connection) -> rusqlite::Result<Vec<String>> {

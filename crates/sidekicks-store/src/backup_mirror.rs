@@ -9,8 +9,8 @@
 //! removed leaves the mirror at the next run. A file is copied under a temporary name starting with
 //! `.`, which git never reads as a ref, flushed and renamed over its copy, so a copy whose size and
 //! time reached the disk holds its bytes too; a leveling never copies such a name and removes every
-//! one it finds on the side it writes outside clone stores. Clone stores skip reserved staging
-//! names and use held publication and cleanup. Links are never copied. A run may take a
+//! one it finds on the side it writes outside clone stores. Only the backup writer can retire
+//! interrupted clone stages in the mirror. Links are never copied. A run may take a
 //! root's copy from a folder other than its place, or keep the copy as the last run left it, while
 //! a restore always writes the copy to the place; a folder other than the place that is gone or
 //! cannot be read while its root is copied, a drive unplugged, never empties the copy.
@@ -31,8 +31,7 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_platforms::{
-    check_no_nested_mounts, create_missing_private_folders, entry_identity, flush_file,
-    flush_folder, real_path, remove_tree, rename_replacing,
+    check_no_nested_mounts, flush_file, real_path, remove_tree, rename_replacing,
 };
 use sidekicks_std::file::removal_after_failure::remove_file_after_failure;
 use sidekicks_std::file::time_precision::probe_time_precision;
@@ -41,12 +40,12 @@ use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
 use crate::backup_mirror::git_folder::is_git_folder;
-use crate::backup_mirror::source::{CloneBranch, check_mirror_tree};
+use crate::backup_mirror::source::{CloneBranch, Destination, check_mirror_tree};
 
 mod git_folder;
 mod source;
 
-pub use source::MirrorDirectory;
+pub use source::{MirrorDirectory, MirrorFolder, prepare_mirror_folder};
 
 /// The mirror's folder inside the backups folder; it holds no manifest, so no reader takes it
 /// for a backup.
@@ -211,7 +210,7 @@ pub struct MirrorReport {
     pub copied_files: u64,
     /// Their bytes.
     pub copied_bytes: u64,
-    /// The copies deleted because their source is gone.
+    /// Obsolete copies and interrupted stages removed from the destination.
     pub removed_entries: u64,
     /// The folders whose copy was kept as the last run left it, since they could not be copied
     /// whole this run.
@@ -300,40 +299,15 @@ struct Leveling<'run> {
     away_folder: Option<&'run Path>,
     selection: Option<&'run MirrorDirectory>,
     session_clones: Option<&'run Path>,
+    verify_mirror: Option<&'run dyn Fn() -> io::Result<()>>,
     stop: &'run CancellationToken,
     report: &'run mut MirrorReport,
 }
 
-/// Claims an empty mirror or checks an existing one before any writes. Refuses a linked folder,
-/// a mount, or a nonempty folder without the writer's marker.
-pub fn prepare_mirror_folder(folder: &Path) -> io::Result<()> {
-    create_missing_private_folders(folder)?;
-    if !entry_identity(folder)?.is_folder {
-        return Err(io::Error::other("the mirror folder is a link"));
-    }
-    let owner = folder.join(MIRROR_OWNER);
-    let is_empty = fs::read_dir(folder)?.next().transpose()?.is_none();
-    if !is_empty
-        && !fs::symlink_metadata(&owner)
-            .none_if_missing()?
-            .is_some_and(|entry| entry.is_file() && entry.len() == 0)
-    {
-        return Err(io::Error::other(
-            "the folder holds files outside the backup mirror",
-        ));
-    }
-    check_no_nested_mounts(&real_path(folder)?)?;
-    if is_empty {
-        fs::File::create_new(owner)?.sync_all()?;
-        flush_folder(folder)?;
-    }
-    Ok(())
-}
-
-/// Brings the mirror at `mirror_folder` level with `roots`, each a place under `home`: the folder
-/// made owner-only where it is missing and the precision of its times probed, then each changed
-/// file copied, each copy whose source is gone deleted, and every folder of a root no longer
-/// listed deleted. Selected conversations and clone stores use ordinary files. Elsewhere the
+/// Brings the mirror level with `roots` while the caller holds the exclusive backup lock.
+/// The caller's `verify_owner` must recheck the original locked destination and generation.
+/// Measures timestamp precision, copies changed files and removes obsolete files and roots.
+/// Selected conversations and clone stores use ordinary files. Elsewhere the
 /// refs and other files that name objects are read first and staged beside their copies, then
 /// the objects copied under the hold `git_folders` gives them, the staged files placed, then the
 /// copies its source no longer lists removed, so a run cut short anywhere leaves refs over a
@@ -349,7 +323,8 @@ pub fn prepare_mirror_folder(folder: &Path) -> io::Result<()> {
 /// with [`MirrorError::Stopped`] once `stop` fires, and with the first refused read, copy or
 /// removal.
 pub fn mirror_roots(
-    mirror_folder: &Path,
+    mirror: &MirrorFolder,
+    verify_owner: impl Fn() -> io::Result<()>,
     home: &Path,
     roots: &[MirrorRoot],
     git_folders: &dyn LiveGitFolders,
@@ -359,13 +334,24 @@ pub fn mirror_roots(
         let path = path.to_path_buf();
         move |source| MirrorError::Io { path, source }
     };
-    prepare_mirror_folder(mirror_folder).map_err(at(mirror_folder))?;
+    let mirror_folder = mirror.path();
+    let verify = || {
+        verify_owner()?;
+        mirror.verify()
+    };
+    verify().map_err(at(mirror_folder))?;
+    // The root listing can take time after the first selection.
+    real_path(mirror_folder)
+        .and_then(|path| check_no_nested_mounts(&path))
+        .map_err(at(mirror_folder))?;
     for pending in check_mirror_tree(mirror_folder, false, stop)? {
+        verify().map_err(at(mirror_folder))?;
         pending.recover(stop)?;
     }
     let precision = probe_time_precision(mirror_folder).map_err(at(mirror_folder))?;
     let mut report = MirrorReport::default();
     for root in roots {
+        verify().map_err(at(mirror_folder))?;
         let place;
         let source = match &root.copy_source {
             MirrorCopySource::Place
@@ -377,14 +363,14 @@ pub fn mirror_roots(
             MirrorCopySource::Folder(folder) => folder.path(),
             MirrorCopySource::RetainClones(names) => {
                 let copy = mirror_folder.join(&root.name);
-                MirrorDirectory::retain_clones(&copy, names, stop, &mut report)?;
+                MirrorDirectory::retain_clones(&copy, names, &verify, stop, &mut report)?;
                 continue;
             }
             MirrorCopySource::KeptAsIs => continue,
         };
         level_with_git_folders(
             source,
-            &mirror_folder.join(&root.name),
+            Destination::Mirror(&mirror_folder.join(&root.name), &verify),
             precision,
             git_folders,
             &root.copy_source,
@@ -404,9 +390,14 @@ pub fn mirror_roots(
         {
             continue;
         }
+        verify().map_err(at(mirror_folder))?;
+        if stop.is_cancelled() {
+            return Err(MirrorError::Stopped);
+        }
         remove_tree(&entry.path()).map_err(at(&entry.path()))?;
         report.removed_entries += 1;
     }
+    verify().map_err(at(mirror_folder))?;
     Ok(report)
 }
 
@@ -438,7 +429,7 @@ pub fn bring_level(
     }
     level_with_git_folders(
         source,
-        copy,
+        Destination::Restore(copy),
         precision,
         &UnwrittenGitFolders,
         origin,
@@ -498,14 +489,10 @@ impl LiveGitFolders for UnwrittenGitFolders {
     }
 }
 
-// Brings `copy` level with `source`, each git folder under it held through `git_folders`, adding
-// what it did to `report`. A source that supplies a root's copy from a folder
-// other than its place, that is gone when the leveling starts, before a copy is removed, or after
-// a read fails, as when its drive was unplugged, keeps the copy with what was copied so far,
-// removes nothing more and is named in the report's skipped folders.
+// When an external source vanishes, keep its copies, stop pruning and report it as skipped.
 fn level_with_git_folders(
     source: &Path,
-    copy: &Path,
+    destination: Destination<'_>,
     precision: Duration,
     git_folders: &dyn LiveGitFolders,
     origin: &MirrorCopySource,
@@ -524,9 +511,14 @@ fn level_with_git_folders(
         } else {
             None
         };
+    let (copy, verify_mirror) = match destination {
+        Destination::Mirror(path, check) => (path, Some(check)),
+        Destination::Restore(path) => (path, None),
+    };
     let mut leveling = Leveling {
         precision,
         git_folders,
+        verify_mirror,
         away_folder: matches!(origin, MirrorCopySource::Folder(_)).then_some(source),
         selection,
         session_clones: match origin {
@@ -594,6 +586,13 @@ impl Leveling<'_> {
     // once the folder the copy is taken from is gone.
     fn remove(&mut self, path: &Path, is_folder: bool) -> Result<(), LevelStop> {
         self.check_away()?;
+        if let Some(verify) = self.verify_mirror {
+            verify().map_err(|source| MirrorError::Io {
+                path: path.to_owned(),
+                source,
+            })?;
+        }
+        self.check_stop()?;
         let removed = if is_folder {
             remove_tree(path)
         } else {
@@ -845,8 +844,7 @@ fn in_progress_path(copy: &Path) -> PathBuf {
     copy.with_file_name(name)
 }
 
-// Whether `name` is a copy's name on its way to its place, which a leveling never copies and
-// always removes from the side it writes.
+// This temporary name is never a source. Clone stores reserve it without removing it.
 fn is_in_progress_name(name: &OsStr) -> bool {
     let name = name.as_encoded_bytes();
     name.len() > COPY_IN_PROGRESS_PREFIX.len() + COPY_IN_PROGRESS_SUFFIX.len()

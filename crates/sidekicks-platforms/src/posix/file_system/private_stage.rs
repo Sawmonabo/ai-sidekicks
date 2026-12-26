@@ -1,4 +1,4 @@
-//! A private app write locks its staging directory before creating the payload.
+//! A swept write locks its staging directory before creating the payload.
 //! Only a locked directory with that payload alone can be swept after interruption.
 
 use std::fs::{File, TryLockError};
@@ -44,7 +44,12 @@ impl<'a> StagingFolder<'a> {
         name: &Path,
     ) -> io::Result<Self> {
         let stage = Self::create(parent, permissions.stage_name(name)?)?;
-        if permissions.is_private_stage() {
+        if permissions.is_private_stage()
+            || matches!(
+                permissions,
+                WritePermissions::Regular(ReplacementMode::CreateSwept(_))
+            )
+        {
             stage.folder.try_lock()?;
             require_entry(parent, &stage.name, &stage.folder)?;
         }
@@ -100,7 +105,9 @@ impl<'a> StagingFolder<'a> {
         let flags = OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC | access;
         let initial_mode = match mode {
             ReplacementMode::Exact(_) => Mode::S_IRUSR | Mode::S_IWUSR,
-            ReplacementMode::Create(bits) => Mode::from_bits_truncate(bits),
+            ReplacementMode::Create(bits) | ReplacementMode::CreateSwept(bits) => {
+                Mode::from_bits_truncate(bits)
+            }
         };
         Ok(File::from(
             openat(&self.folder, CONTENTS, flags, initial_mode).map_err(io::Error::from)?,
@@ -496,9 +503,11 @@ fn remove_payload(
     parent.verify_record_target(root, name, None)?;
     require_entry(&parent.folder, name, &stage)?;
     if let Some(file) = &payload.file {
-        // A clone can retain its source mode until the first chmod, and
-        // retired files keep their mode. Both must be owned and isolated.
+        // Mirror copies and retirements keep their mode. A macOS clone can
+        // retain its source mode until the first chmod. The private stage
+        // protects these owned, isolated files.
         if payload.name != Path::new(CONTENTS)
+            || matches!(selection, StageSelection::Mirror)
             || (cfg!(target_os = "macos") && matches!(selection, StageSelection::Copies))
         {
             verify_owned_file(file)?;

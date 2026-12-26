@@ -36,13 +36,16 @@ pub(crate) enum LogAccess {
     Append,
 }
 
-/// How to set permissions on a replacement file before making it visible.
+/// How to create a replacement file before making it visible.
 #[derive(Clone, Copy, Debug)]
 pub enum ReplacementMode {
     /// Restore the recorded permission bits exactly.
     Exact(u32),
     /// Create with these permissions subject to the process umask.
     Create(u32),
+    /// As for [`Self::Create`], excluding cleanup of the live stage until
+    /// publication or discard in a directory swept for interrupted writes.
+    CreateSwept(u32),
 }
 
 /// What a no-follow open of a path for reading found.

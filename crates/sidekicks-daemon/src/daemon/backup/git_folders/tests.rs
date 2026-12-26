@@ -10,7 +10,7 @@ use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::backup_mirror::{
     CopiedIndex, CopiedIndexCheck, LiveGitFolders, MirrorError, MirrorReport, MirrorRoot,
-    mirror_roots,
+    mirror_roots, prepare_mirror_folder,
 };
 use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
 use sidekicks_store::data_folder::{data_folder, session_storage_root};
@@ -571,9 +571,12 @@ async fn mirror_on_thread(
         roots.to_vec(),
         stop.clone(),
     );
-    tokio::task::spawn_blocking(move || mirror_roots(&mirror, &home, &roots, &*git_folders, &stop))
-        .await
-        .expect("the mirror's thread ends")
+    tokio::task::spawn_blocking(move || {
+        let destination = prepare_mirror_folder(&mirror).expect("a private mirror");
+        mirror_roots(&destination, || Ok(()), &home, &roots, &*git_folders, &stop)
+    })
+    .await
+    .expect("the mirror's thread ends")
 }
 
 // The files in the copied git folder `copy` that git reads as a ref: `HEAD`, `packed-refs`, and

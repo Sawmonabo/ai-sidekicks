@@ -8,11 +8,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sidekicks_contracts::wire::id::UuidTextForm;
-use sidekicks_platforms::{HeldFolder, RegularFileChange, ReplacementMode, file_mode_of};
+use sidekicks_platforms::{
+    HeldFolder, RegularFileChange, ReplacementMode, StageSelection, file_mode_of,
+};
 use sidekicks_std::missing_entry::MissingEntry as _;
 use tokio_util::sync::CancellationToken;
 
-use super::{CloneBranch, LevelStop, Leveling, MirrorDirectory, changed, is_unchanged_copy};
+use super::{
+    CloneBranch, LevelStop, Leveling, MirrorDirectory, changed, is_unchanged_copy,
+    reserved_clone_name,
+};
 use crate::backup_mirror::{MirrorCopySource, MirrorError, MirrorReport, MirrorRoot};
 
 impl MirrorRoot {
@@ -30,6 +35,7 @@ impl MirrorDirectory {
     pub(in crate::backup_mirror) fn retain_clones(
         copy: &Path,
         names: &BTreeSet<UuidTextForm>,
+        verify: &dyn Fn() -> io::Result<()>,
         stop: &CancellationToken,
         report: &mut MirrorReport,
     ) -> Result<(), MirrorError> {
@@ -45,7 +51,7 @@ impl MirrorDirectory {
             return Ok(());
         };
         let destination = Self::clones(parent, copy, &held).map_err(failed)?;
-        destination.prune_clones(stop, report, |name| Ok(!is_live(names, name)))
+        destination.prune_clones(stop, report, Some(verify), |name| Ok(!is_live(names, name)))
     }
 
     fn destination(storage: &Path, path: &Path) -> io::Result<Self> {
@@ -65,6 +71,7 @@ impl MirrorDirectory {
         destination: &Self,
         name: &Path,
         precision: Duration,
+        verify_mirror: Option<&dyn Fn() -> io::Result<()>>,
     ) -> io::Result<Option<u64>> {
         let Some((source, file, facts)) = self.open(name)? else {
             // A live row can outlast both sources. Keep its prior replica.
@@ -73,7 +80,7 @@ impl MirrorDirectory {
         let metadata = file.metadata()?;
         let folder = destination.hold_clones()?;
         let prior = folder.open_isolated_file(destination.path(), name)?;
-        let confirm = || {
+        let confirm = || -> io::Result<RegularFileChange> {
             source.check_file(name, &file, facts)?;
             if let Some((original, prior)) = &prior {
                 destination.check_file(name, original, *prior)?;
@@ -89,17 +96,29 @@ impl MirrorDirectory {
             confirm()?;
             return Ok(None);
         }
+        let bits = file_mode_of(&file)? & 0o777;
+        let mode = if verify_mirror.is_some() {
+            ReplacementMode::CreateSwept(bits)
+        } else {
+            ReplacementMode::Create(bits)
+        };
         let published = folder.write_regular_file_while(
             destination.path(),
             name,
-            ReplacementMode::Create(file_mode_of(&file)? & 0o777),
+            mode,
             |stage| {
                 if io::copy(&mut (&file).take(facts.size), stage)? != facts.size {
                     return Err(changed());
                 }
                 stage.set_modified(metadata.modified()?)
             },
-            confirm,
+            || {
+                let change = confirm()?;
+                if let Some(verify) = verify_mirror {
+                    verify()?;
+                }
+                Ok(change)
+            },
         )?;
         if !published {
             return Err(changed());
@@ -111,18 +130,52 @@ impl MirrorDirectory {
         &self,
         stop: &CancellationToken,
         report: &mut MirrorReport,
-        missing: impl Fn(&Path) -> io::Result<bool>,
+        verify_mirror: Option<&dyn Fn() -> io::Result<()>>,
+        mut missing: impl FnMut(&Path) -> io::Result<bool>,
     ) -> Result<(), MirrorError> {
         let failed = |source| MirrorError::Io {
             path: self.path.clone(),
             source,
         };
+        if let Some(verify) = verify_mirror {
+            verify().map_err(failed)?;
+        }
+        self.check().map_err(failed)?;
         let held = self.hold_clones().map_err(failed)?;
-        for name in self.clone_names().map_err(failed)? {
+        let entries = self
+            .hold_clones()
+            .and_then(HeldFolder::entry_names)
+            .map_err(failed)?;
+        for name in entries {
             if stop.is_cancelled() {
                 return Err(MirrorError::Stopped);
             }
             let name = name.map_err(failed)?;
+            // Only an exclusive writer of this mirror can rule out another
+            // publication. Reserved names never participate in clone pruning.
+            if reserved_clone_name(&name) {
+                if let Some(verify) = verify_mirror
+                    && held
+                        .remove_idle_stage(
+                            self.path(),
+                            Path::new(&name),
+                            StageSelection::Mirror,
+                            |_, _| {
+                                // Only a missing stage is benign. A missing
+                                // ancestor or writer lock must abort this run.
+                                self.check()
+                                    .and_then(|()| self.check_parent(self.path()))
+                                    .and_then(|()| verify())
+                                    .map_err(io::Error::other)?;
+                                Ok(!stop.is_cancelled())
+                            },
+                        )
+                        .map_err(failed)?
+                {
+                    report.removed_entries += 1;
+                }
+                continue;
+            }
             let name = Path::new(&name);
             if !missing(name).map_err(failed)? {
                 continue;
@@ -133,13 +186,22 @@ impl MirrorDirectory {
                 .ok_or_else(|| failed(changed()))?;
             if held
                 .remove_regular_file_while(self.path(), name, &file, || {
+                    if !missing(name)? {
+                        return Ok(false);
+                    }
                     self.check_file(name, &file, facts)?;
-                    missing(name)
+                    if let Some(verify) = verify_mirror {
+                        verify()?;
+                    }
+                    Ok(!stop.is_cancelled())
                 })
                 .map_err(failed)?
             {
                 report.removed_entries += 1;
             }
+        }
+        if stop.is_cancelled() {
+            return Err(MirrorError::Stopped);
         }
         self.check_mounts().map_err(failed)
     }
@@ -191,13 +253,24 @@ impl Leveling<'_> {
         let entries = source
             .clone_names()
             .map_err(|error| self.failed(source.path(), error))?;
+        if let Some(verify) = self.verify_mirror {
+            verify().map_err(|source| MirrorError::Io {
+                path: copy.to_owned(),
+                source,
+            })?;
+        }
         let destination = MirrorDirectory::destination(storage, copy)
             .map_err(|error| self.failed(copy, error))?;
         for name in entries {
             self.check_stop()?;
             let name = name.map_err(|error| self.failed(source.path(), error))?;
             if let Some(size) = source
-                .copy_clone(&destination, Path::new(&name), self.precision)
+                .copy_clone(
+                    &destination,
+                    Path::new(&name),
+                    self.precision,
+                    self.verify_mirror,
+                )
                 .map_err(|error| self.failed(&source.path().join(&name), error))?
             {
                 self.report.copied_files += 1;
@@ -207,7 +280,7 @@ impl Leveling<'_> {
         source
             .check_mounts()
             .map_err(|error| self.failed(source.path(), error))?;
-        let pruned = destination.prune_clones(self.stop, self.report, |name| {
+        let missing = |name: &Path| -> io::Result<bool> {
             source.check()?;
             if let Some(registration) = &source.registration {
                 return Ok(!is_live(&registration.names, name));
@@ -216,11 +289,17 @@ impl Leveling<'_> {
                 .hold_clones()?
                 .open_isolated_file(source.path(), name)?
                 .is_none())
+        };
+        // Only an unavailable source can turn a failure into a skipped
+        // folder. A destination failure always stops the backup.
+        let mut source_failed = false;
+        let pruned = destination.prune_clones(self.stop, self.report, self.verify_mirror, |name| {
+            missing(name).inspect_err(|_| source_failed = true)
         });
-        if let Err(error) = pruned {
+        if source_failed {
             self.check_away()?;
-            return Err(error.into());
         }
+        pruned?;
         source
             .check_mounts()
             .map_err(|error| self.failed(source.path(), error))
