@@ -29,7 +29,9 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::AnyValue;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::record::JsonRecord;
-use sidekicks_session::create::hand_off::{delete_unseeded_hand_off_statement, has_hand_off};
+use sidekicks_session::create::hand_off::{
+    SessionHandOff, delete_unseeded_hand_off_statement, has_hand_off,
+};
 use sidekicks_session::plan_holds::HeldPlan;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
@@ -429,18 +431,20 @@ impl PlanVerdicts {
         }
     }
 
-    /// Writes `plan_id`'s text into `fresh_session_id` as a manifest naming the plan, with its
+    /// Writes the hand-off's plan into the fresh session as a manifest naming the plan, with its
     /// `artifact.published`, unless the session already holds one, which is left as it is. `text`
     /// is the plan's own artifact's bytes, already stored under the planning session's manifest,
     /// so a refused copy never leaves bytes no manifest names. Fails with `session.notFound` once
-    /// the fresh session is gone, and as the spool, the store or the write fails.
+    /// the fresh session is gone, on withdrawal or as the spool, the store or the write fails.
     pub async fn write_seed_manifest(
         &self,
-        fresh_session_id: SessionId,
-        planning_session_id: SessionId,
-        plan_id: PlanId,
+        hand_off: &SessionHandOff,
         text: String,
     ) -> Result<(), PlanError> {
+        let fresh_session_id = hand_off.session_id;
+        let planning_session_id = hand_off.planning_session_id;
+        let plan_id = hand_off.plan_id;
+        let provisioning = hand_off.provisioning_guard();
         let payload = DaemonPayload {
             artifact_id: mint_artifact_id(),
             session_id: fresh_session_id,
@@ -464,9 +468,11 @@ impl PlanVerdicts {
                     event,
                     manifest,
                 } = published_manifest_write(manifest);
-                // Last, so the session and run checks keep the indexes the failure reads.
+                // Keep the session and run checks at their original indexes. Only a
+                // duplicate copy counts as success when its guard refuses the append.
                 let guard_index = statements.len();
                 statements.push(one_seed_per_session_statement(fresh_session_id, plan_id));
+                statements.push(provisioning);
                 let appended = appender
                     .append(
                         event,

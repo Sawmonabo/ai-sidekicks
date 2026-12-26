@@ -629,6 +629,9 @@ pub(crate) fn build_session_services(
             Weak::clone(&chat_changes),
         )),
     });
+    queue
+        .on_seed_settled(changes.seed_settlement_listener())
+        .expect("a new queue has no seed settlement listener");
     engine
         .set_interrupt_queue(Arc::downgrade(&queue) as Weak<_>)
         .expect("a new engine holds no run queue yet");
@@ -644,8 +647,7 @@ pub(crate) fn build_session_services(
     engine
         .set_limit_interrupter(Arc::downgrade(&interventions) as Weak<_>)
         .expect("a new engine holds no interventions service yet");
-    // One sweep: the undo holds it, and the provider sessions reach it weakly, since the
-    // interventions it stops through hold the queue over them.
+    // The sweep reaches provider sessions through the queue, so they hold it weakly.
     let sweep = Arc::new(AgentTreeSweep::new(
         Arc::clone(&reads),
         Arc::clone(&providers),

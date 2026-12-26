@@ -14,7 +14,9 @@ use sidekicks_contracts::session::directory::SessionLead;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
-use sidekicks_session::create::hand_off::{HandOffLead, SessionHandOff, record_hand_off_statement};
+use sidekicks_session::create::hand_off::{
+    HandOffLead, SessionHandOff, read_hand_off_by_session, record_hand_off_statement,
+};
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::statement::WriteStatement;
 
@@ -137,24 +139,43 @@ async fn a_seed_plan_survives_removal_of_its_planning_row() {
         .as_str()
         .expect("the plan's text")
         .to_owned();
-    assert_eq!(
-        settle(
-            &fixture,
-            &verdicts,
-            plan_id,
-            PlanSettleVerdict::HandOff {
-                fresh_session_id: fresh,
-            },
-            vec![hand_off_row(&fixture, plan_id, fresh)],
-        )
-        .await,
-        PlanSettleOutcome::Settled
-    );
-    for session_id in [fresh, fresh, second] {
-        verdicts
-            .write_seed_manifest(session_id, fixture.store.session_id, plan_id, text.clone())
-            .await
-            .expect("the seed copy is written or already there");
+    // Only one destination owns the hand-off at a time. Leave the last one in place.
+    for (session_id, attempts) in [(second, 1), (fresh, 2)] {
+        let reader = fixture.store.database.reader();
+        reader
+            .execute(
+                "UPDATE sessions SET state = 'provisioning' WHERE id = ?1",
+                [session_id.text().as_str()],
+            )
+            .expect("the fresh session is provisioning");
+        assert_eq!(
+            settle(
+                &fixture,
+                &verdicts,
+                plan_id,
+                PlanSettleVerdict::HandOff {
+                    fresh_session_id: session_id,
+                },
+                vec![hand_off_row(&fixture, plan_id, session_id)],
+            )
+            .await,
+            PlanSettleOutcome::Settled
+        );
+        let record = read_hand_off_by_session(&reader, session_id)
+            .expect("the hand-off reads")
+            .expect("the destination owns the hand-off");
+        for _ in 0..attempts {
+            verdicts
+                .write_seed_manifest(&record, text.clone())
+                .await
+                .expect("the seed copy is written or already there");
+        }
+        if session_id == second {
+            assert_eq!(
+                end_hand_off(&verdicts, plan_id, second).await,
+                HandOffEnd::Ended
+            );
+        }
     }
     let hashes_in = |session_id: SessionId| {
         fixture.store.read_rows(

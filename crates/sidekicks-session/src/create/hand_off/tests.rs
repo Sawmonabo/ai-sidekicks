@@ -175,7 +175,7 @@ async fn a_hand_off_s_finish_binds_its_folder_seeds_and_activates_at_the_verdict
     for _ in 0..2 {
         let state = fixture
             .creation
-            .finish_handed_off(hand_off_key(fresh))
+            .finish_handed_off(hand_off_key(fresh), |_| {})
             .await
             .expect("the hand-off finishes, or is answered once finished");
         assert_eq!(state, SessionState::Active);

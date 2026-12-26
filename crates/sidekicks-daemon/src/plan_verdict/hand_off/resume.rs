@@ -21,15 +21,12 @@ use sidekicks_session::create::SessionCreateError;
 use sidekicks_session::create::hand_off::{HandOffEnding, read_hand_off_by_session};
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::keyed_lock::KeyHold;
-use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::text_cut::cut_to_code_points;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::schema::session_directory::read_session_state;
 use tokio::time::Instant;
 
-use super::{
-    HAND_OFF_STEPS_BOUND, HandOffStepFailed, PlanHandOff, StepsUnderWayEntry, within_bound,
-};
+use super::{HAND_OFF_STEPS_BOUND, HandOffStepFailed, PlanHandOff, within_bound};
 use crate::plan_verdict::resolve::{PlanResolveError, hand_off_unfinished};
 
 const PROGRESS: &str = "SELECT seed_queued, end_requested FROM session_hand_offs
@@ -74,11 +71,6 @@ impl PlanHandOff {
     ) -> Result<(), PlanResolveError> {
         let plan_id = *hold.key();
         let deadline = Instant::now() + HAND_OFF_STEPS_BOUND;
-        lock(&self.steps_under_way).insert(plan_id, PlanHandOffStep::Birth);
-        let _entry = StepsUnderWayEntry {
-            steps_under_way: &self.steps_under_way,
-            plan_id,
-        };
         let attempt = within_bound(
             deadline,
             || PlanHandOffStep::Birth,

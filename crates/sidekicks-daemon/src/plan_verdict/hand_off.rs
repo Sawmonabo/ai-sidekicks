@@ -4,10 +4,9 @@
 //! Before the birth the steps read the hand-off's record and the plan again and answer the
 //! planning driver's held request; then the create births the fresh session and finishes it, which
 //! writes the planning transcript's file and the seed plan through this port; last the seed goes
-//! through the queue under the hand-off's key. Past the bound the step under way reads failed and
-//! the lock is let go; every step's write is guarded, so a late one changes nothing.
+//! through the queue under the hand-off's key. A timeout reports this attempt's current step
+//! and releases the plan lock. A finish already holding the create key may still complete.
 
-use std::collections::HashMap;
 use std::convert::Infallible;
 use std::error::Error;
 use std::sync::{Arc, Mutex};
@@ -16,7 +15,7 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_artifact::plans::verdict::PlanVerdicts;
-use sidekicks_contracts::plan::{PlanHandOffStep, PlanId, PlanState};
+use sidekicks_contracts::plan::{PlanHandOffStep, PlanState};
 use sidekicks_contracts::run::queue::{MessageContent, PlanMessage, PlanMessageKind};
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_provider::driver::contract::plan_verdict::{
@@ -24,10 +23,12 @@ use sidekicks_provider::driver::contract::plan_verdict::{
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_queue::service::RunQueue;
+use sidekicks_session::checkpoints::copies::COPIES_LOCK;
 use sidekicks_session::create::SessionCreation;
 use sidekicks_session::create::hand_off::{HandOffSeeding, SessionHandOff};
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
+use sidekicks_store::database::statement::run_statement;
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
 use tokio::time::Instant;
 
@@ -72,8 +73,6 @@ pub(crate) struct PlanHandOff {
     reads: Arc<DatabaseReadPool>,
     providers: Arc<ProviderRegistry>,
     read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
-    /// The step under way of each plan whose steps run, removed as they end.
-    steps_under_way: Mutex<HashMap<PlanId, PlanHandOffStep>>,
 }
 
 /// A hand-off step that did not finish, with why: its own failure, or the bound passing.
@@ -103,14 +102,8 @@ struct PlanNotHandedOff;
 #[error("the plan's text is no longer stored")]
 struct PlanTextGone;
 
-/// A plan's entry among the steps under way, removed as its steps end, a dropped run included.
-struct StepsUnderWayEntry<'steps> {
-    steps_under_way: &'steps Mutex<HashMap<PlanId, PlanHandOffStep>>,
-    plan_id: PlanId,
-}
-
 impl PlanHandOff {
-    /// A hand-off over `deps`, with no steps under way.
+    /// A hand-off over `deps`.
     pub(crate) fn new(deps: PlanHandOffDeps) -> Self {
         let PlanHandOffDeps {
             verdicts,
@@ -131,7 +124,6 @@ impl PlanHandOff {
             reads,
             providers,
             read_damaged_from_sequence,
-            steps_under_way: Mutex::new(HashMap::new()),
         }
     }
 
@@ -141,25 +133,28 @@ impl PlanHandOff {
         deadline: Instant,
         hand_off: &SessionHandOff,
     ) -> Result<(), HandOffStepFailed> {
-        let plan_id = hand_off.plan_id;
-        let step_under_way = || self.step_under_way(plan_id);
         let planning = within_bound(
             deadline,
-            step_under_way,
+            || PlanHandOffStep::Birth,
             self.answer_planning_driver(hand_off),
         )
         .await?;
         let key = &hand_off.client_idempotency_key;
         within_bound(
             deadline,
-            step_under_way,
+            || PlanHandOffStep::Birth,
             self.creation.create_handed_off(key.clone()),
         )
         .await?;
-        self.record_step(plan_id, PlanHandOffStep::Bind);
-        // The finish's own failure names the step it stopped at.
-        let finished = within_bound(deadline, step_under_way, async {
-            Ok::<_, Infallible>(self.creation.finish_handed_off(key.clone()).await)
+        // A finish keeps the create key even if this wait times out. Only this
+        // attempt can see its progress, so a late step cannot relabel a retry.
+        let step = Arc::new(Mutex::new(PlanHandOffStep::Bind));
+        let progress = Arc::clone(&step);
+        let finish = self.creation.finish_handed_off(key.clone(), move |next| {
+            *lock(&progress) = next;
+        });
+        let finished = within_bound(deadline, || *lock(&step), async {
+            Ok::<_, Infallible>(finish.await)
         })
         .await?
         .map_err(|failure| HandOffStepFailed {
@@ -169,10 +164,9 @@ impl PlanHandOff {
         if finished != SessionState::Active {
             return Ok(());
         }
-        self.record_step(plan_id, PlanHandOffStep::SeedMessage);
         within_bound(
             deadline,
-            step_under_way,
+            || PlanHandOffStep::SeedMessage,
             Box::pin(self.send_seed(hand_off, &planning)),
         )
         .await
@@ -286,27 +280,6 @@ impl PlanHandOff {
             .await?;
         Ok(())
     }
-
-    // Marks `step` under way for `plan_id` while its steps run; a write a timed-out run left
-    // going records nothing once they ended.
-    fn record_step(&self, plan_id: PlanId, step: PlanHandOffStep) {
-        if let Some(under_way) = lock(&self.steps_under_way).get_mut(&plan_id) {
-            *under_way = step;
-        }
-    }
-
-    // The step under way for `plan_id`, whose steps are running.
-    fn step_under_way(&self, plan_id: PlanId) -> PlanHandOffStep {
-        *lock(&self.steps_under_way)
-            .get(&plan_id)
-            .expect("a plan's steps keep their entry until they end")
-    }
-}
-
-impl Drop for StepsUnderWayEntry<'_> {
-    fn drop(&mut self) {
-        lock(self.steps_under_way).remove(&self.plan_id);
-    }
 }
 
 impl HandOffSeeding for PlanHandOff {
@@ -318,7 +291,21 @@ impl HandOffSeeding for PlanHandOff {
         hand_off: &'a SessionHandOff,
     ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>> {
         async move {
-            self.record_step(hand_off.plan_id, PlanHandOffStep::TranscriptFile);
+            // A timed-out finish still holds the create key. Serialize its actual
+            // file publication with purge and check the destination after taking the hold.
+            let _copies = COPIES_LOCK.read(hand_off.session_id).await;
+            let guard = hand_off.provisioning_guard();
+            let current = self
+                .reads
+                .read(ReadLength::Short, move |reader| {
+                    Ok::<_, Box<dyn Error + Send + Sync>>(
+                        run_statement(reader, &guard)?.row_count == 1,
+                    )
+                })
+                .await?;
+            if !current {
+                return Err(PlanNotHandedOff.into());
+            }
             self.transcripts
                 .write_planning_transcript(hand_off.planning_session_id, hand_off.session_id)
                 .await?;
@@ -336,20 +323,12 @@ impl HandOffSeeding for PlanHandOff {
     ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>> {
         async move {
             let plan_id = hand_off.plan_id;
-            self.record_step(plan_id, PlanHandOffStep::SeedPlan);
             let text = self
                 .verdicts
                 .read_plan_text(plan_id)
                 .await?
                 .ok_or(PlanTextGone)?;
-            Box::pin(self.verdicts.write_seed_manifest(
-                hand_off.session_id,
-                hand_off.planning_session_id,
-                plan_id,
-                text,
-            ))
-            .await?;
-            self.record_step(plan_id, PlanHandOffStep::Activation);
+            Box::pin(self.verdicts.write_seed_manifest(hand_off, text)).await?;
             Ok(())
         }
         .boxed()

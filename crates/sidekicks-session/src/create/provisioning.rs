@@ -57,7 +57,7 @@ use sidekicks_workspace::service::WorkspaceServiceError;
 use super::destination::{StartChoice, StartTarget};
 use crate::changes::UnarchivedCreateListener;
 use crate::console_state::session_mode_change_statement;
-use crate::create::hand_off::{HandOffFolder, HandOffStepFailure};
+use crate::create::hand_off::{HandOffFolder, HandOffStepFailure, SessionHandOff};
 use crate::create::{SessionCreateError, SessionCreation, project_folder_not_attached};
 use crate::groups::store::session_group_placement_statement;
 use crate::permission_level::{SessionPermission, permission_level_change_statement};
@@ -313,6 +313,30 @@ impl SessionMount {
     }
 }
 
+impl SessionHandOff {
+    /// Holds while this hand-off can still publish its copies and activate the session.
+    /// A finish can outlive its plan lock. Unarchiving a withdrawn session can put it
+    /// back in provisioning without the original hand-off.
+    pub fn provisioning_guard(&self) -> WriteStatement {
+        WriteStatement {
+            sql: Cow::Borrowed(
+                "SELECT 1 FROM session_hand_offs AS h JOIN sessions AS s ON s.id = h.session_id
+                  WHERE h.session_id = @sessionId AND h.plan_id = @planId
+                    AND h.planning_session_id = @planning AND h.permission_level = @level
+                    AND h.end_requested = 0 AND h.seed_queued = 0 AND s.state = @provisioning",
+            ),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@sessionId", self.session_id.text().as_str()),
+                text_binding("@planId", self.plan_id.text().as_str()),
+                text_binding("@planning", self.planning_session_id.text().as_str()),
+                text_binding("@level", self.permission_level.into()),
+                text_binding("@provisioning", SessionState::Provisioning.into()),
+            ]),
+            expected_row_count: Some(1),
+        }
+    }
+}
+
 // Only a directory outside the live trees allows a bind at the mount root.
 fn optional_folder_gone(error: &WorkspaceServiceError) -> bool {
     matches!(error, WorkspaceServiceError::Refused(refusal)
@@ -397,10 +421,11 @@ impl SessionCreation {
     pub(super) async fn activate_at_level(
         &self,
         session: &SessionToFinish,
-        exact: Option<PermissionLevel>,
+        hand_off: Option<&SessionHandOff>,
         mode: Option<SessionMode>,
     ) -> Result<SessionState, SessionCreateError> {
         let id = session.session_id;
+        let exact = hand_off.map(|record| record.permission_level);
         let mut retried = false;
         loop {
             let choice = match exact {
@@ -431,6 +456,9 @@ impl SessionCreation {
                 .into());
             }
             let (starting, permission) = target.check(self).await?;
+            if let Some(record) = hand_off {
+                target.guards.push(record.provisioning_guard());
+            }
             let result = self
                 .activate(
                     session,

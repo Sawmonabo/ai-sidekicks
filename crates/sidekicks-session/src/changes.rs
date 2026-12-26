@@ -557,7 +557,7 @@ impl SessionChanges {
                 Ok(receipt) => {
                     if ends_hand_off && receipt.prelude_results[FACTS_GUARD_INDEX + 1].row_count > 0
                     {
-                        self.withdraw_seed(session_id);
+                        self.withdraw_seed(session_id, None);
                     }
                     return Ok(true);
                 }

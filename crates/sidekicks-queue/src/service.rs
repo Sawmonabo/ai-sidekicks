@@ -50,7 +50,7 @@ use sidekicks_session::queue_store::{
 use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::pause::RunPauseControl;
 use sidekicks_std::keyed_lock::KeyedLock;
-use sidekicks_std::port_registration::PortRegistration;
+use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::schema::session_directory::read_session_state_through;
 use sidekicks_store::database::writer::DatabaseWriter;
@@ -352,6 +352,14 @@ impl RunQueue {
     /// refused or gave back, and which holds the messages waiting for paused runs.
     pub fn delivery(&self) -> QueueDelivery {
         self.delivery.clone()
+    }
+
+    /// Registers the listener for hand-off seed settlements. A second registration fails.
+    pub fn on_seed_settled(
+        &self,
+        notify: impl Fn(SessionId, QueueItemId) + Send + Sync + 'static,
+    ) -> Result<(), PortRegistrationError> {
+        self.recorder.seed_settled.register(Box::new(notify))
     }
 
     /// The single gate shared by provider starts and workflow steps.

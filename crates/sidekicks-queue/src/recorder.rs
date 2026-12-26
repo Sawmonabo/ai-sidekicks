@@ -47,6 +47,7 @@ use sidekicks_session::queue_store::{
 use sidekicks_session::run::agent::{FirstSendAction, first_send_guard};
 use sidekicks_session::run::projection::insert_queued_run_statement;
 use sidekicks_session::run::state_change::RunWriteCompanions;
+use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_store::events::log_service::EventLogService;
@@ -191,6 +192,8 @@ pub(crate) struct QueueRecorder {
     appender: SessionEventAppender,
     writer: Arc<DatabaseWriter>,
     signals: Arc<QueueChangeSignals>,
+    /// Called after a seed outcome commits so a pending withdrawal can check the result.
+    pub(crate) seed_settled: PortRegistration<Box<dyn Fn(SessionId, QueueItemId) + Send + Sync>>,
 }
 
 /// Whether waiting items move to a live run or one resting interrupted.
@@ -216,6 +219,7 @@ impl QueueRecorder {
             appender: SessionEventAppender::new(event_log, SESSION_EVENT_VERSION.clone()),
             writer,
             signals,
+            seed_settled: PortRegistration::new("hand-off seed settlement"),
         }
     }
 
@@ -488,7 +492,14 @@ impl QueueRecorder {
             drafts.extend(moved_message_drafts(std::slice::from_ref(item), run_id)?);
         }
         self.append_all(drafts, statements).await?;
-        self.raise_committed(std::slice::from_ref(item), false);
+        if matches!(
+            outcome,
+            QueueItemOutcome::NotDelivered { .. } | QueueItemOutcome::HandedBack { .. }
+        ) {
+            self.raise_committed(std::slice::from_ref(item), false);
+        } else {
+            self.raise_queues(std::slice::from_ref(item), false);
+        }
         Ok(())
     }
 
@@ -543,7 +554,7 @@ impl QueueRecorder {
             vec![admit_undelivered_statement(&item.id, &run_id, now)],
         )
         .await?;
-        self.raise_committed(std::slice::from_ref(item), false);
+        self.raise_queues(std::slice::from_ref(item), false);
         Ok(())
     }
 
@@ -561,7 +572,7 @@ impl QueueRecorder {
             vec![cancel_undelivered_statement(&item.id, now)],
         )
         .await?;
-        self.raise_committed(std::slice::from_ref(item), false);
+        self.raise_queues(std::slice::from_ref(item), false);
         Ok(())
     }
 
@@ -651,6 +662,19 @@ impl QueueRecorder {
     /// Raises the change of each queue `items` belong to, once per queue, after a write another
     /// made committed; `moves_order` as `raise_change` takes it.
     pub(crate) fn raise_committed(&self, items: &[QueueItemRecord], moves_order: bool) {
+        self.raise_queues(items, moves_order);
+        // An interrupt or a run end can settle a batch. These are the original
+        // items, so only pass identity. The withdrawal reads the committed outcome.
+        if !moves_order && let Some(notify) = self.seed_settled.port() {
+            for item in items {
+                if item.body.is_hand_off_seed() {
+                    notify(item.session_id, item.id);
+                }
+            }
+        }
+    }
+
+    fn raise_queues(&self, items: &[QueueItemRecord], moves_order: bool) {
         let queues: HashSet<QueueKey> = items
             .iter()
             .map(|item| QueueKey {

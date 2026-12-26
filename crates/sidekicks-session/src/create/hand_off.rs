@@ -555,28 +555,22 @@ impl SessionCreation {
         Ok(outcomes)
     }
 
-    /// Finishes the fresh session of the hand-off whose create ran under `key`, the whole finish in
-    /// a task of its own under the key, answering the state it reads after: `active` once
-    /// activated, `provisioning` with nothing bound while its project is still cloning, and as it
-    /// reads for a session no longer `provisioning`. Binds it in its create's folder, or at the
-    /// mount's root once that folder is no longer a live tree of the mount; has the seeding port
-    /// write the planning transcript's file and the seed plan while it is still `provisioning`;
-    /// then activates it at the hand-off's level in mode `build`. A session whose hand-off ended
-    /// is finished as any create, at its driver's starting level. Each failure names its step:
-    /// `birth` refusing `session.notFound` for a key that made no session, `bind`, `transcriptFile`
-    /// and `seedPlan` for the port, unset as [`SessionCreateError::HandOffSeeding`], and
-    /// `activation`. The key's task ending with no answer fails at `bind`, the finish's first
-    /// step.
+    /// Binds, copies and activates the fresh session under its create key. Returns its
+    /// current state if already finished or archived, or `provisioning` during a clone.
+    /// A withdrawn hand-off finishes as an ordinary create at the driver's starting level.
+    /// Reports progress to this attempt and names the failed step on error. A missing
+    /// create fails at birth, an interrupted task at bind and a missing port at transcript copy.
     pub async fn finish_handed_off(
         self: &Arc<Self>,
         key: ClientUuid,
+        progress: impl Fn(PlanHandOffStep) + Send + 'static,
     ) -> Result<SessionState, HandOffStepFailure> {
         let creation = Arc::clone(self);
         let held_key = key.clone();
         self.key_lock
             .run_held(
                 key.clone(),
-                async move { creation.finish_handed_off_held(&held_key).await },
+                async move { creation.finish_handed_off_held(&held_key, progress).await },
                 move |answer: &Result<SessionState, HandOffStepFailure>| match answer {
                     Ok(_) => tracing::info!(
                         client_idempotency_key = key.as_str(),
@@ -597,6 +591,7 @@ impl SessionCreation {
     async fn finish_handed_off_held(
         &self,
         key: &ClientUuid,
+        progress: impl Fn(PlanHandOffStep),
     ) -> Result<SessionState, HandOffStepFailure> {
         let Some(recorded) = self
             .read_recorded(key.clone())
@@ -630,26 +625,27 @@ impl SessionCreation {
         {
             return Ok(SessionState::Provisioning);
         }
-        let seeding = self
-            .hand_off_seeding()
-            .map_err(failed_at(PlanHandOffStep::TranscriptFile))?;
+        let begin = move |step| {
+            progress(step);
+            step
+        };
+        let transcript = begin(PlanHandOffStep::TranscriptFile);
+        let seeding = self.hand_off_seeding().map_err(failed_at(transcript))?;
         seeding
             .write_transcript_file(&hand_off)
             .await
             .map_err(SessionCreateError::HandOffSeeding)
-            .map_err(failed_at(PlanHandOffStep::TranscriptFile))?;
+            .map_err(failed_at(transcript))?;
+        let seed = begin(PlanHandOffStep::SeedPlan);
         seeding
             .write_seed_plan(&hand_off)
             .await
             .map_err(SessionCreateError::HandOffSeeding)
-            .map_err(failed_at(PlanHandOffStep::SeedPlan))?;
-        self.activate_at_level(
-            session,
-            Some(hand_off.permission_level),
-            Some(SessionMode::Build),
-        )
-        .await
-        .map_err(failed_at(PlanHandOffStep::Activation))
+            .map_err(failed_at(seed))?;
+        let activation = begin(PlanHandOffStep::Activation);
+        self.activate_at_level(session, Some(&hand_off), Some(SessionMode::Build))
+            .await
+            .map_err(failed_at(activation))
     }
 
     /// Births the fresh session of the hand-off whose create runs under `key`: `session.created`
