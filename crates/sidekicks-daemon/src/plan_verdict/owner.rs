@@ -5,6 +5,7 @@ use std::sync::Arc;
 use sidekicks_artifact::plans::verdict::StoredPlan;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_provider::driver::contract::ProviderDriver;
@@ -49,7 +50,9 @@ impl PlanningDriver {
                 independent: None,
             });
         }
-        Self::proposer(plan, reads, providers, damaged).await
+        Self::proposer(plan, reads, providers, damaged)
+            .await
+            .map(|(owner, _)| owner)
     }
 
     /// The writer's vocabulary follows its run and admitted payer even after the lead changes.
@@ -59,11 +62,11 @@ impl PlanningDriver {
         reads: &DatabaseReadPool,
         providers: &ProviderRegistry,
         damaged: &DamagedFromSequenceReader,
-    ) -> Result<Self, PlanResolveError> {
+    ) -> Result<(Self, RuntimeBindingId), PlanResolveError> {
         let session_id = plan.session_id;
         let run_id = plan.run_id;
         let bound = session_read_bound(damaged, &session_id, None);
-        let (provider, account, independent) = reads
+        let (binding, account, independent) = reads
             .read(ReadLength::Short, move |reader| {
                 let snapshot = reader.unchecked_transaction()?;
                 let binding = read_run_provider(&snapshot, &run_id)?
@@ -75,17 +78,20 @@ impl PlanningDriver {
                     .ok_or_else(|| session_not_found(&session_id))?;
                 snapshot.commit()?;
                 Ok::<_, PlanResolveError>((
-                    binding.provider,
+                    binding,
                     account,
                     (agent != lead.agent_id).then_some(agent),
                 ))
             })
             .await?;
-        Ok(Self {
-            driver: providers.lookup(&provider)?,
-            provider,
-            bound_account: Some(account),
-            independent,
-        })
+        Ok((
+            Self {
+                driver: providers.lookup(&binding.provider)?,
+                provider: binding.provider,
+                bound_account: Some(account),
+                independent,
+            },
+            binding.binding_id,
+        ))
     }
 }

@@ -26,7 +26,9 @@ use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::contract::known_names::{KnownNamesParams, ProviderKnownNames};
+use sidekicks_provider::driver::contract::known_names::{
+    KnownNamesParams, ProviderAgent, ProviderKnownNames,
+};
 use sidekicks_provider::driver::contract::params_and_results::{
     ApplyRowValueParams, CompactContextParams, GetCapabilitiesResult, ListModelsParams,
     ListModesParams, ListProviderCommandsParams,
@@ -639,7 +641,7 @@ impl CodexDriver {
     }
 
     /// Collects reported commands and observed tool spellings from the writer's live thread.
-    /// At rest only native definitions remain. Propagates a failed read on the same thread.
+    /// At rest the account's roles and native definitions remain. Propagates read failures.
     pub(crate) async fn list_known_names(
         &self,
         params: KnownNamesParams,
@@ -649,6 +651,24 @@ impl CodexDriver {
             return Ok(known);
         }
         let account = &params.binding.provider_account_id;
+        let mut roles = self
+            .conversation_roles(
+                params.session_id,
+                account,
+                &params.writer_binding,
+                self.home_folder.clone(),
+            )
+            .await?;
+        // Thread overrides from the pack take precedence over the account's user layer.
+        for agent in &known.agents {
+            roles.remove(&agent.name);
+        }
+        known
+            .agents
+            .extend(roles.into_iter().map(|(name, description)| ProviderAgent {
+                name,
+                description: Some(description),
+            }));
         let parts = match params.independent_agent {
             Some(agent) => self
                 .agents

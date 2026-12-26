@@ -31,6 +31,7 @@ use crate::transport::connection::{
 };
 
 pub(crate) mod permission_profiles;
+pub(crate) mod roles;
 
 /// The file each of Codex's config layers keeps its settings in, in the layer's folder.
 pub(crate) const CODEX_CONFIG_FILE_NAME: &str = "config.toml";

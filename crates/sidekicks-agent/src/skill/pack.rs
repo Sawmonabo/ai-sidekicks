@@ -19,7 +19,7 @@ use sidekicks_provider::driver::native_helpers::PackAgent;
 use sidekicks_provider::driver::ports::DriverPorts;
 use sidekicks_provider::driver::session_control::SubagentDefinition;
 use sidekicks_provider::driver::session_pack::{
-    MARKETPLACE_PREFIX, SessionPackSource, SkillGrant, SkillPack, SkillPreparation,
+    MARKETPLACE_PREFIX, NativeAgentRead, SessionPackSource, SkillGrant, SkillPack, SkillPreparation,
 };
 use sidekicks_store::data_folder::session_packs_folder;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -143,14 +143,20 @@ impl SessionPackSource for PackLibrary {
         session_id: SessionId,
         provider: ProviderId,
         working_folder: PathBuf,
-        auto_memory: bool,
+        purpose: NativeAgentRead,
     ) -> BoxFuture<'_, Result<Vec<SubagentDefinition>, DriverError>> {
         Box::pin(async move {
             let skills = self
                 .library()
                 .map_err(|error| DriverError::Internal(Box::new(error)))?;
-            let scope = self.scope(session_id, provider).await?;
-            let guest = if let Some(place) = scope.place {
+            let scope = if purpose == NativeAgentRead::PlanHandoff {
+                self.stored_scope(session_id, provider).await?
+            } else {
+                self.scope(session_id, provider).await?
+            };
+            let guest = if let Some(place) = scope.place
+                && purpose != NativeAgentRead::PlanHandoff
+            {
                 let guests = skills.guests.lock().await;
                 let active = guests
                     .get(&place)
@@ -167,7 +173,7 @@ impl SessionPackSource for PackLibrary {
                 &skills,
                 &self.data_folder,
                 &working_folder,
-                auto_memory,
+                purpose,
                 guest
                     .as_ref()
                     .map(|(place, mounted)| (place, mounted.as_path())),
@@ -205,7 +211,7 @@ impl SessionPackSource for PackLibrary {
 }
 
 impl PackLibrary {
-    async fn scope(
+    async fn stored_scope(
         &self,
         session_id: SessionId,
         provider: ProviderId,
@@ -213,11 +219,19 @@ impl PackLibrary {
         let (project, place) = crate::session_pack::session_scope(&self.reads, session_id)
             .await
             .map_err(DriverError::Internal)?;
-        let scope = Scope {
+        Ok(Scope {
             provider,
             project,
             place,
-        };
+        })
+    }
+
+    async fn scope(
+        &self,
+        session_id: SessionId,
+        provider: ProviderId,
+    ) -> Result<Scope, DriverError> {
+        let scope = self.stored_scope(session_id, provider).await?;
         if let Some(place) = &scope.place {
             let library = self
                 .library()

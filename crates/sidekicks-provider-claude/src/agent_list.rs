@@ -5,6 +5,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::native_helpers::{BRIDGE_TOOLS, BridgeListing, PackAgent};
 use sidekicks_provider::driver::session_control::SubagentPolicy;
+use sidekicks_provider::driver::session_pack::NativeAgentRead;
 use sidekicks_provider::mcp::tool_name::compose_tool_server_tool_name;
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 
@@ -107,8 +108,10 @@ pub(crate) async fn refresh_agents(
                 DESCRIPTOR.provider_id(),
                 legs.working_directory.clone(),
                 // A new memory request first goes through the next process's dialog.
-                legs.has_active_agent_memory()
-                    && live.inspector_reads.memory_grant(&live).is_some(),
+                NativeAgentRead::Launch {
+                    auto_memory: legs.has_active_agent_memory()
+                        && live.inspector_reads.memory_grant(&live).is_some(),
+                },
             )
             .await?;
     }

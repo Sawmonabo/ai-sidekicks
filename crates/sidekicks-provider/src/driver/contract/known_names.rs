@@ -7,6 +7,7 @@ use sidekicks_contracts::mcp::server::McpToolDescription;
 use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandBinding, ProviderCommandEntry,
 };
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 
 use crate::driver::session_control::SubagentDefinition;
@@ -16,6 +17,8 @@ use crate::driver::session_control::SubagentDefinition;
 pub struct KnownNamesParams {
     /// The session.
     pub session_id: SessionId,
+    /// The binding of the proposing run or its native parent, even if a later run moved.
+    pub writer_binding: RuntimeBindingId,
     /// The proposing agent when it ran in its own process.
     pub independent_agent: Option<AgentId>,
     /// The driver and account the session runs on, which each entry carries.

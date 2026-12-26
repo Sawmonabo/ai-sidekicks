@@ -2,11 +2,14 @@
 //! project trust, server registrations and provider setup never enter the selection.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sidekicks_platforms::resolve_path_against;
+use sidekicks_provider::installation::UpdateSource;
+use sidekicks_std::file::bounded_read::read_within_ceiling;
 
 use super::policy;
 use crate::config_read::FeatureRequirements;
@@ -23,6 +26,15 @@ const THREAD_LIMIT: &str = "max_concurrent_threads_per_session";
 pub(crate) struct Preferences(BTreeMap<String, Value>);
 
 impl Preferences {
+    /// Resolve only the selected personal source, outside all managed homes.
+    pub(crate) async fn selected_root(data: &Path, personal: &Path) -> io::Result<PathBuf> {
+        let root = read_within_ceiling(personal, UpdateSource::profile_location).await?;
+        if UpdateSource::is_managed_native_profile(data, &root).await? {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(root)
+    }
+
     /// Project the personal layer on its own disk, before crossing a guest boundary.
     /// Keep Codex's ordering of layers by writing only the corresponding user keys.
     pub(crate) fn read(config: &toml::Table, folder: &Path, home: Option<&Path>) -> Self {
@@ -136,15 +148,30 @@ impl Preferences {
             Some(json!({"granular": granular}))
         });
         choices.select(config, "agents", |entry| {
-            let mut agents: Agents = entry.clone().try_into().ok()?;
-            for role in agents.roles.values_mut() {
-                if let Some(path) = &mut role.config_file {
-                    *path = paths.resolve(path)?;
-                }
-            }
-            serde_json::to_value(agents).ok()
+            serde_json::to_value(paths.agents(entry).ok()??).ok()
         });
         choices
+    }
+
+    /// Use the same table keys and relative path rules as the managed user layer.
+    pub(crate) fn declared_roles(
+        config: &toml::Table,
+        folder: &Path,
+        user_home: &Path,
+    ) -> io::Result<BTreeMap<String, Role>> {
+        let mut paths = PersonalPaths {
+            folder,
+            home: Some(user_home),
+            remaining: sidekicks_platforms::wsl::MAX_FRAME_BYTES,
+        };
+        // Codex ignores a mistyped declarations table and still discovers files.
+        let Some(entry) = config.get("agents") else {
+            return Ok(BTreeMap::new());
+        };
+        Ok(paths
+            .agents(entry)?
+            .map(|agents| agents.roles)
+            .unwrap_or_default())
     }
 
     fn select(
@@ -271,6 +298,18 @@ struct PersonalPaths<'a> {
 }
 
 impl PersonalPaths<'_> {
+    fn agents(&mut self, entry: &toml::Value) -> io::Result<Option<Agents>> {
+        let Ok(mut agents) = entry.clone().try_into::<Agents>() else {
+            return Ok(None);
+        };
+        for role in agents.roles.values_mut() {
+            if let Some(path) = &mut role.config_file {
+                *path = self.resolve(path).ok_or(io::ErrorKind::InvalidData)?;
+            }
+        }
+        Ok(Some(agents))
+    }
+
     fn resolve(&mut self, name: &str) -> Option<String> {
         let (base, path) = match Path::new(name).strip_prefix("~") {
             Ok(rest) => (self.home?, rest.to_str()?),
@@ -306,10 +345,14 @@ struct Agents {
     roles: BTreeMap<String, Role>,
 }
 
+/// An account's role declaration, before reading its optional file.
 #[serde_with::skip_serializing_none]
 #[derive(Serialize, Deserialize)]
-struct Role {
-    description: Option<String>,
-    config_file: Option<String>,
-    nickname_candidates: Option<Vec<String>>,
+pub(crate) struct Role {
+    /// Fallback description when the declared file supplies none.
+    pub(crate) description: Option<String>,
+    /// Resolved against the configuration that declared this role.
+    pub(crate) config_file: Option<String>,
+    /// The declaration is ignored when these fail Codex's validation.
+    pub(crate) nickname_candidates: Option<Vec<String>>,
 }

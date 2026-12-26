@@ -6,26 +6,13 @@
 use std::path::Path;
 use std::str::FromStr;
 
-use serde::Deserialize;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::agent::definition::{ProviderLoadError, ToolName};
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_provider::driver::native_helpers::AgentRoleFile;
 use toml_edit::{DocumentMut, Item, Value};
 
 use super::{AgentFileChange, AgentFileRecord, AgentFileWriteError, load_failure};
-
-// The role file's keys this reader takes; `name` may be left to the file's name.
-#[derive(Deserialize)]
-struct CodexRoleFile {
-    #[serde(default)]
-    name: Option<ToolName>,
-    description: String,
-    developer_instructions: String,
-    #[serde(default)]
-    model: Option<ProviderToken>,
-    #[serde(default)]
-    model_reasoning_effort: Option<ProviderToken>,
-}
 
 /// Reads a Codex role file's text into the record, named `file_name` where the file names no
 /// agent; any failure, a missing `description` among them, is `provider`'s load failure alone.
@@ -34,7 +21,7 @@ pub fn read_codex_role_file(
     file_name: &ToolName,
     provider: &ProviderId,
 ) -> Result<AgentFileRecord, ProviderLoadError> {
-    let read: CodexRoleFile = toml_edit::de::from_str(text)
+    let read: AgentRoleFile<ToolName, String> = toml_edit::de::from_str(text)
         .map_err(|failure| load_failure(provider, &failure.to_string()))?;
     AgentFileRecord {
         name: read.name.unwrap_or_else(|| file_name.clone()),

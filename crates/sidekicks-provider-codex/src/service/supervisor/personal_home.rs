@@ -144,6 +144,23 @@ impl CodexService {
         launch.destination = settings.destination;
     }
 
+    /// The guest login and managed directory selected together for this launch.
+    /// A passive read cannot substitute the identity now standing at that path.
+    pub(in crate::service) fn guest_settings_selection(
+        &self,
+    ) -> Result<(PathBuf, sidekicks_platforms::DirectoryIdentity), CodexError> {
+        let ticket = self.current_launch().ok_or_else(unconfirmed)?;
+        let launch = lock(&self.launch_personal_home);
+        launch.login.admission()?;
+        if launch.launch != Some(ticket) {
+            return Err(unconfirmed());
+        }
+        Ok((
+            launch.folder.clone().ok_or_else(unconfirmed)?,
+            launch.destination.ok_or_else(unconfirmed)?,
+        ))
+    }
+
     /// Reject a later read from another guest directory. A service whose plugins
     /// were disabled cannot install a pack even if its input has since recovered.
     pub(crate) fn effective_restrictions(

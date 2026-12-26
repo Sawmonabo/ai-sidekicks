@@ -9,6 +9,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandBinding, ProviderCommandEntry,
 };
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
@@ -17,6 +18,7 @@ use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::known_names::{KnownNamesParams, ProviderKnownNames};
 use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_provider::driver::session_pack::NativeAgentRead;
 use sidekicks_provider::driver::{ProviderAccountReader, ProviderDescriptor};
 use sidekicks_session::directory::provider_port::agents::read_spawn_subagent_definitions;
 use sidekicks_session::driver_resolution::resolve_admitted_account;
@@ -65,6 +67,7 @@ impl WriterVocabularyReader {
     pub(crate) async fn read(
         &self,
         planning_session_id: SessionId,
+        writer_binding: RuntimeBindingId,
         provider: &ProviderId,
         bound_account: Option<ProviderAccountId>,
         independent_agent: Option<AgentId>,
@@ -77,6 +80,7 @@ impl WriterVocabularyReader {
         let known = driver
             .list_known_names(KnownNamesParams {
                 session_id: planning_session_id,
+                writer_binding,
                 independent_agent,
                 binding: ProviderCommandBinding {
                     provider_name: provider.clone(),
@@ -87,6 +91,7 @@ impl WriterVocabularyReader {
                     &self.providers,
                     planning_session_id,
                     provider,
+                    NativeAgentRead::PlanHandoff,
                 )
                 .await?,
             })

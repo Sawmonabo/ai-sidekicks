@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use crate::port::agent_tree_lookup::AgentTreeHelper;
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::agent::definition::{AgentDefinitionId, ToolName};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::control::StopTrigger;
@@ -107,6 +108,25 @@ impl BridgeListing {
             agents,
         }
     }
+}
+
+/// The TOML role fields used by the native pack and by a declared role.
+/// A standalone definition requires both texts. A declaration can supply
+/// missing metadata and a fallback name when it references a file.
+#[derive(serde::Deserialize)]
+pub struct AgentRoleFile<Name, Text, Nicknames = serde::de::IgnoredAny> {
+    /// The role's own name takes priority over an external name.
+    pub name: Option<Name>,
+    /// The only text available for a plan description.
+    pub description: Text,
+    /// Content for a helper launch, never for a plan.
+    pub developer_instructions: Text,
+    /// The provider checks names in a declared file. The pack does not project them.
+    pub nickname_candidates: Option<Nicknames>,
+    /// An optional native model.
+    pub model: Option<ProviderToken>,
+    /// The model's effort.
+    pub model_reasoning_effort: Option<ProviderToken>,
 }
 
 /// A saved agent a session can call on another provider.

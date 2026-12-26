@@ -6,17 +6,23 @@ use std::sync::Arc;
 
 use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::PathRules;
 use sidekicks_platforms::wsl::LaunchPolicy;
 use sidekicks_provider::account::credential_home::marks::removed_home;
+use sidekicks_provider::driver::contract::SessionLaunch;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::wsl::{GuestHome, account_guest};
+use sidekicks_provider::driver::session_control::SessionAccountPin;
+use sidekicks_provider::runtime_binding::store::{RuntimeBindingStoreError, read_binding};
+use sidekicks_provider::wsl::{GuestHome, GuestTarget, account_guest};
+use sidekicks_store::database::connection::read_pool::ReadLength;
 use tokio_util::sync::CancellationToken;
 
 use super::account_home_read::HeldServiceOnHome;
 use super::transient::withdrawn_refusal;
 use super::{CodexHomeResolver, CodexServiceRegistry, home_socket_path};
+use crate::config_read::roles::{RoleHome, RoleSelection};
 use crate::service::home::{
     CodexConversationHome, CodexHomeKind, CodexServiceHome, PersonalHome, personal_home,
 };
@@ -105,9 +111,9 @@ impl PurgeSelection {
 impl CodexServiceRegistry {
     /// The user's own configuration and command search path in a distribution.
     /// Fails when the distribution cannot supply its login environment.
-    pub(crate) async fn personal_guest(
+    pub(crate) async fn personal_guest<'a>(
         &self,
-        place: &WslPlace,
+        place: impl Into<GuestTarget<'a>>,
     ) -> Result<Arc<GuestHome>, CodexError> {
         sidekicks_provider::wsl::prepare_home(
             &self.dependencies.spawner,
@@ -121,6 +127,96 @@ impl CodexServiceRegistry {
             detail: "The distribution's Codex configuration could not be reached.".to_owned(),
             cause: Some(Box::new(error)),
         })
+    }
+
+    /// Resolve the proposing run's own conversation, even if the current lead moved.
+    /// The switching service keeps a separate home across payer changes.
+    pub(crate) async fn role_home(
+        &self,
+        session: SessionId,
+        account: &ProviderAccountId,
+        writer: &RuntimeBindingId,
+    ) -> Result<Option<RoleSelection>, DriverError> {
+        let services = &self.dependencies;
+        let id = writer.clone();
+        let binding = services
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                read_binding(reader, &id).map_err(RuntimeBindingStoreError::from)
+            })
+            .await
+            .map_err(crate::lifecycle::internal)?
+            .filter(|binding| binding.provider_name == crate::DESCRIPTOR.provider_id())
+            .ok_or_else(withdrawn_refusal)?;
+        let home = CodexConversationHome::read(&binding.runtime_metadata);
+        if home == CodexConversationHome::Account
+            && binding.spawn_config.provider_account_id != *account
+        {
+            return Err(withdrawn_refusal().into());
+        }
+        let launch = SessionLaunch {
+            is_fresh: false,
+            session_id: session,
+            provider_account_id: account.clone(),
+            account_pin: SessionAccountPin::for_binding(
+                binding.spawn_config.is_account_pinned.then_some(account),
+            ),
+            runtime_metadata: Some(binding.runtime_metadata),
+        };
+        let (service, place) = self.session_service_read(&launch, None).await?;
+        let registered = services
+            .account_registry
+            .require_port()
+            .map_err(crate::lifecycle::internal)?
+            .read(account.clone())
+            .await
+            .map_err(crate::lifecycle::internal)?;
+        if registered.provider != crate::DESCRIPTOR.provider_id() {
+            return Err(DriverError::Internal(
+                "The planning account changed.".into(),
+            ));
+        }
+        let live = service.as_ref().filter(|service| service.is_serving());
+        let mut guest = None;
+        let mut destination = None;
+        if let Some(service) = live {
+            service.check_selected_home()?;
+            if let Some(selected) = service.dependencies().guest.as_ref() {
+                let (personal, identity) = service.guest_settings_selection()?;
+                guest = Some((Arc::clone(selected), personal));
+                destination = Some(identity);
+            } else {
+                service
+                    .verify_launch_folders(LaunchPolicy::RunningOnly)
+                    .await?;
+            }
+        }
+        let source = match home {
+            CodexConversationHome::Switching => RoleHome::Switching(destination),
+            CodexConversationHome::Account => {
+                let identity = if let Some(place) = &place {
+                    let Some(folder) = registered.distribution_homes.selection(place) else {
+                        return Ok(None);
+                    };
+                    folder.identity()
+                } else {
+                    registered
+                        .credential_home
+                        .identity()
+                        .map_err(crate::lifecycle::internal)?
+                        .configuration()
+                };
+                if destination.is_some_and(|expected| expected != identity) {
+                    return Err(withdrawn_refusal().into());
+                }
+                RoleHome::Account(account.clone(), identity)
+            }
+        };
+        Ok(Some(RoleSelection {
+            place,
+            source,
+            guest,
+        }))
     }
 
     /// Returns the distribution environment of the scan holding this personal conversation.

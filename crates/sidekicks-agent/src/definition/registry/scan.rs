@@ -218,6 +218,29 @@ impl Work for Collect {
 }
 
 impl DefinitionRegistry {
+    /// A readable file can be refused as a standalone role yet still supply the
+    /// metadata of a declaration. Recheck only a failed load at its recorded revision.
+    pub(in crate::definition) async fn check_role_source(
+        &self,
+        row: &StoredDefinition,
+    ) -> Result<(), HandlerError> {
+        let unreadable = || internal("The planning session's role file could not be read.");
+        let revision = row.source_revision.as_ref().ok_or_else(unreadable)?;
+        let root = self
+            .current_root(&row.place, Some(&row.source_path), Some(row.definition_id))
+            .await?;
+        let text = self
+            .read_source(&root.base, &root.folder, &row.source_path, &row.place)
+            .await?
+            .filter(|source| source.revision == *revision)
+            .and_then(|source| source.text)
+            .ok_or_else(unreadable)?;
+        // A role declaration can supply fields absent from a discovered file.
+        let _: sidekicks_provider::driver::native_helpers::AgentRoleFile<String, Option<String>> =
+            toml_edit::de::from_str(&text).map_err(|_| unreadable())?;
+        Ok(())
+    }
+
     pub(super) async fn roots(&self) -> Result<Vec<Root>, HandlerError> {
         let mut roots = Vec::new();
         let mut add = |base: &Path,

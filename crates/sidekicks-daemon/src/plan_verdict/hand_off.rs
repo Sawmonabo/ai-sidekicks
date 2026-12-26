@@ -16,6 +16,7 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_artifact::plans::verdict::PlanVerdicts;
 use sidekicks_contracts::plan::{PlanHandOffStep, PlanState};
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::queue::{PlanMessage, PlanMessageKind};
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_platforms::Spawner;
@@ -135,7 +136,7 @@ impl PlanHandOff {
         deadline: Instant,
         hand_off: &SessionHandOff,
     ) -> Result<(), HandOffStepFailed> {
-        let planning = within_bound(
+        let (planning, binding) = within_bound(
             deadline,
             || PlanHandOffStep::Birth,
             self.answer_planning_driver(hand_off),
@@ -169,7 +170,7 @@ impl PlanHandOff {
         within_bound(
             deadline,
             || PlanHandOffStep::SeedMessage,
-            Box::pin(self.send_seed(hand_off, &planning)),
+            Box::pin(self.send_seed(hand_off, &planning, binding)),
         )
         .await
     }
@@ -178,7 +179,7 @@ impl PlanHandOff {
     async fn answer_planning_driver(
         &self,
         hand_off: &SessionHandOff,
-    ) -> Result<PlanningDriver, Box<dyn Error + Send + Sync>> {
+    ) -> Result<(PlanningDriver, RuntimeBindingId), Box<dyn Error + Send + Sync>> {
         let plan = self
             .verdicts
             .read_plan(hand_off.plan_id)
@@ -189,7 +190,7 @@ impl PlanHandOff {
                     && plan.fresh_session_id == Some(hand_off.session_id)
             })
             .ok_or(PlanNotHandedOff)?;
-        let owner = PlanningDriver::proposer(
+        let (owner, binding) = PlanningDriver::proposer(
             &plan,
             &self.reads,
             &self.providers,
@@ -197,7 +198,7 @@ impl PlanHandOff {
         )
         .await?;
         if !plan.holds_request {
-            return Ok(owner);
+            return Ok((owner, binding));
         }
         let answer = owner
             .driver
@@ -211,7 +212,7 @@ impl PlanHandOff {
         match answer {
             PlanVerdictAnswer::Answered { .. } | PlanVerdictAnswer::NotHeld {} => {}
         }
-        Ok(owner)
+        Ok((owner, binding))
     }
 
     // Sends `hand_off`'s seed into its fresh session under the hand-off's key, unless an item is
@@ -221,6 +222,7 @@ impl PlanHandOff {
         &self,
         hand_off: &SessionHandOff,
         planning: &PlanningDriver,
+        binding: RuntimeBindingId,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let fresh_session_id = hand_off.session_id;
         let key = hand_off.client_idempotency_key.clone();
@@ -259,6 +261,7 @@ impl PlanHandOff {
                 self.names
                     .read(
                         hand_off.planning_session_id,
+                        binding,
                         &planning.provider,
                         planning.bound_account.clone(),
                         planning.independent,

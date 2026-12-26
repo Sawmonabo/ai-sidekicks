@@ -83,6 +83,18 @@ pub type SessionPacks = Arc<PortRegistration<Arc<dyn SessionPackSource>>>;
 /// can serialize this part with installation without locking during activation.
 pub type SkillPreparation<'a> = BoxFuture<'a, Result<Arc<SkillPack>, DriverError>>;
 
+/// A launch can enable memory. A crossing plan needs a complete list of readable roles.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NativeAgentRead {
+    /// Supply the native definitions for a launch or refresh.
+    Launch {
+        /// Whether the caller has authorized reading agent memory.
+        auto_memory: bool,
+    },
+    /// Fail the handoff when an applicable role cannot be read. Never load memory.
+    PlanHandoff,
+}
+
 /// Reads a session's authorized skill set and prepares any provider plugin folders.
 pub trait SessionPackSource: Send + Sync {
     /// A session's active definitions, re-read when a driver reloads its helpers.
@@ -92,13 +104,13 @@ pub trait SessionPackSource: Send + Sync {
         provider: ProviderId,
     ) -> BoxFuture<'_, Result<Vec<PackAgent>, DriverError>>;
 
-    /// The provider's own definitions for the next launch or idle configuration change.
+    /// The provider's own definitions for a launch, idle change or crossing plan.
     fn native_agents(
         &self,
         session_id: SessionId,
         provider: ProviderId,
         working_folder: PathBuf,
-        auto_memory: bool,
+        purpose: NativeAgentRead,
     ) -> BoxFuture<'_, Result<Vec<SubagentDefinition>, DriverError>>;
 
     /// A provider installed a new project on a shared account. Other threads need fresh settings.

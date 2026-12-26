@@ -63,7 +63,9 @@ use crate::driver::ports::{
 };
 use crate::driver::registry::ProviderRegistry;
 use crate::driver::session_control::{SessionToolServer, SubagentDefinition};
-use crate::driver::session_pack::{SessionPackSource, SessionPacks, SkillPack, SkillPreparation};
+use crate::driver::session_pack::{
+    NativeAgentRead, SessionPackSource, SessionPacks, SkillPack, SkillPreparation,
+};
 use crate::driver::stand_in_providers::{STAND_IN_PROVIDERS, stand_in_registration};
 use crate::driver::{
     AccountFoldersError, CurrentProviderAccount, DriverServices, ProviderAccountFolders,
@@ -312,7 +314,7 @@ impl SessionPackSource for TestPack {
         _session_id: SessionId,
         _provider: ProviderId,
         _working_folder: PathBuf,
-        _auto_memory: bool,
+        _purpose: NativeAgentRead,
     ) -> BoxFuture<'_, Result<Vec<SubagentDefinition>, DriverError>> {
         std::future::ready(Ok(Vec::new())).boxed()
     }

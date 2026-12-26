@@ -36,6 +36,7 @@ use super::protected_paths::list_home_rows;
 use super::{CodexProjectRuleFiles, CodexRulesError, RULE_EVALUATION_TIME_LIMIT};
 use crate::DESCRIPTOR;
 use crate::config_read::permission_profiles::{CodexPermissionConfig, CodexPermissionRequirements};
+use crate::config_read::roles::RoleHome;
 use crate::config_read::{CodexConfigRead, read_codex_config, read_codex_requirements};
 use crate::delivery::asks::{CodexProjectRules, save_project_rule};
 use crate::lifecycle::{CodexDriver, internal};
@@ -70,6 +71,7 @@ enum Request {
         destination: Option<PluginHome>,
         prepare: Option<LaunchSettings>,
     },
+    AgentRoles(RoleHome, PathBuf, PathBuf),
     PersonalSkills(PathBuf),
     PluginRevision(PathBuf),
     Folder(ReadFolderAction),
@@ -133,6 +135,20 @@ async fn running_guest<T: DeserializeOwned>(
 }
 
 impl CodexDriver {
+    /// Query the conversation's existing directory on the selected running channel.
+    pub(crate) async fn guest_agent_roles(
+        &self,
+        guest: &Arc<GuestHome>,
+        home: RoleHome,
+    ) -> Result<std::collections::BTreeMap<String, String>, CodexError> {
+        let selected = personal_folder(guest);
+        let services =
+            self.registry
+                .distribution_dependencies(Arc::clone(guest), selected.clone(), None);
+        let request = Request::AgentRoles(home, selected, guest.user_home.clone());
+        running_guest(&services, guest, request).await
+    }
+
     /// Read only the revision in the distribution that supplied the watch.
     pub(crate) async fn guest_plugin_revision(
         &self,
@@ -726,6 +742,25 @@ pub fn serve_rule_files(
                     .map_err(io::Error::other)?;
                 }
                 Ok(Ok(serde_json::to_value(settings)?))
+            }
+            Request::AgentRoles(home, selected, user) => {
+                let folders = guest_folders(&services.spawner)?;
+                let verify = || {
+                    folders.verify()?;
+                    let current = guest_personal_home(&services)?;
+                    check_guest_personal_folder(&user, &current.home)?;
+                    check_guest_personal_folder(&selected, &current.personal)
+                };
+                verify()?;
+                let roles = crate::config_read::roles::read_roles(
+                    &folders.data,
+                    home,
+                    selected.clone(),
+                    user.clone(),
+                )
+                .await?;
+                verify()?;
+                Ok(Ok(serde_json::to_value(roles)?))
             }
             Request::PluginRevision(selected) => {
                 let personal = guest_personal_home(&services)?.personal;

@@ -3,6 +3,7 @@
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::session_control::SubagentDefinition;
+use sidekicks_provider::driver::session_pack::NativeAgentRead;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_workspace::working_folder::read_working_folder;
 
@@ -13,6 +14,7 @@ pub async fn read_spawn_subagent_definitions(
     providers: &sidekicks_provider::driver::registry::ProviderRegistry,
     session_id: SessionId,
     provider: &ProviderId,
+    purpose: NativeAgentRead,
 ) -> Result<Vec<SubagentDefinition>, sidekicks_provider::driver::contract::error::DriverError> {
     use sidekicks_provider::driver::contract::error::DriverError;
     let folder = pool
@@ -31,7 +33,7 @@ pub async fn read_spawn_subagent_definitions(
             session_id,
             provider.clone(),
             folder.unwrap_or_default(),
-            false,
+            purpose,
         )
         .await
 }

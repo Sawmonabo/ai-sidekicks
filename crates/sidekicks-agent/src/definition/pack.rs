@@ -15,6 +15,7 @@ use sidekicks_provider::driver::agent_run::memory::AgentMemory;
 use sidekicks_provider::driver::native_helpers::PackAgent;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::session_control::SubagentDefinition;
+use sidekicks_provider::driver::session_pack::NativeAgentRead;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 
 use super::store::{AgentDefinitionStore, DefinitionOrigin, StoredDefinition};
@@ -88,18 +89,43 @@ async fn active_definitions(
     session_id: SessionId,
     project: Option<ProjectId>,
     library: &SkillLibrary,
+    handoff: Option<&ProviderId>,
 ) -> Result<Vec<StoredDefinition>, Box<dyn Error + Send + Sync>> {
-    let mut definitions = AgentDefinitionStore::list(pool, Some(session_id)).await?;
-    let visibility = library.visibility();
-    definitions.retain(|row| match &row.place.origin {
-        DefinitionOrigin::Provider(provider) => !visibility.agent_disabled(
-            row.place.distribution.as_ref(),
-            provider,
-            project,
-            row.fields.name.as_str(),
-        ),
-        DefinitionOrigin::Ours | DefinitionOrigin::Plugin(_) => true,
-    });
+    let mut definitions = if handoff.is_some() {
+        AgentDefinitionStore::list_for_handoff(pool, session_id).await?
+    } else {
+        AgentDefinitionStore::list(pool, Some(session_id)).await?
+    };
+    {
+        let visibility = library.visibility();
+        definitions.retain(|row| match &row.place.origin {
+            DefinitionOrigin::Provider(provider) => !visibility.agent_disabled(
+                row.place.distribution.as_ref(),
+                provider,
+                project,
+                row.fields.name.as_str(),
+            ),
+            DefinitionOrigin::Ours | DefinitionOrigin::Plugin(_) => true,
+        });
+    }
+    if let Some(provider) = handoff {
+        for row in &definitions {
+            if matches!(&row.place.origin, DefinitionOrigin::Provider(id) if id == provider)
+                && row.fields.bindings.default.provider_name() == Some(provider)
+                && row.source_path.extension().is_some_and(|ext| ext == "toml")
+                && !row.load_errors.as_slice().is_empty()
+                && !super::registry::scan::duplicate_name(row)
+            {
+                let registry = library
+                    .agents
+                    .get()
+                    .and_then(std::sync::Weak::upgrade)
+                    .ok_or("The agent registry stopped.")?;
+                registry.check_role_source(row).await?;
+            }
+        }
+        definitions.retain(|row| row.load_errors.as_slice().is_empty());
+    }
     Ok(definitions)
 }
 
@@ -112,7 +138,7 @@ pub(crate) async fn other_agents(
     provider: &ProviderId,
     library: &SkillLibrary,
 ) -> Result<Vec<PackAgent>, Box<dyn Error + Send + Sync>> {
-    let definitions = active_definitions(pool, session_id, project, library).await?;
+    let definitions = active_definitions(pool, session_id, project, library, None).await?;
     let mut agents = BTreeMap::new();
     for definition in definitions {
         let Some(target) = definition.fields.bindings.default.provider_name() else {
@@ -158,11 +184,12 @@ pub(crate) async fn native_agents(
     library: &SkillLibrary,
     data_folder: &Path,
     working_folder: &Path,
-    auto_memory: bool,
+    purpose: NativeAgentRead,
     guest: Option<(&sidekicks_contracts::place::WslPlace, &Path)>,
 ) -> Result<Vec<SubagentDefinition>, Box<dyn Error + Send + Sync>> {
     let driver = library.providers().lookup(provider)?;
-    let definitions = active_definitions(pool, session_id, project, library).await?;
+    let handoff = (purpose == NativeAgentRead::PlanHandoff).then_some(provider);
+    let definitions = active_definitions(pool, session_id, project, library, handoff).await?;
     let mut agents = BTreeMap::new();
     for definition in definitions {
         let fields = definition.fields;
@@ -184,7 +211,9 @@ pub(crate) async fn native_agents(
                 super::memory::memory_folder(data_folder, working_folder, &memory_name, scope);
             AgentMemory::new(fields.name.clone(), folder, scope, native)
         });
-        if auto_memory && let Some(memory) = &mut memory {
+        if matches!(purpose, NativeAgentRead::Launch { auto_memory: true })
+            && let Some(memory) = &mut memory
+        {
             memory.enable(guest).await?;
         }
         let tools = fields.tool_allowlist.map(|tools| {

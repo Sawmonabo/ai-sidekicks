@@ -22,7 +22,7 @@ use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
 /// The file Codex's `file` store writes in its home.
-const CODEX_AUTH_FILE_NAME: &str = "auth.json";
+pub(crate) const CODEX_AUTH_FILE_NAME: &str = "auth.json";
 
 // Bound a damaged or sparse file before allocating a buffer for the credential.
 const CODEX_AUTH_FILE_MAX_BYTES: u64 = 16 * 1024 * 1024;

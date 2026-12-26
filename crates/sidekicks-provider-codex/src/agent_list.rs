@@ -8,6 +8,7 @@ use sidekicks_provider::driver::agent_run::AgentSettings;
 use sidekicks_provider::driver::agent_run::memory::agent_memory_enabled;
 use sidekicks_provider::driver::native_helpers::{AGENT_RUN, PackAgent};
 use sidekicks_provider::driver::session_control::{SubagentDefinition, SubagentPolicy};
+use sidekicks_provider::driver::session_pack::NativeAgentRead;
 
 use crate::DESCRIPTOR;
 use crate::service::registry::CodexServiceRegistry;
@@ -165,7 +166,9 @@ async fn changed_definitions(
             record.session_id,
             DESCRIPTOR.provider_id(),
             settings.working_directory.clone(),
-            read_notes,
+            NativeAgentRead::Launch {
+                auto_memory: read_notes,
+            },
         )
         .await
         .map_err(CodexError::Driver)?;

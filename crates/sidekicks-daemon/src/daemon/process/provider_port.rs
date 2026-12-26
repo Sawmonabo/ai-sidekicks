@@ -18,6 +18,7 @@ use sidekicks_mcp::binding::session_tool_servers::McpSessionToolServers;
 use sidekicks_mcp::status::McpServerStatusTracker;
 use sidekicks_provider::driver::ports::{DriverPorts, SessionRelaunchListener};
 use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_provider::driver::session_pack::NativeAgentRead;
 use sidekicks_provider::driver::{
     ProviderDescriptorLookup, SessionSpawnContext, SessionSpawnContextResolver,
 };
@@ -313,6 +314,7 @@ fn compose_opening(
                         &providers,
                         session_id,
                         &opening.provider,
+                        NativeAgentRead::Launch { auto_memory: false },
                     )
                     .await?;
             }
