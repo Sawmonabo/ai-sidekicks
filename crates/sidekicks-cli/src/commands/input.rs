@@ -1,5 +1,5 @@
 //! Read the original JSON in the invoking filesystem. No diagnostic quotes
-//! a rejected value or key, since even a hook command can contain secrets.
+//! a rejected key or value. Hook commands and MCP settings can contain secrets.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -19,6 +19,7 @@ use crate::input::read_stdin;
 /// Read a bounded request, refusing duplicate keys before the contract
 /// reader builds an object. Propagate cancellation and safe input errors.
 pub(super) async fn read_request<T>(
+    kind: &'static str,
     file: &Path,
     cancel: &CancellationToken,
     parse: impl FnOnce(&[u8]) -> Result<T, ReceivedError>,
@@ -34,10 +35,10 @@ pub(super) async fn read_request<T>(
             })
             .await
             .map_err(|error| {
-                let kind = error
+                let cause = error
                     .downcast_ref::<io::Error>()
                     .map_or(io::ErrorKind::Other, io::Error::kind);
-                CommandFailure::AgentInputUnreadable(kind)
+                CommandFailure::InputUnreadable(kind, cause)
             })
         } else {
             read_within_ceiling(file, |path| {
@@ -47,8 +48,8 @@ pub(super) async fn read_request<T>(
             })
             .await
             .map_err(|failure| match failure.kind() {
-                io::ErrorKind::FileTooLarge => too_large(),
-                kind => CommandFailure::AgentInputUnreadable(kind),
+                io::ErrorKind::FileTooLarge => too_large(kind),
+                cause => CommandFailure::InputUnreadable(kind, cause),
             })
         }
     };
@@ -58,27 +59,31 @@ pub(super) async fn read_request<T>(
         result = read => result?,
     };
     if bytes.len() > MAX_MESSAGE_BYTES {
-        return Err(too_large().into());
+        return Err(too_large(kind).into());
     }
     serde_json::from_slice::<UniqueMembers>(&bytes).map_err(|error| {
-        CommandFailure::AgentInputInvalid(format!(
-            "Check the JSON and repeated keys at line {}, column {}.",
-            error.line(),
-            error.column()
-        ))
+        CommandFailure::InputInvalid(
+            kind,
+            format!(
+                "Check the JSON and repeated keys at line {}, column {}.",
+                error.line(),
+                error.column()
+            ),
+        )
     })?;
     // Check the original shape. Deserializing directly into the request would
     // also allow a positional array wherever an object is required.
     parse(&bytes).map_err(|_invalid| {
-        CommandFailure::AgentInputInvalid(
-            "Check the fields against the saved agent request format.".into(),
+        CommandFailure::InputInvalid(
+            kind,
+            format!("Check the fields against the {kind} request format."),
         )
         .into()
     })
 }
 
-fn too_large() -> CommandFailure {
-    CommandFailure::AgentInputInvalid(format!("Use at most {MAX_MESSAGE_BYTES} bytes."))
+fn too_large(kind: &'static str) -> CommandFailure {
+    CommandFailure::InputInvalid(kind, format!("Use at most {MAX_MESSAGE_BYTES} bytes."))
 }
 
 // In particular a hook's free-form handler is a map. A typed read alone

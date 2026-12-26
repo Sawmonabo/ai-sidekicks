@@ -19,7 +19,7 @@ use crate::exit_codes::CommandFailure;
 /// Apply one patch and report the verified reply. Fail if the request or
 /// reattachment path cannot be read, the service refuses or the ID changes.
 pub(super) async fn edit(client: &CommandClient<'_>, file: &Path) -> anyhow::Result<String> {
-    let mut patch = read_request(file, client.cancel, |bytes| {
+    let mut patch = read_request(super::REQUEST_KIND, file, client.cancel, |bytes| {
         parse_received::<AgentDefinitionUpdateRequest>(bytes, Vec::new())
     })
     .await?;
@@ -32,7 +32,8 @@ pub(super) async fn edit(client: &CommandClient<'_>, file: &Path) -> anyhow::Res
                     if error.is::<ClientError>() {
                         error
                     } else {
-                        CommandFailure::AgentInputInvalid(
+                        CommandFailure::InputInvalid(
+                            super::REQUEST_KIND,
                             "Could not resolve reattachFilePath.".into(),
                         )
                         .into()

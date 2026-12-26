@@ -17,6 +17,8 @@ pub(crate) mod agent;
 pub(crate) mod crash;
 pub(crate) mod daemon;
 pub(crate) mod data;
+mod input;
+pub(crate) mod mcp;
 pub(crate) mod open;
 pub(crate) mod provider_account;
 pub(crate) mod workflow;

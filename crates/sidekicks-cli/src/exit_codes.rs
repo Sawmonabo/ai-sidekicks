@@ -79,12 +79,18 @@ pub(crate) struct UnmappedExitCodeError {
 /// cause, and its text is the line `error:` prints.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CommandFailure {
-    /// The saved agent request could not be read from its file or standard input.
-    #[error("Could not read the saved agent request ({0})")]
-    AgentInputUnreadable(io::ErrorKind),
+    /// A command request could not be read from its file or standard input.
+    #[error("Could not read the {0} request ({1})")]
+    InputUnreadable(&'static str, io::ErrorKind),
     /// Never include the request or a parser error that quotes one of its fields.
-    #[error("Invalid saved agent request. {0}")]
-    AgentInputInvalid(String),
+    #[error("Invalid {0} request. {1}")]
+    InputInvalid(&'static str, String),
+    /// Server configuration can contain secrets. Do not echo them in a terminal.
+    #[error("Read the MCP request from a file or pipe it to standard input")]
+    McpInputTerminal,
+    /// A live subscription cannot silently resume across a gap.
+    #[error("The MCP watch ended. Start it again and check the latest list")]
+    McpWatchEnded,
     /// The saved agent selected for deletion no longer appears in the library.
     #[error("No saved agent has ID {0}")]
     AgentMissing(AgentDefinitionId),
@@ -365,7 +371,7 @@ impl CommandFailure {
             Self::SignInInputInvalid { .. }
             | Self::InvalidCredential { .. }
             | Self::CredentialUnreadable(io::ErrorKind::InvalidData)
-            | Self::AgentInputInvalid(_) => ExitCode::DataError,
+            | Self::InputInvalid(..) => ExitCode::DataError,
             Self::StartTimedOut { .. }
             | Self::DaemonExited { .. }
             | Self::InstalledNotAnswering { .. }
@@ -373,8 +379,9 @@ impl CommandFailure {
             | Self::RegisteredNotAnswering { .. }
             | Self::SystemServiceNotRunning { .. }
             | Self::SecretsKeychainLocked(_)
-            | Self::AddressHandlerMissing => ExitCode::Unavailable,
-            Self::ConfirmationUnavailable => ExitCode::Usage,
+            | Self::AddressHandlerMissing
+            | Self::McpWatchEnded => ExitCode::Unavailable,
+            Self::ConfirmationUnavailable | Self::McpInputTerminal => ExitCode::Usage,
             Self::AppOwnsService
             | Self::TurnedOffInLoginItems
             | Self::AppServiceTurnedOff
@@ -388,7 +395,7 @@ impl CommandFailure {
             Self::RegistrationRefused(_) => ExitCode::Software,
             Self::SignInInputMissing(_)
             | Self::CredentialUnreadable(_)
-            | Self::AgentInputUnreadable(_)
+            | Self::InputUnreadable(..)
             | Self::AgentMissing(_) => ExitCode::NoInput,
             Self::LoggedOutServiceRefused { cause, .. } => cause.exit_code(),
             Self::SystemServiceNeedsRoot

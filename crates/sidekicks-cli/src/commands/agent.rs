@@ -14,8 +14,8 @@ use sidekicks_contracts::agent::definition::refusal::{
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_platforms::wsl::GuestCli;
 
-use self::input::read_request;
 use super::CommandClient;
+use super::input::read_request;
 use crate::command_context::CommandContext;
 use crate::confirmation::ConfirmationArgs;
 use crate::connected_command::{MissingGateway, run_connected};
@@ -25,8 +25,9 @@ mod create;
 mod delete;
 mod delivery;
 mod edit;
-mod input;
 mod list;
+
+const REQUEST_KIND: &str = "saved agent";
 
 /// Commands for the saved agents in the Sidekicks library.
 #[derive(Debug, Args)]

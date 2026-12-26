@@ -15,7 +15,7 @@ use crate::commands::one_line;
 /// Create once and print the saved name and ID or the entire reply.
 /// Return any input or service failure without writing output.
 pub(super) async fn create(client: &CommandClient<'_>, file: &Path) -> anyhow::Result<String> {
-    let request = read_request(file, client.cancel, |bytes| {
+    let request = read_request(super::REQUEST_KIND, file, client.cancel, |bytes| {
         parse_received::<AgentDefinitionCreateRequest>(bytes, Vec::new())
     })
     .await?;

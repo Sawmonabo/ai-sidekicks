@@ -33,7 +33,8 @@ Every command the product ships: what a person types into the `sidekicks` comman
 | `sidekicks agent delete <definition-id>` | Deletes one saved agent, including its provider file when applicable. Asks first. Use `--yes` to skip the question or delete from a script. The service still checks the selected version, file and orphan status. | [Spec-026](../specs/026-agent-definitions-and-peer-invocation.md) |
 | `sidekicks workflow list` · `show` · `export` · `import` | Lists, shows, exports and imports workflow definitions, the same operations as the builder. | [Plan-014](../plans/014-workflow-authoring-and-execution.md) |
 | `sidekicks workflow start` · `status` · `cancel` · `resume` | Starts a workflow run, reads it, cancels it or resumes it. | [Plan-014](../plans/014-workflow-authoring-and-execution.md) |
-| `sidekicks mcp list` · `add` · `remove` · `override` · `login` · `watch` | Lists, adds, removes and overrides MCP servers; `login` signs in to a server and `watch` follows changes live. | [Plan-022](../plans/022-mcp-server-configuration-and-governance.md) |
+| `sidekicks mcp list [--refresh]` · `watch` | [Lists MCP servers](#mcp-servers) or follows live changes. | [Plan-022](../plans/022-mcp-server-configuration-and-governance.md) |
+| `sidekicks mcp add <file>` · `remove <file>` · `override <file>` | Adds, updates or removes a server, switches it on or off, or changes tool settings from a [JSON request](#mcp-servers). | [Plan-022](../plans/022-mcp-server-configuration-and-governance.md) |
 | `sidekicks provider account list` · `register` · `correct` · `remove` · `switch` · `probe` | Lists, registers, corrects and removes Claude Code and Codex accounts; `switch` makes one the provider's current account; `probe` checks one. | [Plan-023](../plans/023-provider-accounts-and-credential-homes.md) |
 | `sidekicks provider account login` · `code` · `cancel` | Starts an account's sign-in, hands in the sign-in page's code, or cancels a sign-in under way. | [Plan-023](../plans/023-provider-accounts-and-credential-homes.md) |
 | `sidekicks provider account observe on\|off` | Turns Keep accounts fresh on or off for all eligible accounts on this computer. | [Plan-023](../plans/023-provider-accounts-and-credential-homes.md) |
@@ -41,6 +42,55 @@ Every command the product ships: what a person types into the `sidekicks` comman
 | `sidekicks crash list` | Lists the crash reports this computer keeps. | [Spec-021](../specs/021-desktop-app-and-renderer.md) |
 | `sidekicks open <address>` | Hands a `sidekicks://` address to the desktop app, as following the link does. | [Spec-021](../specs/021-desktop-app-and-renderer.md) |
 | `sidekicks help [command]` | Prints the help for the command line or for one command. | [Plan-005](../plans/005-local-ipc-and-daemon-control.md) |
+
+### MCP servers
+
+Run `sidekicks mcp list` for the service's latest readings or add `--refresh` to probe first.
+Check any sources it could not read. Use `--json` for the complete response, including
+the binding fields, tool names and settings. Start `sidekicks mcp watch` to follow changes
+as they happen. It writes one notice per line with `--json`. Press Ctrl-C to stop. If the
+connection drops, start the watch again and read the list to catch up. To sign in,
+open MCP servers in Settings.
+
+For a change, supply a private JSON file or use `-` with piped input. Keep credentials out
+of command arguments. Use the [request fields](../architecture/contracts/mcp-governance-payloads.md)
+for the selected operation. Include `provider`, `serverName`, `scope` and a fresh UUID in
+`clientIdempotencyKey`. If a reply is lost, retry only the identical request with the same key.
+The CLI never repeats a change automatically.
+
+For example, `sidekicks mcp add server.json` adds or updates a server. Replace the example
+address with your server's address. For each distinct change, generate a new UUID and
+substitute it for `<fresh-uuid>` in `server.json`.
+
+```json
+{
+  "provider": "codex",
+  "serverName": "docs",
+  "scope": "user",
+  "clientIdempotencyKey": "<fresh-uuid>",
+  "config": { "transport": "http", "url": "https://example.org/mcp" }
+}
+```
+
+- `add` and `remove` accept `user`, `project` and `local`. For a project or local server,
+  include its root in `scopeRef`. Keep WSL paths in Linux form with `place` set to
+  `{"distro":"Ubuntu"}` for a distribution named Ubuntu. Copy these fields exactly when editing.
+- `add` uses `mcp.server.upsert`. For a program, set `config.transport` to `stdio` and provide
+  `config.command`. Set the top-level `hasSecretArgs` to `true` if any supplied `config.args`
+  must stay hidden. Unmarked arguments can appear in results. On edits, use `keepEnv` or
+  `keepHeaders` to retain named values in a replacement map, or `keepUrl` for a hidden address.
+- `remove` takes just the binding fields and key. It removes the server's tool approval rules
+  and signs out the address when no other binding uses it. It asks first. Use `--yes` to skip
+  confirmation or when piping the request.
+- `override` also accepts plugin, connector and managed servers. Copy any `scopeRef` from
+  the list. Include `"override": {"toolName": "search", "enabled": false}` to disable a tool.
+  With `--clear`, supply `toolName` and one `facet` instead of `override`. Choose `enabled`,
+  `approvalMode` or `idempotencyClass`.
+- `override --server` takes `enabled` at the top level to switch the whole server. Only a
+  connector or managed server requires `projectRoot` for the switch, with `place` for WSL.
+
+A saved change can still fail to reach a live session. Check the result for session and
+reload failures before deciding whether to restart a session.
 
 ### Provider accounts
 

@@ -30,6 +30,7 @@ use crate::commands::daemon::{
     DaemonCommand, ServiceManager, ServiceRegistrationCommand, run_daemon_command,
 };
 use crate::commands::data::{DataCommand, run_data_command};
+use crate::commands::mcp::{McpArgs, run_mcp_command};
 use crate::commands::open::{OpenArgs, open};
 use crate::commands::provider_account::{ProviderCommand, run_provider_command};
 use crate::commands::workflow::{WorkflowArgs, run_workflow_command};
@@ -71,6 +72,8 @@ enum Command {
     /// Act on everything the background service keeps.
     #[command(subcommand)]
     Data(DataCommand),
+    /// Manage MCP servers and their tools.
+    Mcp(McpArgs),
     /// Open a sidekicks:// address in the app.
     Open(OpenArgs),
     /// Manage provider accounts and usage.
@@ -107,6 +110,13 @@ pub(crate) fn run_program<Output: Write, ErrorOutput: Write>(
                 refusal.kind(),
                 "Check sidekicks provider account --help · Enter tokens and codes only at \
                  the hidden prompt or through standard input",
+            );
+            return report_parse_refusal(&safe, context);
+        }
+        Err(refusal) if refusal.use_stderr() && args.get(1).is_some_and(|arg| arg == "mcp") => {
+            let safe = Cli::command().error(
+                refusal.kind(),
+                "Check sidekicks mcp --help · Supply MCP settings in a file or pipe them to standard input",
             );
             return report_parse_refusal(&safe, context);
         }
@@ -244,6 +254,7 @@ fn run_command<Output: Write, ErrorOutput: Write>(
                 DaemonCommand::Status(_) | DaemonCommand::Bridge { distribution: None },
             )
             | Command::Data(DataCommand::Export(_))
+            | Command::Mcp(_)
             | Command::Open(_)
             | Command::Provider(_)
             | Command::Workflow(_) => {}
@@ -255,6 +266,7 @@ fn run_command<Output: Write, ErrorOutput: Write>(
         Command::Crash(command) => run_crash_command(&command, guest, context),
         Command::Daemon(command) => run_daemon_command(&command, guest, context),
         Command::Data(command) => run_data_command(&command, guest, context),
+        Command::Mcp(args) => run_mcp_command(&args, guest, context),
         Command::Open(args) => open(&args, guest),
         Command::Provider(command) => run_provider_command(&command, guest, context),
         Command::Workflow(args) => run_workflow_command(&args, guest, context),
