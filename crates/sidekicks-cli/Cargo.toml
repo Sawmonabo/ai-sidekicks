@@ -11,10 +11,6 @@ publish.workspace = true
 ignored = [
   # The QR code `sidekicks device link` draws in the terminal.
   "fast_qr",
-  # The hidden prompt for a provider account's token, held in memory until the one place that
-  # passes it on.
-  "rpassword",
-  "secrecy",
 ]
 
 [[bin]]
@@ -38,6 +34,7 @@ clap.workspace = true
 futures.workspace = true
 garde.workspace = true
 jiff.workspace = true
+rpassword.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -57,10 +54,9 @@ rstest.workspace = true
 sidekicks-platforms = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 
-# Resolve the terminal QR code and hidden-input dependencies until those commands use them.
+# Resolve the terminal QR code dependency until the device command uses it.
 [target."cfg(false)".dependencies]
 fast_qr.workspace = true
-rpassword.workspace = true
 
 [features]
 # Enables the isolated CLI scope used with the daemon's test-support build.

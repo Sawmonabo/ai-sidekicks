@@ -16,7 +16,7 @@ Every command the product ships: what a person types into the `sidekicks` comman
 | --- | --- | --- |
 | `sidekicks account login` | Signs this computer in to the hosted account through the background service, opening the sign-in page in the browser. | [Spec-006](../specs/006-local-ipc-and-daemon-control.md), [Plan-015](../plans/015-hosted-account-and-identity.md) |
 | `sidekicks account logout` | Signs this computer out of the hosted account through the background service. | [Spec-006](../specs/006-local-ipc-and-daemon-control.md), [Plan-015](../plans/015-hosted-account-and-identity.md) |
-| `sidekicks account delete` | Deletes the hosted account and signs this computer out; local data stays. | [Spec-020](../specs/020-data-retention-export-and-deletion.md) |
+| `sidekicks account delete` | Asks before permanently deleting the hosted account and signing this computer out. Local data stays. Use `--yes` to skip the prompt. A change of account or relay stops the deletion. | [Spec-020](../specs/020-data-retention-export-and-deletion.md) |
 | `sidekicks account show` | Prints the hosted account's id and name. | [Spec-016](../specs/016-hosted-account-and-identity.md), [Plan-015](../plans/015-hosted-account-and-identity.md) |
 | `sidekicks account rename <new name>` | Changes the account's name. | [Spec-016](../specs/016-hosted-account-and-identity.md), [Plan-015](../plans/015-hosted-account-and-identity.md) |
 | `sidekicks data export <folder>` | Writes everything this computer keeps to a folder, as Settings' `Export all data` does. | [Spec-020](../specs/020-data-retention-export-and-deletion.md) |
@@ -36,11 +36,40 @@ Every command the product ships: what a person types into the `sidekicks` comman
 | `sidekicks mcp list` · `add` · `remove` · `override` · `login` · `watch` | Lists, adds, removes and overrides MCP servers; `login` signs in to a server and `watch` follows changes live. | [Plan-022](../plans/022-mcp-server-configuration-and-governance.md) |
 | `sidekicks provider account list` · `register` · `correct` · `remove` · `switch` · `probe` | Lists, registers, corrects and removes Claude Code and Codex accounts; `switch` makes one the provider's current account; `probe` checks one. | [Plan-023](../plans/023-provider-accounts-and-credential-homes.md) |
 | `sidekicks provider account login` · `code` · `cancel` | Starts an account's sign-in, hands in the sign-in page's code, or cancels a sign-in under way. | [Plan-023](../plans/023-provider-accounts-and-credential-homes.md) |
-| `sidekicks provider account observe <account> on\|off` | Turns the per-account observer on or off. | [Plan-023](../plans/023-provider-accounts-and-credential-homes.md) |
+| `sidekicks provider account observe on\|off` | Turns Keep accounts fresh on or off for all eligible accounts on this computer. | [Plan-023](../plans/023-provider-accounts-and-credential-homes.md) |
 | `sidekicks provider account quota` · `spend` | Shows an account's quota per limit, and its spend with the total across accounts. | [Plan-023](../plans/023-provider-accounts-and-credential-homes.md) |
 | `sidekicks crash list` | Lists the crash reports this computer keeps. | [Spec-021](../specs/021-desktop-app-and-renderer.md) |
 | `sidekicks open <address>` | Hands a `sidekicks://` address to the desktop app, as following the link does. | [Spec-021](../specs/021-desktop-app-and-renderer.md) |
 | `sidekicks help [command]` | Prints the help for the command line or for one command. | [Plan-005](../plans/005-local-ipc-and-daemon-control.md) |
+
+### Provider accounts
+
+Run `sidekicks provider account list` for account IDs. Add a provider ID to limit the list.
+These commands use the running background service. Use `--json` for machine-readable results.
+Sign-in instructions go to standard error. Keep the sign-in page address and device code private.
+
+- To add an account, run `sidekicks provider account login --provider <provider>`. To sign in
+  again, run `sidekicks provider account login <account-id>`. Use `--no-browser` to finish
+  elsewhere. Leave the command running until the provider confirms the result.
+- If the provider asks for a code from the sign-in page, run
+  `sidekicks provider account code <attempt-id>` in another terminal. Enter the code when
+  prompted. A device code goes on the provider's page instead. Ctrl-C in the login terminal
+  or `sidekicks provider account cancel <attempt-id>` asks to stop that sign-in.
+- To register before signing in, run
+  `sidekicks provider account register <provider> --billing <mode>`. Choose `subscription`,
+  `metered` or `unknown`. Add `--make-default` to request a switch.
+- To register with a token or API key, add `--token --name <name>`. To replace a saved token,
+  add `--token --replace <account-id>` instead. The token and the sign-in page's code are
+  read from a hidden prompt or one line of standard input. Never put them in command arguments.
+- `sidekicks provider account correct <account-id>` takes `--billing <mode>`, `--name <name>`
+  or both. Only accounts named when supplying a token or API key can be renamed.
+  `switch`, `probe` and `remove` each take an account ID. Removal asks first unless you pass
+  `--yes`. It removes the local registration and its saved sign-in.
+- `sidekicks provider account quota <account-id>` shows saved readings by limit and window.
+  `sidekicks provider account spend <account-id>` shows committed spend for one account.
+  Use `spend --provider <provider>` for each account and their combined total. Optional
+  `--from` and `--to` take RFC 3339 timestamps with offsets. The start is inclusive and
+  the end exclusive. Add `--group-by day` or `--group-by model` for a breakdown.
 
 ### Workspace status
 

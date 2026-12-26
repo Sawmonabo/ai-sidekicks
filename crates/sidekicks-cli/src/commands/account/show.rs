@@ -11,11 +11,16 @@ use super::next_state;
 use crate::commands::one_line;
 
 /// Reads just the initial state. Fails if the service cannot supply it.
-pub(super) async fn show(client: &JsonRpcClient) -> anyhow::Result<String> {
+pub(super) async fn current_state(client: &JsonRpcClient) -> anyhow::Result<AccountSignInState> {
     let (_, mut states) = client
         .subscribe::<AccountSignInSubscribe>(&EmptyPayload {})
         .await?;
-    Ok(match next_state(&mut states).await? {
+    next_state(&mut states).await
+}
+
+/// Describe the hosted account or the current sign-in step.
+pub(super) fn show(state: AccountSignInState) -> String {
+    match state {
         AccountSignInState::SignedIn {
             user_id,
             display_name,
@@ -27,7 +32,7 @@ pub(super) async fn show(client: &JsonRpcClient) -> anyhow::Result<String> {
         AccountSignInState::SignedOut { cause, .. } => {
             cause.map_or_else(|| "Signed out".to_owned(), describe_sign_out)
         }
-    })
+    }
 }
 
 /// The name comes from the hosted account and must stay on one terminal line.

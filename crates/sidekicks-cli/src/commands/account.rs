@@ -8,16 +8,20 @@ use futures::StreamExt as _;
 use sidekicks_client::daemon_connection::HANDSHAKE_DEADLINE;
 use sidekicks_client::error::ClientError;
 use sidekicks_client::transport::subscription::Subscription;
-use sidekicks_contracts::account::sign_in::{AccountSignInState, AccountSignOut};
+use sidekicks_contracts::account::sign_in::{
+    AccountDelete, AccountDeleteRequest, AccountSignInState, AccountSignOut,
+};
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_platforms::wsl::GuestCli;
 
 use self::login::login;
-use self::show::show;
+use self::show::{current_state, show};
+use super::{CommandClient, one_line};
 use crate::command_context::CommandContext;
 use crate::commands::daemon::start::{DaemonStart, RepairLine, start_daemon};
+use crate::confirmation::{ConfirmationArgs, confirm};
 use crate::connected_command::{MissingGateway, run_connected};
-use crate::exit_codes::ExitCode;
+use crate::exit_codes::{CommandFailure, ExitCode};
 
 mod login;
 mod show;
@@ -37,6 +41,14 @@ pub(crate) enum AccountCommand {
     Logout,
     /// Show the hosted account's name and id or the current sign-in state.
     Show,
+    /// Permanently delete the hosted account and sign out. Local data stays.
+    Delete {
+        #[command(flatten)]
+        confirmation: ConfirmationArgs,
+        /// Write the service result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Starts a stopped service for sign-in and sign-out only. Fails on service or terminal errors.
@@ -51,9 +63,14 @@ pub(crate) fn run_account_command<Output: Write, ErrorOutput: Write>(
             no_browser: *no_browser,
         },
         AccountCommand::Logout => MissingGateway::Logout,
-        AccountCommand::Show => MissingGateway::Start,
+        AccountCommand::Show | AccountCommand::Delete { .. } => MissingGateway::Start,
     };
-    if guest.is_none() && !matches!(command, AccountCommand::Show) {
+    if guest.is_none()
+        && matches!(
+            command,
+            AccountCommand::Login { .. } | AccountCommand::Logout
+        )
+    {
         let mut repair = RepairLine::new(stderr);
         let started = start_daemon(&context.instance, None, HANDSHAKE_DEADLINE, |details| {
             repair.show(details);
@@ -85,20 +102,73 @@ pub(crate) fn run_account_command<Output: Write, ErrorOutput: Write>(
                         .await?;
                     Ok(Some("Signed out".to_owned()))
                 }
-                AccountCommand::Show => tokio::select! {
-                    result = show(client) => result.map(Some),
-                    () = cancel.cancelled() => Err(ClientError::Canceled.into()),
-                },
+                AccountCommand::Show | AccountCommand::Delete { .. } => {
+                    let state = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Err(ClientError::Canceled.into()),
+                        result = current_state(client) => result?,
+                    };
+                    let AccountCommand::Delete { confirmation, json } = command else {
+                        return Ok(Some(show(state)));
+                    };
+                    let client = CommandClient {
+                        guest,
+                        client,
+                        cancel,
+                        json: *json,
+                    };
+                    delete(&client, state, confirmation, stderr).await
+                }
             }
         },
     )?;
     let Some(line) = result else {
-        // A cancellation in another window has no diagnostic and is not a local Ctrl-C.
-        return Ok(ExitCode::TemporaryFailure);
+        // A declined deletion is a no-op. A login canceled elsewhere did not sign in.
+        return Ok(if matches!(command, AccountCommand::Delete { .. }) {
+            ExitCode::Success
+        } else {
+            ExitCode::TemporaryFailure
+        });
     };
     writeln!(context.stdout, "{line}")?;
     context.stdout.flush()?;
     Ok(ExitCode::Success)
+}
+
+async fn delete(
+    client: &CommandClient<'_>,
+    state: AccountSignInState,
+    confirmation: &ConfirmationArgs,
+    prompt: &mut impl Write,
+) -> anyhow::Result<Option<String>> {
+    let AccountSignInState::SignedIn {
+        user_id,
+        display_name,
+        relay_origin: Some(origin),
+    } = state
+    else {
+        return Err(CommandFailure::HostedAccountRequired.into());
+    };
+    let question = format!(
+        "Permanently delete the hosted account {} ({user_id}) on {} and sign out? \
+         Local data stays on this computer.",
+        one_line(display_name.as_str()),
+        one_line(origin.as_str()),
+    );
+    if !confirm(&question, confirmation, prompt, client.cancel).await? {
+        return Ok(None);
+    }
+    let request = AccountDeleteRequest {
+        expected_user_id: user_id,
+        expected_relay_origin: origin,
+    };
+    let result = client.call::<AccountDelete>(&request).await?;
+    client
+        .render(
+            &result,
+            |_| Ok("Hosted account deleted · Signed out".into()),
+        )
+        .map(Some)
 }
 
 async fn next_state(

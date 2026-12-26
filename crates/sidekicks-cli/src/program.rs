@@ -31,6 +31,7 @@ use crate::commands::daemon::{
 };
 use crate::commands::data::{DataCommand, run_data_command};
 use crate::commands::open::{OpenArgs, open};
+use crate::commands::provider_account::{ProviderCommand, run_provider_command};
 use crate::commands::workflow::{WorkflowArgs, run_workflow_command};
 use crate::connected_command::run_on_host;
 use crate::exit_codes::{ExitCode, ProcessEnding, exit_code_for_failure};
@@ -56,7 +57,7 @@ pub(crate) struct Cli {
 /// The program's commands.
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Sign in to the hosted account, show it or sign out.
+    /// Manage the hosted account.
     #[command(subcommand)]
     Account(AccountCommand),
     /// Manage saved agents.
@@ -72,6 +73,9 @@ enum Command {
     Data(DataCommand),
     /// Open a sidekicks:// address in the app.
     Open(OpenArgs),
+    /// Manage provider accounts and usage.
+    #[command(subcommand)]
+    Provider(ProviderCommand),
     /// Manage saved workflows and their runs.
     Workflow(WorkflowArgs),
 }
@@ -90,6 +94,22 @@ pub(crate) fn run_program<Output: Write, ErrorOutput: Write>(
     let guest = GuestCli::installed();
     let cli = match parse_arguments(args.iter().cloned(), matches!(&guest, Ok(Some(_)))) {
         Ok(cli) => cli,
+        // A mistyped token flag or extra pasted code can end up in clap's rejected
+        // argument. Keep the usage error without quoting those arguments.
+        Err(refusal)
+            if refusal.use_stderr()
+                && args.iter().any(|arg| arg == "provider")
+                && args
+                    .iter()
+                    .any(|arg| arg == "code" || arg.as_encoded_bytes().starts_with(b"--token")) =>
+        {
+            let safe = Cli::command().error(
+                refusal.kind(),
+                "Check sidekicks provider account --help · Enter tokens and codes only at \
+                 the hidden prompt or through standard input",
+            );
+            return report_parse_refusal(&safe, context);
+        }
         Err(refusal) => return report_parse_refusal(&refusal, context),
     };
     #[cfg(feature = "test-support")]
@@ -225,6 +245,7 @@ fn run_command<Output: Write, ErrorOutput: Write>(
             )
             | Command::Data(DataCommand::Export(_))
             | Command::Open(_)
+            | Command::Provider(_)
             | Command::Workflow(_) => {}
         }
     }
@@ -235,6 +256,7 @@ fn run_command<Output: Write, ErrorOutput: Write>(
         Command::Daemon(command) => run_daemon_command(&command, guest, context),
         Command::Data(command) => run_data_command(&command, guest, context),
         Command::Open(args) => open(&args, guest),
+        Command::Provider(command) => run_provider_command(&command, guest, context),
         Command::Workflow(args) => run_workflow_command(&args, guest, context),
     }
 }

@@ -2,9 +2,8 @@
 
 use std::sync::Arc;
 
-use sidekicks_contracts::account::sign_in::{AccountDelete, AccountSignOutCause};
+use sidekicks_contracts::account::sign_in::{AccountDeleteRequest, AccountSignOutCause};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::machine::hosted_account::record_hosted_sign_out;
@@ -43,18 +42,31 @@ impl HostedSignIn {
         result.map_err(HandlerError::Internal)
     }
 
-    /// The signed deletion and local sign-out apply to the same account even under concurrent calls.
+    /// Refuse a changed account or relay and keep the selected sign-in locked through deletion.
     pub(crate) async fn delete(
         self: &Arc<Self>,
+        selected: &AccountDeleteRequest,
         cancellation: &CancellationToken,
     ) -> Result<(), HandlerError> {
         let mut session = self.session.lock().await;
         if cancellation.is_cancelled() || self.services.stop.is_cancelled() {
             return Err(HandlerError::Canceled);
         }
-        if !session.signed_in() {
+        let Some((issuer, user)) = session.record.as_ref().and_then(|record| {
+            record
+                .user
+                .as_ref()
+                .map(|user| (&record.relay_origin, user))
+        }) else {
             return Err(DomainError::new(
                 "This computer is signed out.",
+                RefusalCode::AccountNotSignedIn,
+            )
+            .into());
+        };
+        if issuer != &selected.expected_relay_origin || user.user_id != selected.expected_user_id {
+            return Err(DomainError::new(
+                "The signed-in account changed · Check the account and try again",
                 RefusalCode::AccountNotSignedIn,
             )
             .into());
@@ -67,7 +79,7 @@ impl HostedSignIn {
             return Err(HandlerError::Canceled);
         }
         calls
-            .call::<AccountDelete>(&EmptyPayload {})
+            .delete_account()
             .await
             .map_err(|error| call_failure(Box::new(error)))?;
         // The issuer deleted every family. A local cleanup error cannot undo that decision.

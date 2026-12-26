@@ -247,6 +247,17 @@ pub enum AccountSignInLastAttempt {
     Expired {},
 }
 
+/// The hosted account selected before confirmation. Only the local service checks this pair.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct AccountDeleteRequest {
+    /// The issuer where the selected account is registered.
+    pub expected_relay_origin: SiteOrigin,
+    /// The selected account at that issuer.
+    pub expected_user_id: UserId,
+}
+
 /// Declares the sign-in state: each arm repeats the relay's origin, then adds its own members.
 macro_rules! sign_in_state {
     (
@@ -377,7 +388,7 @@ methods! {
         /// erased only by its own erase.
         AccountDelete = mutation "account.delete" {
             mutating: true,
-            params: EmptyPayload,
+            params: AccountDeleteRequest,
             result: EmptyPayload,
             refusals: [AccountNotSignedIn, RelayConnectionFailed, RelayRateLimited],
         },
@@ -415,6 +426,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AccountSignInFailureReason>(),
         Definition::read::<AccountSignInLastAttempt>(),
         Definition::read::<AccountSignInState>(),
+        Definition::read::<AccountDeleteRequest>(),
     ],
     constants: TS_CONSTANTS,
     method_tables: &[&ACCOUNT_SIGN_IN_METHOD_DESCRIPTORS],

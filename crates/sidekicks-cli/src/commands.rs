@@ -18,6 +18,7 @@ pub(crate) mod crash;
 pub(crate) mod daemon;
 pub(crate) mod data;
 pub(crate) mod open;
+pub(crate) mod provider_account;
 pub(crate) mod workflow;
 
 /// One connected command with cancellation, terminal-safe refusals and a choice of output.

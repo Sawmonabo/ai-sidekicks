@@ -6,6 +6,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use serde::de::DeserializeOwned;
 use sidekicks_contracts::daemon::recovery::DaemonRepairingDetails;
 use sidekicks_contracts::jsonrpc::framing::FramingError;
 use sidekicks_contracts::jsonrpc::message::{
@@ -63,6 +64,13 @@ impl RemoteError {
             .is_some_and(|data| data.refusal == code.as_str())
     }
 
+    /// After checking the refusal code, read its detail as the corresponding contract.
+    /// Missing or malformed fields leave the caller with the original error.
+    pub fn details<T: DeserializeOwned>(&self) -> Option<T> {
+        let fields = self.data.as_ref()?.fields.as_ref()?;
+        serde_json::from_value(serde_json::to_value(fields).ok()?).ok()
+    }
+
     /// The `daemon.repairing` refusal's details, `None` for any other answer; fields that do not
     /// read as the refusal's read as a repair with no count.
     pub fn repairing_details(&self) -> Option<DaemonRepairingDetails> {
@@ -73,10 +81,7 @@ impl RemoteError {
     /// This refusal's fields read as the `daemon.repairing` refusal's, with no count where they
     /// do not read so.
     pub(crate) fn read_repairing_details(&self) -> DaemonRepairingDetails {
-        let fields = self.data.as_ref().and_then(|data| data.fields.as_ref());
-        fields
-            .and_then(|fields| serde_json::to_value(fields).ok())
-            .and_then(|fields| serde_json::from_value(fields).ok())
+        self.details()
             .unwrap_or(DaemonRepairingDetails { progress: None })
     }
 }

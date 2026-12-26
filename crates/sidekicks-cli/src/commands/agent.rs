@@ -111,11 +111,7 @@ fn describe_refusal(error: anyhow::Error) -> anyhow::Error {
     if !remote.is_refusal(RefusalCode::AgentDefinitionUpdateRefused) {
         return error;
     }
-    let details = remote.data.as_ref().and_then(|data| {
-        let fields = serde_json::to_value(data.fields.as_ref()?).ok()?;
-        serde_json::from_value::<AgentDefinitionUpdateRefusedDetails>(fields).ok()
-    });
-    let Some(details) = details else {
+    let Some(details) = remote.details::<AgentDefinitionUpdateRefusedDetails>() else {
         return error;
     };
     error.context(match details.reason {

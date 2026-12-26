@@ -6,8 +6,11 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use reqwest::{Method, StatusCode};
+use serde::Serialize;
+use sidekicks_contracts::account::sign_in::AccountDelete;
 use sidekicks_contracts::dpop::DPOP_AUTHORIZATION_SCHEME;
 use sidekicks_contracts::method::Method as ContractMethod;
+use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::webauthn::ceremony::AccessToken;
 use sidekicks_mcp::oauth::dpop_proof::{DpopKey, DpopSendError, make_proof, read_response};
 
@@ -50,6 +53,18 @@ impl SignedCalls {
     pub(super) async fn call<M: ContractMethod>(
         &self,
         params: &M::Params,
+    ) -> Result<M::Result, RelayOAuthError> {
+        self.send::<M>(params).await
+    }
+
+    /// The relay identifies the account by the signed grant. Local confirmation stays here.
+    pub(super) async fn delete_account(&self) -> Result<EmptyPayload, RelayOAuthError> {
+        self.send::<AccountDelete>(&EmptyPayload {}).await
+    }
+
+    async fn send<M: ContractMethod>(
+        &self,
+        params: &impl Serialize,
     ) -> Result<M::Result, RelayOAuthError> {
         let endpoint = self.client.endpoint(M::DESCRIPTOR.method);
         let attempt = DaemonCredentialAttempt {

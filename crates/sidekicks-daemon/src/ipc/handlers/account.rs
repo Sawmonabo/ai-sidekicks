@@ -74,10 +74,10 @@ pub(crate) fn register(
         }
         .boxed()
     })?;
-    registry.register::<AccountDelete, _>(move |_, context| {
+    registry.register::<AccountDelete, _>(move |request, context| {
         let account = Arc::clone(&account);
         async move {
-            account.delete(&context.cancellation).await?;
+            account.delete(&request, &context.cancellation).await?;
             Ok(EmptyPayload {})
         }
         .boxed()

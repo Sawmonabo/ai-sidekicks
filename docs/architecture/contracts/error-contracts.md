@@ -285,7 +285,7 @@ The hosted account's sign-in and deletion refusals ([Hosted Account Payload Cont
 | Code | Description | Category | HTTP Status |
 | --- | --- | --- | --- |
 | `account.alreadySignedIn` | `account.signIn` on a machine already signed in to the hosted account; nothing starts. A sign-in still waiting is no refusal: a new `account.signIn` replaces it | `failedPrecondition` | 409 |
-| `account.notSignedIn` | The service needs a sign-in before it can call `account.delete` | `failedPrecondition` | 409 |
+| `account.notSignedIn` | The service must be signed in to the selected account at the confirmed relay before calling `account.delete` | `failedPrecondition` | 409 |
 | `account.chain.alreadyOpen` | Another sign-in already opened the chain. `account.chain.open` leaves it intact | `failedPrecondition` | 409 |
 | `device.statement.refused` | The opening statements fail verification or their keys differ from those enrolled on this account | `invalidArgument` | 422 |
 | `account.relay.notConfigured` | `account.signIn` on a machine with no relay address set and none given in the request, so there is no relay to sign in at; the same request succeeds once one is set | `failedPrecondition` | 409 |

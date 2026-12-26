@@ -99,6 +99,21 @@ pub(crate) enum CommandFailure {
     /// The service closed the sign-in page before the person finished.
     #[error("{}", ACCOUNT_SIGN_IN_EXPIRED)]
     SignInExpired,
+    /// No signed-in account is available to confirm for deletion.
+    #[error("Sign in to the hosted account before deleting it")]
+    HostedAccountRequired,
+    /// Never repeat an input error that might quote part of a token.
+    #[error("Could not read the sign-in credential ({0})")]
+    CredentialUnreadable(io::ErrorKind),
+    /// A sign-in credential could not be read. Only the reason may reach the terminal.
+    #[error("The {field} is invalid")]
+    InvalidCredential {
+        /// The requested input.
+        field: &'static str,
+        /// The rule the answer violated.
+        #[source]
+        source: serde::de::value::Error,
+    },
     /// Input ended before a required sign-in answer was given.
     #[error("No {0} was entered")]
     SignInInputMissing(&'static str),
@@ -358,7 +373,10 @@ impl CommandFailure {
                 | AccountSignInFailureReason::MachineKeyChanged => ExitCode::NoPermission,
             },
             Self::SignInExpired => ExitCode::TemporaryFailure,
-            Self::SignInInputInvalid { .. } | Self::AgentInputInvalid(_) => ExitCode::DataError,
+            Self::SignInInputInvalid { .. }
+            | Self::InvalidCredential { .. }
+            | Self::CredentialUnreadable(io::ErrorKind::InvalidData)
+            | Self::AgentInputInvalid(_) => ExitCode::DataError,
             Self::StartTimedOut { .. }
             | Self::DaemonExited { .. }
             | Self::InstalledNotAnswering { .. }
@@ -376,10 +394,12 @@ impl CommandFailure {
             | Self::NotAccountHome
             | Self::AgentRunsOtherProgram
             | Self::SystemServiceRunsOtherProgram
-            | Self::HomeUnreadable => ExitCode::Configuration,
+            | Self::HomeUnreadable
+            | Self::HostedAccountRequired => ExitCode::Configuration,
             Self::RegistrationRefused(_) => ExitCode::Software,
             Self::BackupUnreadable { .. }
             | Self::SignInInputMissing(_)
+            | Self::CredentialUnreadable(_)
             | Self::AgentInputUnreadable(_)
             | Self::AgentMissing(_) => ExitCode::NoInput,
             Self::LoggedOutServiceRefused { cause, .. } => cause.exit_code(),
