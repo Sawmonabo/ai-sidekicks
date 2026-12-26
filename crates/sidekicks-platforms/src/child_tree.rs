@@ -10,7 +10,7 @@ use std::process::ExitStatus;
 #[cfg(unix)]
 use nix::sys::signal::Signal;
 use process_wrap::tokio::ChildWrapper;
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 #[cfg(unix)]
@@ -64,7 +64,38 @@ pub enum ChildTreeOutputError {
     Io(#[source] io::Error),
 }
 
-type OutputConsumer<'a> = dyn FnMut(&[u8]) -> Result<(), ChildTreeOutputError> + Send + 'a;
+enum OutputConsumer<'a> {
+    Chunks(&'a mut (dyn FnMut(&[u8]) -> Result<(), ChildTreeOutputError> + Send)),
+    Writer {
+        sink: &'a mut (dyn AsyncWrite + Send + Unpin),
+        written: usize,
+    },
+}
+
+impl OutputConsumer<'_> {
+    // A leader may exit in the middle of a write. The pipe buffer and this cursor
+    // both outlive the select so the final drain can resume at the exact byte.
+    async fn consume(&mut self, bytes: &mut Vec<u8>) -> Result<(), ChildTreeOutputError> {
+        match self {
+            Self::Chunks(consume) => consume(bytes)?,
+            Self::Writer { sink, written } => {
+                while *written < bytes.len() {
+                    let count = sink
+                        .write(&bytes[*written..])
+                        .await
+                        .map_err(ChildTreeOutputError::Io)?;
+                    if count == 0 {
+                        return Err(ChildTreeOutputError::Io(io::ErrorKind::WriteZero.into()));
+                    }
+                    *written += count;
+                }
+                *written = 0;
+            }
+        }
+        bytes.clear();
+        Ok(())
+    }
+}
 
 /// A child's output pipe as each system's read at its exit takes it.
 #[cfg(unix)]
@@ -170,6 +201,32 @@ impl ChildTree {
         bound: usize,
         mut consume: impl FnMut(&[u8]) -> Result<(), ChildTreeOutputError> + Send,
     ) -> Result<Vec<u8>, ChildTreeOutputError> {
+        self.drain(input, bound, OutputConsumer::Chunks(&mut consume))
+            .await
+    }
+
+    /// Stream standard output to a writer with backpressure, through the leader's exit.
+    /// Flush it before returning standard error. Fails on the same errors as
+    /// [`Self::stream_output_until_exit`] or if the writer fails.
+    pub async fn write_output_until_exit(
+        &mut self,
+        input: Option<Vec<u8>>,
+        bound: usize,
+        sink: &mut (dyn AsyncWrite + Send + Unpin),
+    ) -> Result<Vec<u8>, ChildTreeOutputError> {
+        let stderr = self
+            .drain(input, bound, OutputConsumer::Writer { sink, written: 0 })
+            .await?;
+        sink.flush().await.map_err(ChildTreeOutputError::Io)?;
+        Ok(stderr)
+    }
+
+    async fn drain(
+        &mut self,
+        input: Option<Vec<u8>>,
+        bound: usize,
+        mut consume: OutputConsumer<'_>,
+    ) -> Result<Vec<u8>, ChildTreeOutputError> {
         let mut stdout = self.take_stdout();
         if stdout.is_none() {
             return Err(ChildTreeOutputError::Io(io::ErrorKind::InvalidInput.into()));
@@ -222,13 +279,19 @@ impl ChildTree {
         // What the child wrote before its exit is in the pipes now; read it without waiting for
         // an end of file a process it left behind can hold off.
         if !is_output_read_to_end {
-            read_left_at_exit(stdout.as_mut(), stdout_bytes, bound).await?;
+            // Pending bytes for the writer were already read before exit.
+            let pending = if consume.is_some() {
+                stdout_bytes.len()
+            } else {
+                0
+            };
+            read_left_at_exit(stdout.as_mut(), stdout_bytes, bound.saturating_add(pending)).await?;
+            read_left_at_exit(stderr.as_mut(), &mut stderr_bytes, bound).await?;
             if let Some(consume) = consume
                 && !stdout_bytes.is_empty()
             {
-                consume(stdout_bytes)?;
+                consume.consume(stdout_bytes).await?;
             }
-            read_left_at_exit(stderr.as_mut(), &mut stderr_bytes, bound).await?;
         }
         Ok(stderr_bytes)
     }
@@ -463,9 +526,7 @@ async fn read_chunks(
             return Ok(());
         }
         if let Some(consume) = consume.as_mut() {
-            // Finish each read synchronously so the exit branch cannot lose a partial record.
-            consume(into)?;
-            into.clear();
+            consume.consume(into).await?;
         } else {
             check_output_bound(into, bound)?;
         }

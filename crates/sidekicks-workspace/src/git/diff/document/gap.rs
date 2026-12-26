@@ -5,7 +5,7 @@
 use std::fs::File;
 use std::io::{self, Read as _, Seek as _};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
@@ -18,7 +18,6 @@ use sidekicks_contracts::repo::git_reads::{
 };
 use sidekicks_platforms::real_path;
 use sidekicks_std::file::bounded_read::read_within_ceiling;
-use sidekicks_std::mutex_lock::lock;
 use tokio_util::sync::CancellationToken;
 
 use self::snapshot::{Index, Slot, Snapshot, Snapshots};
@@ -155,29 +154,30 @@ async fn page(
         return Ok(ProjectFileReadResponse::Stale {});
     }
     if slot.get().is_none() {
-        let scratch = read_within_ceiling(&std::env::temp_dir(), |_| tempfile::tempfile()).await?;
-        let mut spool = tokio::fs::File::from_std(scratch);
         let mut index = Index::default();
-        git.spool_blob(
-            command(&["cat-file", "blob", blob.as_str()]),
-            &mut spool,
-            STREAM_BYTES,
-            |bytes| index.push(bytes, &git.snapshots, true),
-        )
-        .await?;
-        let file = spool.into_std().await;
+        let spool = git
+            .spool_blob(
+                command(&["cat-file", "blob", blob.as_str()]),
+                STREAM_BYTES,
+                |bytes| index.push(bytes, &git.snapshots),
+            )
+            .await?;
         slot.set(Snapshot {
             index: index.finish(),
-            spool: Some(Mutex::new(file)),
+            spool: Some(spool),
         })
         .map_err(|_| DiffError::Incomplete)?;
     }
-    Ok(read_within_ceiling(root, move |_| {
-        let snapshot = slot.get().ok_or(io::ErrorKind::InvalidData)?;
-        let spool = snapshot.spool.as_ref().ok_or(io::ErrorKind::InvalidData)?;
-        snapshot.index.page(&mut lock(spool), path, range)
-    })
-    .await?)
+    let spool = slot
+        .get()
+        .and_then(|snapshot| snapshot.spool.clone())
+        .ok_or(DiffError::Incomplete)?;
+    Ok(spool
+        .read(move |file| {
+            let snapshot = slot.get().ok_or(io::ErrorKind::InvalidData)?;
+            snapshot.index.page(file, path, range)
+        })
+        .await?)
 }
 
 fn read_working(
@@ -253,7 +253,7 @@ fn verify_working<D: Digest>(
             file.read_exact(&mut buffer[..read])?;
             remaining -= read as u64;
             let chunk = &buffer[..read];
-            index.push(chunk, cache, false)?;
+            index.push(chunk, cache)?;
             let continued = pending_cr && chunk.starts_with(b"\n");
             removed += u64::from(continued);
             if length == size {

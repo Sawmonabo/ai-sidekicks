@@ -58,7 +58,13 @@ impl NodeExecutor for RepoDiff {
                 if let Some(old_path) = file.old_path {
                     item.json.0["oldPath"] = Value::String(old_path);
                 }
-                match String::from_utf8(file.patch) {
+                let bytes = context
+                    .cancel
+                    .run_until_cancelled(file.patch.bytes())
+                    .await
+                    .ok_or_else(|| failed("The comparison was canceled."))?
+                    .map_err(failed)?;
+                match String::from_utf8(bytes) {
                     Ok(patch) => item.json.0["patch"] = Value::String(patch),
                     Err(error) => {
                         let mut scrubber = context.redaction.stream();

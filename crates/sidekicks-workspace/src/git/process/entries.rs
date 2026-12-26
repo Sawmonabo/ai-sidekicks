@@ -1,23 +1,220 @@
-//! A Git listing streams one entry at a time. A local blob reader takes fixed-size
-//! chunks instead, including when a single line would exceed the output bound.
+//! Stream listings by entry and blobs by block. A comparison needs exact byte
+//! ranges from a single Git read, so it streams to bounded anonymous storage.
 
-use std::io;
+use std::fs::File;
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::ops::Range;
+use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
+use bytes::Bytes;
+use futures::future::BoxFuture;
+use futures::stream::try_unfold;
+use sidekicks_contracts::artifacts::ingest::ARTIFACT_CHUNK_MAX_BYTES;
 use sidekicks_contracts::place::Place;
 use sidekicks_platforms::wsl::WslStream;
 use sidekicks_platforms::{ChildTreeOutputError, read_bounded_to_end};
 use sidekicks_std::child_run::{ChildRead, end_failed_tree};
+use sidekicks_std::file::bounded_read::read_within_ceiling;
+use sidekicks_std::mutex_lock::lock;
 use tokio::io::{
-    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader,
+    AsyncBufRead, AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite,
+    AsyncWriteExt as _, BufReader,
 };
+use tokio::sync::OwnedSemaphorePermit;
+use tokio_util::io::StreamReader;
 
-use super::{GitCall, GitError, GitRunner, exited_failure};
+use super::{GitCall, GitError, GitRunner, Snapshots, exited_failure};
 
-/// The result a checked local read retains. Both modes bound standard error.
+// A canceled operation can outlive its waiter. The last worker closes the same
+// handle before releasing its storage permits, even after a wall-clock timeout.
+struct ChargedFile {
+    file: File,
+    storage: Option<OwnedSemaphorePermit>,
+}
+
+/// Immutable Git output shared by the file ranges or an indexed blob.
+#[derive(Clone)]
+pub(in crate::git) struct GitStorage {
+    disk: Arc<Mutex<ChargedFile>>,
+    length: usize,
+}
+
+impl GitStorage {
+    /// Exact size of this completed selection.
+    pub(in crate::git) fn len(&self) -> usize {
+        self.length
+    }
+
+    /// Run a bounded read on the selected handle. A stalled worker retains the charge.
+    pub(in crate::git) async fn read<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&mut File) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let disk = Arc::clone(&self.disk);
+        read_within_ceiling(&std::env::temp_dir(), move |_| read(&mut lock(&disk).file)).await
+    }
+
+    /// Read an exact byte range or fail on invalid offsets, short input or a stalled disk.
+    pub(in crate::git) async fn bytes(&self, range: Range<usize>) -> io::Result<Vec<u8>> {
+        if range.start > range.end || range.end > self.length {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.read(move |file| {
+            file.seek(SeekFrom::Start(range.start as u64))?;
+            let mut bytes = vec![0; range.len()];
+            file.read_exact(&mut bytes)?;
+            Ok(bytes)
+        })
+        .await
+    }
+
+    /// Stream the selection in bounded reads. Each disk error ends the stream.
+    pub(in crate::git) fn reader(self) -> impl AsyncBufRead + Unpin {
+        let chunks = try_unfold((self, 0), |(stored, start)| async move {
+            if start == stored.length {
+                return Ok::<_, io::Error>(None);
+            }
+            let end = (start + ARTIFACT_CHUNK_MAX_BYTES).min(stored.length);
+            let bytes = stored.bytes(start..end).await?;
+            Ok(Some((Bytes::from(bytes), (stored, end))))
+        });
+        Box::pin(StreamReader::new(chunks))
+    }
+}
+
+/// A sequential Git output. At most one block is buffered or being written.
+pub(in crate::git) struct GitSpool {
+    stored: GitStorage,
+    cache: Arc<Snapshots>,
+    buffer: Vec<u8>,
+    pending: Option<BoxFuture<'static, io::Result<Vec<u8>>>>,
+}
+
+impl GitSpool {
+    async fn new(git: &GitRunner) -> Result<Self, GitError> {
+        let file = read_within_ceiling(&std::env::temp_dir(), |_| tempfile::tempfile())
+            .await
+            .map_err(GitError::Read)?;
+        Ok(Self {
+            stored: GitStorage {
+                disk: Arc::new(Mutex::new(ChargedFile {
+                    file,
+                    storage: None,
+                })),
+                length: 0,
+            },
+            cache: Arc::clone(&git.snapshots),
+            buffer: Vec::new(),
+            pending: None,
+        })
+    }
+
+    /// Prepare a checked capture on the selected disk. Propagate scratch creation errors.
+    pub(in crate::git) async fn capture(
+        git: &GitRunner,
+    ) -> Result<(Self, GitRead<Self>), GitError> {
+        Ok((Self::new(git).await?, GitRead::Write(|state| state)))
+    }
+
+    /// Return the completed selection only after the last block reached the file.
+    pub(in crate::git) async fn finish(mut self) -> io::Result<GitStorage> {
+        self.flush().await?;
+        Ok(self.stored)
+    }
+
+    /// Send the exact stream once. A scratch or distribution failure ends the transfer.
+    pub(in crate::git) async fn send(self, stream: &mut WslStream) -> io::Result<()> {
+        let stored = self.finish().await?;
+        let length = stored.len() as u64;
+        stream.write_u64(length).await?;
+        if tokio::io::copy_buf(&mut stored.reader(), stream).await? != length {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(())
+    }
+
+    /// Accept exactly one bounded stream. Reject an impossible length before reading,
+    /// and fail on short input or exhaustion of the shared scratch budget.
+    pub(in crate::git) async fn receive(
+        git: &GitRunner,
+        stream: &mut WslStream,
+    ) -> Result<Self, GitError> {
+        let length = stream.read_u64().await.map_err(GitError::Read)?;
+        if length > Snapshots::STORAGE_BYTES as u64 {
+            return Err(GitError::OutputTooLarge {
+                bound: Snapshots::STORAGE_BYTES,
+            });
+        }
+        let mut spool = Self::new(git).await?;
+        // Keep filling a block across packet delays and flush at the declared end.
+        let mut input = BufReader::new(stream.take(length));
+        if tokio::io::copy_buf(&mut input, &mut spool)
+            .await
+            .map_err(GitError::Read)?
+            != length
+        {
+            return Err(GitError::Read(io::ErrorKind::UnexpectedEof.into()));
+        }
+        Ok(spool)
+    }
+}
+
+impl AsyncWrite for GitSpool {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.pending.is_some() || self.buffer.len() == ARTIFACT_CHUNK_MAX_BYTES {
+            std::task::ready!(self.as_mut().poll_flush(cx))?;
+        }
+        let count = bytes
+            .len()
+            .min(ARTIFACT_CHUNK_MAX_BYTES - self.buffer.len());
+        self.buffer.extend_from_slice(&bytes[..count]);
+        self.stored.length += count;
+        Poll::Ready(Ok(count))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.pending.is_none() && !this.buffer.is_empty() {
+            let mut bytes = std::mem::take(&mut this.buffer);
+            let stored = this.stored.clone();
+            let cache = Arc::clone(&this.cache);
+            this.pending = Some(Box::pin(async move {
+                read_within_ceiling(&std::env::temp_dir(), move |_| {
+                    let mut disk = lock(&stored.disk);
+                    cache.reserve_disk(&mut disk.storage, stored.length)?;
+                    disk.file.write_all(&bytes)?;
+                    bytes.clear();
+                    Ok(bytes)
+                })
+                .await
+            }));
+        }
+        if let Some(write) = &mut this.pending {
+            let result = std::task::ready!(write.as_mut().poll(cx));
+            this.pending = None;
+            this.buffer = result?;
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_flush(cx)
+    }
+}
+
+/// The result a checked local read retains. All modes bound standard error.
 pub(crate) enum GitRead<T> {
     /// Retain standard output within the runner's limit.
     Buffered,
+    /// Write the complete stream to a bounded sink in the checked state.
+    Write(fn(&mut T) -> &mut (dyn AsyncWrite + Send + Unpin)),
     /// Fold NUL-delimited fields into the caller's state.
     Records {
         /// Apply the output limit to the whole stream when retaining all records.
@@ -29,12 +226,18 @@ pub(crate) enum GitRead<T> {
 
 impl<T: Send + 'static> GitRead<T> {
     pub(super) fn output<R: Send + 'static>(self, bound: usize) -> ChildRead<(R, T)> {
-        let Self::Records {
-            bound_total,
-            consume,
-        } = self
-        else {
-            return ChildRead::Buffered(bound);
+        let (bound_total, consume) = match self {
+            Self::Buffered => return ChildRead::Buffered(bound),
+            Self::Write(writer) => {
+                return ChildRead::Written {
+                    bound,
+                    writer: Box::new(move |(_, state)| writer(state)),
+                };
+            }
+            Self::Records {
+                bound_total,
+                consume,
+            } => (bound_total, consume),
         };
         let mut entry = Vec::new();
         let mut remaining = bound;
@@ -63,6 +266,28 @@ impl<T: Send + 'static> GitRead<T> {
 }
 
 impl GitRunner {
+    /// Capture a full read on the selected disk. A dropped or failed read keeps
+    /// its spool with the child through reaping. Propagate Git and storage failures.
+    pub(in crate::git) async fn spool(
+        &self,
+        place: Option<&Place>,
+        call: GitCall,
+    ) -> Result<GitSpool, GitError> {
+        if let Some(Place::Wsl(place)) = place {
+            return super::transport::spool(self, place, call).await;
+        }
+        Ok(self.local_spool(call).await?.1)
+    }
+
+    pub(super) async fn local_spool(
+        &self,
+        call: GitCall,
+    ) -> Result<(super::GitOutput, GitSpool), GitError> {
+        let (spool, read) = GitSpool::capture(self).await?;
+        self.run_checked_read(call, (), async { Ok(()) }, drop, spool, read)
+            .await
+    }
+
     /// Runs `call` for a project at `place` as [`run`](Self::run) does, but hands each entry of its
     /// standard output to `on_entry` as git prints it, without the `separator` that ends it, and
     /// answers what git printed on its standard error, as [`GitOutput::stderr`] holds it for
@@ -93,16 +318,16 @@ impl GitRunner {
 
     /// Spool a blob in blocks on its owning disk. Charge and index each block
     /// before writing it. A failure drops the child and its incomplete output.
-    pub(crate) async fn spool_blob(
+    pub(in crate::git) async fn spool_blob(
         &self,
         call: GitCall,
-        file: &mut tokio::fs::File,
         block_size: usize,
         mut consume: impl FnMut(&[u8]) -> io::Result<()> + Send,
-    ) -> Result<(), GitError> {
-        self.local_output(call, Output::Blob(file, block_size, &mut consume))
+    ) -> Result<GitStorage, GitError> {
+        let mut spool = GitSpool::new(self).await?;
+        self.local_output(call, Output::Blob(&mut spool, block_size, &mut consume))
             .await?;
-        Ok(())
+        spool.finish().await.map_err(GitError::Read)
     }
 
     pub(super) async fn local_output(
@@ -158,7 +383,7 @@ impl GitRunner {
 pub(super) enum Output<'a> {
     Entries(u8, EntryTarget<'a>),
     Blob(
-        &'a mut tokio::fs::File,
+        &'a mut GitSpool,
         usize,
         &'a mut (dyn FnMut(&[u8]) -> io::Result<()> + Send),
     ),

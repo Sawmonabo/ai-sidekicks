@@ -1,8 +1,10 @@
 //! File counts and whole patches. Git names both ends in its NUL-delimited raw records and
 //! prints patches in that order. Paths need no unquoting and a patch remains usable as bytes.
 
+use std::ops::Range;
 use std::path::Path;
 
+use diffy::patch_set::{ParseOptions, PatchKind, PatchSet, PatchSetParseError};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::local::summary::{GitDiffPath, GitDiffSummaryResponse};
 use sidekicks_contracts::git::local::{DiffFile, DiffFileStep, DiffFileUnreadableReason};
@@ -16,9 +18,12 @@ use super::process::{GitCall, GitError, GitRunner, background_read, strip_line_e
 use super::turn_snapshot::refs::USE_REPLACE_REFS_PIN;
 
 pub mod branch;
+mod capture;
 pub mod document;
 pub mod editor;
 pub mod working;
+
+pub use capture::Patch;
 
 macro_rules! pinned_arguments {
     ($($arg:literal),+) => {
@@ -98,20 +103,17 @@ enum StatField {
 }
 
 /// One path's change, with Git's own patch including binary contents.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub struct FilePatch {
     /// The destination, or the deleted path.
     pub path: String,
     /// The source of a rename.
     pub old_path: Option<String>,
     /// The unified diff, with both headers.
-    #[serde(skip)]
-    pub patch: Vec<u8>,
+    pub patch: Patch,
     /// Whether Git identified binary data.
     pub binary: bool,
     status: u8,
     regular: bool,
-    #[serde(skip)]
     open_file: Option<editor::CheckedOffer>,
     mode_changed: bool,
     old_blob_id: Option<GitObjectId>,
@@ -157,7 +159,7 @@ impl FilePatch {
 
     /// Attach attribution and issue a context read only for a text change with a regular
     /// post-image. A malformed path or a failure to bind the read fails the comparison.
-    pub fn into_file(
+    pub async fn into_file(
         self,
         newest_turn: Option<SafeInt<1>>,
         step: Option<DiffFileStep>,
@@ -168,25 +170,16 @@ impl FilePatch {
     ) -> Result<DiffFile, DiffError> {
         let has_context = self.has_context();
         let path = FilesystemPath::new(self.path)?;
-        let mut added = 0;
-        let mut removed = 0;
-        let patch = if self.binary || self.unreadable.is_some() {
-            None
+        let (added, removed, patch) = if self.binary || self.unreadable.is_some() {
+            (0, 0, None)
         } else {
-            let mut hunk = false;
-            for line in self.patch.split(|&byte| byte == b'\n') {
-                if line.starts_with(b"diff --git ") {
-                    hunk = false;
-                } else if line.starts_with(b"@@ ") {
-                    hunk = true;
-                } else if hunk {
-                    added += usize::from(line.starts_with(b"+"));
-                    removed += usize::from(line.starts_with(b"-"));
-                }
-            }
-            Some(
-                String::from_utf8(self.patch)
-                    .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
+            let bytes = self.patch.bytes().await?;
+            (
+                self.patch.added,
+                self.patch.removed,
+                Some(String::from_utf8(bytes).unwrap_or_else(|error| {
+                    String::from_utf8_lossy(error.as_bytes()).into_owned()
+                })),
             )
         };
         // Unchanged lines are common to both sides. Use the destination even for a rename
@@ -229,6 +222,25 @@ impl FilePatch {
             _ => entry!(Modified, None),
         })
     }
+}
+
+/// Parse all text sections for one selected path, in Git order. A type change
+/// has separate deletion and addition sections. Fail on any malformed section.
+pub fn text_sections(bytes: &[u8]) -> Result<Vec<diffy::Patch<'_, [u8]>>, PatchSetParseError> {
+    let mut sections = Vec::new();
+    for file in PatchSet::parse_bytes(bytes, ParseOptions::gitdiff()) {
+        if let PatchKind::Text(text) = file?.into_patch() {
+            sections.push(text);
+        }
+    }
+    Ok(sections)
+}
+
+/// One-based line cursors for a Git hunk side. An empty range names the line
+/// before the change, so the next unchanged line starts one later.
+pub fn hunk_lines(range: diffy::HunkRange) -> Range<usize> {
+    let start = range.start() + usize::from(range.is_empty());
+    start..start + range.len()
 }
 
 // Resolve history and read blobs under the same replacement policy as the patches.
@@ -295,13 +307,6 @@ pub async fn has_commit(
 fn blob(text: &str) -> Result<Option<GitObjectId>, DiffError> {
     let id = GitObjectId::new(text.to_owned()).ok_or(DiffError::Incomplete)?;
     Ok((!is_zero_object(&id)).then_some(id))
-}
-
-fn field<'a>(remaining: &mut &'a [u8]) -> Result<&'a str, DiffError> {
-    let end = memchr::memchr(0, remaining).ok_or(DiffError::Incomplete)?;
-    let value = std::str::from_utf8(&remaining[..end])?;
-    *remaining = &remaining[end + 1..];
-    Ok(value)
 }
 
 impl Summary {
@@ -404,79 +409,14 @@ impl Summary {
     }
 }
 
-fn take_patch<'a>(remaining: &mut &'a [u8]) -> Result<&'a [u8], DiffError> {
-    if !remaining.starts_with(b"diff --git ") {
-        return Err(DiffError::Incomplete);
-    }
-    // Every hunk line has a prefix, and Git's binary encoding contains no spaces.
-    let end =
-        memchr::memmem::find(remaining, b"\ndiff --git ").map_or(remaining.len(), |at| at + 1);
-    let (patch, rest) = remaining.split_at(end);
-    *remaining = rest;
-    Ok(patch)
-}
-
-/// Joins Git’s raw records and patches by their shared order.
-pub(crate) fn files(mut remaining: &[u8]) -> Result<Vec<FilePatch>, DiffError> {
-    let mut files = Vec::new();
-    while remaining.starts_with(b":") {
-        let header = field(&mut remaining)?;
-        let mut parts = header[1..].split(' ');
-        let mut next = || parts.next().ok_or(DiffError::Incomplete);
-        let old_mode = next()?;
-        let new_mode = next()?;
-        let old_blob_id = blob(next()?)?;
-        let new_blob_id = blob(next()?)?;
-        let status = next()?.bytes().next().ok_or(DiffError::Incomplete)?;
-        let old_path = (status == b'R')
-            .then(|| field(&mut remaining).map(str::to_owned))
-            .transpose()?;
-        let path = field(&mut remaining)?.to_owned();
-        files.push(FilePatch {
-            path,
-            old_path,
-            patch: Vec::new(),
-            binary: false,
-            status,
-            regular: matches!(new_mode, "100644" | "100755"),
-            open_file: None,
-            mode_changed: !matches!(status, b'A' | b'D') && old_mode != new_mode,
-            old_blob_id,
-            new_blob_id,
-            unreadable: None,
-        });
-    }
-    remaining = remaining.strip_prefix(b"\0").unwrap_or(remaining);
-    for file in &mut files {
-        // A change of type is a removal and an addition under a single raw record.
-        for _ in 0..if file.status == b'T' { 2 } else { 1 } {
-            let patch = take_patch(&mut remaining)?;
-            for line in patch.split(|&byte| byte == b'\n') {
-                if line.starts_with(b"@@ ") {
-                    break;
-                }
-                if line == b"GIT binary patch" || line.starts_with(b"Binary files ") {
-                    file.binary = true;
-                    break;
-                }
-                // An unstaged change has a zero id in --raw. --full-index names the actual blob.
-                if let Some(ids) = line.strip_prefix(b"index ") {
-                    let ids = std::str::from_utf8(ids)?
-                        .split(' ')
-                        .next()
-                        .ok_or(DiffError::Incomplete)?;
-                    let (old, new) = ids.split_once("..").ok_or(DiffError::Incomplete)?;
-                    file.old_blob_id = file.old_blob_id.take().or(blob(old)?);
-                    file.new_blob_id = blob(new)?.or(file.new_blob_id.take());
-                }
-            }
-            file.patch.extend_from_slice(patch);
-        }
-    }
-    if !remaining.is_empty() {
-        return Err(DiffError::Incomplete);
-    }
-    Ok(files)
+/// Capture and join Git's raw metadata and patch bytes. Fails on a Git, storage
+/// or decoding error, or when the two parts disagree.
+pub(crate) async fn files(
+    git: &GitRunner,
+    place: Option<&Place>,
+    call: GitCall,
+) -> Result<Vec<FilePatch>, DiffError> {
+    capture::files(git.spool(place, call).await?).await
 }
 
 /// Reads two Git revisions in one call. Dropping the future stops the read.
@@ -489,6 +429,5 @@ pub async fn read_patches(
 ) -> Result<Vec<FilePatch>, DiffError> {
     let mut arguments = background_read(folder, OPTIONS);
     arguments.extend([from, to, "--"].map(std::ffi::OsString::from));
-    let output = git.run(place, GitCall::read(arguments)).await?;
-    files(&output.stdout)
+    files(git, place, GitCall::read(arguments)).await
 }

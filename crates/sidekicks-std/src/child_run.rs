@@ -10,6 +10,7 @@ use sidekicks_platforms::{
     ChildTree, ChildTreeOutput, ChildTreeOutputError, Spawner, is_native_spawn_refusal,
     start_child_tree,
 };
+use tokio::io::AsyncWrite;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -94,12 +95,20 @@ pub enum ChildCheck {
     AfterQueue(BoxFuture<'static, io::Result<()>>),
 }
 
+type StdoutWriter<T> = dyn Fn(&mut T) -> &mut (dyn AsyncWrite + Unpin + Send) + Send;
 type StdoutDrain<T> = dyn FnMut(&mut T, Option<&[u8]>) -> Result<(), ChildTreeOutputError> + Send;
 
 /// How to read a private child's output while retaining its resources through teardown.
 pub enum ChildRead<T> {
     /// Keep both streams within this many bytes each.
     Buffered(usize),
+    /// Write standard output to a resource retained until the tree stops.
+    Written {
+        /// The most bytes to retain from standard error or in the exit drain.
+        bound: usize,
+        /// Select the writer in the private resource.
+        writer: Box<StdoutWriter<T>>,
+    },
     /// Consume standard output through the leader's exit.
     Streamed {
         /// The most bytes to retain from standard error or in the exit drain.
@@ -160,6 +169,13 @@ pub async fn run_child_to_reap<R: Send + 'static>(
             .run_until_cancelled(async {
                 match output {
                     ChildRead::Buffered(bound) => tree.read_output_until_exit(input, bound).await,
+                    ChildRead::Written { bound, writer } => {
+                        let (resource, _) = cleanup.0.as_mut().expect("the tree owns its resource");
+                        let stderr = tree
+                            .write_output_until_exit(input, bound, writer(resource))
+                            .await?;
+                        Ok((Vec::new(), stderr))
+                    }
                     ChildRead::Streamed { bound, mut drain } => {
                         let (resource, _) = cleanup.0.as_mut().expect("the tree owns its resource");
                         let stderr = tree

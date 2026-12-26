@@ -3,10 +3,11 @@
 //! hunks uses the same checked post-image as expanded context in Review.
 
 use std::collections::{HashMap, HashSet};
+use std::error::Error;
 use std::path::PathBuf;
 
-use diffy::patch_set::{ParseOptions, PatchKind, PatchSet, PatchSetParseError};
-use diffy::{HunkRange, Line};
+use diffy::Line;
+use diffy::patch_set::PatchSetParseError;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
@@ -16,7 +17,9 @@ use sidekicks_workspace::git::diff::branch::merge_base;
 use sidekicks_workspace::git::diff::document::{note_excerpt, read_note_gaps};
 use sidekicks_workspace::git::diff::editor::offer_paths;
 use sidekicks_workspace::git::diff::working::{PlainCapture, read_changes};
-use sidekicks_workspace::git::diff::{DiffError, FilePatch, has_commit, read_patches};
+use sidekicks_workspace::git::diff::{
+    DiffError, FilePatch, has_commit, hunk_lines, read_patches, text_sections,
+};
 use sidekicks_workspace::git::process::{GitError, GitRunner};
 
 /// The members of a note that name its line in its comparison.
@@ -161,16 +164,17 @@ impl NotedLineReader {
             pairs.entry(pair).or_default().push(index);
         }
         for group in pairs.into_values() {
-            let Comparison { base, head, files } = match self
-                .comparison(locations[group[0]].comparison)
-                .await
-            {
-                Ok(comparison) => comparison,
-                Err(error) => {
-                    tracing::warn!(%error, "the comparison for held review notes is unavailable");
-                    continue;
-                }
-            };
+            let Comparison { base, head, files } =
+                match self.comparison(locations[group[0]].comparison).await {
+                    Ok(comparison) => comparison,
+                    Err(error) => {
+                        tracing::warn!(
+                            error = &error as &(dyn Error + 'static),
+                            "the comparison for held review notes is unavailable"
+                        );
+                        continue;
+                    }
+                };
             let mut requested = HashMap::<_, Vec<usize>>::new();
             for index in group {
                 requested
@@ -212,7 +216,10 @@ impl NotedLineReader {
                             result[index] = quote;
                         }
                     }
-                    Err(error) => tracing::warn!(%error, "the reviewed file is unavailable"),
+                    Err(error) => tracing::warn!(
+                        error = &error as &(dyn Error + 'static),
+                        "the reviewed file is unavailable"
+                    ),
                 }
             }
         }
@@ -221,15 +228,13 @@ impl NotedLineReader {
 
     async fn read_file(
         &self,
-        file: FilePatch,
+        mut file: FilePatch,
         head: Option<&GitObjectId>,
         lines: Vec<Coordinate>,
     ) -> Result<Vec<Option<String>>, NotedLineError> {
-        let (mut file, mut quotes, gaps) = tokio::task::spawn_blocking(move || {
-            let (quotes, gaps) = lines_of_change(&file.patch, &lines)?;
-            Ok::<_, NotedLineError>((file, quotes, gaps))
-        })
-        .await??;
+        let bytes = file.patch.bytes().await?;
+        let (mut quotes, gaps) =
+            tokio::task::spawn_blocking(move || lines_of_change(&bytes, &lines)).await??;
         if gaps.is_empty() {
             return Ok(quotes);
         }
@@ -243,7 +248,10 @@ impl NotedLineReader {
             )
             .await
         {
-            tracing::warn!(%error, "the working file for expanded review lines is unavailable");
+            tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "the working file for expanded review lines is unavailable"
+            );
             return Ok(quotes);
         }
         let numbers: Vec<_> = gaps.keys().copied().collect();
@@ -256,7 +264,10 @@ impl NotedLineReader {
                 }
             }
             Err(error) => {
-                tracing::warn!(%error, "the expanded lines for held review notes are unavailable")
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "the expanded lines for held review notes are unavailable"
+                )
             }
         }
         Ok(quotes)
@@ -265,11 +276,6 @@ impl NotedLineReader {
 
 type Coordinate = (ReviewNoteSide, SafeInt<1>);
 type Gaps = HashMap<SafeInt<1>, Vec<usize>>;
-
-// An empty Git range names the line before it, so the next context starts one later.
-fn following(range: HunkRange) -> usize {
-    range.end() + usize::from(range.is_empty())
-}
 
 // Scan the file once, keeping only the requested quotes. Translate old-side context to the
 // post-image using the line counts through the last preceding hunk.
@@ -287,14 +293,12 @@ fn lines_of_change(
         .collect();
     let mut found = HashMap::new();
     let mut ends = Vec::new();
-    for file in PatchSet::parse_bytes(patch, ParseOptions::gitdiff()) {
-        let file = file.map_err(NotedLineError::Patch)?;
-        let PatchKind::Text(text) = file.patch() else {
-            continue;
-        };
+    for text in text_sections(patch).map_err(NotedLineError::Patch)? {
         for hunk in text.hunks() {
-            let mut old = hunk.old_range().start();
-            let mut new = hunk.new_range().start();
+            let old_range = hunk_lines(hunk.old_range());
+            let new_range = hunk_lines(hunk.new_range());
+            let mut old = old_range.start;
+            let mut new = new_range.start;
             for line in hunk.lines() {
                 let mut take = |side, counter: &mut usize, text: &[u8]| {
                     let key = (side, *counter);
@@ -316,7 +320,7 @@ fn lines_of_change(
                     Line::Delete(text) => take(ReviewNoteSide::Removed, &mut old, text),
                 }
             }
-            ends.push((following(hunk.old_range()), following(hunk.new_range())));
+            ends.push((old_range.end, new_range.end));
         }
     }
     let mut quotes = vec![None; lines.len()];

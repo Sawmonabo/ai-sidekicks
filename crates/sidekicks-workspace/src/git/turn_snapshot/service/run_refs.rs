@@ -182,17 +182,11 @@ impl TurnSnapshotService {
         for (key, value) in folder.write_environment() {
             call = call.with_environment(key, value);
         }
-        let result = self
-            .recorder
-            .git
-            .run(place, call)
-            .await
-            .map_err(DiffError::from)?;
         Ok(WorkflowDiff {
             head: end,
             from,
             through,
-            patches: diff::files(&result.stdout)?,
+            patches: diff::files(&self.recorder.git, place, call).await?,
         })
     }
 

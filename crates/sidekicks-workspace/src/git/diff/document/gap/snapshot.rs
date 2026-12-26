@@ -24,7 +24,7 @@ use sidekicks_std::utf8_stream::Utf8Check;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
-use crate::git::process::GIT_OUTPUT_MAX_BYTES;
+use crate::git::process::{GIT_OUTPUT_MAX_BYTES, GitStorage};
 
 const BLOCK: usize = PROJECT_FILE_GAP_PIECE_BYTES;
 const PIECE: u64 = BLOCK as u64;
@@ -55,12 +55,31 @@ impl Default for Snapshots {
             blocks: Arc::new(Semaphore::new(
                 GIT_OUTPUT_MAX_BYTES / (2 * (size_of::<Block>() + size_of::<LongLine>())),
             )),
-            disk: Arc::new(Semaphore::new(16 * GIT_OUTPUT_MAX_BYTES / BLOCK)),
+            disk: Arc::new(Semaphore::new(Self::STORAGE_BYTES / BLOCK)),
         }
     }
 }
 
 impl Snapshots {
+    /// Bound the combined anonymous contents of live comparisons and cached blobs.
+    pub(in crate::git) const STORAGE_BYTES: usize = 16 * GIT_OUTPUT_MAX_BYTES;
+
+    /// Reserve scratch blocks before writing through `end`, including partial writes.
+    /// Fail without waiting when all remaining space belongs to live reads.
+    pub(in crate::git) fn reserve_disk(
+        &self,
+        storage: &mut Option<OwnedSemaphorePermit>,
+        end: usize,
+    ) -> io::Result<()> {
+        let held = storage
+            .as_ref()
+            .map_or(0, OwnedSemaphorePermit::num_permits);
+        for _ in held..end.div_ceil(BLOCK) {
+            reserve(storage, self.room(&self.disk)?);
+        }
+        Ok(())
+    }
+
     // A read takes its slot exclusively. A failed or cancelled read drops it.
     pub(super) fn take(&self, key: &ProjectFileGapTag) -> Slot {
         lock(&self.entries)
@@ -111,7 +130,7 @@ impl Snapshots {
 
 pub(super) struct Snapshot {
     pub(super) index: Index,
-    pub(super) spool: Option<Mutex<File>>,
+    pub(super) spool: Option<GitStorage>,
 }
 
 struct Block {
@@ -135,7 +154,6 @@ pub(super) struct Index {
     utf8: Utf8Check,
     binary: bool,
     memory: Option<OwnedSemaphorePermit>,
-    storage: Option<OwnedSemaphorePermit>,
 }
 
 fn reserve(held: &mut Option<OwnedSemaphorePermit>, next: OwnedSemaphorePermit) {
@@ -147,18 +165,15 @@ fn reserve(held: &mut Option<OwnedSemaphorePermit>, next: OwnedSemaphorePermit) 
 }
 
 impl Index {
-    pub(super) fn push(&mut self, bytes: &[u8], cache: &Snapshots, spool: bool) -> io::Result<()> {
+    pub(super) fn push(&mut self, bytes: &[u8], cache: &Snapshots) -> io::Result<()> {
         for chunk in bytes.chunks(BLOCK) {
-            self.block(chunk, cache, spool)?;
+            self.block(chunk, cache)?;
         }
         Ok(())
     }
 
-    fn block(&mut self, bytes: &[u8], cache: &Snapshots, spool: bool) -> io::Result<()> {
+    fn block(&mut self, bytes: &[u8], cache: &Snapshots) -> io::Result<()> {
         reserve(&mut self.memory, cache.room(&cache.blocks)?);
-        if spool {
-            reserve(&mut self.storage, cache.room(&cache.disk)?);
-        }
         // Only the first newline in a block can finish a line longer than
         // one piece. Index its extent so every piece is a direct seek.
         if let Some(first) = memchr::memchr(b'\n', bytes) {

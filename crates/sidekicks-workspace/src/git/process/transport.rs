@@ -13,7 +13,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use super::entries::{EntryTarget, Output};
 use super::{
     GIT_OUTPUT_MAX_BYTES, GitCall, GitError, GitFileWatch, GitHooks, GitOutput, GitRunner,
-    GitSignal,
+    GitSignal, GitSpool,
 };
 use crate::clone::streamed_git;
 use crate::wsl::{Request, Work};
@@ -31,6 +31,7 @@ pub(crate) struct Command {
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Action {
     Run(Duration),
+    Spool(Duration),
     Entries { separator: u8, timeout: Duration },
     ControlledProgress,
 }
@@ -110,7 +111,26 @@ pub(super) async fn run(
 ) -> Result<GitOutput, GitError> {
     tokio::time::timeout(timeout, async {
         let mut stream = open(git, place, call, Action::Run(timeout)).await?;
-        read_answer(&mut stream).await
+        read_answer(&mut stream, GIT_OUTPUT_MAX_BYTES).await
+    })
+    .await
+    .map_err(|_| GitError::TimedOut { timeout })?
+}
+
+pub(super) async fn spool(
+    git: &GitRunner,
+    place: &WslPlace,
+    call: GitCall,
+) -> Result<GitSpool, GitError> {
+    let timeout = call
+        .timeout
+        .unwrap_or(git.limits.timeout)
+        .min(git.limits.timeout);
+    tokio::time::timeout(timeout, async {
+        let mut stream = open(git, place, call, Action::Spool(timeout)).await?;
+        // The answer carries status and diagnostics only. The raw stream follows.
+        read_answer(&mut stream, 0).await?;
+        GitSpool::receive(git, &mut stream).await
     })
     .await
     .map_err(|_| GitError::TimedOut { timeout })?
@@ -133,7 +153,7 @@ pub(super) async fn entries(
         loop {
             let length = stream.read_u64().await.map_err(GitError::Read)?;
             if length == END_OF_ENTRIES {
-                return Ok(read_answer(&mut stream).await?.stderr);
+                return Ok(read_answer(&mut stream, GIT_OUTPUT_MAX_BYTES).await?.stderr);
             }
             if length > git.limits.output_bytes as u64 {
                 return Err(GitError::OutputTooLarge {
@@ -152,10 +172,10 @@ pub(super) async fn entries(
     .map_err(|_| GitError::TimedOut { timeout })?
 }
 
-async fn read_answer(stream: &mut WslStream) -> Result<GitOutput, GitError> {
+async fn read_answer(stream: &mut WslStream, stdout_bound: usize) -> Result<GitOutput, GitError> {
     let answer: Answer = stream.read_reply().await.map_err(GitError::Read)?;
     // Git's stderr is decoded once on Linux. A replacement character takes three bytes.
-    if answer.stdout > GIT_OUTPUT_MAX_BYTES || answer.stderr > 3 * GIT_OUTPUT_MAX_BYTES {
+    if answer.stdout > stdout_bound || answer.stderr > 3 * GIT_OUTPUT_MAX_BYTES {
         return Err(GitError::OutputTooLarge {
             bound: GIT_OUTPUT_MAX_BYTES,
         });
@@ -218,7 +238,15 @@ pub(crate) async fn serve(
         input,
         timeout: None,
     };
+    let mut spool = None;
     let ran = match command.action {
+        Action::Spool(timeout) => {
+            call.timeout = Some(timeout);
+            git.local_spool(call).await.map(|(answer, file)| {
+                spool = Some(file);
+                answer
+            })
+        }
         Action::Run(bound) => git.run_within(None, call, bound).await,
         Action::Entries { separator, timeout } => {
             call.timeout = Some(timeout);
@@ -262,5 +290,9 @@ pub(crate) async fn serve(
         })
         .await?;
     stream.write_all(&stdout).await?;
-    stream.write_all(stderr.as_bytes()).await
+    stream.write_all(stderr.as_bytes()).await?;
+    if let Some(spool) = spool {
+        tokio::time::timeout(wsl::CALL_DEADLINE, spool.send(&mut stream)).await??;
+    }
+    Ok(())
 }

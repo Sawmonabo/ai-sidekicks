@@ -68,6 +68,11 @@ impl Generate {
         } else {
             (Form::Commit, Vec::new())
         };
+        // A generation pass can send an earlier batch before reaching the next file.
+        // Check both selections before handing any contents to the provider.
+        for file in committed.iter().chain(&changes.files) {
+            file.patch.require_buffered().map_err(comparison_error)?;
+        }
         if let Some(head) = changes.head {
             let arguments = [
                 "log",

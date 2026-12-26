@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use diffy::{Line, Patch};
 use serde_json::{Value, json};
 use sha1::{Digest as _, Sha1};
+use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::hosting::ReviewNoteFailure;
 use sidekicks_contracts::review_note::{ReviewNote, ReviewNoteComparison, ReviewNoteSide};
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -27,6 +28,7 @@ pub(super) async fn prepare<'a>(
     notes: &'a [ReviewNote],
     failures: &mut Vec<ReviewNoteFailure>,
 ) -> Vec<(&'a ReviewNote, Value)> {
+    const OUTSIDE: &str = "This file is outside the merge request diff.";
     let mut files: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for note in notes {
         let ReviewNoteComparison::Committed(comparison) = &note.comparison else {
@@ -62,19 +64,35 @@ pub(super) async fn prepare<'a>(
                 options.push(old_path.as_str());
             }
             let call = GitCall::read(background_read(host.root, &options));
-            let output = host.git.run(host.place, call).await?;
-            let files = diff::files(&output.stdout)
+            let files = diff::files(host.git, host.place, call)
+                .await
                 .map_err(|error| HostingError::Host(error.to_string()))?;
             let file = files
                 .into_iter()
-                .find(|file| file.path == path.as_str() && !file.binary)
-                .ok_or_else(|| {
-                    HostingError::Host("This file is outside the merge request diff.".into())
-                })?;
-            let patch = Patch::from_bytes(&file.patch)
+                .find(|file| {
+                    file.path == path.as_str()
+                        && file.old_path.as_deref() == old_path.map(FilesystemPath::as_str)
+                        && !file.binary
+                })
+                .ok_or_else(|| HostingError::Host(OUTSIDE.into()))?;
+            let bytes = file
+                .patch
+                .bytes()
+                .await
                 .map_err(|error| HostingError::Host(error.to_string()))?;
+            let sections = diff::text_sections(&bytes)
+                .map_err(|error| HostingError::Host(error.to_string()))?;
+            let (before, after) = match sections.as_slice() {
+                [one] => (one, one),
+                [deletion, addition] => (deletion, addition),
+                _ => return Err(HostingError::Host(OUTSIDE.into())),
+            };
             for &note in &notes {
-                prepared.push((note, position(&patch, refs, note)));
+                let patch = match note.side {
+                    ReviewNoteSide::Removed => before,
+                    ReviewNoteSide::Added => after,
+                };
+                prepared.push((note, position(patch, refs, note)));
             }
             Ok::<_, HostingError>(())
         }
@@ -119,13 +137,13 @@ impl Coordinates {
         };
         let (mut old, mut new) = (1, 1);
         for hunk in patch.hunks() {
-            let old_range = hunk.old_range();
-            let new_range = hunk.new_range();
-            if target < on_side(old_range.start(), new_range.start()) {
+            let old_range = diff::hunk_lines(hunk.old_range());
+            let new_range = diff::hunk_lines(hunk.new_range());
+            if target < on_side(old_range.start, new_range.start) {
                 break;
             }
-            old = old_range.start();
-            new = new_range.start();
+            old = old_range.start;
+            new = new_range.start;
             for row in hunk.lines() {
                 let change = match row {
                     Line::Context(_) => None,

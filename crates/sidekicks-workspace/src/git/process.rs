@@ -40,6 +40,7 @@ pub(crate) mod transport;
 pub(crate) mod version;
 
 pub(crate) use entries::GitRead;
+pub(in crate::git) use entries::{GitSpool, GitStorage};
 
 /// The most bytes buffered from a Git stream or one entry in a streamed listing.
 /// Passing the bound fails the call without cutting its output.

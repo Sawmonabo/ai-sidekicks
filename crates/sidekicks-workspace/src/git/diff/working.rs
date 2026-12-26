@@ -24,18 +24,17 @@ use sidekicks_platforms::{
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::random_hex::random_hex;
 use sidekicks_store::data_folder::session_storage_folder;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    DiffError, FilePatch, NAME_STATUS_OPTIONS, OPTIONS, SUMMARY_OPTIONS, Summary, files,
+    DiffError, FilePatch, NAME_STATUS_OPTIONS, OPTIONS, SUMMARY_OPTIONS, Summary, capture,
     pinned_read,
 };
 use crate::git::index_objects::{open_index_file, read_stage_entry};
 use crate::git::process::{
     GIT_COMMAND_TIMEOUT, GIT_OUTPUT_MAX_BYTES, GitCall, GitError, GitOutput, GitRead, GitRunner,
-    background_read, strip_line_end,
+    GitSpool, background_read, strip_line_end,
 };
 use crate::git::turn_snapshot::capture_folder::plain_capture_folder;
 use crate::git::turn_snapshot::refs::build_session_start_ref;
@@ -86,7 +85,6 @@ pub(crate) struct Query {
 struct Comparison<T> {
     head: Option<GitObjectId>,
     base_commit_id: GitObjectId,
-    output: Vec<u8>,
     state: T,
     unreadable: Vec<FilePatch>,
 }
@@ -99,7 +97,7 @@ pub async fn read_changes(
     root: &Path,
     plain: Option<(&Path, PlainCapture)>,
 ) -> Result<WorkingChanges, DiffError> {
-    if let Some(Place::Wsl(place)) = place {
+    let (base, comparison) = if let Some(Place::Wsl(place)) = place {
         let request = Request(Work::Changes(Query {
             root: root.to_owned(),
             plain: plain.map(|(_, capture)| capture),
@@ -109,51 +107,61 @@ pub async fn read_changes(
         // One deadline for the comparison and its entire transfer. Dropping this stream
         // cancels the guest operation, including a read stopped in the middle of a patch.
         let bound = GIT_COMMAND_TIMEOUT + wsl::CALL_DEADLINE;
-        return timeout(bound, receive_changes(stream))
+        timeout(bound, receive_changes(git, stream))
             .await
-            .map_err(|_elapsed| GitError::TimedOut { timeout: bound })?;
-    }
-    let capture = plain.map(|(data, capture)| capture.folder(data));
-    local_read_changes(git, place, root, capture.as_deref()).await
-}
-
-async fn receive_changes(mut stream: WslStream) -> Result<WorkingChanges, DiffError> {
-    // Names come from at most three bounded Git outputs: raw records, untracked
-    // paths and the name-status fallback. Even an unreadable path costs a name and NUL.
-    const NAME_BYTES: usize = 3 * GIT_OUTPUT_MAX_BYTES;
-    let (base, head, base_commit_id, count): (String, Option<GitObjectId>, GitObjectId, usize) =
-        stream.read_reply().await?;
-    if count > NAME_BYTES / 2 {
-        return Err(GitError::OutputTooLarge { bound: NAME_BYTES }.into());
-    }
-    let mut names = NAME_BYTES;
-    let mut remaining = GIT_OUTPUT_MAX_BYTES;
-    let mut files = Vec::new();
-    for _ in 0..count {
-        let (mut file, length): (FilePatch, usize) = stream.read_reply().await?;
-        for name in std::iter::once(&file.path).chain(file.old_path.iter()) {
-            if name.is_empty() {
-                return Err(DiffError::Incomplete);
-            }
-            names = names
-                .checked_sub(name.len() + 1)
-                .ok_or(GitError::OutputTooLarge { bound: NAME_BYTES })?;
-        }
-        remaining = remaining
-            .checked_sub(length)
-            .ok_or(GitError::OutputTooLarge {
-                bound: GIT_OUTPUT_MAX_BYTES,
-            })?;
-        file.patch.resize(length, 0);
-        stream.read_exact(&mut file.patch).await?;
-        files.push(file);
+            .map_err(|_elapsed| GitError::TimedOut { timeout: bound })??
+    } else {
+        let capture = plain.map(|(data, capture)| capture.folder(data));
+        local_read_changes(git, place, root, capture.as_deref()).await?
+    };
+    let mut files = capture::files(comparison.state).await?;
+    if !comparison.unreadable.is_empty() {
+        files.extend(comparison.unreadable);
+        files.sort_by(|left, right| left.path.cmp(&right.path));
     }
     Ok(WorkingChanges {
         base,
-        head,
-        base_commit_id,
+        head: comparison.head,
+        base_commit_id: comparison.base_commit_id,
         files,
     })
+}
+
+async fn receive_changes(
+    git: &GitRunner,
+    mut stream: WslStream,
+) -> Result<(String, Comparison<GitSpool>), DiffError> {
+    let (base, head, base_commit_id, count): (String, Option<GitObjectId>, GitObjectId, usize) =
+        stream.read_reply().await?;
+    // Only the untracked and name-status fallback lists contribute unreadable paths.
+    let mut names = 2 * GIT_OUTPUT_MAX_BYTES;
+    if count > names / size_of::<FilePatch>() {
+        return Err(GitError::OutputTooLarge { bound: names }.into());
+    }
+    let mut unreadable = Vec::new();
+    for _ in 0..count {
+        let (path, status, reason): (String, u8, DiffFileUnreadableReason) =
+            stream.read_reply().await?;
+        if path.is_empty() || path.contains('\0') || !matches!(status, b'A' | b'D' | b'M' | b'T') {
+            return Err(DiffError::Incomplete);
+        }
+        names = names
+            .checked_sub(path.len() + 1)
+            .ok_or(GitError::OutputTooLarge {
+                bound: 2 * GIT_OUTPUT_MAX_BYTES,
+            })?;
+        unreadable.push(unread_path(path, status, reason));
+    }
+    let state = GitSpool::receive(git, &mut stream).await?;
+    Ok((
+        base,
+        Comparison {
+            head,
+            base_commit_id,
+            state,
+            unreadable,
+        },
+    ))
 }
 
 /// Reads the working comparison's totals without generating or transferring patches.
@@ -177,8 +185,8 @@ pub async fn read_summary(
     local_summary(git, place, root, capture.as_deref(), include_paths).await
 }
 
-/// Answers with counts alone or streams each patch separately so the whole diff never
-/// has to fit in one JSON frame. Fails if the checkout or stream cannot be read.
+/// Answer with counts alone or the selected Git stream plus unreadable paths.
+/// Fail if the checkout, scratch file or distribution stream cannot be read.
 pub(crate) async fn serve(git: &GitRunner, query: Query, mut stream: WslStream) -> io::Result<()> {
     require_absolute(&query.root)?;
     let data = &wsl::guest_folders(git.spawner())?.mounted_data;
@@ -189,23 +197,23 @@ pub(crate) async fn serve(git: &GitRunner, query: Query, mut stream: WslStream) 
             .map_err(io::Error::other)?;
         return timeout(wsl::CALL_DEADLINE, stream.reply(&counts)).await?;
     }
-    let changes = local_read_changes(git, None, &query.root, folder.as_deref())
+    let (base, changes) = local_read_changes(git, None, &query.root, folder.as_deref())
         .await
         .map_err(io::Error::other)?;
     timeout(wsl::CALL_DEADLINE, async {
         stream
             .reply(&(
-                changes.base,
+                base,
                 changes.head,
                 changes.base_commit_id,
-                changes.files.len(),
+                changes.unreadable.len(),
             ))
             .await?;
-        for file in changes.files {
-            stream.reply(&(&file, file.patch.len())).await?;
-            stream.write_all(&file.patch).await?;
+        for file in changes.unreadable {
+            let reason = file.unreadable.ok_or(ErrorKind::InvalidData)?;
+            stream.reply(&(file.path, file.status, reason)).await?;
         }
-        Ok(())
+        changes.state.send(&mut stream).await
     })
     .await?
 }
@@ -226,7 +234,7 @@ async fn local_read_changes(
     place: Option<&Place>,
     root: &Path,
     plain: Option<&Path>,
-) -> Result<WorkingChanges, DiffError> {
+) -> Result<(String, Comparison<GitSpool>), DiffError> {
     let checkout = selected_checkout(root).await?;
     let base = if plain.is_some() {
         "Session start".to_owned()
@@ -236,20 +244,10 @@ async fn local_read_changes(
             .unwrap_or_else(|| "HEAD".to_owned())
     };
     let comparison = compare(git, place, root, checkout, plain, OPTIONS, || {
-        ((), GitRead::Buffered)
+        GitSpool::capture(git)
     })
     .await?;
-    let mut changes = files(&comparison.output)?;
-    if !comparison.unreadable.is_empty() {
-        changes.extend(comparison.unreadable);
-        changes.sort_by(|left, right| left.path.cmp(&right.path));
-    }
-    Ok(WorkingChanges {
-        base,
-        head: comparison.head,
-        base_commit_id: comparison.base_commit_id,
-        files: changes,
-    })
+    Ok((base, comparison))
 }
 
 async fn local_summary(
@@ -260,15 +258,23 @@ async fn local_summary(
     include_paths: bool,
 ) -> Result<GitDiffSummaryResponse, DiffError> {
     let checkout = selected_checkout(root).await?;
-    let comparison = compare(git, place, root, checkout, plain, SUMMARY_OPTIONS, || {
-        (
-            Ok(Summary::new(include_paths)),
-            GitRead::Records {
-                bound_total: include_paths,
-                consume: Summary::consume,
-            },
-        )
-    })
+    let comparison = compare(
+        git,
+        place,
+        root,
+        checkout,
+        plain,
+        SUMMARY_OPTIONS,
+        async || {
+            Ok((
+                Ok(Summary::new(include_paths)),
+                GitRead::Records {
+                    bound_total: include_paths,
+                    consume: Summary::consume,
+                },
+            ))
+        },
+    )
     .await?;
     comparison.state?.finish(comparison.unreadable)
 }
@@ -449,7 +455,7 @@ async fn compare<T: Send + 'static>(
     checkout: HeldFolder,
     plain: Option<&Path>,
     options: &[&str],
-    reader: impl Fn() -> (T, GitRead<T>),
+    reader: impl AsyncFn() -> Result<(T, GitRead<T>), GitError>,
 ) -> Result<Comparison<T>, DiffError> {
     // A tracked-only comparison never writes an index, so it needs no scratch copy.
     let mut excludes = Vec::new();
@@ -545,16 +551,17 @@ async fn compare<T: Send + 'static>(
         command(&arguments)
     };
     // A failed attempt may have already printed records. Retry with fresh state.
-    let attempt = |skip: &[String]| {
+    let attempt = async |skip: &[String]| {
         run_comparison(
             git,
             place,
             scratch.as_ref(),
             comparison(options, skip),
-            reader(),
+            reader().await?,
         )
+        .await
     };
-    let (output, state) = match attempt(&excludes).await {
+    let (_, state) = match attempt(&excludes).await {
         Ok(output) => output,
         Err(error) if error.exit_code().is_some() => {
             let names = run(comparison(NAME_STATUS_OPTIONS, &excludes)).await?;
@@ -580,7 +587,6 @@ async fn compare<T: Send + 'static>(
     Ok(Comparison {
         head,
         base_commit_id: GitObjectId::new(revision).ok_or(DiffError::Incomplete)?,
-        output: output.stdout,
         state,
         unreadable,
     })
@@ -749,7 +755,7 @@ fn unread_path(path: String, status: u8, reason: DiffFileUnreadableReason) -> Fi
         open_file: None,
         status,
         old_path: None,
-        patch: Vec::new(),
+        patch: super::Patch::default(),
         binary: false,
         old_blob_id: None,
         new_blob_id: None,

@@ -151,7 +151,12 @@ impl Model {
                     continue;
                 }
                 // Keep non-UTF-8 patch bytes as escapes. Git already encodes binary changes.
-                let patch = String::from_utf8(file.patch)
+                let bytes = cancel
+                    .run_until_cancelled(file.patch.bytes())
+                    .await
+                    .ok_or(HandlerError::Canceled)?
+                    .map_err(comparison_error)?;
+                let patch = String::from_utf8(bytes)
                     .unwrap_or_else(|error| error.as_bytes().escape_ascii().to_string());
                 let label = format!("\n{scope} file {:?}\n", file.path);
                 batch.append(&label, &patch).await?;

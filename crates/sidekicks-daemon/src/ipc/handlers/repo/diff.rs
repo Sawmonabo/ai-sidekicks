@@ -510,7 +510,7 @@ impl Review {
             post_image.as_ref(),
             request_url.as_ref(),
         )?;
-        let files = self
+        let attributed = self
             .reads
             .read(ReadLength::Long, move |reader| {
                 let mut newest = reader.prepare_cached(
@@ -536,19 +536,22 @@ impl Review {
                     } else {
                         None
                     };
-                    let side = file.gap_side(post_image.as_ref());
-                    files.push(file.into_file(
-                        turn.and_then(SafeInt::new),
-                        None,
-                        |path, blob| {
-                            side.map(|source| gaps.offer(path, blob, source))
-                                .transpose()
-                        },
-                    )?);
+                    files.push((file, turn.and_then(SafeInt::new)));
                 }
                 Ok::<_, ReviewError>(files)
             })
             .await?;
+        let mut files = Vec::with_capacity(attributed.len());
+        for (file, turn) in attributed {
+            let side = file.gap_side(post_image.as_ref());
+            files.push(
+                file.into_file(turn, None, |path, blob| {
+                    side.map(|source| gaps.offer(path, blob, source))
+                        .transpose()
+                })
+                .await?,
+            );
+        }
         self.require_checkout(session_id, &origin).await?;
         Ok(GitDiffReadResponse {
             checkout: Some(origin.checkout),
@@ -644,16 +647,15 @@ impl Review {
                     .map_err(ReviewError::from)
             })
             .await?;
-        let files = compared
-            .patches
-            .into_iter()
-            .map(|file| {
-                let path = sidekicks_workspace::trust_envelope::checkout_path(
-                    checkout.place.as_ref(),
-                    &checkout.source.checkout_root,
-                    Path::new(&file.path),
-                );
-                let step = path.and_then(|path| steps.remove(path.as_os_str()));
+        let mut files = Vec::with_capacity(compared.patches.len());
+        for file in compared.patches {
+            let path = sidekicks_workspace::trust_envelope::checkout_path(
+                checkout.place.as_ref(),
+                &checkout.source.checkout_root,
+                Path::new(&file.path),
+            );
+            let step = path.and_then(|path| steps.remove(path.as_os_str()));
+            files.push(
                 file.into_file(None, step, |path, blob| {
                     gaps.offer(
                         path,
@@ -666,8 +668,9 @@ impl Review {
                     )
                     .map(Some)
                 })
-            })
-            .collect::<Result<_, _>>()?;
+                .await?,
+            );
+        }
         if self.workflow_source(session_id, run).await? != (definition, checkout) {
             return Err(ReviewError::Unavailable);
         }
