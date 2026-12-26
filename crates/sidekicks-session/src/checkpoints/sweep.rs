@@ -38,10 +38,11 @@ use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, place_column, text_column,
 };
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
-use sidekicks_workspace::folder::canonical_path::folder_key;
+use sidekicks_workspace::folder::canonical_path::listed_folder_key;
 use sidekicks_workspace::git::turn_snapshot::capture_folder::plain_capture_folder;
+use sidekicks_workspace::git::turn_snapshot::folder_work::CaptureHold;
 use sidekicks_workspace::git::turn_snapshot::repack::{
-    CaptureFolderPass, CaptureFolderSweep, CapturePacking, SnapshotPoint,
+    CaptureFolderPass, CaptureFolderSweep, CapturePacking, PackingError, SnapshotPoint,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -51,6 +52,7 @@ use crate::checkpoints::store::shadows::{
 };
 use crate::checkpoints::sweep::orphans::OrphanWalks;
 use crate::checkpoints::volume_folders::{VolumeFolderRemoval, remove_volume_folder};
+use crate::run::checkout::read_workflow_run_session;
 use crate::run::turn_capture::TurnCapture;
 
 pub(super) mod orphans;
@@ -61,8 +63,8 @@ pub const CHECKPOINT_SWEEP_INTERVAL: Duration = Duration::from_hours(1);
 /// The statements the sweep prepares on a pooled connection: every owner's repositories, one
 /// session's window points, the owed folders, the sessions holding unused shadows, and the orphans
 /// walk's start, its sessions on a first walk, its active sessions, one marked session's check,
-/// and one session's copy hashes, cloned shadows and volume folders.
-pub const CHECKPOINT_SWEEP_STATEMENT_CAPACITY: usize = 11;
+/// one session's copy hashes, cloned shadows and volume folders, and the run owner check.
+pub const CHECKPOINT_SWEEP_STATEMENT_CAPACITY: usize = 12;
 
 /// A pair's row from a session run's context; the parts are read in this order, so a pair keeps
 /// its first part's spelling and place.
@@ -203,8 +205,9 @@ struct Pair {
     common_folder: PathBuf,
     /// Where git runs for the repository.
     place: Option<Place>,
-    /// The session whose windows' points the pair keeps; `None` for a workflow run.
-    session_id: Option<SessionId>,
+    /// The owner is checked again under admission after the listing.
+    session_id: SessionId,
+    workflow_run: Option<(WorkflowDefinitionId, WorkflowRunId)>,
     /// Every spelling of the common git folder the session's windows recorded.
     window_spellings: HashSet<String>,
     /// The spellings the session's windows recorded that no longer resolve, so their points may
@@ -390,9 +393,9 @@ impl CheckpointSweep {
     /// One pass: the owed folders, the unused shadows, every owner's capture folders, then the
     /// orphans walk, each part run whatever the one before it answered, its blocking work and
     /// reads charged to the meter of the metered run whose task calls, if any. A pass `stop` cuts
-    /// answers its counts so far; a pair under way when it fires is cut, and the next pass clears
-    /// what the cut left. Answers its counts beside the first part's read or write failure, once
-    /// every part ran; a pair whose pass failed is logged and the pass goes on.
+    /// answers its counts so far. The admitted worker keeps its owner until the pass finishes
+    /// or the daemon cuts folder work. Returns the first read or write failure with the counts
+    /// after all parts ran. A failed pair is logged and the pass goes on.
     pub async fn run_pass(
         &self,
         stop: &CancellationToken,
@@ -504,6 +507,52 @@ impl CheckpointSweep {
                 break;
             }
             counts.pairs_examined += 1;
+            let hold = match CaptureHold::session_if_present(
+                &self.deps.reads,
+                &self.deps.data_folder,
+                pair.session_id,
+            )
+            .await
+            {
+                Ok(Some(hold)) => hold,
+                result => {
+                    if let Err(error) = result {
+                        tracing::warn!(
+                            session_id = %pair.session_id,
+                            error = &error as &(dyn Error + 'static),
+                            "could not admit capture maintenance"
+                        );
+                    }
+                    lock(&self.passes).remove(&pair.key);
+                    continue;
+                }
+            };
+            let run_hold = if let Some((definition, run)) = pair.workflow_run {
+                let Ok(run_hold) =
+                    CaptureHold::owner(&self.deps.data_folder, &pair.key.owner_folder)
+                else {
+                    lock(&self.passes).remove(&pair.key);
+                    continue;
+                };
+                let owner = self
+                    .deps
+                    .reads
+                    .read(ReadLength::Short, move |reader| {
+                        read_workflow_run_session(reader, run, definition)
+                            .map_err(CheckpointSweepError::from)
+                    })
+                    .await;
+                if !matches!(owner, Ok(Some(id)) if id == pair.session_id) {
+                    if let Err(error) = owner {
+                        failure.get_or_insert(error);
+                    }
+                    lock(&self.passes).remove(&pair.key);
+                    continue;
+                }
+                Some(run_hold)
+            } else {
+                None
+            };
             let window_points = match self.read_window_points(&pair, &mut session_windows).await {
                 Ok(read) => read,
                 // Without its windows' points a pass could drop their captures, so none runs.
@@ -514,20 +563,34 @@ impl CheckpointSweep {
                 }
             };
             let last = lock(&self.passes).get(&pair.key).cloned();
+            let packing = Arc::clone(&self.deps.packing);
+            let owner = pair.key.owner_folder.clone();
+            let common = pair.common_folder.clone();
+            let now = self.deps.clock.now();
+            let pass = self
+                .deps
+                .packing
+                .folder_work()
+                .finish_capture(hold, async move {
+                    let _run = run_hold;
+                    packing
+                        .sweep_capture_folder(
+                            pair.place.as_ref(),
+                            &owner,
+                            &common,
+                            pair.key.lineage_id,
+                            last.as_ref(),
+                            &window_points.points,
+                            &window_points.kept_commits,
+                            &window_points.unplaced_points,
+                            now,
+                        )
+                        .await
+                });
             let swept = tokio::select! {
                 biased;
                 () = stop.cancelled() => break,
-                swept = self.deps.packing.sweep_capture_folder(
-                    pair.place.as_ref(),
-                    &pair.key.owner_folder,
-                    &pair.common_folder,
-                    pair.key.lineage_id,
-                    last.as_ref(),
-                    &window_points.points,
-                    &window_points.kept_commits,
-                    &window_points.unplaced_points,
-                    self.deps.clock.now(),
-                ) => swept,
+                result = pass => result.unwrap_or_else(|error|Err(PackingError::Folder(error))),
             };
             let mut passes = lock(&self.passes);
             match swept {
@@ -571,15 +634,11 @@ impl CheckpointSweep {
         let mut positions: HashMap<PairKey, usize> = HashMap::new();
         let mut unplaced: HashMap<SessionId, HashSet<String>> = HashMap::new();
         for row in rows {
-            let (owner_folder, session_id) = match &row.workflow_run {
-                Some((definition_id, workflow_run_id)) => (
-                    workflow_run_folder(&self.deps.data_folder, definition_id, workflow_run_id),
-                    None,
-                ),
-                None => (
-                    session_storage_folder(&self.deps.data_folder, &row.session_id),
-                    Some(row.session_id),
-                ),
+            let owner_folder = match &row.workflow_run {
+                Some((definition, run)) => {
+                    workflow_run_folder(&self.deps.data_folder, definition, run)
+                }
+                None => session_storage_folder(&self.deps.data_folder, &row.session_id),
             };
             let place = row.place.as_ref();
             if let Some(Place::Wsl(distribution)) = place
@@ -597,20 +656,23 @@ impl CheckpointSweep {
             let common_place = place.filter(|_| Path::new(&spelling) != plain);
             let lookup = (row.place.clone(), spelling.clone());
             if !canonical.contains_key(&lookup) {
-                let resolved =
-                    match folder_key(self.deps.packing.git(), common_place, Path::new(&spelling))
-                        .await
-                    {
-                        Ok(resolved) => Some(resolved),
-                        Err(error) => {
-                            tracing::warn!(
-                                common_folder = spelling.as_str(),
-                                error = &error as &(dyn Error + 'static),
-                                "a recorded repository's git folder does not resolve"
-                            );
-                            None
-                        }
-                    };
+                let resolved = match listed_folder_key(
+                    self.deps.packing.git(),
+                    common_place,
+                    Path::new(&spelling),
+                )
+                .await
+                {
+                    Ok(resolved) => Some(resolved),
+                    Err(error) => {
+                        tracing::warn!(
+                            common_folder = spelling.as_str(),
+                            error = &error as &(dyn Error + 'static),
+                            "a recorded repository's git folder does not resolve"
+                        );
+                        None
+                    }
+                };
                 canonical.insert(lookup.clone(), resolved);
             }
             let common_folder = canonical.get(&lookup).cloned().flatten();
@@ -630,7 +692,8 @@ impl CheckpointSweep {
                     key,
                     common_folder: PathBuf::from(&spelling),
                     place: row.place.clone(),
-                    session_id,
+                    session_id: row.session_id,
+                    workflow_run: row.workflow_run,
                     window_spellings: HashSet::new(),
                     unplaced_spellings: HashSet::new(),
                 });
@@ -642,7 +705,9 @@ impl CheckpointSweep {
             }
         }
         for pair in &mut pairs {
-            if let Some(spellings) = pair.session_id.and_then(|session| unplaced.get(&session)) {
+            if pair.workflow_run.is_none()
+                && let Some(spellings) = unplaced.get(&pair.session_id)
+            {
                 pair.unplaced_spellings.clone_from(spellings);
             }
         }
@@ -659,9 +724,10 @@ impl CheckpointSweep {
         pair: &Pair,
         session_windows: &mut HashMap<SessionId, Vec<WindowPointRow>>,
     ) -> Result<WindowPoints, CheckpointSweepError> {
-        let Some(session_id) = pair.session_id else {
+        let session_id = pair.session_id;
+        if pair.workflow_run.is_some() {
             return Ok(WindowPoints::default());
-        };
+        }
         let rows = match session_windows.entry(session_id) {
             Entry::Occupied(read) => read.into_mut(),
             Entry::Vacant(unread) => {

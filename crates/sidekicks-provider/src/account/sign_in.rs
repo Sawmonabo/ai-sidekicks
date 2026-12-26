@@ -388,15 +388,21 @@ impl ProviderSignInBroker {
         self.wait_for_accounts(bound).await
     }
 
-    /// Drain account activity before the erase takes its inventory. Only a timeout
-    /// before that inventory lets later starts through, unless the daemon has stopped.
-    pub async fn prepare_erase(&self, bound: Duration) -> bool {
+    /// Drain account activity before the erase takes its inventory. A timeout
+    /// resumes starts immediately. If a later check refuses the erase, the
+    /// caller resumes starts through the returned action, subject to shutdown.
+    pub async fn prepare_erase(
+        self: &Arc<Self>,
+        bound: Duration,
+    ) -> Option<Box<dyn FnOnce() + Send>> {
         lock(&self.starts).cancel();
+        let broker = Arc::clone(self);
+        let resume = move || *lock(&broker.starts) = broker.attempt.stopping.child_token();
         if self.wait_for_accounts(bound).await {
-            return true;
+            return Some(Box::new(resume));
         }
-        *lock(&self.starts) = self.attempt.stopping.child_token();
-        false
+        resume();
+        None
     }
 
     async fn wait_for_accounts(&self, bound: Duration) -> bool {

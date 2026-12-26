@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use rusqlite::{Connection, named_params};
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -21,10 +21,10 @@ use sidekicks_workspace::git::turn_snapshot::service::{
 use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 use sidekicks_workspace::working_folder::read_working_folder;
 
-use super::CommandWindows;
 use super::close::{ImageUse, kept_content};
 use super::inspection::Inspection;
 use super::versions::checkout_path;
+use super::{CaptureHold, CommandWindows};
 use crate::checkpoints::after_images::AfterImage;
 use crate::checkpoints::put_back::PutBackError;
 use crate::checkpoints::schema::{CheckpointVersionContent, CheckpointVersionLeg, NotKeptReason};
@@ -38,6 +38,30 @@ impl CommandWindows {
     /// Read a saved turn. Only an apply request holds the copies lock
     /// and keeps temporary images. A preview measures the same bytes.
     pub(in crate::checkpoints) async fn read_turn_plan(
+        self: &Arc<Self>,
+        point: &Checkpoint,
+        snapshots: &Arc<TurnSnapshotService>,
+        comparison: TurnComparison,
+        copies: Option<CopyHold>,
+    ) -> Result<FilePlan, PutBackError> {
+        let recorder = &self.recorder;
+        let hold =
+            CaptureHold::session(&recorder.pool, &recorder.data_folder, point.session_id).await?;
+        let windows = Arc::clone(self);
+        let snapshots = Arc::clone(snapshots);
+        let point = point.clone();
+        recorder
+            .packing
+            .folder_work()
+            .finish_capture(hold, async move {
+                windows
+                    .turn_plan(&point, &snapshots, comparison, copies)
+                    .await
+            })
+            .await?
+    }
+
+    async fn turn_plan(
         &self,
         point: &Checkpoint,
         snapshots: &TurnSnapshotService,

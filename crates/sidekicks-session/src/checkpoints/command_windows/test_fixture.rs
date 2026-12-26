@@ -18,6 +18,7 @@ use sidekicks_provider::port::command_capture::{
 };
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_store::events::log_service::test_fixture::{TestLog, open_log};
 use sidekicks_store::events::session::appender::SessionEventAppender;
@@ -136,7 +137,7 @@ impl Fixture {
         fixture
     }
 
-    /// The database, the log and the windows over `checkout`, with no row yet.
+    /// The database, the log and the windows over `checkout`, with no checkpoint yet.
     pub(crate) async fn open(root: TempDir, git: GitRunner, checkout: PathBuf) -> Self {
         let database = TestDatabase::new(
             schema_parts()
@@ -144,6 +145,8 @@ impl Fixture {
                 .with_part(sidekicks_provider::cloud::projection::schema_part()),
         );
         let log = open_log(&database, None).await;
+        let session_id = SessionId::try_from(mint_uuid_v7()).expect("a session id");
+        insert_session_row(&database.reader(), session_id.text().as_str(), None, None);
         let floor_reports = Arc::new(GitFloorReports::default());
         let data_folder = root.path().join("data");
         let packing = Arc::new(CapturePacking::new(git.clone(), Arc::clone(&floor_reports)));
@@ -161,7 +164,7 @@ impl Fixture {
             file_writes: sidekicks_workflow::engine::files::WorkflowFileWrites::default(),
             pool: Arc::new(DatabaseReadPool::new(
                 database.path(),
-                COMMAND_WINDOWS_STATEMENT_CAPACITY,
+                COMMAND_WINDOWS_STATEMENT_CAPACITY + 1, // The session state, shared in the daemon.
             )),
             writer: Arc::clone(&log.writer),
             captures: Arc::clone(&captures),
@@ -174,7 +177,7 @@ impl Fixture {
             windows,
             captures,
             packing,
-            session_id: SessionId::try_from(mint_uuid_v7()).expect("a session id"),
+            session_id,
             checkpoint_id: SnapshotId::new(mint_uuid_v7().to_string()).expect("a snapshot id"),
             checkout,
             data_folder,

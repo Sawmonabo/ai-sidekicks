@@ -43,6 +43,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::daemon::process::DAEMON_STOP_DRAIN_BOUND;
 use crate::plan_verdict::resolve::hand_off_unfinished;
 use futures::future::BoxFuture;
 use sidekicks_approval::rules::{ApprovalRuleError, ApprovalRules};
@@ -64,6 +65,7 @@ use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_mcp::client::McpClient;
+use sidekicks_platforms::wsl;
 use sidekicks_provider::run::posture::ExecutionPostureService;
 use sidekicks_recovery::damaged_history::{
     SessionDeletePurge, SessionDeletePurgeError, SessionDeletion,
@@ -71,6 +73,8 @@ use sidekicks_recovery::damaged_history::{
 use sidekicks_recovery::status::RecoveryStatusTracker;
 use sidekicks_recovery::stop_intent::StopIntentFile;
 use sidekicks_session::changes::{SessionChangeError, SessionChanges};
+use sidekicks_session::checkpoints::command_windows::CommandWindows;
+use sidekicks_session::checkpoints::copies::COPIES_LOCK;
 use sidekicks_session::checkpoints::distribution::remove_volume_folder_in;
 use sidekicks_session::checkpoints::store::shadows::VolumeFolder;
 use sidekicks_session::checkpoints::volume_folders::{VolumeFolderRemoval, restored_clones_folder};
@@ -173,8 +177,8 @@ pub(crate) enum SessionPurgeError {
     /// The session's own storage folder could not be removed.
     #[error("the session's storage folder could not be removed")]
     StorageFolder(#[source] io::Error),
-    /// The session's capture folders could not be listed to hold them.
-    #[error("the session's capture folders could not be listed to hold them")]
+    /// The session's capture folders could not be drained or listed to hold them.
+    #[error("the session's capture folders could not be secured for removal")]
     CaptureFolders(#[source] io::Error),
     /// A session's folder on another volume, or the restored copies of its clones, could not be
     /// removed, or its volume read.
@@ -240,6 +244,8 @@ pub(crate) struct SessionPurgeDeps {
     /// The capture folders' packing, which holds a purged session's capture folders while they go
     /// and then forgets what it kept of them.
     pub(crate) packing: Arc<CapturePacking>,
+    /// Drains capture writes and forgets the session's command windows and shadow places.
+    pub(crate) command_windows: Arc<CommandWindows>,
     /// Takes a session's project rules out of the providers' files and hands the rest out again.
     pub(crate) project_rules: Arc<ApprovalRules>,
     /// The live sessions list, told of each session marked and removed.
@@ -355,13 +361,6 @@ impl SessionPurge {
         let _transition = deps.transition_lock.acquire(session_id).await;
         deps.list_feed.refresh([session_id]);
         deps.project_list_feed.refresh_sessions(&[session_id]);
-        let targets = deps
-            .reads
-            .read(ReadLength::Long, move |connection| {
-                read_purge_targets(connection, session_id).map_err(SessionPurgeError::from)
-            })
-            .await?;
-
         // No shell opens in the session until its rows are gone or the purge stops.
         let _shells_closed = deps
             .shells
@@ -374,6 +373,52 @@ impl SessionPurge {
             .end_session_legs(session_id)
             .await
             .map_err(SessionPurgeError::Legs)?;
+        // A close can name a new volume after the command and its provider leg end.
+        // Captures take their owner hold before the copies lock. Use the same order
+        // here, retaining both through deletion and the transaction that forgets them.
+        let deadline = tokio::time::Instant::now() + DAEMON_STOP_DRAIN_BOUND;
+        let busy = |_| SessionPurgeError::CaptureFolders(io::ErrorKind::TimedOut.into());
+        let mut captures =
+            tokio::time::timeout_at(deadline, deps.command_windows.drain_for_purge(session_id))
+                .await
+                .map_err(busy)?
+                .map_err(SessionPurgeError::CaptureFolders)?;
+        let _copies = tokio::time::timeout_at(deadline, COPIES_LOCK.write(session_id))
+            .await
+            .map_err(busy)?;
+        let relative = std::path::Path::new("");
+        tokio::time::timeout_at(
+            deadline,
+            wsl::confirm_writes(
+                deps.packing.spawner(),
+                Some(&session_storage_folder(relative, &session_id)),
+            ),
+        )
+        .await
+        .map_err(busy)?
+        .map_err(SessionPurgeError::CaptureFolders)?;
+        let targets = deps
+            .reads
+            .read(ReadLength::Long, move |connection| {
+                read_purge_targets(connection, session_id).map_err(SessionPurgeError::from)
+            })
+            .await?;
+        for (run_id, definition_id, _) in &targets.workflow_runs {
+            let folder = workflow_run_folder(&deps.data_folder, definition_id, run_id);
+            tokio::time::timeout_at(deadline, captures.drain_run(folder))
+                .await
+                .map_err(busy)?;
+            tokio::time::timeout_at(
+                deadline,
+                wsl::confirm_writes(
+                    deps.packing.spawner(),
+                    Some(&workflow_run_folder(relative, definition_id, run_id)),
+                ),
+            )
+            .await
+            .map_err(busy)?
+            .map_err(SessionPurgeError::CaptureFolders)?;
+        }
         deps.conversations.delete_conversations(session_id).await?;
         for folder in &targets.held_folders {
             if !folder.is_held_by_another {

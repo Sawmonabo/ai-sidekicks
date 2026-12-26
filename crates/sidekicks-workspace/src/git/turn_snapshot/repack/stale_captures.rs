@@ -25,7 +25,7 @@ use crate::git::turn_snapshot::diagnostics::CaptureDiagnostic;
 /// The captures of one capture folder whose own pack failed, with the folder they go into.
 #[derive(Clone)]
 pub(super) struct FailedPacks {
-    capture_folder: CaptureFolder,
+    pub(super) capture_folder: CaptureFolder,
     points: Vec<SnapshotPoint>,
 }
 

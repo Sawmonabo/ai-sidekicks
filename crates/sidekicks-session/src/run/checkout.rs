@@ -11,6 +11,8 @@ use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
+use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
+use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_store::database::stored_column::{place_column, text_column};
 use sidekicks_workspace::git::turn_snapshot::capture::CheckoutCaptureInput;
 use sidekicks_workspace::git::turn_snapshot::retention::RunContextKey;
@@ -60,6 +62,25 @@ impl RunCheckout {
             captured_at,
         }
     }
+}
+
+/// Looks up the session that still owns this workflow run under its folder hold.
+/// A deleted run has no owner. Fails on a database or session ID error.
+pub fn read_workflow_run_session(
+    reader: &Connection,
+    run: WorkflowRunId,
+    definition: WorkflowDefinitionId,
+) -> rusqlite::Result<Option<SessionId>> {
+    reader
+        .prepare_cached(
+            "SELECT run.session_id FROM workflow_runs AS run
+             JOIN workflow_versions AS version ON version.id = run.workflow_version_id
+             WHERE run.id = ?1 AND version.definition_id = ?2",
+        )?
+        .query_row([run.text().as_str(), definition.text().as_str()], |row| {
+            text_column(row, 0, |text| SessionId::new(&text))
+        })
+        .optional()
 }
 
 /// The checkout the run `run_key` names works in, an agent run's or a workflow run's, `None` for a

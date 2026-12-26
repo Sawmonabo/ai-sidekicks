@@ -185,6 +185,8 @@ CREATE TABLE checkpoint_versions (
   checkpoint_id     TEXT NOT NULL REFERENCES session_checkpoints(checkpoint_id),
   sequence          INTEGER NOT NULL CHECK(sequence >= 0), -- its order in the checkpoint
   path              TEXT NOT NULL,
+  -- Original lineage, path and parent until the project's capture move settles.
+  move_origin       TEXT CHECK(move_origin IS NULL OR json_valid(move_origin)),
   leg               TEXT NOT NULL CHECK(leg IN ('edit', 'command', 'bringBack')),
   kind              TEXT NOT NULL CHECK(kind IN ('copy', 'created', 'notKept', 'shadow')),
   recorded_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
@@ -210,6 +212,8 @@ CREATE TABLE checkpoint_versions (
 CREATE INDEX idx_checkpoint_versions_path ON checkpoint_versions(checkpoint_id, path, sequence);
 CREATE INDEX idx_checkpoint_versions_changed ON checkpoint_versions(path, recorded_at);
 CREATE INDEX idx_checkpoint_versions_shadow ON checkpoint_versions(shadow_id);
+CREATE INDEX idx_checkpoint_versions_moving ON checkpoint_versions(checkpoint_id)
+  WHERE move_origin IS NOT NULL;
 
 -- One row per undo request: a second request in the session with the same key reads the first's
 -- outcome, and another session's key never collides with it.

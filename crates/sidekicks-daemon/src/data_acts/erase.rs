@@ -17,8 +17,8 @@
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::daemon::data::{
@@ -37,11 +37,13 @@ use sidekicks_session::checkpoints::store::shadows::{
     VolumeFolder, every_volume_folder, owed_folders,
 };
 use sidekicks_session::checkpoints::volume_folders::VolumeFolderRemoval;
+use sidekicks_std::keyed_lock::read_write::KeyWriteHold;
 use sidekicks_store::credential_store::KeychainRefusal;
 use sidekicks_store::credential_store::items::SecretItems;
 use sidekicks_store::data_folder::lock::DataFolderLock;
 use sidekicks_store::database::connection::setup::open_database_reader;
 use sidekicks_store::database::connection::writer_open::DAEMON_DATABASE_FILE_NAME;
+use sidekicks_workspace::git::turn_snapshot::folder_work::CaptureHold;
 use tokio::sync::oneshot;
 use tokio::task::JoinError;
 
@@ -63,6 +65,8 @@ pub(crate) type EraseStep<T = ()> =
 pub(crate) type AccountsSignOut =
     Arc<dyn Fn() -> BoxFuture<'static, Result<HomesSignOut, AccountHomesReadError>> + Send + Sync>;
 
+type ResumeSignIns = Box<dyn FnOnce() + Send>;
+
 /// What the erase acts on.
 pub(crate) struct DataEraseDeps {
     /// The running daemon's distribution channels.
@@ -80,7 +84,8 @@ pub(crate) struct DataEraseDeps {
     pub(crate) revoke_hosted_account: Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>,
     /// Ends sign-ins and drains account changes, including the startup sweep, before
     /// reading the homes. A timeout refuses this erase and lets accounts resume.
-    pub(crate) end_sign_ins: Arc<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>,
+    pub(crate) end_sign_ins:
+        Arc<dyn Fn() -> BoxFuture<'static, Option<ResumeSignIns>> + Send + Sync>,
     /// Stops every run and shell and transfers the daemon's exclusive hold to the erase.
     pub(crate) stop_work: EraseStep<DataFolderLock>,
     /// Closes the service's files, leaving the erase in sole possession of the lock.
@@ -113,6 +118,9 @@ pub(crate) enum DataEraseFailure {
     /// The account inventory was unsafe to take. A later erase may retry.
     #[error("Account changes are still in progress. Try again shortly.")]
     AccountsBusy,
+    /// A capture could still publish files. Nothing was removed.
+    #[error("File captures are still in progress. Try again shortly.")]
+    CapturesBusy(#[source] io::Error),
     /// The erase ended before it answered, as when a provider's sign-out panicked: a failure
     /// inside the service. Sign-ins stay ended until the service restarts, and another erase
     /// start finishes the job.
@@ -177,6 +185,8 @@ pub(crate) struct VolumeFolderLeft {
 pub(crate) struct DataErase {
     deps: DataEraseDeps,
     is_running: AtomicBool,
+    // Keep admission closed even if stopping fails after the caller has its answer.
+    captures: OnceLock<KeyWriteHold<'static, PathBuf>>,
 }
 
 impl DataErase {
@@ -185,6 +195,7 @@ impl DataErase {
         Self {
             deps,
             is_running: AtomicBool::new(false),
+            captures: OnceLock::new(),
         }
     }
 
@@ -195,7 +206,8 @@ impl DataErase {
     /// screen. Fails with [`DataEraseRefusal::Running`] while an erase runs, and with
     /// [`DataEraseRefusal::Keychain`] when the store is locked or cannot be used; this call then
     /// starts nothing. [`DataEraseFailure::AccountsBusy`] leaves the inventory untouched
-    /// when account changes outlast their deadline. [`DataEraseFailure::Ended`] means
+    /// when account changes outlast their deadline. [`DataEraseFailure::CapturesBusy`]
+    /// leaves captures and sign-ins open for a retry. [`DataEraseFailure::Ended`] means
     /// the erase ended before it answered. A later erase may finish it. Sign-ins
     /// then stay ended until the service restarts. Once started, the erase runs
     /// to its end even if its caller stops waiting for the answer.
@@ -225,6 +237,27 @@ impl DataErase {
         })?
     }
 
+    // No capture is refused while account changes settle. A capture may start
+    // during that wait, so take the definitive hold only after the final check.
+    async fn close_admission(&self) -> Result<KeyWriteHold<'static, PathBuf>, DataEraseFailure> {
+        let data = &self.deps.data_folder;
+        let spawner = &self.deps.spawner;
+        tokio::time::timeout(DAEMON_STOP_DRAIN_BOUND, wsl::confirm_writes(spawner, None))
+            .await
+            .map_err(|elapsed| {
+                DataEraseFailure::CapturesBusy(io::Error::new(io::ErrorKind::TimedOut, elapsed))
+            })?
+            .map_err(DataEraseFailure::CapturesBusy)?;
+        CaptureHold::if_idle(data, spawner, drop).map_err(DataEraseFailure::CapturesBusy)?;
+        let resume = (self.deps.end_sign_ins)()
+            .await
+            .ok_or(DataEraseFailure::AccountsBusy)?;
+        CaptureHold::if_idle(data, spawner, std::convert::identity).map_err(|error| {
+            resume();
+            DataEraseFailure::CapturesBusy(error)
+        })
+    }
+
     // Check ownership before sign-out. Once the reply names the accounts and folders left,
     // the service log is the only place to report a failure.
     async fn erase(
@@ -241,16 +274,19 @@ impl DataErase {
             }
             return;
         }
-        if !(self.deps.end_sign_ins)().await {
-            self.is_running.store(false, Ordering::Release);
-            if let Err(Err(failure)) = answer.send(Err(DataEraseFailure::AccountsBusy)) {
-                tracing::warn!(
-                    error = &failure as &dyn Error,
-                    "the caller left before the erase could report outstanding account changes"
-                );
+        let captures = match self.close_admission().await {
+            Ok(captures) => captures,
+            Err(error) => {
+                self.is_running.store(false, Ordering::Release);
+                if let Err(Err(failure)) = answer.send(Err(error)) {
+                    tracing::warn!(
+                        error = &failure as &dyn Error,
+                        "the caller left before the erase could report outstanding work"
+                    );
+                }
+                return;
             }
-            return;
-        }
+        };
         let mut response = self.sign_out_accounts().await;
         (self.deps.revoke_hosted_account)().await;
         match remove_every_volume_folder(&self.deps.spawner, &self.deps.data_folder).await {
@@ -279,6 +315,7 @@ impl DataErase {
                 response.is_volume_folder_list_unread = true;
             }
         }
+        self.captures.get_or_init(|| captures);
         if answer.send(Ok(response)).is_err() {
             tracing::info!("the erase's caller left before its answer; the erase goes on");
         }

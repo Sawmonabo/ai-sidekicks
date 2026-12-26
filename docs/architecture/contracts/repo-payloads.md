@@ -126,8 +126,8 @@ interface RepoMountReattachResponse {
 // hold it. Otherwise the project follows the pick, even into another repository or a plain folder.
 // The move answers a RepoMountReattachResponse. Git repairs the links to its own worktrees,
 // and the project's folder and its workspaces under the old root follow the new one. If the old
-// captures cannot follow, each session gets a capturesLeftBehind notice in the same transaction
-// and new captures start immediately.
+// captures cannot follow, each affected session gets one capturesLeftBehind notice committed
+// with its undo exclusion. New captures start immediately after a confirmed refusal.
 // repoMount.repositoryDiffers means the recorded commit is missing. The screen opens that folder
 // as its own project. On repoMount.alreadyAttached it opens the existing project. Neither adds a
 // line or moves the lost project. Other refusals include repoMount.reattachRefused on a healthy

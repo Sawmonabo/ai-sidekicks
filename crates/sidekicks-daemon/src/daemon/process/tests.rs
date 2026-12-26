@@ -331,7 +331,9 @@ async fn an_erase_over_a_started_daemon_closes_it_and_the_stop_after_fails_nothi
             }
             .boxed()
         }),
-        end_sign_ins: Arc::new(|| async { true }.boxed()),
+        end_sign_ins: Arc::new(|| {
+            async { Some(Box::new(|| {}) as Box<dyn FnOnce() + Send>) }.boxed()
+        }),
         close_data_folder: process.close_data_folder_step(),
         end_process: Arc::new(move || end_process(DaemonStopReason::Erase)),
     }));

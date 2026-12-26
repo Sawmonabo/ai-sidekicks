@@ -44,6 +44,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::worktree::lifecycle::{RunningHolder, WorktreeId};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_std::keyed_lock::KeyedLock;
 #[cfg(test)]
 use sidekicks_std::pause_point::PausePoint;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
@@ -53,6 +54,7 @@ use sidekicks_store::database::connection::read_pool::{
 use sidekicks_store::database::stored_column::{optional_text_column, text_column};
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_store::events::session::appender::{SessionEventEmitError, SessionEventLinkage};
+use tokio_util::sync::CancellationToken;
 
 use self::moved_captures::{CaptureCarryError, CheckpointRelocation};
 use self::write::{
@@ -62,7 +64,7 @@ use self::write::{
 use crate::event_emitter::WorkspaceEventEmitter;
 use crate::execution_root::{ExecutionRootError, ExecutionRootService};
 use crate::folder::moved_path::RebasedWorkspace;
-use crate::git::turn_snapshot::capture_folder::carry::{CaptureCarry, CaptureMove};
+use crate::git::turn_snapshot::capture_folder::carry::CaptureMove;
 use crate::git::turn_snapshot::repack::CapturePacking;
 use crate::git::worktree::event_emitter::{EmitWorktreeEventInput, WorktreeEventEmitter};
 use crate::git::worktree::tree_records::hold_records_in;
@@ -92,8 +94,8 @@ pub(crate) const RESTORE_LINK_ENDPOINTS: &str =
 /// The statements the re-attach's reads keep prepared on each read connection: the running run,
 /// the holder of the repository, the mount's live trees, a move's recorded first commit and
 /// workspace paths, the pending capture moves, a move's record and the common folders of run
-/// contexts and command windows.
-pub const REPO_MOUNT_REATTACH_SERVICE_STATEMENT_CAPACITY: usize = 9;
+/// contexts and command windows and the sessions the capture move affects.
+pub const REPO_MOUNT_REATTACH_SERVICE_STATEMENT_CAPACITY: usize = 10;
 
 // What a log line names a failed follow-up's group as.
 const FOLLOW_UP_OPERATION: &str = "a re-attach's follow-ups";
@@ -147,6 +149,12 @@ pub enum RepoMountReattachFollowUpFailure {
 /// write committed, or follow-ups a committed re-attach did not finish.
 #[derive(Debug, thiserror::Error)]
 pub enum RepoMountReattachError {
+    /// The caller canceled before the mount write.
+    #[error("the move was canceled")]
+    Canceled,
+    /// An outstanding move could not settle before leaving the project behind.
+    #[error(transparent)]
+    Captures(#[from] CaptureCarryError),
     /// The mount change was refused. Independently recorded link repairs can remain.
     #[error(transparent)]
     Refused(#[from] DomainError),
@@ -244,6 +252,7 @@ pub struct RepoMountReattachService<W = RecommendedWatcher> {
     resolver: RepoRootResolver,
     holders: Arc<dyn RunningHolderLookup>,
     packing: Arc<CapturePacking>,
+    capture_moves: KeyedLock<RepoMountId>,
     data_folder: PathBuf,
     checkpoints: Option<CheckpointRelocation>,
     attach_notice: Arc<ProjectAttachNotice>,
@@ -251,7 +260,7 @@ pub struct RepoMountReattachService<W = RecommendedWatcher> {
     /// Where a test holds a re-attach between its checks and its write.
     #[cfg(test)]
     pub(crate) write_pause: PausePoint,
-    /// Where a test holds a carry between its read and its write.
+    /// Where a test holds a carry before it takes the lineage lock.
     #[cfg(test)]
     pub(crate) carry_write_pause: PausePoint,
 }
@@ -269,6 +278,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
             resolver: deps.resolver,
             holders: deps.holders,
             packing: deps.packing,
+            capture_moves: KeyedLock::new(),
             data_folder: deps.data_folder,
             checkpoints: deps.checkpoints,
             attach_notice: deps.attach_notice,
@@ -294,7 +304,9 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
     pub async fn reattach(
         &self,
         request: &RepoMountRequest,
+        cancellation: &CancellationToken,
     ) -> Result<RepoMountReattachResponse, RepoMountReattachError> {
+        ensure_requested(cancellation)?;
         let repo_mount_id = request.repo_mount_id;
         let mount = self.require_project_mount(repo_mount_id).await?;
         match self.probe_health(&mount).await? {
@@ -339,7 +351,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
             root_commit,
             rebased_workspaces: None,
         };
-        self.commit(&mount, target).await
+        self.commit(&mount, target, cancellation).await
     }
 
     async fn require_project_mount(
@@ -362,7 +374,9 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
         &self,
         mount: &AttachedMount,
         target: ReattachTarget,
+        cancellation: &CancellationToken,
     ) -> Result<RepoMountReattachResponse, RepoMountReattachError> {
+        ensure_requested(cancellation)?;
         let repo_mount_id = mount.id;
         // The new root stands for the mount the write attaches there and for every folder inside
         // it the write moves a workspace into, so its one hold, kept until the write commits,
@@ -407,6 +421,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
                 trees::read_live_worktrees(connection, repo_mount_id, trees::TreeSet::All)
             })
             .await?;
+        ensure_requested(cancellation)?;
         let listed_worktrees = self
             .reconnect(
                 mount,
@@ -426,7 +441,15 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
             .map(|folder| folder.to_string_lossy().into_owned());
         let capture_move = match (&mount.common_folder_anchor, &target.common_folder) {
             (Some(from), Some(to)) => {
-                match CaptureMove::resolve(mount.lineage_id, from, to).await {
+                match CaptureMove::resolve(
+                    &self.resolver.git,
+                    mount.place.as_ref(),
+                    mount.lineage_id,
+                    from,
+                    to,
+                )
+                .await
+                {
                     Ok(step) => Some(step),
                     Err(error) => {
                         tracing::warn!(
@@ -457,38 +480,32 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
             rebased_workspaces: target.rebased_workspaces,
             now: WireInstant::now(),
         };
-        // Pending from before the write, so a capture folder of any name the move carries waits
-        // for the write and opens only once it is carried, whatever runs between the write and
-        // the carry. Nothing between here and the write's end takes a checkout lock or opens a
-        // capture folder, so an opener waiting on it holds up nothing the write needs. It is of the
-        // mount's lineage, which the mount the write makes keeps.
-        let carry_write = bindings.capture_move.as_ref().map(|step| {
-            let carry = CaptureCarry::from_moves(
-                mount.lineage_id,
-                std::slice::from_ref(step),
-                target
-                    .common_folder
-                    .expect("a capture move names its target"),
-            )
-            .expect("one recorded move has a destination");
-            self.packing
-                .carries()
-                .expect_write(repo_mount_id, bindings.new_repo_mount_id, carry)
-        });
+        // Settle an interrupted move before starting another. If A reached B
+        // before a stop, a refusal at C must keep the earlier points at B.
+        let reservation = self.packing.carries().reserve(mount.lineage_id);
+        self.carry_captures(repo_mount_id, mount.lineage_id).await?;
         #[cfg(test)]
         self.write_pause.pass().await;
 
-        let results = match self.write_move(mount, &bindings).await {
+        // Publish the reservation state before a newer move can settle this record.
+        let publication = self.capture_moves.acquire(mount.lineage_id).await;
+        let results = match self.write_move(mount, &bindings, cancellation).await {
             Ok(results) => results,
             Err(RepoMountReattachError::Write(error)) => {
-                drop(carry_write);
+                drop(reservation);
                 return Err(self.refusal_of_write(error, &bindings).await);
             }
             Err(error) => return Err(error),
         };
+        // Every Git destination needs a decision, including a return to
+        // a repository whose earlier captures could not follow the project.
+        if bindings.common_dir.is_some() {
+            self.packing.carries().pending(mount.lineage_id);
+        } else {
+            self.packing.carries().record(mount.lineage_id, None);
+        }
+        drop(publication);
         drop(records);
-        let carry = carry_write
-            .map(crate::git::turn_snapshot::capture_folder::carry::CaptureCarryWrite::written);
         self.attach_notice.raise();
         let new_repo_mount_id = bindings.new_repo_mount_id;
         let mut failures = Vec::new();
@@ -512,11 +529,14 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
 
         // The re-attach is committed: every follow-up is tried, and the failures answered together.
         // A run admitted on the new mount must find the captures at the new name.
-        if let Some(carry) = &carry
-            && let Err(failure) = self.carry_captures(new_repo_mount_id, carry).await
+        if bindings.common_dir.is_some()
+            && let Err(failure) = self
+                .carry_captures(new_repo_mount_id, mount.lineage_id)
+                .await
         {
             failures.push(RepoMountReattachFollowUpFailure::Captures(failure));
         }
+        drop(reservation);
         for (worktree_id, session_id) in written.retired_worktrees {
             let retired = self
                 .worktree_events
@@ -720,8 +740,10 @@ impl From<RepoMountReattachError> for HandlerError {
     /// did not finish among them, is a fault, since no wire code names those.
     fn from(error: RepoMountReattachError) -> Self {
         match error {
+            RepoMountReattachError::Canceled => Self::Canceled,
             RepoMountReattachError::Refused(refusal) => Self::Refused(refusal),
             fault @ (RepoMountReattachError::Workspace(_)
+            | RepoMountReattachError::Captures(_)
             | RepoMountReattachError::Read(_)
             | RepoMountReattachError::Row(_)
             | RepoMountReattachError::Write(_)
@@ -730,6 +752,14 @@ impl From<RepoMountReattachError> for HandlerError {
             | RepoMountReattachError::Holder(_)
             | RepoMountReattachError::FollowUpIncomplete { .. }) => Self::Internal(Box::new(fault)),
         }
+    }
+}
+
+fn ensure_requested(cancellation: &CancellationToken) -> Result<(), RepoMountReattachError> {
+    if cancellation.is_cancelled() {
+        Err(RepoMountReattachError::Canceled)
+    } else {
+        Ok(())
     }
 }
 

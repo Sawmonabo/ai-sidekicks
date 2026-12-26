@@ -119,11 +119,20 @@ impl WslStream {
 impl WslReceiver {
     /// Reads one JSON frame. Retry after cancellation resumes at the same byte.
     pub async fn read_reply<T: DeserializeOwned>(&mut self) -> io::Result<T> {
+        self.read_completed_reply(&mut false).await
+    }
+
+    // The guest finished even if it returned a failure frame or decoding fails.
+    pub(super) async fn read_completed_reply<T: DeserializeOwned>(
+        &mut self,
+        received: &mut bool,
+    ) -> io::Result<T> {
         self.fill(size_of::<u32>()).await?;
         let length = self.frame.as_ref().get_u32();
         let size = frame_size(length)?;
         self.fill(size + size_of::<u32>()).await?;
         let mut frame = self.frame.split();
+        *received = true;
         frame.advance(size_of::<u32>());
         decode(length, &frame)
     }

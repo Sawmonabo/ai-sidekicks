@@ -15,7 +15,6 @@
 
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
-use std::error::Error;
 use std::ffi::OsString;
 use std::io;
 use std::ops::Bound;
@@ -25,24 +24,20 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_platforms::{
-    NULL_DEVICE_PATH, create_private_folder, os_text_bytes, remove_regular_file,
+    NULL_DEVICE_PATH, check_private_run_folder, create_private_folder, os_text_bytes,
+    remove_regular_file,
 };
-use sidekicks_std::file::remove_tree_awaited;
-use sidekicks_std::random_hex::random_hex;
 
 use crate::git::process::{GitCall, GitError, GitRunner, in_folder};
 use crate::git::turn_snapshot::capture::INDEX_COPY_GUARDS;
 use crate::git::turn_snapshot::capture_folder::{CaptureFolder, in_git_folder};
-use crate::git::turn_snapshot::capture_steps::{
-    CaptureStepError, index_lock_path, joined, require_object_id,
-};
+use crate::git::turn_snapshot::capture_steps::{CaptureStepError, joined, require_object_id};
 use crate::git::turn_snapshot::command_capture::{TreeChange, read_tree_changes};
 use crate::git::turn_snapshot::refs::{
     SnapshotPosition, USE_REPLACE_REFS_PIN, build_run_snapshot_ref_prefix, parse_snapshot_ref,
 };
 use crate::git::turn_snapshot::repack::CapturePacking;
 use crate::git::turn_snapshot::retention::RunContextKey;
-use crate::git::turn_snapshot::service::SCRATCH_INDEX_NAME_BYTES;
 use crate::git::worktree::kept_copy::saved_state::read_head_refs;
 use crate::git::worktree::tree_records::ownership::{
     RegistrationRead, TreeRegistration, read_registration,
@@ -165,6 +160,15 @@ pub(crate) async fn put_back_uncommitted_work(
     if let Some(distribution) = crate::wsl::distribution_place(place) {
         let mut captures = captures.to_vec();
         for capture in &mut captures {
+            capture.common_folder = packing
+                .carries()
+                .settled(
+                    capture.lineage_id,
+                    &capture.owner_folder,
+                    &capture.common_folder,
+                )
+                .await
+                .map_err(UncommittedWorkError::CaptureFolder)?;
             capture.owner_folder =
                 sidekicks_platforms::wsl::data_relative(git.spawner(), &capture.owner_folder)
                     .map_err(UncommittedWorkError::CaptureFolder)?;
@@ -271,9 +275,9 @@ struct CaptureAge {
     position: SnapshotPosition,
 }
 
-// Applies the changes in `capture` to the verified checkout through a scratch index in the
-// capture folder, which is removed after, so the tree's own index is never touched. Conversion is
-// pinned as the capture staged the files, so the bytes come back as they were.
+// Applies the changes in `capture` to the verified checkout through a private temporary
+// index outside the owner, so a rebuild racing a purge never recreates owner folders.
+// Conversion is pinned as the capture staged the files, so the bytes come back as they were.
 async fn write_capture_files(
     git: &GitRunner,
     target: &RestoreTarget,
@@ -281,33 +285,25 @@ async fn write_capture_files(
     capture: &GitObjectId,
     changes: &[TreeChange],
 ) -> Result<(), UncommittedWorkError> {
-    let indexes = capture_folder.indexes_folder();
-    joined(tokio::task::spawn_blocking(move || create_private_folder(&indexes)).await)
-        .map_err(UncommittedWorkError::CaptureFolder)?;
-    let name = random_hex(SCRATCH_INDEX_NAME_BYTES)
-        .map_err(|failure| UncommittedWorkError::CaptureFolder(io::Error::other(failure)))?;
-    let scratch_index = capture_folder.scratch_index(&name);
-    let written = stage_and_check_out(
+    let scratch = joined(
+        tokio::task::spawn_blocking(|| {
+            let folder = tempfile::tempdir()?;
+            create_private_folder(folder.path())?;
+            check_private_run_folder(folder.path()).map_err(io::Error::other)?;
+            Ok(folder)
+        })
+        .await,
+    )
+    .map_err(UncommittedWorkError::CaptureFolder)?;
+    stage_and_check_out(
         git,
         target,
         capture_folder,
         capture,
-        &scratch_index,
+        &scratch.path().join("index"),
         changes,
     )
-    .await;
-    // Never outlives the put-back, nor does the lock a git ended mid-write leaves beside it; a
-    // failed removal is logged, and the sweep of scratch indexes takes it later.
-    for removal_path in [index_lock_path(&scratch_index), scratch_index] {
-        if let Err(failure) = remove_tree_awaited(&removal_path).await {
-            tracing::warn!(
-                error = &failure as &(dyn Error + 'static),
-                path = %removal_path.display(),
-                "a put-back's scratch index could not be removed"
-            );
-        }
-    }
-    written
+    .await
 }
 
 // `read-tree` of the capture into the scratch index, then `checkout-index` of the listed paths from

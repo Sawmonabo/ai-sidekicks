@@ -14,10 +14,8 @@
 //!   so a moved state refuses the write and consumes no sequence.
 //! - Refusal: a session that takes no writes, an event that would not store faithfully, and one
 //!   whose projection cannot compose its change are refused before anything is queued.
-//! - One copy: each event is held once, shared by the row the writer binds and the commit hook,
-//!   beside its payload text, serialized on the appending task.
-//! - Publication: each committed write's events go to the followers from the writer's commit hook,
-//!   on the writer's queue task, in commit order, whether or not the append's caller still waits.
+//! - Publication shares each event between its row and the writer's commit hook. Followers
+//!   receive committed events in order even after the caller stops waiting.
 //! - Reads: each borrows a connection from the daemon's read pool on a blocking thread.
 
 use std::error::Error;
@@ -40,6 +38,7 @@ use sidekicks_contracts::session::recovery::{
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 use crate::database::connection::read_pool::{DatabaseReadError, DatabaseReadPool, ReadLength};
 use crate::database::statement::{StatementResult, WriteStatement};
@@ -115,6 +114,8 @@ type LogReads<'reader> = SessionEventReads<'reader, &'reader DamagedFromSequence
 /// How one [`EventLogService::append`] is written.
 #[derive(Debug, Default)]
 pub struct EventLogAppendOptions {
+    /// A cancellation before enqueue withdraws the entire write, including a batch.
+    pub cancel_before_queue: Option<CancellationToken>,
     /// The event's machine-authored prose, kept in `content_payload`; only a body-bearing type
     /// takes one, and a body over the bound is cut at a character boundary.
     pub content_body: Option<String>,
@@ -144,6 +145,9 @@ pub struct EventLogAppendReceipt {
 /// Why an append was not kept; none of its events is stored.
 #[derive(Debug, thiserror::Error)]
 pub enum EventAppendError {
+    /// The caller canceled before the write joined the queue.
+    #[error("the append was canceled")]
+    Canceled,
     /// The session takes no event of this type; the refusal is the one its check built.
     #[error(transparent)]
     SessionWriteRefused(SessionAppendRefusal),
@@ -335,6 +339,7 @@ pub struct EventLogService {
 
 /// A write of one or more appends, composed and checked, ready to queue.
 struct ComposedWrite {
+    cancellations: Vec<CancellationToken>,
     job: WriteJob,
     /// Where each append's receipt is read from the committed write, in the order the appends
     /// were given.
@@ -419,6 +424,7 @@ impl EventLogService {
             .map(|(envelope, _)| envelope.session_id())
             .collect();
         let mut joined = ComposedWrite {
+            cancellations: Vec::new(),
             job: WriteJob {
                 statements: Vec::new(),
                 events: Vec::new(),
@@ -426,22 +432,32 @@ impl EventLogService {
             receipts: Vec::with_capacity(appends.len()),
         };
         for (envelope, options) in appends {
-            let ComposedWrite { job, receipts } = self.compose_write(envelope, options)?;
+            let write = self.compose_write(envelope, options)?;
+            joined.cancellations.extend(write.cancellations);
             let row_offset = joined.job.events.len();
             let statement_offset = joined.job.statements.len();
-            joined.job.statements.extend(job.statements);
-            joined.job.events.extend(job.events);
-            joined
-                .receipts
-                .extend(receipts.into_iter().map(|place| ReceiptPlace {
-                    id: place.id,
-                    preceding_ids: place.preceding_ids,
-                    row_index: row_offset + place.row_index,
-                    prelude: statement_offset + place.prelude.start
-                        ..statement_offset + place.prelude.end,
-                }));
+            joined.job.statements.extend(write.job.statements);
+            joined.job.events.extend(write.job.events);
+            for mut place in write.receipts {
+                place.row_index += row_offset;
+                place.prelude.start += statement_offset;
+                place.prelude.end += statement_offset;
+                joined.receipts.push(place);
+            }
         }
-        let holds = SESSION_APPEND_LOCK.acquire_all(session_ids).await;
+        let waiting = SESSION_APPEND_LOCK.acquire_all(session_ids);
+        let holds = if joined.cancellations.is_empty() {
+            waiting.await
+        } else {
+            let canceled = joined
+                .cancellations
+                .iter()
+                .map(|token| Box::pin(token.cancelled()));
+            tokio::select! {
+                _ = futures::future::select_all(canceled) => return Err(EventAppendError::Canceled),
+                holds = waiting => holds,
+            }
+        };
         let queued = self.enqueue(joined);
         // Let go once queued, so the commit is awaited outside the locks.
         drop(holds);
@@ -688,6 +704,7 @@ impl EventLogService {
                 .map_err(EventAppendError::SessionWriteRefused)?;
         }
         let EventLogAppendOptions {
+            cancel_before_queue,
             content_body,
             transactional_prelude,
             preceding_events,
@@ -727,6 +744,7 @@ impl EventLogService {
             }
         }
         Ok(ComposedWrite {
+            cancellations: cancel_before_queue.into_iter().collect(),
             job: WriteJob {
                 statements,
                 events: rows,
@@ -742,14 +760,21 @@ impl EventLogService {
 
     /// Queues `write` with no await, so a caller holding a session's lock lets it go at once; its
     /// one commit hook publishes every row the write stores.
-    fn enqueue(&self, write: ComposedWrite) -> Result<QueuedAppend, WriteError> {
-        let ComposedWrite { job, receipts } = write;
+    fn enqueue(&self, write: ComposedWrite) -> Result<QueuedAppend, EventAppendError> {
+        let ComposedWrite {
+            job,
+            receipts,
+            cancellations,
+        } = write;
         let stored_envelopes = job
             .events
             .iter()
             .map(|row| Arc::clone(&row.envelope))
             .collect();
         let on_commit = publish_on_commit(stored_envelopes, Arc::clone(&self.followers));
+        if cancellations.iter().any(CancellationToken::is_cancelled) {
+            return Err(EventAppendError::Canceled);
+        }
         let pending = self.writer.enqueue(job, Some(on_commit))?;
         Ok(QueuedAppend { pending, receipts })
     }

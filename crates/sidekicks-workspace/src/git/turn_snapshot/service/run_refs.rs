@@ -25,9 +25,7 @@ use crate::git::turn_snapshot::capture_folder::{
 use crate::git::turn_snapshot::refs::{
     RunSnapshotPoint, USE_REPLACE_REFS_PIN, build_run_snapshot_ref_prefix, build_snapshot_ref,
 };
-use crate::git::turn_snapshot::retention::{
-    RunContextKey, is_path_provably_absent, parse_snapshot_ref_listing,
-};
+use crate::git::turn_snapshot::retention::{RunContextKey, parse_snapshot_ref_listing};
 use crate::git::turn_snapshot::service::TurnSnapshotService;
 use crate::git::turn_snapshot::service::prune::{RunContextReadError, read_run_context};
 
@@ -51,7 +49,7 @@ pub enum RunSnapshotRefsError {
     /// The capture folder could not be reached, or a carry it waits on could not be made.
     #[error("the capture folder could not be reached")]
     CaptureFolder(#[source] io::Error),
-    /// git could not list the run's refs in a folder that is there.
+    /// Git could not list the run's refs in the opened folder.
     #[error(transparent)]
     Git(#[from] GitError),
 }
@@ -271,9 +269,8 @@ impl TurnSnapshotService {
         run_key: RunContextKey,
         owner_folder: &Path,
     ) -> Result<RunSnapshotRefs, RunSnapshotRefsError> {
-        let none = || RunSnapshotRefs(HashSet::new());
         let Some(capture_folder) = self.run_folder(place, run_key, owner_folder).await? else {
-            return Ok(none());
+            return Ok(RunSnapshotRefs(HashSet::new()));
         };
         let ref_prefix = build_run_snapshot_ref_prefix(run_key);
         let listing_call = GitCall::read([
@@ -282,18 +279,9 @@ impl TurnSnapshotService {
             "--format=%(objectname) %(refname)".into(),
             ref_prefix.as_str().into(),
         ]);
-        let listing = match self.recorder.git.run(place, listing_call).await {
-            Ok(listing) => listing,
-            // A folder removed since it was opened holds no ref; one stat on this failure path
-            // decides, never git's message.
-            Err(failure) => {
-                if is_path_provably_absent(&self.recorder.git, place, capture_folder.folder()).await
-                {
-                    return Ok(none());
-                }
-                return Err(failure.into());
-            }
-        };
+        // A move can rename the folder between opening it and listing
+        // its refs. A failed listing leaves the run unchecked for retry.
+        let listing = self.recorder.git.run(place, listing_call).await?;
         Ok(RunSnapshotRefs(
             parse_snapshot_ref_listing(&listing.stdout, &ref_prefix)
                 .into_iter()

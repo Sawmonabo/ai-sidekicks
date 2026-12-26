@@ -28,6 +28,7 @@ use crate::git::turn_snapshot::capture_folder::{
     CaptureFolder, OBJECTS_SEGMENT, git_folder_argument,
 };
 use crate::git::turn_snapshot::diagnostics::{CaptureStep, TurnSnapshotRetentionSkipReason};
+use crate::git::turn_snapshot::folder_work::CaptureHold;
 use crate::git::turn_snapshot::refs::{RunSnapshotPoint, build_run_snapshot_ref_prefix};
 use crate::git::turn_snapshot::repack::CapturePacking;
 use crate::git::turn_snapshot::retention::RunContextKey;
@@ -157,7 +158,8 @@ async fn a_workflow_runs_points_land_beside_each_other_and_one_taken_again_keeps
         tokio::fs::write(&notes, state)
             .await
             .expect("the file is written");
-        service.capture_turn_snapshot(None, &at(point)).await
+        let hold = CaptureHold::owner(root.path(), &owner).expect("the capture is admitted");
+        service.capture_turn_snapshot(None, &at(point), hold).await
     };
     let mut taken = Vec::new();
     for (index, (point_ref, point)) in epoch_zero.into_iter().enumerate() {
@@ -460,7 +462,8 @@ async fn a_capture_the_live_tree_disagrees_with_fails_naming_its_cause_and_write
                     point: WorkflowRunSnapshotPoint::Start { epoch: epoch(0) },
                 },
             };
-            match service.capture_turn_snapshot(None, &input).await {
+            let hold = CaptureHold::owner(root.path(), &owner).expect("the capture is admitted");
+            match service.capture_turn_snapshot(None, &input, hold).await {
                 TurnSnapshotCaptureOutcome::Failed {
                     failed_step, cause, ..
                 } => (failed_step, cause),

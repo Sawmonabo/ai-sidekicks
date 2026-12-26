@@ -501,6 +501,7 @@ impl Review {
                    FROM checkpoint_versions v
                    JOIN session_checkpoints checkpoint ON checkpoint.checkpoint_id=v.checkpoint_id
                   WHERE checkpoint.session_id=?1 AND v.path=?2
+                    AND v.move_origin IS NULL
                     AND checkpoint.run_id<>checkpoint.checkpoint_id
                   ORDER BY v.recorded_at DESC,checkpoint.message_sequence DESC LIMIT 1",
                 )?;

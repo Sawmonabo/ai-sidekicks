@@ -23,6 +23,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::{UuidText, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
+use tokio_util::sync::CancellationToken;
 
 use crate::database::statement::WriteStatement;
 use crate::database::writer::WriteError;
@@ -122,6 +123,8 @@ pub struct SessionEventAppender {
 /// The envelope linkage and the atomic table write one append carries.
 #[derive(Clone, Debug, Default)]
 pub struct SessionEventLinkage {
+    /// Withdraw the entire write if canceled before the append locks admit it.
+    pub cancel_before_queue: Option<CancellationToken>,
     /// The instant the main event records, for a producer whose rows in the same write carry it
     /// too; its draft's when `None`, else the clock's. A preceding event records its own draft's.
     pub occurred_at: Option<WireInstant>,
@@ -214,6 +217,7 @@ impl SessionEventAppender {
         linkage: SessionEventLinkage,
     ) -> Result<(UnsequencedEventEnvelope, EventLogAppendOptions), SessionEventAppendError> {
         let SessionEventLinkage {
+            cancel_before_queue,
             occurred_at,
             correlation_id,
             causation_id,
@@ -247,6 +251,7 @@ impl SessionEventAppender {
             self.version.clone(),
         );
         let options = EventLogAppendOptions {
+            cancel_before_queue,
             content_body: content_body.or(draft_body),
             transactional_prelude,
             preceding_events,

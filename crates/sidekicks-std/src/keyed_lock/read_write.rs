@@ -55,6 +55,16 @@ impl<Key: Eq + Hash + Clone> KeyedReadWriteLock<Key> {
         }
     }
 
+    /// Shares `key` immediately unless a writer holds it or is waiting to take it.
+    pub fn try_read(&self, key: Key) -> Option<KeyReadHold<'_, Key>> {
+        let handle = self.locks.join(key);
+        let guard = handle.key_lock().try_read_owned().ok()?;
+        Some(KeyReadHold {
+            _guard: guard,
+            _handle: handle,
+        })
+    }
+
     /// Waits for `key` behind every caller that asked for it first and returns the one hold on it.
     /// Dropping the future while it waits gives up its place.
     pub async fn write(&self, key: Key) -> KeyWriteHold<'_, Key> {

@@ -48,6 +48,7 @@ use sidekicks_store::events::session::followers::{
 };
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use sidekicks_workspace::git::turn_snapshot::diagnostics::CaptureStep;
+use sidekicks_workspace::git::turn_snapshot::folder_work::CaptureHold;
 use sidekicks_workspace::git::turn_snapshot::refs::RunSnapshotPoint;
 use sidekicks_workspace::git::turn_snapshot::retention::RunContextKey;
 use sidekicks_workspace::git::turn_snapshot::service::{
@@ -295,7 +296,7 @@ impl QueuedMarksWrite {
 
 impl TurnCapture {
     /// Reads saved turn trees during recovery, through the same service that wrote them.
-    pub(crate) fn snapshots(&self) -> &TurnSnapshotService {
+    pub(crate) fn snapshots(&self) -> &Arc<TurnSnapshotService> {
         &self.snapshots
     }
 
@@ -491,6 +492,26 @@ impl TurnCapture {
     // written and before the pack, and records the end when it was not captured: a failed read is
     // logged once with its cause, and the snapshot service logs a failed capture.
     async fn capture_end(self: Arc<Self>, ending: TurnEnding, signal: DropGuard) {
+        let _hold =
+            match CaptureHold::session_if_present(&self.pool, &self.data_folder, ending.session_id)
+                .await
+            {
+                Ok(Some(hold)) => hold,
+                Ok(None) => {
+                    self.forget(ending);
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        session_id = %ending.session_id,
+                        error = &error as &(dyn Error + 'static),
+                        "a turn could not start its capture"
+                    );
+                    self.record(ending, UncapturedTurnCause::CheckoutUnread, None)
+                        .await;
+                    return;
+                }
+            };
         let checkout = match self.read_checkout(ending).await {
             Ok(Some(checkout)) => checkout,
             Ok(None) => {

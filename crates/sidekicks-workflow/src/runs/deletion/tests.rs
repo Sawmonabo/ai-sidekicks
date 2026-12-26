@@ -9,6 +9,7 @@ use sidekicks_contracts::workflow::run::retention::WorkflowRunPurgePreviewRespon
 use sidekicks_contracts::workflow::run::status::{WorkflowRunStatus, WorkflowStepStatus};
 use sidekicks_store::data_folder::workflow_run_folder;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_store::events::log_service::test_fixture::open_log;
 use sidekicks_workspace::git::worktree::test_rows::{RunContextRow, insert_worktree_rows};
@@ -17,7 +18,9 @@ use super::{
     RUNS_PER_DELETE_WRITE, RunGuard, WORKFLOW_RUN_DELETION_STATEMENT_CAPACITY, WorkflowRunDeletion,
     WorkflowRunDeletionError, WorkflowRunNotDeletable, read_removable_runs,
 };
-use crate::test_rows::{TestStep, insert_run, insert_step, insert_workflow_version};
+use crate::test_rows::{
+    TEST_SESSION_ID, TestStep, insert_run, insert_step, insert_workflow_version,
+};
 
 const DEFINITION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e50";
 const VERSION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e51";
@@ -312,8 +315,7 @@ async fn a_run_kept_since_its_page_was_read_is_left_and_the_rest_go() {
         )
         .await
         .expect("the runs still removable are deleted");
-    let deleted_ids: Vec<WorkflowRunId> = deleted.iter().map(|run| run.workflow_run_id).collect();
-    assert_eq!(deleted_ids, vec![workflow_run_id(1), workflow_run_id(3)]);
+    assert_eq!(deleted, vec![workflow_run_id(1), workflow_run_id(3)]);
     for number in 1..=3 {
         assert_eq!(
             run_row_count(&rows, &run_id(number)),
@@ -334,6 +336,9 @@ async fn open_deletion(database: &TestDatabase) -> (WorkflowRunDeletion, Connect
         WORKFLOW_RUN_DELETION_STATEMENT_CAPACITY,
     ));
     let rows = database.reader();
+    for session in [TEST_SESSION_ID, OTHER_SESSION_ID] {
+        insert_session_row(&rows, session, None, None);
+    }
     insert_worktree_rows(&rows);
     insert_workflow_version(&rows, DEFINITION_ID, VERSION_ID, "Nightly");
     let data_folder = data_folder(database);

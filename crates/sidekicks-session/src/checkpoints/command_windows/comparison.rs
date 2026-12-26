@@ -72,6 +72,7 @@ impl CommandWindows {
         run_id: RunId,
         calls: Vec<(ToolCallId, Arc<str>)>,
     ) -> Result<usize, WindowFailure> {
+        let hold = self.recorder.admit(session_id).await?;
         let calls: Arc<[(ToolCallId, Arc<str>)]> = calls.into();
         let Some(before) = self
             .read_prefix(session_id, run_id, Arc::clone(&calls))
@@ -83,11 +84,17 @@ impl CommandWindows {
         // serves the entire prefix without holding a database reader across filesystem I/O.
         let checkout = &before.proof.checkout;
         let input = self.recorder.capture_input(session_id, checkout);
+        let captures = Arc::clone(&self.recorder.captures);
+        let place = checkout.place.clone();
         let Ok(now) = self
             .recorder
-            .captures
-            .capture_before(checkout.place.as_ref(), &input)
+            .packing
+            .folder_work()
+            .finish_capture(Arc::clone(&hold), async move {
+                captures.capture_before(place.as_ref(), &input).await
+            })
             .await
+            .map_err(WindowFailure::Admission)?
         else {
             return Ok(0);
         };

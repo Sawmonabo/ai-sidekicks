@@ -21,6 +21,7 @@ use crate::checkpoints::schema::CheckpointVersionContent;
 use crate::checkpoints::shadows::recorded_path;
 use crate::checkpoints::store::CheckpointVersion;
 use crate::run::checkout::RunCheckout;
+use sidekicks_workspace::git::turn_snapshot::folder_work::CaptureHold;
 
 /// The original registration and, for a copy, the executor's source before release.
 pub(super) struct Admission {
@@ -146,8 +147,14 @@ pub(super) fn for_version(
     };
     let git = service.git.clone();
     let writer = Arc::clone(&service.writer);
+    let reads = Arc::clone(&service.reads);
+    let data = service.data_folder.clone();
     Box::new(move |outcome| {
         Box::pin(async move {
+            // The tool can finish long after its pre-write admission ended.
+            let Ok(_hold) = CaptureHold::session(&reads, &data, session_id).await else {
+                return;
+            };
             let path = version.path;
             let mut bindings = vec![
                 text_binding("@point", point.as_str()),

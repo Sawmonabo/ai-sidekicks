@@ -57,7 +57,7 @@ use crate::run::turn_capture::{LastRunSettled, LastRunUnreadError, TurnCapture};
 mod fork;
 
 /// The prepared reads for restore metadata, copies, coverage and a saved retry.
-pub const RESTORE_STATEMENT_CAPACITY: usize = 20;
+pub const RESTORE_STATEMENT_CAPACITY: usize = 21;
 
 /// Counts complete lines and the final unterminated line across chunks of one image.
 #[derive(Default)]

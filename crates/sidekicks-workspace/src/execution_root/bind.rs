@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 use std::path::PathBuf;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use futures::future::BoxFuture;
 use notify::Watcher;
@@ -27,6 +27,7 @@ use super::rebuild::{RebuildAdoption, RebuiltWorktree};
 use super::{ExecutionRootError, ExecutionRootService};
 use crate::errors::{WorkspaceServiceInvariantError, WorkspaceServiceInvariantKind};
 use crate::git::turn_snapshot::capture::CheckoutCaptureInput;
+use crate::git::turn_snapshot::folder_work::CaptureHold;
 use crate::git::turn_snapshot::source::{CheckoutIdentity, CheckoutSource, SessionStart};
 use crate::git::worktree::carry::CarriedStash;
 use crate::git::worktree::creation::{CreateWorktreeInput, NameCollision, WorktreeNameRequest};
@@ -246,10 +247,18 @@ impl<W: Watcher + Send + 'static> SessionStartCapture for ExecutionRootService<W
                 lineage_id: mount.lineage_id,
                 captured_at: jiff::Timestamp::now(),
             };
+            let hold = CaptureHold::session(&self.reads, &self.data_folder, session_id).await?;
+            let snapshots = Arc::clone(&self.snapshots);
             let bound = self
                 .snapshots
-                .capture_session_start(mount.place.as_ref(), &checkout)
-                .await?;
+                .packing()
+                .folder_work()
+                .finish_capture(Arc::clone(&hold), async move {
+                    snapshots
+                        .capture_session_start(mount.place.as_ref(), &checkout, hold)
+                        .await
+                })
+                .await??;
             if !bound {
                 if converting {
                     return Err(std::io::Error::other(

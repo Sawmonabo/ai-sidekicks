@@ -156,7 +156,10 @@ macro_rules! available_checkpoints {
     () => {
         concat!(
             reached_checkpoints!(),
-            " AND NOT EXISTS (SELECT 1 FROM checkpoint_uncaptured_turns AS missing
+            " AND NOT EXISTS (SELECT 1 FROM checkpoint_versions AS moving
+              WHERE moving.checkpoint_id = checkpoints.checkpoint_id
+                AND moving.move_origin IS NOT NULL)
+              AND NOT EXISTS (SELECT 1 FROM checkpoint_uncaptured_turns AS missing
               WHERE missing.run_id = checkpoints.run_id
                 AND missing.turn_number = checkpoints.turn_number AND missing.left_in IS NOT NULL)"
         )

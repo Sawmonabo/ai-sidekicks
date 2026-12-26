@@ -151,7 +151,7 @@ async fn an_erase_runs_in_order_and_keeps_backups_and_project_folders() {
                 &sign_in_calls,
                 format!("sign-ins end (folder whole: {whole})"),
             );
-            async { true }.boxed()
+            async { Some(Box::new(|| {}) as Box<dyn FnOnce() + Send>) }.boxed()
         }),
         revoke_hosted_account: Arc::new(move || {
             let held = revoke_credentials
@@ -356,7 +356,9 @@ async fn an_erase_that_ends_before_it_answers_fails_and_admits_the_next() {
             *lock(&sign_out_count) += 1;
             panic!("a provider's sign-out panics")
         }),
-        end_sign_ins: Arc::new(|| async { true }.boxed()),
+        end_sign_ins: Arc::new(|| {
+            async { Some(Box::new(|| {}) as Box<dyn FnOnce() + Send>) }.boxed()
+        }),
         stop_work: Arc::new(|| unreachable!("an erase that did not answer stops no work")),
         close_data_folder: Arc::new(|| unreachable!("an erase that did not answer closes nothing")),
         end_process: Arc::new(|| unreachable!("an erase that did not answer ends no process")),
@@ -452,7 +454,9 @@ async fn an_erase_removes_every_sessions_other_volume_folder_and_names_each_left
             }
             .boxed()
         }),
-        end_sign_ins: Arc::new(|| async { true }.boxed()),
+        end_sign_ins: Arc::new(|| {
+            async { Some(Box::new(|| {}) as Box<dyn FnOnce() + Send>) }.boxed()
+        }),
         stop_work: Arc::new(move || {
             let lock = DataFolderLock::take(&data).map_err(std::io::Error::other);
             async move { lock }.boxed()

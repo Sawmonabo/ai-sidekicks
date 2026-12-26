@@ -27,6 +27,7 @@ use std::time::{Duration, SystemTime};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::repo::mount::RepoMountId;
+use sidekicks_platforms::rename_without_replacing;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::missing_entry::{MissingEntry as _, is_gone};
 use sidekicks_std::mutex_lock::lock;
@@ -324,6 +325,7 @@ impl CapturePacking {
     /// fold left, when a fold there failed, the captures whose own pack failed and whether a sweep
     /// pass read it.
     pub fn forget_owner(&self, owner_folder: &Path) {
+        self.carries().forget_owner(owner_folder);
         lock(&self.packs_left_by_fold).retain(|folder, _| !folder.starts_with(owner_folder));
         lock(&self.failed_folds).retain(|folder, _| !folder.starts_with(owner_folder));
         lock(&self.failed_packs).retain(|folder, _| !folder.starts_with(owner_folder));
@@ -370,40 +372,47 @@ impl CapturePacking {
     /// Renames the capture folder `from` to `to` once each one's pack, fold or sweep pass under way
     /// ends, carrying what this daemon run keeps of it, so a repository that moved keeps its
     /// captures under its new path's name; the kept indexes, named for the checkouts' old paths,
-    /// are removed first. Answers `false` when `from` is gone, as it is once an earlier rename
-    /// finished. Fails with `AlreadyExists` when `to` is there, which is never replaced, and as the
-    /// file system fails.
-    pub async fn move_capture_folder(&self, from: &Path, to: &Path) -> io::Result<bool> {
+    /// are removed first. A missing source is already settled. Fails on filesystem errors,
+    /// including an occupied destination, which is never replaced.
+    pub(super) async fn move_capture_folder(
+        &self,
+        from: &Path,
+        to: &Path,
+        common: &Path,
+    ) -> io::Result<()> {
         let _holds = self
             .folder_lock
             .acquire_all([from.to_path_buf(), to.to_path_buf()])
             .await;
-        if !tokio::fs::try_exists(from).await? {
-            return Ok(false);
+        let Some(source) = tokio::fs::symlink_metadata(from).await.none_if_missing()? else {
+            return Ok(());
+        };
+        if !source.is_dir() {
+            return Err(io::Error::other("the capture folder is not a directory"));
         }
-        if tokio::fs::try_exists(to).await? {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("the capture folder {} is already there", to.display()),
-            ));
-        }
+        let destination = CaptureFolder::for_repository(to, common, self.folder_work())?;
         let (moved, renamed) = (from.to_path_buf(), to.to_path_buf());
         joined(
             self.folder_work
                 .run_blocking(move || {
                     remove_kept_indexes(&moved)?;
-                    std::fs::rename(&moved, &renamed)
+                    rename_without_replacing(&moved, &renamed)
                 })
                 .await,
         )?;
         carry_kept(&mut lock(&self.packs_left_by_fold), from, to);
         carry_kept(&mut lock(&self.failed_folds), from, to);
-        carry_kept(&mut lock(&self.failed_packs), from, to);
+        let mut failures = lock(&self.failed_packs);
+        if let Some(mut failed) = failures.remove(from) {
+            failed.capture_folder = destination;
+            failures.insert(to.to_owned(), failed);
+        }
+        drop(failures);
         let mut swept_folders = lock(&self.swept_folders);
         if swept_folders.remove(from) {
             swept_folders.insert(to.to_path_buf());
         }
-        Ok(true)
+        Ok(())
     }
 
     /// One sweep pass over the capture folder of the owner whose folder is `owner_folder`, for the
@@ -443,16 +452,21 @@ impl CapturePacking {
         unplaced_points: &[SnapshotPoint],
         read_at: SystemTime,
     ) -> Result<CaptureFolderSweep, PackingError> {
+        let settled = self
+            .carries()
+            .settled(lineage_id, owner_folder, common_folder)
+            .await
+            .map_err(PackingError::Folder)?;
         if let Some(distribution) = crate::wsl::distribution_place(place) {
             let pass = super::distribution::Pass {
-                last: last_pass.cloned(),
+                last: last_pass.filter(|_| settled == common_folder).cloned(),
                 extra: extra_points.to_vec(),
                 commits: kept_commits.to_vec(),
                 unplaced: unplaced_points.to_vec(),
                 read_at,
             };
             return self
-                .sweep_in(distribution, owner_folder, common_folder, lineage_id, pass)
+                .sweep_in(distribution, owner_folder, &settled, lineage_id, pass)
                 .await
                 .map_err(PackingError::Folder);
         }
@@ -465,10 +479,17 @@ impl CapturePacking {
                 .await,
         )
         .map_err(PackingError::Folder)?;
-        let opening = CaptureFolder::open_existing(self, owner_folder, common_folder, lineage_id);
+        let opening = CaptureFolder::open_existing(self, owner_folder, &settled, lineage_id);
         let Some(capture_folder) = opening.await.map_err(PackingError::Folder)? else {
             return Ok(CaptureFolderSweep::Absent);
         };
+        // Opening can follow a move. Use the object source of the folder
+        // actually opened for ref state, reachability and packing.
+        let bound = capture_folder
+            .binding()
+            .map_or(common_folder, |(_, path)| path);
+        let last_pass = last_pass.filter(|_| bound == common_folder);
+        let common_folder = bound;
         // A deleted folder still resolves through its nearest parent, so the capture folder is
         // found; only the common folder itself says the repository is gone.
         match tokio::fs::metadata(common_folder).await {

@@ -131,6 +131,7 @@ pub(crate) fn build_stored_data_methods(start: StoredDataMethodsStart<'_>) -> St
         managed_workspaces: Arc::clone(&repo.workspaces),
         data_folder: data_folder.to_path_buf(),
         packing: Arc::clone(&repo.packing),
+        command_windows: Arc::clone(&session_services.command_windows),
         project_rules: Arc::clone(&session_services.approvals.rules),
         list_feed: Arc::clone(&session_services.list_feed),
         project_list_feed,

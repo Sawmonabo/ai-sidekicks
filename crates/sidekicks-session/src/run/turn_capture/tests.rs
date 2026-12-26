@@ -206,6 +206,7 @@ async fn a_turn_end_whose_capture_fails_is_named_by_the_dry_run_and_a_captured_o
                 from,
                 to,
                 at: &WireInstant::now(),
+                left_sessions: None,
             }))
             .await
             .expect("the move commits");
@@ -303,6 +304,12 @@ impl Fixture {
         std::fs::write(repository.join("pkg").join("main.rs"), "fn main() {}\n")
             .expect("the nested file is written");
         let session_id = minted_session_id();
+        sidekicks_store::database::schema::session_directory::insert_session_row(
+            &database.reader(),
+            session_id.text().as_str(),
+            None,
+            None,
+        );
         let run_id = minted_run_id();
         insert_run(&database, session_id, run_id, "running");
         let rows = database.reader();
@@ -358,7 +365,7 @@ impl Fixture {
         Arc::new(TurnCapture::new(
             Arc::new(DatabaseReadPool::new(
                 self.database.path(),
-                TURN_CAPTURE_STATEMENT_CAPACITY,
+                TURN_CAPTURE_STATEMENT_CAPACITY + 1, // The session state, shared in the daemon.
             )),
             Arc::new(|_: &SessionId| None),
             Arc::clone(&self.snapshots),

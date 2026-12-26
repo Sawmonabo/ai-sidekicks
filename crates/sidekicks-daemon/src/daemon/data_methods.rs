@@ -151,6 +151,7 @@ fn erase_failure(failure: DataEraseFailure) -> HandlerError {
     match failure {
         DataEraseFailure::Refused(refusal) => erase_refusal(refusal),
         ended @ (DataEraseFailure::Ended
+        | DataEraseFailure::CapturesBusy(_)
         | DataEraseFailure::Storage(_)
         | DataEraseFailure::AccountsBusy) => HandlerError::Internal(Box::new(ended)),
     }
@@ -288,7 +289,7 @@ mod tests {
             }),
             end_sign_ins: Arc::new(move || {
                 sign_ins_ended.store(true, Ordering::SeqCst);
-                async { true }.boxed()
+                async { Some(Box::new(|| {}) as Box<dyn FnOnce() + Send>) }.boxed()
             }),
             close_data_folder: Arc::new(|| async { Ok(()) }.boxed()),
             end_process: Arc::new(|| {}),

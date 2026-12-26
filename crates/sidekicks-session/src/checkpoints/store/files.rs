@@ -105,14 +105,24 @@ const HEAD_MOVES: &str = concat!(
     available_checkpoints!()
 );
 
-/// Patches in the same place that may have been published, including
-/// the current session's. No consent authorizes Undo until they settle.
+/// Protect both locations of an unsettled move and any patch that may have
+/// been published. No consent authorizes Undo until they settle.
 pub(in crate::checkpoints) static PENDING_PATHS: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT DISTINCT pending_versions.path
+        "WITH moving AS (
+            SELECT v.path, v.move_origin ->> '$.path' AS original
+              FROM checkpoint_versions AS v
+              JOIN session_checkpoints AS c ON c.checkpoint_id = v.checkpoint_id
+              JOIN sessions AS owner ON owner.id = c.session_id
+             WHERE v.move_origin IS NOT NULL
+               AND owner.place IS (SELECT place FROM sessions WHERE id = @sessionId)
+        )
+        SELECT path FROM moving UNION SELECT original FROM moving
+        UNION SELECT pending_versions.path
         FROM ({PENDING_BRING_BACKS}) AS claim
         JOIN sessions AS owner ON owner.id = claim.session_id
-        JOIN checkpoint_versions AS pending_versions ON pending_versions.checkpoint_id = claim.snapshot_id
+        JOIN checkpoint_versions AS pending_versions
+          ON pending_versions.checkpoint_id = claim.snapshot_id
         WHERE owner.place IS (SELECT place FROM sessions WHERE id = @sessionId)"
     )
 });
@@ -121,9 +131,10 @@ pub(in crate::checkpoints) static PENDING_PATHS: LazyLock<String> = LazyLock::ne
 pub(in crate::checkpoints) static ACTIVE_WRITE: LazyLock<String> = LazyLock::new(|| {
     let patch = <&str>::from(CheckpointVersionLeg::BringBack);
     format!(
-        "(changes.leg <> '{patch}' OR EXISTS (
+        "changes.move_origin IS NULL AND (changes.leg <> '{patch}' OR EXISTS (
            SELECT 1 FROM ({ACTIVE_BRING_BACKS}) AS active
-            WHERE active.session_id = other.session_id AND active.snapshot_id = other.checkpoint_id))"
+            WHERE active.session_id = other.session_id
+              AND active.snapshot_id = other.checkpoint_id))"
     )
 });
 
@@ -410,6 +421,23 @@ pub(in crate::checkpoints) fn read_file_plan(
     let mut bindings = ReachedBindings::new(session_id, point, &later);
     if steers {
         bindings.only_turn = Some(i64::from(point.turn_number));
+    }
+    // Never authorize a partial restore while the same snapshot contains
+    // versions that could still return to the old folder.
+    if snapshot
+        .prepare_cached(concat!(
+            "SELECT 1 FROM session_checkpoints AS checkpoints
+         JOIN checkpoint_versions AS versions ON versions.checkpoint_id = checkpoints.checkpoint_id
+         WHERE versions.move_origin IS NOT NULL AND ",
+            reached_checkpoints!(),
+            " LIMIT 1"
+        ))?
+        .exists(bindings.params().as_slice())?
+    {
+        return Err(PutBackError::Checkout(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "The project’s undo points are still moving.",
+        )));
     }
     let versions = bindings.versions(&snapshot)?;
     if point.is_bring_back()

@@ -5,9 +5,8 @@
 //! that appends the run's `workflow.run.deleted`: the session log keeps the run's earlier events,
 //! so a rebuild of the runs from the log needs that record to leave the run out. Bulk delete reads
 //! the runs a page at a time and writes each page's runs of one session as one write, every run in
-//! it guarded and its event appended in that write. Once a run's write commits, the folder it
-//! worked in when its session had none goes too, with the workflow's runs folder when that leaves
-//! it empty. The prune runs before that removal, using the context read with the run.
+//! it guarded and its event appended in that write. Drain captures before the write, keeping
+//! them closed through the prune and folder removal that follow a successful commit.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -25,6 +24,7 @@ use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -130,7 +130,8 @@ static PREVIEW_SQL: LazyLock<String> = LazyLock::new(|| {
 // What a run's deleted event and its answer carry, read before its write: the run's pinned
 // version and session never change, nor does the git common folder its execution context names.
 const SELECT_RUN_TO_DELETE: &str = "SELECT run.id, run.session_id, version.definition_id,
-    run.workflow_version_id, context.git_common_dir, context.released_at, mount.lineage_id, COALESCE(mount.place, session.place)
+    run.workflow_version_id, context.git_common_dir, context.released_at, mount.lineage_id,
+    COALESCE(mount.place, session.place)
   FROM workflow_runs AS run
   JOIN sessions AS session ON session.id=run.session_id
   JOIN workflow_versions AS version ON version.id = run.workflow_version_id
@@ -138,8 +139,13 @@ const SELECT_RUN_TO_DELETE: &str = "SELECT run.id, run.session_id, version.defin
   LEFT JOIN workspaces AS workspace ON workspace.id = context.workspace_id
   LEFT JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id";
 
-static RUN_TO_DELETE_SQL: LazyLock<String> =
-    LazyLock::new(|| format!("{SELECT_RUN_TO_DELETE} WHERE run.id = @workflow_run_id"));
+// Never close capture admission for a running or parked run. The write rechecks eligibility.
+static RUN_TO_DELETE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{SELECT_RUN_TO_DELETE} WHERE run.id = @workflow_run_id AND (@for_keep OR ({}))",
+        *DELETABLE_RUN_CONDITION
+    )
+});
 
 // One page in session order, since one write's events all belong to one session, after the run
 // the last page ended on; `NULL` starts at the first.
@@ -290,6 +296,9 @@ pub(crate) enum WorkflowRunDeletionError {
     /// A step payload lost its final reference but the store could not remove the bytes.
     #[error("a deleted run's step payload could not be reclaimed")]
     Payload(#[source] PortError),
+    /// The session or a run could not be drained. Its rows are still available for retry.
+    #[error("the workflow run's captures could not be drained")]
+    Drain(#[from] io::Error),
     /// A deleted run's own folder, or the workflow's runs folder it left empty, could not be
     /// removed.
     #[error("the folder at {} was left behind", .folder.display())]
@@ -363,6 +372,7 @@ impl From<WorkflowRunDeletionError> for HandlerError {
             | WorkflowRunDeletionError::Database(_)
             | WorkflowRunDeletionError::Pool(_)
             | WorkflowRunDeletionError::Payload(_)
+            | WorkflowRunDeletionError::Drain(_)
             | WorkflowRunDeletionError::FolderLeft { .. }) => Self::Internal(Box::new(fault)),
         }
     }
@@ -405,6 +415,12 @@ fn run_deletes(deletes: &'static [String], bindings: &[Value]) -> Vec<WriteState
             expected_row_count: None,
         })
         .collect()
+}
+
+#[derive(Clone, Copy)]
+enum RunLookup {
+    Delete,
+    Keep,
 }
 
 /// What a write's guard for each run requires: the run deletable, or still one bulk delete
@@ -512,29 +528,18 @@ impl WorkflowRunDeletion {
         &self,
         workflow_run_id: WorkflowRunId,
     ) -> Result<WorkflowRunId, WorkflowRunDeletionError> {
-        let run = self.read_run(workflow_run_id).await?;
+        let run = self.read_run(workflow_run_id, RunLookup::Delete).await?;
         let mut failures = RunDeletionFailures::default();
-        match self
-            .delete_runs(&[], &run, RunGuard::Deletable, &mut failures)
-            .await
-        {
-            Ok(()) => {
-                if let Err((folder, removal)) = self.remove_files(run).await {
-                    failures.push(WorkflowRunDeletionError::FolderLeft { folder, removal });
-                }
-                if failures.count == 0 {
-                    Ok(workflow_run_id)
-                } else {
-                    Err(WorkflowRunDeletionError::Incomplete {
-                        deleted: vec![workflow_run_id],
-                        cause: Box::new(failures),
-                    })
-                }
-            }
-            Err(error) if refused_statement_index(&error).is_some() => {
-                Err(self.refusal(workflow_run_id).await)
-            }
-            Err(error) => Err(error),
+        let deleted = self
+            .delete_still_removable_runs(vec![run], RunGuard::Deletable, &mut failures)
+            .await?;
+        if failures.count == 0 {
+            Ok(workflow_run_id)
+        } else {
+            Err(WorkflowRunDeletionError::Incomplete {
+                deleted,
+                cause: Box::new(failures),
+            })
         }
     }
 
@@ -616,17 +621,7 @@ impl WorkflowRunDeletion {
                     .delete_still_removable_runs(chunk, guard, &mut failures)
                     .await
                 {
-                    Ok(chunk_deleted) => {
-                        for run in chunk_deleted {
-                            let workflow_run_id = run.workflow_run_id;
-                            let removed = self.remove_files(run).await;
-                            if let Err((folder, removal)) = removed {
-                                failures
-                                    .push(WorkflowRunDeletionError::FolderLeft { folder, removal });
-                            }
-                            deleted.push(workflow_run_id);
-                        }
-                    }
+                    Ok(chunk_deleted) => deleted.extend(chunk_deleted),
                     Err(error) => failures.push(error),
                 }
             }
@@ -643,29 +638,39 @@ impl WorkflowRunDeletion {
         })
     }
 
-    // Deletes the chunk's runs bulk delete would still remove, and answers those it deleted. A run
-    // whose guard refuses the write is dropped and the rest written again, so a run kept since the
-    // read is left and the others go.
+    // A refused single delete reports the current status. Bulk deletion drops the
+    // refused run and tries the rest again under the same holds.
     async fn delete_still_removable_runs(
         &self,
         mut runs: Vec<RunToDelete>,
         guard: RunGuard<'_>,
         failures: &mut RunDeletionFailures,
-    ) -> Result<Vec<RunToDelete>, WorkflowRunDeletionError> {
+    ) -> Result<Vec<WorkflowRunId>, WorkflowRunDeletionError> {
+        let _drain = self.drain_captures(&runs).await?;
         while let Some((last, earlier)) = runs.split_last() {
             let error = match self.delete_runs(earlier, last, guard, failures).await {
-                Ok(()) => return Ok(runs),
+                Ok(()) => break,
                 Err(error) => error,
             };
             // The guards come first in the write, one per run in order.
             match refused_statement_index(&error) {
                 Some(index) if index < runs.len() => {
+                    if matches!(guard, RunGuard::Deletable) {
+                        return Err(self.refusal(last.workflow_run_id).await);
+                    }
                     runs.remove(index);
                 }
                 Some(_) | None => return Err(error),
             }
         }
-        Ok(Vec::new())
+        let mut deleted = Vec::with_capacity(runs.len());
+        for run in runs {
+            deleted.push(run.workflow_run_id);
+            if let Err((folder, removal)) = self.remove_files(run).await {
+                failures.push(WorkflowRunDeletionError::FolderLeft { folder, removal });
+            }
+        }
+        Ok(deleted)
     }
 
     // Runs of one session deleted as one write, `last` after `earlier`: each run's guard, which
@@ -682,6 +687,15 @@ impl WorkflowRunDeletion {
         let mut transactional_prelude: Vec<WriteStatement> = runs()
             .map(|run| guard.statement(run.workflow_run_id))
             .collect();
+        // A session purge marks its row before waiting for the capture holds.
+        transactional_prelude.push(WriteStatement {
+            sql: Cow::Borrowed("SELECT id FROM sessions WHERE id = ?1 AND state <> ?2"),
+            bindings: StatementBindings::Positional(vec![
+                Value::Text(last.session_id.text().as_str().to_owned()),
+                Value::Text(<&'static str>::from(SessionState::PurgeRequested).to_owned()),
+            ]),
+            expected_row_count: Some(1),
+        });
         let run_ids: Vec<WorkflowRunId> = runs().map(|run| run.workflow_run_id).collect();
         transactional_prelude.extend(workflow_run_deletion_statements(&run_ids));
         let releases = transactional_prelude.len();
@@ -720,17 +734,36 @@ impl WorkflowRunDeletion {
         Ok(())
     }
 
-    // The run `workflow_run_id` names, failing with `NotFound` when there is none.
+    // Keep can change while the run is active. Only deletion checks eligibility.
     async fn read_run(
         &self,
         workflow_run_id: WorkflowRunId,
+        lookup: RunLookup,
     ) -> Result<RunToDelete, WorkflowRunDeletionError> {
-        self.pool
-            .read(ReadLength::Short, move |connection| {
-                Ok::<_, WorkflowRunDeletionError>(read_run_to_delete(connection, workflow_run_id)?)
-            })
-            .await?
-            .ok_or_else(|| WorkflowNotFound::Run { workflow_run_id }.into())
+        let for_keep = matches!(lookup, RunLookup::Keep);
+        let run = self
+            .pool
+            .read(
+                ReadLength::Short,
+                move |connection| -> Result<_, WorkflowRunDeletionError> {
+                    Ok(connection
+                        .prepare_cached(RUN_TO_DELETE_SQL.as_str())?
+                        .query_row(
+                            named_params! {
+                                "@workflow_run_id": workflow_run_id.text().as_str(),
+                                "@for_keep": for_keep,
+                            },
+                            run_to_delete_from_row,
+                        )
+                        .optional()?)
+                },
+            )
+            .await?;
+        match run {
+            Some(run) => Ok(run),
+            None if for_keep => Err(WorkflowNotFound::Run { workflow_run_id }.into()),
+            None => Err(self.refusal(workflow_run_id).await),
+        }
     }
 
     // Why a delete was refused, read after the refusal: there is no such run, it is still going,
@@ -780,6 +813,7 @@ fn refused_statement_index(error: &WorkflowRunDeletionError) -> Option<usize> {
         | WorkflowRunDeletionError::Database(_)
         | WorkflowRunDeletionError::Pool(_)
         | WorkflowRunDeletionError::Payload(_)
+        | WorkflowRunDeletionError::Drain(_)
         | WorkflowRunDeletionError::FolderLeft { .. } => None,
     }
 }
@@ -810,19 +844,6 @@ fn chunk_runs_by_session(runs: Vec<RunToDelete>) -> Vec<Vec<RunToDelete>> {
         }
     }
     chunks
-}
-
-fn read_run_to_delete(
-    connection: &Connection,
-    workflow_run_id: WorkflowRunId,
-) -> rusqlite::Result<Option<RunToDelete>> {
-    connection
-        .prepare_cached(RUN_TO_DELETE_SQL.as_str())?
-        .query_row(
-            named_params! { "@workflow_run_id": workflow_run_id.text().as_str() },
-            run_to_delete_from_row,
-        )
-        .optional()
 }
 
 // One page of the runs bulk delete removes, after the session and run `after` names.

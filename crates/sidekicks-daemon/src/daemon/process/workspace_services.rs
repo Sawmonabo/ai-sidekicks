@@ -59,9 +59,7 @@ use sidekicks_workspace::project::list_feed::ProjectListFeed;
 use sidekicks_workspace::project::records::ProjectRecords;
 use sidekicks_workspace::project::service::ProjectService;
 use sidekicks_workspace::repo::mount::health::RepoMountHealthReprobe;
-use sidekicks_workspace::repo::mount::reattach::moved_captures::{
-    CaptureCarryError, UncarriedCaptures,
-};
+use sidekicks_workspace::repo::mount::reattach::moved_captures::CaptureCarryError;
 use sidekicks_workspace::repo::mount::reattach::{
     RepoMountReattachService, RepoMountReattachServiceDeps,
 };
@@ -206,8 +204,6 @@ pub(crate) struct WorkspaceWork {
     creation: Arc<SessionCreation>,
     conversion: Arc<SessionConversion>,
     reattach: Arc<RepoMountReattachService>,
-    // The carries the start held pending, until the start's background carry takes them.
-    moved_captures: Option<UncarriedCaptures>,
     // Follows each worktree moved while the service runs, with the watch's moves it reads, until
     // the start's task takes them.
     tree_moves: Option<(Arc<MovedTreeFollower>, broadcast::Receiver<MovedTree>)>,
@@ -525,7 +521,6 @@ pub(crate) fn build_workspace_services(start: WorkspaceServiceStart<'_>) -> Work
             creation,
             conversion,
             reattach: Arc::clone(&roots.reattach),
-            moved_captures: None,
             tree_moves: Some(tree_moves),
             background_stop: CancellationToken::new(),
             cleanup,
@@ -668,7 +663,24 @@ impl WorkspaceWork {
     /// Registers interrupted moves before anything opens a capture folder. Fails at startup
     /// if the list of interrupted moves cannot be read.
     pub(crate) async fn expect_moved_captures(&mut self) -> Result<(), CaptureCarryError> {
-        self.moved_captures = Some(self.reattach.expect_moved_captures().await?);
+        // Recovery can itself open captures, so its writer must already be running.
+        let reattach = Arc::clone(&self.reattach);
+        let moved_captures = reattach.expect_moved_captures().await?;
+        self.start_tasks.push((
+            "moved projects' capture carry",
+            tokio::spawn(async move {
+                if let Err(failures) = reattach.carry_moved_captures(moved_captures).await {
+                    for failure in each_failure(failures) {
+                        tracing::warn!(
+                            repo_mount_id = %failure.repo_mount_id,
+                            error = &failure as &(dyn Error + 'static),
+                            "a moved project's captures could not be carried to its new folder; \
+                             its next start tries again"
+                        );
+                    }
+                }
+            }),
+        ));
         Ok(())
     }
 
@@ -688,25 +700,6 @@ impl WorkspaceWork {
                 log_unremoved_copies(conversion.remove_stopped_copies().await);
             }),
         ));
-        let reattach = Arc::clone(&self.reattach);
-        let moved_captures = self.moved_captures.take();
-        self.start_tasks.push((
-            "moved projects' capture carry",
-            tokio::spawn(async move {
-                if let Some(moved_captures) = moved_captures
-                    && let Err(failures) = reattach.carry_moved_captures(moved_captures).await
-                {
-                    for failure in each_failure(failures) {
-                        tracing::warn!(
-                            repo_mount_id = %failure.repo_mount_id,
-                            error = &failure as &(dyn Error + 'static),
-                            "a moved project's captures could not be carried to its new folder; \
-                             its next start tries again"
-                        );
-                    }
-                }
-            }),
-        ));
         if let Some((tree_moves, moves)) = self.tree_moves.take() {
             self.start_tasks.push((
                 "moved worktrees' following",
@@ -716,8 +709,8 @@ impl WorkspaceWork {
         self.cleanup.start();
     }
 
-    /// Ends the carry of the captures an opener's ask makes, the following of moved worktrees and
-    /// the cleanup's requests, then waits within `bound` for the start's background tasks; one
+    /// Stops worktree following and cleanup, then waits within `bound` for
+    /// startup tasks including interrupted capture moves. Any task
     /// still running then is ended. Answers each task that ended abnormally or ran past the bound.
     /// Run before the scheduler stops.
     pub(crate) async fn stop(&mut self, bound: Duration) -> Vec<DaemonStopFailure> {

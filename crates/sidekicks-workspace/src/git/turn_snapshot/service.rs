@@ -22,7 +22,6 @@ use std::sync::Arc;
 
 use jiff::Timestamp;
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_platforms::{create_private_folder, remove_tree};
@@ -37,9 +36,6 @@ use crate::git::turn_snapshot::capture::{
     CheckoutCaptureInput, EXCLUDE_PER_DIRECTORY_GITIGNORE, GitFloorReports, SparseListingPartition,
     TURN_SNAPSHOT_SUBJECT, WORKFLOW_RUN_SNAPSHOT_SUBJECT, split_nul_terminated_listing_bytes,
 };
-use crate::git::turn_snapshot::capture_folder::{
-    CaptureFolder, in_git_folder, plain_capture_folder,
-};
 use crate::git::turn_snapshot::capture_steps::{
     CaptureStepError, SnapshotCheckout, at, index_lock_path, joined,
 };
@@ -47,10 +43,9 @@ use crate::git::turn_snapshot::command_capture::{
     CommandCaptureService, capture_checkout, ignored_on_index,
 };
 use crate::git::turn_snapshot::diagnostics::{CaptureDiagnostic, CaptureStep};
+use crate::git::turn_snapshot::folder_work::CaptureHold;
 use crate::git::turn_snapshot::held_checkout::{CaptureStartFailure, HeldCheckout, hold_checkout};
-use crate::git::turn_snapshot::refs::{
-    RunSnapshotPoint, USE_REPLACE_REFS_PIN, build_session_start_ref, build_snapshot_ref,
-};
+use crate::git::turn_snapshot::refs::{RunSnapshotPoint, build_snapshot_ref};
 use crate::git::turn_snapshot::repack::{CapturePacking, CapturedCommit};
 use crate::git::turn_snapshot::retention::RunContextKey;
 use crate::wsl::distribution_place;
@@ -58,6 +53,7 @@ use crate::wsl::distribution_place;
 pub mod prune;
 pub mod recovery;
 pub mod run_refs;
+mod start;
 #[cfg(test)]
 pub(crate) mod test_support;
 
@@ -127,7 +123,7 @@ pub struct WrittenTurnSnapshot {
 /// One written snapshot's pack, run by [`SnapshotPack::run`].
 pub struct SnapshotPack {
     packing: Arc<CapturePacking>,
-    place: Option<Place>,
+    location: Option<(Place, PathBuf)>,
     pub(super) captured: CapturedCommit,
 }
 
@@ -136,7 +132,19 @@ impl SnapshotPack {
     /// for the project at its place. Never fails: a failure is logged and the capture kept for
     /// the folder's next fold or sweep to pack again.
     pub async fn run(self) {
-        self.packing.pack(self.place.as_ref(), &self.captured).await;
+        let location = self
+            .location
+            .as_ref()
+            .map(|(place, folder)| (place, folder.as_path()));
+        self.packing.pack(location, &self.captured).await;
+    }
+
+    fn schedule(self, hold: Arc<CaptureHold>) {
+        let work = self.packing.folder_work().clone();
+        work.spawn(async move {
+            let _hold = hold;
+            self.run().await;
+        });
     }
 }
 
@@ -228,9 +236,13 @@ impl TurnSnapshotService {
         &self,
         place: Option<&Place>,
         input: &TurnSnapshotCaptureInput,
+        hold: Arc<CaptureHold>,
     ) -> TurnSnapshotCaptureOutcome {
-        self.recorder
-            .pack_written(self.write_turn_snapshot(place, input).await)
+        let written = self.write_turn_snapshot(place, input).await;
+        if let Some(pack) = written.pack {
+            pack.schedule(hold);
+        }
+        written.outcome
     }
 
     /// Records the first files of this session and lineage before any copy or provider run.
@@ -239,14 +251,28 @@ impl TurnSnapshotService {
         &self,
         place: Option<&Place>,
         checkout: &CheckoutCaptureInput,
+        hold: Arc<CaptureHold>,
     ) -> std::io::Result<bool> {
-        if let Some(distribution) = distribution_place(place) {
-            return self
+        let (bound, captured) = if let Some(distribution) = distribution_place(place) {
+            let (bound, captured): (Result<bool, String>, Option<CapturedCommit>) = self
                 .recorder
                 .request_capture(distribution, checkout, Capture::Start)
-                .await;
+                .await?;
+            (bound.map_err(std::io::Error::other), captured)
+        } else {
+            self.recorder.capture_session_start(place, checkout).await?
+        };
+        if let Some(captured) = captured {
+            SnapshotPack {
+                captured,
+                packing: Arc::clone(&self.recorder.packing),
+                location: place
+                    .cloned()
+                    .map(|place| (place, checkout.owner_folder.clone())),
+            }
+            .schedule(hold);
         }
-        self.recorder.capture_session_start(place, checkout).await
+        bound
     }
 
     /// Records the checkout's project state (tracked plus non-ignored untracked files, a file over
@@ -272,7 +298,9 @@ impl TurnSnapshotService {
                     pack: captured.map(|captured| SnapshotPack {
                         captured,
                         packing: Arc::clone(&self.recorder.packing),
-                        place: place.cloned(),
+                        location: place
+                            .cloned()
+                            .map(|place| (place, input.checkout.owner_folder.clone())),
                     }),
                 },
                 Err(failure) => WrittenTurnSnapshot {
@@ -318,117 +346,7 @@ impl TurnSnapshotService {
     }
 }
 
-impl SnapshotCheckout<'_> {
-    // A failed ref rename can leave an earlier log entry. The latest
-    // successful creator must match both the ref and this admission.
-    async fn matches_binding(
-        &self,
-        snapshot_ref: &str,
-        commit: &GitObjectId,
-        binding: &Sha256Hex,
-    ) -> Result<bool, CaptureStepError> {
-        let call = GitCall::read(in_git_folder(
-            self.capture_folder.folder(),
-            &[&USE_REPLACE_REFS_PIN],
-            &[
-                "log",
-                "--walk-reflogs",
-                "--max-count=1",
-                "--no-color",
-                "--no-show-signature",
-                "--no-notes",
-                "--no-decorate",
-                "--format=tformat:%H%x00%gs",
-                snapshot_ref,
-                "--",
-            ],
-        ));
-        let answer = self.git.run(self.place, call).await?;
-        Ok(answer.stdout == format!("{}\0{}\n", commit.as_str(), binding.as_str()).as_bytes())
-    }
-}
-
 impl CommandCaptureService {
-    /// Records the first files of this session and lineage before any copy or provider run.
-    /// Returns false if the existing start belongs to another checkout.
-    pub(crate) async fn capture_session_start(
-        &self,
-        place: Option<&Place>,
-        checkout: &CheckoutCaptureInput,
-    ) -> std::io::Result<bool> {
-        let snapshot_ref = build_session_start_ref();
-        let owner = &checkout.owner_folder;
-        let lineage = checkout.lineage_id;
-        let repository = match checkout.source.common() {
-            Some(folder) => folder.to_path_buf(),
-            None if checkout.source.is_plain() => plain_capture_folder(owner, lineage),
-            None => crate::git::process::read_git_common_folder(
-                &self.git,
-                place,
-                &checkout.source.execution_root,
-                None,
-            )
-            .await
-            .map_err(std::io::Error::other)?,
-        };
-        let matches = async |store: &CaptureFolder| {
-            let tree = SnapshotCheckout {
-                git: &self.git,
-                place,
-                root: &checkout.source.checkout_root,
-                capture_folder: store,
-            };
-            let Some(commit) = tree.read_ref_if_present(&snapshot_ref).await? else {
-                return Ok::<_, CaptureStepError>(None);
-            };
-            let binding = checkout
-                .source
-                .snapshot_binding(lineage)
-                .ok_or(CaptureStepError::CheckoutMismatch)?;
-            tree.matches_binding(&snapshot_ref, &commit, &binding)
-                .await
-                .map(Some)
-        };
-        // Locate through the packing service so a moved repository keeps its existing start.
-        if let Some(store) =
-            CaptureFolder::open_existing(&self.packing, owner, &repository, lineage).await?
-            && let Some(bound) = matches(&store).await.map_err(std::io::Error::other)?
-        {
-            return Ok(bound);
-        }
-        let written = self
-            .write_snapshot(
-                place,
-                checkout,
-                None,
-                snapshot_ref.clone(),
-                TURN_SNAPSHOT_SUBJECT,
-            )
-            .await;
-        match self.pack_written(written) {
-            TurnSnapshotCaptureOutcome::Captured { .. }
-            | TurnSnapshotCaptureOutcome::AlreadyCaptured { .. } => {
-                let store =
-                    CaptureFolder::open_existing(&self.packing, owner, &repository, lineage)
-                        .await?
-                        .ok_or(std::io::ErrorKind::NotFound)?;
-                matches(&store)
-                    .await
-                    .map_err(std::io::Error::other)?
-                    .ok_or_else(|| std::io::ErrorKind::NotFound.into())
-            }
-            TurnSnapshotCaptureOutcome::Failed { cause, .. } => Err(std::io::Error::other(cause)),
-        }
-    }
-
-    fn pack_written(&self, written: WrittenTurnSnapshot) -> TurnSnapshotCaptureOutcome {
-        let WrittenTurnSnapshot { outcome, pack } = written;
-        if let Some(pack) = pack {
-            self.packing.folder_work().spawn(pack.run());
-        }
-        outcome
-    }
-
     /// Writes a snapshot without consulting the database.
     pub(super) async fn write_turn_snapshot(
         &self,
@@ -513,7 +431,9 @@ impl CommandCaptureService {
                     },
                     pack: Some(SnapshotPack {
                         packing: Arc::clone(&self.packing),
-                        place: place.cloned(),
+                        location: place
+                            .cloned()
+                            .map(|place| (place, checkout.owner_folder.clone())),
                         captured,
                     }),
                 }
@@ -576,7 +496,12 @@ impl CommandCaptureService {
             tree.clone(),
             base_commit.clone(),
         );
-        self.packing.pack(place, &captured).await;
+        self.packing
+            .pack(
+                place.map(|place| (place, checkout.owner_folder.as_path())),
+                &captured,
+            )
+            .await;
         CheckoutTreeOutcome::Captured {
             tree,
             snapshot_commit,

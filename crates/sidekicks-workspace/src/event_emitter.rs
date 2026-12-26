@@ -24,6 +24,7 @@ use sidekicks_store::events::session::appender::{
     SessionEventAppender, SessionEventDraft, SessionEventEmitError, SessionEventLinkage,
 };
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
+use tokio_util::sync::CancellationToken;
 
 /// What every workspace event names: the session whose log takes it, the workspace, the mount when
 /// the event names one, and who acted.
@@ -136,6 +137,7 @@ impl WorkspaceEventEmitter {
         sessions: &[SessionId],
         path: &FilesystemPath,
         mut statements: Vec<WriteStatement>,
+        mut cancellation: Option<&CancellationToken>,
     ) -> Result<Vec<StatementResult>, SessionEventEmitError> {
         let mut notices = Vec::with_capacity(sessions.len());
         for &session_id in sessions {
@@ -149,6 +151,7 @@ impl WorkspaceEventEmitter {
             notices.push((
                 draft,
                 SessionEventLinkage {
+                    cancel_before_queue: cancellation.take().cloned(),
                     transactional_prelude: std::mem::take(&mut statements),
                     ..SessionEventLinkage::default()
                 },

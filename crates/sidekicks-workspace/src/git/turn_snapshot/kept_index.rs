@@ -5,7 +5,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::repo::git_reads::GitObjectId;
-use sidekicks_platforms::create_private_folder;
+use sidekicks_platforms::{
+    create_private_folder, entry_identity, is_folder_beneath, remove_regular_file,
+};
 use sidekicks_std::missing_entry::MissingEntry as _;
 
 use crate::git::process::GitCall;
@@ -120,6 +122,14 @@ pub(crate) async fn open_kept_index(
 /// file does.
 pub(crate) fn remove_kept_indexes(folder: &Path) -> io::Result<()> {
     let indexes = folder.join(INDEXES_SEGMENT);
+    if !is_folder_beneath(folder, Path::new(INDEXES_SEGMENT))? {
+        if entry_identity(&indexes).none_if_missing()?.is_some() {
+            return Err(io::Error::other(
+                "the capture indexes are not a real directory",
+            ));
+        }
+        return Ok(());
+    }
     let Some(entries) = std::fs::read_dir(&indexes).none_if_missing()? else {
         return Ok(());
     };
@@ -134,7 +144,8 @@ pub(crate) fn remove_kept_indexes(folder: &Path) -> io::Result<()> {
             .or_else(|| name.strip_suffix(&format!(".{SEEDED_HEAD_EXTENSION}")))
             .unwrap_or(name);
         if is_sha256_name(index_name) {
-            std::fs::remove_file(entry.path()).none_if_missing()?;
+            remove_regular_file(folder, &Path::new(INDEXES_SEGMENT).join(name))
+                .none_if_missing()?;
         }
     }
     Ok(())

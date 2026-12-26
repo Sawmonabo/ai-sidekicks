@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
+use std::io;
 use std::sync::Arc;
 
 use jiff::Timestamp;
@@ -22,6 +23,7 @@ use sidekicks_workspace::git::turn_snapshot::command_capture::before_images::Bef
 use sidekicks_workspace::git::turn_snapshot::command_capture::evidence::{
     FileEvidence, crlf_bytes,
 };
+use sidekicks_workspace::git::turn_snapshot::folder_work::{CaptureDrain, CaptureHold};
 use sidekicks_workspace::git::turn_snapshot::repack::CapturedCommit;
 use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 
@@ -43,6 +45,47 @@ use crate::checkpoints::store::{
     CheckpointVersion, CommandComparison, CommandWindowClosing, CommandWindowId,
     close_command_window_statement, insert_version_statement,
 };
+
+impl super::CommandWindows {
+    /// Deletes `session_id`'s shadows that are retired and used by no window or version, under its
+    /// shadow lock, and removes each one's clone once the delete committed, answering whether it
+    /// ran through. Never fails: a failure is logged, and the next reclaim finds the shadows again.
+    pub async fn reclaim_unused_shadows(&self, session_id: SessionId) -> bool {
+        let recorder = Arc::clone(&self.recorder);
+        let Ok(hold) = recorder.admit(session_id).await else {
+            return false;
+        };
+        self.recorder
+            .packing
+            .folder_work()
+            .finish_capture(hold, async move {
+                recorder.reclaim_unused_shadows(session_id).await
+            })
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Waits for captures and queued writes before purge reads the volume folders.
+    /// A stopped recorder can have cut a worker before its blocking call returned.
+    pub async fn drain_for_purge(&self, session_id: SessionId) -> io::Result<CaptureDrain> {
+        let recorder = &self.recorder;
+        let drain = CaptureHold::drain_session(&recorder.data_folder, session_id).await?;
+        recorder.writer.flush().await;
+        if recorder.cut.is_cancelled() || recorder.packing.folder_work().is_cut() {
+            return Err(io::Error::other("the command recorder is stopping"));
+        }
+        lock(&recorder.shadow_places).remove(&session_id);
+        lock(&recorder.failed_sessions).remove(&session_id);
+        lock(&recorder.open_windows).retain(|_, window| {
+            window
+                .as_ref()
+                .is_none_or(|open| open.session_id != session_id)
+        });
+        recorder.operations.forget(session_id);
+        recorder.closed.notify_waiters();
+        Ok(drain)
+    }
+}
 
 /// Preview computes exactly the same hashes without publishing any bytes.
 pub(super) enum ImageUse {
@@ -115,19 +158,28 @@ pub(super) fn kept_content(
 }
 
 impl WindowRecorder {
+    // Marks `session_id`'s capture failed until its next capture succeeds.
+    pub(super) fn mark_failed(&self, session_id: SessionId) {
+        lock(&self.failed_sessions).insert(session_id);
+    }
+
     // Closes `window_id` as `end` says: unrun with no after-capture, covered; with no before- or
     // after-capture, uncovered; otherwise with its versions. If even the uncovered write
     // fails, a waiter sees the unowned row and startup retries it.
     pub(super) async fn close(self: Arc<Self>, window_id: CommandWindowId, end: CommandWindowEnd) {
-        let Some(mut window) = lock(&self.open_windows)
-            .get_mut(&window_id)
-            .and_then(Option::take)
-        else {
-            tracing::warn!(
-                window_id = window_id.text().as_str(),
-                "a command window closed that this daemon run never opened"
-            );
-            return;
+        // Reserve while taking the registration. Otherwise a completed
+        // purge could forget its observation just before a failed read.
+        let (mut window, hold) = {
+            let mut windows = lock(&self.open_windows);
+            let Some(window) = windows.get_mut(&window_id).and_then(Option::take) else {
+                tracing::warn!(
+                    window_id = window_id.text().as_str(),
+                    "a command window closed that this daemon run never opened"
+                );
+                return;
+            };
+            let hold = CaptureHold::session_owner(&self.data_folder, window.session_id);
+            (window, hold)
         };
         let closing = super::WindowTransition {
             recorder: &self,
@@ -140,6 +192,16 @@ impl WindowRecorder {
             before.comparison = None;
         }
         let session_id = window.session_id;
+        let Ok(hold) = hold else { return };
+        match hold.session_present(&self.pool, session_id).await {
+            Ok(false) => return,
+            Ok(true) => {}
+            Err(error) => {
+                tracing::warn!(%session_id, error = &error as &(dyn Error + 'static),
+                    "the session could not be checked, closing its command without a capture");
+                window.before = None;
+            }
+        }
         let notices = match window.observed.take() {
             Some(observed) => self.operations.close(session_id, observed, end).await,
             None => Vec::new(),
@@ -231,7 +293,8 @@ impl WindowRecorder {
             }
         }
         // These objects are ready for packing even when the capture could not be written.
-        self.packing.pack(place, &after.capture.objects).await;
+        let location = place.map(|place| (place, input.owner_folder.as_path()));
+        self.packing.pack(location, &after.capture.objects).await;
     }
 
     // Closes `window_id` with no after-capture and unlinks its shadows, then reclaims the shadows
@@ -506,10 +569,18 @@ impl WindowRecorder {
             ImageUse::Preview => (None, None),
             ImageUse::Record(session_id) | ImageUse::Temporary(session_id, _) => {
                 let owner_folder = session_storage_folder(&self.data_folder, &session_id);
+                let temporary = match usage {
+                    ImageUse::Temporary(_, hold) => Some((session_id, hold)),
+                    _ => None,
+                };
+                let opening = temporary.clone();
                 let store = match self
                     .packing
                     .folder_work()
-                    .run_blocking(move || CopyStore::open(&owner_folder))
+                    .run_blocking(move || {
+                        let _copies = opening;
+                        CopyStore::open(&owner_folder)
+                    })
                     .await
                 {
                     Ok(Ok(store)) => store,
@@ -521,10 +592,6 @@ impl WindowRecorder {
                         log_unkept_images(anchor, &error);
                         return kept;
                     }
-                };
-                let temporary = match usage {
-                    ImageUse::Temporary(_, hold) => Some((session_id, hold)),
-                    _ => None,
                 };
                 (Some(store), temporary)
             }

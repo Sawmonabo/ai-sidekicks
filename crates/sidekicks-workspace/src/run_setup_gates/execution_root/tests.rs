@@ -23,6 +23,7 @@ use crate::execution_root::test_fixture::{
     ExecutionRootFixture, MOUNT_ID, SESSION_ID, StandInMoves,
 };
 use crate::git::process::test_repository::{commit_empty, git_in, make_test_repository};
+use crate::git::turn_snapshot::folder_work::CaptureHold;
 use crate::git::turn_snapshot::service::TurnSnapshotCaptureOutcome;
 use crate::git::turn_snapshot::service::test_support::{service_reading, turn_of};
 use crate::git::worktree::creation::rebuild::{PendingRebuild, RebuildClaim};
@@ -486,7 +487,9 @@ async fn a_deleted_tree_comes_back_on_its_branch_and_a_folder_standing_there_is_
     let mut turn = turn_of(&tree, &owner, first_run, 1);
     // Named for the lineage of the mount the tree's workspace is on, as a run's capture is.
     turn.checkout.lineage_id = RepoMountId::new(MOUNT_ID).expect("the id is a UUID");
-    let captured = snapshots.capture_turn_snapshot(None, &turn).await;
+    let hold =
+        CaptureHold::owner(&fixture.roots.data_folder, &owner).expect("the capture is admitted");
+    let captured = snapshots.capture_turn_snapshot(None, &turn, hold).await;
     assert!(
         matches!(captured, TurnSnapshotCaptureOutcome::Captured { .. }),
         "the turn's end captures the tree: {captured:?}"

@@ -78,6 +78,11 @@ pub(super) struct OperationNotices {
 }
 
 impl OperationNotices {
+    /// No closing observation can follow once the session is drained for deletion.
+    pub(super) fn forget(&self, session_id: SessionId) {
+        lock(&self.overlaps).retain(|(id, _), _| *id != session_id);
+    }
+
     /// Starts with no commands in progress.
     pub(super) fn new(appender: Arc<SessionEventAppender>) -> Self {
         Self {

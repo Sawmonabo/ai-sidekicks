@@ -1,0 +1,241 @@
+//! A caller can abandon a guest write before the guest finishes. Keep its
+//! owner protected until the final reply or that exact server's retirement.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::de::DeserializeOwned;
+use sidekicks_contracts::place::WslPlace;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use super::{Channel, GuestWrites, LaunchPolicy, connect, host, live_channel, lock, stopping};
+use crate::Spawner;
+use crate::wsl::{CALL_DEADLINE, Operation};
+
+/// A relocation needs the existing server and exclusive access to its owner.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WritePolicy {
+    /// A foreground action may start the distribution.
+    AllowBoot,
+    /// Maintenance uses only the current live channel.
+    RunningOnly,
+    /// No later writer can use an owner while a rename is still outstanding.
+    Relocate,
+}
+
+/// Whether this server could still write in the selected data-relative folder.
+pub(in crate::wsl) fn has_pending(
+    spawner: &Spawner,
+    channel: &Channel,
+    owner: Option<&Path>,
+) -> bool {
+    let Ok(host) = host(spawner) else {
+        return false;
+    };
+    !channel.retired.is_cancelled()
+        && lock(&host.unfinished).iter().any(|(folder, writes)| {
+            owner.is_none_or(|path| path == folder)
+                && writes
+                    .iter()
+                    .any(|write| Arc::ptr_eq(&write.retired, &channel.retired))
+        })
+}
+
+/// After closing admission, verify that every guest which could still write
+/// into this data-relative folder has finished. None covers the whole mount.
+/// This check neither starts nor stops a distribution.
+pub fn check_writes(spawner: &Spawner, owner: Option<&Path>) -> io::Result<()> {
+    let Ok(host) = host(spawner) else {
+        return Ok(());
+    };
+    let mut unfinished = lock(&host.unfinished);
+    unfinished.retain(|_, pending| {
+        pending.retain(|writes| !writes.retired.is_cancelled());
+        !pending.is_empty()
+    });
+    if owner.map_or(!unfinished.is_empty(), |path| unfinished.contains_key(path)) {
+        return Err(io::Error::other(
+            "a distribution has not confirmed its file writes",
+        ));
+    }
+    Ok(())
+}
+
+/// Like [check_writes], but tries to confirm retirement of a disconnected
+/// server. Fails while a response is pending or retirement cannot be proved.
+/// Never opens a distribution or touches a live replacement.
+pub async fn confirm_writes(spawner: &Spawner, owner: Option<&Path>) -> io::Result<()> {
+    if check_writes(spawner, owner).is_ok() {
+        return Ok(());
+    }
+    let sessions = lock(&host(spawner)?.sessions).clone();
+    for (place, session) in sessions {
+        let Ok(_exclusive) = session.launching.try_lock() else {
+            continue;
+        };
+        let channel = lock(&session.channel).clone();
+        if let Some(channel) = channel
+            && !channel.is_live()
+            && has_pending(spawner, &channel, owner)
+        {
+            channel.retire(spawner, &place, Instant::now()).await?;
+        }
+    }
+    check_writes(spawner, owner)
+}
+
+/// After a failed rename, check only the pending move of this owner.
+/// Ordinary writes can prevent sending the request without leaving the
+/// folder name uncertain. Fail if the reply or retirement cannot be proved.
+pub async fn confirm_relocations(spawner: &Spawner, owner: &Path) -> io::Result<()> {
+    let host = host(spawner)?;
+    let pending = || {
+        lock(&host.unfinished)
+            .get(owner)?
+            .iter()
+            .find_map(|writes| {
+                let finished = writes.relocation.as_ref()?;
+                (!writes.retired.is_cancelled())
+                    .then(|| (finished.clone(), Arc::clone(&writes.retired)))
+            })
+    };
+    let Some((finished, retired)) = pending() else {
+        return Ok(());
+    };
+    // The original stream still owns the reply. A wake means its reader
+    // ended, so check the receipt before relying on any observed paths.
+    tokio::select! {
+        () = host.shutdown.cancelled() => return Err(stopping()),
+        () = retired.cancelled() => {},
+        result = tokio::time::timeout(CALL_DEADLINE,finished.cancelled()) => result?,
+    }
+    // Retirement can free the owner for ordinary writes before the broader
+    // check returns. Only an outstanding rename leaves its name uncertain.
+    if pending().is_some()
+        && let Err(error) = confirm_writes(spawner, Some(owner)).await
+        && pending().is_some()
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+
+struct Receipt {
+    spawner: Spawner,
+    owner: PathBuf,
+    retired: Arc<CancellationToken>,
+    sent: bool,
+}
+
+impl Receipt {
+    fn reserve(
+        spawner: &Spawner,
+        channel: &Channel,
+        owner: &Path,
+        relocating: bool,
+    ) -> io::Result<Self> {
+        let mut unfinished = lock(&host(spawner)?.unfinished);
+        if !channel.is_live() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        let servers = unfinished.entry(owner.to_path_buf()).or_default();
+        servers.retain(|writes| !writes.retired.is_cancelled());
+        if servers
+            .iter()
+            .any(|writes| relocating || writes.relocation.is_some())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "the capture folder is busy during a move",
+            ));
+        }
+        let retired = Arc::clone(&channel.retired);
+        if let Some(writes) = servers
+            .iter_mut()
+            .find(|writes| Arc::ptr_eq(&writes.retired, &retired))
+        {
+            writes.pending += 1;
+        } else {
+            servers.push(GuestWrites {
+                retired: Arc::clone(&retired),
+                pending: 1,
+                relocation: relocating.then(CancellationToken::new),
+            });
+        }
+        Ok(Self {
+            spawner: spawner.clone(),
+            owner: owner.to_path_buf(),
+            retired,
+            sent: false,
+        })
+    }
+}
+
+impl Drop for Receipt {
+    fn drop(&mut self) {
+        // Only an unsent or acknowledged request can release the owner.
+        // A lost reply leaves a count that only server retirement can clear.
+        let Ok(host) = host(&self.spawner) else {
+            return;
+        };
+        let mut unfinished = lock(&host.unfinished);
+        if let Some(servers) = unfinished.get_mut(&self.owner) {
+            servers.retain_mut(|writes| {
+                if Arc::ptr_eq(&writes.retired, &self.retired) {
+                    if let Some(finished) = &writes.relocation {
+                        finished.cancel();
+                    }
+                    if !self.sent {
+                        writes.pending -= 1;
+                    }
+                }
+                writes.pending != 0
+            });
+            if servers.is_empty() {
+                unfinished.remove(&self.owner);
+            }
+        }
+    }
+}
+
+/// Sends a write under an admitted data-relative owner. The guest reads the optional
+/// payload as a second frame and sends its one reply after the final file call.
+/// A lost caller or a deadline cannot release deletion while that reply is missing.
+pub async fn write_request<T: DeserializeOwned + Send + 'static>(
+    spawner: &Spawner,
+    place: &WslPlace,
+    owner: &Path,
+    operation: &impl Operation,
+    payload: Option<&(impl serde::Serialize + Sync)>,
+    policy: WritePolicy,
+) -> io::Result<T> {
+    let observing = policy != WritePolicy::AllowBoot;
+    let channel = if observing {
+        live_channel(spawner, place).ok_or(io::ErrorKind::NotConnected)?
+    } else {
+        connect(spawner, place, LaunchPolicy::AllowBoot, None).await?
+    };
+    let mut receipt = Receipt::reserve(spawner, &channel, owner, policy == WritePolicy::Relocate)?;
+    let deadline = Instant::now() + CALL_DEADLINE;
+    let mut stream = channel.open(operation, observing).await?;
+    if let Some(payload) = payload {
+        channel.checked(deadline, stream.reply(payload)).await?;
+    }
+    // The final frame was handed straight to h2. Continue reading that same
+    // stream past any caller deadline, including through a long pack or fold.
+    receipt.sent = true;
+    let reply = tokio::spawn(async move {
+        let (mut reader, _sender) = stream.split();
+        let mut received = false;
+        let result = tokio::select! {
+            result = reader.read_completed_reply::<T>(&mut received) => result,
+            () = receipt.retired.cancelled() => Err(io::ErrorKind::BrokenPipe.into()),
+        };
+        receipt.sent = !received;
+        drop(receipt);
+        result
+    });
+    channel.checked(deadline, async { reply.await? }).await
+}

@@ -1,16 +1,54 @@
 //! A run owns both its captures and its working files. Pruning after the write keeps a refused
 //! delete from removing refs and lets the sweep reclaim their objects if folder removal fails.
 
+use std::error::Error;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
+use sidekicks_contracts::daemon::lifecycle::DAEMON_STOP_DRAIN_BOUND_MS;
+use sidekicks_contracts::place::Place;
+use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
+use sidekicks_contracts::workflow::run::id::WorkflowRunId;
+use sidekicks_platforms::wsl::{self, WritePolicy};
+use sidekicks_store::data_folder::workflow_run_folder;
+#[cfg(test)]
+use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_workspace::git::turn_snapshot::folder_work::{CaptureDrain, CaptureHold};
 use sidekicks_workspace::git::turn_snapshot::repack::CapturePacking;
 use sidekicks_workspace::git::turn_snapshot::retention::RunContextKey;
+#[cfg(test)]
+use sidekicks_workspace::git::turn_snapshot::service::TurnSnapshotService;
 use sidekicks_workspace::git::turn_snapshot::service::prune::TurnSnapshotPruneOutcome;
+use sidekicks_workspace::wsl::distribution_place;
 
 use super::{RunToDelete, WorkflowRunDeletion};
 
 impl WorkflowRunDeletion {
+    // Take the session shared before its runs so a purge cannot acquire them
+    // in a different order. Bulk callers supply one session in run ID order.
+    pub(super) async fn drain_captures(
+        &self,
+        runs: &[RunToDelete],
+    ) -> io::Result<(Arc<CaptureHold>, CaptureDrain)> {
+        let (first, rest) = runs.split_first().expect("a delete has at least one run");
+        tokio::time::timeout(Duration::from_millis(DAEMON_STOP_DRAIN_BOUND_MS), async {
+            let data = &self.data_folder;
+            let session = CaptureHold::session(&self.pool, data, first.session_id).await?;
+            let mut drain = CaptureHold::drain_owner(data, first.folder(data)).await?;
+            for run in rest {
+                drain.drain_run(run.folder(data)).await;
+            }
+            for run in runs {
+                let owner = run.folder(Path::new(""));
+                wsl::confirm_writes(self.snapshots.packing().spawner(), Some(&owner)).await?;
+            }
+            Ok((session, drain))
+        })
+        .await?
+    }
+
     /// Removes the refs before the folder, so a failed removal leaves no run behind to pin them.
     pub(super) async fn remove_files(&self, run: RunToDelete) -> Result<(), (PathBuf, io::Error)> {
         let folder = run.folder(&self.data_folder);
@@ -24,7 +62,10 @@ impl WorkflowRunDeletion {
             cause: Some(error),
         } = pruned
         {
-            tracing::warn!(%run_key, ?reason, %error, "the run's snapshot refs could not be pruned before folder removal");
+            tracing::warn!(
+                %run_key, ?reason, error = &error as &(dyn Error + 'static),
+                "the run's snapshot refs could not be pruned before folder removal"
+            );
         }
         remove_captured_run_folder(
             self.snapshots.packing(),
@@ -64,20 +105,28 @@ pub(crate) async fn remove_run_folder(folder: PathBuf) -> Result<(), (PathBuf, i
     }
 }
 
-/// Removes an ended run's folder and its snapshot refs and objects under the same holds that
-/// pack and sweep them. Returns the folder left behind and the reason when removal fails.
+/// Removes an ended run's folder while the caller holds its capture drain.
+/// Returns the folder left behind and the reason when removal fails.
 pub async fn remove_captured_run_folder(
     packing: &CapturePacking,
     folder: PathBuf,
-    place: Option<&sidekicks_contracts::place::Place>,
-    definition: sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId,
-    run: sidekicks_contracts::workflow::run::id::WorkflowRunId,
+    place: Option<&Place>,
+    definition: WorkflowDefinitionId,
+    run: WorkflowRunId,
 ) -> Result<(), (PathBuf, io::Error)> {
-    if let Some(place) = sidekicks_workspace::wsl::distribution_place(place) {
-        sidekicks_platforms::wsl::request::<()>(
+    if let Some(place) = distribution_place(place) {
+        // Pruning may have sent a reclaim mark whose reply was lost.
+        let owner = workflow_run_folder(Path::new(""), &definition, &run);
+        wsl::confirm_writes(packing.spawner(), Some(&owner))
+            .await
+            .map_err(|error| (folder.clone(), error))?;
+        wsl::write_request::<()>(
             packing.spawner(),
             place,
+            &owner,
             &crate::wsl::Request::RemoveFolder(definition, run),
+            None::<&()>,
+            WritePolicy::AllowBoot,
         )
         .await
         .map_err(|error| (folder.clone(), error))?;
@@ -90,13 +139,6 @@ pub async fn remove_captured_run_folder(
     packing.forget_owner(&folder);
     Ok(())
 }
-
-#[cfg(test)]
-use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
-#[cfg(test)]
-use sidekicks_workspace::git::turn_snapshot::service::TurnSnapshotService;
-#[cfg(test)]
-use std::sync::Arc;
 
 /// The test database's snapshot service, sharing the same packing holds as its pruner.
 #[cfg(test)]

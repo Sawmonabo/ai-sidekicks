@@ -2,8 +2,7 @@
 //! and the new mount's insert with its owed first verdict, the workspaces' and listed trees' move,
 //! the other trees' retirement, and for a move to a picked folder the project's folder and the
 //! workspaces' paths inside the old root carried to the new one, with the old common folder
-//! recorded for the carry of its captures after those the old mount still carried; and what the
-//! committed write read back.
+//! recorded for the carry of its captures, and what the committed write read back.
 
 use std::borrow::Cow;
 use std::path::Path;
@@ -22,7 +21,7 @@ use sidekicks_store::database::statement::{
 };
 use sidekicks_store::database::stored_column::returned_parsed;
 
-use super::moved_captures::CAPTURES_MOVED_FROM_METADATA_PATH;
+use super::moved_captures::{CAPTURE_ORIGIN, CAPTURES_MOVED_FROM_METADATA_PATH};
 use crate::folder::moved_path::RebasedWorkspace;
 use crate::git::turn_snapshot::capture_folder::carry::CaptureMove;
 use crate::git::worktree::rows::LIVE_WORKTREE_STATE_PREDICATE;
@@ -225,25 +224,17 @@ const UPDATE_PROJECT_FOLDER_SQL: &str = "UPDATE projects
   WHERE id = (SELECT project_id FROM repo_mounts WHERE id = @new_repo_mount_id)
     AND folder_path <> @canonical_root";
 
-// Only an agreed rename takes the earlier moves forward. If the new move cannot carry them,
-// the older record stays with its own mount until that earlier carry finishes.
+// A Git destination with no eligible source still needs a fresh name. Record
+// that decision beside the previous mount without scheduling a source rename.
 static RECORD_CAPTURES_MOVED_FROM_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE repo_mounts
-    SET metadata = json_set(metadata, '{CAPTURES_MOVED_FROM_METADATA_PATH}', json_insert(
-          coalesce((SELECT metadata -> '{CAPTURES_MOVED_FROM_METADATA_PATH}'
-                      FROM repo_mounts WHERE id = @repo_mount_id), '[]'),
-          '$[#]', json(@capture_move)))
-  WHERE id = @new_repo_mount_id"
-    )
-});
-
-// The old mount's record, taken forward onto the new one above.
-static CLEAR_TAKEN_CARRY_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "UPDATE repo_mounts
-    SET metadata = json_remove(metadata, '{CAPTURES_MOVED_FROM_METADATA_PATH}')
-  WHERE id = @repo_mount_id"
+            SET metadata = CASE WHEN @capture_move IS NULL THEN
+              json_set(metadata, '{CAPTURE_ORIGIN}', json_object('freshFrom', @repo_mount_id))
+            ELSE json_set(metadata,
+              '{CAPTURES_MOVED_FROM_METADATA_PATH}', json_array(json(@capture_move)),
+              '{CAPTURE_ORIGIN}', @repo_mount_id) END
+          WHERE id = @new_repo_mount_id"
     )
 });
 
@@ -384,20 +375,20 @@ pub(super) fn reattach_statements(bindings: &ReattachBindings) -> Vec<WriteState
             vec![new_mount.clone(), canonical_root],
             None,
         ));
-    } else if let Some(step) = &bindings.capture_move {
+    } else {
+        let step = bindings
+            .capture_move
+            .as_ref()
+            .map(|step| serde_json::to_string(step).expect("stored common folders are text"));
         statements.push(statement(
             RECORD_CAPTURES_MOVED_FROM_SQL.as_str(),
             vec![
                 new_mount.clone(),
                 mount.clone(),
-                text_binding(
-                    "@capture_move",
-                    &serde_json::to_string(step).expect("stored common folders are text"),
-                ),
+                nullable_text_binding("@capture_move", step.as_deref()),
             ],
             Some(1),
         ));
-        statements.push(statement(CLEAR_TAKEN_CARRY_SQL.as_str(), vec![mount], None));
     }
     // Last, so every statement position named above holds.
     statements.extend(

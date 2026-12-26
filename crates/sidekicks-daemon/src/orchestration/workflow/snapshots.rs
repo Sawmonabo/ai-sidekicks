@@ -11,19 +11,21 @@ use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
-use sidekicks_session::run::checkout::{read_command_checkout, read_run_checkout};
-use sidekicks_store::data_folder::session_storage_folder;
-use sidekicks_store::data_folder::workflow_run_folder;
+use sidekicks_session::run::checkout::{
+    read_command_checkout, read_run_checkout, read_workflow_run_session,
+};
+use sidekicks_store::data_folder::{session_storage_folder, workflow_run_folder};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_workflow::engine::files::WorkflowFileWrites;
-use sidekicks_workflow::engine::ports::{FinishProcessCapture, ProcessCaptures};
 use sidekicks_workflow::engine::ports::{
-    PortError, RunSnapshotPoints, WorkflowRunSnapshotPointRequest,
+    FinishProcessCapture, PortError, ProcessCaptures, RunSnapshotPoints,
+    WorkflowRunSnapshotPointRequest,
 };
 use sidekicks_workspace::git::turn_snapshot::capture::CheckoutCaptureInput;
 use sidekicks_workspace::git::turn_snapshot::command_capture::CommandCaptureService;
+use sidekicks_workspace::git::turn_snapshot::folder_work::CaptureHold;
 use sidekicks_workspace::git::turn_snapshot::refs::RunSnapshotPoint;
 use sidekicks_workspace::git::turn_snapshot::repack::CapturePacking;
 use sidekicks_workspace::git::turn_snapshot::retention::RunContextKey;
@@ -37,6 +39,8 @@ enum RunSnapshotPointError {
     ReadUnreached(#[from] DatabaseReadError),
     #[error("the workflow run's checkout could not be read")]
     CheckoutUnread(#[from] rusqlite::Error),
+    #[error("the workflow run no longer owns this folder")]
+    RunMissing,
     #[error("the workflow run's snapshot {snapshot_ref} was not written: {cause}")]
     CaptureFailed { snapshot_ref: String, cause: String },
     #[error("the canceled branches' checkout could not be captured: {0}")]
@@ -63,20 +67,26 @@ impl WorkflowRunSnapshotPoints {
         &self,
         definition_id: WorkflowDefinitionId,
         run_id: WorkflowRunId,
-    ) -> Result<Option<(Option<Place>, CheckoutCaptureInput)>, RunSnapshotPointError> {
-        let checkout = self
+    ) -> Result<Option<(Option<Place>, CheckoutCaptureInput, Arc<CaptureHold>)>, PortError> {
+        let folder = workflow_run_folder(&self.data_folder, &definition_id, &run_id);
+        let hold = CaptureHold::owner(&self.data_folder, &folder)?;
+        let (session, checkout) = self
             .reads
-            .read(ReadLength::Short, move |reader| {
-                read_run_checkout(reader, RunContextKey::from(run_id))
-                    .map_err(RunSnapshotPointError::from)
-            })
+            .read(
+                ReadLength::Short,
+                move |reader| -> Result<_, RunSnapshotPointError> {
+                    let session = read_workflow_run_session(reader, run_id, definition_id)?
+                        .ok_or(RunSnapshotPointError::RunMissing)?;
+                    Ok((session, read_run_checkout(reader, run_id.into())?))
+                },
+            )
             .await?;
+        // A failed purge can leave the checkout intact. Once admitted, the
+        // run's own hold keeps the purge waiting through the last pack.
+        let _session = CaptureHold::session(&self.reads, &self.data_folder, session).await?;
         Ok(checkout.map(|checkout| {
-            let input = checkout.capture(
-                workflow_run_folder(&self.data_folder, &definition_id, &run_id),
-                Timestamp::now(),
-            );
-            (checkout.place, input)
+            let input = checkout.capture(folder, Timestamp::now());
+            (checkout.place, input, hold)
         }))
     }
 }
@@ -93,7 +103,8 @@ impl RunSnapshotPoints for WorkflowRunSnapshotPoints {
                 workflow_run_id,
                 point,
             } = request;
-            let Some((place, checkout)) = service.checkout(definition_id, workflow_run_id).await?
+            let Some((place, checkout, hold)) =
+                service.checkout(definition_id, workflow_run_id).await?
             else {
                 return Ok(());
             };
@@ -104,10 +115,16 @@ impl RunSnapshotPoints for WorkflowRunSnapshotPoints {
                     point,
                 },
             };
+            let snapshots = Arc::clone(&service.snapshots);
             match service
-                .snapshots
-                .capture_turn_snapshot(place.as_ref(), &input)
-                .await
+                .packing
+                .folder_work()
+                .finish_capture(Arc::clone(&hold), async move {
+                    snapshots
+                        .capture_turn_snapshot(place.as_ref(), &input, hold)
+                        .await
+                })
+                .await?
             {
                 TurnSnapshotCaptureOutcome::Captured { .. }
                 | TurnSnapshotCaptureOutcome::AlreadyCaptured { .. } => Ok(()),
@@ -130,14 +147,21 @@ impl RunSnapshotPoints for WorkflowRunSnapshotPoints {
         workflow_run_id: WorkflowRunId,
     ) -> BoxFuture<'_, Result<Option<GitObjectId>, PortError>> {
         Box::pin(async move {
-            let Some((place, checkout)) = self.checkout(definition_id, workflow_run_id).await?
+            let Some((place, checkout, hold)) =
+                self.checkout(definition_id, workflow_run_id).await?
             else {
                 return Ok(None);
             };
+            let snapshots = Arc::clone(&self.snapshots);
             match self
-                .snapshots
-                .capture_checkout_tree(place.as_ref(), workflow_run_id, &checkout)
-                .await
+                .packing
+                .folder_work()
+                .finish_capture(hold, async move {
+                    snapshots
+                        .capture_checkout_tree(place.as_ref(), workflow_run_id, &checkout)
+                        .await
+                })
+                .await?
             {
                 CheckoutTreeOutcome::Captured { tree, .. } => Ok(Some(tree)),
                 CheckoutTreeOutcome::Failed { cause, .. } => {
@@ -157,6 +181,7 @@ impl ProcessCaptures for WorkflowRunSnapshotPoints {
     ) -> BoxFuture<'_, Result<FinishProcessCapture, PortError>> {
         Box::pin(async move {
             let run_id = step.workflow_run_id;
+            let hold = CaptureHold::session(&self.reads, &self.data_folder, session_id).await?;
             let checkout = self
                 .reads
                 .read(ReadLength::Short, move |reader| {
@@ -177,15 +202,21 @@ impl ProcessCaptures for WorkflowRunSnapshotPoints {
                 });
                 return Ok(finish);
             };
-            let mut input = checkout.capture(
+            let input = checkout.capture(
                 session_storage_folder(&self.data_folder, &session_id),
                 Timestamp::now(),
             );
             let place = checkout.place;
-            let before = self
-                .captures
-                .capture_before(place.as_ref(), &input)
-                .await
+            let captures = Arc::clone(&self.captures);
+            let (before, place, mut input) = self
+                .packing
+                .folder_work()
+                .finish_capture(hold, async move {
+                    let before = captures.capture_before(place.as_ref(), &input).await;
+                    (before, place, input)
+                })
+                .await?;
+            let before = before
                 .map_err(|step| format!("Could not capture files before the step ({step:?})."))?;
             input.source = before.source.clone();
             let window = writes.step_process(
@@ -194,29 +225,41 @@ impl ProcessCaptures for WorkflowRunSnapshotPoints {
             );
             let captures = Arc::clone(&self.captures);
             let packing = Arc::clone(&self.packing);
+            let reads = Arc::clone(&self.reads);
+            let data = self.data_folder.clone();
             let finish: FinishProcessCapture = Box::new(move || {
                 Box::pin(async move {
-                    input.captured_at = Timestamp::now();
-                    let after = captures
-                        .capture_after(
-                            place.as_ref(),
-                            &input,
-                            &before.tree,
-                            &before.evidence,
-                            before.shadow_paths(),
-                        )
-                        .await;
-                    let recorded = match &after {
-                        Ok(after) => window.finish(&after.changes, Some(&step.node_id)).await,
-                        Err(_) => Ok(()),
-                    };
-                    drop(window);
-                    packing.pack(place.as_ref(), &before.objects).await;
-                    let after = after.map_err(|step| {
-                        format!("Could not capture files after the step ({step:?}).")
-                    })?;
-                    packing.pack(place.as_ref(), &after.capture.objects).await;
-                    recorded
+                    // The process between these two captures may need to stop
+                    // before a purge can drain. Never hold admission across it.
+                    let hold = CaptureHold::session(&reads, &data, session_id).await?;
+                    let work = packing.folder_work().clone();
+                    work.finish_capture(hold, async move {
+                        input.captured_at = Timestamp::now();
+                        let after = captures
+                            .capture_after(
+                                place.as_ref(),
+                                &input,
+                                &before.tree,
+                                &before.evidence,
+                                before.shadow_paths(),
+                            )
+                            .await;
+                        let recorded = match &after {
+                            Ok(after) => window.finish(&after.changes, Some(&step.node_id)).await,
+                            Err(_) => Ok(()),
+                        };
+                        drop(window);
+                        let location = place
+                            .as_ref()
+                            .map(|place| (place, input.owner_folder.as_path()));
+                        packing.pack(location, &before.objects).await;
+                        let after = after.map_err(|step| {
+                            format!("Could not capture files after the step ({step:?}).")
+                        })?;
+                        packing.pack(location, &after.capture.objects).await;
+                        recorded
+                    })
+                    .await?
                 })
             });
             Ok(finish)

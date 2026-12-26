@@ -9,8 +9,9 @@ use rusqlite::{Connection, OptionalExtension, named_params};
 use sidekicks_contracts::repo::folders::{RepoMountMoveRequest, RepoMountReattachResponse};
 use sidekicks_contracts::repo::mount::{RepoMountHealth, RepoMountId, WorkspaceState};
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use tokio_util::sync::CancellationToken;
 
-use super::{ReattachTarget, RepoMountReattachError, RepoMountReattachService};
+use super::{ReattachTarget, RepoMountReattachError, RepoMountReattachService, ensure_requested};
 use crate::folder::moved_path::{WORKSPACE_PATH_COLUMNS, WorkspacePaths};
 use crate::repo::errors::RepoRefusal;
 use crate::repo::mount::service::wire_root;
@@ -51,7 +52,9 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
     pub async fn move_to_folder(
         &self,
         request: &RepoMountMoveRequest,
+        cancellation: &CancellationToken,
     ) -> Result<RepoMountReattachResponse, RepoMountReattachError> {
+        ensure_requested(cancellation)?;
         let repo_mount_id = request.repo_mount_id;
         let mount = self.require_project_mount(repo_mount_id).await?;
         match self.probe_health(&mount).await? {
@@ -121,7 +124,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
             root_commit,
             rebased_workspaces,
         };
-        self.commit(&mount, target).await
+        self.commit(&mount, target, cancellation).await
     }
 }
 

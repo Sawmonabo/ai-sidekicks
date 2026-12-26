@@ -36,6 +36,9 @@ pub(super) struct Channel {
     disconnected: CancellationToken,
     exited: CancellationToken,
     clean_exit: Arc<AtomicBool>,
+    // An individual channel can be replaced after an unsuccessful relay exit.
+    // Only a clean exit or a confirmed server stop settles unfinished writes.
+    pub(super) retired: Arc<CancellationToken>,
     running: Weak<Mutex<Option<Running>>>,
     #[cfg(windows)]
     process: ProcessRecord,
@@ -114,6 +117,8 @@ pub(super) async fn handshake(
     let close = disconnected.clone();
     let exited = CancellationToken::new();
     let child_exited = exited.clone();
+    let retired = Arc::new(CancellationToken::new());
+    let clean_retirement = Arc::clone(&retired);
     let driver = AbortOnDropHandle::new(tokio::spawn(async move {
         // The HTTP/2 peer may close stdout before exiting. Keep the Job handle and wait
         // alive until the relay really ends, even if the connection is already gone.
@@ -146,6 +151,9 @@ pub(super) async fn handshake(
         match status {
             Ok(status) => {
                 clean.store(status.success(), Ordering::Release);
+                if status.success() {
+                    clean_retirement.cancel();
+                }
                 child_exited.cancel();
                 if !status.success() {
                     tracing::warn!(%status, "the WSL server exited early");
@@ -196,6 +204,7 @@ pub(super) async fn handshake(
         clean_exit,
         disconnected,
         exited,
+        retired,
         #[cfg(windows)]
         process,
         #[cfg(windows)]
@@ -254,7 +263,10 @@ impl Channel {
                 self.disconnected.cancel();
             }
         }
-        if timeout_at(deadline, self.exited.cancelled()).await.is_ok() {
+        if self.retired.is_cancelled()
+            || (timeout_at(deadline, self.exited.cancelled()).await.is_ok()
+                && !super::client::has_pending(spawner, self, None))
+        {
             return Ok(());
         }
         self.disconnected.cancel();
@@ -271,10 +283,13 @@ impl Channel {
             Err(io::ErrorKind::TimedOut.into())
         };
         self.driver.abort();
+        if result.is_ok() {
+            self.retired.cancel();
+        }
         result
     }
 
-    async fn checked<T>(
+    pub(super) async fn checked<T>(
         &self,
         deadline: Instant,
         work: impl Future<Output = io::Result<T>>,

@@ -12,13 +12,14 @@ use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_platforms::{
-    create_new_private_folder, create_private_folder, os_text_bytes, os_text_stable_bytes,
-    path_from_program_output, remove_tree, rename_replacing,
+    create_new_private_folder, create_private_folder, entry_identity, is_folder_beneath,
+    os_text_bytes, os_text_stable_bytes, path_from_program_output, remove_tree,
+    rename_without_replacing,
 };
 use sidekicks_std::cleanup_failures::CleanupFailures;
+use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::random_hex::random_hex;
 
-use self::carry::PendingCarry;
 use crate::folder::canonical_path::canonical_folder_path;
 use crate::git::process::{GitCall, GitError, GitRunner};
 use crate::git::turn_snapshot::capture::{ObjectFormat, UnrecognizedObjectFormat};
@@ -96,6 +97,8 @@ pub(crate) struct CaptureFolder {
     /// The repository's common object folder, which a write reads the history it builds on from,
     /// as one quoted entry of git's alternate list.
     repository_objects: Option<PathBuf>,
+    /// The unquoted original binding that a queued pack can resolve after a move.
+    binding: Option<(RepoMountId, PathBuf)>,
     /// Whether this open made the folder, so it holds nothing an earlier daemon run left.
     is_made_in_this_run: bool,
     /// The file work in owners' folders the stop waits for, which every blocking write in this
@@ -119,6 +122,92 @@ fn plain_folder_name(lineage_id: RepoMountId) -> String {
     base16ct::lower::encode_string(&digest.finalize())
 }
 
+// Published with the bare repository, so a file, a link, a partial folder
+// or another project's store cannot be mistaken for a completed capture.
+fn lineage_marker(lineage: RepoMountId) -> String {
+    format!(".lineage-{}", lineage.text().as_str())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Use {
+    Vacant,
+    Owned,
+    Occupied,
+}
+
+struct CaptureName {
+    name: String,
+    path: PathBuf,
+    state: Use,
+}
+
+impl CaptureName {
+    // A collision permanently retires that spelling for this owner. Only a
+    // sibling marker changes. The occupant and everything beneath it stay put.
+    async fn retire(&self, work: &OwnerFolderWork) -> io::Result<()> {
+        let marker = self.path.with_extension("occupied");
+        joined(
+            work.run_blocking(move || match create_new_private_folder(&marker) {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+                result => result,
+            })
+            .await,
+        )
+    }
+
+    async fn read(owner: &Path, lineage: RepoMountId, primary: &str) -> io::Result<Self> {
+        let owner = owner.to_owned();
+        let captures = owner.join(CAPTURES_SEGMENT);
+        let mut name = primary.to_owned();
+        joined(
+            tokio::task::spawn_blocking(move || {
+                if entry_identity(&owner)
+                    .none_if_missing()?
+                    .is_some_and(|entry| !entry.is_folder)
+                    || entry_identity(&captures)
+                        .none_if_missing()?
+                        .is_some_and(|entry| !entry.is_folder)
+                {
+                    return Err(io::Error::other("the captures folder is not a directory"));
+                }
+                for _ in 0..MAX_CAPTURE_NAMES {
+                    let path = captures.join(&name);
+                    if entry_identity(&path.with_extension("occupied"))
+                        .none_if_missing()?
+                        .is_some()
+                    {
+                        name = base16ct::lower::encode_string(&Sha256::digest(name.as_bytes()));
+                        continue;
+                    }
+                    let state = match entry_identity(&path).none_if_missing()? {
+                        None => Use::Vacant,
+                        Some(entry)
+                            if entry.is_folder
+                                && is_folder_beneath(
+                                    &captures,
+                                    &Path::new(&name).join(lineage_marker(lineage)),
+                                )?
+                                && is_folder_beneath(&path, Path::new(OBJECTS_SEGMENT))?
+                                && entry_identity(&path.join(INDEXES_SEGMENT))
+                                    .none_if_missing()?
+                                    .is_none_or(|entry| entry.is_folder) =>
+                        {
+                            Use::Owned
+                        }
+                        Some(_) => Use::Occupied,
+                    };
+                    return Ok(Self { name, path, state });
+                }
+                Err(io::Error::other("all capture names are occupied"))
+            })
+            .await,
+        )
+    }
+}
+
+// Bound the search even if the storage directory was populated by another program.
+const MAX_CAPTURE_NAMES: usize = 16;
+
 impl CaptureFolder {
     /// Whether this folder owns all its objects and uses no repository as an alternate.
     pub(crate) fn is_plain(&self) -> bool {
@@ -131,8 +220,7 @@ impl CaptureFolder {
     /// object format, with automatic gc and maintenance off, and reused when present; one made here
     /// answers so from [`is_made_in_this_run`](Self::is_made_in_this_run). A repository whose move
     /// `packing` still carries opens at its new folder's name, once the owner's folder is carried
-    /// there. Fails as git or the file system does, and with `AlreadyExists` when that carry finds
-    /// both names taken.
+    /// there or recorded as left behind. Fails as Git or the file system does.
     pub(crate) async fn open_or_create(
         git: &GitRunner,
         place: Option<&Place>,
@@ -141,96 +229,154 @@ impl CaptureFolder {
         repository: &Path,
         lineage_id: RepoMountId,
     ) -> Result<Self, CaptureFolderError> {
-        let mut located = Self::locate(packing, owner, repository, lineage_id)
+        packing
+            .carries()
+            .wait(lineage_id)
             .await
             .map_err(CaptureFolderError::Io)?;
-        let is_present = tokio::fs::try_exists(&located.capture_folder.folder)
+        let (primary, plain) = primary_name(owner, repository, lineage_id)
             .await
             .map_err(CaptureFolderError::Io)?;
-        if !is_present {
+        let work = packing.folder_work();
+        for _ in 0..MAX_CAPTURE_NAMES {
+            let candidate = CaptureName::read(owner, lineage_id, &primary)
+                .await
+                .map_err(CaptureFolderError::Io)?;
+            if candidate.state == Use::Occupied {
+                candidate
+                    .retire(work)
+                    .await
+                    .map_err(CaptureFolderError::Io)?;
+                continue;
+            }
+            let mut folder = Self::at_name(&candidate.path, repository, plain, lineage_id, work)
+                .map_err(CaptureFolderError::Io)?;
+            if candidate.state == Use::Owned {
+                return Ok(folder);
+            }
             let captures = owner.join(CAPTURES_SEGMENT);
-            located
-                .capture_folder
-                .create(git, place, &located.repository, &captures, &located.name)
-                .await?;
-            located.capture_folder.is_made_in_this_run = true;
+            match folder
+                .create(
+                    git,
+                    place,
+                    repository,
+                    &captures,
+                    &candidate.name,
+                    lineage_id,
+                )
+                .await
+            {
+                Ok(()) => {
+                    folder.is_made_in_this_run = true;
+                    return Ok(folder);
+                }
+                Err(error) => {
+                    // Re-evaluate the winner through the same ownership check.
+                    if CaptureName::read(owner, lineage_id, &primary)
+                        .await
+                        .map_err(CaptureFolderError::Io)?
+                        .state
+                        == Use::Vacant
+                    {
+                        return Err(error);
+                    }
+                }
+            }
         }
-        Ok(located.capture_folder)
+        Err(CaptureFolderError::Io(io::Error::other(
+            "the capture name kept changing",
+        )))
     }
 
-    /// The capture folder [`open_or_create`](Self::open_or_create) would open for `owner` and the
-    /// repository whose common git folder is `repository` in the mount lineage `lineage_id`,
-    /// carried as it would carry it, or `None` when it was never made; nothing is made and no git
-    /// runs. Fails as the file system does.
+    /// Opens only a complete capture owned by this lineage. A reader never
+    /// creates a folder or retries a move. Fails for inaccessible storage.
     pub(crate) async fn open_existing(
         packing: &CapturePacking,
         owner: &Path,
         repository: &Path,
         lineage_id: RepoMountId,
     ) -> io::Result<Option<Self>> {
-        let located = Self::locate(packing, owner, repository, lineage_id).await?;
-        let is_present = tokio::fs::try_exists(&located.capture_folder.folder).await?;
-        Ok(is_present.then_some(located.capture_folder))
-    }
-
-    // Where the capture folder of `owner` and `repository` in the lineage `lineage_id` is, made or
-    // not; its name carries the lineage, so only a carry of that lineage is met and another project
-    // at an old folder of a moved one opens its own folder. A name on a carry `packing` holds is
-    // carried first, from each old name oldest first, so no folder opens at the new name while an
-    // old one holds the repository's captures, and a stored old common folder reads the newest
-    // one's objects. A name on a carry whose move's write is out waits for it, so nothing is
-    // renamed for a move that is then refused.
-    async fn locate(
-        packing: &CapturePacking,
-        owner: &Path,
-        repository: &Path,
-        lineage_id: RepoMountId,
-    ) -> io::Result<LocatedCaptureFolder> {
-        // A plain folder has no external object store or path-dependent name to carry on move.
-        let plain = plain_capture_folder(owner, lineage_id);
-        if repository == plain {
-            return Ok(LocatedCaptureFolder {
-                name: plain_folder_name(lineage_id),
-                capture_folder: Self::new(plain, None, packing.folder_work())?,
-                repository: repository.to_path_buf(),
-            });
-        }
-        let carries = packing.carries();
-        let name = capture_folder_name(lineage_id, repository).await?;
-        let captures = owner.join(CAPTURES_SEGMENT);
-        loop {
-            match carries.pending(&name) {
-                None => {
-                    return Ok(LocatedCaptureFolder {
-                        capture_folder: Self::new(
-                            captures.join(&name),
-                            Some(&repository.join(OBJECTS_SEGMENT)),
-                            packing.folder_work(),
-                        )?,
-                        repository: repository.to_path_buf(),
-                        name,
-                    });
+        let mut common = packing
+            .carries()
+            .settled(lineage_id, owner, repository)
+            .await?;
+        for _ in 0..2 {
+            let plain = common == plain_capture_folder(owner, lineage_id);
+            let primary = if plain {
+                plain_folder_name(lineage_id)
+            } else {
+                carry::recorded_name(None, lineage_id, &common)?
+                    .as_str()
+                    .to_owned()
+            };
+            let candidate = CaptureName::read(owner, lineage_id, &primary).await?;
+            match candidate.state {
+                Use::Owned => {
+                    return Self::at_name(
+                        &candidate.path,
+                        &common,
+                        plain,
+                        lineage_id,
+                        packing.folder_work(),
+                    )
+                    .map(Some);
                 }
-                Some(PendingCarry::Awaited(write)) => drop(write.lock().await),
-                Some(PendingCarry::Written(carry)) => {
-                    let to = captures.join(carry.new_name());
-                    for old_name in carry.old_names() {
-                        packing
-                            .move_capture_folder(&captures.join(old_name), &to)
-                            .await?;
+                Use::Occupied => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "the capture name belongs to another entry",
+                    ));
+                }
+                Use::Vacant => {
+                    // The rename may have landed between lookup and open. Never
+                    // report missing refs on the strength of a stale location.
+                    let current = packing
+                        .carries()
+                        .settled(lineage_id, owner, &common)
+                        .await?;
+                    if current == common {
+                        return Ok(None);
                     }
-                    return Ok(LocatedCaptureFolder {
-                        capture_folder: Self::new(
-                            to,
-                            Some(&carry.moved_to().join(OBJECTS_SEGMENT)),
-                            packing.folder_work(),
-                        )?,
-                        repository: carry.moved_to().to_path_buf(),
-                        name: carry.new_name().to_owned(),
-                    });
+                    common = current;
                 }
             }
         }
+        Err(io::Error::other(
+            "the capture folder moved again during the read",
+        ))
+    }
+
+    fn at_name(
+        folder: &Path,
+        repository: &Path,
+        plain: bool,
+        lineage: RepoMountId,
+        work: &OwnerFolderWork,
+    ) -> io::Result<Self> {
+        if plain {
+            Self::new(folder.to_owned(), None, work)
+        } else {
+            let mut opened = Self::for_repository(folder, repository, work)?;
+            opened.binding = Some((lineage, repository.to_owned()));
+            Ok(opened)
+        }
+    }
+
+    /// The original binding for a pack queued before a project move.
+    pub(super) fn binding(&self) -> Option<(RepoMountId, &Path)> {
+        self.binding
+            .as_ref()
+            .map(|(lineage, common)| (*lineage, common.as_path()))
+    }
+
+    /// Bind the capture store to the repository that supplies its borrowed objects.
+    /// Fails when Git cannot represent a path in its object search list.
+    pub(super) fn for_repository(
+        folder: &Path,
+        repository: &Path,
+        work: &OwnerFolderWork,
+    ) -> io::Result<Self> {
+        Self::new(folder.into(), Some(&repository.join(OBJECTS_SEGMENT)), work)
     }
 
     // The capture folder at the git folder `folder`, attaching the object folder
@@ -243,6 +389,7 @@ impl CaptureFolder {
         let objects = folder.join(OBJECTS_SEGMENT);
         Ok(Self {
             objects_alternate: quote_alternate(&objects)?,
+            binding: None,
             repository_objects: repository_objects.map(quote_alternate).transpose()?,
             objects,
             folder,
@@ -314,6 +461,7 @@ impl CaptureFolder {
         repository: &Path,
         captures: &Path,
         name: &str,
+        lineage: RepoMountId,
     ) -> Result<(), CaptureFolderError> {
         let suffix = random_hex(PARTIAL_NAME_BYTES).map_err(CaptureFolderError::PartialName)?;
         let partial = captures.join(format!("{name}.{suffix}.{PARTIAL_EXTENSION}"));
@@ -332,7 +480,10 @@ impl CaptureFolder {
                 let (from, to) = (partial.clone(), self.folder.clone());
                 joined(
                     self.work
-                        .run_blocking(move || rename_replacing(&from, &to))
+                        .run_blocking(move || {
+                            create_new_private_folder(&from.join(lineage_marker(lineage)))?;
+                            rename_without_replacing(&from, &to)
+                        })
                         .await,
                 )
                 .map_err(CaptureFolderError::Io)
@@ -343,15 +494,6 @@ impl CaptureFolder {
             return Ok(());
         };
         let removed = joined(self.work.run_blocking(move || remove_tree(&partial)).await);
-        // A folder another maker renamed in first is a whole one, so this maker only lost the
-        // place to it.
-        if removed.is_ok()
-            && tokio::fs::try_exists(&self.folder)
-                .await
-                .map_err(CaptureFolderError::Io)?
-        {
-            return Ok(());
-        }
         Err(CaptureFolderError::Setup(Box::new(CleanupFailures::new(
             failure,
             removed.err().into_iter().collect(),
@@ -429,11 +571,16 @@ impl CaptureFolder {
     }
 }
 
-// A capture folder found, the common git folder it reads objects from and its name.
-struct LocatedCaptureFolder {
-    capture_folder: CaptureFolder,
-    repository: PathBuf,
-    name: String,
+async fn primary_name(
+    owner: &Path,
+    repository: &Path,
+    lineage: RepoMountId,
+) -> io::Result<(String, bool)> {
+    if repository == plain_capture_folder(owner, lineage) {
+        Ok((plain_folder_name(lineage), true))
+    } else {
+        Ok((capture_folder_name(lineage, repository).await?, false))
+    }
 }
 
 /// Whether `folder` is a capture folder by its path: its name is 64 lowercase hex digits and its
@@ -502,12 +649,19 @@ pub(crate) async fn real_path_name(folder: &Path) -> io::Result<String> {
 // The sha256 of `prefix`, when given, then `folder`'s real path, as lowercase hex.
 async fn hashed_real_path(prefix: Option<&[u8]>, folder: &Path) -> io::Result<String> {
     let real_folder = canonical_folder_path(folder).await?;
+    Ok(path_digest(
+        prefix,
+        &os_text_stable_bytes(real_folder.as_os_str()),
+    ))
+}
+
+fn path_digest(prefix: Option<&[u8]>, bytes: &[u8]) -> String {
     let mut digest = Sha256::new();
     if let Some(prefix) = prefix {
         digest.update(prefix);
     }
-    digest.update(os_text_stable_bytes(real_folder.as_os_str()));
-    Ok(base16ct::lower::encode_string(&digest.finalize()))
+    digest.update(bytes);
+    base16ct::lower::encode_string(&digest.finalize())
 }
 
 /// `--git-dir=<folder>`, the argument that runs a call against the git folder `folder`.

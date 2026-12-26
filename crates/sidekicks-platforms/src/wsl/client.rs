@@ -26,6 +26,10 @@ use super::{
 };
 use crate::Spawner;
 
+mod writes;
+pub(super) use writes::has_pending;
+pub use writes::{WritePolicy, check_writes, confirm_relocations, confirm_writes, write_request};
+
 pub(super) const LIST_DEADLINE: Duration = Duration::from_secs(5);
 const RETRY_AFTER: Duration = Duration::from_hours(1);
 const BACKOFF_MS: [u64; 5] = [100, 300, 1000, 3000, 10_000];
@@ -81,6 +85,14 @@ pub(super) struct Host {
     health: Mutex<Health>,
     inventory: AsyncMutex<Option<(Instant, Vec<Distribution>)>>,
     sessions: Mutex<HashMap<WslPlace, Arc<Session>>>,
+    // A lost reply leaves only the exact server's retirement as evidence.
+    unfinished: Mutex<HashMap<PathBuf, Vec<GuestWrites>>>,
+}
+
+struct GuestWrites {
+    retired: Arc<CancellationToken>,
+    pending: usize,
+    relocation: Option<CancellationToken>,
 }
 
 #[derive(Default)]
@@ -125,6 +137,7 @@ pub fn configure(spawner: &Spawner, storage: RuntimeConfig) -> io::Result<()> {
             health: Mutex::default(),
             inventory: AsyncMutex::default(),
             sessions: Mutex::default(),
+            unfinished: Mutex::default(),
         })
         .map_err(|_duplicate| io::Error::other("the WSL host is already configured"))
 }

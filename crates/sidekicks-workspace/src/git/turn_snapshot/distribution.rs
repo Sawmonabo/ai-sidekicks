@@ -15,6 +15,7 @@ use sidekicks_platforms::wsl::{self, WslStream};
 use sidekicks_std::keyed_lock::KeyedLock;
 
 use super::capture::{CheckoutCaptureInput, GitFloorReports};
+use super::capture_folder::carry::CaptureCarry;
 use super::capture_folder::{CaptureFolder, plain_capture_folder};
 use super::command_capture::CommandCaptureService;
 use super::command_capture::evidence::FileEvidence;
@@ -99,6 +100,8 @@ pub(crate) enum Task {
         checkout: PathBuf,
         common: Option<PathBuf>,
     },
+    /// Move one owner's captures under the guest's packing locks.
+    Relocate(PathBuf, Box<CaptureCarry>),
     /// One capture of the supplied checkout.
     Capture(Box<CheckoutCaptureInput>, Capture),
     /// A pack runs after the caller has recorded the snapshot.
@@ -153,21 +156,27 @@ pub(super) async fn verify(
 
 impl CommandCaptureService {
     /// Serializes with checkout setup on Windows, then with other captures on the distribution.
-    pub(super) async fn request_capture<T: DeserializeOwned>(
+    pub(super) async fn request_capture<T: DeserializeOwned + Send + 'static>(
         &self,
         distribution: &WslPlace,
         input: &CheckoutCaptureInput,
         operation: Capture,
     ) -> io::Result<T> {
+        self.packing.carries().wait(input.lineage_id).await?;
         let mut checkout = input.clone();
         checkout.owner_folder = wsl::data_relative(self.git.spawner(), &checkout.owner_folder)?;
         let place = Place::Wsl(distribution.clone());
         let key = folder_key(&self.git, Some(&place), &checkout.source.checkout_root).await?;
         let _hold = self.checkout_lock.acquire(key).await;
-        request(
-            &self.git,
+        let owner = checkout.owner_folder.clone();
+        let task = Task::Capture(Box::new(checkout), operation);
+        wsl::write_request(
+            self.git.spawner(),
             distribution,
-            Task::Capture(Box::new(checkout), operation),
+            &owner,
+            &Request(Work::Snapshot(task)),
+            None::<&()>,
+            wsl::WritePolicy::AllowBoot,
         )
         .await
     }
@@ -183,12 +192,23 @@ impl CapturePacking {
         lineage: RepoMountId,
     ) -> io::Result<Option<CaptureFolder>> {
         if let Some(distribution) = distribution_place(place) {
-            return request(
-                self.git(),
-                distribution,
-                Task::Open(Location::new(self.git(), owner, common, lineage)?),
-            )
-            .await;
+            let open = async |common: &Path| {
+                request(
+                    self.git(),
+                    distribution,
+                    Task::Open(Location::new(self.git(), owner, common, lineage)?),
+                )
+                .await
+            };
+            let common = self.carries().settled(lineage, owner, common).await?;
+            let folder: Option<CaptureFolder> = open(&common).await?;
+            if folder.is_none() {
+                let moved = self.carries().settled(lineage, owner, &common).await?;
+                if moved != common {
+                    return open(&moved).await;
+                }
+            }
+            return Ok(folder);
         }
         CaptureFolder::open_existing(self, owner, common, lineage).await
     }
@@ -203,10 +223,16 @@ impl CapturePacking {
         run: RunContextKey,
     ) -> io::Result<()> {
         if let Some(distribution) = distribution_place(place) {
-            return request(
-                self.git(),
+            let common = self.carries().settled(lineage, owner, common).await?;
+            let location = Location::new(self.git(), owner, &common, lineage)?;
+            let relative = location.owner.clone();
+            return wsl::write_request(
+                self.spawner(),
                 distribution,
-                Task::Mark(Location::new(self.git(), owner, common, lineage)?, run),
+                &relative,
+                &Request(Work::Snapshot(Task::Mark(location, run))),
+                None::<&()>,
+                wsl::WritePolicy::RunningOnly,
             )
             .await;
         }
@@ -223,14 +249,16 @@ impl CapturePacking {
         pass: Pass,
     ) -> io::Result<super::repack::CaptureFolderSweep> {
         let location = Location::new(self.git(), owner, common, lineage)?;
-        let mut stream = wsl::open(
-            self.git().spawner(),
+        let relative = location.owner.clone();
+        wsl::write_request(
+            self.spawner(),
             distribution,
+            &relative,
             &Request(Work::Snapshot(Task::Sweep(location))),
+            Some(&pass),
+            wsl::WritePolicy::RunningOnly,
         )
-        .await?;
-        stream.reply(&pass).await?;
-        stream.read_reply().await
+        .await
     }
 }
 
@@ -269,6 +297,12 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
             .await?;
             stream.reply(&identity).await
         }
+        Task::Relocate(relative, carry) => {
+            let owner = mounted(data, &relative)?;
+            require_absolute(carry.moved_to())?;
+            carry.relocate_here(&recorder.packing, &owner).await?;
+            stream.reply(&()).await
+        }
         Task::Capture(input, operation) => {
             let mut checkout = *input;
             checkout.owner_folder = mounted(data, &checkout.owner_folder)?;
@@ -279,8 +313,10 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
             }
             match operation {
                 Capture::Start => {
-                    let bound = recorder.capture_session_start(None, &checkout).await?;
-                    stream.reply(&bound).await
+                    let (bound, pack) = recorder.capture_session_start(None, &checkout).await?;
+                    stream
+                        .reply(&(bound.map_err(|error| error.to_string()), pack))
+                        .await
                 }
                 Capture::Write(point) => {
                     let written = recorder
@@ -315,8 +351,9 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
             }
         }
         Task::Pack(commit) => {
-            recorder.packing.pack(None, &commit).await;
-            stream.reply(&()).await
+            stream
+                .reply(&recorder.packing.pack_here(None, &commit).await)
+                .await
         }
         Task::Open(location) => {
             let (owner, common, lineage) = location.folders(data)?;

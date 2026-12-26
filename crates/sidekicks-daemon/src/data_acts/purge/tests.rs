@@ -34,6 +34,7 @@ use sidekicks_recovery::stop_intent::{StopIntent, StopIntentFile};
 use sidekicks_session::changes::{
     SESSION_CHANGES_STATEMENT_CAPACITY, SessionChangeError, SessionChanges,
 };
+use sidekicks_session::checkpoints::command_windows::{CommandWindows, CommandWindowsDeps};
 use sidekicks_session::conversations::SESSION_CONVERSATIONS_STATEMENT_CAPACITY;
 use sidekicks_session::conversations::purge::ConversationPurge;
 use sidekicks_session::directory::list_feed::SessionListFeed;
@@ -45,6 +46,7 @@ use sidekicks_session::run::engine::test_fixture::test_engine;
 use sidekicks_session::run::live_count::test_log::counted_log;
 use sidekicks_session::service::SessionService;
 use sidekicks_shell::test_table::{TableFixture, table_fixture};
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -58,6 +60,7 @@ use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 use sidekicks_workspace::event_emitter::WorkspaceEventEmitter;
 use sidekicks_workspace::git::process::test_git_runner;
 use sidekicks_workspace::git::turn_snapshot::capture::GitFloorReports;
+use sidekicks_workspace::git::turn_snapshot::command_capture::CommandCaptureService;
 use sidekicks_workspace::git::turn_snapshot::repack::CapturePacking;
 use sidekicks_workspace::git::worktree::occupancy::MountOccupancyReader;
 use sidekicks_workspace::managed::service::{ManagedWorkspaceService, ManagedWorkspaceSignals};
@@ -230,7 +233,7 @@ pub(crate) async fn test_purge(
     ));
     let project_rules = Arc::new(ApprovalRules::new(
         Arc::clone(&reads),
-        appender,
+        Arc::clone(&appender),
         machine_id.clone(),
         Box::new(|_rule| async { Ok(()) }.boxed()),
         Arc::new(ShellLineReadingBound::new(1024)),
@@ -242,6 +245,22 @@ pub(crate) async fn test_purge(
         Arc::new(ProjectSessionActivityReader::new(&StoredPlanHolds)),
         Arc::new(FoldersThere),
     );
+    let floor = Arc::new(GitFloorReports::default());
+    let packing = Arc::new(CapturePacking::new(test_git_runner(), Arc::clone(&floor)));
+    let command_windows = Arc::new(CommandWindows::new(CommandWindowsDeps {
+        appender,
+        file_writes: Default::default(),
+        pool: Arc::clone(&reads),
+        writer: Arc::clone(&log.writer),
+        captures: Arc::new(CommandCaptureService::new(
+            test_git_runner(),
+            Arc::new(KeyedLock::new()),
+            Arc::clone(&packing),
+            floor,
+        )),
+        packing: Arc::clone(&packing),
+        data_folder: home.path().to_path_buf(),
+    }));
     let purge = SessionPurge::new(SessionPurgeDeps {
         messages: std::sync::Weak::new(),
         writer: Arc::clone(&log.writer),
@@ -255,10 +274,8 @@ pub(crate) async fn test_purge(
         conversations,
         managed_workspaces,
         data_folder: home.path().to_path_buf(),
-        packing: Arc::new(CapturePacking::new(
-            test_git_runner(),
-            Arc::new(GitFloorReports::default()),
-        )),
+        packing,
+        command_windows,
         project_rules,
         list_feed,
         project_list_feed: Arc::new(ProjectListFeed::new(Arc::new(projects), &log.followers)),

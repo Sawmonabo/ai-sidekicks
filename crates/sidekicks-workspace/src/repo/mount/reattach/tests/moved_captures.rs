@@ -10,6 +10,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{CAN_OPEN_INSIDE_UNREADABLE_FOLDER, is_superuser, make_unreadable};
 use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
+use tokio_util::sync::CancellationToken;
 
 use super::{RUN_ID, ReattachFixture, SECOND_SESSION_ID};
 use crate::execution_root::test_fixture::{MOUNT_ID, SESSION_ID};
@@ -188,10 +189,8 @@ async fn a_move_without_a_carry_leaves_old_captures_and_starts_new_ones() {
     }
 }
 
-// A move that commits while an older carry of the same mount is between its read and its write,
-// and whose own carry reads the rows before that older write, leaves every row at the newest
-// folder and no record: the older write is refused once the move took its record forward. Killed
-// by an older write that rewrites the rows to the middle folder, which the newer carry then misses.
+// A second move that overlaps a recovery settles the previous step first.
+// Neither caller may leave the rows at the middle folder or a move pending.
 #[tokio::test]
 async fn a_carry_a_newer_move_overtook_leaves_every_row_at_the_newest_folder() {
     let fixture = ReattachFixture::new().await;
@@ -230,7 +229,11 @@ async fn a_carry_a_newer_move_overtook_leaves_every_row_at_the_newest_folder() {
                 .expect("the path is short"),
             place: None,
         };
-        async move { service.move_to_folder(&request).await }
+        async move {
+            service
+                .move_to_folder(&request, &CancellationToken::new())
+                .await
+        }
     });
     newer_paused
         .reached
@@ -497,9 +500,15 @@ async fn stop_before_the_carry(
     captured: &CapturedBeforeMove,
     new_common: &Path,
 ) -> UncarriedCaptures {
-    let step = CaptureMove::resolve(moved_lineage(), &captured.old_common, new_common)
-        .await
-        .expect("the capture names resolve");
+    let step = CaptureMove::resolve(
+        &fixture.roots.git,
+        None,
+        moved_lineage(),
+        &captured.old_common,
+        new_common,
+    )
+    .await
+    .expect("the capture names resolve");
     let record = serde_json::to_string(&[step]).expect("the move serializes");
     fixture
         .roots

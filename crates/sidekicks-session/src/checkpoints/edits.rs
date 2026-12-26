@@ -20,7 +20,7 @@ use sidekicks_store::database::stored_column::returned_integer;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use sidekicks_workspace::git::process::GitRunner;
-use sidekicks_workspace::git::turn_snapshot::folder_work::OwnerFolderWork;
+use sidekicks_workspace::git::turn_snapshot::folder_work::{CaptureHold, OwnerFolderWork};
 use tokio::task::JoinError;
 
 use self::admission::Selection;
@@ -35,9 +35,9 @@ use crate::run::checkout::RunCheckout;
 mod admission;
 mod receipt;
 
-/// The newest checkpoint, caller, live runs, checkout, native helper and managed folder.
+/// Session state, newest checkpoint, caller, runs, checkout, native helper and managed folder.
 #[cfg(test)]
-const EDIT_CHECKPOINTS_STATEMENT_CAPACITY: usize = 6;
+const EDIT_CHECKPOINTS_STATEMENT_CAPACITY: usize = 7;
 
 /// Why the checkpoint an edit falls under could not be read; that edit is not recorded.
 #[derive(Debug, thiserror::Error)]
@@ -142,7 +142,12 @@ impl EditCheckpoints {
 
     // Keep every edit's own before-image. Undo selects the first one but checks
     // continuity through later writes, including a failed capture of the same path.
-    async fn record(&self, selected: Arc<Selection>, capture: EditCapture) -> Option<EditReceipt> {
+    async fn record(
+        &self,
+        selected: Arc<Selection>,
+        capture: EditCapture,
+        hold: Arc<CaptureHold>,
+    ) -> Option<EditReceipt> {
         let request = &selected.request;
         let session_id = request.session_id;
         let tool_call_id = &request.tool_call_id;
@@ -189,7 +194,13 @@ impl EditCheckpoints {
                 )
                 .await?;
                 let (copied, parent) = self
-                    .keep(session_id, &path, &held.checkout, &mut pending)
+                    .keep(
+                        session_id,
+                        &path,
+                        &held.checkout,
+                        &mut pending,
+                        Arc::clone(&hold),
+                    )
                     .await?;
                 if let FileCopyOutcome::Gone { creation_mode } = &copied {
                     held.creation_mode = *creation_mode;
@@ -259,28 +270,37 @@ impl EditCheckpoints {
         path: &Path,
         checkout: &RunCheckout,
         pending: &mut Option<PendingCopy>,
+        capture: Arc<CaptureHold>,
     ) -> Result<(FileCopyOutcome, FilesystemPath), EditCopyError> {
         let hold = COPIES_LOCK.read(session_id).await;
+        let path = path.to_path_buf();
+        let source = checkout.source.clone();
         let (parent, copied, guard) = if let Some(distribution) =
             sidekicks_workspace::wsl::distribution_place(checkout.place.as_ref())
         {
-            let (parent, copied) = CopyStore::keep_in_distribution(
-                self.git.spawner(),
-                distribution,
-                session_id,
-                path,
-                &checkout.source,
-            )
-            .await
-            .map_err(FileCopyError::Io)?;
-            let guard = PendingCopy::new(hold, &copied, session_id);
-            (parent, copied, guard)
+            let distribution = distribution.clone();
+            let git = self.git.clone();
+            self.folder_work
+                .finish_capture(capture, async move {
+                    let (parent, copied) = CopyStore::keep_in_distribution(
+                        git.spawner(),
+                        &distribution,
+                        session_id,
+                        &path,
+                        &source,
+                    )
+                    .await
+                    .map_err(FileCopyError::Io)?;
+                    let guard = PendingCopy::new(hold, &copied, session_id);
+                    Ok::<_, EditCopyError>((parent, copied, guard))
+                })
+                .await
+                .map_err(FileCopyError::Io)??
         } else {
             let owner_folder = session_storage_folder(&self.data_folder, &session_id);
-            let path = path.to_path_buf();
-            let source = checkout.source.clone();
             self.folder_work
                 .run_blocking(move || {
+                    let _capture = capture;
                     let copies = CopyStore::open(&owner_folder).map_err(EditCopyError::Folder)?;
                     let (parent, copied) = copies.keep_file_copy(&source, &path)?;
                     let guard = PendingCopy::new(hold, &copied, session_id);
@@ -301,6 +321,16 @@ impl EditCheckpoint for EditCheckpoints {
     fn admit(&self, request: EditCheckpointRequest) -> BoxFuture<'_, Option<AdmittedEdit<'_>>> {
         Box::pin(async move {
             let session_id = request.session_id;
+            let hold = CaptureHold::session(&self.reads, &self.data_folder, session_id)
+                .await
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        %session_id,
+                        error=error as &(dyn Error + 'static),
+                        "could not admit an edit capture"
+                    );
+                })
+                .ok()?;
             let selected = self
                 .select(request)
                 .await
@@ -321,7 +351,7 @@ impl EditCheckpoint for EditCheckpoints {
                         .map(|checkout| checkout.source.clone())
                 }),
                 record: Box::new(move |capture| {
-                    Box::pin(self.record(Arc::clone(&selected), capture))
+                    Box::pin(self.record(Arc::clone(&selected), capture, Arc::clone(&hold)))
                 }),
             })
         })

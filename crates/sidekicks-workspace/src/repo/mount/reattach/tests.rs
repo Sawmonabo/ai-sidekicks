@@ -20,6 +20,7 @@ use sidekicks_ipc::domain_error::{DomainError, refusal_fields};
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
+use tokio_util::sync::CancellationToken;
 
 use super::{
     RepoMountReattachError, RepoMountReattachService, RepoMountReattachServiceDeps,
@@ -125,9 +126,12 @@ impl ReattachFixture {
         repo_mount_id: &str,
     ) -> Result<RepoMountReattachResponse, RepoMountReattachError> {
         self.service
-            .reattach(&RepoMountRequest {
-                repo_mount_id: RepoMountId::new(repo_mount_id).expect("the id is a UUID"),
-            })
+            .reattach(
+                &RepoMountRequest {
+                    repo_mount_id: RepoMountId::new(repo_mount_id).expect("the id is a UUID"),
+                },
+                &CancellationToken::new(),
+            )
             .await
     }
 
@@ -137,12 +141,15 @@ impl ReattachFixture {
         folder: &Path,
     ) -> Result<RepoMountReattachResponse, RepoMountReattachError> {
         self.service
-            .move_to_folder(&RepoMountMoveRequest {
-                repo_mount_id: RepoMountId::new(repo_mount_id).expect("the id is a UUID"),
-                local_path: FilesystemPath::new(folder.to_string_lossy().into_owned())
-                    .expect("the path is short"),
-                place: None,
-            })
+            .move_to_folder(
+                &RepoMountMoveRequest {
+                    repo_mount_id: RepoMountId::new(repo_mount_id).expect("the id is a UUID"),
+                    local_path: FilesystemPath::new(folder.to_string_lossy().into_owned())
+                        .expect("the path is short"),
+                    place: None,
+                },
+                &CancellationToken::new(),
+            )
             .await
     }
 
@@ -284,9 +291,12 @@ async fn a_run_that_starts_after_the_checks_refuses_the_write_naming_its_agent()
         let service = Arc::clone(&fixture.service);
         async move {
             service
-                .reattach(&RepoMountRequest {
-                    repo_mount_id: RepoMountId::new(MOUNT_ID).expect("the id is a UUID"),
-                })
+                .reattach(
+                    &RepoMountRequest {
+                        repo_mount_id: RepoMountId::new(MOUNT_ID).expect("the id is a UUID"),
+                    },
+                    &CancellationToken::new(),
+                )
                 .await
         }
     });

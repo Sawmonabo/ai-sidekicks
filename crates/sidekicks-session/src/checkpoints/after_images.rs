@@ -240,6 +240,7 @@ fn planned_files(
         "SELECT v.path, v.sequence, v.kind, v.copy_hash, v.permissions, v.after_image
            FROM checkpoint_versions v JOIN session_checkpoints c ON c.checkpoint_id=v.checkpoint_id
           WHERE c.session_id=? AND c.checkpoint_id=? AND v.leg=? AND v.window_id IS NULL
+            AND v.move_origin IS NULL
             AND NOT EXISTS (
                  SELECT 1 FROM checkpoint_uncaptured_turns missing
                   WHERE missing.run_id=c.run_id AND missing.turn_number=c.turn_number
@@ -406,7 +407,7 @@ pub async fn complete_patch<'hold>(
                 sql: "DELETE FROM checkpoint_versions
                       WHERE checkpoint_id = @point AND sequence = @sequence
                         AND path = @path AND leg = @leg
-                        AND window_id IS NULL AND after_image = @image"
+                        AND window_id IS NULL AND after_image = @image AND move_origin IS NULL"
                     .into(),
                 bindings: StatementBindings::Named(vec![
                     text_binding("@point", claim.snapshot_id.as_str()),

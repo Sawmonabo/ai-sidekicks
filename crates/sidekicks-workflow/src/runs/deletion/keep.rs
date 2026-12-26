@@ -12,7 +12,7 @@ use sidekicks_store::database::statement::{StatementBindings, WriteStatement, te
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 
 use crate::not_found::WorkflowNotFound;
-use crate::runs::deletion::{WorkflowRunDeletion, WorkflowRunDeletionError};
+use crate::runs::deletion::{RunLookup, WorkflowRunDeletion, WorkflowRunDeletionError};
 
 // Sets or clears one run's Keep mark.
 const KEEP_SQL: &str = "UPDATE workflow_runs SET kept = @kept WHERE id = @workflow_run_id";
@@ -25,7 +25,7 @@ impl WorkflowRunDeletion {
         keep_set: WorkflowRunKeepSet,
     ) -> Result<WorkflowRunKeepSet, WorkflowRunDeletionError> {
         let workflow_run_id = keep_set.workflow_run_id;
-        let run = self.read_run(workflow_run_id).await?;
+        let run = self.read_run(workflow_run_id, RunLookup::Keep).await?;
         let changed = SessionEventDraft::of_session(
             run.session_id,
             &SessionEvent::WorkflowRunKeepChanged(WorkflowRunKeepChangedPayload {

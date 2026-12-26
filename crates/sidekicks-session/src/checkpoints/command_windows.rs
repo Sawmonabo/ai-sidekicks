@@ -38,6 +38,7 @@ use sidekicks_workspace::git::turn_snapshot::command_capture::evidence::FileEvid
 use sidekicks_workspace::git::turn_snapshot::command_capture::{
     CommandCapture as CheckoutCapture, CommandCaptureService,
 };
+use sidekicks_workspace::git::turn_snapshot::folder_work::CaptureHold;
 use sidekicks_workspace::git::turn_snapshot::repack::{CapturePacking, CapturedCommit};
 use sidekicks_workspace::git::turn_snapshot::retention::RunContextKey;
 use sidekicks_workspace::working_folder::WorkingFolderReadError;
@@ -219,6 +220,8 @@ enum WindowFailure {
     Blocking(#[from] JoinError),
     #[error("the daemon is stopping, so no window opens")]
     Stopping,
+    #[error("the session could not accept a capture")]
+    Admission(#[source] io::Error),
 }
 
 impl CommandWindows {
@@ -326,13 +329,6 @@ impl CommandWindows {
         Ok(open.len())
     }
 
-    /// Deletes `session_id`'s shadows that are retired and used by no window or version, under its
-    /// shadow lock, and removes each one's clone once the delete committed, answering whether it
-    /// ran through. Never fails: a failure is logged, and the next reclaim finds the shadows again.
-    pub async fn reclaim_unused_shadows(&self, session_id: SessionId) -> bool {
-        self.recorder.reclaim_unused_shadows(session_id).await
-    }
-
     /// Opens no window from now on and settles once every call's work under way has ended. A stop
     /// dropped before then, as the daemon's stop drops it at its bound, ends every call's work
     /// where it stands: a close cut short leaves its window's row open, which the next start
@@ -358,11 +354,16 @@ impl CommandCapture for CommandWindows {
         let recorder = Arc::clone(&self.recorder);
         async move {
             let session_id = start.session_id;
+            let hold = recorder
+                .begin_command(session_id)
+                .await
+                .map_err(capture_failed)?;
             let opening = {
                 // Holds the stop's wait until the open is spawned or, the tracker closed, refused.
                 let _spawning = recorder.tasks.token();
-                (!recorder.tasks.is_closed())
-                    .then(|| recorder.spawn_until_cut(Arc::clone(&recorder).open(start)))
+                (!recorder.tasks.is_closed()).then(|| {
+                    recorder.spawn_until_cut(Arc::clone(&recorder).open(start, Arc::clone(&hold)))
+                })
             };
             let Some(opening) = opening else {
                 recorder.mark_failed(session_id);
@@ -432,6 +433,34 @@ impl CommandCapture for CommandWindows {
 }
 
 impl WindowRecorder {
+    async fn admit(&self, session_id: SessionId) -> Result<Arc<CaptureHold>, WindowFailure> {
+        CaptureHold::session(&self.pool, &self.data_folder, session_id)
+            .await
+            .map_err(WindowFailure::Admission)
+    }
+
+    // Both the open and the fallback for a command run without a window
+    // must report failed coverage while purge is still excluded.
+    async fn begin_command(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Arc<CaptureHold>, WindowFailure> {
+        let hold = CaptureHold::session_owner(&self.data_folder, session_id)
+            .map_err(WindowFailure::Admission)?;
+        match hold.session_present(&self.pool, session_id).await {
+            Ok(true) => Ok(hold),
+            Ok(false) => Err(WindowFailure::Admission(io::Error::other(
+                "the session cannot accept captures",
+            ))),
+            Err(error) => {
+                self.mark_failed(session_id);
+                tracing::warn!(%session_id, error = &error as &(dyn std::error::Error + 'static),
+                    "the session could not be checked for a command capture");
+                Err(WindowFailure::Admission(error))
+            }
+        }
+    }
+
     fn capture_input(&self, session_id: SessionId, checkout: &RunCheckout) -> CheckoutCaptureInput {
         checkout.capture(
             session_storage_folder(&self.data_folder, &session_id),
@@ -445,6 +474,7 @@ impl WindowRecorder {
     async fn open(
         self: Arc<Self>,
         start: CommandWindowStart,
+        hold: Arc<CaptureHold>,
     ) -> Result<CommandWindowId, CommandWindowOpenError> {
         let session_id = start.session_id;
         let apart_run = start.apart_run;
@@ -511,9 +541,14 @@ impl WindowRecorder {
             let place = checkout.place.clone();
             let packing = Arc::clone(&self.packing);
             let objects = capture.objects.clone();
+            let hold = Arc::clone(&hold);
             // Off the path: the wrapper is let go once this answers.
             self.spawn_until_cut(async move {
-                packing.pack(place.as_ref(), &objects).await;
+                let _hold = hold;
+                let location = place
+                    .as_ref()
+                    .map(|place| (place, input.owner_folder.as_path()));
+                packing.pack(location, &objects).await;
             });
             BeforeCapture {
                 shadows: capture.shadow_paths(),
@@ -553,6 +588,9 @@ impl WindowRecorder {
     // the session marked failed where no row can name the command.
     async fn record_uncovered_command(self: Arc<Self>, start: CommandWindowStart) {
         let session_id = start.session_id;
+        let Ok(_hold) = self.begin_command(session_id).await else {
+            return;
+        };
         let apart_run = start.apart_run;
         let found = self
             .pool
@@ -714,11 +752,6 @@ impl WindowRecorder {
         let places = Arc::new(Mutex::new(places));
         lock(&self.shadow_places).insert(session_id, Arc::clone(&places));
         Ok(places)
-    }
-
-    // Marks `session_id`'s capture failed until its next capture succeeds.
-    fn mark_failed(&self, session_id: SessionId) {
-        lock(&self.failed_sessions).insert(session_id);
     }
 
     // Spawns `work` as a call's work the stop waits for, ended where it stands by `cut` and never

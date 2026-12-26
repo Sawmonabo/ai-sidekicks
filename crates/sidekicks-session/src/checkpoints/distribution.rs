@@ -69,9 +69,15 @@ impl CopyStore {
         path: &Path,
         source: &CheckoutSource,
     ) -> io::Result<(PathBuf, FileCopyOutcome)> {
-        let mut stream = wsl::open(spawner, distribution, &Request(Work::Keep(session))).await?;
-        stream.reply(&(source, path)).await?;
-        stream.read_reply().await
+        wsl::write_request(
+            spawner,
+            distribution,
+            &session_storage_folder(Path::new(""), &session),
+            &Request(Work::Keep(session)),
+            Some(&(source, path)),
+            wsl::WritePolicy::AllowBoot,
+        )
+        .await
     }
 }
 
@@ -177,9 +183,15 @@ pub(super) async fn take(
     folders: Vec<VolumeFolder>,
     update: ShadowUpdate,
 ) -> io::Result<UpdatedShadows> {
-    let mut stream = wsl::open(git.spawner(), place, &Request(Work::Take(session))).await?;
-    stream.reply(&(folders, update)).await?;
-    stream.read_reply().await
+    wsl::write_request(
+        git.spawner(),
+        place,
+        &session_storage_folder(Path::new(""), &session),
+        &Request(Work::Take(session)),
+        Some(&(folders, update)),
+        wsl::WritePolicy::AllowBoot,
+    )
+    .await
 }
 
 /// Removes clones left unnamed by the committed delete without waking a sleeping distribution.
@@ -190,19 +202,19 @@ pub(super) async fn reclaim(
     folders: Vec<VolumeFolder>,
     unused: Vec<Shadow>,
 ) -> io::Result<()> {
-    wsl::request_if_running::<()>(
+    wsl::write_request(
         git.spawner(),
         place,
+        &session_storage_folder(Path::new(""), &session),
         &Request(Work::Reclaim {
             session,
             folders,
             unused,
         }),
+        None::<&()>,
+        wsl::WritePolicy::RunningOnly,
     )
-    .await?
-    .ok_or_else(|| {
-        io::Error::other("The distribution stopped before its clones could be reclaimed.")
-    })
+    .await
 }
 
 /// Reads the same post-write evidence as a native checkout, without crossing path formats.
