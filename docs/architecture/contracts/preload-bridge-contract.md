@@ -158,13 +158,12 @@ interface PlatformBridge {
   window: {
     // the window used last at the last quit, a new id on a first launch; the hidden console document opens it first and keys the kept layout by window ids
     readonly lastUsedWindowId: string;
-    // the appearance chosen: main mirrors the scheme into the platform and the View menu, keeps the record and paints first frames from `grounds`
-    setAppearance(
-      appearance: Pick<AppearanceRecord, "theme" | "scheme" | "textSize" | "transcriptWidth">,
-      grounds: { light: string; dark: string },
-    ): Promise<void>;
-    // the appearance record, to the console document, the change it made itself included
-    subscribeAppearance(handler: (record: AppearanceRecord) => void): Unsubscribe;
+    // Main applies the scheme and paints first frames from the theme's grounds.
+    // A failed save rejects the call and leaves the scheme in effect.
+    setAppearance(choice: AppearanceChoice, grounds: AppearanceGrounds): Promise<void>;
+    // The current appearance on subscription and on every change, including a failure
+    // to save the active scheme.
+    subscribeAppearance(handler: (painted: PaintedAppearance) => void): Unsubscribe;
     // one window's minimum size, summed from the console's width tokens and set again when the text size changes
     setMinimumSize(windowId: string, size: { width: number; height: number }): Promise<void>;
     // The first window waits for these measurements. Text size changes update them for later opens.
@@ -186,16 +185,22 @@ interface PlatformBridge {
     // app links subscribes to them first so the held link arrives before any waiting picker.
     // Reporting layout readiness alone leaves a held link for its subscriber.
     markLayoutReady(): Promise<void>;
-    // a session view dragged by its title past its window's edge: the id of the app's window under a point on the screen, hit-tested by main against its registry's window bounds, never the hidden console window; null over the desktop or another app
-    findWindowAt(point: { x: number; y: number }): Promise<string | null>;
-    // the drag passed every window: main starts moving the window the renderer opened for the torn-off view, keeping the point the title was grabbed at under the pointer
-    startTearOff(windowId: string, grabOffset: { x: number; y: number }): Promise<void>;
-    // one pointer move during a tear-off: main moves the torn-off window to the pointer's point on the screen
-    moveTearOff(point: { x: number; y: number }): void;
-    // released over the desktop or canceled: main stops moving the torn-off window and leaves it where it is
-    endTearOff(): Promise<void>;
-    // released over another of the app's windows: main stops moving any torn-off window and brings that window forward, while the renderer moves the view into its row and closes the window the view left if it holds no view
-    dockView(targetWindowId: string): Promise<void>;
+    // Bring an open window forward, open the installed menu below its caption or paste into
+    // its focused field. Each call does nothing if the window has already closed.
+    bringForward(windowId: string): Promise<void>;
+    showApplicationMenu(windowId: string): Promise<void>;
+    paste(windowId: string): Promise<void>;
+    // Main samples the pointer and checks session windows in front-to-back order, skipping
+    // hidden, minimized and moving windows. A hit gives the window id and the horizontal
+    // offset from its content's left edge. On a miss, main moves the floating window, if
+    // supplied, to keep the grip under the pointer and returns null. The renderer docks the
+    // view. On Wayland the renderer uses native drag and drop instead of this call.
+    trackViewDrag(request: {
+      readonly candidates: readonly string[];
+      readonly moving?: string;
+      readonly gripX: number;
+      readonly gripY: number;
+    }): Promise<{ readonly windowId: string; readonly x: number } | null>;
     // a `sidekicks://` address or a notification click, which main hands over for the renderer to route; main holds the latest one until the console document first subscribes, which receives it first, once
     subscribeToNavigationRequest(handler: (request: NavigationRequest) => void): Unsubscribe;
   };
