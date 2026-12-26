@@ -3,7 +3,7 @@
 //! its last timer lets go.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::SystemTime;
 
 use futures::FutureExt as _;
@@ -13,8 +13,8 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::{JobCondition, ScheduleError, ScheduledJobHandle, Scheduler};
 use tokio::sync::Notify;
 
-use super::WINDOW_START_JOB;
-use crate::account::registry::RegisteredAccount;
+use super::{TurnPurpose, WINDOW_START_JOB};
+use crate::account::registry::{AccountSettingsChange, HealthObserver, RegisteredAccount};
 use crate::account::wake_helper::MachineWakeHelper;
 
 struct Timer {
@@ -25,6 +25,8 @@ struct Timer {
 #[derive(Default)]
 struct Timers {
     accounts: HashMap<ProviderAccountId, Timer>,
+    // The account's home serializes paid reads. A later one always gets a new identity.
+    admissions: HashMap<ProviderAccountId, (TurnPurpose, Arc<()>)>,
     pending: BTreeSet<u64>,
     updating: bool,
 }
@@ -147,6 +149,50 @@ impl WindowSchedule {
                 timer.handle.cancel();
             }
             self.idle.notify_waiters();
+        }
+    }
+
+    /// Whether the observer still accepts work after the provider's setup waits.
+    pub(super) fn is_running(&self) -> bool {
+        lock(&self.timers).is_some()
+    }
+
+    /// Issue one revocable dispatch identity while account publication is held. Stopping
+    /// drops the entire set, including a turn that is waiting on its provider's launcher.
+    pub(super) fn admit(&self, id: &ProviderAccountId, purpose: TurnPurpose) -> Option<Weak<()>> {
+        let mut timers = lock(&self.timers);
+        let timers = timers.as_mut()?;
+        let claim = Arc::new(());
+        let admission = Arc::downgrade(&claim);
+        timers.admissions.insert(id.clone(), (purpose, claim));
+        Some(admission)
+    }
+
+    /// A window opt-out leaves ordinary token checks alone. Only the explicit check
+    /// survives a freshness opt-out. A retired credential withdraws any unsent request.
+    pub(in crate::account::observer) fn withdraw(
+        &self,
+        id: &ProviderAccountId,
+        settings: Option<&AccountSettingsChange>,
+    ) {
+        let mut timers = lock(&self.timers);
+        let Some(timers) = timers.as_mut() else {
+            return;
+        };
+        if let Some((purpose, _)) = timers.admissions.get(id) {
+            let keep = match (purpose, settings) {
+                (TurnPurpose::Limits(writer, _), Some(change)) => {
+                    *writer == HealthObserver::Probe || change.probe_enabled != Some(false)
+                }
+                (TurnPurpose::Window, Some(change)) => {
+                    change.probe_enabled != Some(false)
+                        && change.window_start_enabled != Some(false)
+                }
+                (_, None) => false,
+            };
+            if !keep {
+                timers.admissions.remove(id);
+            }
         }
     }
 

@@ -6,17 +6,17 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
-use std::future::ready;
+use std::future::poll_fn;
 use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use secrecy::SecretString;
 use serde::Serialize;
 use serde_json::value::RawValue;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
@@ -26,7 +26,6 @@ use sidekicks_platforms::{
     ChildEnd, ChildExit, PinnedProcess, ProgramStart, Spawner, pin_child_process, secret_pipe,
 };
 use sidekicks_provider::child_ending::ChildEnds;
-use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::child_records::{
     ChildSecret, DaemonChildRecords, RecordedChild, spawn_recorded_child,
 };
@@ -45,6 +44,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 use tokio::time::{Instant, timeout, timeout_at};
 
+pub(crate) use self::account::ClaudeLaunchToken;
 use self::account::ClaudeProcessAccount;
 use self::child::own_child;
 use self::stdin::{ClaudeInputWriter, LineGuard};
@@ -86,14 +86,6 @@ const CLAUDE_INITIALIZE_TOTAL_DEADLINE: Duration = Duration::from_mins(10);
 
 /// How a Claude Code process ended: its exit, or the failure that kept its exit from being read.
 pub(crate) type ClaudeProcessEnd = Result<ProcessExit, Arc<io::Error>>;
-
-/// Retain the selected payer or probe folders even when no token is supplied.
-#[derive(Default)]
-pub(crate) struct ClaudeLaunchToken {
-    /// A pasted token takes precedence over a token read from the account.
-    pub(crate) value: Option<SecretString>,
-    selection: Option<ClaudeProbeFolders>,
-}
 
 /// What one Claude Code process runs and for whom.
 pub(crate) struct ClaudeProcessLaunch {
@@ -277,21 +269,6 @@ struct ProcessExitSettlement {
     listener: Arc<dyn ClaudeProcessListener>,
 }
 
-impl ClaudeLaunchToken {
-    /// Bind the process to its original payer, independently of the configuration home.
-    pub(crate) fn for_account(folders: ProviderAccountFolders) -> Self {
-        Self::for_probe(ClaudeProbeFolders::for_account(folders), None)
-    }
-
-    /// Bind any supplied or subsequently resolved token to the probe's selected folders.
-    pub(crate) fn for_probe(selection: ClaudeProbeFolders, value: Option<SecretString>) -> Self {
-        Self {
-            selection: Some(selection),
-            value,
-        }
-    }
-}
-
 impl ClaudeCodeProcess {
     /// Starts the process on `spawner`'s thread, recorded in `child_records` until its reap and
     /// its spawn counted in `registry`, with its reader handing what it writes to `listener` and
@@ -366,7 +343,11 @@ impl ClaudeCodeProcess {
         };
         let settings_document = settings_document.expect("the settings document always serializes");
         let mut arguments = launch.arguments;
-        let ClaudeLaunchToken { value, selection } = launch.token.unwrap_or_default();
+        let ClaudeLaunchToken {
+            value,
+            selection,
+            window,
+        } = launch.token.unwrap_or_default();
         let continuation = turn_holds.as_mut().and_then(|holds| {
             launch.environment.append(&mut holds.resume_environment);
             holds.continuation.take()
@@ -412,8 +393,23 @@ impl ClaudeCodeProcess {
                     .as_ref()
                     .map(|token| (CLAUDE_OAUTH_TOKEN_DESCRIPTOR_VARIABLE, token)),
                 check,
-                ready(Ok(())),
-                std::future::pending(),
+                async {
+                    if let Some(receipt) = &window {
+                        receipt.begin_turn()?;
+                    }
+                    Ok(())
+                },
+                // The guest needs both complete frames. Recheck after any wait for
+                // the socket up to and including the final secret frame.
+                poll_fn(|_| {
+                    if window.as_ref().is_some_and(|receipt| {
+                        receipt.is_withdrawn() || Instant::now() >= receipt.deadline()
+                    }) {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                }),
             )
             .await
             .map_err(ClaudeLaunchError::Spawn)?;
@@ -492,6 +488,9 @@ impl ClaudeCodeProcess {
                     }
                     if let Some(dispatch) = continuation {
                         intent.carry_continue(dispatch)?;
+                    }
+                    if let Some(receipt) = window {
+                        intent.carry_window(receipt)?;
                     }
                     Ok(())
                 },

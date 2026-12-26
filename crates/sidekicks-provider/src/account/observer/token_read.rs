@@ -5,11 +5,15 @@
 //! turn's spend is written as a usage row of its own and, since it also starts the account's closed
 //! windows, as the account's last window-start turn.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::ProviderAuthMode;
 
-use crate::account::observer::{ObserverShared, ProviderAccountObserverError};
+use crate::account::observer::window_start::TurnPurpose;
+use crate::account::observer::{
+    AccountReading, ObserverShared, ProviderAccountObserverError, ladder, log_read_failure,
+};
 use crate::account::registry::RegisteredAccount;
 use crate::account::token_custody::TokenCustodyError;
 use crate::driver::ProviderAccountFolders;
@@ -29,28 +33,59 @@ impl ObserverShared {
     }
 
     /// Reads `account`'s limits by `legs`' turn in `folders` on its sealed token, bounded, and
-    /// writes the turn's spend; answers the turn's reading, `None` where the turn failed or took
-    /// too long. Fails when the token cannot be read or the spend cannot be written.
+    /// writes the turn's spend and health. A withdrawn turn produces no reading.
+    /// Fails when the token cannot be read or either write fails.
     pub(super) async fn read_token_limits(
-        &self,
+        self: &Arc<Self>,
         account: &RegisteredAccount,
         legs: Arc<dyn ProviderTokenLimitsLegs>,
         folders: ProviderAccountFolders,
-    ) -> Result<Option<ProviderObservation>, ProviderAccountObserverError> {
-        let token = match self.token_custody.read_token(&account.account_id).await {
-            Ok(token) => token,
-            Err(TokenCustodyError::ReplacementPending) => {
-                return Ok(Some(ProviderObservation::OutOfScope));
+        purpose: TurnPurpose,
+    ) -> Result<Option<AccountReading>, ProviderAccountObserverError> {
+        let writer = purpose.writer();
+        let mut spend_failure = None;
+        let observation = match self.token_custody.read_token(&account.account_id).await {
+            Ok(token) => {
+                let answer = self
+                    .read_window_turn(account, purpose, |receipt| {
+                        legs.read_token_limits(&account.account_id, &folders, &token, receipt)
+                    })
+                    .await?;
+                let ControlFlow::Continue((observation, receipt)) = answer else {
+                    return Ok(None);
+                };
+                let spend = self.record_window_turn(account, &receipt).await;
+                // The driver can lose its ordinary return during exit, folder verification
+                // or cleanup. Its terminal refusal still belongs to this home's token.
+                if receipt.token_refused() {
+                    spend_failure = spend.err();
+                    Some(ProviderObservation::SignInGone { reason: None })
+                } else {
+                    spend?;
+                    observation
+                }
             }
+            Err(TokenCustodyError::ReplacementPending) => Some(ProviderObservation::OutOfScope),
             Err(TokenCustodyError::NotSealed) => {
-                return Ok(Some(ProviderObservation::SignInGone { reason: None }));
+                Some(ProviderObservation::SignInGone { reason: None })
             }
             Err(error) => return Err(error.into()),
         };
-        self.read_window_turn(account, |receipt| {
-            legs.read_token_limits(&account.account_id, &folders, &token, receipt)
-        })
-        .await
+        let reading = AccountReading {
+            observation,
+            read_at: ladder::wire_instant(self.wall_clock.now()),
+        };
+        // A failed usage write cannot leave a refused token enabled. Attempt both
+        // writes under the original home and report both errors if necessary.
+        let health = self.store(account, &reading, writer).await;
+        if let Some(error) = spend_failure {
+            if let Err(failure) = health {
+                log_read_failure(&failure);
+            }
+            return Err(error);
+        }
+        health?;
+        Ok(Some(reading))
     }
 }
 

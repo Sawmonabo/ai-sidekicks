@@ -522,6 +522,9 @@ async fn change_settings(
     change: AccountSettingsChange,
 ) -> Result<RegisteredAccount, HandlerError> {
     refuse_unnamed_rename(account, change.display_label.as_ref())?;
+    sources
+        .observer
+        .withdraw_before_settings(&account.account_id, &change);
     Ok(sources
         .accounts
         .change_settings(account.account_id.clone(), change)

@@ -23,7 +23,8 @@
 //!   it; the turn runs under the account's home lock, the windows read again there, joined by any
 //!   look while it runs, and one at a time on a provider whose processes run one at a time.
 
-use std::sync::{Arc, LazyLock};
+use std::ops::ControlFlow;
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, SystemTime};
 
 use futures::FutureExt as _;
@@ -42,10 +43,12 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::observer::{
-    AccountReading, ObserverShared, ProviderAccountObserver, ProviderAccountObserverError,
-    READ_BOUND, ladder, log_read_failure,
+    ObserverShared, ProviderAccountObserver, ProviderAccountObserverError, READ_BOUND, ladder,
+    log_read_failure, signed_out_token,
 };
-use crate::account::registry::{HealthObserver, RegisteredAccount, refusal_or_failure};
+use crate::account::registry::{
+    AccountSettingsChange, HealthObserver, RegisteredAccount, refusal_or_failure,
+};
 use crate::account::usage_turns::unpriced::UnpricedUsageKey;
 use crate::account::usage_turns::{
     credential_generation_binding, mint_sessionless_turn_id, sessionless_usage_turn_statement,
@@ -57,6 +60,33 @@ use crate::driver::contract::error::DriverError;
 use crate::driver::ports::HeldRequest;
 
 pub(super) mod schedule;
+
+/// A scheduled reset requires both switches. A token read follows the same consent
+/// as other limits reads, including the person's deliberate request.
+#[derive(Clone)]
+pub(super) enum TurnPurpose {
+    /// A window reset, including one started by a pasted token's limits read.
+    Window,
+    /// A limits read on the account's cadence or a deliberate check.
+    Limits(HealthObserver, Option<Weak<()>>),
+}
+
+impl TurnPurpose {
+    /// Preserve the writer that asked for this observation through settlement.
+    pub(super) fn writer(&self) -> HealthObserver {
+        match self {
+            Self::Window => HealthObserver::Background,
+            Self::Limits(writer, _) => *writer,
+        }
+    }
+
+    fn is_current(&self) -> bool {
+        match self {
+            Self::Limits(_, Some(interval)) => interval.strong_count() != 0,
+            Self::Limits(_, None) | Self::Window => true,
+        }
+    }
+}
 
 const WINDOW_START_JOB: &str = "provider account window start";
 
@@ -145,6 +175,13 @@ impl AccountWindows {
 }
 
 impl ProviderAccountObserver {
+    /// Under publication, withdraw an unsent paid request before committing an opt-out.
+    /// Only a successful write changes timers or observation jobs. Later admissions always
+    /// consult the stored settings again.
+    pub fn withdraw_before_settings(&self, id: &ProviderAccountId, change: &AccountSettingsChange) {
+        self.shared.windows.withdraw(id, Some(change));
+    }
+
     /// Wait out any booking already in progress and cancel all outstanding wakes before
     /// uninstalling the helper. Return false if a wake may still be booked.
     pub async fn release_wakes(&self) -> bool {
@@ -284,41 +321,103 @@ impl ObserverShared {
     pub(super) fn can_start_windows(&self, account: &RegisteredAccount) -> bool {
         account.probe_enabled
             && account.window_start_enabled
-            && !account.health.as_ref().is_some_and(|health| {
-                matches!(
-                    health.state,
-                    ProviderAccountHealthState::ReauthRequired
-                        | ProviderAccountHealthState::HomeMissing
-                )
-            })
+            && account
+                .health
+                .as_ref()
+                .is_some_and(|health| health.state == ProviderAccountHealthState::Authenticated)
+    }
+
+    /// Check the account after waiting on the provider queue and at final admission.
+    pub(super) fn can_read_account(
+        &self,
+        account: &RegisteredAccount,
+        writer: HealthObserver,
+    ) -> bool {
+        (writer == HealthObserver::Probe || account.probe_enabled)
+            && self.windows.is_running()
+            && self.account_is_idle(&account.account_id)
+    }
+
+    fn account_is_idle(&self, id: &ProviderAccountId) -> bool {
+        !self.accounts_in_flight.is_in_flight(id)
+            && self.live_turns.sessions_with_live_turns(id).is_empty()
+    }
+
+    /// Preserve the payer selected before entering the home and provider queues.
+    pub(super) fn same_payer(payer: &RegisteredAccount, account: &RegisteredAccount) -> bool {
+        account.account_id == payer.account_id
+            && account.provider == payer.provider
+            && account.credential_generation == payer.credential_generation
+            && account.credential_home == payer.credential_home
+            && account.observed_auth_mode == payer.observed_auth_mode
+    }
+
+    // The home and provider reader already belong to this read. Take only publication,
+    // so the dispatch decision is ordered with the latest opt-out and no driver work
+    // happens inside the hold.
+    async fn admit_turn(
+        &self,
+        payer: &RegisteredAccount,
+        purpose: TurnPurpose,
+    ) -> Result<Option<Weak<()>>, ProviderAccountRegistryError> {
+        let _publication = self.registry.publication().await;
+        let account = match self.registry.read(payer.account_id.clone()).await {
+            Ok(account) => account,
+            Err(ProviderAccountRegistryError::NotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !Self::same_payer(payer, &account) || !purpose.is_current() {
+            return Ok(None);
+        }
+        match purpose {
+            TurnPurpose::Window => {
+                if !self.can_start_windows(&account) {
+                    return Ok(None);
+                }
+                let windows =
+                    AccountWindows::read(&self.database_reads, account.account_id.clone()).await?;
+                if !windows.has_unstarted_closed_window(ladder::timestamp(self.wall_clock.now())) {
+                    return Ok(None);
+                }
+            }
+            TurnPurpose::Limits(..) => {
+                if signed_out_token(&account).is_some() {
+                    return Ok(None);
+                }
+            }
+        }
+        if !self.can_read_account(&account, purpose.writer()) {
+            return Ok(None);
+        }
+        Ok(self.windows.admit(&account.account_id, purpose))
     }
 
     // Under the home's hold: the windows read again, since a turn that ended since the look may
     // have started them, and one turn spent where a closed window is still not started.
     async fn send_window_turn(
         self: &Arc<Self>,
-        account: RegisteredAccount,
+        payer: RegisteredAccount,
         legs: Arc<dyn ProviderWindowTurnLegs>,
     ) -> Result<(), ProviderAccountObserverError> {
-        let one_at_a_time = self.one_reader_at_a_time.get(&account.provider).cloned();
+        let one_at_a_time = self.one_reader_at_a_time.get(&payer.provider).cloned();
         let _reader_turn = match &one_at_a_time {
             Some(one_at_a_time) => Some(one_at_a_time.lock().await),
             None => None,
         };
         // A switch, sign-in or regular turn may have arrived while waiting for the reader.
-        let account_id = account.account_id;
-        let account = self.registry.read(account_id.clone()).await?;
-        if !self.can_start_windows(&account)
-            || self.accounts_in_flight.is_in_flight(&account_id)
-            || !self
-                .live_turns
-                .sessions_with_live_turns(&account_id)
-                .is_empty()
+        let account = self.registry.read(payer.account_id.clone()).await?;
+        if !Self::same_payer(&payer, &account)
+            || !self.can_start_windows(&account)
+            || !self.can_read_account(&account, HealthObserver::Background)
         {
             return Ok(());
         }
-        let windows = AccountWindows::read(&self.database_reads, account_id).await?;
-        if !windows.has_unstarted_closed_window(ladder::timestamp(self.wall_clock.now())) {
+        let windows = AccountWindows::read(&self.database_reads, payer.account_id).await?;
+        if !windows.has_unstarted_closed_window(ladder::timestamp(self.wall_clock.now()))
+            || ladder::hold_in_force(&self.registry, &account.account_id, self.wall_clock.now())
+                .await?
+                .is_some()
+        {
             return Ok(());
         }
         let folders = self
@@ -327,52 +426,60 @@ impl ObserverShared {
             .await
             .map_err(ProviderAccountObserverError::Folders)?;
         if let Some(token_legs) = self.token_limits_legs_of(&account) {
-            if ladder::hold_in_force(&self.registry, &account.account_id, self.wall_clock.now())
+            if self
+                .read_token_limits(&account, token_legs, folders, TurnPurpose::Window)
                 .await?
-                .is_some()
+                .is_none()
             {
                 return Ok(());
             }
-            let reading = AccountReading {
-                observation: self
-                    .read_token_limits(&account, token_legs, folders)
-                    .await?,
-                read_at: ladder::wire_instant(self.wall_clock.now()),
-            };
-            self.store(&account, &reading, HealthObserver::Background)
-                .await?;
             self.schedule.restart(&account.account_id)?;
             return self.refresh_windows(&account.account_id).await.map(drop);
         }
-        self.read_window_turn(&account, |receipt| {
-            legs.start_window(
-                account.account_id.clone(),
-                folders,
-                account.observed_auth_mode,
-                receipt,
-            )
-        })
-        .await
-        .map(|_| ())
+        let answer = self
+            .read_window_turn(&account, TurnPurpose::Window, |receipt| {
+                legs.start_window(
+                    account.account_id.clone(),
+                    folders,
+                    account.observed_auth_mode,
+                    receipt,
+                )
+            })
+            .await?;
+        if let ControlFlow::Continue((_, receipt)) = answer {
+            self.record_window_turn(&account, &receipt).await?;
+        }
+        Ok(())
     }
 
     /// Keep the payer through cancellation of a dispatched turn. Only the receipt
-    /// can outlive the read deadline. Fails if its spend cannot be recorded.
+    /// can outlive the read deadline. Break if the turn lost consent before launch.
+    /// Fails if admission cannot be checked. Settle the receipt even without an answer.
     pub(super) async fn read_window_turn<T, F>(
-        &self,
+        self: &Arc<Self>,
         account: &RegisteredAccount,
+        purpose: TurnPurpose,
         start: impl FnOnce(WindowTurnReceipt) -> F,
-    ) -> Result<Option<T>, ProviderAccountObserverError>
+    ) -> Result<ControlFlow<(), (Option<T>, WindowTurnReceipt)>, ProviderAccountObserverError>
     where
         F: Future<Output = Result<T, DriverError>>,
     {
         let deadline = Instant::now() + READ_BOUND;
-        let clock = Arc::clone(&self.wall_clock);
-        let receipt = WindowTurnReceipt::until(deadline, move || clock.now());
+        let Some(claim) = self.admit_turn(account, purpose.clone()).await? else {
+            return Ok(ControlFlow::Break(()));
+        };
+        let shared = Arc::downgrade(self);
+        let id = account.account_id.clone();
+        let receipt = WindowTurnReceipt::until(deadline, move || {
+            let observer = shared.upgrade()?;
+            (observer.account_is_idle(&id) && purpose.is_current() && claim.strong_count() != 0)
+                .then(|| observer.wall_clock.now())
+        });
         let answer = {
             let mut read = std::pin::pin!(start(receipt.clone()));
             match timeout_at(deadline, &mut read).await {
                 Ok(Ok(answer)) => (Instant::now() < deadline).then_some(answer),
+                Ok(Err(_)) if receipt.was_withdrawn() => None,
                 Ok(Err(error)) => {
                     tracing::warn!(
                         error = &error as &(dyn std::error::Error + 'static),
@@ -394,18 +501,22 @@ impl ObserverShared {
                 }
             }
         };
-        self.record_window_turn(account, receipt).await?;
-        Ok(answer)
+        if receipt.answer().is_none()
+            && (receipt.was_withdrawn() || (receipt.sent_at().is_none() && receipt.is_withdrawn()))
+        {
+            return Ok(ControlFlow::Break(()));
+        }
+        Ok(ControlFlow::Continue((answer, receipt)))
     }
 
     /// Writes a confirmed turn even when the rest of the read failed or expired. One write
     /// stores each request's held usage row and the turn's time on the original account.
     /// Fails with [`ProviderAccountRegistryError::NotFound`] for an unregistered account.
     /// A failed hand-off to repricing leaves its held row for the next start.
-    async fn record_window_turn(
+    pub(super) async fn record_window_turn(
         &self,
         account: &RegisteredAccount,
-        receipt: WindowTurnReceipt,
+        receipt: &WindowTurnReceipt,
     ) -> Result<(), ProviderAccountObserverError> {
         let spends = match receipt.answer() {
             Some(WindowTurnAnswer::Spent(spends)) => spends,

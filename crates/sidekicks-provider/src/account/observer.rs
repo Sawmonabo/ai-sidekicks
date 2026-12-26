@@ -17,8 +17,8 @@
 //!   `homeMissing`, no read run; a refused read climbs the ladder; a sign-in refused on the way
 //!   to the answer, or the second read in a row with no answer, reads `indeterminate`; anything
 //!   else stores nothing, so no failed read reads as a reading.
-//! - Only `Check now` writes as the probe; every other read writes as the background observer,
-//!   which never moves the generation, and a read that cannot tell never does either.
+//! - `Check now` and a switch refreshing a lost login write as the probe. A switch never
+//!   asks for a paid token read. Background and inconclusive reads never move the generation.
 //! - Each read that rewrote the account's row publishes the account as it now reads.
 //! - A turn-end read restarts the account's interval only once it answers figures; one asked
 //!   while a turn on the account still reads as live, as a provider's last usage comes before its
@@ -31,7 +31,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use futures::FutureExt as _;
 use sidekicks_contracts::provider::account::record::{
     CredentialGeneration, ProviderAccountHealthState, ProviderAccountId,
 };
@@ -40,16 +39,12 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::WallClock;
-use sidekicks_std::file::run_on_blocking_thread;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_std::scheduler::{ScheduleError, Scheduler};
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::DatabaseWriter;
 
-use crate::account::credential_home::{
-    CredentialHome, CredentialHomeCondition, classify_credential_home,
-};
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::home_lock::{AccountHomeActEnded, AccountHomeFlights, AccountHomeLock};
 use crate::account::observer::schedule::ObservationSchedule;
@@ -67,11 +62,12 @@ use crate::driver::contract::account::{
 };
 use crate::driver::contract::error::DriverError;
 use crate::driver::ports::RequestHeldListener;
-use crate::driver::{AccountFoldersError, ProviderAccountFolders, ProviderAccountReader};
+use crate::driver::{AccountFoldersError, ProviderAccountReader};
 use crate::port::usage_sink::UsageSink;
 
 mod figures;
 mod ladder;
+mod reading;
 mod schedule;
 #[cfg(test)]
 mod test_fixture;
@@ -83,9 +79,6 @@ pub mod window_store;
 
 /// The deadline for an account status or limits read, including a window-start turn.
 pub(super) const READ_BOUND: Duration = Duration::from_mins(1);
-
-// How old the last read may be for `Check now` to answer it rather than read again.
-const CHECK_NOW_FLOOR: jiff::SignedDuration = jiff::SignedDuration::from_mins(1);
 
 // Reads in a row with no answer after which the account reads as not told.
 const UNANSWERED_BEFORE_INDETERMINATE: u32 = 2;
@@ -210,6 +203,7 @@ enum ReadAsker {
     TurnEnd,
     Dictation,
     CheckNow,
+    Switch,
 }
 
 // What the observer remembers of an account between reads.
@@ -220,9 +214,11 @@ struct AccountMemory {
     unanswered_in_a_row: u32,
 }
 
-// A read's answer to every asker joined on it; `None` where a sign-in on the account kept it from
-// running.
-type SharedReading = Result<Option<AccountReading>, Arc<ProviderAccountObserverError>>;
+// Every asker joins the same answer, including a hold observed after taking the home.
+type SharedReading = Result<
+    std::ops::ControlFlow<AccountReadAnswer, AccountReading>,
+    Arc<ProviderAccountObserverError>,
+>;
 
 type SharedWindowStart = Result<(), Arc<ProviderAccountObserverError>>;
 
@@ -304,9 +300,9 @@ impl ProviderAccountObserver {
                 turn_end_reads_owed: Mutex::default(),
                 schedule: ObservationSchedule::new(
                     Arc::clone(&deps.scheduler),
-                    Arc::new(move |account_id| {
+                    Arc::new(move |account_id, interval| {
                         if let Some(shared) = read_due.upgrade() {
-                            shared.spawn_read(account_id, ReadAsker::Cadence);
+                            shared.spawn_read(account_id, interval);
                         }
                     }),
                 ),
@@ -387,7 +383,8 @@ impl ProviderAccountObserver {
     /// next reset and applies its wake after the publication hold is released.
     pub fn look_at_windows(&self, account: &RegisteredAccount) {
         if !self.shared.can_start_windows(account) {
-            self.invalidate_windows(&account.account_id);
+            self.shared.windows.forget(&account.account_id);
+            Arc::clone(&self.shared).spawn_wake_update();
             return;
         }
         if !account.wake_for_window_start_enabled {
@@ -414,7 +411,18 @@ impl ProviderAccountObserver {
         provider_account_id: ProviderAccountId,
     ) -> Result<AccountReadAnswer, ProviderAccountObserverError> {
         self.shared
-            .read(provider_account_id, ReadAsker::CheckNow)
+            .read(provider_account_id, ReadAsker::CheckNow, None)
+            .await
+    }
+
+    /// Refresh a lost login as for `Check now`, without starting a paid token check.
+    /// Fails as [`ProviderAccountObserver::check_now`] does.
+    pub async fn read_for_switch(
+        &self,
+        provider_account_id: ProviderAccountId,
+    ) -> Result<AccountReadAnswer, ProviderAccountObserverError> {
+        self.shared
+            .read(provider_account_id, ReadAsker::Switch, None)
             .await
     }
 
@@ -426,7 +434,7 @@ impl ProviderAccountObserver {
         provider_account_id: ProviderAccountId,
     ) -> Result<AccountReadAnswer, ProviderAccountObserverError> {
         self.shared
-            .read(provider_account_id, ReadAsker::Dictation)
+            .read(provider_account_id, ReadAsker::Dictation, None)
             .await
     }
 }
@@ -458,6 +466,7 @@ impl AccountTurnObserver for ProviderAccountObserver {
 
 impl SignedInAccountWatcher for ProviderAccountObserver {
     fn invalidate_windows(&self, account_id: &ProviderAccountId) {
+        self.shared.windows.withdraw(account_id, None);
         self.shared.windows.forget(account_id);
         Arc::clone(&self.shared).spawn_wake_update();
     }
@@ -495,7 +504,7 @@ fn signed_out_token(account: &RegisteredAccount) -> Option<&HealthObservation> {
 impl ReadAsker {
     fn writer(self) -> HealthObserver {
         match self {
-            Self::CheckNow => HealthObserver::Probe,
+            Self::CheckNow | Self::Switch => HealthObserver::Probe,
             Self::Cadence | Self::TurnEnd | Self::Dictation => HealthObserver::Background,
         }
     }
@@ -555,7 +564,7 @@ impl ObserverShared {
             }
         }
         let answer = self
-            .read(provider_account_id.clone(), ReadAsker::TurnEnd)
+            .read(provider_account_id.clone(), ReadAsker::TurnEnd, None)
             .await?;
         if let AccountReadAnswer::Read(AccountReading {
             observation: Some(ProviderObservation::Figures(_)),
@@ -578,172 +587,10 @@ impl ObserverShared {
         }
     }
 
-    // Runs a read no caller waits on, its failure written to the service log.
-    fn spawn_read(self: Arc<Self>, provider_account_id: ProviderAccountId, asker: ReadAsker) {
-        tokio::spawn(async move {
-            if let Err(error) = self.read(provider_account_id, asker).await {
-                log_read_failure(&error);
-            }
-        });
-    }
-
-    async fn read(
-        self: &Arc<Self>,
-        provider_account_id: ProviderAccountId,
-        asker: ReadAsker,
-    ) -> Result<AccountReadAnswer, ProviderAccountObserverError> {
-        let account = self.registry.read(provider_account_id.clone()).await?;
-        let last = lock(&self.accounts)
-            .get(&provider_account_id)
-            .filter(|memory| memory.generation == Some(account.credential_generation))
-            .and_then(|memory| memory.last.clone());
-        if asker != ReadAsker::CheckNow && !account.probe_enabled {
-            return Ok(AccountReadAnswer::NotNow { last });
-        }
-        let now = self.wall_clock.now();
-        if let Some(until) =
-            ladder::hold_in_force(&self.registry, &provider_account_id, now).await?
-        {
-            return Ok(AccountReadAnswer::Held { until });
-        }
-        if asker == ReadAsker::CheckNow
-            && let Some(last) = last.as_ref().filter(|last| self.is_under_floor(last))
-        {
-            return Ok(AccountReadAnswer::Read(last.clone()));
-        }
-        if !self
-            .live_turns
-            .sessions_with_live_turns(&provider_account_id)
-            .is_empty()
-        {
-            return Ok(AccountReadAnswer::NotNow { last });
-        }
-        let legs = self
-            .legs
-            .get(&account.provider)
-            .cloned()
-            .ok_or(ProviderAccountObserverError::ProviderUnobserved)?;
-        let shared = Arc::clone(self);
-        let answer = self
-            .reads
-            .run_if_free(provider_account_id.clone(), move || {
-                async move {
-                    shared
-                        .take_reading(account, legs, asker.writer())
-                        .await
-                        .map_err(Arc::new)
-                }
-                .boxed()
-            })
-            .await?;
-        match answer {
-            None | Some(Ok(None)) => Ok(AccountReadAnswer::NotNow { last }),
-            Some(Ok(Some(reading))) => {
-                Arc::clone(self).spawn_window_start(provider_account_id);
-                Ok(AccountReadAnswer::Read(reading))
-            }
-            Some(Err(error)) => Err(ProviderAccountObserverError::ReadFailed(error)),
-        }
-    }
-
-    fn is_under_floor(&self, reading: &AccountReading) -> bool {
-        let now = ladder::timestamp(self.wall_clock.now());
-        reading
-            .read_at
-            .timestamp()
-            .is_some_and(|read_at| now.duration_since(read_at) < CHECK_NOW_FLOOR)
-    }
-
-    // The read itself, run under the home's hold: the provider's one reader at a time where its
-    // reads each start a process, the answer bounded, then stored.
-    async fn take_reading(
-        &self,
-        account: RegisteredAccount,
-        legs: Arc<dyn ProviderObserveLegs>,
-        writer: HealthObserver,
-    ) -> Result<Option<AccountReading>, ProviderAccountObserverError> {
-        let one_at_a_time = self.one_reader_at_a_time.get(&account.provider).cloned();
-        let _reader_turn = match &one_at_a_time {
-            Some(one_at_a_time) => Some(one_at_a_time.lock().await),
-            None => None,
-        };
-        // The provider queue may have kept this home waiting while its switches changed.
-        let account = self.registry.read(account.account_id).await?;
-        if (writer == HealthObserver::Background && !account.probe_enabled)
-            || self.accounts_in_flight.is_in_flight(&account.account_id)
-            || !self
-                .live_turns
-                .sessions_with_live_turns(&account.account_id)
-                .is_empty()
-        {
-            return Ok(None);
-        }
-        if let Some(health) = signed_out_token(&account) {
-            return Ok(Some(AccountReading {
-                observation: Some(ProviderObservation::OutOfScope),
-                read_at: health.observed_at.clone(),
-            }));
-        }
-        let folders = match self
-            .account_reader
-            .resolve_account_folders(account.account_id.clone())
-            .await
-        {
-            Ok(folders) => folders,
-            Err(AccountFoldersError::CredentialHomeUnavailable)
-                if is_home_absent(&account.credential_home).await =>
-            {
-                return self.store_home_missing(&account, writer).await.map(Some);
-            }
-            Err(error) => return Err(ProviderAccountObserverError::Folders(error)),
-        };
-        let observation = if let Some(token_limits) = self.token_limits_legs_of(&account) {
-            self.read_token_limits(&account, token_limits, folders)
-                .await?
-        } else {
-            self.observe(&account, &*legs, folders).await
-        };
-        let now = self.wall_clock.now();
-        let reading = AccountReading {
-            observation,
-            read_at: ladder::wire_instant(now),
-        };
-        self.store(&account, &reading, writer).await?;
-        Ok(Some(reading))
-    }
-
-    // The provider's limits read, bounded; `None` where it failed or took too long.
-    async fn observe(
-        &self,
-        account: &RegisteredAccount,
-        legs: &dyn ProviderObserveLegs,
-        folders: ProviderAccountFolders,
-    ) -> Option<ProviderObservation> {
-        match tokio::time::timeout(
-            READ_BOUND,
-            legs.observe(account.account_id.clone(), folders),
-        )
-        .await
-        {
-            Ok(Ok(observation)) => Some(observation),
-            Ok(Err(error)) => {
-                tracing::warn!(
-                    error = &error as &(dyn std::error::Error + 'static),
-                    "an account's limits read failed"
-                );
-                None
-            }
-            Err(_elapsed) => {
-                tracing::warn!("an account's limits read took too long");
-                None
-            }
-        }
-    }
-
     // Stores what `reading` says of the account: its figures, its health and its place on the
     // ladder.
     async fn store(
-        &self,
+        self: &Arc<Self>,
         account: &RegisteredAccount,
         reading: &AccountReading,
         writer: HealthObserver,
@@ -790,7 +637,7 @@ impl ObserverShared {
     // An account whose home has nothing at its path reads `homeMissing`, its read never run, so
     // the remedy for a lost home reaches the person.
     async fn store_home_missing(
-        &self,
+        self: &Arc<Self>,
         account: &RegisteredAccount,
         writer: HealthObserver,
     ) -> Result<AccountReading, ProviderAccountObserverError> {
@@ -806,7 +653,7 @@ impl ObserverShared {
     // Writes the health `stored` names, keeps `reading` as the account's last one, and publishes
     // the account where the read rewrote its row.
     async fn keep_reading(
-        &self,
+        self: &Arc<Self>,
         account: &RegisteredAccount,
         reading: &AccountReading,
         stored: Option<(ProviderAccountHealthState, HealthObserver)>,
@@ -843,15 +690,28 @@ impl ObserverShared {
             memory.last = Some(reading.clone());
             memory.unanswered_in_a_row = unanswered_in_a_row;
         }
-        if stored.is_some() {
+        if let Some((state, _)) = stored {
             // A concurrent settings edit can publish the new health before these figures land.
             // Keep the crossing from the observation itself, taken under the home's hold.
-            let established_login =
-                matches!(stored, Some((ProviderAccountHealthState::Authenticated, _)))
-                    && !account.health.as_ref().is_some_and(|health| {
-                        health.state == ProviderAccountHealthState::Authenticated
-                    });
+            let established_login = state == ProviderAccountHealthState::Authenticated
+                && !account.health.as_ref().is_some_and(|health| {
+                    health.state == ProviderAccountHealthState::Authenticated
+                });
             let publication = self.registry.publication().await;
+            if state == ProviderAccountHealthState::ReauthRequired
+                && account.has_pasted_credential()
+            {
+                // The next pasted credential starts a fresh interval. The revoked
+                // one must stop even if the publication read fails.
+                self.schedule.forget(account_id);
+            }
+            if state != ProviderAccountHealthState::Authenticated {
+                // A failed publication read cannot leave the previous login's wake armed.
+                ProviderAccountObserver {
+                    shared: Arc::clone(self),
+                }
+                .invalidate_windows(account_id);
+            }
             let account = publication.read(account_id.clone()).await?;
             self.publisher
                 .send_update(publication.health(&account, established_login));
@@ -867,16 +727,6 @@ fn indeterminate_after(in_a_row: u32) -> Option<(ProviderAccountHealthState, Hea
         ProviderAccountHealthState::Indeterminate,
         HealthObserver::Background,
     ))
-}
-
-// Whether nothing stands at `home`'s path; a link or a file in its place, or a path that cannot
-// be looked at, is no missing home.
-async fn is_home_absent(home: &CredentialHome) -> bool {
-    let home = home.clone();
-    matches!(
-        run_on_blocking_thread(move || classify_credential_home(&home, None)).await,
-        Ok(CredentialHomeCondition::Absent)
-    )
 }
 
 fn log_read_failure(error: &ProviderAccountObserverError) {

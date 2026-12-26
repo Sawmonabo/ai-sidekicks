@@ -22,6 +22,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::account::read_folder::ReadFolderSelection;
+use crate::driver::contract::account::WindowTurnReceipt;
 use crate::driver::session_control::held_run_continue::ContinueDispatch;
 
 pub mod nonce_search;
@@ -72,9 +73,18 @@ pub struct ChildIntent {
     dispatched: AtomicBool,
     temporary: OnceLock<ReadFolderSelection>,
     continuation: OnceLock<ContinueDispatch>,
+    window: OnceLock<WindowTurnReceipt>,
 }
 
 impl ChildIntent {
+    /// Require the account's consent immediately before spawning a paid command.
+    /// Fails if another receipt is already bound to the child.
+    pub fn carry_window(&self, receipt: WindowTurnReceipt) -> io::Result<()> {
+        self.window
+            .set(receipt)
+            .map_err(|_| io::ErrorKind::AlreadyExists.into())
+    }
+
     /// This child receives a held answer in its launch environment. A cancelled
     /// waiter cannot decide whether the native spawn actually ran.
     pub fn carry_continue(&self, dispatch: ContinueDispatch) -> io::Result<()> {
@@ -181,6 +191,7 @@ async fn record_child(
         dispatched: AtomicBool::new(false),
         temporary: OnceLock::new(),
         continuation: OnceLock::new(),
+        window: OnceLock::new(),
     });
     let record = ChildRecord {
         records,
@@ -214,6 +225,9 @@ async fn record_child(
                     }
                     // Pipe setup can fail after the OS created a child. A private
                     // folder needs positive refusal evidence before it can be released.
+                    if let Some(window) = intent.window.get() {
+                        window.begin_turn()?;
+                    }
                     intent.dispatched.store(true, Ordering::Release);
                     let continuation = intent.continuation.get();
                     if let Some(dispatch) = continuation {

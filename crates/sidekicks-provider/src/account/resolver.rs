@@ -43,10 +43,10 @@ use crate::driver::{
     ProviderDescriptor, ProviderDescriptorLookup,
 };
 
-/// The accounts reader shares the registry's pool, including its registered account and
-/// sealed token queries. Only the current account query needs another slot.
+/// The accounts reader shares the registry's registered account and sealed token queries.
+/// The live pool also reads the current account and the list of account homes.
 pub const PROVIDER_ACCOUNTS_STATEMENT_CAPACITY: usize =
-    PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY + 1;
+    PROVIDER_ACCOUNT_REGISTRY_STATEMENT_CAPACITY + 2;
 
 // The removal's marking write clears the mark, so a row marked for removal is never current.
 static SELECT_CURRENT_ACCOUNT_SQL: LazyLock<String> = LazyLock::new(|| {

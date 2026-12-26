@@ -283,7 +283,7 @@ impl Fixture {
     ) -> AccountReadAnswer {
         self.observer
             .shared
-            .read(account.account_id.clone(), asker)
+            .read(account.account_id.clone(), asker, None)
             .await
             .expect("the account is observed")
     }
@@ -360,9 +360,11 @@ impl ProviderWindowTurnLegs for ScriptedTurns {
         _auth_mode: Option<ProviderAuthMode>,
         receipt: WindowTurnReceipt,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
-        self.window_starts.fetch_add(1, Ordering::SeqCst);
         async move {
-            receipt.begin_turn()?;
+            receipt
+                .begin_turn()
+                .map_err(|error| DriverError::Internal(Box::new(error)))?;
+            self.window_starts.fetch_add(1, Ordering::SeqCst);
             receipt.confirm(WindowTurnAnswer::Spent(vec![turn_spend()]));
             Ok(())
         }
@@ -378,9 +380,11 @@ impl ProviderTokenLimitsLegs for ScriptedTurns {
         token: &'call SecretString,
         receipt: WindowTurnReceipt,
     ) -> BoxFuture<'call, Result<ProviderObservation, DriverError>> {
-        lock(&self.tokens_read).push(token.expose_secret().to_owned());
         async move {
-            receipt.begin_turn()?;
+            receipt
+                .begin_turn()
+                .map_err(|error| DriverError::Internal(Box::new(error)))?;
+            lock(&self.tokens_read).push(token.expose_secret().to_owned());
             receipt.confirm(WindowTurnAnswer::Spent(vec![turn_spend()]));
             Ok(ProviderObservation::Figures(figures()))
         }

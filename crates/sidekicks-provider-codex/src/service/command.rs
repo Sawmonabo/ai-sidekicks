@@ -16,7 +16,7 @@ use sidekicks_platforms::{
 };
 use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::ProviderAccountFolders;
-use sidekicks_provider::driver::contract::account::ProviderSignOutProgress;
+use sidekicks_provider::driver::contract::account::{ProviderSignOutProgress, WindowTurnReceipt};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use sidekicks_provider::wsl::GuestHome;
@@ -185,7 +185,7 @@ pub(crate) async fn run_codex_command(
 
 enum NativeInput<'a> {
     Command(Option<Vec<u8>>),
-    Window(&'a mut ScratchFolder),
+    Window(&'a mut ScratchFolder, &'a WindowTurnReceipt),
 }
 
 /// A paid command's owner keeps its output through deadline and cancellation.
@@ -215,12 +215,18 @@ impl CommandOutput {
 pub(crate) async fn run_codex_window_command(
     spawner: &Spawner,
     launch: CodexProcessLaunch,
-    until: Instant,
+    receipt: &WindowTurnReceipt,
     folder: &mut ScratchFolder,
     output: &mut CommandOutput,
 ) -> Result<(), CodexCommandError> {
-    let (status, _) =
-        run_native_command(spawner, launch, until, NativeInput::Window(folder), output).await?;
+    let (status, _) = run_native_command(
+        spawner,
+        launch,
+        receipt.deadline(),
+        NativeInput::Window(folder, receipt),
+        output,
+    )
+    .await?;
     read_exit(read_child_exit(&status, None))
 }
 
@@ -233,8 +239,16 @@ async fn run_native_command(
 ) -> Result<(ExitStatus, Vec<u8>), CodexCommandError> {
     let deadline = until.saturating_duration_since(Instant::now());
     let (started, input, mut folder) = match input {
-        NativeInput::Window(folder) => {
-            let started = folder.start(spawner, launch, Stdio::piped(), until).await;
+        NativeInput::Window(folder, receipt) => {
+            let started = folder
+                .start(
+                    spawner,
+                    launch,
+                    Stdio::piped(),
+                    until,
+                    Some(receipt.clone()),
+                )
+                .await;
             (started, None, Some(folder))
         }
         NativeInput::Command(input) => {
@@ -459,6 +473,7 @@ pub(crate) async fn run_codex_command_to_exit(
         CodexChildStart::Tracked {
             dispatch,
             deadline: None,
+            window: None,
             refused: &mut refused,
         },
     )

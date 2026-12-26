@@ -156,8 +156,7 @@ async fn run_turn(
     tokio::pin!(canceled);
     let queued = AtomicBool::new(false);
     let dispatched = || queued.store(true, Ordering::Relaxed);
-    let requests = requests.on_queued(&dispatched)?;
-    receipt.begin_turn()?;
+    let requests = requests.for_window(receipt, &dispatched)?;
     // The start event can arrive while the writer is still flushing. Keep polling
     // that write alongside the whole turn, including an interrupt on the same socket.
     let (sent, reply) = oneshot::channel();

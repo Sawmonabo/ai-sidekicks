@@ -29,7 +29,7 @@ impl AccountSwitch {
         &self,
         account_id: &ProviderAccountId,
     ) -> Option<FailureReason> {
-        match self.deps.observer.check_now(account_id.clone()).await {
+        match self.deps.observer.read_for_switch(account_id.clone()).await {
             Ok(AccountReadAnswer::Read(reading)) => match reading.observation {
                 Some(ProviderObservation::SignInGone { reason }) => reason,
                 _ => None,

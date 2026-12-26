@@ -26,6 +26,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::DESCRIPTOR;
 use crate::account::ClaudeAccountLegs;
+use crate::delivery::messages::ClaudeMessageFrame;
+use crate::delivery::stream::CLAUDE_LOGIN_REFUSAL;
 use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::mcp::organization::has_readable_managed_mcp_file;
 use crate::rate_limit_windows::{ClaudeUsageProbeModels, read_claude_quota_windows};
@@ -212,11 +214,13 @@ async fn run_claude_smallest_turn(
                 arguments,
                 working_folder,
                 Some(provider_account_id.clone()),
-                Some(ClaudeLaunchToken::for_probe(selection, token)),
+                Some(
+                    ClaudeLaunchToken::for_probe(selection, token)
+                        .with_window(turn.receipt.clone()),
+                ),
                 None,
             );
             let deadline = turn.receipt.deadline();
-            turn.receipt.begin_turn()?;
             let _fallback = MessageFallback(&turn);
             let process =
                 tokio::time::timeout_at(deadline, legs.launcher.start(launch, turn.clone(), None))
@@ -233,6 +237,11 @@ async fn run_claude_smallest_turn(
                 return Err(DriverError::Internal(
                     "the smallest turn exceeded its message usage limit".into(),
                 ));
+            }
+            // The final assistant error outranks earlier quota events. The listener
+            // and its message fallback settle any reported usage independently.
+            if turn.receipt.token_refused() {
+                return Ok(ProviderObservation::SignInGone { reason: None });
             }
             if turn.receipt.answer().is_none() {
                 return Err(ClaudeLaunchError::Unanswered {
@@ -263,6 +272,16 @@ impl ClaudeProcessListener for SmallestTurn {
         if frame.observation.subagent_id.is_some() {
             return;
         }
+        let kind = ClaudeWireFrameKind::read(&frame.observation.frame_kind);
+        if self.token_account.is_some()
+            && kind == Some(ClaudeWireFrameKind::Assistant)
+            && let Ok(message) = serde_json::from_str::<ClaudeMessageFrame>(&frame.text)
+            && message.error() == Some(CLAUDE_LOGIN_REFUSAL)
+        {
+            // A terminal assistant refusal is distinct from a system retry. Capture
+            // it before reading any usage on the same message or waiting for exit.
+            self.receipt.confirm_token_refusal();
+        }
         if let Some(message) = &frame.observation.message_usage {
             // Repeated blocks raise a message's counts. Bound both the number
             // of distinct messages and the bytes retained for their IDs.
@@ -285,7 +304,7 @@ impl ClaudeProcessListener for SmallestTurn {
             }
             return;
         }
-        match ClaudeWireFrameKind::read(&frame.observation.frame_kind) {
+        match kind {
             Some(ClaudeWireFrameKind::SystemInit) => {
                 *lock(&self.model_id) = serde_json::from_str::<InitFrame>(&frame.text)
                     .ok()
@@ -326,7 +345,10 @@ impl ClaudeProcessListener for SmallestTurn {
                     if self.receipt.answer().is_some() {
                         return;
                     }
-                    if is_error || !matches!(kind, ClaudeWireFrameKind::ResultSuccess) {
+                    if is_error
+                        || self.receipt.token_refused()
+                        || !matches!(kind, ClaudeWireFrameKind::ResultSuccess)
+                    {
                         self.receipt.confirm(WindowTurnAnswer::Refused);
                         return;
                     }

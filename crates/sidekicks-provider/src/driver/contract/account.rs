@@ -4,8 +4,7 @@
 
 use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
-use std::time::SystemTime;
+use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -34,7 +33,6 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
 use sidekicks_platforms::{DirectoryIdentity, KeychainSignIn};
 use tokio::sync::oneshot;
-use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::account::credential_home::CredentialHome;
@@ -43,6 +41,9 @@ use crate::driver::ProviderAccountFolders;
 use crate::driver::contract::error::DriverError;
 use crate::port::usage_sink::ProviderQuotaWindow;
 use crate::wsl::{GuestDispatch, GuestHome};
+
+mod window_turn;
+pub use window_turn::WindowTurnReceipt;
 
 /// A provider's own acts on one account's home, each run in the home the caller names and no
 /// other.
@@ -609,66 +610,11 @@ pub enum WindowTurnAnswer {
     Refused,
 }
 
-/// The observer keeps one receipt for the original payer through the read deadline.
-/// An output listener can confirm spend before the process exits or a folder check fails.
-#[derive(Clone)]
-pub struct WindowTurnReceipt(Arc<WindowTurnState>);
-
-struct WindowTurnState {
-    deadline: Instant,
-    now: Box<dyn Fn() -> SystemTime + Send + Sync>,
-    sent_at: OnceLock<SystemTime>,
-    answer: OnceLock<WindowTurnAnswer>,
-}
-
-impl WindowTurnReceipt {
-    /// The read and all preparation for the turn share the observer's deadline.
-    pub fn until(deadline: Instant, now: impl Fn() -> SystemTime + Send + Sync + 'static) -> Self {
-        Self(Arc::new(WindowTurnState {
-            deadline,
-            now: Box::new(now),
-            sent_at: OnceLock::new(),
-            answer: OnceLock::new(),
-        }))
-    }
-
-    /// Stop the turn at this instant and collect any usage it already incurred.
-    pub fn deadline(&self) -> Instant {
-        self.0.deadline
-    }
-
-    /// Immediately before a paid start, require time left and let the observer know
-    /// to wait for its output during cancellation. Fails after the read deadline.
-    pub fn begin_turn(&self) -> Result<(), DriverError> {
-        self.0.sent_at.get_or_init(&self.0.now);
-        if Instant::now() >= self.deadline() {
-            return Err(DriverError::Internal(Box::new(io::Error::from(
-                io::ErrorKind::TimedOut,
-            ))));
-        }
-        Ok(())
-    }
-
-    /// When the paid start was attempted, before any cleanup or settlement.
-    pub(crate) fn sent_at(&self) -> Option<SystemTime> {
-        self.0.sent_at.get().copied()
-    }
-
-    /// Keep the first confirmed answer, including all the requests the turn spent.
-    pub fn confirm(&self, answer: WindowTurnAnswer) {
-        self.0.answer.get_or_init(|| answer);
-    }
-
-    /// The confirmed answer, if any, even after an error or timeout.
-    pub fn answer(&self) -> Option<&WindowTurnAnswer> {
-        self.0.answer.get()
-    }
-}
-
 /// A sessionless turn that starts the closed windows of one account using its own sign-in.
 pub trait ProviderWindowTurnLegs: Send + Sync {
     /// Sends one short message to the provider's smallest model on `provider_account_id`'s
-    /// account, using `auth_mode` to select its credential in `folders`. Confirm its answer on
+    /// account, using `auth_mode` to select its credential in `folders`. Require
+    /// [`WindowTurnReceipt::begin_turn`] at the paid handoff. Confirm the answer on
     /// `receipt` before any remaining waits. The caller bounds the turn. Fails on launch, a
     /// missing answer or a failed folder check.
     fn start_window(
@@ -685,8 +631,9 @@ pub trait ProviderWindowTurnLegs: Send + Sync {
 pub trait ProviderTokenLimitsLegs: Send + Sync {
     /// Reads the limits of `provider_account_id`'s pasted `token` by one such turn, run in
     /// `folders` with the token handed to that one child on the provider's documented channel.
-    /// Confirm its answer on `receipt` independently of the limits reading. The caller bounds
-    /// the read. Fails on launch, a missing answer or a failed folder check.
+    /// Require [`WindowTurnReceipt::begin_turn`] at the paid handoff. Confirm the answer on
+    /// `receipt` independently of the limits reading. The caller bounds the read. Fails on
+    /// launch, a missing answer or a failed folder check.
     fn read_token_limits<'call>(
         &'call self,
         provider_account_id: &'call ProviderAccountId,

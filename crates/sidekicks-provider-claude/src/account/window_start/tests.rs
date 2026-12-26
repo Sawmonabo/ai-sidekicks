@@ -101,7 +101,7 @@ async fn the_smallest_turn_runs_its_one_command_line_on_the_account_s_store_and_
 
     let receipt = WindowTurnReceipt::until(
         tokio::time::Instant::now() + std::time::Duration::from_mins(1),
-        std::time::SystemTime::now,
+        || Some(std::time::SystemTime::now()),
     );
     legs.start_window(
         test_provider_account_id(),

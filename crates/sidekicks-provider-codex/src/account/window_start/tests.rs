@@ -188,7 +188,7 @@ async fn one_exec_runs_in_the_account_s_home_and_its_counts_are_the_spend(
     };
     let receipt = WindowTurnReceipt::until(
         tokio::time::Instant::now() + std::time::Duration::from_mins(1),
-        std::time::SystemTime::now,
+        || Some(std::time::SystemTime::now()),
     );
     let (answer, ()) = tokio::join!(
         legs.start_window(test_provider_account_id(), folders, None, receipt.clone()),

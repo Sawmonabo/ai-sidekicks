@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use sidekicks_platforms::{ChildTree, Spawner, is_native_spawn_refusal};
 use sidekicks_provider::account::read_folder::ReadFolder;
+use sidekicks_provider::driver::contract::account::WindowTurnReceipt;
 use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout_at};
 
@@ -24,6 +25,7 @@ pub(super) enum CodexChildStart<'a> {
     Tracked {
         dispatch: oneshot::Sender<()>,
         deadline: Option<Instant>,
+        window: Option<WindowTurnReceipt>,
         refused: &'a mut bool,
     },
 }
@@ -50,6 +52,7 @@ impl ScratchFolder {
         launch: CodexProcessLaunch,
         stdout: Stdio,
         deadline: Instant,
+        window: Option<WindowTurnReceipt>,
     ) -> io::Result<ChildTree> {
         let (dispatch, receipt) = oneshot::channel();
         let receipt = self.native_dispatch.insert(receipt);
@@ -63,6 +66,7 @@ impl ScratchFolder {
                 CodexChildStart::Tracked {
                     dispatch,
                     deadline: Some(deadline),
+                    window,
                     refused: &mut refused,
                 },
             );
@@ -123,16 +127,17 @@ pub(super) async fn start_codex_child_tree(
     let (mut command, check) = launch.into_command();
     command.stdin(stdin).stdout(stdout).stderr(Stdio::piped());
     let daemon_pid = std::process::id();
-    let (dispatch, mut pending, deadline, refusal) = match start {
+    let (dispatch, mut pending, deadline, refusal, window) = match start {
         CodexChildStart::Until(deadline) => {
             let (sender, receiver) = oneshot::channel();
-            (sender, Some(receiver), Some(deadline), None)
+            (sender, Some(receiver), Some(deadline), None, None)
         }
         CodexChildStart::Tracked {
             dispatch,
             deadline,
             refused,
-        } => (dispatch, None, deadline, Some(refused)),
+            window,
+        } => (dispatch, None, deadline, Some(refused), window),
     };
     let starting = spawner.run(move || {
         let mut refused = false;
@@ -140,6 +145,9 @@ pub(super) async fn start_codex_child_tree(
             check()?;
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(io::ErrorKind::TimedOut.into());
+            }
+            if let Some(window) = window {
+                window.begin_turn()?;
             }
             dispatch.send(()).map_err(|()| io::ErrorKind::Interrupted)?;
             // A wrapper failure can follow a successful spawn. Only the native

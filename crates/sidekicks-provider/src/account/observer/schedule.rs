@@ -27,7 +27,7 @@ const RECOVERY_DELAY: Duration = Duration::from_secs(1);
 
 /// What a due job calls with its account; it starts the read and returns at once, so a read never
 /// holds the scheduler's task.
-pub(super) type ObservationDue = Arc<dyn Fn(ProviderAccountId) + Send + Sync>;
+pub(super) type ObservationDue = Arc<dyn Fn(ProviderAccountId, Weak<()>) + Send + Sync>;
 
 /// The observed accounts' jobs, one per account.
 pub(super) struct ObservationSchedule {
@@ -39,9 +39,10 @@ pub(super) struct ObservationSchedule {
 
 struct ObservationJob {
     handle: ScheduledJobHandle,
-    // Only this slot keeps the pending recovery alive. Replacing it invalidates even a
-    // callback that was already running when its job was canceled.
-    recovery: Option<Arc<()>>,
+    // A callback waiting for the provider cannot outlive its interval, even across
+    // a rapid opt-out and opt-in. Only this slot keeps its claim alive.
+    _claim: Arc<()>,
+    recovering: bool,
 }
 
 impl ObservationSchedule {
@@ -71,10 +72,7 @@ impl ObservationSchedule {
         let jobs = jobs.as_mut().ok_or(ScheduleError::Stopped {
             job: OBSERVATION_JOB,
         })?;
-        let job = ObservationJob {
-            handle: self.schedule(&account_id, first_delay)?,
-            recovery: None,
-        };
+        let job = self.schedule(&account_id, first_delay)?;
         if let Some(replaced) = jobs.insert(account_id, job) {
             replaced.handle.cancel();
         }
@@ -108,7 +106,8 @@ impl ObservationSchedule {
             account_id.clone(),
             ObservationJob {
                 handle,
-                recovery: Some(recovery),
+                _claim: recovery,
+                recovering: true,
             },
         );
         Ok(())
@@ -118,34 +117,39 @@ impl ObservationSchedule {
         &self,
         account_id: &ProviderAccountId,
         first_delay: Duration,
-    ) -> Result<ScheduledJobHandle, ScheduleError> {
+    ) -> Result<ObservationJob, ScheduleError> {
         let on_due = Arc::clone(&self.on_due);
         let due_account = account_id.clone();
-        self.scheduler.schedule_repeating(
+        let claim = Arc::new(());
+        let interval = Arc::downgrade(&claim);
+        let handle = self.scheduler.schedule_repeating(
             OBSERVATION_JOB,
             JobCondition::Always,
             OBSERVATION_INTERVAL,
             first_delay,
             move |_| {
-                on_due(due_account.clone());
+                on_due(due_account.clone(), interval.clone());
                 async { Ok(()) }.boxed()
             },
-        )
+        )?;
+        Ok(ObservationJob {
+            handle,
+            _claim: claim,
+            recovering: false,
+        })
     }
 
     /// Starts `account_id`'s interval again from now, where it is watched. Refused once the
     /// scheduler has stopped.
     pub(super) fn restart(&self, account_id: &ProviderAccountId) -> Result<(), ScheduleError> {
         // A concurrent opt-out must not be undone between the lookup and replacement.
-        if let Some(ObservationJob {
-            handle,
-            recovery: None,
-        }) = lock(&self.jobs)
+        if let Some(job) = lock(&self.jobs)
             .as_mut()
             .and_then(|jobs| jobs.get_mut(account_id))
+            && !job.recovering
         {
             let next = self.schedule(account_id, OBSERVATION_INTERVAL)?;
-            std::mem::replace(handle, next).cancel();
+            std::mem::replace(job, next).handle.cancel();
         }
         Ok(())
     }

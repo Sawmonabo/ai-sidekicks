@@ -1,0 +1,239 @@
+//! Limits reads share one home flight and recheck the original payer after all queue waits.
+
+use std::ops::ControlFlow;
+use std::sync::{Arc, Weak};
+
+use futures::FutureExt as _;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_std::file::run_on_blocking_thread;
+use sidekicks_std::mutex_lock::lock;
+
+use super::window_start::TurnPurpose;
+use super::{
+    AccountReadAnswer, AccountReading, ObserverShared, ProviderAccountObserverError, READ_BOUND,
+    ReadAsker, ladder, log_read_failure, signed_out_token,
+};
+use crate::account::credential_home::{
+    CredentialHome, CredentialHomeCondition, classify_credential_home,
+};
+use crate::account::registry::{HealthObserver, RegisteredAccount};
+use crate::driver::contract::account::{ProviderObservation, ProviderObserveLegs};
+use crate::driver::{AccountFoldersError, ProviderAccountFolders};
+
+// How old the last read may be for `Check now` to answer it rather than read again.
+const CHECK_NOW_FLOOR: jiff::SignedDuration = jiff::SignedDuration::from_mins(1);
+
+// A hold or recent reading answers the request immediately. Otherwise keep
+// the last reading to report if the home or dispatch is no longer available.
+type ReadGate = ControlFlow<AccountReadAnswer, Option<AccountReading>>;
+
+impl ObserverShared {
+    /// Start a due read tied to the job's current interval.
+    pub(super) fn spawn_read(
+        self: Arc<Self>,
+        provider_account_id: ProviderAccountId,
+        interval: Weak<()>,
+    ) {
+        tokio::spawn(async move {
+            if let Err(error) = self
+                .read(provider_account_id, ReadAsker::Cadence, Some(interval))
+                .await
+            {
+                log_read_failure(&error);
+            }
+        });
+    }
+
+    // Apply the same floor and hold before joining a read and after taking the home.
+    // An account switch can refresh a login, but only Check now or a scheduled read
+    // can spend a turn to read limits.
+    async fn read_gate(
+        &self,
+        account: &RegisteredAccount,
+        asker: ReadAsker,
+        interval: Option<&Weak<()>>,
+    ) -> Result<ReadGate, ProviderAccountObserverError> {
+        let provider_account_id = &account.account_id;
+        let last = lock(&self.accounts)
+            .get(provider_account_id)
+            .filter(|memory| memory.generation == Some(account.credential_generation))
+            .and_then(|memory| memory.last.clone());
+        if interval.is_some_and(|interval| interval.strong_count() == 0)
+            || (asker.writer() == HealthObserver::Background && !account.probe_enabled)
+            || (!matches!(asker, ReadAsker::CheckNow | ReadAsker::Cadence)
+                && self.token_limits_legs_of(account).is_some())
+        {
+            return Ok(ControlFlow::Break(AccountReadAnswer::NotNow { last }));
+        }
+        let now = self.wall_clock.now();
+        if let Some(until) = ladder::hold_in_force(&self.registry, provider_account_id, now).await?
+        {
+            return Ok(ControlFlow::Break(AccountReadAnswer::Held { until }));
+        }
+        if asker.writer() == HealthObserver::Probe
+            && let Some(last) = last.as_ref().filter(|last| self.is_under_floor(last))
+        {
+            return Ok(ControlFlow::Break(AccountReadAnswer::Read(last.clone())));
+        }
+        if !self.can_read_account(account, asker.writer()) {
+            return Ok(ControlFlow::Break(AccountReadAnswer::NotNow { last }));
+        }
+        Ok(ControlFlow::Continue(last))
+    }
+
+    /// Join the account's current read or start one under the home's hold.
+    /// Fails if the account, provider, home flight or observation is unavailable.
+    pub(super) async fn read(
+        self: &Arc<Self>,
+        provider_account_id: ProviderAccountId,
+        asker: ReadAsker,
+        interval: Option<Weak<()>>,
+    ) -> Result<AccountReadAnswer, ProviderAccountObserverError> {
+        let account = self.registry.read(provider_account_id.clone()).await?;
+        let last = match self.read_gate(&account, asker, interval.as_ref()).await? {
+            ControlFlow::Break(answer) => return Ok(answer),
+            ControlFlow::Continue(last) => last,
+        };
+        let legs = self
+            .legs
+            .get(&account.provider)
+            .cloned()
+            .ok_or(ProviderAccountObserverError::ProviderUnobserved)?;
+        let shared = Arc::clone(self);
+        let answer = self
+            .reads
+            .run_if_free(provider_account_id.clone(), move || {
+                async move {
+                    shared
+                        .take_reading(account, legs, asker, interval)
+                        .await
+                        .map_err(Arc::new)
+                }
+                .boxed()
+            })
+            .await?;
+        match answer {
+            None => Ok(AccountReadAnswer::NotNow { last }),
+            Some(Ok(ControlFlow::Break(answer))) => Ok(answer),
+            Some(Ok(ControlFlow::Continue(reading))) => {
+                Arc::clone(self).spawn_window_start(provider_account_id);
+                Ok(AccountReadAnswer::Read(reading))
+            }
+            Some(Err(error)) => Err(ProviderAccountObserverError::ReadFailed(error)),
+        }
+    }
+
+    fn is_under_floor(&self, reading: &AccountReading) -> bool {
+        let now = ladder::timestamp(self.wall_clock.now());
+        reading
+            .read_at
+            .timestamp()
+            .is_some_and(|read_at| now.duration_since(read_at) < CHECK_NOW_FLOOR)
+    }
+
+    // The read itself, run under the home's hold: the provider's one reader at a time where its
+    // reads each start a process, the answer bounded, then stored.
+    async fn take_reading(
+        self: &Arc<Self>,
+        payer: RegisteredAccount,
+        legs: Arc<dyn ProviderObserveLegs>,
+        asker: ReadAsker,
+        interval: Option<Weak<()>>,
+    ) -> Result<ControlFlow<AccountReadAnswer, AccountReading>, ProviderAccountObserverError> {
+        let one_at_a_time = self.one_reader_at_a_time.get(&payer.provider).cloned();
+        let _reader_turn = match &one_at_a_time {
+            Some(one_at_a_time) => Some(one_at_a_time.lock().await),
+            None => None,
+        };
+        // The provider queue may have kept this home waiting while its switches changed.
+        let account = self.registry.read(payer.account_id.clone()).await?;
+        if !Self::same_payer(&payer, &account) {
+            return Ok(ControlFlow::Break(AccountReadAnswer::NotNow { last: None }));
+        }
+        let last = match self.read_gate(&account, asker, interval.as_ref()).await? {
+            ControlFlow::Break(answer) => return Ok(ControlFlow::Break(answer)),
+            ControlFlow::Continue(last) => last,
+        };
+        let writer = asker.writer();
+        if let Some(health) = signed_out_token(&account) {
+            return Ok(ControlFlow::Continue(AccountReading {
+                observation: Some(ProviderObservation::OutOfScope),
+                read_at: health.observed_at.clone(),
+            }));
+        }
+        let folders = match self
+            .account_reader
+            .resolve_account_folders(account.account_id.clone())
+            .await
+        {
+            Ok(folders) => folders,
+            Err(AccountFoldersError::CredentialHomeUnavailable)
+                if is_home_absent(&account.credential_home).await =>
+            {
+                return self
+                    .store_home_missing(&account, writer)
+                    .await
+                    .map(ControlFlow::Continue);
+            }
+            Err(error) => return Err(ProviderAccountObserverError::Folders(error)),
+        };
+        if let Some(token_limits) = self.token_limits_legs_of(&account) {
+            let Some(reading) = self
+                .read_token_limits(
+                    &account,
+                    token_limits,
+                    folders,
+                    TurnPurpose::Limits(writer, interval),
+                )
+                .await?
+            else {
+                return Ok(ControlFlow::Break(AccountReadAnswer::NotNow { last }));
+            };
+            return Ok(ControlFlow::Continue(reading));
+        }
+        let reading = AccountReading {
+            observation: self.observe(&account, &*legs, folders).await,
+            read_at: ladder::wire_instant(self.wall_clock.now()),
+        };
+        self.store(&account, &reading, writer).await?;
+        Ok(ControlFlow::Continue(reading))
+    }
+
+    // The provider's limits read, bounded; `None` where it failed or took too long.
+    async fn observe(
+        &self,
+        account: &RegisteredAccount,
+        legs: &dyn ProviderObserveLegs,
+        folders: ProviderAccountFolders,
+    ) -> Option<ProviderObservation> {
+        match tokio::time::timeout(
+            READ_BOUND,
+            legs.observe(account.account_id.clone(), folders),
+        )
+        .await
+        {
+            Ok(Ok(observation)) => Some(observation),
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "an account's limits read failed"
+                );
+                None
+            }
+            Err(_elapsed) => {
+                tracing::warn!("an account's limits read took too long");
+                None
+            }
+        }
+    }
+}
+
+// Whether nothing stands at `home`'s path; a link or a file in its place, or a path that cannot
+// be looked at, is no missing home.
+async fn is_home_absent(home: &CredentialHome) -> bool {
+    let home = home.clone();
+    matches!(
+        run_on_blocking_thread(move || classify_credential_home(&home, None)).await,
+        Ok(CredentialHomeCondition::Absent)
+    )
+}

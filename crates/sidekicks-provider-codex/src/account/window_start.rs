@@ -188,7 +188,6 @@ async fn start_codex_window(
     launch.working_folder = folder.path().to_owned();
     let export = telemetry.launched(&mut launch.environment);
     let mut scratch = ScratchFolder::new(folder);
-    receipt.begin_turn()?;
     let mut usage = WindowUsage {
         receipt: &receipt,
         export,
@@ -198,7 +197,7 @@ async fn start_codex_window(
     let ran = run_codex_window_command(
         &dependencies.spawner,
         launch,
-        receipt.deadline(),
+        &receipt,
         &mut scratch,
         &mut usage.output,
     )

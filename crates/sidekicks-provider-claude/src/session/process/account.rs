@@ -6,9 +6,47 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
 
+use secrecy::SecretString;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_provider::driver::ProviderAccountFolders;
+use sidekicks_provider::driver::contract::account::WindowTurnReceipt;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::unix_time::read_unix_time_ms;
+
+use crate::account::ClaudeProbeFolders;
+
+/// Retain the selected payer or probe folders even when no token is supplied.
+#[derive(Default)]
+pub(crate) struct ClaudeLaunchToken {
+    /// A pasted token takes precedence over a token read from the account.
+    pub(crate) value: Option<SecretString>,
+    /// The folders to verify at launch.
+    pub(super) selection: Option<ClaudeProbeFolders>,
+    /// Permission to send a paid prompt on the command line.
+    pub(super) window: Option<WindowTurnReceipt>,
+}
+
+impl ClaudeLaunchToken {
+    /// Bind the process to its original payer, independently of the configuration home.
+    pub(crate) fn for_account(folders: ProviderAccountFolders) -> Self {
+        Self::for_probe(ClaudeProbeFolders::for_account(folders), None)
+    }
+
+    /// Bind any supplied or subsequently resolved token to the probe's selected folders.
+    pub(crate) fn for_probe(selection: ClaudeProbeFolders, value: Option<SecretString>) -> Self {
+        Self {
+            selection: Some(selection),
+            value,
+            window: None,
+        }
+    }
+
+    /// Carry the observer's admission through preparation and the spawner queue.
+    pub(crate) fn with_window(mut self, receipt: WindowTurnReceipt) -> Self {
+        self.window = Some(receipt);
+        self
+    }
+}
 
 // How many of a process's account moves are kept for the requests its export states after them;
 // past it the oldest folds into the account before every kept move.

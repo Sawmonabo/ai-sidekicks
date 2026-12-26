@@ -11,6 +11,7 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 use sidekicks_contracts::jsonrpc::message::JsonRpcId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_provider::driver::contract::account::WindowTurnReceipt;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::port::agent_hook::HookDispatch;
 use tokio::sync::MutexGuard;
@@ -45,6 +46,7 @@ pub(super) enum Selection<'a> {
         folders: Option<&'a LaunchFolders>,
         deadline: Instant,
         hook: Option<&'a HookDispatch>,
+        window: Option<&'a WindowTurnReceipt>,
     },
     Home(&'a HeldServiceOnHome),
     Purge(&'a PurgeSelection, &'a CodexAppServerConnection),
@@ -156,6 +158,7 @@ impl<'a> CodexRequests<'a> {
                     folders,
                     deadline,
                     hook: None,
+                    window: None,
                 }),
                 on_queued: None,
             }),
@@ -184,15 +187,25 @@ impl<'a> CodexRequests<'a> {
         Ok(self)
     }
 
-    /// Record dispatch at the first successful queue, before a fallible flush.
-    /// Reject requests that have no writer guard.
-    pub(crate) fn on_queued(mut self, record: &'a (dyn Fn() + Sync)) -> Result<Self, CodexError> {
-        let Some(Dispatch::Guarded { on_queued, .. }) = &mut self.dispatch else {
+    /// Check consent until the first successful queue, then record dispatch before
+    /// a fallible flush. Reject requests without the payer's original selection.
+    pub(crate) fn for_window(
+        mut self,
+        receipt: &'a WindowTurnReceipt,
+        record: &'a (dyn Fn() + Sync),
+    ) -> Result<Self, CodexError> {
+        let Some(Dispatch::Guarded {
+            selection: Some(Selection::Pass { window, .. }),
+            on_queued,
+            ..
+        }) = &mut self.dispatch
+        else {
             return Err(CodexError::Transport {
                 detail: "The Codex request has no dispatch guard.".to_owned(),
                 cause: None,
             });
         };
+        *window = Some(receipt);
         *on_queued = Some(record);
         Ok(self)
     }
@@ -377,6 +390,16 @@ impl ConnectionShared {
                     }
                     if Instant::now() >= queue_deadline {
                         return Poll::Ready(Some(Err(late())));
+                    }
+                    if let Some(Selection::Pass {
+                        window: Some(receipt),
+                        ..
+                    }) = selection
+                        && let Err(error) = receipt.begin_turn()
+                    {
+                        return Poll::Ready(Some(Err(CodexError::Driver(DriverError::Internal(
+                            Box::new(error),
+                        )))));
                     }
                 }
                 let result = send.as_mut().poll(context);
