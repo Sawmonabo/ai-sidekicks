@@ -21,11 +21,12 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
-    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_INFO,
-    FILE_DISPOSITION_INFO_EX, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_RENAME_INFO, FileDispositionInfo,
-    FileDispositionInfoEx, FileRenameInfo, FileRenameInfoEx, MOVE_FILE_FLAGS,
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileInformationByHandle,
+    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_FLAG_WRITE_THROUGH, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+    FILE_RENAME_INFO, FILE_SHARE_READ, FileDispositionInfo, FileDispositionInfoEx, FileRenameInfo,
+    FileRenameInfoEx, MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    MoveFileExW, SetFileInformationByHandle,
 };
 
 use crate::regular_file_open::{RegularFileOpen, ReplacementMode, check_stays_beneath};
@@ -106,9 +107,7 @@ pub fn is_folder_beneath(root: &Path, relative: &Path) -> io::Result<bool> {
 /// Keeps every folder from `root` through the parent of `relative` in place. Refuses junctions
 /// and links, and makes missing parents only when `create` is set.
 pub(crate) fn hold_parents(root: &Path, relative: &Path, create: bool) -> io::Result<Vec<File>> {
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    };
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_WRITE};
     check_stays_beneath(relative)?;
     let parent = relative.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let mut folder = root.to_path_buf();
@@ -156,8 +155,6 @@ pub(crate) fn write_regular_file(
     write: impl FnOnce(&mut File) -> io::Result<()>,
     check: impl FnOnce() -> io::Result<RegularFileChange>,
 ) -> Result<bool, AtomicWriteError> {
-    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
-
     let parents = hold_parents(root, relative, selected.is_none())?;
     let opened = parents.last().expect("the open includes the root folder");
     let destination = root.join(relative);
@@ -202,7 +199,9 @@ pub(crate) fn write_regular_file(
             other => other.map(|()| true),
         }
     })();
-    finish_regular_write(written, || discard_open_file(&file, original_permissions))
+    finish_regular_write(written, || {
+        discard_open_file(&file, original_permissions, 0)
+    })
 }
 
 fn unsupported_class(error: &io::Error) -> bool {
@@ -214,9 +213,11 @@ fn unsupported_class(error: &io::Error) -> bool {
 
 // The handle holds DELETE access. An unused read-only file can be removed without
 // changing its attributes or reopening a path that could now name something else.
-fn discard_open_file(file: &File, original: Option<fs::Permissions>) -> io::Result<()> {
+fn discard_open_file(file: &File, original: Option<fs::Permissions>, flags: u32) -> io::Result<()> {
     let disposition = FILE_DISPOSITION_INFO_EX {
-        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        Flags: FILE_DISPOSITION_FLAG_DELETE
+            | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE
+            | flags,
     };
     let size = u32::try_from(size_of::<FILE_DISPOSITION_INFO_EX>()).expect("a flags word");
     // SAFETY: the open file and the disposition of the given size live through the call.
@@ -326,6 +327,34 @@ fn rename_open_file(file: &File, to: &Path, replace: bool) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Pin the file against rename before checking the final contents. A changed
+/// entry or failed disposition returns an error. A refused check keeps the file.
+pub(crate) fn remove_selected_file(
+    selected: &HeldFolder,
+    root: &Path,
+    name: &Path,
+    file: &File,
+    check: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<bool> {
+    let parents = hold_parents(root, name, false)?;
+    let folder = parents.last().expect("the open includes the root folder");
+    verify_parent(Some(selected), root, folder)?;
+    let target = OpenOptions::new()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(root.join(name))?;
+    if crate::open_file_identity(&target)? != crate::open_file_identity(file)? {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    if !check()? {
+        return Ok(false);
+    }
+    selected.require_named_entry(root)?;
+    discard_open_file(&target, None, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS)?;
+    Ok(true)
 }
 
 /// Removes a checked regular file beneath a real folder while holding its parents in place.

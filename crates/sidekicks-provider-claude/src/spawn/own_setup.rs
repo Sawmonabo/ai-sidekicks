@@ -18,18 +18,19 @@ use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::{
-    LeftoverSweep, PathRules, ReplacementMode, check_isolated_file, check_mount_path,
-    create_file_atomically, flush_folder, has_file_mode, is_link_refusal, make_file_link,
-    make_folder_link, real_path, remove_link, remove_regular_file, replace_regular_file,
+    HeldFolder, LeftoverSweep, PathRules, RegularFileChange, ReplacementMode, check_mount_path,
+    create_file_atomically, entry_identity, has_file_mode, is_link_refusal, make_file_link,
+    make_folder_link, open_file_identity, real_path, remove_link,
 };
 use sidekicks_provider::account::credential_home::home_account;
 use sidekicks_provider::driver::DriverServices;
+use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 
 use self::watch::SetupCopies;
 use crate::mcp::config::trust::sync_claude_project_trust;
 use crate::session::rules::CLAUDE_USER_SETTINGS_FILE;
-use crate::session::settings_file::{SetupFile, read_setup_file};
+use crate::session::settings_file::{SetupFile, read_setup_file, read_setup_file_with_facts};
 
 pub(crate) mod distribution;
 mod watch;
@@ -351,43 +352,71 @@ fn read_copy(source: &Path, settings: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
-// Publish the bytes and read-only permissions together. Only a regular, private account
-// copy or a link itself can be replaced. Never follow a link or chmod a reopened path.
+// The account copy must be a private regular file. A link cannot prove ownership
+// of the copy, so leave it and its target untouched.
 fn place_settings_copy(settings: Option<&[u8]>, place: &Path) -> io::Result<()> {
     let root = place.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let relative = Path::new(CLAUDE_USER_SETTINGS_FILE);
-    let metadata = match fs::symlink_metadata(place) {
-        Ok(metadata) => Some(metadata),
-        Err(missing) if missing.kind() == io::ErrorKind::NotFound => None,
-        Err(failure) => return Err(failure),
+    let name = Path::new(place.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+    let parent = HeldFolder::open(root)?;
+    let check_parent = || {
+        parent.require_named_entry(root)?;
+        let actual = real_path(root)?;
+        check_mount_path(&actual, &actual)?;
+        parent.require_named_entry(root)
     };
-    if let Some(metadata) = &metadata
-        && !metadata.is_symlink()
-    {
-        check_isolated_file(root, relative)?;
-        if let Some(bytes) = settings
-            && metadata.len() == bytes.len() as u64
-            && metadata.permissions().readonly()
-            && has_file_mode(place, SETTINGS_COPY_MODE)?
-            && read_setup_file(place, SetupFile::Isolated)? == bytes
+    check_parent()?;
+    let read = || read_setup_file_with_facts(place, SetupFile::Isolated);
+    let before = read().none_if_missing()?;
+    let expected = before
+        .as_ref()
+        .map(|held| open_file_identity(held.file()))
+        .transpose()?;
+    let is_current = || -> io::Result<bool> {
+        check_parent()?;
+        if let Some(held) = &before
+            && !held.still_matches(&read()?)?
         {
-            return Ok(());
+            return Ok(false);
         }
-    }
-    match settings {
-        Some(bytes) => replace_regular_file(
+        parent.require_named_entry(root)?;
+        Ok(entry_identity(place)
+            .none_if_missing()?
+            .map(|entry| entry.identity)
+            == expected)
+    };
+    let changed = || io::Error::other("the account settings changed during handover");
+    let applied = if let Some(bytes) = settings {
+        if let Some(held) = &before
+            && held.bytes == bytes
+            && held.permissions.readonly()
+            && has_file_mode(place, SETTINGS_COPY_MODE)?
+        {
+            return is_current()?.then_some(()).ok_or_else(changed);
+        }
+        parent.write_regular_file_while(
             root,
-            relative,
+            name,
             ReplacementMode::Exact(SETTINGS_COPY_MODE),
             |file| file.write_all(bytes),
-        )?,
-        None => match metadata {
-            Some(metadata) if metadata.is_symlink() => remove_link(place)?,
-            Some(_) => remove_regular_file(root, relative)?,
-            None => return Ok(()),
-        },
+            || {
+                Ok(if !is_current()? {
+                    RegularFileChange::Skip
+                } else if before.is_some() {
+                    RegularFileChange::Replace
+                } else {
+                    RegularFileChange::Create
+                })
+            },
+        )?
+    } else if let Some(held) = &before {
+        parent.remove_regular_file_while(root, name, held.file(), is_current)?
+    } else {
+        return is_current()?.then_some(()).ok_or_else(changed);
+    };
+    if !applied {
+        return Err(changed());
     }
-    flush_folder(root)
+    parent.flush(root)
 }
 
 // What stands at `place`, never followed through a link: a link is ours where it leads into the

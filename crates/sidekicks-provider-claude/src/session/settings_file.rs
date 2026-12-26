@@ -7,7 +7,7 @@
 //! other byte kept, and refuses a file that is not a strict JSON object, never overwriting it.
 
 use std::ffi::OsString;
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
@@ -15,13 +15,11 @@ use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::{CstObject, CstRootNode};
 use serde::de::IgnoredAny;
 use serde_json::{Map, Value};
-use sidekicks_platforms::{
-    PathRules, RegularFileOpen, file_facts_of, open_regular_file, real_path,
-};
+use sidekicks_platforms::{PathRules, real_path};
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_provider::project_rule_folders::RuleFileHolds;
 use sidekicks_std::file::atomic_write::{AtomicWriteError, rewrite_file_in_place};
-use sidekicks_std::file::bounded_read::read_within_ceiling;
+use sidekicks_std::file::bounded_read::{FileSnapshot, read_within_ceiling};
 use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::missing_entry::{MissingEntry, is_gone};
@@ -185,6 +183,7 @@ pub(crate) fn is_unreadable_path(error: &io::Error) -> bool {
 
 /// Personal settings may have other names. A file the service copies between homes must
 /// have just one so a hard link into private storage cannot supply the copy.
+#[derive(Clone, Copy)]
 pub(crate) enum SetupFile {
     /// Read a file in place.
     Personal,
@@ -194,34 +193,21 @@ pub(crate) enum SetupFile {
 
 /// Open a resolved config file without following another link or blocking on a pipe.
 pub(crate) fn read_setup_file(path: &Path, kind: SetupFile) -> io::Result<Vec<u8>> {
-    let root = path.parent().ok_or(ErrorKind::InvalidInput)?;
-    let relative = Path::new(path.file_name().ok_or(ErrorKind::InvalidInput)?);
-    match open_regular_file(root, relative)? {
-        RegularFileOpen::Opened(file) => {
-            if matches!(kind, SetupFile::Isolated) && file_facts_of(&file)?.link_count != 1 {
-                return Err(io::Error::other(
-                    "Claude Code's setup file has another name",
-                ));
-            }
-            let length = file.metadata()?.len();
-            // Bound an untrusted settings document like Claude Code's other JSON records.
-            if length > crate::session::process::CLAUDE_OUTPUT_LINE_MAX_BYTES as u64 {
-                return Err(io::ErrorKind::FileTooLarge.into());
-            }
-            let mut bytes = Vec::new();
-            file.take(length.saturating_add(1))
-                .read_to_end(&mut bytes)?;
-            if bytes.len() as u64 != length {
-                return Err(io::Error::other(
-                    "Claude Code's settings changed during the read",
-                ));
-            }
-            Ok(bytes)
+    read_setup_file_with_facts(path, kind).map(|read| read.bytes)
+}
+
+/// Read the identity and content from one open handle, within Claude Code's
+/// document bound. A cross-profile read may only use a file with a single name.
+pub(crate) fn read_setup_file_with_facts(path: &Path, kind: SetupFile) -> io::Result<FileSnapshot> {
+    let limit = crate::session::process::CLAUDE_OUTPUT_LINE_MAX_BYTES;
+    FileSnapshot::read(path, limit, |facts| {
+        if matches!(kind, SetupFile::Isolated) && facts.link_count != 1 {
+            return Err(io::Error::other(
+                "Claude Code's setup file has another name",
+            ));
         }
-        RegularFileOpen::Gone => Err(ErrorKind::NotFound.into()),
-        RegularFileOpen::SpecialFile if path.is_dir() => Err(ErrorKind::IsADirectory.into()),
-        RegularFileOpen::Link | RegularFileOpen::SpecialFile => Err(ErrorKind::InvalidData.into()),
-    }
+        Ok(())
+    })
 }
 
 /// Follow the person's own links before the regular-file open, within the file-read deadline.

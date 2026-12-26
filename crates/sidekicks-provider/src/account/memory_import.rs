@@ -20,8 +20,8 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::{
-    DirectoryIdentity, HeldFolder, PathRules, RegularFileOpen, ReplacementMode, Spawner,
-    check_mount_path, contains_location, entry_identity, file_facts_of, open_regular_file,
+    DirectoryIdentity, HeldFolder, PathRules, RegularFileChange, RegularFileOpen, ReplacementMode,
+    Spawner, check_mount_path, contains_location, entry_identity, file_facts_of, open_regular_file,
     real_path, wsl,
 };
 use sidekicks_std::file::real_location::resolve_real_location;
@@ -630,7 +630,7 @@ fn copy_store(
                 parents.verify()
             };
             let (_, held) = parents.folders.last().expect("a held parent");
-            let published = held.create_regular_file_while(
+            let published = held.write_regular_file_while(
                 parent,
                 name,
                 ReplacementMode::Create(0o600),
@@ -641,7 +641,8 @@ fn copy_store(
                 || {
                     confirm()?;
                     publish()?;
-                    confirm()
+                    confirm()?;
+                    Ok(RegularFileChange::Create)
                 },
             )?;
             if !published {

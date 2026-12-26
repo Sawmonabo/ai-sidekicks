@@ -139,6 +139,37 @@ impl<'a> StagingFolder<'a> {
             folder,
         })
     }
+
+    // POSIX unlink takes a name. Claim it first, then check the claimed entry
+    // against the original open file before removing it in private.
+    fn retire(&self, name: &Path, file: &File, flags: UnlinkatFlags) -> io::Result<()> {
+        let retired = Path::new("retired");
+        verify_private_parent(&self.folder)?;
+        require_entry(self.parent, name, file)?;
+        rename_exclusive(
+            self.parent.as_raw_fd(),
+            name,
+            self.folder.as_raw_fd(),
+            retired,
+        )?;
+        let removed = require_entry(&self.folder, retired, file)
+            .and_then(|()| unlinkat(&self.folder, retired, flags).map_err(io::Error::from));
+        if removed.is_err()
+            && let Err(error) = rename_exclusive(
+                self.folder.as_raw_fd(),
+                retired,
+                self.parent.as_raw_fd(),
+                name,
+            )
+        {
+            tracing::warn!(
+                error = &error as &(dyn std::error::Error + 'static),
+                stage = self.name.as_str(),
+                "an entry could not be restored from its private staging directory"
+            );
+        }
+        removed
+    }
 }
 
 impl Drop for StagingFolder<'_> {
@@ -159,9 +190,9 @@ impl Drop for StagingFolder<'_> {
     }
 }
 
-fn require_entry(parent: &File, name: &str, file: &File) -> io::Result<()> {
+fn require_entry(parent: &File, name: impl AsRef<Path>, file: &File) -> io::Result<()> {
     let identity = fstat(file)?;
-    let named = fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+    let named = fstatat(parent, name.as_ref(), AtFlags::AT_SYMLINK_NOFOLLOW)?;
     if named.st_dev != identity.st_dev || named.st_ino != identity.st_ino {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -232,6 +263,26 @@ pub(crate) fn write_regular_file(
         unlinkat(&staging.folder, temporary, UnlinkatFlags::NoRemoveDir)?;
         Ok(())
     })
+}
+
+/// Check and retire a file through the original directory. A changed entry or
+/// failed removal returns an error. A refused check leaves the name in place.
+pub(crate) fn remove_selected_file(
+    selected: &HeldFolder,
+    root: &Path,
+    name: &Path,
+    file: &File,
+    check: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<bool> {
+    let (folder, name) = open_parent(root, name, false)?;
+    verify_parent(Some(selected), root, &folder)?;
+    let staging = StagingFolder::create(&folder)?;
+    if !check()? {
+        return Ok(false);
+    }
+    selected.require_named_entry(root)?;
+    staging.retire(name, file, UnlinkatFlags::NoRemoveDir)?;
+    Ok(true)
 }
 
 /// Removes a checked regular file beneath a real folder, following no links in its parents.

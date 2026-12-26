@@ -13,11 +13,13 @@
 //! - Each worker holds its path and deadline until it returns, even if its caller leaves. Once
 //!   overdue, another read there or below it answers `TimedOut` without starting another thread.
 
-use std::io;
+use std::fs::{File, Permissions};
+use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use sidekicks_platforms::{FileFacts, RegularFileOpen, file_facts_of, open_regular_file};
 use tokio::sync::{Semaphore, SemaphorePermit, oneshot};
 
 use crate::mutex_lock::lock;
@@ -43,6 +45,73 @@ struct FileRead {
 struct ReadReturn {
     reading: Arc<FileRead>,
     _room: SemaphorePermit<'static>,
+}
+
+/// A regular file held open across a conditional edit. The handle prevents reuse of
+/// its identity if the file is removed. Both the content and mode came from this handle.
+pub struct FileSnapshot {
+    /// Content as it stood at the read.
+    pub bytes: Vec<u8>,
+    /// Permissions to preserve on replacement.
+    pub permissions: Permissions,
+    facts: FileFacts,
+    file: File,
+}
+
+impl FileSnapshot {
+    /// Open a resolved file without following a final link or blocking on a pipe, apply
+    /// `check` before reading and refuse a file larger than `limit` bytes. Blocks.
+    pub fn read(
+        path: &Path,
+        limit: usize,
+        check: impl FnOnce(&FileFacts) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let folder = path.parent().ok_or(ErrorKind::InvalidInput)?;
+        let name = Path::new(path.file_name().ok_or(ErrorKind::InvalidInput)?);
+        let file = match open_regular_file(folder, name)? {
+            RegularFileOpen::Opened(file) => file,
+            RegularFileOpen::Gone => return Err(ErrorKind::NotFound.into()),
+            RegularFileOpen::SpecialFile if path.is_dir() => {
+                return Err(ErrorKind::IsADirectory.into());
+            }
+            RegularFileOpen::Link | RegularFileOpen::SpecialFile => {
+                return Err(ErrorKind::InvalidData.into());
+            }
+        };
+        let facts = file_facts_of(&file)?;
+        check(&facts)?;
+        if facts.size > limit as u64 {
+            return Err(ErrorKind::FileTooLarge.into());
+        }
+        let mut bytes = Vec::new();
+        (&file)
+            .take(facts.size.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        let permissions = file.metadata()?.permissions();
+        if bytes.len() as u64 != facts.size || file_facts_of(&file)? != facts {
+            return Err(io::Error::other("the file changed during the read"));
+        }
+        Ok(Self {
+            bytes,
+            permissions,
+            facts,
+            file,
+        })
+    }
+
+    /// The original open file, for checking its name or removing this exact entry.
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+
+    /// Require both open files to have the same identity, contents and permissions.
+    /// Recheck the first handle's metadata after the second read. Blocks.
+    pub fn still_matches(&self, current: &Self) -> io::Result<bool> {
+        Ok(self.facts == current.facts
+            && self.bytes == current.bytes
+            && self.permissions == current.permissions
+            && file_facts_of(&self.file)? == self.facts)
+    }
 }
 
 /// Runs `read` of `path` on a thread of its own and returns its answer, or fails with `TimedOut`
