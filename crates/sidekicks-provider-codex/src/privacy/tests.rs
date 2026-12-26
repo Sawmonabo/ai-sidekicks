@@ -3,21 +3,22 @@ use rstest::rstest;
 use super::{read_codex_privacy, read_privacy_switches};
 use crate::config_read::CodexConfigFileError;
 
-// Killed by a file Codex itself starts on failing the start, by a privacy switch read from a file
-// the read cannot take whole, or by a switch the person set left out of the start.
 #[rstest]
 #[case::does_not_parse("model = \"o3\"\n[analytics\nenabled = false\n", &[])]
-#[case::switch_as_text("[analytics]\nenabled = \"false\"\n[feedback]\nenabled = false\n", &[])]
-#[case::table_as_number("feedback = 1\n[analytics]\nenabled = false\n", &[])]
+#[case::switch_as_text(
+    "[analytics]\nenabled = \"false\"\n[feedback]\nenabled = false\n",
+    &["feedback.enabled=false"]
+)]
+#[case::table_as_number(
+    "feedback = 1\n[analytics]\nenabled = false\n",
+    &["analytics.enabled=false"]
+)]
 #[case::switches_set(
     "[analytics]\nenabled = false\n[feedback]\nenabled = true\n",
     &["analytics.enabled=false", "feedback.enabled=true"]
 )]
 #[tokio::test]
-async fn a_file_the_read_cannot_take_passes_no_switch_and_fails_nothing(
-    #[case] file: &str,
-    #[case] switches: &[&str],
-) {
+async fn a_launch_keeps_each_valid_privacy_switch(#[case] file: &str, #[case] switches: &[&str]) {
     let personal_home = tempfile::tempdir().expect("a scratch folder is made");
     std::fs::write(personal_home.path().join("config.toml"), file).expect("the file is made");
 

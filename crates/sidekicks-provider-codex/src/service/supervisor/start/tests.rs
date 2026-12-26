@@ -223,21 +223,22 @@ async fn every_launch_carries_the_person_s_privacy_choices_last() {
         else {
             panic!("the launch was not composed");
         };
-        launched.push(launch.arguments);
+        launched.push((kind, launch.arguments));
     }
 
     assert_eq!(launched.len(), 3);
-    for arguments in &launched {
-        assert!(
-            arguments.ends_with(&[
-                "-c".to_owned(),
-                "service.own=1".to_owned(),
-                "-c".to_owned(),
-                "analytics.enabled=false".to_owned(),
-                "-c".to_owned(),
-                "feedback.enabled=false".to_owned(),
-            ]),
-            "{arguments:?}"
-        );
+    for (kind, arguments) in launched {
+        let mut expected = vec!["-c", "service.own=1"];
+        if kind == CodexServiceKind::Account {
+            expected.extend(["-c", "features.plugins=true"]);
+        }
+        expected.extend([
+            "-c",
+            "analytics.enabled=false",
+            "-c",
+            "feedback.enabled=false",
+        ]);
+        let arguments: Vec<_> = arguments.iter().map(String::as_str).collect();
+        assert!(arguments.ends_with(&expected), "{kind:?} {arguments:?}");
     }
 }

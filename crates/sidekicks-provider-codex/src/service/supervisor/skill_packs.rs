@@ -6,6 +6,7 @@ use std::sync::{Arc, Weak};
 
 use serde_json::json;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_platforms::wsl::process_path;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_pack::SkillPack;
 
@@ -64,10 +65,15 @@ impl CodexService {
                 .await
                 .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?
             {
+                let root = if self.dependencies.guest.is_some() {
+                    process_path(&personal)
+                } else {
+                    personal.to_string_lossy().into_owned()
+                };
                 connection
                     .request(
                         SKILLS_EXTRA_ROOTS_SET_METHOD,
-                        &json!({"extraRoots":[personal]}),
+                        &json!({"extraRoots": [root]}),
                     )
                     .await?;
                 installed.has_personal_root = true;
