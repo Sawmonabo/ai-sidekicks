@@ -10,6 +10,7 @@
 //! each model's counts and cost since the process's previous result; `modelUsage`, the process's
 //! running total, is never read.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 
@@ -18,6 +19,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use serde_json::value::RawValue;
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::mcp::server::McpToolName;
 use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
 use sidekicks_provider::lenient_json::{Lenient, LenientElement, LenientList, read_lenient};
 use sidekicks_provider::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX;
@@ -36,7 +38,8 @@ use crate::hooks::registration::CLAUDE_MESSAGE_TOOL_NAME;
 use crate::session::transport::declarations::{
     ClaudeCompactionBoundaryObservation, ClaudeCumulativeUsageObservation,
     ClaudeFastModeDeclaration, ClaudeHandshakeDeclaration, ClaudeInboundFrameObservation,
-    ClaudeMessageRequestFacts, ClaudeMessageUsageObservation, ClaudeModelCost,
+    ClaudeMcpTool, ClaudeMcpToolCalls, ClaudeMessageRequestFacts, ClaudeMessageUsageObservation,
+    ClaudeModelCost,
 };
 use crate::tools::normalize_claude_mcp_server_init_census;
 
@@ -159,13 +162,19 @@ struct ClaudeFrameMessage {
     content: Option<LenientList<ClaudeContentBlock>>,
 }
 
-// Original MCP tool names, keyed by block id on the assistant message.
+/// Original MCP tool names, keyed by block ID on a live or recorded assistant message.
 #[derive(Deserialize)]
-struct ClaudeToolUseMetadata {
+pub(super) struct ClaudeToolUseMetadata {
     #[serde(default, deserialize_with = "read_lenient")]
     id: Option<String>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    tool_name: Option<String>,
+    #[serde(default, deserialize_with = "read_mcp_tool_name")]
+    tool_name: Option<McpToolName>,
+}
+
+fn read_mcp_tool_name<'de, D: Deserializer<'de>>(
+    input: D,
+) -> Result<Option<McpToolName>, D::Error> {
+    Ok(String::read(input)?.and_then(|name| McpToolName::new(name).ok()))
 }
 
 // A content block, read only for a tool call's id and tool and a tool result's call; the result's
@@ -386,24 +395,13 @@ impl ClaudeStreamFrameRead {
                     .filter_map(|block| filter_non_empty(block.tool_use_id.clone()))
                     .collect()
             });
-        let message_call_ids =
-            self.tool_call_ids(&frame_kind, |name| name == CLAUDE_MESSAGE_TOOL_NAME);
-        let mcp_tool_calls = self
-            .tool_call_ids(&frame_kind, |name| {
-                name.starts_with(TOOL_SERVER_TOOL_PREFIX)
-            })
-            .into_iter()
-            .map(|id| {
-                let own_name = self.tool_use_meta.as_ref().and_then(|entries| {
-                    entries
-                        .0
-                        .iter()
-                        .find(|entry| entry.id.as_ref() == Some(&id))
-                        .and_then(|entry| entry.tool_name.clone())
-                });
-                (id, own_name)
-            })
+        let message_call_ids = self
+            .tool_uses(&frame_kind)
+            .filter(|(_, name)| *name == CLAUDE_MESSAGE_TOOL_NAME)
+            .map(|(id, _)| id.to_owned())
             .collect();
+        let mcp_tool_calls =
+            mcp_tool_calls(self.tool_uses(&frame_kind), self.tool_use_meta.as_ref());
         let backgrounded_helper_id = (frame_kind == "system/task_updated"
             && self.patch.as_ref().and_then(|patch| patch.is_backgrounded) == Some(true))
         .then(|| filter_non_empty(self.task_id.clone()))
@@ -451,22 +449,15 @@ impl ClaudeStreamFrameRead {
         }
     }
 
-    // The ids of the tool calls an assistant frame makes to a tool whose name `is_named` takes.
-    fn tool_call_ids(&self, frame_kind: &str, is_named: impl Fn(&str) -> bool) -> Vec<String> {
+    fn tool_uses(&self, frame_kind: &str) -> impl Iterator<Item = (&str, &str)> {
         (frame_kind == "assistant")
             .then(|| self.message.as_ref()?.content.as_ref())
             .flatten()
-            .map_or_default(|content| {
-                content
-                    .0
-                    .iter()
-                    .filter(|block| {
-                        block.block_type.as_deref() == Some("tool_use")
-                            && block.name.as_deref().is_some_and(&is_named)
-                    })
-                    .filter_map(|block| filter_non_empty(block.id.clone()))
-                    .collect()
-            })
+            .into_iter()
+            .flat_map(|content| &content.0)
+            .filter(|block| block.block_type.as_deref() == Some("tool_use"))
+            .filter_map(|block| Some((block.id.as_deref()?, block.name.as_deref()?)))
+            .filter(|(id, _)| !id.is_empty())
     }
 
     fn read_handshake(&self) -> ClaudeHandshakeDeclaration {
@@ -517,6 +508,37 @@ impl ClaudeStreamFrameRead {
             is_backgrounded: self.is_backgrounded,
         })
     }
+}
+
+/// Join the provider's MCP names to their own calls. Ambiguous metadata names no tool.
+pub(super) fn mcp_tool_calls<'a>(
+    calls: impl Iterator<Item = (&'a str, &'a str)>,
+    metadata: Option<&LenientList<ClaudeToolUseMetadata>>,
+) -> ClaudeMcpToolCalls {
+    let mut names = HashMap::new();
+    for entry in metadata.into_iter().flat_map(|entries| &entries.0) {
+        if let Some(id) = entry.id.as_deref() {
+            names
+                .entry(id)
+                .and_modify(|name| *name = None)
+                .or_insert(entry.tool_name.as_ref());
+        }
+    }
+    let mut joined = ClaudeMcpToolCalls::new();
+    for (id, name) in calls {
+        if name.starts_with(TOOL_SERVER_TOOL_PREFIX) {
+            joined
+                .entry(id.to_owned())
+                .and_modify(|name| *name = None)
+                .or_insert_with(|| {
+                    Some(ClaudeMcpTool {
+                        name: names.get(id).copied().flatten()?.clone(),
+                        delivered: FreeFormText::new(name.to_owned()).ok()?,
+                    })
+                });
+        }
+    }
+    joined
 }
 
 // The counts a message's or a turn's `usage` carries; `None` where it carries none.

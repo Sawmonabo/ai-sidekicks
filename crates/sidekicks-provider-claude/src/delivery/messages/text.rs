@@ -1,6 +1,22 @@
-//! Whole saved prompts and live text positions from the same message blocks.
+//! Saved prompts, live text positions and readable output from tool result blocks.
+
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use sidekicks_provider::lenient_json::{Lenient, LenientList, read_lenient};
+use sidekicks_provider::lenient_object;
 
 use super::{ClaudeMessageContent, ClaudeMessageFrame};
+
+// A text block of a tool result's content list.
+#[derive(Deserialize)]
+struct ClaudeResultTextBlock {
+    #[serde(rename = "type", default, deserialize_with = "read_lenient")]
+    block_type: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    text: Option<String>,
+}
+
+lenient_object!(ClaudeResultTextBlock);
 
 impl ClaudeMessageFrame {
     /// The message's text: its whole content where Claude Code wrote it as one string, else its
@@ -57,4 +73,29 @@ impl ClaudeMessageFrame {
             })
             .map(|block| block.index)
     }
+}
+
+/// A tool result's content is a string or a list of blocks, whose text blocks are joined.
+pub(super) fn read_tool_result_text(content: Option<&RawValue>) -> String {
+    let Some(content) = content else {
+        return String::new();
+    };
+    if let Ok(text) = serde_json::from_str::<String>(content.get()) {
+        return text;
+    }
+    // A list nested past the reader's depth reads as no text, as any other shape does.
+    LenientList::<ClaudeResultTextBlock>::read(&mut serde_json::Deserializer::from_str(
+        content.get(),
+    ))
+    .ok()
+    .flatten()
+    .map_or_default(|blocks| {
+        blocks
+            .0
+            .into_iter()
+            .filter(|block| block.block_type.as_deref() == Some("text"))
+            .filter_map(|block| block.text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
 }

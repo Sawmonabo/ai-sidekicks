@@ -64,6 +64,7 @@ impl ClaudeDeliveryStream {
             let is_tracing = is_recording_tool_traces(&self.dependencies.tool_traces);
             let traces = session.lock().helper_tool_calls.read_traces(
                 &message,
+                helper_id,
                 session.session_id,
                 is_tracing,
             );

@@ -1,7 +1,7 @@
 //! Matches calls to the server and tool Claude Code reports separately from its delivered name.
 
 use serde_json::{Value, json};
-use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerName, McpToolName};
+use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerName};
 use sidekicks_policy::tool_call_approval::ASKING_TOOL_REFUSAL;
 use sidekicks_provider::driver::mcp_server::status::McpServerReading;
 use sidekicks_provider::port::permission_ask::{
@@ -11,6 +11,7 @@ use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::delivery::requests::answers::compose_pre_tool_use_allow;
+use crate::event_normalizer::ClaudeSubagentSignal;
 use crate::hooks::pause::ClaudeHookAnswer;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::control::ClaudePermissionMode;
@@ -28,26 +29,43 @@ impl LiveClaudeSession {
                 .invalid_servers
                 .clone_from(&observation.invalid_mcp_servers);
         }
+        if let Some(helper) = &observation.subagent_lifecycle
+            && helper.signal == ClaudeSubagentSignal::SubagentStop
+        {
+            lock(&self.mcp_server_readings)
+                .calls
+                .remove(&Some(helper.subagent_id.clone()));
+        }
         if ended {
-            lock(&self.mcp_server_readings).calls.clear();
+            lock(&self.mcp_server_readings)
+                .calls
+                .remove(&observation.subagent_id);
             return;
         }
         if observation.mcp_tool_calls.is_empty() && observation.answered_call_ids.is_empty() {
             return;
         }
         let mut readings = lock(&self.mcp_server_readings);
+        let calls = readings
+            .calls
+            .entry(observation.subagent_id.clone())
+            .or_default();
         for (id, name) in &observation.mcp_tool_calls {
-            if let Some(name) = name
-                .as_ref()
-                .and_then(|name| McpToolName::new(name.clone()).ok())
-            {
-                readings.calls.insert(id.clone(), name);
-            } else {
-                readings.calls.remove(id);
-            }
+            // Conflicting repeats stay unresolved until this thread answers the call.
+            calls
+                .entry(id.clone())
+                .and_modify(|known| {
+                    if known.as_ref() != name.as_ref() {
+                        *known = None;
+                    }
+                })
+                .or_insert_with(|| name.clone());
         }
         for id in &observation.answered_call_ids {
-            readings.calls.remove(id);
+            calls.remove(id);
+        }
+        if calls.is_empty() {
+            readings.calls.remove(&observation.subagent_id);
         }
     }
 
@@ -58,12 +76,27 @@ impl LiveClaudeSession {
         server: Option<&str>,
         source: Option<&str>,
         call_id: Option<&str>,
+        agent_id: Option<&str>,
+        delivered: Option<&str>,
     ) -> Option<McpToolAsk> {
         let name =
             server.filter(|name| *name != DAEMON_TOOL_SERVER_NAME || source != Some("sdk"))?;
         let server_name = McpServerName::new(name.to_owned()).ok()?;
         let readings = lock(&self.mcp_server_readings);
-        let tool_name = call_id.and_then(|id| readings.calls.get(id)).cloned();
+        let tool_name = call_id.and_then(|id| {
+            // Without an explicit helper id, a shared call id cannot establish ownership.
+            if agent_id.is_none()
+                && readings
+                    .calls
+                    .iter()
+                    .any(|(owner, calls)| owner.is_some() && calls.contains_key(id))
+            {
+                return None;
+            }
+            let calls = readings.calls.get(&agent_id.map(str::to_owned))?;
+            let tool = calls.get(id)?.as_ref()?;
+            (tool.delivered.as_str() == delivered?).then(|| tool.name.clone())
+        });
         let binding = readings.bindings.get(&server_name).cloned();
         let overrides = readings
             .overrides
@@ -117,10 +150,11 @@ impl LiveClaudeSession {
         server: Option<&str>,
         source: Option<&str>,
         call_id: Option<&str>,
+        agent_id: Option<&str>,
         delivered: Option<&str>,
         mode: ClaudePermissionMode,
     ) -> Value {
-        let Some(tool) = self.mcp_tool_ask(server, source, call_id) else {
+        let Some(tool) = self.mcp_tool_ask(server, source, call_id, agent_id, delivered) else {
             return json!({});
         };
         let mut decision = tool.decision();

@@ -107,8 +107,25 @@ type ToolCallHeading = {
   toolWord?: string; // the driver's shared word, or the tool's own name in PascalCase
   mcpServerLabel?: string; // the server as reported separately by the provider
   toolArgumentSummary?: string[]; // ordered parts for arguments without a typed subject
+  advisor?: AdvisorCall; // only a native consultation
   action?: ToolCallAction;
 };
+type AdvisorCall = {
+  model?: string; // the attached model, when supplied
+  outcome?: // only on a confirmed result
+    | { kind: "advice"; reason?: never } // the body holds the advice
+    | { kind: "sealed"; reason?: never } // no body
+    | { kind: "declined"; reason?: never } // the body may hold an explanation
+    | { kind: "unavailable"; reason: AdvisorUnavailableReason }; // no body
+};
+type AdvisorUnavailableReason =
+  | "max_uses_exceeded"
+  | "too_many_requests"
+  | "overloaded"
+  | "prompt_too_long"
+  | "execution_time_exceeded"
+  | "unavailable"
+  | "unknown";
 type ChildRunLink =
   | {
       kind: "run";

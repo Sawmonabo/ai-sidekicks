@@ -282,6 +282,81 @@ pub enum AgentOutputPayload {
 /// Both arms are declared with the content members.
 impl MachineContentDescriptor for AgentOutputPayload {}
 
+/// Why the provider could not obtain advice. Codes keep the provider's spelling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AdvisorUnavailableReason {
+    /// The request used its allowance of consultations.
+    MaxUsesExceeded,
+    /// The request rate was too high.
+    TooManyRequests,
+    /// The service was overloaded.
+    Overloaded,
+    /// The prompt exceeded the advisor's limit.
+    PromptTooLong,
+    /// The consultation ran out of time.
+    ExecutionTimeExceeded,
+    /// The advisor was unavailable.
+    Unavailable,
+    /// The provider supplied no recognized reason.
+    Unknown,
+}
+
+macro_rules! advisor_outcome {
+    ($(#[$doc:meta] $kind:ident),+ $(,)?) => {
+        /// The provider's result for a native advisor call. Readable text lives in the body.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+        #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+        pub enum AdvisorOutcome {
+            $(
+                #[$doc]
+                $kind {
+                    /// Only an unavailable advisor carries a reason code.
+                    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+                    #[schemars(with = "Never")]
+                    reason: Option<Never>,
+                },
+            )+
+            /// The consultation returned an error.
+            Unavailable {
+                /// The provider's reason for the error.
+                reason: AdvisorUnavailableReason,
+            },
+        }
+    };
+}
+
+advisor_outcome! {
+    /// The provider returned readable advice.
+    Advice,
+    /// The provider withheld the advice.
+    Sealed,
+    /// The advisor declined. The body may hold an explanation.
+    Declined,
+}
+
+/// A native advisor consultation, identified even when the provider omits its model.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AdvisorCall {
+    /// The model attached to this consultation.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<EVENT_FIELD_MAX_LEN>")]
+    pub model: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+    /// Present only on a confirmed result.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "AdvisorOutcome")]
+    pub outcome: Option<AdvisorOutcome>,
+}
+
 /// Why a tool call ended with no result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -358,6 +433,14 @@ macro_rules! tool_activity_payload {
                 )]
                 #[schemars(with = "FreeFormText<EVENT_FIELD_MAX_LEN>")]
                 pub tool_word: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+                /// Only for a native advisor consultation.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "AdvisorCall")]
+                pub advisor: Option<AdvisorCall>,
                 /// The provider's separate server label, absent for the app's own tools.
                 #[serde(
                     default,
@@ -472,6 +555,7 @@ impl ToolActivityPayload {
             run_id: self.run_id,
             tool_name: self.tool_name,
             tool_word: self.tool_word,
+            advisor: self.advisor,
             mcp_server_label: self.mcp_server_label,
             tool_argument_summary: self.tool_argument_summary,
             action: self.action,
@@ -500,6 +584,9 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<RunAgentOutputPayload>(),
         Definition::read::<VoiceAgentOutputPayload>(),
         Definition::read::<AgentOutputPayload>(),
+        Definition::read::<AdvisorUnavailableReason>(),
+        Definition::read::<AdvisorOutcome>(),
+        Definition::read::<AdvisorCall>(),
         Definition::read::<ToolActivityPayload>(),
         Definition::read::<ToolCallEndCause>(),
         Definition::read::<ToolCallFailedPayload>(),

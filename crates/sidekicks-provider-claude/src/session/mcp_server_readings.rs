@@ -10,9 +10,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use serde_json::json;
-use sidekicks_contracts::mcp::server::{
-    McpServerBindingRef, McpServerName, McpServerStatus, McpToolName,
-};
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
 use sidekicks_contracts::wire::text::ComposedText;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
@@ -30,6 +28,7 @@ use crate::DESCRIPTOR;
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::control::ClaudeControlRequest;
+use crate::session::transport::declarations::ClaudeMcpToolCalls;
 use crate::session::transport::mcp_status::ClaudeMcpStatusReply;
 use crate::tools::normalize_claude_mcp_status_reply;
 
@@ -56,7 +55,8 @@ pub(crate) struct ClaudeMcpServerReadings {
     overrides: Option<McpToolOverrides>,
     lifetimes: HashMap<McpServerName, McpBindingLifetime>,
     tools: HashMap<McpServerName, Vec<McpListedTool>>,
-    calls: HashMap<String, McpToolName>,
+    // Call ids belong to one issuing thread. None is the session's own thread.
+    calls: HashMap<Option<String>, ClaudeMcpToolCalls>,
     last_readings: HashMap<String, McpServerReading>,
     reported_servers: Option<Vec<ReportedToolServer>>,
     is_ended: bool,

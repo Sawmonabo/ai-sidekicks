@@ -3,10 +3,11 @@
 //! agents, the `system/init` handshake's commands, capabilities, MCP servers and memory stores, and
 //! the routing facts of each inbound frame.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::mcp::server::McpToolName;
 use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
 use sidekicks_provider::driver::contract::known_names::ProviderAgent;
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusIngestResult;
@@ -157,6 +158,18 @@ pub(crate) struct ClaudeModelCost {
     pub(crate) cost_basis: Option<String>,
 }
 
+/// A confirmed MCP identity keeps both names because a delivered name can be normalized.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClaudeMcpTool {
+    /// The name on the provider's request.
+    pub(crate) delivered: FreeFormText<EVENT_FIELD_MAX_LEN>,
+    /// The original name on the server.
+    pub(crate) name: McpToolName,
+}
+
+/// Every MCP call by its wire id, including calls whose identity is missing or ambiguous.
+pub(crate) type ClaudeMcpToolCalls = HashMap<String, Option<ClaudeMcpTool>>;
+
 /// The routing facts of one inbound stream frame, not the frame itself.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ClaudeInboundFrameObservation {
@@ -179,7 +192,7 @@ pub(crate) struct ClaudeInboundFrameObservation {
     /// The `SendMessage` calls an `assistant` frame makes.
     pub(crate) message_call_ids: Vec<String>,
     /// The calls of MCP servers an `assistant` frame makes.
-    pub(crate) mcp_tool_calls: Vec<(String, Option<String>)>,
+    pub(crate) mcp_tool_calls: ClaudeMcpToolCalls,
     /// Declarations skipped by validation, never evidence of an account policy exclusion.
     pub(crate) invalid_mcp_servers: Vec<String>,
 

@@ -8,11 +8,10 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::value::RawValue;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX;
 use sidekicks_provider::tool_call_arguments::{KeptToolCallArguments, ToolCallArgumentStore};
 
-use super::{
-    ClaudeKeptTrace, ClaudeMessageFrame, is_tool_call_block, read_raw_value, take_raw_value,
-};
+use super::{ClaudeKeptTrace, ClaudeMessageFrame, call_origin, read_raw_value, take_raw_value};
 use crate::delivery::commands::{CLAUDE_TOOL_SERVER_TASK_TYPE, ClaudeTaskFrame};
 
 /// One call a helper started: the helper, the call, its tool's name and its arguments as Claude
@@ -50,11 +49,22 @@ impl ClaudeHelperToolCall {
 /// tool servers' background calls they hold, by task id.
 #[derive(Default)]
 pub(crate) struct ClaudeHelperToolCalls {
-    open: HashMap<String, ClaudeHelperToolCall>,
+    open: HashMap<String, HashMap<String, ClaudeHelperToolCall>>,
     held: HashMap<String, ClaudeHelperToolCall>,
 }
 
 impl ClaudeHelperToolCalls {
+    /// Whether a late update with this id could belong to a helper instead of the lead.
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.open.values().any(|calls| calls.contains_key(id))
+            || self.held.values().any(|call| call.call_id == id)
+    }
+
+    /// Whether this task has already taken a helper's opening.
+    pub(crate) fn holds_task(&self, task_id: &str) -> bool {
+        self.held.contains_key(task_id)
+    }
+
     /// Keeps each call the helper `helper_id`'s `assistant` frame starts, its arguments moved off
     /// the frame into `arguments`.
     pub(crate) fn observe_calls(
@@ -64,7 +74,7 @@ impl ClaudeHelperToolCalls {
         helper_id: &str,
     ) {
         for block in frame.blocks_mut() {
-            if !is_tool_call_block(block) {
+            if call_origin(block).is_none() {
                 continue;
             }
             let (Some(call_id), Some(tool_name)) = (
@@ -73,14 +83,22 @@ impl ClaudeHelperToolCalls {
             ) else {
                 continue;
             };
-            let call = ClaudeHelperToolCall {
-                helper_id: helper_id.to_owned(),
-                call_id: call_id.clone(),
-                tool_name: tool_name.clone(),
-                arguments: arguments.keep(take_raw_value(&mut block.input)),
-            };
-            // A call id already kept is replaced by its newer call.
-            self.open.insert(call_id.clone(), call);
+            if self
+                .held
+                .values()
+                .any(|call| call.helper_id == helper_id && call.call_id == *call_id)
+            {
+                continue;
+            }
+            let calls = self.open.entry(helper_id.to_owned()).or_default();
+            calls
+                .entry(call_id.clone())
+                .or_insert_with(|| ClaudeHelperToolCall {
+                    helper_id: helper_id.to_owned(),
+                    call_id: call_id.clone(),
+                    tool_name: tool_name.clone(),
+                    arguments: arguments.keep(take_raw_value(&mut block.input)),
+                });
         }
     }
 
@@ -90,10 +108,14 @@ impl ClaudeHelperToolCalls {
     pub(crate) fn read_traces(
         &mut self,
         frame: &ClaudeMessageFrame,
+        helper_id: &str,
         session_id: SessionId,
         is_tracing: bool,
     ) -> Vec<ClaudeKeptTrace> {
         let mut traces = Vec::new();
+        let Some(calls) = self.open.get_mut(helper_id) else {
+            return traces;
+        };
         for block in frame.blocks() {
             if block.block_type.as_deref() != Some("tool_result") {
                 continue;
@@ -101,7 +123,7 @@ impl ClaudeHelperToolCalls {
             let Some(call) = block
                 .tool_use_id
                 .as_ref()
-                .and_then(|call_id| self.open.remove(call_id))
+                .and_then(|call_id| calls.remove(call_id))
             else {
                 continue;
             };
@@ -121,7 +143,24 @@ impl ClaudeHelperToolCalls {
         let (Some(task_id), Some(tool_use_id)) = (frame.task_id(), frame.tool_use_id()) else {
             return;
         };
-        if let Some(call) = self.open.remove(tool_use_id) {
+        // Some task starts omit the parent. Only a unique helper opening can own one.
+        let mut owners = self
+            .open
+            .iter_mut()
+            .filter(|(id, calls)| {
+                frame
+                    .parent_task_id()
+                    .is_none_or(|parent| id.as_str() == parent)
+                    && calls.contains_key(tool_use_id)
+            })
+            .map(|(_, calls)| calls);
+        if let Some(calls) = owners.next()
+            && owners.next().is_none()
+            && calls
+                .get(tool_use_id)
+                .is_some_and(|call| call.tool_name.starts_with(TOOL_SERVER_TOOL_PREFIX))
+            && let Some(call) = calls.remove(tool_use_id)
+        {
             self.held.insert(task_id.to_owned(), call);
         }
     }
@@ -129,7 +168,16 @@ impl ClaudeHelperToolCalls {
     /// Takes out the held call whose task the notification `frame` ends; `None` for a task no
     /// helper call is held by.
     pub(crate) fn release(&mut self, frame: &ClaudeTaskFrame) -> Option<ClaudeHelperToolCall> {
-        self.held.remove(frame.task_id()?)
+        let task_id = frame.task_id()?;
+        let call = self.held.get(task_id)?;
+        if frame
+            .parent_task_id()
+            .is_some_and(|id| id != call.helper_id)
+            || frame.tool_use_id().is_some_and(|id| id != call.call_id)
+        {
+            return None;
+        }
+        self.held.remove(task_id)
     }
 
     /// Drops each held call whose task the background list `frame` leaves out: Claude Code sends a
@@ -151,6 +199,7 @@ impl ClaudeHelperToolCalls {
     ) -> impl Iterator<Item = &'a str> {
         self.open
             .values()
+            .flat_map(HashMap::values)
             .filter(move |call| call.tool_name.starts_with(tool_prefix))
             .map(|call| call.helper_id.as_str())
     }
@@ -158,7 +207,7 @@ impl ClaudeHelperToolCalls {
     /// Drops each open call of the helper `helper_id`, which ended, so none outlives it; its
     /// background calls stay held until their tasks end.
     pub(crate) fn end_helper(&mut self, helper_id: &str) {
-        self.open.retain(|_, call| call.helper_id != helper_id);
+        self.open.remove(helper_id);
     }
 
     /// Takes out every held call, each by its task, and drops the open ones: the session's process

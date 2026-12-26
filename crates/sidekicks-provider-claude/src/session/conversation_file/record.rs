@@ -6,7 +6,7 @@ use std::path::Path;
 
 use jiff::Timestamp;
 use serde::Deserialize;
-use sidekicks_contracts::event::declared_variants::AgentOutputPayload;
+use sidekicks_contracts::event::declared_variants::{AdvisorOutcome, AgentOutputPayload};
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_policy::read_only_command::is_read_only_command;
@@ -15,6 +15,8 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::record_reading::{
     ProviderStep, ReadRecordParams, RecordComparison, RecordReading, StepEffect, recorded_row,
 };
+use sidekicks_provider::driver::reorder_buffer::ReorderPairingRole;
+use sidekicks_provider::run::delivery::LateAppendableRow;
 use sidekicks_store::events::session::appender::SessionEventDraft;
 
 use super::{ConversationEntry, read_conversation_lines, read_entries};
@@ -23,17 +25,27 @@ use crate::delivery::messages::{
 };
 use crate::delivery::run_readings::{ClaudeRow, ClaudeRowDelivery};
 use crate::run::routes::ClaudeBoundRun;
+use crate::session::frame_observation::mcp_tool_calls;
 
 /// The pairing of stored calls and results, independent of any live process's held calls.
-pub(crate) struct ClaudeRecordRows {
+pub(super) struct ClaudeRecordRows {
     session_id: SessionId,
     run: ClaudeBoundRun,
     open: HashMap<String, ClaudeOpenToolCall>,
 }
 
+/// A server-side result can arrive in an assistant message, even beside its own opening.
+pub(super) struct RecordedRow {
+    call: Option<String>,
+    role: ReorderPairingRole,
+    advisor_outcome: Option<AdvisorOutcome>,
+    /// The row ready for import.
+    pub(super) draft: SessionEventDraft,
+}
+
 impl ClaudeRecordRows {
     /// Starts an independent transcript read for this run.
-    pub(crate) fn new(session_id: SessionId, run: ClaudeBoundRun) -> Self {
+    pub(super) fn new(session_id: SessionId, run: ClaudeBoundRun) -> Self {
         Self {
             session_id,
             run,
@@ -42,20 +54,24 @@ impl ClaudeRecordRows {
     }
 
     /// Reuses the live row mapping, without keeping tool arguments or settling live file writes.
-    pub(crate) fn read(
+    pub(super) fn read(
         &mut self,
         frame: &mut ClaudeMessageFrame,
-        is_assistant: bool,
-        at: Timestamp,
-    ) -> Result<Vec<(Option<String>, SessionEventDraft)>, DriverError> {
-        let rows = if is_assistant {
+        entry: &ConversationEntry,
+        at: Option<Timestamp>,
+    ) -> Result<Vec<RecordedRow>, DriverError> {
+        let rows = if entry.entry_type.as_deref() == Some("assistant") {
+            let names = mcp_tool_calls(
+                frame.tool_uses().map(|(id, name, _)| (id, name)),
+                entry.tool_use_meta.as_ref(),
+            );
             read_claude_assistant_rows(
                 frame,
                 self.session_id,
                 &self.run,
                 &mut self.open,
                 None,
-                &[],
+                &names,
                 at,
             )
         } else {
@@ -64,6 +80,12 @@ impl ClaudeRecordRows {
         rows.into_iter()
             .map(|row| {
                 let delivery = ClaudeRowDelivery::of_message(&self.run.binding_id, row, None);
+                let advisor_outcome = match &delivery.event.row {
+                    ClaudeRow::Late(LateAppendableRow::AgentToolCallCompleted(activity)) => {
+                        activity.advisor.as_ref().and_then(|call| call.outcome)
+                    }
+                    _ => None,
+                };
                 let body = delivery.event.body;
                 let draft = match delivery.event.row {
                     ClaudeRow::Late(row) | ClaudeRow::AfterRun(row) => {
@@ -76,7 +98,12 @@ impl ClaudeRecordRows {
                     .map_err(internal)?
                     .with_content_body(body.unwrap_or_default()),
                 };
-                Ok((delivery.tool_call_id, draft))
+                Ok(RecordedRow {
+                    call: delivery.tool_call_id,
+                    role: delivery.pairing_role,
+                    advisor_outcome,
+                    draft,
+                })
             })
             .collect()
     }
@@ -107,11 +134,6 @@ pub(crate) async fn active_chain(file: &Path) -> Result<HashSet<String>, DriverE
     Ok(active)
 }
 
-#[derive(Deserialize)]
-struct FrameTime {
-    timestamp: Option<String>,
-}
-
 /// Reads the surviving chain, pairing each tool result with its original call for the compare.
 pub(crate) async fn read_claude_record_after(
     file: &Path,
@@ -126,6 +148,7 @@ pub(crate) async fn read_claude_record_after(
     let mut mapper = ClaudeRecordRows::new(params.session_id, run);
     let mut comparison = RecordComparison::new(&params.anchors);
     let mut opened = params.subagent_id.is_some();
+    let mut on_current_run = opened;
     let mut failure = None;
     let mut calls = HashMap::<String, usize>::new();
     let mut steps = Vec::<ProviderStep>::new();
@@ -142,13 +165,18 @@ pub(crate) async fn read_claude_record_after(
             })
         {
             let mut matched = false;
-            if let Some(merged) = &entry.merged_send_uuids {
-                for id in &merged.0 {
-                    matched |= comparison.opening(id);
+            let mut other_run = false;
+            for id in entry
+                .merged_send_uuids
+                .iter()
+                .flat_map(|ids| &ids.0)
+                .map(String::as_str)
+                .chain(entry.message_id())
+            {
+                if let Some(run_id) = comparison.opening(id) {
+                    matched = true;
+                    other_run |= run_id != params.run_id;
                 }
-            }
-            if let Some(id) = entry.message_id() {
-                matched |= comparison.opening(id);
             }
             if matched {
                 steps.clear();
@@ -157,13 +185,12 @@ pub(crate) async fn read_claude_record_after(
                 mapper.open.clear();
             }
             opened = matched || params.subagent_id.is_some();
+            on_current_run = opened && !other_run;
             return ControlFlow::Continue(());
         }
-        let assistant = match entry.entry_type.as_deref() {
-            Some("assistant") => true,
-            Some("user") => false,
-            _ => return ControlFlow::Continue(()),
-        };
+        if !matches!(entry.entry_type.as_deref(), Some("assistant" | "user")) {
+            return ControlFlow::Continue(());
+        }
         let mut frame: ClaudeMessageFrame = match serde_json::from_str(line.text) {
             Ok(frame) => frame,
             Err(error) => {
@@ -174,21 +201,32 @@ pub(crate) async fn read_claude_record_after(
         if frame.is_synthetic() || frame.is_meta() {
             return ControlFlow::Continue(());
         }
-        let at = serde_json::from_str::<FrameTime>(line.text)
-            .ok()
-            .and_then(|time| time.timestamp?.parse().ok())
-            .unwrap_or(Timestamp::UNIX_EPOCH);
-        let rows = match mapper.read(&mut frame, assistant, at) {
+        let rows = match mapper.read(&mut frame, &entry, entry.timestamp()) {
             Ok(rows) => rows,
             Err(error) => {
                 failure = Some(error);
                 return ControlFlow::Break(());
             }
         };
-        for (call, row) in rows {
-            if !assistant {
+        for RecordedRow {
+            call,
+            role,
+            advisor_outcome,
+            draft: row,
+        } in rows
+        {
+            if role == ReorderPairingRole::Completion {
                 if let Some(index) = call.and_then(|id| calls.remove(&id)) {
-                    steps[index].rows.push(row);
+                    let step = &mut steps[index];
+                    // Only an actual native result confirms that the paired server call was
+                    // a consultation. An unresolved or foreign call keeps its original effect.
+                    if advisor_outcome.is_some()
+                        && on_current_run
+                        && step.is_opened_by_daemon_message
+                    {
+                        step.effect = StepEffect::ReadOnly;
+                    }
+                    step.rows.push(row);
                 }
                 continue;
             }

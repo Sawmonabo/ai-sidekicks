@@ -95,7 +95,7 @@ pub(crate) async fn read_codex_record_after(
         for item in turn.items {
             if item_type(&item) == Some(USER_MESSAGE_ITEM_TYPE) {
                 if let Some(client_id) = item.get("clientId").and_then(Value::as_str) {
-                    opened |= comparison.opening(client_id);
+                    opened |= comparison.opening(client_id).is_some();
                 }
                 continue;
             }

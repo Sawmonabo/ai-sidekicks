@@ -714,6 +714,7 @@ impl ClaudeSessionTask {
                     dialog: claude_dialog_session(live, &running_model),
                     channel: Arc::clone(&live.channel),
                     tool_server_calls: &self.tool_server_calls,
+                    interventions: &services.interventions,
                     live,
                 };
                 services.requests.take_request(&session, event).await;

@@ -306,7 +306,7 @@ pub(crate) fn route_in_band(
     }
     // Read before the frame routes, so a held helper frame's call is known when the call
     // reaches the daemon's tool server right after it.
-    for (call_id, _) in &observation.mcp_tool_calls {
+    for call_id in observation.mcp_tool_calls.keys() {
         let thread = observation
             .subagent_id
             .clone()

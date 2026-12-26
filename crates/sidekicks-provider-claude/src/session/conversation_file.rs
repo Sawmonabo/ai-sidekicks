@@ -12,6 +12,7 @@ use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
+use jiff::Timestamp;
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sidekicks_platforms::{PathRules, Spawner};
@@ -27,6 +28,7 @@ use crate::agent_sdk::session_messages::{
 };
 use crate::session::conversation_file::lines::read_conversation_lines;
 use crate::session::conversation_file::plans::ClaudeConversationPlans;
+use crate::session::frame_observation::ClaudeToolUseMetadata;
 use crate::session::plan_files::find_claude_plan_files;
 use crate::spawn::environment::{claude_config_folder, compose_claude_scratch_folder};
 
@@ -108,6 +110,10 @@ struct ConversationEntry {
     uuid: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     message: Option<ConversationMessage>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    timestamp: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    tool_use_meta: Option<LenientList<ClaudeToolUseMetadata>>,
     #[serde(rename = "parentUuid", default, deserialize_with = "read_lenient")]
     parent_uuid: Option<String>,
     #[serde(rename = "forkedFrom", default, deserialize_with = "read_lenient")]
@@ -563,6 +569,10 @@ async fn read_entries(
 }
 
 impl ConversationEntry {
+    fn timestamp(&self) -> Option<Timestamp> {
+        self.timestamp.as_deref()?.parse().ok()
+    }
+
     // A person's prompt: a user entry that is no tool result and no entry Claude Code wrote itself.
     fn is_person_prompt(&self) -> bool {
         self.entry_type.as_deref() == Some("user")

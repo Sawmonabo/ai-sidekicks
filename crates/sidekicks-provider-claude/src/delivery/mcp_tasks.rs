@@ -17,6 +17,7 @@ use sidekicks_provider::lenient_object;
 use crate::delivery::commands::{CLAUDE_TOOL_SERVER_TASK_TYPE, ClaudeTaskFrame};
 use crate::delivery::mcp_tasks::restored_calls::ClaudeRestoredCalls;
 use crate::delivery::messages::{ClaudeOpenToolCall, ClaudeToolCallOutcome};
+use crate::run::routes::ClaudeBoundRun;
 
 pub(crate) mod restore;
 pub(crate) mod restored_calls;
@@ -108,6 +109,28 @@ pub(crate) struct ClaudeToolServerTasks {
 }
 
 impl ClaudeToolServerTasks {
+    /// A task id stays with the opening even while the task is stopping or settled.
+    pub(super) fn task_call_id(&self, task_id: &str) -> Option<&str> {
+        if let Some(call) = self
+            .held
+            .get(task_id)
+            .or_else(|| self.settled.peek(task_id))
+        {
+            return Some(&call.tool_use_id);
+        }
+        match self.stopping.get(task_id)? {
+            ClaudeStoppingCall::Running { call, .. } => Some(&call.tool_use_id),
+            ClaudeStoppingCall::Ended { end, .. } => Some(&end.tool_use_id),
+        }
+    }
+
+    fn accepts_update(&self, frame: &ClaudeTaskFrame) -> bool {
+        frame.parent_task_id().is_none()
+            && frame.tool_use_id().is_none_or(|id| {
+                frame.task_id().and_then(|task| self.task_call_id(task)) == Some(id)
+            })
+    }
+
     /// Holds the call a tool server's task `frame` starts, moving its opening out of
     /// `open_tool_calls`; a call not open is not held. A task already held takes the frame's newer
     /// run, and a settled one is held again; a frame of an earlier task run, or of any other task,
@@ -160,13 +183,44 @@ impl ClaudeToolServerTasks {
         self.held.len()
     }
 
-    /// The task the held call `tool_use_id` runs as, and the call's opening; `None` for a call not
-    /// held.
-    pub(crate) fn held_call(&self, tool_use_id: &str) -> Option<(&str, &ClaudeOpenToolCall)> {
-        self.held
+    /// A stand-in can arrive on a later turn. Only a reused id needs a unique match
+    /// on the opening run and binding.
+    pub(crate) fn held_call(
+        &self,
+        tool_use_id: &str,
+        run: &ClaudeBoundRun,
+    ) -> Option<(&str, &ClaudeOpenToolCall)> {
+        let mut candidates = self
+            .held
             .iter()
-            .find(|(_, held)| held.tool_use_id == tool_use_id)
-            .map(|(task_id, held)| (task_id.as_str(), &held.opened))
+            .filter(|(_, held)| held.tool_use_id == tool_use_id);
+        let first = candidates.next()?;
+        let (task_id, held) = if let Some(second) = candidates.next() {
+            let mut exact = [first, second]
+                .into_iter()
+                .chain(candidates)
+                .filter(|(_, held)| held.opened.run() == run);
+            let only = exact.next()?;
+            if exact.next().is_some() {
+                return None;
+            }
+            only
+        } else {
+            first
+        };
+        Some((task_id.as_str(), &held.opened))
+    }
+
+    /// A late name belongs to the same run and binding that opened the background call.
+    pub(super) fn held_call_mut(
+        &mut self,
+        tool_use_id: &str,
+        run: &ClaudeBoundRun,
+    ) -> Option<&mut ClaudeOpenToolCall> {
+        self.held
+            .values_mut()
+            .find(|held| held.matches(tool_use_id, run))
+            .map(|held| &mut held.opened)
     }
 
     /// Takes every held call out, each by its task, as the process ends with them still running,
@@ -262,6 +316,9 @@ impl ClaudeToolServerTasks {
     /// one is settled. `None` for a frame of an earlier task run, or of any other task, and for a
     /// call whose task an undo is stopping, which keeps the end for the stop's answer.
     pub(crate) fn release(&mut self, frame: &ClaudeTaskFrame) -> Option<ClaudeHeldCallEnd> {
+        if !self.accepts_update(frame) {
+            return None;
+        }
         let task_id = frame.task_id()?;
         let run_id = frame.run_id();
         if let Some(stopping) = self.stopping.get_mut(task_id) {
@@ -349,6 +406,9 @@ impl ClaudeToolServerTasks {
     /// frame's summary; `None` for a frame of an earlier task run, of a task not held, or with no
     /// summary.
     pub(crate) fn progress_call(&mut self, frame: &ClaudeTaskFrame) -> Option<(String, String)> {
+        if !self.accepts_update(frame) {
+            return None;
+        }
         let held = self.held.get_mut(frame.task_id()?)?;
         if !held.take_run(frame.run_id()) {
             return None;
@@ -389,6 +449,10 @@ impl ClaudeToolServerTasks {
 }
 
 impl ClaudeHeldCall {
+    fn matches(&self, tool_use_id: &str, run: &ClaudeBoundRun) -> bool {
+        self.tool_use_id == tool_use_id && self.opened.run() == run
+    }
+
     // Takes a frame of the call's task naming `run_id`: false when the frame is late, its run
     // sorting in plain string order before the newest one seen, which it otherwise becomes. A
     // frame naming no run is never late.

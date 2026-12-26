@@ -330,6 +330,7 @@ impl BackgroundResult {
             session_id,
             run_id: held.run_id,
             tool_name: held.tool_name.clone(),
+            advisor: None,
             tool_word: crate::tool_call_action::tool_word(held.tool_name.as_str()),
             mcp_server_label: None,
             tool_argument_summary: None,

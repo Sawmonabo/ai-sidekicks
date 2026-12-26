@@ -5,7 +5,6 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use futures::future::BoxFuture;
-use jiff::Timestamp;
 use serde::Deserialize;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::run::queue::MessageText;
@@ -33,7 +32,6 @@ use crate::run::routes::ClaudeBoundRun;
 #[derive(Deserialize)]
 struct Header {
     cwd: Option<PathBuf>,
-    timestamp: Option<String>,
 }
 
 impl ConversationReader for ClaudeDriver {
@@ -204,14 +202,10 @@ fn append_entry(
     turns: &mut Vec<ImportedTurn>,
     mapper: &mut Option<ClaudeRecordRows>,
 ) -> Result<(), DriverError> {
-    let header: Header = serde_json::from_str(text).map_err(internal)?;
-    let timestamp = header
-        .timestamp
-        .and_then(|time| time.parse::<Timestamp>().ok());
+    let timestamp = entry.timestamp();
     let at = timestamp.and_then(WireInstant::from_timestamp);
-    let assistant = match entry.entry_type.as_deref() {
-        Some("assistant") => true,
-        Some("user") => false,
+    match entry.entry_type.as_deref() {
+        Some("assistant" | "user") => {}
         Some("attachment") => {
             if let Some(attachment) = &entry.attachment
                 && attachment.attachment_type.as_deref() == Some("queued_command")
@@ -244,13 +238,12 @@ fn append_entry(
     if prompt {
         turn.prompt(MessageText::new(frame.prompt_text()).map_err(internal)?, at);
     } else {
-        let rows = mapper.as_mut().expect("the turn has a mapper").read(
-            &mut frame,
-            assistant,
-            timestamp.unwrap_or(Timestamp::UNIX_EPOCH),
-        )?;
-        for (_, row) in rows {
-            turn.record(row, at.clone());
+        let rows = mapper
+            .as_mut()
+            .expect("the turn has a mapper")
+            .read(&mut frame, entry, timestamp)?;
+        for row in rows {
+            turn.record(row.draft, at.clone());
         }
     }
     Ok(())

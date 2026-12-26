@@ -131,27 +131,28 @@ impl<'a> RecordComparison<'a> {
         self.indices.contains_key(anchor)
     }
 
-    /// Whether this prompt opened a turn in the session. A match advances the agreed point.
-    pub fn opening(&mut self, id: &str) -> bool {
-        QueueItemId::new(id).is_ok_and(|item| self.advance(&RecordAnchor::TurnOpening(item)))
+    /// The run this prompt opened in the session. A match advances the agreed point.
+    pub fn opening(&mut self, id: &str) -> Option<RunId> {
+        self.advance(&RecordAnchor::TurnOpening(QueueItemId::new(id).ok()?))
     }
 
     /// Advances to a known step, or keeps the unseen step with its rows.
     pub fn step(&mut self, step: ProviderStep) {
-        if !self.advance(&RecordAnchor::Step(step.provider_id.clone())) {
+        if self
+            .advance(&RecordAnchor::Step(step.provider_id.clone()))
+            .is_none()
+        {
             self.steps.push(step);
         }
     }
 
-    fn advance(&mut self, anchor: &RecordAnchor) -> bool {
-        let Some(index) = self.indices.get(anchor) else {
-            return false;
-        };
+    fn advance(&mut self, anchor: &RecordAnchor) -> Option<RunId> {
+        let index = self.indices.get(anchor)?;
         if *index >= self.through {
             self.through = *index + 1;
             self.steps.clear();
         }
-        true
+        Some(self.anchors[*index].run_id)
     }
 
     /// Returns the shared point and what each record holds beyond it.

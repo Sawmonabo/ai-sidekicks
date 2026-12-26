@@ -21,7 +21,7 @@ use crate::delivery::streamed_blocks::ClaudeStreamedRun;
 use crate::delivery::turn_readings::is_claude_message_start;
 use crate::goals::endings::{GoalEndingInput, is_goal_line};
 use crate::run::routes::ClaudeBoundRun;
-use crate::session::transport::declarations::ClaudeMessageUsageObservation;
+use crate::session::transport::declarations::{ClaudeMcpToolCalls, ClaudeMessageUsageObservation};
 
 /// What opens a local command's output in the `user` frame Claude Code echoes it in, by stream.
 const CLAUDE_LOCAL_COMMAND_OUTPUT_OPENINGS: [&str; 2] =
@@ -36,7 +36,7 @@ impl ClaudeDeliveryStream {
         lead: &ClaudeBoundRun,
         frame: &mut ClaudeMessageFrame,
         usage: Option<&ClaudeMessageUsageObservation>,
-        own_names: &[(String, Option<String>)],
+        own_names: &ClaudeMcpToolCalls,
     ) {
         if usage.is_some()
             && let Some(cap) = session.turn_cap
@@ -53,7 +53,8 @@ impl ClaudeDeliveryStream {
             .await;
         let provider_account_id = session.provider_account_id();
         let (pieces, rows, counts_step, tasks, opened_writes) = {
-            let mut readings = session.lock();
+            let mut guard = session.lock();
+            let readings = &mut *guard;
             readings.has_turn_message = true;
             readings.peer_turn.assistant(frame);
             // Read before the rows move each call's input off the frame.
@@ -71,9 +72,12 @@ impl ClaudeDeliveryStream {
                 session.session_id,
                 lead,
                 &mut readings.open_tool_calls,
-                Some(&session.tool_call_arguments),
+                Some((
+                    &session.tool_call_arguments,
+                    &mut readings.tool_server_tasks,
+                )),
                 own_names,
-                Timestamp::now(),
+                Some(Timestamp::now()),
             );
             // A goal line draws the goal row alone, never a message in the agent's own words.
             if frame.text().is_some_and(is_goal_line) {
@@ -152,7 +156,7 @@ impl ClaudeDeliveryStream {
                 session.session_id,
                 &mut readings.open_tool_calls,
                 Some((&readings.tool_server_tasks, &session.file_tool_writes)),
-                Timestamp::now(),
+                Some(Timestamp::now()),
                 is_tracing,
             );
             // A call's result never replaces the reason its refusal's own frame gave.
@@ -201,7 +205,7 @@ impl ClaudeDeliveryStream {
         publish_peer_arrivals(&self.dependencies.session_message_readings, arrivals);
         self.admit_rows(session, rows, "user").await;
         record_claude_traces(&self.dependencies.tool_traces, traces).await;
-        self.send_backgrounded(session, stand_ins).await;
+        self.send_backgrounded(session, lead, stand_ins).await;
     }
 
     // A streamed piece waits for its interval, which the session's timer sends; the tokens the

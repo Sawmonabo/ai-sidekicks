@@ -6,9 +6,10 @@ use serde_json::Value;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::tool_call::{ToolCallAction, ToolCallActionKind};
 use sidekicks_contracts::wire::list::BoundedVec;
-use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_contracts::wire::text::{FreeFormText, is_blank};
 use sidekicks_std::text_cut::cut_to_code_points;
 
+use crate::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX;
 use crate::port::permission_ask::ProviderAskAction;
 
 /// File subjects are exact or absent. Other subjects can be shortened to a row's field.
@@ -60,8 +61,16 @@ pub fn compose_ask_tool_call_action(
 
 type EventText = FreeFormText<EVENT_FIELD_MAX_LEN>;
 
-/// Keep an existing PascalCase name intact, including initialisms, and convert other names once.
+/// A qualified provider ID cannot supply the tool's own name.
+pub fn is_own_tool_name(name: &str) -> bool {
+    !name.starts_with(TOOL_SERVER_TOOL_PREFIX) && !name.contains('\0') && !is_blank(name)
+}
+
+/// Keep existing PascalCase, including initialisms. Leave qualified IDs without a word.
 pub fn tool_word(name: &str) -> Option<EventText> {
+    if !is_own_tool_name(name) {
+        return None;
+    }
     if name.starts_with(char::is_uppercase) && name.chars().all(char::is_alphanumeric) {
         return argument_part(name);
     }

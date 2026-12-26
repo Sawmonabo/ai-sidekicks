@@ -19,16 +19,18 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
-use sidekicks_contracts::wire::text::{FreeFormText, is_blank};
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::reorder_buffer::{ReorderBufferedEvent, ReorderPairingRole};
-use sidekicks_provider::mcp::tool_name::{TOOL_SERVER_TOOL_PREFIX, compose_tool_server_tool_name};
+use sidekicks_provider::mcp::tool_name::compose_tool_server_tool_name;
 use sidekicks_provider::port::running_command_publisher::ProviderCommandOutcome;
 use sidekicks_provider::port::tool_traces::ToolTrace;
 use sidekicks_provider::record_readers::{read_count, read_non_empty_string, read_present_member};
 use sidekicks_provider::run::delivery::{
     DeliveryBinding, DeliveryOperation, InboundDelivery, LateAppendableRow,
 };
-use sidekicks_provider::tool_call_action::{argument_part, tool_argument_summary, tool_word};
+use sidekicks_provider::tool_call_action::{
+    argument_part, is_own_tool_name, tool_argument_summary, tool_word,
+};
 use sidekicks_provider::tool_server_name::{
     DAEMON_DEFERRED_TOOL_SERVER_NAME, DAEMON_TOOL_SERVER_NAME,
 };
@@ -454,7 +456,6 @@ fn tool_activity(
             let name = input
                 .and_then(|value| value.get("name"))
                 .and_then(Value::as_str)
-                .filter(|name| is_own_name(name))
                 .and_then(tool_word);
             let arguments = input
                 .and_then(|value| value.get("arguments"))
@@ -476,6 +477,7 @@ fn tool_activity(
         session_id: run.session_id,
         run_id: run.run_id,
         tool_word: word,
+        advisor: None,
         mcp_server_label,
         tool_argument_summary,
         tool_name,
@@ -501,7 +503,7 @@ fn read_tool_name(item: &Map<String, Value>) -> CodexToolName<'_> {
         | COLLAB_AGENT_TOOL_CALL_ITEM_TYPE => read_non_empty_string(item, "tool"),
         _ => Some(kind),
     };
-    let own = supplied.filter(|name| is_own_name(name));
+    let own = supplied.filter(|name| is_own_tool_name(name));
     let server = if kind == MCP_TOOL_CALL_ITEM_TYPE {
         read_non_empty_string(item, "server")
     } else {
@@ -521,10 +523,6 @@ fn read_tool_name(item: &Map<String, Value>) -> CodexToolName<'_> {
         server_label: server.filter(|_| !is_daemon),
         is_daemon,
     }
-}
-
-fn is_own_name(name: &str) -> bool {
-    !name.starts_with(TOOL_SERVER_TOOL_PREFIX) && !name.contains('\0') && !is_blank(name)
 }
 
 // A member as the row's prose: text as it is, any other value as its JSON, none when absent.

@@ -124,6 +124,8 @@ impl ClaudeInboundRequests {
                 .as_ref()
                 .and_then(|server| server.source.as_deref()),
             tool_call_id.as_deref(),
+            ask.agent_id.as_deref(),
+            Some(&tool_name),
         );
         let cannot_remember = mcp_tool.as_ref().is_some_and(|tool| !tool.can_remember())
             || (tool_name == CLAUDE_SHELL_TOOL_NAME && command_rule.is_none());

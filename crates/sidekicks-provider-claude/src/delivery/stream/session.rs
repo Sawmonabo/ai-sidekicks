@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use sidekicks_contracts::mcp::server::McpToolName;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
@@ -24,18 +25,21 @@ use crate::delivery::commands::ClaudeHeldCommand;
 use crate::delivery::file_tool_writes::ClaudeFileToolWrites;
 use crate::delivery::mcp_tasks::restore::{ClaudeKeptCall, ClaudeKeptCallsSource};
 use crate::delivery::run_readings::{ClaudeOpenTurn, ClaudeStreamSession, ClaudeTakenMessage};
+use crate::delivery::tool_call_action::ClaudeToolHeading;
 use crate::delivery::turn_end::{
     is_claude_task_notification_result, read_claude_result_message_uuids,
 };
 use crate::delivery::turn_readings::ClaudeTurnReadings;
 use crate::goals::file::ClaudeProcessGoal;
 use crate::hooks::peer_send::ClaudeTurnSenders;
+use crate::intervention::ClaudeInterventions;
 use crate::pricing::ClaudeResultPricing;
 use crate::run::prompts::ClaudeSentPrompts;
 use crate::run::routes::{ClaudeBoundRun, ClaudeRunRoutes};
 use crate::session::arrivals::{ClaudeArrivalSender, ClaudeTurnAtRead};
 use crate::session::permission_mode::ClaudePermissionModeRecord;
 use crate::session::process::account::ClaudeProcessAccount;
+use crate::session::state::ClaudeToolCallThread;
 
 /// Claude Code's error word for a request refused for its login.
 pub(crate) const CLAUDE_LOGIN_REFUSAL: &str = "authentication_failed";
@@ -316,6 +320,87 @@ impl ClaudeSessionStream {
         callers
     }
 
+    /// Match a pre-tool hook's server to the call already opened from the assistant's frame.
+    pub(crate) fn name_server(
+        &self,
+        interventions: &ClaudeInterventions,
+        id: &str,
+        name: &str,
+        delivered: Option<&str>,
+    ) {
+        self.update_mcp_call(interventions, id, delivered, |heading| {
+            heading.name_server(name)
+        });
+    }
+
+    /// Use the actual name the daemon's tool server received even when the frame had no metadata.
+    pub(crate) fn name_daemon_call(
+        &self,
+        interventions: &ClaudeInterventions,
+        body: &serde_json::value::RawValue,
+    ) {
+        use crate::session::tool_server_calls::CLAUDE_TOOL_USE_ID_META_KEY;
+        #[derive(serde::Deserialize)]
+        struct Request<'a> {
+            method: String,
+            #[serde(borrow)]
+            params: Parameters<'a>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Parameters<'a> {
+            name: McpToolName,
+            #[serde(default, borrow)]
+            arguments: Option<&'a serde_json::value::RawValue>,
+            #[serde(rename = "_meta")]
+            metadata: serde_json::Value,
+        }
+        if let Ok(request) = serde_json::from_str::<Request>(body.get())
+            && request.method == "tools/call"
+            && let Some(id) = request
+                .params
+                .metadata
+                .get(CLAUDE_TOOL_USE_ID_META_KEY)
+                .and_then(serde_json::Value::as_str)
+        {
+            self.update_mcp_call(interventions, id, None, |heading| {
+                heading.name_daemon_call(&request.params.name, request.params.arguments);
+            });
+        }
+    }
+
+    fn update_mcp_call(
+        &self,
+        interventions: &ClaudeInterventions,
+        id: &str,
+        delivered: Option<&str>,
+        update: impl FnOnce(&mut ClaudeToolHeading),
+    ) {
+        if !matches!(
+            interventions.mcp_tool_call_thread(self.session_id, id),
+            Some(ClaudeToolCallThread::Session)
+        ) {
+            return;
+        }
+        let Some(run) = self.routes.lead_run_on(self.session_id) else {
+            return;
+        };
+        let mut guard = self.lock();
+        let readings = &mut *guard;
+        if readings.helper_tool_calls.contains(id) {
+            return;
+        }
+        if let Some(call) = readings
+            .open_tool_calls
+            .get_mut(id)
+            .filter(|call| call.run() == &run)
+            .or_else(|| readings.tool_server_tasks.held_call_mut(id, &run))
+            && delivered.is_none_or(|name| name == call.tool_name().as_str())
+            && call.is_mcp()
+        {
+            update(&mut call.heading);
+        }
+    }
+
     /// Who sent the open turn's messages from other sessions.
     pub(crate) fn turn_senders(&self) -> ClaudeTurnSenders {
         self.lock().turn_senders.clone()
@@ -574,42 +659,5 @@ impl ClaudeSessionStreams {
 impl Drop for ClaudeContinueFramesHold {
     fn drop(&mut self) {
         self.0.send_replace(false);
-    }
-}
-
-impl ClaudeSessionStream {
-    /// Match a pre-tool hook's server to the call already opened from the assistant's frame.
-    pub(crate) fn name_server(&self, id: &str, name: &str) {
-        if let Some(call) = self.lock().open_tool_calls.get_mut(id) {
-            call.heading.server = sidekicks_provider::tool_call_action::argument_part(name);
-        }
-    }
-
-    /// Use the actual name the daemon's tool server received even when the frame had no metadata.
-    pub(crate) fn name_daemon_call(&self, body: &serde_json::value::RawValue) {
-        use crate::session::tool_server_calls::CLAUDE_TOOL_USE_ID_META_KEY;
-        #[derive(serde::Deserialize)]
-        struct Request {
-            method: String,
-            params: Parameters,
-        }
-        #[derive(serde::Deserialize)]
-        struct Parameters {
-            name: String,
-            #[serde(rename = "_meta")]
-            metadata: serde_json::Value,
-        }
-        if let Ok(request) = serde_json::from_str::<Request>(body.get())
-            && request.method == "tools/call"
-            && let Some(id) = request
-                .params
-                .metadata
-                .get(CLAUDE_TOOL_USE_ID_META_KEY)
-                .and_then(serde_json::Value::as_str)
-            && let Some(call) = self.lock().open_tool_calls.get_mut(id)
-        {
-            call.heading.word =
-                sidekicks_provider::tool_call_action::tool_word(&request.params.name);
-        }
     }
 }

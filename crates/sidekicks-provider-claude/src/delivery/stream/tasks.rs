@@ -26,7 +26,7 @@ use sidekicks_std::text_cut::cut_to_code_points;
 
 use super::{ClaudeDeliveryStream, ClaudeSessionStream, report_engine_failure};
 use crate::delivery::claude_delivery_origin;
-use crate::delivery::commands::ClaudeTaskFrame;
+use crate::delivery::commands::{CLAUDE_TOOL_SERVER_TASK_TYPE, ClaudeTaskFrame};
 use crate::delivery::mcp_tasks::ClaudeHeldCallEnd;
 use crate::delivery::messages::{
     ClaudeKeptTrace, ClaudeOpenToolCall, close_opened_call, record_claude_traces,
@@ -93,10 +93,30 @@ impl ClaudeDeliveryStream {
             let held = &mut readings.tool_server_tasks;
             match kind {
                 ClaudeWireFrameKind::SystemTaskStarted => {
-                    held.observe_start(&task, &mut readings.open_tool_calls);
-                    readings.helper_tool_calls.observe_start(&task);
-                    if let Some(task_id) = task.task_id() {
-                        readings.restored_calls.confirm(task_id);
+                    let helpers = &mut readings.helper_tool_calls;
+                    if task.task_type() == Some(CLAUDE_TOOL_SERVER_TASK_TYPE)
+                        && let (Some(task_id), Some(id)) = (task.task_id(), task.tool_use_id())
+                        && !helpers.holds_task(task_id)
+                    {
+                        let lead_owns = match (
+                            held.task_call_id(task_id),
+                            task.parent_task_id(),
+                            readings.open_tool_calls.get(id),
+                        ) {
+                            // A restored or retried task keeps its original run.
+                            (Some(original), None, _) => original == id,
+                            (Some(_), Some(_), _) => false,
+                            // A later turn may already hold the lead when this task starts.
+                            (None, None, Some(call)) => call.is_mcp() && !helpers.contains(id),
+                            (None, _, _) => {
+                                helpers.observe_start(&task);
+                                false
+                            }
+                        };
+                        if lead_owns {
+                            held.observe_start(&task, &mut readings.open_tool_calls);
+                            readings.restored_calls.confirm(task_id);
+                        }
                     }
                     (Vec::new(), None, None)
                 }

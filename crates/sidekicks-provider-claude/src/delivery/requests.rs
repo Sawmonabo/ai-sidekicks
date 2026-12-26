@@ -1,13 +1,6 @@
-//! The requests a live Claude Code process holds a run on that the daemon's own hooks do not
-//! answer: tool asks, the question tool (as an ask, or through the Sandboxed question hook), a tool
-//! server's form, the plan a plan turn proposes as it asks to leave plan mode, the reviewer's
-//! blocks, the choices, a tool server's messages and the withdrawals. Each ask, question, form and
-//! plan is recorded pending, attributed to its run's execution on the session's task and handed to
-//! its service on a task of its own once admitted, and one its run does not admit is refused, a
-//! form declined; with no service registered an ask stays pending at Claude Code, while a question
-//! or a plan is refused and a form declined. The pending requests are the session's open asks,
-//! which a `Send now` row waits out. The list of the session's jobs a turn's end reports goes to
-//! the idle sleep, answered at once with no decision.
+//! Route Claude Code's questions, forms, plans and tool requests to their owning run.
+//! Pending admissions hold Send now until the corresponding response or withdrawal.
+//! Report job lists to idle sleep without making a permission decision.
 
 use std::error::Error;
 use std::io;
@@ -127,6 +120,8 @@ pub(crate) struct ClaudeRequestSession<'a> {
     pub(crate) tool_server_calls: &'a ClaudeToolServerCalls,
     /// The process's effective MCP servers and pending tool calls.
     pub(crate) live: &'a crate::session::state::LiveClaudeSession,
+    /// The routing band identifies the thread that issued an MCP request.
+    pub(crate) interventions: &'a crate::intervention::ClaudeInterventions,
 }
 
 /// Why an answer to a held request could not go back.
@@ -214,7 +209,7 @@ impl ClaudeInboundRequests {
                 if message.server_name.as_deref() == Some(DAEMON_TOOL_SERVER_NAME)
                     && let Some(body) = message.message.as_deref()
                 {
-                    session.stream.name_daemon_call(body);
+                    session.stream.name_daemon_call(session.interventions, body);
                 }
                 session.tool_server_calls.start(
                     ClaudeToolServerCallContext {
@@ -476,10 +471,15 @@ impl ClaudeInboundRequests {
                     .filter(|server| server.get("built_in").and_then(Value::as_bool) != Some(true))
                     .and_then(|server| server.get("name"))
                     .and_then(Value::as_str);
-                let call_id = callback
-                    .tool_use_id
-                    .as_deref()
-                    .or_else(|| read_non_empty_string(&input, "tool_use_id"));
+                let input_id = read_non_empty_string(&input, "tool_use_id");
+                let agent_id = read_non_empty_string(&input, "agent_id");
+                let call_id = callback.tool_use_id.as_deref().or(input_id).filter(|id| {
+                    input
+                        .get("tool_use_id")
+                        .is_none_or(|value| value.is_null() || value.as_str() == Some(*id))
+                        && (agent_id.is_some() || input.get("agent_id").is_none_or(Value::is_null))
+                });
+                let delivered = read_non_empty_string(&input, "tool_name");
                 let source = input
                     .get("mcp_server")
                     .and_then(|server| server.get("source"))
@@ -489,16 +489,15 @@ impl ClaudeInboundRequests {
                     .unwrap_or_else(|| session.live.permission_mode.running());
                 if let (Some(id), Some(name)) = (call_id, server)
                     && (name != DAEMON_TOOL_SERVER_NAME || source != Some("sdk"))
+                    && agent_id.is_none()
                 {
-                    session.stream.name_server(id, name);
+                    session
+                        .stream
+                        .name_server(session.interventions, id, name, delivered);
                 }
-                let answer = session.live.mcp_tool_check(
-                    server,
-                    source,
-                    call_id,
-                    read_non_empty_string(&input, "tool_name"),
-                    mode,
-                );
+                let answer = session
+                    .live
+                    .mcp_tool_check(server, source, call_id, agent_id, delivered, mode);
                 self.answer(session, request_id, &answer).await;
             }
             Some(RegisteredHook::QuestionBridge) => {

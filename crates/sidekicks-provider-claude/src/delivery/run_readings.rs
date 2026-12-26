@@ -161,12 +161,14 @@ impl ClaudeRowDelivery {
             }
             ClaudeMessageRowKind::Session { row, body } => (
                 ClaudeRow::Late(row),
-                Some(match body {
-                    ClaudeMessageBody::Text(text) => text,
-                    ClaudeMessageBody::Patch { file, output } => {
-                        stored_patch_files_body(std::slice::from_ref(&file), &output)
-                    }
-                }),
+                match body {
+                    ClaudeMessageBody::Absent => None,
+                    ClaudeMessageBody::Text(text) => Some(text),
+                    ClaudeMessageBody::Patch { file, output } => Some(stored_patch_files_body(
+                        std::slice::from_ref(&file),
+                        &output,
+                    )),
+                },
             ),
         };
         ReorderBufferedEvent {

@@ -13,6 +13,7 @@ use sidekicks_provider::run::delivery::LateAppendableRow;
 use super::{ClaudeDeliveryStream, ClaudeSessionStream};
 use crate::delivery::mcp_tasks::restore::{ClaudeKeptCall, ClaudeKeptCalls};
 use crate::delivery::run_readings::{ClaudeRow, ClaudeRowDelivery};
+use crate::run::routes::ClaudeBoundRun;
 
 /// The words of a stand-in whose task ends with the process.
 const ENDS_WITH_THE_PROCESS: &str = "does not survive exiting this session";
@@ -29,6 +30,7 @@ impl ClaudeDeliveryStream {
     pub(super) async fn send_backgrounded(
         &self,
         session: &ClaudeSessionStream,
+        lead: &ClaudeBoundRun,
         stand_ins: Vec<(String, String)>,
     ) {
         if stand_ins.is_empty() {
@@ -51,7 +53,8 @@ impl ClaudeDeliveryStream {
             let readings = &mut *guard;
             let mut rows = Vec::with_capacity(stand_ins.len());
             for (tool_use_id, stand_in) in stand_ins {
-                let Some((task_id, opened)) = readings.tool_server_tasks.held_call(&tool_use_id)
+                let Some((task_id, opened)) =
+                    readings.tool_server_tasks.held_call(&tool_use_id, lead)
                 else {
                     continue;
                 };
