@@ -13,13 +13,16 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::agent_run::{
     AgentConversationStart, AgentRunDriver, OpenAgentRunParams, resumed_agent_handle,
 };
-use sidekicks_provider::driver::agent_tools::AgentToolCaller;
+use sidekicks_provider::driver::agent_tools::{AgentToolCaller, AgentToolRoute};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::{
     CloseSessionParams, CreateSessionParams, ProviderSessionHandle, SessionCloseCause,
 };
+use sidekicks_provider::port::tool_server_route::ToolServerConversation;
+use tokio::time::timeout_at;
 
 use super::{ClaudeDriver, ClaudeSessionParts, internal};
+use crate::run::routes::ClaudeRunRoute;
 use crate::run::start::claude_session_unavailable;
 use crate::session::errors::ClaudeSessionUnavailableReason;
 use crate::session::establishment::resume::{ClaudeResumedConversation, runs_as_asked};
@@ -174,28 +177,52 @@ impl ClaudeDriver {
     pub(crate) async fn calling_run(
         &self,
         session_id: SessionId,
+        route: AgentToolRoute,
         call_meta: Map<String, Value>,
     ) -> Option<AgentToolCaller> {
         let tool_use_id = call_meta.get(CLAUDE_TOOL_USE_ID_META_KEY)?.as_str()?;
-        let parts = match self.agents.find(|parts| {
-            parts
-                .interventions
-                .mcp_tool_call_thread(session_id, tool_use_id)
-                .is_some()
-        }) {
-            Some(parts) => parts,
-            None => Arc::clone(self.parts().ok()?),
+        let opening = route.opening?;
+        let sender = |parts: &Arc<ClaudeSessionParts>| {
+            let live = parts.run_start.live_session(session_id).ok()?;
+            (live.tool_conversation == route.conversation).then(|| (Arc::clone(parts), live))
+        };
+        let (parts, live) = if route.conversation == ToolServerConversation::of_session(session_id)
+        {
+            sender(self.parts().ok()?)?
+        } else {
+            self.agents.find_map(sender)?
         };
         let routes = &parts.run_start.routes;
-        let run_id = match parts
-            .interventions
-            .mcp_tool_call_thread(session_id, tool_use_id)?
-        {
-            ClaudeToolCallThread::Session => routes.lead_run_on(session_id)?.run_id,
+        let (thread, registration) = live.mcp_tool_call_thread(tool_use_id, &opening)?;
+        let run_id = match &thread {
+            ClaudeToolCallThread::Session(Some(run_id)) => {
+                (routes.lead_run_on(session_id)?.run_id == *run_id).then_some(*run_id)?
+            }
             ClaudeToolCallThread::Helper(agent_id) => {
-                routes.bound_child_run_for(session_id, &agent_id).await
+                let run_id = timeout_at(registration.deadline, async {
+                    if let Some(mut held) = registration.held
+                        && held.wait_for(|registered| *registered).await.is_err()
+                    {
+                        return None;
+                    }
+                    Some(routes.bound_child_run_for(session_id, agent_id).await)
+                })
+                .await
+                .ok()??;
+                if !routes.controls_child(run_id, session_id, agent_id)
+                    || !matches!(routes.route_of(run_id), Some(ClaudeRunRoute::Child(child)) if !child.is_refused)
+                {
+                    return None;
+                }
+                run_id
+            }
+            ClaudeToolCallThread::Session(None) | ClaudeToolCallThread::UnresolvedParent(_) => {
+                return None;
             }
         };
+        if !parts.run_start.is_live(&live) || !opening.is_current() {
+            return None;
+        }
         Some(AgentToolCaller {
             run_id,
             tool_call_id: ToolCallId::new(tool_use_id.to_owned()).ok(),

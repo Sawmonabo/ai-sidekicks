@@ -32,7 +32,7 @@ use tokio::time::Instant;
 
 use crate::command::channel::stop::StoppedCommandParties;
 use crate::command::helper_background::HelperBackgroundParams;
-use crate::driver::agent_tools::AgentToolCaller;
+use crate::driver::agent_tools::{AgentToolCaller, AgentToolRoute};
 use crate::driver::attachments::PictureRefusal;
 use crate::driver::context_window::CompactionSetting;
 use crate::driver::contract::account::ProviderAccountLegs;
@@ -92,7 +92,6 @@ use crate::driver::session_messages::{
 use crate::port::running_command_publisher::{
     RunningCommandStart, StopCommandParams, WriteCommandInputParams,
 };
-use crate::port::tool_server_route::ToolServerOwner;
 use crate::pricing::receiver::TelemetryExportReader;
 use crate::pricing::rule::RequestPricer;
 
@@ -881,11 +880,11 @@ pub trait ProviderDriver:
         is_owner_client_secret_read: bool,
     ) -> BoxFuture<'_, Result<McpSignInEntryReading, DriverError>>;
 
-    /// Match the metadata to a run on this listener. In-process calls have no listener.
+    /// Match the metadata to a run on the conversation that sent the request.
     fn calling_run(
         &self,
         session_id: SessionId,
-        owner: Option<ToolServerOwner>,
+        route: AgentToolRoute,
         call_meta: Map<String, Value>,
     ) -> BoxFuture<'_, Option<AgentToolCaller>>;
 }

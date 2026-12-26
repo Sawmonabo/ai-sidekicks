@@ -175,8 +175,10 @@ pub(crate) type ClaudeMcpToolCalls = HashMap<String, Option<ClaudeMcpTool>>;
 pub(crate) struct ClaudeInboundFrameObservation {
     /// The `type/subtype` wire kind, as sent and untrusted.
     pub(crate) frame_kind: String,
-    /// The helper the frame is attributed to, or `None` for the session's own thread.
+    /// The helper's id, or the parent call while waiting to resolve a parent-only frame.
     pub(crate) subagent_id: Option<String>,
+    /// The frame supplied only a parent call and no helper registration has identified it yet.
+    pub(crate) unresolved_parent: bool,
     /// The frame's usage reading.
     pub(crate) cumulative_usage: Option<ClaudeCumulativeUsageObservation>,
     /// An assistant message's usage.

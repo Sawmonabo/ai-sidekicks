@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
 
+use crate::driver::mcp_server::status::McpBindingLifetime;
 use crate::port::tool_server_route::{FrontedConnection, FrontedServer, ToolServerSpawn};
 
 /// Why a spawn's in-process servers could not be opened: their secret could not be minted.
@@ -88,6 +89,7 @@ pub trait SpawnInProcessToolServers: Send + Sync {
     /// The names of the spawn's servers, the daemon's own among them.
     fn server_names(&self) -> Vec<String>;
 
+    /// Carries the original tool opening separately from the provider's JSON-RPC message.
     /// Hands `message`, one JSON-RPC message the provider sent `server_name`, to that server and
     /// answers its reply, or `None` for a notification or a response. A server takes a second
     /// `initialize` on a live connection, which a provider sends to retry its handshake, and a
@@ -97,6 +99,7 @@ pub trait SpawnInProcessToolServers: Send + Sync {
         &self,
         server_name: String,
         message: Box<RawValue>,
+        opening: Option<McpBindingLifetime>,
         outbound: Arc<dyn InProcessToolServerOutbound>,
     ) -> BoxFuture<'static, Result<Option<Box<RawValue>>, InProcessToolServerError>>;
 }

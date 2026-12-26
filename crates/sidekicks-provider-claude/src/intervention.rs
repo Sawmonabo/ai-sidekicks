@@ -47,7 +47,7 @@ use crate::run::start::ClaudeRunStart;
 use crate::session::errors::{
     ClaudeSessionError, ClaudeSessionUnavailableReason, ClaudeUnansweredCause,
 };
-use crate::session::state::{ClaudeSessionRoutingBand, ClaudeToolCallThread, LiveClaudeSession};
+use crate::session::state::{ClaudeSessionRoutingBand, LiveClaudeSession};
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{
@@ -256,17 +256,6 @@ impl ClaudeInterventions {
             .router
             .call_awaiting_child(subagent_id)
             .map(str::to_owned)
-    }
-
-    /// The thread of `session_id`'s stream that made the MCP tool call `call_id`; `None` when
-    /// the stream made no such call, or answered it already.
-    pub(crate) fn mcp_tool_call_thread(
-        &self,
-        session_id: SessionId,
-        call_id: &str,
-    ) -> Option<ClaudeToolCallThread> {
-        let band = lock(&self.routing_bands).get(&session_id).cloned()?;
-        lock(&band).mcp_tool_calls.get(call_id).cloned()
     }
 
     /// Forgets a session whose process is gone: its held steers are dropped unwritten, the queue

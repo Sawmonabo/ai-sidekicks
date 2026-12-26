@@ -479,6 +479,7 @@ impl ClaudeDriver {
             provider_account_id: account,
             channel: Arc::clone(&channel),
             servers,
+            opening: None,
         };
         let stops = stop_restored_tasks(&tool_calls, &context, &mut arrivals, surviving);
         if timeout_at(Instant::now() + HELD_TASK_STOP_BOUND, stops)
@@ -574,13 +575,7 @@ async fn answer_request_event(
 ) {
     match event {
         ClaudeInboundRequestEvent::Request(asked) => {
-            let context = ClaudeToolServerCallContext {
-                session_id: context.session_id,
-                provider_account_id: context.provider_account_id.clone(),
-                channel: Arc::clone(&context.channel),
-                servers: context.servers.clone(),
-            };
-            answer_unwatched(tool_calls, context, asked).await;
+            answer_unwatched(tool_calls, context.clone(), asked).await;
         }
         ClaudeInboundRequestEvent::Cancel { request_id } => {
             tool_calls.cancel(&request_id);

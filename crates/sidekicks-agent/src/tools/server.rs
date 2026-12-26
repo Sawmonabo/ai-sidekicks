@@ -38,7 +38,9 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::callback_tools::host::CallbackToolHost;
 use sidekicks_provider::driver::ProviderDescriptor;
-use sidekicks_provider::driver::agent_tools::{AgentToolInstructions, AgentToolLoading};
+use sidekicks_provider::driver::agent_tools::{
+    AgentToolInstructions, AgentToolLoading, AgentToolRoute,
+};
 use sidekicks_provider::driver::callback_tool::{
     BrowserToolCall, CallbackToolInvocation, CallbackToolResult,
 };
@@ -430,7 +432,11 @@ impl AgentToolServer {
         let calling_run = || {
             driver.calling_run(
                 session_id,
-                route.entry.owner.clone(),
+                AgentToolRoute {
+                    conversation: route.path.conversation,
+                    listener: route.entry.owner.clone(),
+                    opening: context.extensions.get().cloned(),
+                },
                 context.meta.0.0.clone(),
             )
         };

@@ -297,7 +297,12 @@ fn bind_spawn(host: &Arc<CallbackToolHost>, provider: ProviderId) -> BoundSpawn 
 async fn send_in_process(servers: &Arc<dyn SpawnInProcessToolServers>, message: &Value) -> Value {
     let raw = RawValue::from_string(message.to_string()).expect("the message is JSON");
     let reply = servers
-        .handle(DAEMON_TOOL_SERVER_NAME.to_owned(), raw, Arc::new(Channel))
+        .handle(
+            DAEMON_TOOL_SERVER_NAME.to_owned(),
+            raw,
+            None,
+            Arc::new(Channel),
+        )
         .await
         .expect("the server takes the message");
     reply.map_or(Value::Null, |reply| {

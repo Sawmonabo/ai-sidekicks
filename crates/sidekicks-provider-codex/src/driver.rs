@@ -29,7 +29,7 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::cloud::ProviderCloudTasks;
 use sidekicks_provider::command::channel::stop::StoppedCommandParties;
 use sidekicks_provider::command::helper_background::HelperBackgroundParams;
-use sidekicks_provider::driver::agent_tools::AgentToolCaller;
+use sidekicks_provider::driver::agent_tools::{AgentToolCaller, AgentToolRoute};
 use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::account::ProviderAccountLegs;
@@ -95,7 +95,6 @@ use sidekicks_provider::port::running_command_publisher::{
     RunningCommandStart, StopCommandParams, WriteCommandInputParams, command_act_unsupported,
 };
 use sidekicks_provider::port::session_inbox_address::SessionInboxProvider;
-use sidekicks_provider::port::tool_server_route::ToolServerOwner;
 use sidekicks_provider::pricing::receiver::TelemetryExportReader;
 use sidekicks_provider::pricing::rule::RequestPricer;
 
@@ -886,9 +885,9 @@ impl ProviderDriver for CodexDriver {
     fn calling_run(
         &self,
         session_id: SessionId,
-        owner: Option<ToolServerOwner>,
+        route: AgentToolRoute,
         call_meta: Map<String, Value>,
     ) -> BoxFuture<'_, Option<AgentToolCaller>> {
-        ready(self.calling_run(session_id, owner, call_meta)).boxed()
+        ready(self.calling_run(session_id, route.listener, call_meta)).boxed()
     }
 }

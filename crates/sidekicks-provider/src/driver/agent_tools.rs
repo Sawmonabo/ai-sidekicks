@@ -7,6 +7,9 @@ use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use strum::{IntoStaticStr, VariantArray};
 
+use crate::driver::mcp_server::status::McpBindingLifetime;
+use crate::port::tool_server_route::{ToolServerConversation, ToolServerOwner};
+
 /// Tool that runs a command in a terminal the person can see.
 pub const SHELL_RUN: &str = "shell_run";
 /// Tool that collects output after the first wait.
@@ -69,7 +72,17 @@ pub enum AgentToolLongCall {
     DaemonHandle,
 }
 
-/// The run behind one call of the daemon's tools, as the call's `_meta` names it to its driver.
+/// Where the daemon admitted the call, independently of the provider's request metadata.
+pub struct AgentToolRoute {
+    /// The conversation authenticated by the spawn's entry.
+    pub conversation: ToolServerConversation,
+    /// The listener's owner. In-process calls have no listener.
+    pub listener: Option<ToolServerOwner>,
+    /// The original in-process opening, captured before the provider hands off the request.
+    pub opening: Option<McpBindingLifetime>,
+}
+
+/// The run behind one call of the daemon's tools on the admitted conversation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentToolCaller {
     /// The run whose turn made the call: the lead's running run, or a helper's child run.

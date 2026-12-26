@@ -271,6 +271,7 @@ pub(crate) async fn run_claude_one_turn(
                         provider_account_id: provider_account_id.clone(),
                         channel: Arc::clone(&process) as Arc<dyn ClaudeProcessChannel>,
                         servers: servers.clone(),
+                        opening: None,
                     };
                     let refusal = apart_run.and_then(|run| {
                         let ClaudeInboundRequestBody::CanUseTool(ask) = &asked.body else {

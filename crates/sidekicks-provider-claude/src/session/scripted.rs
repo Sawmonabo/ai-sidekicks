@@ -30,6 +30,7 @@ use sidekicks_provider::driver::test_registry::{
 use sidekicks_provider::driver::{DriverServices, ProviderAccountFolders};
 use sidekicks_provider::port::bun_program::BunProgram;
 use sidekicks_provider::port::run_host::test_host::RecordingRunEngine;
+use sidekicks_provider::port::tool_server_route::ToolServerConversation;
 use sidekicks_provider::pricing::store::HeldPriceList;
 use sidekicks_provider::pricing::test_fixture::{ListServer, started_list};
 use sidekicks_provider::process_identity::ProviderProcessIdentity;
@@ -178,6 +179,7 @@ pub(crate) fn scripted_live_session(
         )),
         titles: tokio::sync::Mutex::default(),
         session_id,
+        tool_conversation: ToolServerConversation::of_session(session_id),
         agent_id: new_agent_id(),
         provider_session_id: SCRIPTED_PROVIDER_SESSION_ID.to_owned(),
         channel,

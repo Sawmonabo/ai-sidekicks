@@ -283,7 +283,6 @@ impl ClaudeSessionTask {
             return false;
         }
         let observation = &routed.frame.observation;
-        live.observe_mcp_tool_calls(observation, routed.is_turn_ending);
         let is_turn_ending = routed.is_turn_ending;
         let (frame_kind, text) = (observation.frame_kind.as_str(), routed.frame.text.as_str());
         services
@@ -316,6 +315,7 @@ impl ClaudeSessionTask {
                     .keep_memory_stores(session_id, handshake.memory_stores.clone());
             }
         }
+        live.observe_mcp_tool_calls(&routed, &services.self_started.start.routes);
         for emission in &routed.routed.helper_lifecycle {
             if emission.event_type == SubagentLifecycleEventType::Completed {
                 let helper = ClaudeCommandOwner::Helper(emission.subagent_id.clone());
@@ -718,7 +718,6 @@ impl ClaudeSessionTask {
                     dialog: claude_dialog_session(live, &running_model),
                     channel: Arc::clone(&live.channel),
                     tool_server_calls: &self.tool_server_calls,
-                    interventions: &services.interventions,
                     live,
                 };
                 services.requests.take_request(&session, event).await;

@@ -27,6 +27,7 @@ use sidekicks_provider::usage_delta_accountant::{
     UsageRequestFacts, combine_count,
 };
 use sidekicks_std::port_registration::PortRegistration;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::DESCRIPTOR;
@@ -37,11 +38,38 @@ use crate::event_normalizer::{
 use crate::handshake_register::{ClaudeHandshakeRegister, ClaudeSettledOutputSpeed};
 use crate::session::process::ClaudeStreamFrame;
 use crate::session::state::{
-    ClaudeRoutableFrame, ClaudeSessionRoutingBand, ClaudeToolCallThread, ClaudeUsageEstablishment,
+    CLAUDE_THREAD_FRAME_ROUTER_CONFIG, ClaudeRoutableFrame, ClaudeSessionRoutingBand,
+    ClaudeUsageEstablishment,
 };
 use crate::session::transport::declarations::{
     self, ClaudeMessageRequestFacts, ClaudeMessageUsageObservation,
 };
+
+/// Both the registration and the run binding share the original frame's wait.
+#[derive(Clone, Debug)]
+pub(crate) struct ClaudeCallRegistration {
+    /// The deadline measured from arrival on the reader.
+    pub(crate) deadline: Instant,
+    /// The router confirms a timely release. Shedding the held frame closes this sender.
+    pub(crate) held: Option<watch::Receiver<bool>>,
+}
+
+impl ClaudeCallRegistration {
+    fn at(now: Instant) -> Self {
+        Self {
+            deadline: now + CLAUDE_THREAD_FRAME_ROUTER_CONFIG.pending_registration_timeout,
+            held: None,
+        }
+    }
+
+    /// A registered frame stays valid after its original registration deadline.
+    pub(crate) fn was_shed(&self) -> bool {
+        self.held.as_ref().is_some_and(|registered| {
+            (Instant::now() >= self.deadline || registered.has_changed().is_err())
+                && !*registered.borrow()
+        })
+    }
+}
 
 /// What the routing band read off one frame: its route, the helper starts and ends it reports,
 /// in order, the usage it and any frame its registration released metered, and the output speed
@@ -52,6 +80,10 @@ pub(crate) struct ClaudeRoutedObservation {
     pub(crate) route: ThreadFrameRoute,
     /// Each helper that started or ended, a start ahead of the frame's own rows.
     pub(crate) helper_lifecycle: Vec<SubagentLifecycleEmission>,
+    /// The single registered helper's original call, when a start resolves earlier frames.
+    pub(crate) original_parent: Option<String>,
+    /// The registration evidence for the calls on this frame.
+    pub(crate) call_registration: ClaudeCallRegistration,
     /// The usage metered, in stream order, for the stream to record on its run.
     pub(crate) metered: Vec<ClaudeMeteredReading>,
     /// The output speed the session thread's handshake settled, for the run engine.
@@ -217,6 +249,19 @@ impl ClaudeFrameRouting {
                 [("childThreadId", Value::from(child_thread_id))],
             );
         } else {
+            // A resume names the new call on the task but keeps the first parent on messages.
+            if let Some(parent) = &normalized.parent_tool_use_id
+                && !band.message_call_ids.contains(parent)
+            {
+                band.helper_parents
+                    .entry(child_thread_id.clone())
+                    .or_insert_with(|| parent.clone());
+            }
+            if let Some(parent) = band.helper_parents.get(&child_thread_id)
+                && band.helper_started_by(parent) == Some(child_thread_id.as_str())
+            {
+                routed.original_parent = Some(parent.clone());
+            }
             band.accountant
                 .establish_thread(child_thread_id, ThreadBaseEstablishment::Fresh);
             routed.helper_lifecycle.push(SubagentLifecycleEmission {
@@ -236,11 +281,22 @@ impl ClaudeFrameRouting {
         released: Vec<ClaudeRoutableFrame>,
     ) -> Vec<(ClaudeStreamFrame, ClaudeRoutedObservation)> {
         let mut helper_frames = Vec::new();
-        for frame in released {
-            let route = band.router.route_frame(&frame, Instant::now());
+        for mut frame in released {
+            let now = Instant::now();
+            let route = band.router.route_frame(&frame, now);
+            if let Some((deadline, registered)) = frame.call_registration.take() {
+                if now < deadline && matches!(route, ThreadFrameRoute::ChildTranscript { .. }) {
+                    registered.send_replace(true);
+                } else {
+                    // A late announcement cannot reopen the expired call on replay.
+                    frame.frame.observation.mcp_tool_calls.clear();
+                }
+            }
             let mut released_routed = ClaudeRoutedObservation {
                 route: ThreadFrameRoute::Quarantined,
                 helper_lifecycle: Vec::new(),
+                original_parent: None,
+                call_registration: ClaudeCallRegistration::at(now),
                 metered: Vec::new(),
                 settled_output_speed: None,
             };
@@ -282,16 +338,35 @@ pub(crate) fn route_in_band(
     band: &mut ClaudeSessionRoutingBand,
     session_id: SessionId,
     provider_session_id: &str,
-    frame: ClaudeStreamFrame,
+    mut frame: ClaudeStreamFrame,
 ) -> ClaudeRoutedFrames {
-    let observation = &frame.observation;
+    let observation = &mut frame.observation;
+    let now = Instant::now();
     let mut released_helper_frames = Vec::new();
     let mut routed = ClaudeRoutedObservation {
         route: ThreadFrameRoute::Quarantined,
         helper_lifecycle: Vec::new(),
+        original_parent: None,
+        call_registration: ClaudeCallRegistration::at(now),
         metered: std::mem::take(&mut band.usage_tally.unrouted),
         settled_output_speed: None,
     };
+    if observation.unresolved_parent {
+        let Some(child) = observation
+            .subagent_id
+            .as_deref()
+            .and_then(|id| band.helper_started_by(id))
+        else {
+            // A parent call is never itself a thread id, even if their wire values coincide.
+            return ClaudeRoutedFrames {
+                frame,
+                routed,
+                released_helper_frames,
+            };
+        };
+        observation.subagent_id = Some(child.to_owned());
+        observation.unresolved_parent = false;
+    }
     // A helper a `SendMessage` call wakes runs on past the call's result, whether its start
     // came before the call or comes after it.
     for call_id in &observation.message_call_ids {
@@ -303,18 +378,6 @@ pub(crate) fn route_in_band(
             band.router.stop_waiting_on_child(&helper_id);
         }
         band.message_call_ids.insert(call_id.clone());
-    }
-    // Read before the frame routes, so a held helper frame's call is known when the call
-    // reaches the daemon's tool server right after it.
-    for call_id in observation.mcp_tool_calls.keys() {
-        let thread = observation
-            .subagent_id
-            .clone()
-            .map_or(ClaudeToolCallThread::Session, ClaudeToolCallThread::Helper);
-        band.mcp_tool_calls.insert(call_id.clone(), thread);
-    }
-    for call_id in &observation.answered_call_ids {
-        band.mcp_tool_calls.remove(call_id);
     }
     // A start naming a call answered earlier in the turn waits on nothing, so the ids are kept
     // until the lead's turn ends.
@@ -336,7 +399,18 @@ pub(crate) fn route_in_band(
     if let Some(helper_id) = &observation.backgrounded_helper_id {
         band.router.stop_waiting_on_child(helper_id);
     }
+    let call_registration = if !observation.mcp_tool_calls.is_empty()
+        && let Some(helper) = &observation.subagent_id
+        && band.router.child_attribution_for(helper).is_none()
+    {
+        let (sender, held) = watch::channel(false);
+        routed.call_registration.held = Some(held);
+        Some((routed.call_registration.deadline, sender))
+    } else {
+        None
+    };
     let frame = ClaudeRoutableFrame {
+        call_registration,
         // Claude Code's frames carry no thread id: a helper's own id, else the session's.
         thread_id: observation
             .subagent_id
@@ -348,7 +422,7 @@ pub(crate) fn route_in_band(
         ),
         frame,
     };
-    let route = band.router.route_frame(&frame, Instant::now());
+    let route = band.router.route_frame(&frame, now);
     apply_route(band, &frame, &route, &mut routed);
     routed.route = route;
     ClaudeRoutedFrames {
@@ -544,12 +618,17 @@ fn complete_ended_helpers(
             routed,
         );
     }
+    if observation.answered_call_ids.is_empty() {
+        return;
+    }
+    // Only the parent that issued this call can end its child by answering it.
+    let awaited = band.router.calls_awaited_by(&frame.thread_id);
     for call_id in &observation.answered_call_ids {
-        if let Some(helper_id) = band
-            .router
-            .child_waiting_on_call(call_id)
-            .map(str::to_owned)
+        if awaited.contains(call_id)
+            && let Some(helper_id) = band.helper_started_by(call_id)
+            && band.router.child_waiting_on_call(call_id) == Some(helper_id)
         {
+            let helper_id = helper_id.to_owned();
             complete_helper(band, &helper_id, Some(call_id.clone()), routed);
         }
     }

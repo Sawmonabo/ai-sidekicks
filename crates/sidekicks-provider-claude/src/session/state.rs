@@ -16,6 +16,7 @@ use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::run::control::ProcessExit;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::SessionMode;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::callback_tools::spawn_binding::CallbackToolSpawnBinding;
@@ -23,6 +24,7 @@ use sidekicks_provider::driver::contract::params_and_results::SpawnedVersionBind
 use sidekicks_provider::driver::session_control::RequestedEffort;
 use sidekicks_provider::port::in_process_tool_servers::SpawnInProcessToolServers;
 use sidekicks_provider::port::reviewer_denial::ReviewerDenialPort;
+use sidekicks_provider::port::tool_server_route::ToolServerConversation;
 use sidekicks_provider::process_identity::ProviderProcessIdentity;
 use sidekicks_provider::thread_frame_router::{
     RoutableProviderFrame, ThreadFrameFamilyClass, ThreadFrameRouter, ThreadFrameRouterConfig,
@@ -30,7 +32,8 @@ use sidekicks_provider::thread_frame_router::{
 use sidekicks_provider::usage_delta_accountant::UsageDeltaAccountant;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
-use tokio::sync::SetOnce;
+use tokio::sync::{SetOnce, watch};
+use tokio::time::Instant;
 
 use crate::DESCRIPTOR;
 use crate::compaction::bound::ClaudeCompaction;
@@ -83,6 +86,8 @@ pub(crate) struct ClaudeRoutableFrame {
     pub(crate) thread_id: String,
     /// The frame's family.
     pub(crate) family_class: ThreadFrameFamilyClass,
+    /// Only the router's held copy can confirm this call before its deadline.
+    pub(crate) call_registration: Option<(Instant, watch::Sender<bool>)>,
     /// The frame, its text with it, so a frame released from a hold is metered and read as a
     /// frame routed at once is; only a held frame is copied, within the hold's cap.
     pub(crate) frame: ClaudeStreamFrame,
@@ -99,18 +104,19 @@ pub(crate) struct ClaudeSessionRoutingBand {
     /// The `SendMessage` calls read in the lead's running turn, answered or not: a helper one wakes
     /// runs on past the call's result, so its start waits on no call.
     pub(crate) message_call_ids: HashSet<String>,
-    /// The calls of MCP servers read in the session's stream and not answered
-    /// yet, each with the thread that made it.
-    pub(crate) mcp_tool_calls: HashMap<String, ClaudeToolCallThread>,
+    /// Each helper's original parent within this process. A resume reuses the helper id.
+    pub(crate) helper_parents: HashMap<String, String>,
 }
 
 /// The thread of a session's stream that made one tool call.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ClaudeToolCallThread {
-    /// The session's own thread.
-    Session,
+    /// The session's own thread and its run at the time of the opening, if any.
+    Session(Option<RunId>),
     /// A helper's, by the agent id its frames carry.
     Helper(String),
+    /// A parent call with no unique registered child. It cannot authorize a request.
+    UnresolvedParent(String),
 }
 
 /// What a session's process was started with that no later send changes, kept so a later run is
@@ -193,6 +199,8 @@ pub(crate) struct LiveClaudeSession {
     pub(crate) titles: tokio::sync::Mutex<ClaudeSessionTitles>,
     /// The session.
     pub(crate) session_id: SessionId,
+    /// The conversation admitted to this process's in-process tool servers.
+    pub(crate) tool_conversation: ToolServerConversation,
     /// The session's lead, which a relaunch resumes as.
     pub(crate) agent_id: AgentId,
     /// The provider session the process runs under.
@@ -311,6 +319,15 @@ pub(crate) enum ClaudeSessionSlot {
 }
 
 impl ClaudeSessionRoutingBand {
+    /// A parent id can identify a helper only while exactly one live start claims it.
+    pub(crate) fn helper_started_by(&self, call_id: &str) -> Option<&str> {
+        let mut children = self.helper_parents.iter().filter(|(child, parent)| {
+            *parent == call_id && self.router.child_attribution_for(child).is_some()
+        });
+        let (child, _) = children.next()?;
+        children.next().is_none().then_some(child)
+    }
+
     /// A band for one process, with no thread registered yet.
     pub(crate) fn new() -> Self {
         Self {
@@ -321,7 +338,7 @@ impl ClaudeSessionRoutingBand {
             accountant: UsageDeltaAccountant::new(DESCRIPTOR.provider_id()),
             usage_tally: ClaudeThreadUsageTally::default(),
             message_call_ids: HashSet::new(),
-            mcp_tool_calls: HashMap::new(),
+            helper_parents: HashMap::new(),
         }
     }
 }

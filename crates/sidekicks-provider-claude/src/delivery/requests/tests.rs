@@ -26,7 +26,6 @@ async fn a_withdrawal_reaches_the_approval_pipeline_only_once_the_ask_did() {
         dialog: claude_dialog_session(&session.live, "opus"),
         channel: Arc::clone(&session.live.channel),
         tool_server_calls: &tool_server_calls,
-        interventions: &session.interventions,
         live: &session.live,
     };
     let admission = session.engine.hold_next_ask();

@@ -124,8 +124,6 @@ pub(crate) struct ClaudeRequestSession<'a> {
     pub(crate) tool_server_calls: &'a ClaudeToolServerCalls,
     /// The process's effective MCP servers and pending tool calls.
     pub(crate) live: &'a crate::session::state::LiveClaudeSession,
-    /// The routing band identifies the thread that issued an MCP request.
-    pub(crate) interventions: &'a crate::intervention::ClaudeInterventions,
 }
 
 /// Why an answer to a held request could not go back.
@@ -226,17 +224,14 @@ impl ClaudeInboundRequests {
                 }
             }
             ClaudeInboundRequestBody::McpMessage(message) => {
-                if message.server_name.as_deref() == Some(DAEMON_TOOL_SERVER_NAME)
-                    && let Some(body) = message.message.as_deref()
-                {
-                    session.stream.name_daemon_call(session.interventions, body);
-                }
+                let opening = session.stream.receive_mcp_call(session.live, &message);
                 session.tool_server_calls.start(
                     ClaudeToolServerCallContext {
                         session_id: session.stream.session_id(),
                         provider_account_id: session.stream.provider_account_id(),
                         channel: Arc::clone(&session.channel),
                         servers: session.live.tool_servers.clone(),
+                        opening,
                     },
                     request_id,
                     message,
@@ -510,7 +505,7 @@ impl ClaudeInboundRequests {
                 {
                     session
                         .stream
-                        .name_server(session.interventions, id, name, delivered);
+                        .name_server(session.live, id, name, delivered);
                 }
                 let answer = session
                     .live

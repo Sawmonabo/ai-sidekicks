@@ -211,14 +211,15 @@ impl ClaudeSessionEstablishment {
             arrivals,
         ));
         // Opened before the process starts, since its `initialize` names the servers.
+        let tool_conversation = if sources.agent.is_some() {
+            ToolServerConversation::mint()
+        } else {
+            ToolServerConversation::of_session(session_id)
+        };
         let tool_servers = match open_claude_tool_servers(
             sources.ports.in_process_tool_servers.port(),
             &legs,
-            if sources.agent.is_some() {
-                ToolServerConversation::mint()
-            } else {
-                ToolServerConversation::of_session(session_id)
-            },
+            tool_conversation,
             callback_tools.dispatcher(),
         ) {
             Ok(tool_servers) => tool_servers,
@@ -335,6 +336,7 @@ impl ClaudeSessionEstablishment {
             )),
             titles: tokio::sync::Mutex::new(titles),
             session_id,
+            tool_conversation,
             agent_id,
             provider_session_id: provider_session_id.clone(),
             channel: Arc::clone(&started.channel),

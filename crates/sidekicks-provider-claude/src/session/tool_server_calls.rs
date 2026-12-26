@@ -14,6 +14,7 @@ use futures::future::BoxFuture;
 use serde_json::value::RawValue;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::mcp_server::status::McpBindingLifetime;
 use sidekicks_provider::port::in_process_tool_servers::{
     InProcessToolServerError, InProcessToolServerOutbound, SpawnInProcessToolServers,
     compose_in_band_reply,
@@ -34,6 +35,7 @@ pub(crate) struct ClaudeToolServerCalls {
 }
 
 /// Who one call is for, and the channel its answer goes back on.
+#[derive(Clone)]
 pub(crate) struct ClaudeToolServerCallContext {
     /// The session the call came from.
     pub(crate) session_id: SessionId,
@@ -44,6 +46,8 @@ pub(crate) struct ClaudeToolServerCallContext {
     /// The servers the process's spawn opened; without them every server is unknown, as
     /// `initialize` named none.
     pub(crate) servers: Option<Arc<dyn SpawnInProcessToolServers>>,
+    /// The call's opening at receipt. Queuing never extends its life.
+    pub(crate) opening: Option<McpBindingLifetime>,
 }
 
 // A server's own messages, sent to Claude Code as outbound `mcp_message` requests.
@@ -144,7 +148,9 @@ async fn call_server(
             let outbound = Arc::new(ClaudeToolServerOutbound {
                 channel: Arc::clone(&context.channel),
             });
-            servers.handle(server_name, sent.clone(), outbound).await
+            servers
+                .handle(server_name, sent.clone(), context.opening.clone(), outbound)
+                .await
         }
         None => Err(InProcessToolServerError::ServerNotFound { server_name }),
     };
@@ -236,6 +242,7 @@ mod tests {
             &self,
             server_name: String,
             message: Box<RawValue>,
+            _opening: Option<sidekicks_provider::driver::mcp_server::status::McpBindingLifetime>,
             _outbound: Arc<dyn InProcessToolServerOutbound>,
         ) -> BoxFuture<'static, Result<Option<Box<RawValue>>, InProcessToolServerError>> {
             if server_name != "sidekicks" {
@@ -288,6 +295,7 @@ mod tests {
             provider_account_id: test_provider_account_id(),
             channel: Arc::new(channel),
             servers,
+            opening: None,
         }
     }
 

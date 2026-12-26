@@ -346,11 +346,9 @@ impl ClaudeStreamFrameRead {
     }
 
     /// The observation the session routes the frame by. A helper's own frames carry its id as
-    /// `agent_id`, the id its `task_started` registered; a frame that names only
-    /// `parent_tool_use_id` names no registered helper, so it is held and then refused, never
-    /// shown as the lead's. A `result`'s usage reading is its turn's own `usage`, which is the
-    /// process's whole spend only for a process that runs one turn; routing folds it into the
-    /// thread's sum of its messages.
+    /// `agent_id`, the id its `task_started` registered. A frame naming only the parent call
+    /// needs that registration to identify the helper. A `result` reports its turn's own
+    /// `usage`. Routing folds it into the thread's sum of its messages.
     pub(crate) fn into_observation(self) -> ClaudeInboundFrameObservation {
         let frame_kind =
             compose_claude_wire_frame_kind(self.frame_type(), self.subtype.as_deref()).into_owned();
@@ -429,9 +427,11 @@ impl ClaudeStreamFrameRead {
         let result_input_uuid = is_claude_result_frame_kind(&frame_kind)
             .then(|| Uuid::parse_str(self.user_message_uuid.as_deref()?).ok())
             .flatten();
+        let agent = filter_non_empty(self.agent_id);
+        let parent = filter_non_empty(self.parent_tool_use_id);
         ClaudeInboundFrameObservation {
-            subagent_id: filter_non_empty(self.agent_id)
-                .or_else(|| filter_non_empty(self.parent_tool_use_id)),
+            unresolved_parent: agent.is_none() && parent.is_some(),
+            subagent_id: agent.or(parent),
             frame_kind,
             cumulative_usage,
             message_usage,

@@ -92,6 +92,7 @@ impl SpawnInProcessToolServers for NamedServers {
         &self,
         server_name: String,
         _message: Box<RawValue>,
+        _opening: Option<sidekicks_provider::driver::mcp_server::status::McpBindingLifetime>,
         _outbound: Arc<dyn InProcessToolServerOutbound>,
     ) -> BoxFuture<'static, Result<Option<Box<RawValue>>, InProcessToolServerError>> {
         async move { Err(InProcessToolServerError::ServerNotFound { server_name }) }.boxed()

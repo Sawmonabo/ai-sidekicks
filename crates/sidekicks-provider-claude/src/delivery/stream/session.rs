@@ -14,7 +14,9 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::integer::{MAX_SAFE_INTEGER, SafeInt};
 use sidekicks_provider::driver::diagnostics::OnceReportedDiagnostics;
+use sidekicks_provider::driver::mcp_server::status::McpBindingLifetime;
 use sidekicks_provider::tool_call_arguments::ToolCallArgumentStore;
+use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{oneshot, watch};
 use tokio::time::{Instant, timeout};
@@ -32,14 +34,15 @@ use crate::delivery::turn_end::{
 use crate::delivery::turn_readings::ClaudeTurnReadings;
 use crate::goals::file::ClaudeProcessGoal;
 use crate::hooks::peer_send::ClaudeTurnSenders;
-use crate::intervention::ClaudeInterventions;
 use crate::pricing::ClaudeResultPricing;
 use crate::run::prompts::ClaudeSentPrompts;
 use crate::run::routes::{ClaudeBoundRun, ClaudeRunRoutes};
 use crate::session::arrivals::{ClaudeArrivalSender, ClaudeTurnAtRead};
+use crate::session::mcp_server_readings::ClaudeMcpCallName;
 use crate::session::permission_mode::ClaudePermissionModeRecord;
 use crate::session::process::account::ClaudeProcessAccount;
-use crate::session::state::ClaudeToolCallThread;
+use crate::session::state::{ClaudeToolCallThread, LiveClaudeSession};
+use crate::session::transport::inbound::ClaudeMcpMessage;
 
 /// Claude Code's error word for a request refused for its login.
 pub(crate) const CLAUDE_LOGIN_REFUSAL: &str = "authentication_failed";
@@ -342,22 +345,23 @@ impl ClaudeSessionStream {
     /// Match a pre-tool hook's server to the call already opened from the assistant's frame.
     pub(crate) fn name_server(
         &self,
-        interventions: &ClaudeInterventions,
+        live: &LiveClaudeSession,
         id: &str,
         name: &str,
         delivered: Option<&str>,
     ) {
-        self.update_mcp_call(interventions, id, delivered, |heading| {
-            heading.name_server(name)
-        });
+        if let Some((thread, _)) = live.mcp_opening(id, ClaudeMcpCallName::Delivered(delivered)) {
+            self.update_mcp_call(thread, id, delivered, |heading| heading.name_server(name));
+        }
     }
 
-    /// Use the actual name the daemon's tool server received even when the frame had no metadata.
-    pub(crate) fn name_daemon_call(
+    /// Bind the request before the session takes another frame. A deferred dispatch cannot
+    /// inherit another opening that happens to use the same wire id.
+    pub(crate) fn receive_mcp_call(
         &self,
-        interventions: &ClaudeInterventions,
-        body: &serde_json::value::RawValue,
-    ) {
+        live: &LiveClaudeSession,
+        message: &ClaudeMcpMessage,
+    ) -> Option<McpBindingLifetime> {
         use crate::session::tool_server_calls::CLAUDE_TOOL_USE_ID_META_KEY;
         #[derive(serde::Deserialize)]
         struct Request<'a> {
@@ -367,45 +371,45 @@ impl ClaudeSessionStream {
         }
         #[derive(serde::Deserialize)]
         struct Parameters<'a> {
-            name: McpToolName,
+            name: String,
             #[serde(default, borrow)]
             arguments: Option<&'a serde_json::value::RawValue>,
             #[serde(rename = "_meta")]
             metadata: serde_json::Value,
         }
-        if let Ok(request) = serde_json::from_str::<Request>(body.get())
-            && request.method == "tools/call"
-            && let Some(id) = request
-                .params
-                .metadata
-                .get(CLAUDE_TOOL_USE_ID_META_KEY)
-                .and_then(serde_json::Value::as_str)
+        let request = serde_json::from_str::<Request>(message.message.as_ref()?.get()).ok()?;
+        if request.method != "tools/call" {
+            return None;
+        }
+        let params = request.params;
+        let id = params.metadata.get(CLAUDE_TOOL_USE_ID_META_KEY)?.as_str()?;
+        let (thread, opening) = live.mcp_opening(id, ClaudeMcpCallName::Server(&params.name))?;
+        if message.server_name.as_deref() == Some(DAEMON_TOOL_SERVER_NAME)
+            && let Ok(name) = McpToolName::new(params.name)
         {
-            self.update_mcp_call(interventions, id, None, |heading| {
-                heading.name_daemon_call(&request.params.name, request.params.arguments);
+            self.update_mcp_call(thread, id, None, |heading| {
+                heading.name_daemon_call(&name, params.arguments);
             });
         }
+        Some(opening)
     }
 
     fn update_mcp_call(
         &self,
-        interventions: &ClaudeInterventions,
+        thread: ClaudeToolCallThread,
         id: &str,
         delivered: Option<&str>,
         update: impl FnOnce(&mut ClaudeToolHeading),
     ) {
-        if !matches!(
-            interventions.mcp_tool_call_thread(self.session_id, id),
-            Some(ClaudeToolCallThread::Session)
-        ) {
-            return;
-        }
         let Some(run) = self.routes.lead_run_on(self.session_id) else {
             return;
         };
+        if thread != ClaudeToolCallThread::Session(Some(run.run_id)) {
+            return;
+        }
         let mut guard = self.lock();
         let readings = &mut *guard;
-        if readings.helper_tool_calls.contains(id) {
+        if readings.helper_tool_calls.holds(id) {
             return;
         }
         if let Some(call) = readings

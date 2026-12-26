@@ -24,6 +24,7 @@ use rmcp::{Peer, RoleServer, ServiceExt as _};
 use serde_json::json;
 use serde_json::value::RawValue;
 use sidekicks_provider::bearer_token::BearerToken;
+use sidekicks_provider::driver::mcp_server::status::McpBindingLifetime;
 use sidekicks_provider::port::in_process_tool_servers::{
     InProcessToolServerError, InProcessToolServerOutbound, InProcessToolServers,
     SpawnInProcessToolServers, ToolServerSecretError,
@@ -217,6 +218,7 @@ impl SpawnInProcessToolServers for SpawnToolServers {
         &self,
         server_name: String,
         message: Box<RawValue>,
+        opening: Option<McpBindingLifetime>,
         outbound: Arc<dyn InProcessToolServerOutbound>,
     ) -> BoxFuture<'static, Result<Option<Box<RawValue>>, InProcessToolServerError>> {
         let Some(channel) = lock(&self.channels).get(&server_name).cloned() else {
@@ -234,10 +236,11 @@ impl SpawnInProcessToolServers for SpawnToolServers {
         let (mut incoming, pending) = channel.connection(&self.server, server_name, outbound);
         match read {
             JsonRpcMessage::Request(mut request) => {
-                request
-                    .request
-                    .extensions_mut()
-                    .insert(channel.route.clone());
+                let extensions = request.request.extensions_mut();
+                extensions.insert(channel.route.clone());
+                if let Some(opening) = opening {
+                    extensions.insert(opening);
+                }
                 let (answer, answered) = oneshot::channel();
                 lock(&pending).insert(request.id.clone(), answer);
                 let call = OpenCall {
@@ -543,7 +546,12 @@ mod tests {
     async fn send(servers: &Arc<dyn SpawnInProcessToolServers>, message: &Value) -> Value {
         let raw = RawValue::from_string(message.to_string()).expect("the message is JSON");
         let reply = servers
-            .handle(DAEMON_TOOL_SERVER_NAME.to_owned(), raw, Arc::new(Channel))
+            .handle(
+                DAEMON_TOOL_SERVER_NAME.to_owned(),
+                raw,
+                None,
+                Arc::new(Channel),
+            )
             .await
             .expect("the server takes the message");
         reply.map_or(Value::Null, |reply| {
@@ -607,7 +615,12 @@ mod tests {
             "params": {"name": wait::DESCRIPTION.name, "arguments": {}},
         });
         let raw = RawValue::from_string(call.to_string()).expect("the call is JSON");
-        let held = spawn.handle(DAEMON_TOOL_SERVER_NAME.to_owned(), raw, Arc::new(Channel));
+        let held = spawn.handle(
+            DAEMON_TOOL_SERVER_NAME.to_owned(),
+            raw,
+            None,
+            Arc::new(Channel),
+        );
         tokio::pin!(held);
         tokio::select! {
             () = fixture.ports.wait_started.notified() => {}

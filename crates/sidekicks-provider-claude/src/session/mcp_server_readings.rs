@@ -26,14 +26,15 @@ use sidekicks_std::mutex_lock::lock;
 
 use crate::DESCRIPTOR;
 use crate::session::errors::record_unheard_claude_failure;
-use crate::session::state::LiveClaudeSession;
+use crate::session::state::{ClaudeToolCallThread, LiveClaudeSession};
 use crate::session::transport::control::ClaudeControlRequest;
-use crate::session::transport::declarations::ClaudeMcpToolCalls;
 use crate::session::transport::mcp_status::ClaudeMcpStatusReply;
 use crate::tools::normalize_claude_mcp_status_reply;
 
 mod routes;
 mod tool_calls;
+
+pub(crate) use tool_calls::ClaudeMcpCallName;
 
 /// What one process's leg holds: the last reading of each server it reported, by name, the
 /// person's own servers of the last read in its order, `None` before the first, and whether the
@@ -55,8 +56,8 @@ pub(crate) struct ClaudeMcpServerReadings {
     overrides: Option<McpToolOverrides>,
     lifetimes: HashMap<McpServerName, McpBindingLifetime>,
     tools: HashMap<McpServerName, Vec<McpListedTool>>,
-    // Call ids belong to one issuing thread. None is the session's own thread.
-    calls: HashMap<Option<String>, ClaudeMcpToolCalls>,
+    // An id is local to its issuing thread on this process.
+    calls: HashMap<ClaudeToolCallThread, HashMap<String, tool_calls::ClaudeMcpOpening>>,
     last_readings: HashMap<String, McpServerReading>,
     reported_servers: Option<Vec<ReportedToolServer>>,
     is_ended: bool,
