@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, Weak};
 
 use rusqlite::OptionalExtension;
+use sidekicks_agent::tools::session::{send, start, wait};
 use sidekicks_contracts::event::envelope::DAEMON_SCOPE_SENTINEL_SESSION_ID;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
@@ -18,6 +19,7 @@ use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
 use sidekicks_provider::driver::session_messages::{
     SessionMessageKind, SessionWaitEnd, SessionWaitWording,
 };
+use sidekicks_provider::tool_call_action::tool_word;
 use sidekicks_session::agent_tree::read::head::read_run_final_message;
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_session::directory::lookups::session_exists_statement;
@@ -246,8 +248,16 @@ impl SessionMessageService {
             }
             exact = run;
             tokio::select! {
-                result=changed.changed(), if !waiting_for_delivery => if result.is_err(){return Ok(None)},
-                result=deleted.changed()=>if result.is_err(){return Ok(None)},
+                result = changed.changed(), if !waiting_for_delivery => {
+                    if result.is_err() {
+                        return Ok(None);
+                    }
+                }
+                result = deleted.changed() => {
+                    if result.is_err() {
+                        return Ok(None);
+                    }
+                }
             }
         }
     }
@@ -390,17 +400,19 @@ impl SessionMessageService {
         if names.is_empty() {
             return Ok(());
         }
+        let tool_name = if standalone {
+            wait::DESCRIPTION.name
+        } else if target.started {
+            start::DESCRIPTION.name
+        } else {
+            send::DESCRIPTION.name
+        };
         let row = SessionToolUpdatedPayload {
             run_id: run,
             tool_call_id: key.1.clone(),
-            word: if standalone {
-                "SessionWait"
-            } else if target.started {
-                "SessionStart"
-            } else {
-                "SessionSend"
-            }
-            .into(),
+            word: tool_word(tool_name)
+                .expect("every registered session tool has its own name")
+                .into_string(),
             subject: if standalone {
                 names.join(", ")
             } else {

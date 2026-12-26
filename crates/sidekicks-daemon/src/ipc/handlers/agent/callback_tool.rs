@@ -10,6 +10,8 @@ use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
+use sidekicks_provider::driver::contract::error::bound_provider_words;
+use sidekicks_provider::tool_call_action::tool_word;
 
 use crate::agent_tools::executor::callback_tools;
 
@@ -22,20 +24,27 @@ pub(crate) fn register_callback_tool_list(
 ) -> Result<(), RegistrationError> {
     registry.register::<AgentCallbackToolList, _>(
         move |_: EmptyPayload, _context: HandlerContext| {
-            let tools = callback_tool_entries(offered);
-            async move { Ok::<_, HandlerError>(AgentCallbackToolListResponse { tools }) }.boxed()
+            async move {
+                Ok(AgentCallbackToolListResponse {
+                    tools: callback_tool_entries(offered)?,
+                })
+            }
+            .boxed()
         },
     )
 }
 
-fn callback_tool_entries(tools: &[AgentTool]) -> Vec<CallbackToolEntry> {
+fn callback_tool_entries(tools: &[AgentTool]) -> Result<Vec<CallbackToolEntry>, HandlerError> {
     callback_tools(tools)
-        .map(|(name, description)| CallbackToolEntry {
-            name: FreeFormText::new(name.to_owned())
-                .expect("a callback tool's name fits a provider tool name"),
-            label: None,
-            description: BoundedText::new(description.to_owned())
-                .expect("a callback tool's summary fits a provider tool description"),
+        .map(|(name, description)| {
+            Ok(CallbackToolEntry {
+                name: FreeFormText::new(name.to_owned())
+                    .map_err(|error| HandlerError::Internal(error.into()))?,
+                label: tool_word(name).and_then(|word| bound_provider_words(word.as_str())),
+                description: BoundedText::new(description.to_owned()).ok_or_else(|| {
+                    HandlerError::Internal("callback tool description exceeds its limit".into())
+                })?,
+            })
         })
         .collect()
 }
@@ -53,11 +62,8 @@ mod tests {
     /// One session tool, offered alone.
     static OFFERED: [AgentTool; 1] = [session::TOOLS[0]];
 
-    // The list answers each offered session tool by its name and summary and sends no `label` for
-    // a tool without one, so the screen draws its name. Killed by a list of `session::TOOLS` in
-    // place of the offered set, or an empty label sent.
     #[tokio::test]
-    async fn an_offered_tool_without_a_label_is_listed_with_none() {
+    async fn the_picker_gets_the_offered_tool_name_and_its_transcript_word() {
         let mut builder = MethodRegistryBuilder::new();
         register_callback_tool_list(&mut builder, &OFFERED)
             .expect("agent.callbackTool.list registers once");
@@ -85,9 +91,6 @@ mod tests {
             tools[0]["description"],
             session::TOOLS[0].description.summary
         );
-        assert!(
-            tools[0].get("label").is_none(),
-            "a tool without a label is sent without one"
-        );
+        assert_eq!(tools[0]["label"], "SessionList");
     }
 }

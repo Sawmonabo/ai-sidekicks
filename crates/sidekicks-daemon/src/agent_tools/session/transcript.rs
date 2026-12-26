@@ -7,6 +7,7 @@ use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::session::tool::SessionToolUpdatedPayload;
 use sidekicks_provider::callback_tools::host::CallbackToolPortError;
 use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
+use sidekicks_provider::tool_call_action::tool_word;
 use sidekicks_session::directory::lookups::session_exists_statement;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 
@@ -27,20 +28,14 @@ impl SessionToolExecutor {
         {
             return Ok(None);
         }
-        let mut word = String::new();
-        for part in name.split('_') {
-            let mut letters = part.chars();
-            if let Some(first) = letters.next() {
-                word.push(first.to_ascii_uppercase());
-                word.push_str(letters.as_str());
-            }
-        }
         let waiting = call.arguments.get("wait").and_then(Value::as_bool) == Some(true)
             || (name == wait::DESCRIPTION.name && call.arguments.contains_key("sessions"));
         let row = SessionToolUpdatedPayload {
             run_id: call.run_id,
             tool_call_id: call.tool_call_id.clone(),
-            word,
+            word: tool_word(name)
+                .expect("every registered session tool has its own name")
+                .into_string(),
             subject: subject(&call.arguments),
             result: waiting.then(|| "Waiting".to_owned()),
             body: None,
