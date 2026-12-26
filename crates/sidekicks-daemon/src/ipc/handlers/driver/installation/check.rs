@@ -109,7 +109,7 @@ impl Installations {
         key: &Key,
         descriptor: &ProviderDescriptor,
         path: Option<String>,
-    ) -> io::Result<Option<sidekicks_provider::spawned_version::ResolvedProviderExecutable>> {
+    ) -> io::Result<Option<sidekicks_provider::spawned_version::ResolvedCommand>> {
         let Some(lookup) = descriptor.command_lookup(PathRules::NATIVE) else {
             return Ok(None);
         };
@@ -118,18 +118,26 @@ impl Installations {
         } else {
             lookup.names.iter().map(ToString::to_string).collect()
         };
+        let mut damaged = None;
         for name in names {
             let environment = self.environment(descriptor).await?;
             let folders = list_command_folders(descriptor, &self.home, &environment);
-            match resolve_provider_executable(&self.search, &key.0, name, environment, folders, &[])
+            match resolve_provider_executable(&self.search, descriptor, name, environment, folders)
                 .await
             {
                 Ok(build) => return Ok(Some(build)),
-                Err(DriverError::ExecutableUnresolvable(_)) => {}
+                Err(DriverError::ExecutableUnresolvable(error)) => {
+                    if error.is_build_found {
+                        damaged = Some(DriverError::ExecutableUnresolvable(error));
+                    }
+                }
                 Err(error) => return Err(io::Error::other(error)),
             }
         }
-        Ok(None)
+        match damaged {
+            Some(error) => Err(io::Error::other(error)),
+            None => Ok(None),
+        }
     }
 
     /// Rechecks the command that a session in this place would run.

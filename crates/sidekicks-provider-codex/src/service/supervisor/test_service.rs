@@ -350,7 +350,10 @@ pub(crate) fn test_codex_service_dependencies(
     Arc::new(CodexServiceDependencies {
         pool,
         command_search: Arc::new(
-            sidekicks_provider::command_search::ProviderCommandSearch::new(spawner.clone()),
+            sidekicks_provider::command_search::ProviderCommandSearch::new(
+                spawner.clone(),
+                folder.join("data"),
+            ),
         ),
         guest: None,
         reserved_names: Arc::new(

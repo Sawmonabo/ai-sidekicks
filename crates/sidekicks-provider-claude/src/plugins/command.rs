@@ -28,12 +28,10 @@ use crate::spawn::environment::{
     claude_profile_places, compose_claude_process_environment, compose_claude_scratch_folder,
 };
 use crate::spawn::launch::control_only::ClaudeShortProcess;
-use crate::spawn::launch::installed_build::resolve_claude_build;
+use crate::spawn::launch::installed_build::{resolve_claude_build, resolve_guest_build};
 use crate::spawn::one_shot_command::{
-    ClaudeCommandInput, compose_claude_subcommand_arguments, run_claude_one_shot,
-    run_claude_one_shot_reply,
+    ClaudeCommandInput, run_claude_one_shot, run_claude_one_shot_reply,
 };
-use crate::spawn::settings::ClaudeSpawnSettings;
 
 const REPLY_LIMIT: usize = 8 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(135);
@@ -108,14 +106,7 @@ impl<'sources> Commands<'sources> {
             &[],
         )
         .map_err(internal)?;
-        let executable = guest
-            .resolve_build(
-                &sources.spawner,
-                &crate::DESCRIPTOR,
-                &environment,
-                compose_claude_subcommand_arguments(&ClaudeSpawnSettings::export_off(), &[]),
-            )
-            .await?;
+        let executable = resolve_guest_build(&sources.spawner, &guest, &environment).await?;
         Ok(Self {
             sources,
             executable,

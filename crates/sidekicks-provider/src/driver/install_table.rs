@@ -3,18 +3,29 @@
 //! an installer from asking anything, and for each kind of install its update and the marker its
 //! newest release's version is read from.
 
+use std::io;
 use std::str::Utf8Error;
 
 use serde::Deserialize;
 use sidekicks_contracts::provider::settings::ProviderVersion;
 use sidekicks_contracts::wire::text::TextError;
 
+use sidekicks_platforms::ProgramStart;
+
 use crate::output_validation::is_canonical_semver;
+
+/// Select the provider binary behind a launcher and apply its environment changes.
+/// A launcher on Windows includes the script and Node chosen by its command shim.
+pub type ResolveNativeProgram = fn(&mut ProgramStart, &mut Vec<(String, String)>) -> io::Result<()>;
 
 /// How a provider's command is found, installed and updated on each kind of operating system:
 /// Windows, and macOS and Linux together. `None` where the provider ships no build for that
 /// system.
 pub struct ProviderCommand {
+    /// Select the native command for discovery and launch, when the provider ships a launcher.
+    pub native_program: Option<ResolveNativeProgram>,
+    /// Arguments before `--version` on every discovery and installation read.
+    pub version_arguments: fn() -> Vec<String>,
     /// The installer owning a resolved command and the person's own update preferences.
     pub read_update: Option<crate::installation::ReadUpdate>,
     /// On Windows.

@@ -350,7 +350,10 @@ pub fn test_driver_services() -> DriverServices {
         )),
         base_environment,
         reserved_names: Arc::new(ReservedEnvironmentNames::of_providers(STAND_IN_PROVIDERS)),
-        command_search: Arc::new(ProviderCommandSearch::new(spawner.clone())),
+        command_search: Arc::new(ProviderCommandSearch::new(
+            spawner.clone(),
+            folder.join("data"),
+        )),
         pending_compactions: PendingCompactionRegistry::default(),
         processes: Arc::new(ProviderProcessRegistry::default()),
         child_records: Arc::new(UnrecordedChildren),

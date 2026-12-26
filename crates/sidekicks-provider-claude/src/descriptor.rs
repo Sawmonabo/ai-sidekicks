@@ -30,6 +30,8 @@ use crate::spawn::environment::{
     CLAUDE_OAUTH_TOKEN_DESCRIPTOR_VARIABLE, CLAUDE_RESUME_INTERRUPTED_TURN_KEY,
     CLAUDE_RESUME_MAX_AGE_KEY, CLAUDE_RESUME_PROMPT_KEY, CLAUDE_RESUME_SHOWS_CUT_OFF_CALLS_KEY,
 };
+use crate::spawn::one_shot_command::compose_claude_subcommand_arguments;
+use crate::spawn::settings::ClaudeSpawnSettings;
 use crate::tools::CLAUDE_BUILT_IN_TOOLS;
 use crate::written_names::CLAUDE_WRITTEN_NAME_FORMS;
 
@@ -118,7 +120,7 @@ const CLAUDE_WINDOWS_KINDS: &[InstallKindUpdate] = &[
 /// Claude Code's fixed facts. Its plan ids read as their own words, and it reads no tool-server
 /// declaration member beyond the shared ones.
 pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
-    guest_program: None,
+    prepare_guest_folder: None,
     guest_inboxes: Some(crate::inbox::guest::serve),
     guest_calibration: None,
     mcp_connector_group_name: Some("claude.ai"),
@@ -134,6 +136,10 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     plan_words: &[],
     built_in_tools: &CLAUDE_BUILT_IN_TOOLS,
     command: ProviderCommand {
+        native_program: None,
+        version_arguments: || {
+            compose_claude_subcommand_arguments(&ClaudeSpawnSettings::export_off(), &[])
+        },
         read_update: Some(crate::self_update::read_update),
         windows: Some(ProviderCommandLookup {
             names: &["claude"],

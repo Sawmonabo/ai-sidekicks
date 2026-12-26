@@ -92,13 +92,13 @@ impl CodexProgramResolver for CodexInstalledProgram {
             let search_folders = list_command_folders(&DESCRIPTOR, &self.home_folder, &environment);
             resolve_provider_executable(
                 &self.command_search,
-                &DESCRIPTOR.provider_id(),
+                &DESCRIPTOR,
                 command,
                 environment,
                 search_folders,
-                &[],
             )
             .await
+            .map(|selected| selected.executable)
         }
         .boxed()
     }
@@ -154,7 +154,7 @@ impl CodexProgramResolver for CodexGuestProgram {
             if home.command != command {
                 Arc::make_mut(&mut home).command = command;
             }
-            home.resolve_build(&self.spawner, &DESCRIPTOR, &environment, Vec::new())
+            home.resolve_build(&self.spawner, &DESCRIPTOR, &environment)
                 .await
         }
         .boxed()

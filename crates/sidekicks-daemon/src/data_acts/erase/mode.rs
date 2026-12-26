@@ -531,7 +531,7 @@ mod tests {
         let spawner = Spawner::new(Handle::current()).expect("the spawner thread starts");
         let services = HelperModeServices {
             account_distributions: std::collections::HashMap::new(),
-            command_search: Arc::new(ProviderCommandSearch::new(spawner.clone())),
+            command_search: Arc::new(ProviderCommandSearch::new(spawner.clone(), data.clone())),
             spawner,
             data_folder: data.clone(),
             provider_scratch_folder: root.path().join("scratch"),

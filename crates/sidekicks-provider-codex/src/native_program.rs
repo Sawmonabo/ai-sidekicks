@@ -180,19 +180,19 @@ pub(crate) fn resolve_codex_native_program(
     })
 }
 
-/// Resolves the program in the distribution before the command crosses to Windows.
-/// Keeps the configured executable path for installation and version reporting.
-pub(crate) fn prepare_guest_program(
-    launcher: &Path,
+/// Apply the launcher's native selection to a version check or a service start.
+/// Keep the configured command path for installation and version reporting.
+pub(crate) fn prepare_native_program(
+    start: &mut ProgramStart,
     environment: &mut Vec<(String, String)>,
-) -> io::Result<PathBuf> {
-    let start = ProgramStart {
-        program: launcher.to_owned(),
-        leading_arguments: Vec::new(),
-    };
-    let native = resolve_codex_native_program(&start, environment)?;
+) -> io::Result<()> {
+    let native = resolve_codex_native_program(start, environment)?;
     native.set_launcher_environment(environment);
-    Ok(native.program)
+    if start.program != native.program {
+        start.program = native.program;
+        start.leading_arguments.clear();
+    }
+    Ok(())
 }
 
 impl PackageManager {

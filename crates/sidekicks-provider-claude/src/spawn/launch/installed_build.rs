@@ -14,7 +14,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_platforms::{PathRules, ProgramFolder};
+use sidekicks_platforms::PathRules;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::account::read_folder::ReadFolderSelection;
 use sidekicks_provider::capability::probe::CapabilityProbeExchange;
@@ -67,8 +67,6 @@ use crate::spawn::launch::one_turn::{
 };
 use crate::spawn::launch::session_listing::{ClaudeSessionListing, read_claude_session_listing};
 use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher};
-use crate::spawn::one_shot_command::compose_claude_subcommand_arguments;
-use crate::spawn::settings::ClaudeSpawnSettings;
 use crate::spawn::settings::launch_held::ClaudeLaunchHeldRules;
 use crate::version::read_reported_version;
 
@@ -291,27 +289,16 @@ pub(crate) async fn resolve_claude_build(
     environment: Vec<(String, String)>,
 ) -> Result<ResolvedProviderExecutable, DriverError> {
     let search_folders = list_command_folders(&DESCRIPTOR, home_folder, &environment);
-    resolve_claude_build_in_folders(command_search, environment, search_folders).await
-}
-
-// The build the configured command names along `environment`'s `PATH`, else the newest in
-// `search_folders`, each of those read for its version with the export-off settings document, so
-// the read starts with its updates off as every other Claude Code process does.
-async fn resolve_claude_build_in_folders(
-    command_search: &ProviderCommandSearch,
-    environment: Vec<(String, String)>,
-    search_folders: Vec<ProgramFolder>,
-) -> Result<ResolvedProviderExecutable, DriverError> {
     let command = command_search.native_command(&DESCRIPTOR).await?;
     resolve_provider_executable(
         command_search,
-        &DESCRIPTOR.provider_id(),
+        &DESCRIPTOR,
         command,
         environment,
         search_folders,
-        &compose_claude_subcommand_arguments(&ClaudeSpawnSettings::export_off(), &[]),
     )
     .await
+    .map(|selected| selected.executable)
 }
 
 /// Resolves the distribution's installed command with the same update policy as native reads.
@@ -320,14 +307,7 @@ pub(crate) async fn resolve_guest_build(
     guest: &Arc<sidekicks_provider::wsl::GuestHome>,
     environment: &[(String, String)],
 ) -> Result<ResolvedProviderExecutable, DriverError> {
-    guest
-        .resolve_build(
-            spawner,
-            &DESCRIPTOR,
-            environment,
-            compose_claude_subcommand_arguments(&ClaudeSpawnSettings::export_off(), &[]),
-        )
-        .await
+    guest.resolve_build(spawner, &DESCRIPTOR, environment).await
 }
 
 impl ClaudeProcessLauncher {

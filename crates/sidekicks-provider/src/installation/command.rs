@@ -8,18 +8,21 @@ use serde::{Deserialize, Serialize};
 use sidekicks_contracts::provider::install::PROVIDER_INSTALL_FAILURE_REASON_MAX_LEN;
 use sidekicks_ipc::redaction::scrub_credentials;
 use sidekicks_platforms::{
-    PathRules, Spawner, file_facts, find_executables, read_child_exit, start_child_tree,
+    PathRules, Spawner, find_executables, read_child_exit, start_child_tree,
 };
+use sidekicks_std::child_run::run_child_to_end;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::output_tail::{OutputTail, read_output_chunks};
+use tokio_util::sync::CancellationToken;
 
 use super::{CommandTarget, UpdateReading};
 use crate::account::credential_home::is_managed_profile;
-use crate::command_search::{VERSION_OUTPUT_BOUND, VERSION_READ_DEADLINE};
+use crate::command_search::version::version_arguments;
+use crate::command_search::{CommandScope, VERSION_OUTPUT_BOUND, VERSION_READ_DEADLINE};
 use crate::driver::ProviderDescriptor;
-use crate::program_run::{ProgramRunRequest, program_command, run_program_to_end};
+use crate::program_run::{ProgramRunRequest, program_command, resolved_command};
 use crate::spawn_environment::remove_environment_names;
-use crate::spawned_version::ResolvedProviderExecutable;
+use crate::spawned_version::ResolvedCommand;
 
 /// The build found by a check, with its filesystem identity and printed version.
 #[derive(Serialize, Deserialize)]
@@ -36,18 +39,32 @@ pub struct CheckedBuild {
 
 impl CommandTarget {
     /// Reads the exact target of a resolved build without running it.
-    pub async fn read(path: std::path::PathBuf) -> io::Result<Self> {
-        tokio::task::spawn_blocking(move || {
-            let facts = file_facts(&path)?;
-            Ok(Self {
-                resolved_path: path,
-                identity: facts.identity,
-                size: facts.size,
-                modified_at: jiff::Timestamp::from_nanosecond(facts.modified)
-                    .map_err(io::Error::other)?,
-            })
+    pub async fn read(
+        spawner: &Spawner,
+        selected: &ResolvedCommand,
+        descriptor: &ProviderDescriptor,
+    ) -> io::Result<Self> {
+        let program = std::sync::Arc::clone(&selected.program);
+        let worker = spawner.clone();
+        let native = descriptor.command.native_program;
+        tokio::task::spawn_blocking(move || program.verify(&worker, native)).await??;
+        Self::from_file(
+            selected.executable.resolved_executable_path.clone(),
+            selected.program.build_facts(),
+        )
+    }
+
+    fn from_file(
+        path: std::path::PathBuf,
+        facts: sidekicks_platforms::FileFacts,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            resolved_path: path,
+            identity: facts.identity,
+            size: facts.size,
+            modified_at: jiff::Timestamp::from_nanosecond(facts.modified)
+                .map_err(io::Error::other)?,
         })
-        .await?
     }
 }
 
@@ -82,26 +99,36 @@ pub async fn installation_environment(
 /// Checks one resolved command without opening a provider session.
 pub async fn read_build(
     spawner: &Spawner,
-    build: ResolvedProviderExecutable,
+    selected: ResolvedCommand,
     descriptor: &ProviderDescriptor,
     home: &Path,
 ) -> io::Result<CheckedBuild> {
-    let target = CommandTarget::read(build.resolved_executable_path).await?;
-    let request = ProgramRunRequest {
-        program: build.start.program,
-        arguments: build
-            .start
-            .leading_arguments
-            .into_iter()
-            .map(std::path::PathBuf::into_os_string)
-            .chain(["--version".into()])
-            .collect(),
-        environment: build.environment.clone(),
-        working_folder: None,
-    };
-    let output = run_program_to_end(
+    let program = selected.program;
+    let build = selected.executable;
+    let target = CommandTarget::from_file(build.resolved_executable_path, program.build_facts())?;
+    let worker = spawner.clone();
+    let queued = std::sync::Arc::clone(&program);
+    let native = descriptor.command.native_program;
+    let arguments = version_arguments(&(descriptor.command.version_arguments)());
+    let mut environment = build.environment.clone();
+    let cancel = CancellationToken::new();
+    let _withdraw = cancel.clone().drop_guard();
+    let output = run_child_to_end(
         spawner,
-        request,
+        move || {
+            let start = if sidekicks_platforms::wsl::guest_folders(&worker).is_ok() {
+                build.start
+            } else {
+                queued.launch(&CommandScope::default(), &mut environment, native)?
+            };
+            let command = resolved_command(&start, arguments, environment, None);
+            queued.verify(&worker, native)?;
+            if cancel.is_cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(command)
+        },
+        None,
         VERSION_READ_DEADLINE,
         VERSION_OUTPUT_BOUND,
         None,
@@ -115,13 +142,15 @@ pub async fn read_build(
         )));
     }
     let update = UpdateReading::read(spawner, descriptor, home, &build.environment, &target).await;
+    let worker = spawner.clone();
+    tokio::task::spawn_blocking(move || program.verify(&worker, native)).await??;
     Ok(CheckedBuild {
         target,
         update,
         search_path: PathRules::NATIVE
             .environment_value(&build.environment, "PATH")
             .map(str::to_owned),
-        version_output: String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+        version_output: scrub_credentials(String::from_utf8_lossy(&output.stdout).trim()),
     })
 }
 

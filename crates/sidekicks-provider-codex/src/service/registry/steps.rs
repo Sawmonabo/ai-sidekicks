@@ -191,9 +191,9 @@ impl StepCommands for GuestSteps {
                 &crate::DESCRIPTOR,
                 request.guest_command.take(),
                 environment,
-                &[],
             )
-            .await?;
+            .await?
+            .executable;
             // The distribution's command search already resolved and checked the
             // native program. Never resolve the configured launcher a second time.
             let native =

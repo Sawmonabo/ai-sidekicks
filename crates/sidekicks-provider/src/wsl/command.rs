@@ -19,7 +19,9 @@ use crate::driver::ProviderDescriptor;
 use crate::driver::contract::error::DriverError;
 use crate::driver::error_causes::ExecutableUnresolvable;
 use crate::installation::{self, CheckedBuild, CommandTarget, InstallOutcome};
-use crate::spawned_version::{ResolvedProviderExecutable, resolve_provider_executable};
+use crate::spawned_version::{
+    ResolvedCommand, ResolvedProviderExecutable, resolve_provider_executable,
+};
 
 /// One selected file on the guest, sent over the private launch channel only.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,13 +131,11 @@ impl GuestHome {
         spawner: &Spawner,
         provider: &ProviderDescriptor,
         environment: &[(String, String)],
-        version_arguments: Vec<String>,
     ) -> Result<ResolvedProviderExecutable, DriverError> {
         let request = Request::Resolve {
             roots: self.roots(),
             provider: provider.provider_id(),
             command: self.command.clone(),
-            version_arguments,
         };
         let read = async {
             let mut stream = GuestTarget::Selected(self).open(spawner, &request).await?;
@@ -179,13 +179,12 @@ impl GuestHome {
 /// launcher against the same drive policy as the launcher itself.
 pub(super) async fn launch_build(
     spawner: &Spawner,
-    data: PathBuf,
+    runtime: wsl::GuestFolders,
     provider: &ProviderDescriptor,
     command: Option<String>,
     environment: Vec<(String, String)>,
-    version_arguments: &[String],
 ) -> io::Result<Result<GuestBuild, GuestBuildFailure>> {
-    let build = match executable(spawner, provider, command, environment, version_arguments).await {
+    let build = match executable(spawner, provider, command, environment).await {
         Ok(build) => build,
         Err(DriverError::ExecutableUnresolvable(error)) => {
             return Ok(Err(GuestBuildFailure {
@@ -198,12 +197,17 @@ pub(super) async fn launch_build(
         }
         Err(error) => return Err(io::Error::other(error)),
     };
-    let prepare = provider.guest_program;
+    let selection = build.program;
+    let build = build.executable;
+    let prepare = provider.prepare_guest_folder;
+    let native = provider.command.native_program;
+    let worker = spawner.clone();
     let program = build.start.program;
     let selected = tokio::task::spawn_blocking(move || {
         let file = CommandScope::guest_launch_file(&program)?;
-        if let Some(launch) = prepare {
-            (launch.prepare_folder)(&data)?;
+        selection.verify(&worker, native)?;
+        if let Some(prepare_folder) = prepare {
+            prepare_folder(&runtime.data)?;
         }
         Ok::<_, io::Error>(GuestExecutable { program, file })
     })
@@ -223,8 +227,7 @@ pub async fn executable(
     provider: &ProviderDescriptor,
     command: Option<String>,
     environment: Vec<(String, String)>,
-    version_arguments: &[String],
-) -> Result<ResolvedProviderExecutable, DriverError> {
+) -> Result<ResolvedCommand, DriverError> {
     let names = match (
         provider.command_lookup(PathRules::Posix),
         command.as_deref(),
@@ -245,18 +248,21 @@ pub async fn executable(
         .await
         .map_err(|error| DriverError::Internal(Box::new(error)))?
         .map_err(|error| DriverError::Internal(Box::new(error)))?;
-    let search = ProviderCommandSearch::guest(spawner.clone(), mounts, provider.guest_program);
+    let data = wsl::guest_folders(spawner)
+        .map_err(|error| DriverError::Internal(Box::new(error)))?
+        .data
+        .clone();
+    let search = ProviderCommandSearch::guest(spawner.clone(), data, mounts);
     let home = user_home(&environment).map_err(|error| DriverError::Internal(Box::new(error)))?;
     let mut failure = None;
     for name in names {
         let folders = list_command_folders(provider, home, &environment);
         let resolved = resolve_provider_executable(
             &search,
-            &provider.provider_id(),
+            provider,
             name.to_owned(),
             environment.clone(),
             folders,
-            version_arguments,
         )
         .await;
         match resolved {
@@ -298,7 +304,7 @@ pub(super) async fn read_command(
     let login = wsl::guest_environment(spawner)?.snapshot();
     let data = &wsl::guest_folders(spawner)?.data;
     let environment = installation::installation_environment(&login, provider, data).await?;
-    let build = match executable(spawner, provider, command, environment, &[]).await {
+    let build = match executable(spawner, provider, command, environment).await {
         Ok(build) => build,
         Err(DriverError::ExecutableUnresolvable(error)) if !error.is_build_found => {
             return Ok(CommandReading::Checked(None));
@@ -306,7 +312,7 @@ pub(super) async fn read_command(
         Err(error) => return Err(io::Error::other(error)),
     };
     if let Some(previous) = previous
-        && CommandTarget::read(build.resolved_executable_path.clone()).await? == *previous
+        && CommandTarget::read(spawner, &build, provider).await? == *previous
     {
         return Ok(CommandReading::Unchanged);
     }

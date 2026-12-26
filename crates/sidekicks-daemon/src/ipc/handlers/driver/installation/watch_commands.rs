@@ -187,7 +187,7 @@ impl Installations {
             .await
             .map_err(internal)?
         {
-            let target = CommandTarget::read(build.resolved_executable_path.clone())
+            let target = CommandTarget::read(&self.spawner, &build, descriptor)
                 .await
                 .map_err(internal)?;
             if Some(&target) == current.target.as_ref() {

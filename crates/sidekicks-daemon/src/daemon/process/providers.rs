@@ -347,7 +347,7 @@ pub(crate) fn build_providers(
     let services = DriverServices {
         spawner: start.spawner.clone(),
         provider_scratch_folder: provider_scratch_folder(&start.data_folder),
-        data_folder: start.data_folder,
+        data_folder: start.data_folder.clone(),
         home_folder: start.home_folder.clone(),
         pool: Arc::clone(&start.reads),
         attachments: start.attachments,
@@ -356,7 +356,7 @@ pub(crate) fn build_providers(
         base_environment: LoginEnvironment::new(&start.login_environment),
         reserved_names: Arc::clone(&reserved_names),
         command_search: Arc::new(
-            ProviderCommandSearch::new(start.spawner.clone())
+            ProviderCommandSearch::new(start.spawner.clone(), start.data_folder)
                 .with_settings(Arc::clone(&start.settings) as _),
         ),
         pending_compactions: PendingCompactionRegistry::default(),

@@ -412,7 +412,7 @@ mod tests {
 
     /// A provider that sets, withholds and reserves names of its own.
     const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
-        guest_program: None,
+        prepare_guest_folder: None,
         guest_inboxes: None,
         guest_calibration: None,
         guest_log_expiry: None,
@@ -424,6 +424,8 @@ mod tests {
         plan_words: &[],
         built_in_tools: &[],
         command: ProviderCommand {
+            native_program: None,
+            version_arguments: Vec::new,
             read_update: None,
             windows: None,
             unix: None,

@@ -161,7 +161,8 @@ pub(crate) async fn helper_mode_services_with_spawner(
     Ok(HelperModeServices {
         account_distributions: account_distributions(folders, &spawner).await?,
         command_search: Arc::new(
-            ProviderCommandSearch::new(spawner.clone()).with_settings(settings),
+            ProviderCommandSearch::new(spawner.clone(), folders.data_folder.clone())
+                .with_settings(settings),
         ),
         spawner,
         data_folder: folders.data_folder.clone(),

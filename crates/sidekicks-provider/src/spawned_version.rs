@@ -4,7 +4,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
 use sidekicks_contracts::provider::id::ProviderId;
@@ -13,12 +13,15 @@ use sidekicks_platforms::{
     ProgramFolder, ProgramStart, find_executables, is_path_command, program_start,
 };
 
+use crate::command_search::version::VersionProgram;
 use crate::command_search::{CommandScope, ProviderCommandSearch, SelectedCommand};
+use crate::driver::ProviderDescriptor;
 use crate::driver::contract::error::DriverError;
 use crate::driver::contract::params_and_results::{
     DriverCliVersionReport, SpawnedVersionBindingCarriers,
 };
 use crate::driver::error_causes::ExecutableUnresolvable;
+use crate::driver::install_table::ResolveNativeProgram;
 use crate::output_validation::{check_cli_version_report, is_canonical_semver};
 
 // The first `X.Y.Z` word in prose such as `cli-name 2.1.245 (build 7)`. A partial version such as
@@ -27,6 +30,14 @@ static VERSION_TOKEN_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
         .expect("the version token pattern compiles")
 });
+
+/// One resolution with the original search entry retained for an installation check.
+pub struct ResolvedCommand {
+    /// The launcher's contract for the selected service.
+    pub executable: ResolvedProviderExecutable,
+    /// The command, shim and native target selected by this lookup.
+    pub(crate) program: Arc<VersionProgram>,
+}
 
 /// The one build a spawn and its binding row both name, resolved from the configured command.
 pub struct ResolvedProviderExecutable {
@@ -96,19 +107,19 @@ pub fn parse_cli_version_report(raw: &str) -> DriverCliVersionReport {
 /// Resolves the configured command to the build to spawn and how the system starts it, in
 /// `spawn_environment`, the provider's own: a command holding a separator is taken as a path, a
 /// bare one is searched along the environment's `PATH` (never the daemon's), then through
-/// `command_search` in `search_folders`, each build there read for its version with
-/// `version_arguments`, the driver's, before `--version`; the build found is resolved to its real
+/// `command_search` in `search_folders`, competing builds ranked on isolated homes with
+/// `version_arguments`, from the driver before `--version`; the build found is resolved to its real
 /// path. Fails with [`DriverError::ExecutableUnresolvable`] naming the command as configured when
 /// it is blank, names no build, or names one the system cannot start, and with
 /// [`DriverError::Internal`] when a blocking task ends before it answers.
 pub async fn resolve_provider_executable(
     command_search: &ProviderCommandSearch,
-    provider: &ProviderId,
+    descriptor: &ProviderDescriptor,
     requested_command: String,
     spawn_environment: Vec<(String, String)>,
     search_folders: Vec<ProgramFolder>,
-    version_arguments: &[String],
-) -> Result<ResolvedProviderExecutable, DriverError> {
+) -> Result<ResolvedCommand, DriverError> {
+    let provider = &descriptor.provider_id();
     if requested_command.chars().all(is_ecmascript_whitespace) {
         let cause = io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -118,9 +129,10 @@ pub async fn resolve_provider_executable(
     }
     let (command, environment) = (requested_command.clone(), spawn_environment);
     let scope = command_search.scope.clone();
+    let native = descriptor.command.native_program;
     let (along_search_path, spawn_environment) = tokio::task::spawn_blocking(move || {
         (
-            resolve_along_search_path(&scope, &command, &environment),
+            resolve_along_search_path(&scope, &command, &environment, native),
             environment,
         )
     })
@@ -142,11 +154,10 @@ pub async fn resolve_provider_executable(
             }
             let found = command_search
                 .find(
-                    provider,
+                    descriptor,
                     &requested_command,
                     search_folders,
                     &spawn_environment,
-                    version_arguments,
                 )
                 .await?;
             let Some(hit) = found else {
@@ -160,24 +171,15 @@ pub async fn resolve_provider_executable(
             hit.command
         }
     };
-    let (start, selected) = tokio::task::spawn_blocking(move || {
-        (
-            start_resolved_build(&selected.program, &selected.environment),
-            selected,
-        )
-    })
-    .await
-    .map_err(|error| DriverError::Internal(Box::new(error)))?;
-    let start = match start {
-        Ok(start) => start,
-        Err(cause) => return Err(unresolvable(provider, requested_command, cause, true)),
-    };
-    Ok(ResolvedProviderExecutable {
-        guest: None,
-        requested_command,
-        resolved_executable_path: selected.build,
-        start,
-        environment: selected.environment,
+    Ok(ResolvedCommand {
+        program: selected.program,
+        executable: ResolvedProviderExecutable {
+            guest: None,
+            requested_command,
+            resolved_executable_path: selected.build,
+            start: selected.start,
+            environment: selected.environment,
+        },
     })
 }
 
@@ -240,10 +242,11 @@ fn resolve_along_search_path(
     scope: &CommandScope,
     command: &str,
     environment: &[(String, String)],
+    native: Option<ResolveNativeProgram>,
 ) -> Result<SelectedCommand, SearchPathMiss> {
     let mut failure = None;
     for candidate in scope.candidates(command, environment) {
-        match scope.select(&candidate, environment.to_vec()) {
+        match scope.select(&candidate, environment.to_vec(), native) {
             Ok(Some(build)) => return Ok(build),
             Ok(None) => continue,
             // Gone between the search and the resolve: the next candidate is tried, never the
@@ -291,7 +294,7 @@ mod tests {
     use super::resolve_provider_executable;
     use crate::command_search::ProviderCommandSearch;
     use crate::driver::contract::error::DriverError;
-    use crate::driver::test_registry::first_provider;
+    use crate::driver::stand_in_providers::STAND_IN_PROVIDERS;
 
     // A typed command path that names nothing is refused as a path the person typed, never as a
     // provider not installed, and a bare name no search finds is not installed. Killed by reading
@@ -307,8 +310,8 @@ mod tests {
         let empty_search_path = tempfile::tempdir().expect("the temporary folder is made");
         let search = ProviderCommandSearch::new(
             Spawner::new(tokio::runtime::Handle::current()).expect("the spawner thread starts"),
+            empty_search_path.path().to_owned(),
         );
-        let provider = first_provider();
         let environment = vec![(
             "PATH".to_owned(),
             empty_search_path.path().to_string_lossy().into_owned(),
@@ -316,11 +319,10 @@ mod tests {
 
         let resolved = resolve_provider_executable(
             &search,
-            &provider,
+            STAND_IN_PROVIDERS[0],
             command.to_owned(),
             environment,
             Vec::new(),
-            &[],
         )
         .await;
 

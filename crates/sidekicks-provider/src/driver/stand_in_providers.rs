@@ -51,7 +51,7 @@ const STAND_IN_UNKNOWN_INSTALL: InstallKindUpdate = InstallKindUpdate {
 // A provider that runs every shell command through the wrapper's link, keeps background work, and
 // keeps its agents' memory and its sign-in in folders of each account home.
 const FIRST_STAND_IN: ProviderDescriptor = ProviderDescriptor {
-    guest_program: None,
+    prepare_guest_folder: None,
     guest_inboxes: None,
     guest_calibration: None,
     guest_log_expiry: None,
@@ -63,6 +63,8 @@ const FIRST_STAND_IN: ProviderDescriptor = ProviderDescriptor {
     plan_words: &[],
     built_in_tools: &[],
     command: ProviderCommand {
+        native_program: None,
+        version_arguments: Vec::new,
         read_update: None,
         windows: Some(ProviderCommandLookup {
             names: &["stand-in-a"],
@@ -148,7 +150,7 @@ const FIRST_STAND_IN: ProviderDescriptor = ProviderDescriptor {
 // A provider that runs one switching service in a home of its own, starts its commands through
 // the daemon's relay, keeps no background work, and keeps its sign-in in the home itself.
 const SECOND_STAND_IN: ProviderDescriptor = ProviderDescriptor {
-    guest_program: None,
+    prepare_guest_folder: None,
     guest_inboxes: None,
     guest_calibration: None,
     guest_log_expiry: None,
@@ -160,6 +162,8 @@ const SECOND_STAND_IN: ProviderDescriptor = ProviderDescriptor {
     plan_words: &[],
     built_in_tools: &[],
     command: ProviderCommand {
+        native_program: None,
+        version_arguments: Vec::new,
         read_update: None,
         windows: Some(ProviderCommandLookup {
             names: &["stand-in-b"],

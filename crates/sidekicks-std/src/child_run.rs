@@ -6,9 +6,11 @@ use std::io;
 use std::time::Duration;
 
 use sidekicks_platforms::{
-    ChildTree, ChildTreeOutput, ChildTreeOutputError, Spawner, start_child_tree,
+    ChildTree, ChildTreeOutput, ChildTreeOutputError, Spawner, is_native_spawn_refusal,
+    start_child_tree,
 };
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 /// Why a child did not run to its end within its bounds.
@@ -72,4 +74,86 @@ pub fn end_failed_tree(tree_ends: &TaskTracker, mut child: ChildTree) {
             );
         }
     });
+}
+
+/// Run a bounded read whose private resources must survive cancellation. Check them
+/// after queueing, immediately before spawn. Return the resource after ending the whole
+/// tree, including survivors of a successful read. An unconfirmed start or teardown
+/// hands the resource to `unconfirmed` instead of its usual cleanup.
+/// A caller that times out leaves the same owner to finish teardown.
+pub async fn run_child_to_reap<R: Send + 'static>(
+    spawner: &Spawner,
+    command: Command,
+    check: impl FnOnce() -> io::Result<()> + Send + 'static,
+    deadline: Duration,
+    output_bound: usize,
+    resource: R,
+    unconfirmed: impl FnOnce(R) + Send + 'static,
+) -> io::Result<(ChildTreeOutput, R)> {
+    let spawner = spawner.clone();
+    let cancel = CancellationToken::new();
+    let _withdraw = cancel.clone().drop_guard();
+    let queued = cancel.clone();
+    let until = tokio::time::Instant::now() + deadline;
+    let owner = tokio::spawn(async move {
+        let (mut tree, mut cleanup) = spawner
+            .run(move || {
+                let mut cleanup = ChildCleanup(None);
+                let tree = ChildTree::start_with(command, std::process::id(), |native| {
+                    check()?;
+                    if queued.is_cancelled() {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    if tokio::time::Instant::now() >= until {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    cleanup.0 = Some((resource, unconfirmed));
+                    native.spawn().inspect_err(|error| {
+                        if is_native_spawn_refusal(error) {
+                            drop(cleanup.0.take());
+                        }
+                    })
+                })?;
+                Ok::<_, io::Error>((tree, cleanup))
+            })
+            .await??;
+        let output = cancel
+            .run_until_cancelled(tree.read_output_until_exit(None, output_bound))
+            .await;
+        let status = tree.end_tree_with_status().await.inspect_err(|error| {
+            tracing::warn!(
+                error = error as &(dyn Error + 'static),
+                "the processes using a private folder could not be ended"
+            );
+        })?;
+        let (resource, _) = cleanup
+            .0
+            .take()
+            .expect("the started tree owns its resource");
+        let (stdout, stderr) = output
+            .ok_or(io::ErrorKind::Interrupted)?
+            .map_err(io::Error::other)?;
+        Ok::<_, io::Error>((
+            ChildTreeOutput {
+                status,
+                stdout,
+                stderr,
+            },
+            resource,
+        ))
+    });
+    tokio::time::timeout_at(until, owner)
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)??
+}
+
+// A dropped handoff or a lost worker cannot confirm a dispatched tree's end.
+struct ChildCleanup<R, F: FnOnce(R)>(Option<(R, F)>);
+
+impl<R, F: FnOnce(R)> Drop for ChildCleanup<R, F> {
+    fn drop(&mut self) {
+        if let Some((resource, unconfirmed)) = self.0.take() {
+            unconfirmed(resource);
+        }
+    }
 }

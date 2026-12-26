@@ -43,14 +43,8 @@ pub use process::{
     launch_checked, launch_tool, receive_child, serve_sandboxed_stdio,
 };
 
-/// How a distribution resolves the service behind a provider launcher.
-#[derive(Clone, Copy)]
-pub struct GuestProgram {
-    /// Selects the native executable and supplies the launcher's variables.
-    pub resolve: fn(&Path, &mut Vec<(String, String)>) -> io::Result<PathBuf>,
-    /// Prepares the service's private working folder in the distribution.
-    pub prepare_folder: fn(&Path) -> io::Result<PathBuf>,
-}
+/// Prepares the service's private working folder in the distribution.
+pub type PrepareGuestFolder = fn(&Path) -> io::Result<PathBuf>;
 
 /// The driver's calibration storage and local measurement endpoint.
 #[derive(Clone, Copy)]
@@ -158,8 +152,6 @@ pub enum Request {
         provider: ProviderId,
         /// The command override, when one is set.
         command: Option<String>,
-        /// The provider's switches for an update-free version check.
-        version_arguments: Vec<String>,
     },
     /// Reserve a short private socket on the stream of the next provider launch.
     PrivateSocket {
@@ -383,20 +375,22 @@ pub async fn serve(
             roots,
             provider,
             command,
-            version_arguments,
         } => {
-            let data = roots.checked(spawner).await?.data.clone();
+            let runtime = roots.checked(spawner).await?.clone();
             stream.reply(&()).await?;
             let environment = stream.read_reply().await?;
-            let resolved = command::launch_build(
+            let resolve = command::launch_build(
                 spawner,
-                data,
+                runtime,
                 descriptor(&provider)?,
                 command,
                 environment,
-                &version_arguments,
-            )
-            .await?;
+            );
+            let resolved = tokio::select! {
+                biased;
+                closed = stream.read_u8() => return closed.map(|_| ()),
+                resolved = resolve => resolved?,
+            };
             stream.reply(&resolved).await
         }
         Request::Launch {

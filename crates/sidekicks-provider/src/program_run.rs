@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
-use sidekicks_platforms::{ChildTreeOutput, Spawner};
+use sidekicks_platforms::{ChildTreeOutput, ProgramStart, Spawner};
 use sidekicks_std::child_run::{ChildRunError, run_child_to_end};
 use tokio::process::Command;
 use tokio_util::task::TaskTracker;
@@ -44,17 +44,32 @@ pub async fn run_program_to_end(
 /// Builds a noninteractive command for a bounded read or an installer.
 pub(crate) fn program_command(request: ProgramRunRequest) -> std::io::Result<Command> {
     let start = start_resolved_build(&request.program, &request.environment)?;
+    Ok(resolved_command(
+        &start,
+        request.arguments,
+        request.environment,
+        request.working_folder,
+    ))
+}
+
+/// Build a bounded read from the exact launcher and script selected before queueing.
+pub(crate) fn resolved_command(
+    start: &ProgramStart,
+    arguments: Vec<OsString>,
+    environment: Vec<(String, String)>,
+    working_folder: Option<PathBuf>,
+) -> Command {
     let mut command = Command::new(&start.program);
     command
         .args(&start.leading_arguments)
-        .args(&request.arguments)
+        .args(arguments)
         .env_clear()
-        .envs(request.environment)
+        .envs(environment)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(folder) = &request.working_folder {
+    if let Some(folder) = working_folder {
         command.current_dir(folder);
     }
-    Ok(command)
+    command
 }
