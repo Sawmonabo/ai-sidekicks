@@ -44,7 +44,13 @@ export const MAC_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
     fileMenuEnd: [],
     windowMenu: { role: "windowMenu" },
     // Chrome's console keys: Electron's own row sits on Preview's `Inspect`.
-    developerToolsAccelerator: "Alt+Command+J",
+    developmentKeys: import.meta.env.DEV
+      ? {
+          reload: "Command+R",
+          forceReload: "Command+Shift+R",
+          toggleDeveloperTools: "Alt+Command+J",
+        }
+      : undefined,
     // The panel shows `version` in parentheses; unset, a development build would show Electron's.
     aboutPanelOptions: (version) => ({ version }),
     // Spelled out because Electron's own application menu adds Services.

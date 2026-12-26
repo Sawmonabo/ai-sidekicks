@@ -55,7 +55,14 @@ export function createFixtureComposition(scenarioId: string): BridgeComposition 
       const installed = readInstalledBridge();
       const { bridge, scenarioEngine } = createFixtureBridge({
         scenario,
-        ...(installed?.app.drawsWindowTitle && { applicationMenu: installed.window }),
+        ...(installed && {
+          applicationMenu: {
+            subscribeToWindowAction: installed.window.subscribeToWindowAction,
+            ...(installed.app.drawsWindowTitle && {
+              showApplicationMenu: installed.window.showApplicationMenu,
+            }),
+          },
+        }),
       });
       return {
         bridge,

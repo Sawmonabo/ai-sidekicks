@@ -20,7 +20,6 @@
 
 import { randomUUID } from "node:crypto";
 
-import { MessageChannelMain } from "electron";
 import type {
   App,
   BaseWindow,
@@ -45,13 +44,13 @@ import {
   REOPEN_WINDOW_CHANNEL,
   WINDOW_ACTION_CHANNEL,
 } from "#shared/bridge-channels.js";
-import type { NavigationRequest, WindowAction } from "#shared/preload-api.js";
+import type { NavigationRequest, WindowAction, WindowSaveAction } from "#shared/preload-api.js";
 import { consoleWindowId, isConsoleWindowId, isTornOffWindow } from "#shared/window/frame-name.js";
 import { lastUsedWindowIdSwitch } from "#shared/window/last-used.js";
 import type { WindowDefaultSizes } from "#shared/window/size.js";
 
 import type { KeptAppearance } from "../appearance/kept-record.js";
-import type { MainOperatingSystem } from "../operating-system/contract.js";
+import type { ApplicationMenuParts, MainOperatingSystem } from "../operating-system/contract.js";
 import type { MainDiagnosticLog } from "../services/diagnostic-log.js";
 import type { AppDiagnosticRelay } from "../services/app-diagnostic/relay.js";
 import { describeFailure } from "#shared/failure-message.js";
@@ -69,6 +68,8 @@ import {
   type WindowFrame,
 } from "./factory.js";
 import { bringWindowForward } from "./reveal.js";
+import { saveDocument } from "./saving.js";
+import { reportLoadFailure } from "./load-failure/recovery.js";
 
 /** What the registry is built over. */
 export interface OpenWindowsOptions {
@@ -132,6 +133,9 @@ export class OpenWindows {
   #app: Pick<App, "on" | "quit"> | undefined;
   /** Set from the renderer's loss until the later task that answers it runs. */
   #isRecoveryPending = false;
+  #reloadWaitMs: (() => number) | undefined;
+  #pendingReload: AbortController | undefined;
+  #finishReload: (() => void) | undefined;
   /** Whether the renderer loaded now is a safe start, during which no kept place changes. */
   #isSafeStart = false;
   #pushedAppearance: PaintedAppearance;
@@ -203,9 +207,11 @@ export class OpenWindows {
    * During a quit, and before start has built the hidden window, no Dock click or menu-bar icon
    * click opens a window.
    */
-  public installLifecycle(app: Pick<App, "on" | "quit">): void {
+  public installLifecycle(app: Pick<App, "on" | "quit">, reloadWaitMs?: () => number): void {
     this.#app = app;
+    if (import.meta.env.DEV) this.#reloadWaitMs = reloadWaitMs;
     app.on("before-quit", (event) => {
+      if (import.meta.env.DEV) this.#pendingReload?.abort();
       if (event.defaultPrevented) return;
       if (this.#isQuitting || this.#hiddenWindowArguments === undefined) {
         return;
@@ -323,42 +329,77 @@ export class OpenWindows {
     return held;
   }
 
-  /**
-   * Opens or closes the developer tools of the console document in `chosenWindow`, the window a
-   * menu row was chosen in. With no window chosen, or one that holds no console document, nothing
-   * opens.
-   */
-  public toggleDeveloperTools(chosenWindow: BaseWindow | undefined): void {
-    const rendererWindow = [
-      this.#hiddenWindow,
-      ...this.#windows.map((openWindow) => openWindow.rendererWindow),
-    ].find((candidate) => candidate !== undefined && candidate.baseWindow === chosenWindow);
-    rendererWindow?.view.webContents.toggleDevTools();
+  /** Tools belong to the chosen window. Only the shared document can restore its windows. */
+  public async runDevelopmentAction(
+    chosenWindow: BaseWindow | undefined,
+    action: keyof NonNullable<ApplicationMenuParts["developmentKeys"]>,
+  ): Promise<void> {
+    if (!import.meta.env.DEV) return;
+    if (!chosenWindow || chosenWindow.isDestroyed()) return;
+    const hidden = this.#hiddenWindow;
+    const child = this.#windows.find(
+      ({ rendererWindow }) => rendererWindow.baseWindow === chosenWindow,
+    );
+    if (action === "toggleDeveloperTools") {
+      const target = hidden?.baseWindow === chosenWindow ? hidden : child?.rendererWindow;
+      target?.view.webContents.toggleDevTools();
+      return;
+    }
+    const waitMs = this.#reloadWaitMs?.();
+    if (!waitMs || !hidden || !child || this.#pendingReload) return;
+    const document = hidden.view.webContents;
+    // A quit, another navigation or crash recovery can take over while saves finish.
+    const canReload = (): boolean =>
+      this.#hiddenWindow === hidden &&
+      !this.#isQuitting &&
+      !this.#isRecoveryPending &&
+      !this.#isConsoleDocumentBeingReplaced &&
+      !this.#closingWithTheirDocument.has(child) &&
+      !child.rendererWindow.view.webContents.isDestroyed() &&
+      !chosenWindow.isDestroyed() &&
+      !document.isDestroyed();
+    if (!canReload()) return;
+    const pending = new AbortController();
+    const signal = AbortSignal.any([pending.signal, AbortSignal.timeout(waitMs)]);
+    const enabled = this.#windows
+      .map(({ rendererWindow }) => rendererWindow.baseWindow)
+      .filter((window) => !window.isDestroyed() && window.isEnabled());
+    this.#pendingReload = pending;
+    try {
+      // No edit can slip between the renderer's acknowledgment and navigation commit.
+      for (const window of enabled) window.setEnabled(false);
+      await saveDocument(document, "flushForReload", signal);
+      signal.throwIfAborted();
+      if (!canReload()) return;
+      await new Promise<void>((resolve, reject) => {
+        this.#finishReload = resolve;
+        signal.addEventListener("abort", () => reject(new Error("The reload was interrupted.")), {
+          once: true,
+        });
+        if (action === "forceReload") document.reloadIgnoringCache();
+        else document.reload();
+      });
+    } finally {
+      const interrupted = signal.aborted && this.#finishReload !== undefined;
+      this.#finishReload = undefined;
+      this.#pendingReload = undefined;
+      for (const window of enabled) {
+        if (!window.isDestroyed()) window.setEnabled(true);
+      }
+      if (interrupted && !this.#isRecoveryPending && !document.isDestroyed()) document.stop();
+    }
   }
 
   /** The File menu and the window's native close both act through the renderer's view owner. */
-  public requestWindowAction(action: Exclude<WindowAction, "flush">): void {
+  public requestWindowAction(action: Exclude<WindowAction, WindowSaveAction>): void {
     this.#sendToConsoleDocument(WINDOW_ACTION_CHANNEL, action);
   }
 
-  /** Ask the shared renderer to commit all window and draft writes within the app's quit wait. */
+  /** Ask the shared renderer to commit all window and draft writes before it goes away. */
   public async flushRenderer(): Promise<void> {
     const document = this.#hiddenWindow?.view.webContents;
     if (!document || document.isDestroyed() || !this.#isConsoleDocumentListening) return;
-    const { port1, port2 } = new MessageChannelMain();
-    try {
-      await new Promise<void>((resolve, reject) => {
-        port1.once("message", (event) => {
-          if (event.data === true) resolve();
-          else reject(new Error("The desktop could not finish saving at quit."));
-        });
-        port1.once("close", () => reject(new Error("The desktop closed before saving.")));
-        port1.start();
-        document.postMessage(WINDOW_ACTION_CHANNEL, "flush", [port2]);
-      });
-    } finally {
-      port1.close();
-    }
+    await saveDocument(document, "flush");
   }
 
   /** Whether `webContents` is the console document, the one document that holds the bridge. */
@@ -440,6 +481,7 @@ export class OpenWindows {
         return;
       }
       // Let go of it, so nothing here keeps its wrapper reachable.
+      if (import.meta.env.DEV) this.#pendingReload?.abort();
       this.#hiddenWindow = undefined;
       if (isClosedByPerson && this.#windows.length === 0) {
         this.#closeLastWindow();
@@ -451,6 +493,7 @@ export class OpenWindows {
       (_event, details: RenderProcessGoneDetails) => {
         if (this.#hiddenWindow === hiddenWindow && !this.#isQuitting && !this.#isRecoveryPending) {
           this.#isRecoveryPending = true;
+          if (import.meta.env.DEV) this.#pendingReload?.abort();
           // A push to the lost document would go nowhere; a request is held for the next one.
           this.#isConsoleDocumentListening = false;
           // Answered on a later task: a reload started inside this handler re-enters the lost
@@ -461,13 +504,12 @@ export class OpenWindows {
         }
       },
     );
-    // A new console document (a reload, or the failure document) starts with no windows, and
-    // reopening one under its old name would load a blank page over it: the windows the old
-    // document drew close, their places kept, and the new document reopens them.
+    // The outgoing document still owns its windows until navigation commits. Closing them
+    // now would let a slow load save the synthetic closes as changes to the kept layout.
     hiddenWindow.view.webContents.on("did-start-navigation", (details) => {
       if (this.#hiddenWindow === hiddenWindow && details.isMainFrame && !details.isSameDocument) {
         this.#isConsoleDocumentBeingReplaced = true;
-        this.#closeWindowsOfReplacedDocument();
+        if (import.meta.env.DEV && !this.#finishReload) this.#pendingReload?.abort();
       }
     });
     hiddenWindow.view.webContents.on("did-navigate", () => {
@@ -484,9 +526,14 @@ export class OpenWindows {
     // A failed load commits an error page in the document's place, with no `did-navigate`.
     hiddenWindow.view.webContents.on(
       "did-fail-load",
-      (_event, _code, _description, _url, isMainFrame: boolean) => {
-        if (this.#hiddenWindow === hiddenWindow && isMainFrame) {
+      (_event, code, description, url, isMainFrame: boolean) => {
+        // ERR_ABORTED keeps the outgoing document in place.
+        if (this.#hiddenWindow === hiddenWindow && isMainFrame && code !== -3) {
+          const reloading = import.meta.env.DEV && this.#finishReload !== undefined;
           this.#consoleDocumentReplaced();
+          if (reloading) {
+            reportLoadFailure(hiddenWindow, url, description, this.#log, this.#operatingSystem);
+          }
         }
       },
     );
@@ -494,6 +541,7 @@ export class OpenWindows {
     // of those, only the end of loading: the outgoing document stays the console document.
     hiddenWindow.view.webContents.on("did-stop-loading", () => {
       if (this.#hiddenWindow === hiddenWindow && this.#isConsoleDocumentBeingReplaced) {
+        if (import.meta.env.DEV) this.#finishReload?.();
         this.#isConsoleDocumentBeingReplaced = false;
         this.#isConsoleDocumentListening ||= this.#wasReadDeferred;
         this.#wasReadDeferred = false;
@@ -509,6 +557,11 @@ export class OpenWindows {
 
   /** A new document committed in the console document's place, and has asked for nothing yet. */
   #consoleDocumentReplaced(): void {
+    if (import.meta.env.DEV) {
+      this.#finishReload?.();
+      this.#finishReload = undefined;
+    }
+    this.#closeWindowsOfReplacedDocument();
     this.#isConsoleDocumentBeingReplaced = false;
     this.#wasReadDeferred = false;
     this.#isConsoleDocumentListening = false;
@@ -610,6 +663,7 @@ export class OpenWindows {
   }
 
   #track(openWindow: OpenWindow): void {
+    if (import.meta.env.DEV) this.#pendingReload?.abort();
     this.#windows.unshift(openWindow);
     const { baseWindow } = openWindow.rendererWindow;
     if (this.#overlay !== undefined) {
@@ -647,6 +701,7 @@ export class OpenWindows {
     baseWindow.once("closed", () => {
       this.#windows.splice(this.#windows.indexOf(openWindow), 1);
       const isClosingWithTheirDocument = this.#closingWithTheirDocument.delete(openWindow);
+      if (import.meta.env.DEV && !isClosingWithTheirDocument) this.#pendingReload?.abort();
       if (this.#windows.length === 0 && !isClosingWithTheirDocument && !this.#isQuitting) {
         this.#closeLastWindow();
       }

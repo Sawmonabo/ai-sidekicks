@@ -507,10 +507,11 @@ function startApplication(): void {
       // A fixture launch uses the fixture bridge. A live launch connects to the service and
       // starts it when main manages its lifecycle. At quit, main waits for a bounded flush and
       // leaves the service, runs and shells running.
+      let quitPending: (() => boolean) | undefined;
       if (fixtureLaunch === undefined) {
         const stopRetention = followLogRetention(daemonLink, log);
         supervisor.start();
-        installQuitFlush(
+        quitPending = installQuitFlush(
           app,
           async () => {
             try {
@@ -538,7 +539,16 @@ function startApplication(): void {
       }
 
       // A held quit must leave the renderer alive until the flush answers.
-      openWindows.installLifecycle(app);
+      openWindows.installLifecycle(
+        app,
+        import.meta.env.DEV
+          ? () => {
+              if (quitPending?.()) return 0;
+              // Fixtures and offline starts have no client deadline. Bound their renderer wait too.
+              return helperProcess.flushWaitMs || 5_000;
+            }
+          : undefined,
+      );
       if (!isBannerOnly || fixtureLaunch !== undefined) openConsole();
 
       // The GC probe registers its own listener and defers itself, so nothing scheduled here

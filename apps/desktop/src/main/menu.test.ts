@@ -30,19 +30,19 @@ const CHECKOUT: InstallLocation = {
 
 /** Installs the menu on macOS with a callback that records the chosen window. */
 async function installDevToolsMenu() {
-  const toggleDeveloperTools = vi.fn();
+  const runDevelopmentAction = vi.fn().mockResolvedValue(undefined);
   const { installApplicationMenu } = await import("./menu.js");
   const { MAC_MAIN_OPERATING_SYSTEM } = await import("./operating-system/mac.js");
   installApplicationMenu(
     { scheme: "system", chooseScheme: () => Promise.resolve(), subscribe: () => () => {} },
     { write: () => {} },
-    { toggleDeveloperTools, requestWindowAction: vi.fn() },
+    { runDevelopmentAction, requestWindowAction: vi.fn() },
     CHECKOUT,
     MAC_MAIN_OPERATING_SYSTEM,
   );
   return {
     template: electronMock.installedMenuTemplates.at(-1) ?? [],
-    toggleDeveloperTools,
+    runDevelopmentAction,
   };
 }
 
@@ -83,7 +83,7 @@ describe("the View menu's color scheme", () => {
     installApplicationMenu(
       appearance,
       { write: (entry) => logged.push(entry) },
-      { toggleDeveloperTools: () => {}, requestWindowAction: vi.fn() },
+      { runDevelopmentAction: vi.fn(), requestWindowAction: vi.fn() },
       CHECKOUT,
       MAC_MAIN_OPERATING_SYSTEM,
     );
@@ -144,7 +144,10 @@ describe("the developer tools row", () => {
     const chosenWindow = { id: 7 };
     expect(row?.click).toBeTypeOf("function");
     row?.click?.(row, chosenWindow);
-    expect(development.toggleDeveloperTools).toHaveBeenCalledExactlyOnceWith(chosenWindow);
+    expect(development.runDevelopmentAction).toHaveBeenCalledExactlyOnceWith(
+      chosenWindow,
+      "toggleDeveloperTools",
+    );
 
     vi.stubEnv("DEV", false);
     const rows = flattenRows((await installDevToolsMenu()).template);

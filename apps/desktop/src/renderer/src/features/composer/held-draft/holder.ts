@@ -556,7 +556,11 @@ export class ComposerHeldDraft {
     }
     this.#mayRefill = false;
     if (this.#saving?.follow && !this.#stopFollowing) {
-      this.#withdrawSave ??= pendingSaves.register(() => this.#saveForClose());
+      this.#withdrawSave ??= pendingSaves.register(
+        () => this.#saveForClose(),
+        () =>
+          !this.#inFlight && !this.#awaitingRevision && sameDraft(this.#current(), this.#synced),
+      );
       this.#streamLost = false;
       this.#stopFollowing = this.#saving.follow(this.take);
     }
@@ -590,6 +594,7 @@ export class ComposerHeldDraft {
     this.#stopFollowing = undefined;
     if (sameDraft(this.#current(), this.#synced)) {
       this.#mayRefill = this.#synced.text.length > 0;
+      if (import.meta.env.DEV) this.#draftStore.markSaved(this.#draftKey);
       this.#release();
     }
   }

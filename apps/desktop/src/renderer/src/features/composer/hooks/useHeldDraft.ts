@@ -15,7 +15,7 @@ import { followSessionDraft } from "#renderer/services/daemon/session-draft.js";
 import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import type { DraftStore } from "#renderer/store/drafts.js";
+import { temporaryInput, type DraftStore } from "#renderer/store/drafts.js";
 import { composerDraftKey } from "../draft-line/draft-key.js";
 import { ComposerHeldDraft, type HeldDraftReading } from "../held-draft/holder.js";
 
@@ -61,6 +61,10 @@ export function sessionComposition(
         : new ComposerStaging(stagingCallsOver(bridge, sessionId), heldDraft, () =>
             crypto.randomUUID(),
           );
+    if (import.meta.env.DEV) {
+      temporaryInput(sessionStore.heldValues).hasChanges = () =>
+        sessionId === undefined ? hasDraft(heldDraft, staging) : hasPendingFiles(staging);
+    }
     sessionStore.composerRequests.holdDraft({
       restoreMessage: (handBack) => heldDraft.restoreMessage(handBack),
       hasAttachment: (id) => heldDraft.hasAttachment(id),
@@ -73,11 +77,7 @@ export function sessionComposition(
 
 /** Contents being copied still need protection from an automatic restore. */
 export function hasDraft(held: ComposerHeldDraft, staging: ComposerStaging | undefined): boolean {
-  return (
-    held.hasContent ||
-    (staging?.snapshot().pending.length ?? 0) > 0 ||
-    staging?.picking !== undefined
-  );
+  return held.hasContent || hasPendingFiles(staging);
 }
 
 /** Follow the open session's draft for the life of this composer. */
@@ -110,4 +110,8 @@ export function useHeldDraft(
   }, [bridge, sessionId, heldDraft, ownerWindow]);
   const reading = useSyncExternalStore(heldDraft.subscribe, heldDraft.snapshot);
   return { heldDraft, staging, reading };
+}
+
+function hasPendingFiles(staging: ComposerStaging | undefined): boolean {
+  return (staging?.snapshot().pending.length ?? 0) > 0 || staging?.picking !== undefined;
 }

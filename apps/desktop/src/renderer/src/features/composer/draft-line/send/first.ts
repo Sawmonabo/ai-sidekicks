@@ -1,6 +1,7 @@
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type { SessionStore } from "#renderer/store/session/store.js";
+import { temporaryInput } from "#renderer/store/drafts.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { normalizeWireRejection } from "#renderer/lib/wire/rejection.js";
@@ -12,7 +13,7 @@ import { SentMessages } from "#renderer/store/session/sent-messages.js";
 import { ComposerStaging } from "../../attachments/staging.js";
 import { firstLineCommand } from "../../command-list/console/executor.js";
 import { ComposerHeldDraft } from "../../held-draft/holder.js";
-import { sessionComposition } from "../../hooks/useHeldDraft.js";
+import { hasDraft, sessionComposition } from "../../hooks/useHeldDraft.js";
 import { composerDraftKey } from "../draft-key.js";
 import { returnWordsToDraft } from "../returned-words.js";
 import type { DraftLineCaret } from "./controller-contract.js";
@@ -33,13 +34,17 @@ const FIRST_COMPOSITION = new HeldValueKey<FirstComposition>();
 /** Read the picked view without creating a draft for an unknown address. */
 export function firstComposition(view: DraftView): FirstComposition | undefined {
   const { draftStore, draftId } = view;
-  return draftStore.peekNewSession(draftId)?.valueOf(FIRST_COMPOSITION, () => {
+  const values = draftStore.peekNewSession(draftId);
+  if (!values) return undefined;
+  return values.valueOf(FIRST_COMPOSITION, () => {
     const heldDraft = new ComposerHeldDraft({ draftStore, draftKey: draftId });
-    return {
-      heldDraft,
-      staging: new ComposerStaging(undefined, heldDraft, () => crypto.randomUUID()),
-      messages: new SentMessages(),
-    };
+    const staging = new ComposerStaging(undefined, heldDraft, () => crypto.randomUUID());
+    const messages = new SentMessages();
+    if (import.meta.env.DEV) {
+      temporaryInput(values).hasChanges = () =>
+        hasDraft(heldDraft, staging) || messages.snapshot().some((row) => row.kind === "sent");
+    }
+    return { heldDraft, staging, messages };
   });
 }
 

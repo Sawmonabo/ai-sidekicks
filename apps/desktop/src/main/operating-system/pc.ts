@@ -63,8 +63,14 @@ export function pcMainOperatingSystem(
           { role: "close", accelerator: PC_WINDOW_CLOSE_CHORD },
         ],
       },
-      // Chrome's console keys, as Ctrl+Shift+I is the inspector's while the terminal has focus.
-      developerToolsAccelerator: "Control+Shift+J",
+      // Leave Ctrl+R and function keys to the shell and Ctrl+Shift+I to the inspector.
+      developmentKeys: import.meta.env.DEV
+        ? {
+            reload: "Control+Shift+R",
+            forceReload: "Control+Shift+D",
+            toggleDeveloperTools: "Control+Shift+J",
+          }
+        : undefined,
       aboutPanelOptions: (_version, location) => ({
         iconPath: resolveResourceFile(APP_ICON_FILE, location),
       }),

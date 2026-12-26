@@ -49,11 +49,11 @@ export const FIXTURE_WINDOW_ID: string = consoleWindowId("fixture");
 /** Options for `createFixtureBridge`. */
 export interface FixtureBridgeOptions {
   readonly scenario: Scenario;
-  /** An Electron fixture with its own title bar still uses the installed menu and its actions. */
-  readonly applicationMenu?: Pick<
-    PlatformBridge["window"],
-    "showApplicationMenu" | "subscribeToWindowAction"
-  >;
+  /** Every Electron fixture receives native actions. Only a custom title bar opens the menu. */
+  readonly applicationMenu?: {
+    readonly subscribeToWindowAction: PlatformBridge["window"]["subscribeToWindowAction"];
+    readonly showApplicationMenu?: PlatformBridge["window"]["showApplicationMenu"];
+  };
 }
 
 /**
@@ -89,7 +89,7 @@ export function createFixtureBridge(options: FixtureBridgeOptions): FixtureBridg
   // The scenario keeps its own region and clock even when Electron hosts its windows.
   const app: PlatformBridge["app"] = {
     ...FIXTURE_APP_META,
-    ...(options.applicationMenu ? { drawsWindowTitle: true } : {}),
+    ...(options.applicationMenu?.showApplicationMenu ? { drawsWindowTitle: true } : {}),
     subscribeMachineClock: (): Unsubscribe => () => undefined,
     // A fixture run has no service log, so its windows' diagnostics end here.
     reportWindowDiagnostics: () => Promise.resolve(),

@@ -1,7 +1,14 @@
 // The console shares its editing buffers across windows. New picks and unanswered starts survive
 // an empty line and leave with the view's draft at promotion or eviction.
 
-import { HeldValues } from "./session/held-values.js";
+import { HeldValueKey, HeldValues } from "./session/held-values.js";
+
+/** Input beyond the line itself, such as files still being copied into a draft. */
+interface TemporaryInput {
+  hasChanges?: () => boolean;
+}
+
+const TEMPORARY_INPUT = new HeldValueKey<TemporaryInput>();
 
 /** One composer's unsent text, keyed by the view that owns the composer. */
 export interface DraftEntry {
@@ -38,6 +45,7 @@ export class DraftStore {
   >();
   readonly #subscribersByKey = new Map<string, Set<(draft: DraftEntry | undefined) => void>>();
   readonly #retained = new Map<string, () => void>();
+  readonly #savedLines = import.meta.env.DEV ? new WeakSet<DraftEntry>() : undefined;
   readonly #now: () => number;
   readonly #maximumDraftCount: number;
 
@@ -70,6 +78,22 @@ export class DraftStore {
 
   public read(draftKey: string): DraftEntry | undefined {
     return this.#draftsByKey.get(draftKey)?.entry;
+  }
+
+  /** Only the exact line released after a successful save can be refilled from the daemon. */
+  public markSaved(draftKey: string): void {
+    const entry = this.read(draftKey);
+    if (entry) this.#savedLines?.add(entry);
+  }
+
+  /** Session holders flush their retained lines. First messages and child steers live only here. */
+  public hasTemporaryInput(): boolean {
+    if (!import.meta.env.DEV) return false;
+    for (const [key, { entry, values }] of this.#draftsByKey) {
+      if (entry && !this.#retained.has(key) && !this.#savedLines?.has(entry)) return true;
+      if (values && temporaryInput(values).hasChanges?.()) return true;
+    }
+    return false;
   }
 
   /** Allocate the picked view's in-memory state, shared by its controls and its composer. */
@@ -184,4 +208,9 @@ export class DraftStore {
       listener(draft);
     }
   }
+}
+
+/** The composer and its session or new pick own the same pending input across views. */
+export function temporaryInput(values: HeldValues): TemporaryInput {
+  return values.valueOf(TEMPORARY_INPUT, () => ({}));
 }

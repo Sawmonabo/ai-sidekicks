@@ -28,6 +28,7 @@ import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import { MAXIMUM_LIVE_DRAFT_COUNT } from "#renderer/store/persistence/caps.js";
 import { DefinitionOrderContext, definitionOrder } from "#renderer/store/agents/definitions.js";
 import { DraftStore } from "#renderer/store/drafts.js";
+import { DEFAULT_ROUTE } from "#renderer/routing/routes.js";
 import { ProviderSectionsContext } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { useProviderSectionsState } from "#renderer/store/providers/hooks/useProviderSectionsState.js";
 import { type SessionBaseStateReader } from "#renderer/store/session/open/entry.js";
@@ -174,21 +175,36 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
     () =>
       bridge.window.subscribeToWindowAction(async (action) => {
         try {
-          if (action === "flush") await pendingSaves.flush();
-          else if (action === "new") windowStores.newWindow();
+          if (action === "new") windowStores.newWindow();
           else if (action === "close") windowStores.closeCurrent();
-          else {
+          else if (typeof action === "object") {
             const current = windowStores
               .list()
               .find(({ openWindow }) => openWindow.windowId === action.returnPane);
             if (current) windowStores.returnPane(current);
+          } else {
+            await pendingSaves.flush(action);
+            if (import.meta.env.DEV && action === "flushForReload") {
+              // A safe start skips the kept layout but still has the same editors and leave guards.
+              if (
+                windowStores.drag ||
+                windowStores
+                  .list()
+                  .some(({ store }) => !store.leaveGuard.canLeaveNow(DEFAULT_ROUTE)) ||
+                draftStore.hasTemporaryInput() ||
+                sessionStoreRegistry.openSessionIds.some((id) =>
+                  sessionStoreRegistry.peek(id)?.hasTemporaryInput(),
+                )
+              )
+                throw new Error("The desktop has unsaved input.");
+            }
           }
         } catch (failure) {
           recordRejectedRequest("app/AppWindows", "window-action-failed", failure);
           throw failure;
         }
       }),
-    [bridge, windowStores],
+    [bridge, windowStores, draftStore, sessionStoreRegistry],
   );
   useSafeStartToast(windowStores.toasts, layout);
   useSettingsFileToasts(windowStores.toasts, machineSettings, appearance);

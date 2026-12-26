@@ -37,8 +37,14 @@ export interface UnobtrusiveWindows {
 
 /** The parts of the application menu and the About panel that differ by system. */
 export interface ApplicationMenuParts {
-  /** The keys a development build's developer-tools row opens on, as Electron spells them. */
-  readonly developerToolsAccelerator: string;
+  /** Native View menu shortcuts available only during development. */
+  readonly developmentKeys:
+    | {
+        readonly reload: string;
+        readonly forceReload: string;
+        readonly toggleDeveloperTools: string;
+      }
+    | undefined;
   /** What the About panel shows beyond the app's name and version, which every system fills. */
   readonly aboutPanelOptions: (
     version: string,

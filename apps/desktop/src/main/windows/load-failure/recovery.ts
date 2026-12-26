@@ -1,7 +1,5 @@
-// What a window does when its document will not load: load, then the generated failure
-// document, then give up. The three rungs sit in one file, in order, because the property that
-// matters, that the recovery terminates, belongs to the ladder. Every rung is recorded in main's
-// diagnostic log.
+// Startup and development reloads share one terminal recovery path. A failure of
+// the generated document cannot start the same recovery again.
 
 import { app, type BaseWindow, type WebContents } from "electron";
 
@@ -10,7 +8,10 @@ import {
   type MainDiagnosticLog,
 } from "../../services/diagnostic-log.js";
 import { describeFailure } from "#shared/failure-message.js";
+import type { RendererWindow } from "../factory.js";
 import { buildLoadFailureUrl } from "./document.js";
+import { revealWindow } from "../reveal.js";
+import type { MainOperatingSystem } from "../../operating-system/contract.js";
 
 /**
  * Main's log, drained before an exit so the reason is on disk when the process ends, and read for
@@ -36,29 +37,22 @@ export function describeLoadFailure(error: unknown): string {
   return describeFailure(error).replace(/\s+/g, " ").trim();
 }
 
-/**
- * Starts the load, and gives a rejected load a visible outcome instead of an unseen failure. On
- * rejection the window loads the generated failure document (`./document.ts`),
- * which is servable because it is not read from the tree that just failed, and `revealFailure`
- * puts the window on screen once it has. If that load also rejects, the window is destroyed and
- * the process exits non-zero once the reason is in the log; the failure document's own catch does
- * not re-enter this path, so the recovery cannot loop.
- */
-export function loadDocument(
-  baseWindow: BaseWindow,
-  webContents: WebContents,
+/** Log a failed console load and show its reason in the otherwise hidden window. */
+export function reportLoadFailure(
+  { baseWindow, view }: RendererWindow,
   documentUrl: string,
+  error: unknown,
   log: LoadFailureLog,
-  revealFailure: () => void,
+  operatingSystem: Pick<MainOperatingSystem, "unobtrusiveWindows">,
 ): void {
-  webContents.loadURL(documentUrl).catch((error: unknown) => {
-    const reason = describeLoadFailure(error);
-    log.write({
-      level: "error",
-      source: LOG_SOURCE,
-      message: `failed to load ${documentUrl}: ${reason}`,
-    });
-    serveLoadFailureDocument(baseWindow, webContents, reason, log, revealFailure);
+  const reason = describeLoadFailure(error);
+  log.write({
+    level: "error",
+    source: LOG_SOURCE,
+    message: `failed to load ${documentUrl}: ${reason}`,
+  });
+  serveLoadFailureDocument(baseWindow, view.webContents, reason, log, () => {
+    revealWindow(baseWindow, { isMaximized: false, isFullScreen: false }, operatingSystem);
   });
 }
 

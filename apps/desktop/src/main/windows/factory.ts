@@ -33,7 +33,7 @@ import {
 } from "../services/resource-file.js";
 import { RENDERER_INDEX_URL } from "../services/renderer/scheme.js";
 import { devServerUrl, installNavigationPolicy, type ChildWindowOpener } from "./navigation.js";
-import { loadDocument } from "./load-failure/recovery.js";
+import { reportLoadFailure } from "./load-failure/recovery.js";
 import { applyRevealPreferences, revealWindow, type RevealState } from "./reveal.js";
 
 const PRELOAD_PATH = path.join(import.meta.dirname, "../preload/index.cjs");
@@ -81,9 +81,6 @@ interface LockedWindowOptions extends SharedWindowOptions {
  * viewport; every window a person sees has its own place.
  */
 const HIDDEN_WINDOW_BOUNDS: Rectangle = { x: 0, y: 0, width: 800, height: 600 };
-
-/** The state the hidden window is revealed into when it shows its load-failure document. */
-const FAILURE_REVEAL: RevealState = { isMaximized: false, isFullScreen: false };
 
 /** The `webContents` methods a JavaScript caller opens developer tools through. */
 const DEVELOPER_TOOLS_OPENERS = [
@@ -292,8 +289,9 @@ export function openHiddenWindow(options: HiddenWindowOptions): RendererWindow {
     throw error;
   }
 
-  loadDocument(baseWindow, view.webContents, resolveRendererDocumentUrl(), options.log, () => {
-    revealWindow(baseWindow, FAILURE_REVEAL, options.operatingSystem);
+  const url = resolveRendererDocumentUrl();
+  view.webContents.loadURL(url).catch((error: unknown) => {
+    reportLoadFailure(hiddenWindow, url, error, options.log, options.operatingSystem);
   });
   return hiddenWindow;
 }

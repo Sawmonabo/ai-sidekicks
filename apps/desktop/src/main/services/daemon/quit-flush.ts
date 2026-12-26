@@ -50,13 +50,13 @@ export async function flushService(helper: Pick<ClientHelperProcess, "call">): P
 /**
  * Hold every quit until `flush` settles or the flush bound passes and main's log has
  * drained, then quit. A flush that rejects is recorded and the quit still goes ahead, so a person
- * is never left in an app that will not close.
+ * is never left in an app that will not close. The returned reader includes the held quit.
  */
 export function installQuitFlush(
   app: Pick<App, "on" | "quit">,
   flush: () => Promise<void>,
   options: QuitFlushOptions,
-): void {
+): () => boolean {
   let isFlushed = false;
   let isFlushing = false;
 
@@ -108,4 +108,5 @@ export function installQuitFlush(
       }
     })();
   });
+  return () => isFlushing || isFlushed;
 }

@@ -1,12 +1,14 @@
-import type { Unsubscribe } from "#shared/preload-api.js";
+import type { Unsubscribe, WindowSaveAction } from "#shared/preload-api.js";
+
+type Save = (action: WindowSaveAction) => Promise<unknown> | void;
 
 /** A quit includes views still mounted and writes finishing after a view moved or closed. */
 class PendingSaves {
-  readonly #owners = new Set<() => Promise<unknown> | void>();
+  readonly #owners = new Map<Save, (() => boolean) | undefined>();
   readonly #writes = new Map<Promise<unknown>, string | undefined>();
 
-  public register(save: () => Promise<unknown> | void): Unsubscribe {
-    this.#owners.add(save);
+  public register(save: Save, isSaved?: () => boolean): Unsubscribe {
+    this.#owners.set(save, isSaved);
     return () => {
       this.#owners.delete(save);
     };
@@ -32,13 +34,19 @@ class PendingSaves {
     }
   }
 
-  public async flush(): Promise<void> {
-    const results = await Promise.allSettled([...this.#owners].map((save) => save()));
+  public async flush(action: WindowSaveAction): Promise<void> {
+    const results = await Promise.allSettled([...this.#owners.keys()].map((save) => save(action)));
     while (this.#writes.size > 0) {
       results.push(...(await Promise.allSettled(this.#writes.keys())));
     }
     const failure = results.find((result) => result.status === "rejected");
     if (failure) throw failure.reason;
+    // An earlier write can succeed while another owner is still saving newer edits.
+    if (import.meta.env.DEV && action === "flushForReload") {
+      for (const isSaved of this.#owners.values()) {
+        if (isSaved?.() === false) throw new Error("The desktop changed while saving.");
+      }
+    }
   }
 }
 

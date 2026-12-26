@@ -1,25 +1,15 @@
-// The per-session store and its single apply chokepoint, `applyBatch`: it validates, reconciles
-// the sequence, runs the projectors and commits one immutable transition. The zustand setter is
-// private, so the chokepoint is structural, and a re-entrant apply is queued and drained, never
-// lost.
+// Only applyBatch can commit stream events. It validates and reconciles the sequence, runs the
+// projectors and commits one immutable transition. Re-entrant calls queue until it finishes.
 //
-// The store holds a window of the session's log, not the log: a read places it, the reader's pages
-// grow it at either edge (`transcript-window.ts`), `releaseOutside` lets go of what lies far from
-// the reading position and of stretches inside it no one draws, `readReleasedStretch` takes one
-// such stretch back, and `releaseBeyondNewest` bounds a session no screen shows. The stream
-// keeps folding into the entities, the waiting-on-person register and the standing events whether
-// or not the window's tail follows it, so what is outstanding, and every fact a standing event
-// carries, outlives every row the window let go.
+// A read places a window on the log. Pages grow it at either edge, releaseOutside drops
+// distant and undrawn stretches, readReleasedStretch restores them and releaseBeyondNewest
+// bounds unseen sessions. Entities, outstanding requests and standing events keep following
+// the stream independently of the visible window.
 //
-// The degraded flag is sticky: a gap, a drop or a projection failure sets it, and only a completed
-// read clears it, since a later event proves nothing about the one that never arrived. A read that
-// places a window (the first, or the snapshot taken past a hole too wide to fill) replaces it
-// whole. A repair read keeps the window and takes the stream up again where the window can be
-// (`RepairResumePoint`): a whole window stands, and a broken one replays (`repair-replay.ts`)
-// from its last whole row, or from its head when nothing else will do. What the stream sends
-// again folds off screen while the window keeps its rows and its cause, and the replay is swapped
-// in once it passes the newest row the window was sent, so no state between the hole and the
-// repair reads as whole or as empty. A repair during a replay is taken up from the replay.
+// Only a completed read clears degradation after a gap, drop or projection failure.
+// A first read or a gap too large to repair replaces the window. A repair keeps whole
+// rows and replays from the last whole row or the head. The replay takes over only when
+// caught up. Further repairs resume from that replay.
 
 import { createStore } from "zustand/vanilla";
 import type { StoreApi } from "zustand/vanilla";
@@ -80,6 +70,7 @@ import { EntryCaret } from "./entry-caret.js";
 import { ComposerRequests } from "./composer-requests.js";
 import { SentMessages } from "./sent-messages.js";
 import { HeldValues } from "./held-values.js";
+import { temporaryInput } from "../drafts.js";
 import { toReadableStore, type ReadableStore } from "../readable-store.js";
 import { RepairReplay } from "./repair-replay.js";
 import {
@@ -119,15 +110,9 @@ const SITE = "store/session/store.ts";
  * those, only the page and release methods move the window's edges.
  */
 export class SessionStore {
-  /**
-   * The reads this session's screen depends on beside its own that failed. Outside the state,
-   * so `initialize` cannot clear a failure only that read's own success clears.
-   */
+  /** Only a successful dependent read clears its failure, even across initialization. */
   public readonly failedDependentReads: FailedDependentReads = new FailedDependentReads();
-  /**
-   * The transcript row heights this session measured. Held here rather than by the transcript,
-   * so a transcript mounted again lays its rows out at the heights they had.
-   */
+  /** Remounts reuse the heights measured by the previous transcript. */
   public readonly rememberedRowHeights: RememberedRowHeights = new RememberedRowHeights();
   /** Whether entering this session has put the caret in its message box yet. */
   public readonly entryCaret: EntryCaret = new EntryCaret();
@@ -184,6 +169,20 @@ export class SessionStore {
     if (this.#disposed) child.dispose();
     else this.#children.set(handle, child);
     return child;
+  }
+
+  /** A promoted or edited row belongs to this document until its own queue receipt arrives. */
+  public hasTemporaryInput(): boolean {
+    if (!import.meta.env.DEV) return false;
+    return (
+      this.sentMessages.hasUnanswered ||
+      this.sentMessages
+        .snapshot()
+        .some((row) => row.kind === "sent" && row.queueItemId === undefined) ||
+      this.composerRequests.editSnapshot()?.hasChanges() ||
+      (temporaryInput(this.heldValues).hasChanges?.() ?? this.composerRequests.hasDraft()) ||
+      [...this.#children.values()].some((child) => child.hasTemporaryInput())
+    );
   }
 
   /** Retire outstanding draft hand-backs only when the owning session itself is gone. */

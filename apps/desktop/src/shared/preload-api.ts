@@ -80,8 +80,11 @@ export type NavigationRequest = AppLinkTarget;
 /** A web link or a hosted sign-in whose address main reads from the service. */
 export type ExternalTarget = string | { readonly accountSignInAttemptId: AccountSignInAttemptId };
 
+/** These actions require a reply before main can release the renderer. */
+export type WindowSaveAction = "flush" | "flushForReload";
+
 /** Acts directed to the shared console by a menu, a pane close or an app quit. */
-export type WindowAction = "new" | "close" | "flush" | { readonly returnPane: string };
+export type WindowAction = "new" | "close" | WindowSaveAction | { readonly returnPane: string };
 
 /** Opaque reference to a file path; the renderer never sees the raw path, main dereferences it. */
 export type FilePathRef = string & { readonly __brand: "FilePathRef" };
@@ -760,7 +763,7 @@ export interface PreloadApi {
      * or a second launch.
      */
     subscribeToReopenRequest(handler: (windowId: string) => void): Unsubscribe;
-    /** A quit waits on the handler's promise before releasing the renderer. */
+    /** A quit or a development reload waits on the handler's promise. */
     subscribeToWindowAction(handler: (action: WindowAction) => Promise<void>): Unsubscribe;
     /**
      * Main's ask to bring a session or a workflow run forward. A request that came before the

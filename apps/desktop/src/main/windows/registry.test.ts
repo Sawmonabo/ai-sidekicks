@@ -380,6 +380,7 @@ describe("the renderer's process going away", () => {
 
     // A reload: a new console document, which opens its windows again.
     consoleDocument?.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false });
+    consoleDocument?.emit("did-navigate", {}, INDEX_URL, -1, "");
 
     expect([first, pane].every((drawn) => drawn.isDestroyed())).toBe(true);
     expect(latestHiddenWindow().isDestroyed()).toBe(false);
@@ -435,6 +436,13 @@ describe("the renderer's process going away", () => {
       isMainFrame: true,
       isSameDocument: false,
     });
+    latestHiddenWindow().contentView.children[0]?.webContents.emit(
+      "did-navigate",
+      {},
+      INDEX_URL,
+      -1,
+      "",
+    );
     expect(safeStartWindow.isDestroyed()).toBe(true);
     openChildWindow("window/w-2").setBounds({ x: 320, y: 245, width: 800, height: 500 });
     electronMock.emitAppEvent("before-quit");

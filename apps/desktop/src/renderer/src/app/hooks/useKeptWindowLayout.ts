@@ -21,6 +21,7 @@ import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useWindowRestore } from "#renderer/services/window/hooks/useWindowRestore.js";
 import type { OpenWindows } from "#renderer/services/window/open-windows.js";
 import type { UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
+import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import type { WindowOpeningCause } from "#renderer/store/window/store.js";
 import {
   keepWindows,
@@ -162,10 +163,19 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
   // while another stays open, so the last window closed comes back on the next start.
   useEffect(() => {
     if (!isLayoutKept) {
+      if (import.meta.env.DEV && !isSafeStart) {
+        return pendingSaves.register((action) =>
+          action === "flushForReload"
+            ? Promise.reject(new Error("The layout has not loaded."))
+            : undefined,
+        );
+      }
       return undefined;
     }
     let queued = false;
     let stopped = false;
+    let latest: ReturnType<typeof keepWindows> | undefined;
+    let saved: typeof latest;
     const write = (): void => {
       queued = false;
       if (stopped) return;
@@ -173,7 +183,7 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
         .list()
         .filter(({ openWindow }) => openWindow.windowId !== windowStores.drag?.floating);
       if (open.length > 0) {
-        void keepWindows(
+        latest = keepWindows(
           uiStateStore,
           open.map(({ openWindow, store }) => {
             const { route, layout, detachedPane } = store.getState();
@@ -194,11 +204,29 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
     };
     keep();
     const unsubscribe = windowStores.subscribe(keep);
+    // A refused write resolves normally. Reopening must use the layout still on screen.
+    const release = import.meta.env.DEV
+      ? pendingSaves.register(
+          async (action) => {
+            if (action !== "flushForReload") return;
+            const pending = latest;
+            if (
+              !pending ||
+              (await pending).outcome !== "written" ||
+              !(await uiStateStore.health()).durable
+            )
+              throw new Error("The window layout was not saved.");
+            saved = pending;
+          },
+          () => !stopped && !queued && latest === saved && saved !== undefined,
+        )
+      : undefined;
     return () => {
       stopped = true;
+      release?.();
       unsubscribe();
     };
-  }, [isLayoutKept, uiStateStore, windowStores]);
+  }, [isLayoutKept, isSafeStart, uiStateStore, windowStores]);
 
   const reopenWindow = useCallback(
     (windowId: string) => {
