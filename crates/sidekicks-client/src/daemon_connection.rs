@@ -12,6 +12,7 @@
 //! its database file refuses the handshake as `daemon.repairing`; the repairing form of the connect
 //! keeps that link, which serves the lifecycle verbs, so the repair can be stopped or restarted.
 
+use std::fs;
 use std::future::Future;
 use std::io;
 use std::path::Path;
@@ -34,6 +35,7 @@ use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_platforms::{
     DaemonInstance, DaemonRunFolder, RunFolderRefused, check_private_run_folder, daemon_run_folder,
 };
+use sidekicks_std::scheduler::budget::run_blocking;
 use subtle::ConstantTimeEq as _;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, watch};
@@ -192,22 +194,37 @@ impl DaemonEndpoint {
         daemon_run_folder().map(Self::new)
     }
 
+    /// The status file in the endpoint's current run folder.
+    pub(crate) fn status_path(&self) -> io::Result<&Path> {
+        Ok(&self.checked_folder().map_err(io::Error::other)?.status_path)
+    }
+
     /// Recheck the private home after a wait before using an address or file in it.
     fn checked_folder(&self) -> Result<&DaemonRunFolder, RunFolderRefused> {
         if let Some(instance) = &self.isolated {
             instance
                 .run_folder()
-                .map_err(|source| RunFolderRefused::Read {
-                    folder: self.run_folder.folder_path.clone(),
-                    source,
-                })?;
+                .map_err(|source| self.folder_read_error(source))?;
         }
         Ok(&self.run_folder)
     }
 
-    /// The status file in the endpoint's current run folder.
-    pub(crate) fn status_path(&self) -> io::Result<&Path> {
-        Ok(&self.checked_folder().map_err(io::Error::other)?.status_path)
+    fn folder_read_error(&self, source: io::Error) -> RunFolderRefused {
+        RunFolderRefused::Read {
+            folder: self.run_folder.folder_path.clone(),
+            source,
+        }
+    }
+
+    /// Run filesystem checks and their dependent reads off the connection's async worker.
+    async fn read_run_folder<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Self) -> Result<T, ClientError> + Send + 'static,
+    ) -> Result<T, ClientError> {
+        let endpoint = self.clone();
+        run_blocking(move || read(&endpoint))
+            .await
+            .map_err(|error| self.folder_read_error(io::Error::other(error)))?
     }
 }
 
@@ -382,10 +399,21 @@ impl DaemonConnector for DaemonEndpoint {
     type Stream = LocalSocketStream;
 
     async fn open_stream(&self) -> Result<LocalSocketStream, ClientError> {
-        let stream = connect_local_socket(&self.checked_folder()?.socket_path).await?;
+        if self.isolated.is_some() {
+            self.read_run_folder(|endpoint| {
+                endpoint.checked_folder()?;
+                Ok(())
+            })
+            .await?;
+        }
+        let stream = connect_local_socket(&self.run_folder.socket_path).await?;
         // A folder another account made or can write could hold a token of its own, and on macOS
         // and Linux a socket of its own, which would then prove nothing.
-        check_private_run_folder(&self.run_folder.folder_path)?;
+        self.read_run_folder(|endpoint| {
+            check_private_run_folder(&endpoint.run_folder.folder_path)?;
+            Ok(())
+        })
+        .await?;
         Ok(stream)
     }
 
@@ -395,18 +423,21 @@ impl DaemonConnector for DaemonEndpoint {
         if !self.presents_token {
             return Ok(None);
         }
-        let path = &self.checked_folder()?.token_path;
-        let token_error = |source: io::Error| ClientError::Token {
-            path: path.clone(),
-            source,
-        };
-        let text = tokio::fs::read_to_string(path).await.map_err(token_error)?;
-        NegotiationText::new(text).map(Some).ok_or_else(|| {
-            token_error(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "the token file holds no session token",
-            ))
+        self.read_run_folder(|endpoint| {
+            let path = &endpoint.checked_folder()?.token_path;
+            let token_error = |source: io::Error| ClientError::Token {
+                path: path.clone(),
+                source,
+            };
+            let text = fs::read_to_string(path).map_err(token_error)?;
+            NegotiationText::new(text).map(Some).ok_or_else(|| {
+                token_error(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the token file holds no session token",
+                ))
+            })
         })
+        .await
     }
 }
 

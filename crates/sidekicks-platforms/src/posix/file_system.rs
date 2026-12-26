@@ -87,6 +87,14 @@ pub fn is_folder_beneath(root: &Path, relative: &Path) -> io::Result<bool> {
     }
 }
 
+/// Open a directory for reading. Refuse a final link, a file or an unreadable entry.
+pub(crate) fn open_directory(path: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+}
+
 // Open each component relative to the last descriptor, creating missing parents on a write.
 // The final rename or removal uses this same descriptor even if a directory is exchanged.
 fn open_parent<'path>(
@@ -96,10 +104,7 @@ fn open_parent<'path>(
 ) -> io::Result<(File, &'path Path)> {
     check_stays_beneath(relative)?;
     let name = relative.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-    let mut folder = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(root)?;
+    let mut folder = open_directory(root)?;
     let flags = OFlag::O_DIRECTORY | OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
     for part in relative.parent().expect("a file has a parent").iter() {
         let descriptor = match openat(&folder, part, flags, Mode::empty()) {

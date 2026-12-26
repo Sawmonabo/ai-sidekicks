@@ -7,16 +7,21 @@ use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use nix::unistd::getuid;
 use sidekicks_contracts::daemon::data::DAEMON_DATA_FOLDER_NAME;
 
-use crate::entry_identity::EntryIdentity;
+use crate::entry_identity::{EntryIdentity, require_named_entry};
 use crate::posix::current_user::read_current_user_home;
 use crate::posix::entry_identity::entry_identity;
-use crate::posix::private_folder::create_private_folder;
+use crate::posix::error_codes::is_link_loop;
+use crate::posix::file_system::open_directory;
+use crate::posix::private_folder::{
+    FolderAccess, create_missing_private_folders, create_private_folder, make_owned_folder_private,
+    read_folder_access,
+};
 use crate::posix::socket::path::check_socket_path;
 use crate::run_folder::{DaemonRunFolder, RUN_FOLDER_NAME, RunFolderRefused, askpass_socket_path};
 
@@ -28,9 +33,6 @@ const RUN_SUBFOLDER_NAME: &str = "run";
 
 // On Linux the session's runtime folder, whose account-daemon path starts beneath it.
 const RUNTIME_FOLDER_VARIABLE: &str = "XDG_RUNTIME_DIR";
-
-// The permission bits of the folder's group and other accounts.
-const OTHERS_PERMISSION_BITS: u32 = 0o077;
 
 /// The mode a file in the run folder is made with, less the umask: the person's alone, and on
 /// Linux also sticky, which tells a session manager that cleans the runtime folder to keep it.
@@ -128,47 +130,64 @@ pub(crate) fn isolated_run_folder(
     Ok(resolved)
 }
 
-/// Makes the run folder at `folder`, and every missing folder above it, readable by its owner
-/// alone. Fails with `InvalidInput` when `folder` is a link, before anything is made or changed, so
-/// no mode lands on the link's target, and with the system's error from the make or the mode
-/// change.
+/// Make missing folders private and restore owner-only permissions on the run folder.
+/// Refuse a final link with `InvalidInput`, a foreign owner with `PermissionDenied`,
+/// or a directory that cannot be opened and kept under its name during the change.
 pub fn create_private_run_folder(folder: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(folder) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
+    // A trailing separator would make the last name an intermediate component.
+    let folder = folder.components().as_path();
+    let opened = match open_directory(folder) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            create_missing_private_folders(folder)?;
+            open_directory(folder)?
+        }
+        Err(error)
+            if (error.kind() == io::ErrorKind::NotADirectory || is_link_loop(&error))
+                && fs::symlink_metadata(folder)?.is_symlink() =>
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("{} is a link, so it is not made private", folder.display()),
             ));
         }
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
-    }
-    create_private_folder(folder)
+        result => result?,
+    };
+    make_owned_folder_private(folder, &opened)
 }
 
-/// Checks that the run folder at `folder` is private: read without following a link, it is a
-/// folder, owned by this process's user, with no group or other permission bit. Fails with
-/// [`RunFolderRefused::Read`] when it cannot be read, [`RunFolderRefused::NotOwnFolder`] for a
-/// link, a file or another account's folder, and [`RunFolderRefused::OpenToOthers`] for an open
-/// one.
+/// Require the user's own private directory without following a final link. Report
+/// read failures separately from a wrong owner or access granted by mode or access list.
 pub fn check_private_run_folder(folder: &Path) -> Result<(), RunFolderRefused> {
-    let metadata = fs::symlink_metadata(folder).map_err(|source| RunFolderRefused::Read {
+    let folder = folder.components().as_path();
+    let read_error = |source| RunFolderRefused::Read {
         folder: folder.to_path_buf(),
         source,
-    })?;
-    if !metadata.is_dir() || metadata.uid() != getuid().as_raw() {
-        return Err(RunFolderRefused::NotOwnFolder {
+    };
+    let not_owned = || RunFolderRefused::NotOwnFolder {
+        folder: folder.to_path_buf(),
+    };
+    let opened = match open_directory(folder) {
+        Ok(opened) => opened,
+        Err(error) if error.kind() == io::ErrorKind::NotADirectory || is_link_loop(&error) => {
+            return Err(not_owned());
+        }
+        Err(error) => return Err(read_error(error)),
+    };
+    let access = read_folder_access(&opened).map_err(read_error)?;
+    require_named_entry(folder, &opened).map_err(read_error)?;
+    match access {
+        FolderAccess::OwnerOnly => Ok(()),
+        FolderAccess::OtherOwner => Err(not_owned()),
+        FolderAccess::SharedMode(mode) => Err(RunFolderRefused::OpenToOthers {
             folder: folder.to_path_buf(),
-        });
-    }
-    let mode = metadata.permissions().mode();
-    if mode & OTHERS_PERMISSION_BITS != 0 {
-        return Err(RunFolderRefused::OpenToOthers {
+            mode,
+        }),
+        #[cfg(target_os = "macos")]
+        FolderAccess::SharedAccessList => Err(RunFolderRefused::OpenToAccount {
             folder: folder.to_path_buf(),
-            mode: mode & 0o777,
-        });
+            account: "another account through its access list".to_owned(),
+        }),
     }
-    Ok(())
 }
 
 /// The run folder under the home folder `home`, with the environment read through

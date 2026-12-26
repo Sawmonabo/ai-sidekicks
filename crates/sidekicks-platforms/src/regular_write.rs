@@ -124,13 +124,8 @@ impl HeldFolder {
     pub fn flush(&self, path: &Path) -> io::Result<()> {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-
             // A watch handle on macOS cannot be used for the flush.
-            let folder = File::options()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(path)?;
+            let folder = crate::posix::file_system::open_directory(path)?;
             verify_parent(Some(self), path, &folder)?;
             crate::flush_open_file(&folder)?;
         }

@@ -98,13 +98,12 @@ pub enum RunFolderRefused {
         /// Its permission bits.
         mode: u32,
     },
-    /// The folder's access list lets in an account other than this one, SYSTEM and the
-    /// Administrators: Windows.
+    /// The folder's access list grants access to an account outside the trusted owners.
     #[error("the run folder {} lets {account} in", folder.display())]
     OpenToAccount {
         /// The folder checked.
         folder: PathBuf,
-        /// The account let in, as SDDL text, or the kind of entry that names none.
+        /// The account's SDDL identifier when available, or a description of the grant.
         account: String,
     },
 }

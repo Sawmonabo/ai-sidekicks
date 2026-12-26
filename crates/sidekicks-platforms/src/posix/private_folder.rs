@@ -4,18 +4,29 @@
 
 use std::fs::{self, DirBuilder, File, Permissions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt as _, OpenOptionsExt as _, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt as _, PermissionsExt};
 use std::path::Path;
 
 use nix::fcntl::{OFlag, openat};
 use nix::sys::stat::Mode;
 use nix::unistd::getuid;
 
+use crate::entry_identity::require_named_entry;
 #[cfg(target_os = "macos")]
 use crate::macos::access_control_list::{FolderRights, grants_others};
+use crate::posix::file_system::open_directory;
 
 /// Read, write and enter for the owner alone.
 pub(crate) const PRIVATE_FOLDER_MODE: u32 = 0o700;
+
+/// How the open directory grants access to this account and others.
+pub(super) enum FolderAccess {
+    OwnerOnly,
+    OtherOwner,
+    SharedMode(u32),
+    #[cfg(target_os = "macos")]
+    SharedAccessList,
+}
 
 /// Makes `folder` and every missing folder above it readable by its owner alone, and sets that mode
 /// on `folder` again, since a folder that already existed keeps its own. Fails with the system's
@@ -23,6 +34,20 @@ pub(crate) const PRIVATE_FOLDER_MODE: u32 = 0o700;
 pub fn create_private_folder(folder: &Path) -> io::Result<()> {
     create_missing_private_folders(folder)?;
     fs::set_permissions(folder, Permissions::from_mode(PRIVATE_FOLDER_MODE))
+}
+
+/// Set owner-only permissions on the open directory. Refuse another account's folder
+/// and report a change of name before or during the mode change.
+pub(super) fn make_owned_folder_private(folder: &Path, opened: &File) -> io::Result<()> {
+    if opened.metadata()?.uid() != getuid().as_raw() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} belongs to another account", folder.display()),
+        ));
+    }
+    require_named_entry(folder, opened)?;
+    opened.set_permissions(Permissions::from_mode(PRIVATE_FOLDER_MODE))?;
+    require_named_entry(folder, opened)
 }
 
 /// Makes `folder` and every missing folder above it readable by its owner alone, leaving the mode
@@ -47,10 +72,7 @@ pub(crate) fn open_private_lock_file(path: &Path) -> io::Result<(File, File)> {
     let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     create_missing_private_folders(folder)?;
-    let parent = File::options()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(folder)?;
+    let parent = open_directory(folder)?;
     verify_private_parent(&parent)?;
     let file = File::from(openat(
         &parent,
@@ -68,16 +90,27 @@ pub(crate) fn verify_private_lock_file(file: &File, parent: &File) -> io::Result
     verify_lock_file(file)
 }
 
-/// Check the open directory's owner, access mode and any grants to other users.
-pub(super) fn verify_private_parent(parent: &File) -> io::Result<()> {
+/// Check owner, mode and grants on the same directory handle. Fail on a metadata or ACL error.
+pub(super) fn read_folder_access(parent: &File) -> io::Result<FolderAccess> {
     const OTHER_ACCESS: u32 = 0o077;
     let user = getuid().as_raw();
     let directory = parent.metadata()?;
-    if directory.uid() != user || directory.mode() & OTHER_ACCESS != 0 {
-        return Err(io::ErrorKind::PermissionDenied.into());
+    if directory.uid() != user {
+        return Ok(FolderAccess::OtherOwner);
+    }
+    if directory.mode() & OTHER_ACCESS != 0 {
+        return Ok(FolderAccess::SharedMode(directory.mode() & 0o777));
     }
     #[cfg(target_os = "macos")]
     if grants_others(parent, user, FolderRights::Any)? {
+        return Ok(FolderAccess::SharedAccessList);
+    }
+    Ok(FolderAccess::OwnerOnly)
+}
+
+/// Refuse a parent owned by another account, open to others or unreadable.
+pub(super) fn verify_private_parent(parent: &File) -> io::Result<()> {
+    if !matches!(read_folder_access(parent)?, FolderAccess::OwnerOnly) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(())
