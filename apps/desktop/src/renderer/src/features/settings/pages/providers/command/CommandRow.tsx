@@ -97,6 +97,7 @@ export function CommandRow({
   const error = failure?.refusal ?? install.refusal ?? update.refusal;
   const unavailable = installation?.state === "noBuildForSystem";
   const installed = installation?.state === "installed";
+  const canUpdate = installed && installation.canUpdate && !isStopped;
   const version = installed ? commandVersion(installation) : undefined;
   // An update can lose the command. A later install can also supersede an old failure.
   const lastUpdate = update.frame;
@@ -179,7 +180,7 @@ export function CommandRow({
     >
       Install
     </button>
-  ) : installed ? (
+  ) : installed && (canUpdate || isUpdating) ? (
     <button
       type="button"
       className="meridian-settings-page__action meridian-action-button"
@@ -195,9 +196,19 @@ export function CommandRow({
   const updateSucceeded = updateResult?.state === "updated" || updateResult?.state === "current";
   const outcome =
     settled && !installed && install.frame?.state === "failed" ? (
-      <InstallationOutcome name={name} result={install.frame} isReplay={install.isReplay} />
+      <InstallationOutcome
+        name={name}
+        result={install.frame}
+        isReplay={install.isReplay}
+        showCommand={!isStopped}
+      />
     ) : updateResult ? (
-      <InstallationOutcome name={name} result={updateResult} isReplay={update.isReplay} />
+      <InstallationOutcome
+        name={name}
+        result={updateResult}
+        isReplay={update.isReplay}
+        showCommand={canUpdate}
+      />
     ) : null;
   return (
     <div className="meridian-provider-command__place">

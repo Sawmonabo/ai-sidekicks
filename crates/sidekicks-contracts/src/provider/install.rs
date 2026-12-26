@@ -115,8 +115,14 @@ pub enum ProviderInstallUpdateProgress {
         version: Option<ProviderVersion>,
         /// The update's last lines, credentials removed.
         reason: FreeFormText<PROVIDER_INSTALL_FAILURE_REASON_MAX_LEN>,
-        /// The update command, for the person to run.
-        command: FreeFormText<PROVIDER_INSTALL_COMMAND_MAX_LEN>,
+        /// A manual command when the verified update route can be safely repeated.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "FreeFormText<PROVIDER_INSTALL_COMMAND_MAX_LEN>")]
+        command: Option<FreeFormText<PROVIDER_INSTALL_COMMAND_MAX_LEN>>,
     },
     /// The install sits where only an administrator can write, so the person runs the command.
     NeedsAdministrator {

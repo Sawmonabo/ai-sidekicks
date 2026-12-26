@@ -125,8 +125,25 @@ impl CommandScope {
         find_executables(command, environment, Path::new(""), &self.skipped)
     }
 
-    // Both paths of a link must lie outside excluded mounts.
-    fn target(&self, path: &Path) -> io::Result<Option<PathBuf>> {
+    /// Recheck the current guest mounts on the worker that is about to launch.
+    pub(crate) fn at_launch(spawner: &Spawner) -> io::Result<Self> {
+        if let Ok(runtime) = sidekicks_platforms::wsl::guest_folders(spawner) {
+            runtime.verify()?;
+            Self::guest()
+        } else {
+            Ok(Self::default())
+        }
+    }
+
+    fn guest() -> io::Result<Self> {
+        Ok(Self {
+            skipped: windows_drive_mounts()?.into(),
+            guest: true,
+        })
+    }
+
+    /// Both paths of a link must lie outside excluded mounts.
+    pub(crate) fn target(&self, path: &Path) -> io::Result<Option<PathBuf>> {
         let excluded = |path: &Path| self.skipped.iter().any(|root| path.starts_with(root));
         if excluded(path) {
             return Ok(None);
@@ -153,10 +170,7 @@ impl CommandScope {
     /// Verifies the resolved program against the distribution's current mounts and
     /// returns its identity for a second check immediately before spawn.
     pub(crate) fn guest_launch_file(program: &Path) -> io::Result<FileFacts> {
-        let scope = Self {
-            skipped: windows_drive_mounts()?.into(),
-            guest: true,
-        };
+        let scope = Self::guest()?;
         if !program.is_absolute()
             || scope
                 .executable(program)?
@@ -191,7 +205,8 @@ impl CommandScope {
             variables
         };
         let runtime = prepare(&environments.runtime);
-        let Some(program) = VersionProgram::select(self, candidate, &build, runtime, native)?
+        let Some(program) =
+            VersionProgram::select(self, candidate, &build, runtime, folder, native)?
         else {
             return Ok(None);
         };
@@ -199,7 +214,14 @@ impl CommandScope {
         // A native service owns its launcher's final resolution at startup. A guest
         // must return the executable in its own path spelling before crossing to the host.
         let start = if self.guest {
-            program.launch(self, &mut environment, native)?
+            let mut start = program.launch(self, &mut environment, native)?;
+            // Ordinary guest sessions take a single command path. A script
+            // uses its shebang there, while checks and updates pin Node directly.
+            if start.leading_arguments.first() == Some(&build) {
+                start.program = build.clone();
+                start.leading_arguments.clear();
+            }
+            start
         } else {
             program.launcher.clone()
         };

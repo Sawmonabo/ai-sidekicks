@@ -3,6 +3,7 @@
 
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::install::{
@@ -11,11 +12,13 @@ use sidekicks_contracts::provider::install::{
 use sidekicks_contracts::provider::settings::ProviderVersion;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::redaction::scrub_credentials;
-use sidekicks_platforms::PathRules;
+use sidekicks_platforms::{PathRules, wsl};
 use sidekicks_provider::driver::install_table::{ProviderCommandLookup, ProviderUpdateCommand};
-use sidekicks_provider::installation::{CommandTarget, InstallOutcome, is_newer, run_installer};
-use sidekicks_provider::spawn_environment::remove_environment_names;
-use sidekicks_provider::wsl::GuestInstall;
+use sidekicks_provider::installation::{
+    CommandTarget, InstallOutcome, UpdateGuard, UpdateLaunch, UpdateReading, command_override,
+    is_newer, run_installer,
+};
+use sidekicks_provider::wsl::{CommandCheck, GuestInstall};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::output_tail::NO_OUTPUT;
 use tokio_util::sync::CancellationToken;
@@ -37,12 +40,46 @@ pub(super) enum UpdateRequest {
     },
 }
 
+/// Attempt the same release once per selected installation and channel.
+#[derive(PartialEq, Eq)]
+pub(super) struct Attempt {
+    command: CommandTarget,
+    source: String,
+    version: ProviderVersion,
+}
+
+impl Attempt {
+    pub(super) fn new(current: &Installed, version: &ProviderVersion) -> Self {
+        Self {
+            command: current.build.target.clone(),
+            source: current.marker_source.clone(),
+            version: version.clone(),
+        }
+    }
+}
+
+/// Bind the result to the last verified command. Only a stopped guest can
+/// keep an unconfirmed outcome without a fresh observation.
+pub(super) struct UpdateTarget {
+    /// Original target before dispatch and the rechecked target when settling.
+    pub(super) command: Option<CommandTarget>,
+    /// The original policy authorizing any copyable advice.
+    pub(super) advice: Option<UpdateReading>,
+    /// The last observed version and channel if a guest stops during settlement.
+    pub(super) offline: Option<(Option<ProviderVersion>, String)>,
+}
+
 impl UpdateRequest {
     /// The command selected when the person pressed Update or the scheduler read the release.
-    pub(super) fn target(&self) -> Option<CommandTarget> {
-        match self {
+    pub(super) fn target(&self) -> UpdateTarget {
+        let command = match self {
             Self::Manual { target, .. } => target.clone(),
             Self::Automatic { current, .. } => Some(current.build.target.clone()),
+        };
+        UpdateTarget {
+            command,
+            advice: None,
+            offline: None,
         }
     }
 }
@@ -98,7 +135,8 @@ impl Installations {
         &self,
         key: &Key,
         command: &Command,
-        automatic: bool,
+        guard: Option<UpdateGuard>,
+        permit: impl FnOnce() -> bool + Send + 'static,
         stop: &CancellationToken,
     ) -> io::Result<InstallOutcome> {
         if let Some(Place::Wsl(place)) = &key.1 {
@@ -107,11 +145,12 @@ impl Installations {
                 place,
                 GuestInstall {
                     provider: key.0.clone(),
+                    update: guard.map(Box::new),
                     program: command.program.clone(),
                     arguments: command.arguments.clone(),
                     environment: command.variables.clone(),
                 },
-                automatic,
+                permit,
                 stop,
             )
             .await;
@@ -120,16 +159,21 @@ impl Installations {
             .providers
             .descriptor(&key.0)
             .map_err(io::Error::other)?;
-        let mut environment = self.environment(descriptor).await?;
-        for (name, value) in &command.variables {
-            remove_environment_names(&mut environment, &[name], PathRules::NATIVE);
-            environment.push((name.clone(), value.clone()));
-        }
+        let environment = self.environment(descriptor).await?;
         run_installer(
             &self.spawner,
             &command.program,
             &command.arguments,
             &environment,
+            &command.variables,
+            guard.map(|guard| UpdateLaunch {
+                descriptor,
+                home: &self.home,
+                data: &self.data,
+                guard,
+                grant: None,
+                permit: Box::new(permit),
+            }),
             stop,
         )
         .await
@@ -149,7 +193,7 @@ impl Installations {
             reason: text(reason),
             command: text(&command.shown),
         };
-        match self.run(key, &command, false, stop).await {
+        match self.run(key, &command, None, || true, stop).await {
             Err(error) => return failed(&error.to_string()),
             Ok(outcome) if !outcome.success => return failed(&outcome.tail),
             Ok(_) => {}
@@ -180,56 +224,108 @@ impl Installations {
         key: &Key,
         lookup: &ProviderCommandLookup,
         request: UpdateRequest,
-        expected: &mut Option<CommandTarget>,
+        expected: &mut UpdateTarget,
     ) -> Update {
         let provider = key.0.clone();
-        let fail =
-            |version: Option<ProviderVersion>, reason: &str, command: &str| Update::NotUpdated {
+        let fail = |version: Option<ProviderVersion>, reason: &str, command: Option<&str>| {
+            Update::NotUpdated {
                 provider: provider.clone(),
                 version,
                 is_unconfirmed: None,
-                command: text(command),
+                command: command.map(text),
                 reason: text(reason),
-            };
+            }
+        };
         let automatic = matches!(request, UpdateRequest::Automatic { .. });
-        let (current, mut latest) = match request {
-            UpdateRequest::Automatic { current, latest } => (*current, Some(latest)),
-            UpdateRequest::Manual {
-                version: original, ..
-            } => match self.check(key, false).await {
-                Ok(Some(build)) => {
-                    if expected
-                        .as_ref()
-                        .is_some_and(|target| *target != build.build.target)
-                    {
-                        return Update::Cleared { provider };
-                    }
-                    *expected = Some(build.build.target.clone());
-                    (build, None)
+        let login = self.environment.subscribe();
+        let settings = match self.settings.watch().await {
+            Ok(settings) => settings,
+            Err(error) => return fail(None, &error.to_string(), None),
+        };
+        let selected = command_override(
+            &settings.borrow().provider_command_paths,
+            &provider,
+            key.1.as_ref(),
+        )
+        .cloned();
+        let check = if automatic {
+            CommandCheck::RunningServer
+        } else {
+            CommandCheck::RunningDistribution
+        };
+        let disconnected =
+            || matches!(&key.1, Some(Place::Wsl(place)) if !wsl::is_live(&self.spawner, place));
+        let current = match self.check_if_running(key, check).await {
+            Ok(Some(now))
+                if expected
+                    .command
+                    .as_ref()
+                    .is_none_or(|target| *target == now.build.target) =>
+            {
+                now
+            }
+            Ok(Some(_)) => return Update::Cleared { provider },
+            Ok(None) if disconnected() => {
+                return Update::Cleared { provider };
+            }
+            failed => {
+                expected.command = None;
+                let version = match request {
+                    UpdateRequest::Automatic { current, .. } => current.display_version,
+                    UpdateRequest::Manual { version, .. } => version,
+                };
+                return match failed {
+                    Err(error) => fail(version, &error.to_string(), None),
+                    _ => fail(version, "Could not verify the installed command.", None),
+                };
+            }
+        };
+        expected.command = Some(current.build.target.clone());
+        // A channel, route or version may have changed during the marker request.
+        let mut latest = match request {
+            UpdateRequest::Automatic {
+                current: original,
+                latest,
+            } => {
+                if original.parsed_version != current.parsed_version
+                    || original.build.update != current.build.update
+                {
+                    return Update::Cleared { provider };
                 }
-                Ok(None) => {
-                    *expected = None;
-                    return fail(
-                        original,
-                        "Could not verify the installed command.",
-                        lookup.installer,
-                    );
-                }
-                Err(error) => return fail(original, &error.to_string(), lookup.installer),
-            },
+                Some(latest)
+            }
+            UpdateRequest::Manual { .. } => None,
         };
         let before = current.display_version.clone();
+        if !current.build.update.manual {
+            return fail(
+                before,
+                "Check the provider’s update settings and selected command, then try again.",
+                None,
+            );
+        }
         let update = current.build.update.entry(lookup);
+        if matches!(
+            update.command,
+            ProviderUpdateCommand::Shown(_) | ProviderUpdateCommand::Program(_)
+        ) {
+            expected.advice = Some(current.build.update.clone());
+        }
         if latest.is_none() && !matches!(update.command, ProviderUpdateCommand::Shown(_)) {
             match self.marker(key, &current).await {
-                Ok(MarkerReading::Available(release) | MarkerReading::Uncompared(release)) => {
+                Ok(
+                    MarkerReading::Available {
+                        version: release, ..
+                    }
+                    | MarkerReading::Uncompared(release),
+                ) => {
                     latest = Some(release);
                 }
                 Ok(MarkerReading::Replaced) => {
                     return fail(
                         before,
                         "The installed command changed during the update check. Check again.",
-                        lookup.installer,
+                        None,
                     );
                 }
                 Ok(MarkerReading::Current(version)) => {
@@ -241,7 +337,7 @@ impl Installations {
                         ProviderUpdateCommand::InstallerAtRelease { .. }
                     ) =>
                 {
-                    return fail(before, &error.to_string(), lookup.installer);
+                    return fail(before, &error.to_string(), None);
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -283,53 +379,101 @@ impl Installations {
                 command
             }
         };
-        if let Some(path) = current.build.search_path {
-            command.variables.push(("PATH".to_owned(), path));
-        }
-        {
+        let attempt = latest
+            .as_ref()
+            .map(|version| Attempt::new(&current, version));
+        let original = current.build.target.command_path.clone();
+        let guard = {
             // An override, PATH capture or a package replacement can win while the
             // marker is outstanding. Never hold the check lock across the updater.
             let _guard = self.check_lock(key).lock_owned().await;
-            match self.confirm_update_target(key, expected.as_ref()).await {
+            match self.confirm_update_target(key, expected).await {
                 Ok(true) => {}
                 Ok(false) => return Update::Cleared { provider },
-                Err(error) => return fail(before, &error.to_string(), &command.shown),
+                Err(error) => return fail(before, &error.to_string(), None),
             }
-            if let Some(release) = latest {
-                lock(&self.attempted).insert(key.clone(), release);
+            if automatic {
+                if current.parsed_version.is_none() {
+                    return Update::Cleared { provider };
+                }
+                let enabled = match self.settings.read_without_repair().await {
+                    Ok(settings) => settings.provider_updates_automatic,
+                    Err(error) => return fail(before, &error.to_string(), None),
+                };
+                let Some(variables) = current.build.update.automatic_environment(lookup, enabled)
+                else {
+                    return Update::Cleared { provider };
+                };
+                command.variables.extend_from_slice(variables);
             }
+            current
+                .build
+                .into_update(current.parsed_version.clone(), automatic)
+        };
+        let place = key.clone();
+        // A grant may have reached a guest even when its reply never arrives.
+        // Only an explicit withdrawal proves this release is still untried.
+        let granted = Arc::new(AtomicBool::new(false));
+        let sent = Arc::clone(&granted);
+        let permit = move || {
+            let now = settings.borrow();
+            let allowed = (!automatic || now.provider_updates_automatic)
+                && (place.1.is_some() || !login.has_changed().unwrap_or(true))
+                && command_override(&now.provider_command_paths, &place.0, place.1.as_ref())
+                    == selected.as_ref();
+            sent.store(allowed, Ordering::Release);
+            allowed
+        };
+        let result = self
+            .run(key, &command, Some(guard), permit, &self.stop)
+            .await;
+        let granted = granted.load(Ordering::Acquire);
+        if result.as_ref().is_err_and(|error| {
+            UpdateGuard::was_withdrawn(error)
+                || (!granted && error.kind() == io::ErrorKind::Interrupted)
+        }) {
+            return Update::Cleared { provider };
         }
-        let tail = match self.run(key, &command, automatic, &self.stop).await {
+        if granted && let Some(attempt) = attempt {
+            lock(&self.attempted).insert(key.clone(), attempt);
+        }
+        let tail = match result {
             Ok(outcome) => outcome.tail,
-            Err(error) if automatic && error.kind() == io::ErrorKind::NotConnected => {
-                lock(&self.attempted).remove(key);
-                return fail(before, &error.to_string(), &command.shown);
-            }
             Err(error) => error.to_string(),
         };
-        let checked = if automatic {
-            self.check_if_running(key).await
-        } else {
-            self.check(key, false).await
-        };
+        let checked = self
+            .check_if_running(key, CommandCheck::RunningServer)
+            .await;
+        expected.offline = Some((current.parsed_version.clone(), current.marker_source));
         let unconfirmed = |version, explanation: &str| Update::NotUpdated {
             provider: provider.clone(),
             version,
             is_unconfirmed: Some(Default::default()),
-            command: text(&command.shown),
+            command: None,
             reason: text(&format!("{explanation}\n{tail}")),
         };
         match checked {
             Ok(Some(after)) => {
-                if current.build.target.command_path != after.build.target.command_path {
+                if original != after.build.target.command_path {
                     return Update::Cleared { provider };
                 }
-                *expected = Some(after.build.target.clone());
+                let advice = (expected.command.as_ref() == Some(&after.build.target)
+                    && expected.advice.as_ref() == Some(&after.build.update)
+                    && after.build.update.manual)
+                    .then_some(command.shown.as_str());
+                expected.command = Some(after.build.target);
+                expected.offline = Some((after.parsed_version.clone(), after.marker_source));
                 if let Some((from, to)) = current
                     .parsed_version
                     .as_ref()
                     .zip(after.parsed_version.as_ref())
                 {
+                    if from != to && latest.as_ref().is_some_and(|intended| intended != to) {
+                        return unconfirmed(
+                            after.display_version,
+                            "The installed version differs from the requested release.",
+                        );
+                    }
                     if matches!(is_newer(from, to), Ok(true)) {
                         return Update::Updated {
                             provider,
@@ -337,7 +481,7 @@ impl Installations {
                             to_version: to.clone(),
                         };
                     }
-                    return fail(after.display_version, &tail, &command.shown);
+                    return fail(after.display_version, &tail, advice);
                 }
                 unconfirmed(
                     after.display_version,
@@ -345,7 +489,9 @@ impl Installations {
                 )
             }
             Ok(None) => {
-                *expected = None;
+                if !disconnected() {
+                    expected.command = None;
+                }
                 unconfirmed(before, "The installed command could not be checked again.")
             }
             Err(error) => unconfirmed(before, &error.to_string()),

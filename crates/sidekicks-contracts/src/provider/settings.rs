@@ -87,6 +87,9 @@ type WholePercent = BoundedInt<0, 100>;
 pub enum ProviderInstallation {
     /// A runnable command.
     Installed {
+        /// Whether to offer Update, including instructions that require an administrator.
+        /// A press checks the current policy again.
+        can_update: bool,
         /// The printed version when the command supplies safe, bounded text.
         #[serde(
             default,

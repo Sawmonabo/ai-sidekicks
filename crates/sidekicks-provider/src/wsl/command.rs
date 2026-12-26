@@ -9,6 +9,7 @@ use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_platforms::wsl::{self, WslStream};
 use sidekicks_platforms::{FileFacts, PathRules, ProgramStart, Spawner, windows_drive_mounts};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use super::{GuestHome, GuestInstall, GuestTarget, Request, user_home};
@@ -335,64 +336,132 @@ pub(super) async fn read_command(
     {
         return Ok(CommandReading::Unchanged);
     }
-    let checked = installation::read_build(spawner, build, provider, user_home(&login)?).await?;
+    let checked =
+        installation::read_build(spawner, build, provider, user_home(&login)?, data).await?;
     Ok(CommandReading::Checked(Some(Box::new(checked))))
 }
 
 /// Runs the distribution's installer, waiting for its process tree to exit even on cancellation.
-/// Automatic updates can use only an existing channel.
+/// Every update requires a live channel and a host grant at the end of the guest queue.
 pub async fn run_installer(
     spawner: &Spawner,
     place: &WslPlace,
     install: GuestInstall,
-    automatic: bool,
+    permit: impl FnOnce() -> bool + Send,
     stop: &CancellationToken,
 ) -> io::Result<InstallOutcome> {
+    let update = install.update.is_some();
     let request = Request::Install(install);
-    // The open input stream distinguishes an active install from an explicit stop.
-    let target = if automatic {
+    let target = if update {
         GuestTarget::Running(place)
     } else {
         GuestTarget::Current(place)
     };
-    let mut stream = target.open(spawner, &request).await?;
-    tokio::select! {
-        result = stream.read_reply() => return result,
-        () = stop.cancelled() => stream.write_u8(0).await?,
+    if stop.is_cancelled() {
+        return Err(io::ErrorKind::Interrupted.into());
     }
-    stream.read_reply().await
+    let mut stream = target.open(spawner, &request).await?;
+    if update {
+        // The guest asks only after its queued policy read. A closed stream
+        // before the grant proves no updater was dispatched.
+        let ready = stop
+            .run_until_cancelled(tokio::time::timeout(
+                wsl::CALL_DEADLINE,
+                stream.read_reply::<bool>(),
+            ))
+            .await;
+        if !matches!(ready, Some(Ok(Ok(true)))) || !permit() || stop.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        stream.write_u8(1).await?;
+    }
+    let outcome: Option<InstallOutcome> = tokio::select! {
+        result = stream.read_reply() => result?,
+        () = stop.cancelled() => {
+            stream.write_u8(0).await?;
+            stream.read_reply().await?
+        },
+    };
+    outcome.ok_or_else(installation::UpdateGuard::withdrawn)
 }
 
 pub(super) async fn execute(
     spawner: &Spawner,
     mut stream: WslStream,
-    provider: &ProviderDescriptor,
-    program: &str,
-    arguments: &[String],
-    overrides: Vec<(String, String)>,
+    provider: &'static ProviderDescriptor,
+    request: GuestInstall,
     refresh: impl Future<Output = io::Result<()>> + Send,
 ) -> io::Result<()> {
     // An idle guest must not shut down halfway through replacing a build.
     let _hold = wsl::hold_guest_request();
     let login = wsl::guest_environment(spawner)?.snapshot();
     let data = &wsl::guest_folders(spawner)?.data;
-    let mut environment = installation::installation_environment(&login, provider, data).await?;
-    environment.retain(|(name, _)| !overrides.iter().any(|(key, _)| key == name));
-    environment.extend(overrides);
+    let environment = installation::installation_environment(&login, provider, data).await?;
     let stop = CancellationToken::new();
-    let install = installation::run_installer(spawner, program, arguments, &environment, &stop);
+    let (ready, pending) = oneshot::channel::<oneshot::Sender<()>>();
+    let captured = wsl::guest_environment(spawner)?.clone();
+    let checked_login = Arc::clone(&login);
+    let update = match request.update {
+        Some(guard) => Some(installation::UpdateLaunch {
+            descriptor: provider,
+            home: user_home(&login)?,
+            data,
+            guard: *guard,
+            permit: Box::new(move || Arc::ptr_eq(&captured.snapshot(), &checked_login)),
+            grant: Some(Box::pin(async move {
+                let (grant, granted) = oneshot::channel();
+                ready.send(grant).map_err(|_| io::ErrorKind::Interrupted)?;
+                granted.await.map_err(|_| io::ErrorKind::Interrupted.into())
+            })),
+        }),
+        None => None,
+    };
+    let is_update = update.is_some();
+    let install = installation::run_installer(
+        spawner,
+        &request.program,
+        &request.arguments,
+        &environment,
+        &request.environment,
+        update,
+        &stop,
+    );
     tokio::pin!(install);
-    let output = tokio::select! {
-        result = &mut install => result?,
+    if is_update {
+        let grant = tokio::select! {
+            grant = pending => grant.map_err(|_| io::ErrorKind::Interrupted)?,
+            result = &mut install => return result.map(|_| ()),
+            _ = stream.read_u8() => return Err(io::ErrorKind::Interrupted.into()),
+        };
+        tokio::time::timeout(wsl::CALL_DEADLINE, async {
+            stream.reply(&true).await?;
+            if stream.read_u8().await? != 1 {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            grant
+                .send(())
+                .map_err(|_| io::Error::from(io::ErrorKind::Interrupted))
+        })
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)??;
+    }
+    let result = tokio::select! {
+        result = &mut install => result,
         cancel = stream.read_u8() => {
             stop.cancel();
-            let output = install.await?;
+            let output = install.await;
             cancel?;
             output
         }
     };
+    let output = match result {
+        Err(error) if is_update && installation::UpdateGuard::was_withdrawn(&error) => {
+            return stream.reply(&None::<InstallOutcome>).await;
+        }
+        other => other?,
+    };
     if output.success {
         refresh.await?;
     }
-    stream.reply(&output).await
+    stream.reply(&Some(output)).await
 }

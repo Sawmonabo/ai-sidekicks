@@ -6,6 +6,7 @@ use futures::FutureExt as _;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_contracts::method_descriptor::EmptyPayload;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::install::{
     ProviderInstallProgress, ProviderInstallStart, ProviderInstallStop, ProviderInstallSubscribe,
     ProviderInstallUpdateProgress, ProviderInstallUpdateStart, ProviderInstallUpdateSubscribe,
@@ -17,13 +18,14 @@ use sidekicks_ipc::registry::{
 };
 use sidekicks_ipc::stream::feed::Feed;
 use sidekicks_ipc::stream::latest_value::watch_changes;
+use sidekicks_platforms::wsl;
 use sidekicks_provider::installation::{native_installation, read_update, record_update};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::jobs::UpdateRequest;
+use super::jobs::{UpdateRequest, UpdateTarget};
 use super::{DriverMethodReadError, Installations, Key};
 
 fn progress<T: Clone + Send + Sync + 'static>(
@@ -70,6 +72,19 @@ impl Installations {
                 true
             });
         }
+    }
+
+    async fn settled_update(
+        &self,
+        key: &Key,
+    ) -> Result<Option<ProviderInstallUpdateProgress>, HandlerError> {
+        let (provider, place) = key.clone();
+        Ok(self
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, DriverMethodReadError>(read_update(reader, &provider, place.as_ref())?)
+            })
+            .await?)
     }
 
     /// Registers the install and update streams and their controls.
@@ -185,17 +200,7 @@ impl Installations {
                         .or_default()
                         .update
                         .subscribe();
-                    let (provider, place) = key.clone();
-                    let outcome = updates
-                        .pool
-                        .read(ReadLength::Short, move |reader| {
-                            Ok::<_, DriverMethodReadError>(read_update(
-                                reader,
-                                &provider,
-                                place.as_ref(),
-                            )?)
-                        })
-                        .await?;
+                    let outcome = updates.settled_update(&key).await?;
                     let mut jobs = lock(&updates.jobs);
                     let job = jobs.entry(key).or_default();
                     if matches!(observed.has_changed(), Ok(false))
@@ -210,6 +215,34 @@ impl Installations {
                 .boxed()
             },
         )
+    }
+
+    // A policy change or disconnect can win the check lock after a
+    // post-update check. Keep the result but drop any unsafe instructions.
+    fn retain_verified_advice(
+        &self,
+        key: &Key,
+        target: &UpdateTarget,
+        outcome: &mut ProviderInstallUpdateProgress,
+    ) {
+        let current = target
+            .advice
+            .as_ref()
+            .is_some_and(|policy| self.policy_matches(key, policy));
+        if current
+            && !matches!(&key.1, Some(Place::Wsl(place)) if !wsl::is_live(&self.spawner, place))
+        {
+            return;
+        }
+        match outcome {
+            ProviderInstallUpdateProgress::NotUpdated { command, .. } => *command = None,
+            ProviderInstallUpdateProgress::NeedsAdministrator { .. } => {
+                *outcome = ProviderInstallUpdateProgress::Cleared {
+                    provider: key.0.clone(),
+                };
+            }
+            _ => {}
+        }
     }
 
     /// Starts a job once. A second caller joins the existing progress.
@@ -256,19 +289,38 @@ impl Installations {
                 // The same lock protects the database and the watch publication. A
                 // replacement that won earlier must never inherit this job's answer.
                 let guard = service.check_lock(&key).lock_owned().await;
-                if !matches!(outcome, ProviderInstallUpdateProgress::Cleared { .. }) {
-                    match service.confirm_update_target(&key, target.as_ref()).await {
+                if matches!(outcome, ProviderInstallUpdateProgress::Cleared { .. }) {
+                    // No dispatch or a changed selection. A check that replaced
+                    // the command also cleared its old outcome under this lock.
+                    match service.settled_update(&key).await {
+                        Ok(Some(last)) => outcome = last,
+                        Ok(None) => {}
+                        Err(error) => tracing::warn!(
+                            error = &error as &dyn std::error::Error,
+                            "could not restore the previous update result"
+                        ),
+                    }
+                } else {
+                    match service.confirm_update_target(&key, &target).await {
                         Ok(true) => {
-                            let statement = record_update(&key.0, key.1.as_ref(), Some(&outcome));
+                            service.retain_verified_advice(&key, &target, &mut outcome);
+                            let settled =
+                                (!matches!(outcome, ProviderInstallUpdateProgress::Cleared { .. }))
+                                    .then_some(&outcome);
+                            let statement = record_update(&key.0, key.1.as_ref(), settled);
                             if let Err(error) = service.writer.write(vec![statement]).await {
                                 tracing::error!(
-                                    %error, "the provider update result could not be stored"
+                                    error = &error as &dyn std::error::Error,
+                                    "the provider update result could not be stored"
                                 );
                             }
                         }
                         other => {
                             if let Err(error) = other {
-                                tracing::warn!(%error, "the update target could not be verified");
+                                tracing::warn!(
+                                    error = &error as &dyn std::error::Error,
+                                    "the update target could not be verified"
+                                );
                             }
                             outcome = ProviderInstallUpdateProgress::Cleared {
                                 provider: key.0.clone(),

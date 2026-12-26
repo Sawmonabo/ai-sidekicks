@@ -234,6 +234,19 @@ pub(crate) async fn read_claude_settings_json(
     }
 }
 
+/// Require a readable settings object before authorizing an update. A missing
+/// file sets nothing, but access errors and malformed JSON leave policy unknown.
+pub(crate) async fn read_update_settings(file: &Path) -> io::Result<Option<Map<String, Value>>> {
+    let bytes = match read_settings_bytes(file).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
+        .map(Some)
+        .map_err(|_| ErrorKind::InvalidData.into())
+}
+
 /// One settings file as its JSON object, or `None` when the daemon cannot read it, a folder stands
 /// at its path or it holds no settings object. Returns any other read failure.
 pub(crate) async fn read_claude_settings_file(
@@ -293,9 +306,20 @@ impl ClaudeSettingsFiles {
 /// or a file holding no settings object, sets nothing; any other read failure is kept beside the
 /// files read.
 pub(crate) async fn read_claude_settings_files(files: Vec<PathBuf>) -> ClaudeSettingsFiles {
-    let mut read = ClaudeSettingsFiles::default();
+    read_files(files, read_claude_settings_file, Vec::new()).await
+}
+
+async fn read_files(
+    files: Vec<PathBuf>,
+    read_file: impl AsyncFn(&Path) -> io::Result<Option<Map<String, Value>>>,
+    failures: Vec<ClaudeSettingsReadError>,
+) -> ClaudeSettingsFiles {
+    let mut read = ClaudeSettingsFiles {
+        failures,
+        ..Default::default()
+    };
     for file in files {
-        match read_claude_settings_file(&file).await {
+        match read_file(&file).await {
             Ok(Some(settings)) => read.files.push((file, settings)),
             Ok(None) => {}
             Err(failure) => read.failures.push(ClaudeSettingsReadError {
@@ -316,12 +340,7 @@ pub(crate) async fn read_claude_managed_settings(
 ) -> ClaudeSettingsFiles {
     let mut failures = Vec::new();
     let files = list_managed_settings_files(managed_settings_folder, &mut failures).await;
-    let read = read_claude_settings_files(files).await;
-    failures.extend(read.failures);
-    ClaudeSettingsFiles {
-        files: read.files,
-        failures,
-    }
+    read_files(files, read_claude_settings_file, failures).await
 }
 
 /// Reads one key from the managed settings in `managed_settings_folder` as Claude Code merges
@@ -342,13 +361,31 @@ pub(crate) async fn read_claude_managed_setting<Setting>(
 /// The managed files in `managed_settings_folder` in the order Claude Code applies them: the base
 /// file, then the drop-ins named `*.json` in JavaScript's name order. A drop-in folder the daemon
 /// cannot list adds none, and its failure is pushed onto `failures`.
+pub(crate) async fn list_managed_settings_files(
+    managed_settings_folder: &Path,
+    failures: &mut Vec<ClaudeSettingsReadError>,
+) -> Vec<PathBuf> {
+    managed_files(managed_settings_folder, failures, is_unreadable_path).await
+}
+
+/// Read even normally optional managed settings strictly for authorization.
+pub(crate) async fn managed_update_settings(folder: &Path) -> ClaudeSettingsFiles {
+    let mut failures = Vec::new();
+    let paths = managed_files(folder, &mut failures, |failure| {
+        failure.kind() == ErrorKind::NotFound
+    })
+    .await;
+    read_files(paths, read_update_settings, failures).await
+}
+
 #[expect(
     clippy::case_sensitive_file_extension_comparisons,
     reason = "Claude Code reads a drop-in only when its name ends in `.json`, in this spelling"
 )]
-pub(crate) async fn list_managed_settings_files(
+async fn managed_files(
     managed_settings_folder: &Path,
     failures: &mut Vec<ClaudeSettingsReadError>,
+    absent: impl Fn(&io::Error) -> bool,
 ) -> Vec<PathBuf> {
     let drop_in_folder = managed_settings_folder.join(MANAGED_SETTINGS_DROP_IN_FOLDER);
     let mut names: Vec<OsString> = Vec::new();
@@ -371,7 +408,7 @@ pub(crate) async fn list_managed_settings_files(
                 }
             }
         },
-        Err(failure) if is_unreadable_path(&failure) => {}
+        Err(failure) if absent(&failure) => {}
         Err(failure) => failures.push(ClaudeSettingsReadError {
             path: drop_in_folder.clone(),
             failure,

@@ -32,6 +32,8 @@ pub(in crate::ipc::handlers::driver) struct Installed {
     pub(super) parsed_version: Option<ProviderVersion>,
     /// Safe text from the checked reply, including an opaque version label.
     pub(super) display_version: Option<ProviderVersion>,
+    /// The exact channel or package release source checked with this command.
+    pub(super) marker_source: String,
     /// The resolved target and its update route.
     pub(super) build: CheckedBuild,
 }
@@ -122,7 +124,7 @@ impl Installations {
         let Some(build) = self.resolve_native(key, descriptor, path).await? else {
             return Ok(None);
         };
-        read_build(&self.spawner, build, descriptor, &self.home)
+        read_build(&self.spawner, build, descriptor, &self.home, &self.data)
             .await
             .map(Some)
     }
@@ -186,10 +188,10 @@ impl Installations {
     pub(super) async fn check_if_running(
         self: &Arc<Self>,
         key: &Key,
+        check: CommandCheck<'_>,
     ) -> Result<Option<Installed>, HandlerError> {
         let _guard = self.check_lock(key).lock_owned().await;
-        self.check_running_locked(key, CommandCheck::RunningServer)
-            .await
+        self.check_running_locked(key, check).await
     }
 
     // The command lock is held. A stopped place keeps its last reading. A check
@@ -214,16 +216,15 @@ impl Installations {
                             .iter()
                             .any(|row| &row.place == place && self.is_running(row));
                         if let Err(failure) = inventory {
-                            // A stopped row keeps its dated reading. A running
-                            // row cannot present an old result as a fresh check.
+                            // An inconclusive inventory does not establish
+                            // that a dated reading has been replaced.
                             tracing::warn!(
                                 error = &failure as &(dyn std::error::Error + 'static),
                                 "could not confirm the distribution's state"
                             );
-                        } else if matches!(check, CommandCheck::RunningServer) {
                             return Ok(None);
                         }
-                        if !running {
+                        if matches!(check, CommandCheck::RunningServer) || !running {
                             return Ok(None);
                         }
                     }
@@ -248,19 +249,28 @@ impl Installations {
         let previous = self.stored(key).await?;
         let prior_target = previous.as_ref().and_then(|row| row.target.as_ref());
         let prior = previous.as_ref().map(|row| &row.installation);
+        let checked_at = WireInstant::now();
         let (installation, installed) = match inspection.result {
             Ok(Some(build)) => {
                 let report = build.version_report(self.providers.descriptor(&key.0)?);
                 let parsed_version = report
                     .parsed_version
                     .and_then(|value| ProviderVersion::new(value).ok());
+                let marker_source = build.update.marker_source(
+                    self.lookup(key)?
+                        .expect("a resolved command has an install table"),
+                );
                 let latest_version = prior.and_then(|prior| {
                     let ProviderInstallation::Installed { latest_version, .. } = prior else {
                         return None;
                     };
-                    let version = parsed_version.as_ref()?;
+                    let version = parsed_version.as_ref().filter(|_| build.update.manual)?;
                     latest_version.clone().filter(|latest| {
                         prior_target == Some(&build.target)
+                            && previous
+                                .as_ref()
+                                .and_then(|reading| reading.marker_source.as_ref())
+                                == Some(&marker_source)
                             && matches!(
                                 sidekicks_provider::installation::is_newer(version, latest),
                                 Ok(true)
@@ -272,11 +282,13 @@ impl Installations {
                     .or_else(|| report.raw_version.clone());
                 (
                     ProviderInstallation::Installed {
+                        can_update: build.update.manual,
                         raw_version: report.raw_version,
                         parsed_version: parsed_version.clone(),
                         latest_version,
                     },
                     Some(Installed {
+                        marker_source,
                         parsed_version,
                         display_version,
                         build,
@@ -296,19 +308,33 @@ impl Installations {
             }
         };
         let target = installed.as_ref().map(|current| &current.build.target);
+        let source = installed
+            .as_ref()
+            .map(|current| current.marker_source.as_str());
         let statement = record_check(
             &key.0,
             key.1.as_ref(),
             &installation,
             target,
-            &WireInstant::now(),
+            source,
+            &checked_at,
         );
         let same_command = target
             .zip(prior_target)
             .is_some_and(|(new, old)| new.command_path == old.command_path);
         let before = prior.and_then(identified_version);
         let after = identified_version(&installation);
-        let replaced = target != prior_target || before != after;
+        let changed_build = target != prior_target || before != after;
+        let policy_changed = matches!((prior, &installation),
+            (Some(ProviderInstallation::Installed { can_update: old, .. }),
+            ProviderInstallation::Installed { can_update: new, .. }) if old != new
+        );
+        let replaced = changed_build
+            || policy_changed
+            || source
+                != previous
+                    .as_ref()
+                    .and_then(|reading| reading.marker_source.as_deref());
         let mut statements = vec![statement];
         if replaced && previous.is_some() {
             statements.push(record_update(&key.0, key.1.as_ref(), None));
@@ -317,10 +343,10 @@ impl Installations {
             .write(statements)
             .await
             .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+        lock(&self.checks).entry(key.clone()).or_default().policy = installed
+            .as_ref()
+            .map(|current| current.build.update.clone());
         if replaced {
-            if !same_command {
-                lock(&self.attempted).remove(key);
-            }
             self.clear_settled_update(key);
         }
         let inputs = self.settings.read().await?.settings;
@@ -336,8 +362,8 @@ impl Installations {
         self.changes.send_replace(());
         // A new command, a replaced file or a first identifiable version needs a
         // fresh capability reading even when no session move can be established.
-        let refresh_build =
-            installed.is_some() && (replaced || self.providers.contract_version(&key.0)?.is_none());
+        let refresh_build = installed.is_some()
+            && (changed_build || self.providers.contract_version(&key.0)?.is_none());
         if refresh_build || (refresh && (key.1.is_none() || installed.is_some())) {
             self.refresher.refresh_now().await;
         }

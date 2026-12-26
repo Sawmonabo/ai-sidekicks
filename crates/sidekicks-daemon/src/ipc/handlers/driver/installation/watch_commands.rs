@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::provider::settings::ProviderInstallation;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::installation::{CommandTarget, CommandWatch, read_build};
 use sidekicks_provider::wsl::{CommandCheck, CommandReading, inspect, wait_for_change};
@@ -13,6 +14,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::check::{Inspection, LoginChanges};
+use super::jobs::UpdateTarget;
 use super::{Installations, Key};
 
 /// Reuse a watcher only while its original server still owns that place.
@@ -186,15 +188,27 @@ impl Installations {
     pub(super) async fn confirm_update_target(
         self: &Arc<Self>,
         key: &Key,
-        expected: Option<&CommandTarget>,
+        expected: &UpdateTarget,
     ) -> Result<bool, HandlerError> {
         let Some(stored) = self.stored(key).await? else {
             return Ok(false);
         };
-        if stored.target.as_ref() != expected {
+        if stored.target != expected.command {
             return Ok(false);
         }
-        if expected.is_none() {
+        if let Some((version, source)) = &expected.offline
+            && let Some(Place::Wsl(place)) = &key.1
+            && !sidekicks_platforms::wsl::is_live(&self.spawner, place)
+        {
+            // A later page check may have advanced the date without changing
+            // the verified command, version or channel.
+            let ProviderInstallation::Installed { parsed_version, .. } = &stored.installation
+            else {
+                return Ok(false);
+            };
+            return Ok(stored.marker_source.as_ref() == Some(source) && parsed_version == version);
+        }
+        if expected.command.is_none() {
             // A failed check may itself be the update outcome. Never retry it here.
             return Ok(true);
         }
@@ -249,7 +263,7 @@ impl Installations {
             if Some(&target) == current.target.as_ref() {
                 return Ok(true);
             }
-            read_build(&self.spawner, build, descriptor, &self.home)
+            read_build(&self.spawner, build, descriptor, &self.home, &self.data)
                 .await
                 .map(Some)
         } else if current.target.is_some() {

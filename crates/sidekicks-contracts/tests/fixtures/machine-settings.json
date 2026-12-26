@@ -47,6 +47,7 @@
   ],
   "defaults": {
     "updatesAutomatic": true,
+    "providerUpdatesAutomatic": false,
     "keepCrashReports": true,
     "editorId": null,
     "providerSettings": {},

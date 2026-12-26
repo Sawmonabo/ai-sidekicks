@@ -12,10 +12,10 @@ use sidekicks_provider::installation::{UpdatePolicy, UpdateSource};
 use sidekicks_provider::switch_variable::is_switched_on;
 
 use crate::descriptor::WINGET_PACKAGE;
-use crate::mcp::config::ClaudePersonConfigFiles;
+use crate::mcp::config::{ClaudePersonConfigFiles, check_person_paths};
 use crate::session::settings_file::{
-    ClaudeSettingsFiles, ClaudeSettingsReadError, find_claude_setting,
-    read_claude_managed_settings, read_claude_settings_file,
+    ClaudeSettingsFiles, ClaudeSettingsReadError, find_claude_setting, managed_update_settings,
+    read_update_settings,
 };
 
 // The settings key holding the variables Claude Code writes into its environment.
@@ -32,6 +32,8 @@ pub(crate) struct ClaudeSelfUpdateReading {
     pub(crate) kept_from_updating: Option<ClaudeUpdateOptOut>,
     /// The release channel its updates follow.
     pub(crate) channel: ClaudeUpdateChannel,
+    /// A person's explicit suppression applies to package manager upgrades too.
+    pub(crate) package_automatic: bool,
 }
 
 /// What keeps Claude Code from updating itself, named so the section can say where it is set.
@@ -93,24 +95,32 @@ pub(crate) enum ClaudeUpdateChannel {
 /// Reads whether the person keeps Claude Code from updating itself, from `environment` (their
 /// login shell's, as the daemon captured it), their `config_files` and the managed settings in
 /// `managed_settings_folder`, each file read once, and the channel its updates follow. A file that
-/// is absent or not the daemon's to read sets nothing; any other read failure is returned.
+/// is absent sets nothing. An unreadable or invalid policy cannot authorize an update.
 pub(crate) async fn read_claude_self_update(
     environment: &[(String, String)],
     config_files: &ClaudePersonConfigFiles,
     managed_settings_folder: Option<&Path>,
 ) -> Result<ClaudeSelfUpdateReading, ClaudeSettingsReadError> {
     let mut managed = match managed_settings_folder {
-        Some(folder) => read_claude_managed_settings(folder).await,
+        Some(folder) => managed_update_settings(folder).await,
         None => ClaudeSettingsFiles::default(),
     };
     if !managed.failures.is_empty() {
         return Err(managed.failures.swap_remove(0));
     }
     let user_settings = read_settings(&config_files.user_settings).await?;
+    let package_automatic = find_deciding_variable(
+        "CLAUDE_CODE_PACKAGE_MANAGER_AUTO_UPDATE",
+        environment,
+        &config_files.user_settings,
+        user_settings.as_ref(),
+        &managed,
+    )
+    .is_none_or(|(value, _)| is_switched_on(&value));
     let mut kept_from_updating = None;
     for variable in ClaudeUpdateOptOutVariable::ALL {
         let deciding = find_deciding_variable(
-            variable,
+            variable.name(),
             environment,
             &config_files.user_settings,
             user_settings.as_ref(),
@@ -153,6 +163,7 @@ pub(crate) async fn read_claude_self_update(
         Some(_) | None => ClaudeUpdateChannel::Latest,
     };
     Ok(ClaudeSelfUpdateReading {
+        package_automatic,
         kept_from_updating,
         channel,
     })
@@ -187,13 +198,13 @@ impl ClaudeUpdateOptOutVariable {
 // The value of `variable` Claude Code runs with and where it was found: the managed `env`, else
 // the person's `settings.json` `env`, else the login shell's; `None` where none sets it.
 fn find_deciding_variable(
-    variable: ClaudeUpdateOptOutVariable,
+    variable: &str,
     environment: &[(String, String)],
     user_settings_file: &Path,
     user_settings: Option<&Map<String, Value>>,
     managed: &ClaudeSettingsFiles,
 ) -> Option<(String, ClaudeVariableSource)> {
-    let key_path = [ENV_KEY, variable.name()];
+    let key_path = [ENV_KEY, variable];
     if let Some(setting) = managed.find(&key_path, env_value_text) {
         return Some((
             setting.value,
@@ -210,7 +221,7 @@ fn find_deciding_variable(
         return Some((value, source));
     }
     PathRules::NATIVE
-        .environment_value(environment, variable.name())
+        .environment_value(environment, variable)
         .map(|value| (value.to_owned(), ClaudeVariableSource::LoginShell))
 }
 
@@ -233,7 +244,7 @@ fn env_value_text(value: &Value) -> Option<String> {
 
 // One of the person's settings files, `None` where it sets nothing.
 async fn read_settings(file: &Path) -> Result<Option<Map<String, Value>>, ClaudeSettingsReadError> {
-    read_claude_settings_file(file)
+    read_update_settings(file)
         .await
         .map_err(|failure| ClaudeSettingsReadError {
             path: file.to_path_buf(),
@@ -260,7 +271,14 @@ pub(crate) fn read_update(
     source: UpdateSource<'_>,
 ) -> BoxFuture<'_, std::io::Result<UpdatePolicy>> {
     Box::pin(async move {
-        let files = ClaudePersonConfigFiles::resolve(source.login, source.home).await;
+        let files = check_person_paths(source.data, source.login, source.home).await?;
+        let config = files
+            .user_settings
+            .parent()
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        let profile = source
+            .personal_profile(config, &[&files.user_settings, &files.person_config])
+            .await?;
         let folder = crate::descriptor::DESCRIPTOR.managed_settings_folder();
         let policy = read_claude_self_update(source.login, &files, folder.as_deref())
             .await
@@ -288,9 +306,18 @@ pub(crate) fn read_update(
             ClaudeUpdateChannel::Stable => "stable",
         };
         Ok(UpdatePolicy {
+            profile,
             kind,
             channel,
-            automatic: policy.kept_from_updating.is_none(),
+            automatic_environment: policy.kept_from_updating.is_none().then(Vec::new),
+            package_automatic: policy.package_automatic,
+            manual: !matches!(
+                policy.kept_from_updating,
+                Some(ClaudeUpdateOptOut::Variable {
+                    variable: ClaudeUpdateOptOutVariable::AllUpdates,
+                    ..
+                })
+            ),
         })
     })
 }

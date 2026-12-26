@@ -224,11 +224,13 @@ pub enum Request {
 pub struct GuestInstall {
     /// The provider whose credential variables must stay out of the installer.
     pub provider: ProviderId,
+    /// The exact selected command for an update. An initial installation has none.
+    pub update: Option<Box<crate::installation::UpdateGuard>>,
     /// The provider's installer.
     pub program: String,
     /// Its literal arguments.
     pub arguments: Vec<String>,
-    /// The provider's non-interactive overrides and the checked command's search path.
+    /// The provider's non-interactive installer variables and release guards.
     pub environment: Vec<(String, String)>,
 }
 
@@ -291,9 +293,7 @@ pub async fn serve(
                 spawner,
                 stream,
                 descriptor(&install.provider)?,
-                &install.program,
-                &install.arguments,
-                install.environment,
+                install,
                 refresh,
             )
             .await

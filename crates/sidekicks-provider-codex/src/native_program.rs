@@ -32,7 +32,7 @@ const SYSTEM_NAMES: PerSystem<(&str, &str, &str)> = PerSystem {
 const PACKAGE_ROOT_ENVIRONMENT_NAME: &str = "CODEX_MANAGED_PACKAGE_ROOT";
 
 /// The variable naming each package manager that installed Codex, one set to `1`.
-const PACKAGE_MANAGER_ENVIRONMENT_NAMES: [&str; 4] = [
+pub(crate) const PACKAGE_MANAGER_ENVIRONMENT_NAMES: [&str; 4] = [
     "CODEX_MANAGED_BY_NPM",
     "CODEX_MANAGED_BY_BUN",
     "CODEX_MANAGED_BY_PNPM",

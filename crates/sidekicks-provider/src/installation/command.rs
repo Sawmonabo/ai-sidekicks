@@ -4,6 +4,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Mutex;
 
+use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::provider::install::PROVIDER_INSTALL_FAILURE_REASON_MAX_LEN;
 use sidekicks_contracts::provider::settings::ProviderVersion;
@@ -16,15 +17,15 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::output_tail::{OutputTail, read_output_chunks};
 use tokio_util::sync::CancellationToken;
 
-use super::{CommandTarget, UpdateReading};
+use super::{CommandTarget, UpdateReading, UpdateSource};
 use crate::account::credential_home::is_managed_profile;
-use crate::command_search::version::version_arguments;
+use crate::command_search::version::{VersionProgram, runtime_environment, version_arguments};
 use crate::command_search::{CommandScope, VERSION_OUTPUT_BOUND, VERSION_READ_DEADLINE};
 use crate::driver::ProviderDescriptor;
 use crate::driver::contract::params_and_results::DriverCliVersionReport;
-use crate::output_validation::safe_version_text;
+use crate::driver::install_table::ProviderUpdateCommand;
 use crate::program_run::{ProgramRunRequest, program_command, resolved_command};
-use crate::spawn_environment::remove_environment_names;
+use crate::spawn_environment::{place_folder_first_on_search_path, remove_environment_names};
 use crate::spawned_version::{ResolvedCommand, parse_cli_version_report};
 
 /// The build found by a check, with its filesystem identity and printed version.
@@ -33,13 +34,27 @@ pub struct CheckedBuild {
     /// The entry the command resolved to.
     pub target: CommandTarget,
     version_output: Option<ProviderVersion>,
-    /// The search path used to run this command, including its installation's runtime folder.
-    pub search_path: Option<String>,
+    // Native lookup may prepend the service's PATH. Guests use their login PATH.
+    #[serde(skip)]
+    lookup_path: Option<String>,
+    folder: Option<String>,
     /// How to check and update the installed command in this place.
     pub update: UpdateReading,
 }
 
 impl CheckedBuild {
+    /// Keep the exact lookup and route that supplied this installation reading.
+    pub fn into_update(self, version: Option<ProviderVersion>, automatic: bool) -> UpdateGuard {
+        UpdateGuard {
+            target: self.target,
+            version,
+            automatic,
+            policy: self.update,
+            lookup_path: self.lookup_path,
+            folder: self.folder,
+        }
+    }
+
     /// Only the selected driver's label can identify a version in the command output.
     pub fn version_report(&self, descriptor: &ProviderDescriptor) -> DriverCliVersionReport {
         parse_cli_version_report(
@@ -60,25 +75,10 @@ impl CommandTarget {
         let worker = spawner.clone();
         let native = descriptor.command.native_program;
         tokio::task::spawn_blocking(move || program.verify(&worker, native)).await??;
-        Self::from_file(
-            selected.program.candidate.clone(),
-            selected.executable.resolved_executable_path.clone(),
-            selected.program.build_facts(),
-        )
-    }
-
-    fn from_file(
-        command_path: std::path::PathBuf,
-        path: std::path::PathBuf,
-        facts: sidekicks_platforms::FileFacts,
-    ) -> io::Result<Self> {
         Ok(Self {
-            command_path,
-            resolved_path: path,
-            identity: facts.identity,
-            size: facts.size,
-            modified_at: jiff::Timestamp::from_nanosecond(facts.modified)
-                .map_err(io::Error::other)?,
+            command_path: selected.program.candidate.clone(),
+            resolved_path: selected.executable.resolved_executable_path.clone(),
+            execution: selected.program.execution()?,
         })
     }
 }
@@ -117,14 +117,17 @@ pub async fn read_build(
     selected: ResolvedCommand,
     descriptor: &ProviderDescriptor,
     home: &Path,
+    data: &Path,
 ) -> io::Result<CheckedBuild> {
     let program = selected.program;
     let build = selected.executable;
-    let target = CommandTarget::from_file(
-        program.candidate.clone(),
-        build.resolved_executable_path,
-        program.build_facts(),
-    )?;
+    let target = CommandTarget {
+        command_path: program.candidate.clone(),
+        resolved_path: build.resolved_executable_path,
+        execution: program.execution()?,
+    };
+    let lookup_path = program.lookup_path();
+    let folder = program.folder.clone();
     let worker = spawner.clone();
     let queued = std::sync::Arc::clone(&program);
     let native = descriptor.command.native_program;
@@ -135,11 +138,8 @@ pub async fn read_build(
     let output = run_child_to_end(
         spawner,
         move || {
-            let start = if sidekicks_platforms::wsl::guest_folders(&worker).is_ok() {
-                build.start
-            } else {
-                queued.launch(&CommandScope::default(), &mut environment, native)?
-            };
+            let start =
+                queued.launch(&CommandScope::at_launch(&worker)?, &mut environment, native)?;
             let command = resolved_command(&start, arguments, environment, None);
             queued.verify(&worker, native)?;
             if cancel.is_cancelled() {
@@ -160,17 +160,115 @@ pub async fn read_build(
             output.status
         )));
     }
-    let update = UpdateReading::read(spawner, descriptor, home, &build.environment, &target).await;
+    let version = parse_cli_version_report(descriptor, std::str::from_utf8(&output.stdout).ok());
+    let update = UpdateReading::read(
+        spawner,
+        descriptor,
+        home,
+        data,
+        &build.environment,
+        &target,
+        version.parsed_version.as_deref(),
+    )
+    .await;
     let worker = spawner.clone();
     tokio::task::spawn_blocking(move || program.verify(&worker, native)).await??;
     Ok(CheckedBuild {
         target,
+        lookup_path,
         update,
-        search_path: PathRules::NATIVE
-            .environment_value(&build.environment, "PATH")
-            .map(str::to_owned),
-        version_output: safe_version_text(std::str::from_utf8(&output.stdout).ok().map(str::trim)),
+        folder,
+        version_output: version.raw_version,
     })
+}
+
+/// The command that must still match before an installer can update it.
+#[derive(Serialize, Deserialize)]
+pub struct UpdateGuard {
+    target: CommandTarget,
+    version: Option<ProviderVersion>,
+    automatic: bool,
+    policy: UpdateReading,
+    folder: Option<String>,
+    #[serde(skip)]
+    lookup_path: Option<String>,
+}
+
+/// A queued update and the authority that grants its final dispatch.
+pub struct UpdateLaunch<'a> {
+    /// The selected provider in the place that runs the command.
+    pub descriptor: &'static ProviderDescriptor,
+    /// The person's home in this place.
+    pub home: &'a Path,
+    /// The managed account root to exclude in this place.
+    pub data: &'a Path,
+    /// The original command and policy.
+    pub guard: UpdateGuard,
+    /// A final local authorization after all asynchronous reads.
+    pub permit: Box<dyn FnOnce() -> bool + Send>,
+    /// One final grant from the host when a guest is doing the work.
+    pub grant: Option<BoxFuture<'static, io::Result<()>>>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("the queued update was withdrawn before dispatch")]
+struct Withdrawn;
+
+impl UpdateGuard {
+    pub(crate) fn withdrawn() -> io::Error {
+        io::Error::new(io::ErrorKind::Interrupted, Withdrawn)
+    }
+
+    /// A normal I/O interruption after dispatch cannot prove the installer stayed idle.
+    pub fn was_withdrawn(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|cause| cause.is::<Withdrawn>())
+    }
+
+    fn prepare(
+        &self,
+        worker: &Spawner,
+        descriptor: &ProviderDescriptor,
+        environment: &mut Vec<(String, String)>,
+    ) -> io::Result<Option<sidekicks_platforms::ProgramStart>> {
+        let scope = CommandScope::at_launch(worker)?;
+        let candidate = &self.target.command_path;
+        let changed = Self::withdrawn;
+        let path = scope.target(candidate)?.ok_or_else(changed)?;
+        if path != self.target.resolved_path {
+            return Err(changed());
+        }
+        if let Some(folder) = &self.folder {
+            place_folder_first_on_search_path(environment, folder, PathRules::NATIVE);
+        }
+        let mut runtime = runtime_environment(environment);
+        if let Some(path) = &self.lookup_path {
+            remove_environment_names(&mut runtime, &["PATH"], PathRules::NATIVE);
+            runtime.push(("PATH".to_owned(), path.clone()));
+        }
+        let native = descriptor.command.native_program;
+        let program = VersionProgram::select(
+            &scope,
+            candidate,
+            &path,
+            runtime,
+            self.folder.as_deref(),
+            native,
+        )?
+        .ok_or_else(changed)?;
+        if program.execution()? != self.target.execution {
+            return Err(changed());
+        }
+        let lookup = descriptor
+            .command_lookup(PathRules::NATIVE)
+            .ok_or(io::ErrorKind::Unsupported)?;
+        if matches!(
+            self.policy.entry(lookup).command,
+            ProviderUpdateCommand::OwnCommand(_)
+        ) {
+            return program.launch(&scope, environment, native).map(Some);
+        }
+        Ok(None)
+    }
 }
 
 /// How the installer exited and the end of what it printed.
@@ -188,31 +286,99 @@ pub async fn run_installer(
     program: &str,
     arguments: &[String],
     environment: &[(String, String)],
-    stop: &tokio_util::sync::CancellationToken,
+    overrides: &[(String, String)],
+    update: Option<UpdateLaunch<'_>>,
+    stop: &CancellationToken,
 ) -> io::Result<InstallOutcome> {
     let program = program.to_owned();
     let arguments = arguments.iter().map(Into::into).collect();
-    let environment = environment.to_vec();
+    let mut environment = environment.to_vec();
+    let (verify, target) = match update {
+        Some(UpdateLaunch {
+            descriptor,
+            home,
+            data,
+            guard,
+            grant,
+            permit,
+        }) => {
+            let home = home.to_owned();
+            let data = data.to_owned();
+            let login = environment.clone();
+            let guard = std::sync::Arc::new(guard);
+            let checked = std::sync::Arc::clone(&guard);
+            let verify: BoxFuture<'static, io::Result<()>> = Box::pin(async move {
+                checked
+                    .policy
+                    .verify(
+                        descriptor,
+                        UpdateSource {
+                            path: &checked.target.resolved_path,
+                            home: &home,
+                            data: &data,
+                            login: &login,
+                            version: checked.version.as_ref().map(ProviderVersion::as_str),
+                        },
+                        checked.automatic,
+                    )
+                    .await?;
+                if let Some(grant) = grant {
+                    grant.await?;
+                }
+                Ok(())
+            });
+            (Some(verify), Some((descriptor, guard, permit)))
+        }
+        None => (None, None),
+    };
+    // Keep installer arguments out of the policy read. The selected release
+    // for a manual update can itself be passed as an environment variable.
+    for (name, value) in overrides {
+        remove_environment_names(&mut environment, &[name], PathRules::NATIVE);
+        environment.push((name.clone(), value.clone()));
+    }
+    let worker = spawner.clone();
+    let queued_stop = stop.child_token();
+    let withdraw = queued_stop.clone().drop_guard();
     let mut child = spawner
-        .run(move || {
-            let path = if Path::new(&program).is_absolute() {
-                program.into()
-            } else {
-                find_executables(&program, &environment, Path::new(""), &[])
-                    .next()
-                    .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::NotFound, format!("Cannot find {program}."))
-                    })?
+        .run_checked(verify, move || {
+            let mut environment = environment;
+            let (own, permit) = match target {
+                Some((descriptor, guard, permit)) => (
+                    guard.prepare(&worker, descriptor, &mut environment)?,
+                    Some(permit),
+                ),
+                None => (None, None),
             };
-            let command = program_command(ProgramRunRequest {
-                program: path,
-                arguments,
-                environment,
-                working_folder: None,
-            })?;
+            let command = if let Some(start) = own {
+                resolved_command(&start, arguments, environment, None)
+            } else {
+                let path = if Path::new(&program).is_absolute() {
+                    program.into()
+                } else {
+                    find_executables(&program, &environment, Path::new(""), &[])
+                        .next()
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::NotFound,
+                                format!("Cannot find {program}."),
+                            )
+                        })?
+                };
+                program_command(ProgramRunRequest {
+                    program: path,
+                    arguments,
+                    environment,
+                    working_folder: None,
+                })?
+            };
+            if queued_stop.is_cancelled() || permit.is_some_and(|allow| !allow()) {
+                return Err(UpdateGuard::withdrawn());
+            }
             start_child_tree(command, std::process::id())
         })
         .await??;
+    drop(withdraw);
     let mut stdout = child.take_stdout().expect("piped installer output");
     let mut stderr = child.take_stderr().expect("piped installer errors");
     let tail = Mutex::new(OutputTail::<PROVIDER_INSTALL_FAILURE_REASON_MAX_LEN>::new());

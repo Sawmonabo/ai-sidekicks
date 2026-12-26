@@ -29,6 +29,7 @@ fn version(text: &str) -> ProviderVersion {
 
 fn installed(raw: &str) -> ProviderInstallation {
     ProviderInstallation::Installed {
+        can_update: true,
         raw_version: Some(version(raw)),
         parsed_version: None,
         latest_version: None,
@@ -39,9 +40,7 @@ fn target(path: &str, identity: &str) -> CommandTarget {
     CommandTarget {
         command_path: PathBuf::from(path),
         resolved_path: PathBuf::from(path),
-        identity: identity.parse().expect("an identity's text"),
-        size: 4096,
-        modified_at: jiff::Timestamp::new(1_700_000_000, 123_456_789).expect("a time"),
+        execution: *blake3::hash(identity.as_bytes()).as_bytes(),
     }
 }
 
@@ -91,6 +90,7 @@ fn a_place_keeps_its_own_installation_and_marker_until_forgotten() {
             None,
             &installed("2.1.316"),
             Some(&target("/opt/stand-in-a", "3:4")),
+            Some("latest"),
             &instant("2026-11-01T10:00:00.000Z"),
         ),
     );
@@ -105,6 +105,7 @@ fn a_place_keeps_its_own_installation_and_marker_until_forgotten() {
     assert_eq!(one_place.installation, installed("2.1.316"));
 
     let installation = ProviderInstallation::Installed {
+        can_update: true,
         raw_version: Some(version("2.1.309 (Stand-in A)")),
         parsed_version: Some(version("2.1.309")),
         latest_version: Some(version("2.1.316")),
@@ -120,6 +121,7 @@ fn a_place_keeps_its_own_installation_and_marker_until_forgotten() {
             Some(&place),
             &installation,
             Some(&file),
+            Some("latest"),
             &instant("2026-11-01T10:00:00.000Z"),
         ),
     );
@@ -147,6 +149,7 @@ fn a_place_keeps_its_own_installation_and_marker_until_forgotten() {
             &provider,
             Some(&place),
             &ProviderInstallation::NotInstalled {},
+            None,
             None,
             &checked_at,
         ),

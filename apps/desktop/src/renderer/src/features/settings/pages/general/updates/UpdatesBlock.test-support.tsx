@@ -49,30 +49,29 @@ export function noHandlerFor(channel: string): Error {
 /**
  * The service's `machineSettings`, whose feed delivers the defaults once and whose writes are
  * rejected with the message `refusal` for the first `refusedWriteCount` and then answered with
- * the auto-update member as written, the only member this block writes.
+ * the selected update preference as written.
  */
 export function machineSettingsRefusing(
   refusedWriteCount: number,
   refusal: string,
 ): PlatformBridge["machineSettings"] & { readonly writes: unknown[] } {
   const writes: unknown[] = [];
+  let settings = MACHINE_SETTINGS_DEFAULTS;
   return {
     writes,
-    read: () => Promise.resolve({ settings: MACHINE_SETTINGS_DEFAULTS }),
+    read: () => Promise.resolve({ settings }),
     write: (change) => {
       writes.push(change);
-      return writes.length <= refusedWriteCount
-        ? Promise.reject(new Error(refusal))
-        : Promise.resolve({
-            ...MACHINE_SETTINGS_DEFAULTS,
-            updatesAutomatic:
-              "updatesAutomatic" in change
-                ? change.updatesAutomatic
-                : MACHINE_SETTINGS_DEFAULTS.updatesAutomatic,
-          });
+      if (writes.length <= refusedWriteCount) {
+        return Promise.reject(new Error(refusal));
+      }
+      if ("updatesAutomatic" in change || "providerUpdatesAutomatic" in change) {
+        settings = { ...settings, ...change };
+      }
+      return Promise.resolve(settings);
     },
     subscribe: (deliver) => {
-      deliver({ settings: MACHINE_SETTINGS_DEFAULTS });
+      deliver({ settings });
       return () => undefined;
     },
   };
@@ -206,7 +205,7 @@ async function mountSettled(
 
 /** The block's own element, so a case never reads the announcer's regions by accident. */
 function updatesBlockOf(root: HTMLElement): HTMLElement {
-  const block = root.querySelector<HTMLElement>('section[aria-label="Application updates"]');
+  const block = root.querySelector<HTMLElement>('section[aria-label="Updates"]');
   if (block === null) {
     throw new Error("the updates block did not render");
   }

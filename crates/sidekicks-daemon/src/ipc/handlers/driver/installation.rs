@@ -22,7 +22,8 @@ use sidekicks_provider::command_search::ProviderCommandSearch;
 use sidekicks_provider::driver::DriverServices;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::installation::{
-    StoredPlaceReading, command_override, read_native_installation, read_place_readings,
+    StoredPlaceReading, UpdateReading, command_override, read_native_installation,
+    read_place_readings,
 };
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::Scheduler;
@@ -50,6 +51,15 @@ pub(super) struct InstallationReadings {
     pub(super) missing_distributions: Vec<StoredPlaceReading>,
 }
 
+// A page may refresh the command during a marker request. Serialize competing
+// marker requests separately so a slow network never blocks command discovery.
+#[derive(Default)]
+struct CommandChecks {
+    command: Arc<AsyncMutex<()>>,
+    marker: Arc<AsyncMutex<()>>,
+    policy: Option<UpdateReading>,
+}
+
 /// The latest reading lives in the database. Only the running checks and jobs need a lock.
 pub(crate) struct Installations {
     providers: Arc<ProviderRegistry>,
@@ -59,7 +69,7 @@ pub(crate) struct Installations {
     refresher: Arc<CapabilityRefresher>,
     scheduler: Arc<Scheduler>,
     readers: Arc<dyn BuildRecordReaders>,
-    attempted: Mutex<HashMap<Key, sidekicks_contracts::provider::settings::ProviderVersion>>,
+    attempted: Mutex<HashMap<Key, jobs::Attempt>>,
     /// The same file the launchers read for command overrides.
     pub(super) settings: Arc<MachineSettingsFile>,
     spawner: Spawner,
@@ -68,7 +78,7 @@ pub(crate) struct Installations {
     environment: watch::Sender<Arc<[(String, String)]>>,
     distributions: Mutex<Vec<Distribution>>,
     fetching: AsyncMutex<()>,
-    checks: Mutex<HashMap<Key, Arc<AsyncMutex<()>>>>,
+    checks: Mutex<HashMap<Key, CommandChecks>>,
     checking: Mutex<HashMap<Key, refresh::PlaceCheck>>,
     watchers: Mutex<HashMap<Key, watch_commands::CommandWatcher>>,
     jobs: Mutex<HashMap<Key, progress::Job>>,
@@ -295,6 +305,13 @@ impl Installations {
 
     /// Serializes a launch, file change and manual check of the same command.
     pub(super) fn check_lock(&self, key: &Key) -> Arc<AsyncMutex<()>> {
-        Arc::clone(lock(&self.checks).entry(key.clone()).or_default())
+        Arc::clone(&lock(&self.checks).entry(key.clone()).or_default().command)
+    }
+
+    fn policy_matches(&self, key: &Key, policy: &UpdateReading) -> bool {
+        lock(&self.checks)
+            .get(key)
+            .and_then(|check| check.policy.as_ref())
+            == Some(policy)
     }
 }

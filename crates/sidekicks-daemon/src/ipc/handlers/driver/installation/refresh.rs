@@ -15,9 +15,8 @@ use sidekicks_platforms::wsl::{self, is_live, running_distributions};
 use sidekicks_provider::build_record::{
     RecordedProviderBuild, record_statements, recorded_arrival,
 };
-use sidekicks_provider::driver::install_table::{LatestVersionAddress, ProviderUpdateCommand};
 use sidekicks_provider::installation::{
-    MarkerAnswer, MarkerEtag, is_newer, record_check, record_marker,
+    MarkerAnswer, MarkerEtag, StoredPlaceReading, is_newer, record_check, record_marker,
 };
 use sidekicks_provider::wsl::CommandCheck;
 use sidekicks_std::mutex_lock::lock;
@@ -28,7 +27,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::check::Installed;
-use super::jobs::UpdateRequest;
+use super::jobs::{Attempt, UpdateRequest};
 use super::{DriverMethodReadError, Installations, Key};
 
 const INTERVAL: Duration = Duration::from_mins(10);
@@ -82,7 +81,10 @@ impl PlaceCheck {
 
 /// A comparison applies only to the same installed command that requested it.
 pub(super) enum MarkerReading {
-    Available(ProviderVersion),
+    Available {
+        version: ProviderVersion,
+        automatic: bool,
+    },
     Current(ProviderVersion),
     /// A manual installer can still use its pinned release without a local comparison.
     Uncompared(ProviderVersion),
@@ -125,11 +127,37 @@ impl Installations {
                 .boxed()
             },
         )?;
-        if !shutdown.is_cancelled() {
-            self.check_releases(&previous);
-        }
         let service = Arc::clone(self);
         tokio::spawn(async move {
+            // Subscribe before the first check. An unchanged release still needs
+            // a new decision when automatic updates are switched on or off.
+            let preferences = async {
+                let settings = service.settings.watch().await;
+                if shutdown.is_cancelled() {
+                    return;
+                }
+                let running = running_distributions(&service.spawner);
+                let mut settings = match settings {
+                    Ok(settings) => settings,
+                    Err(error) => {
+                        tracing::warn!(
+                            error = &error as &dyn std::error::Error,
+                            "could not follow the automatic update setting"
+                        );
+                        service.check_releases(&running.borrow());
+                        return;
+                    }
+                };
+                let mut enabled = settings.borrow_and_update().provider_updates_automatic;
+                service.check_releases(&running.borrow());
+                while settings.changed().await.is_ok() {
+                    let next = settings.borrow_and_update().provider_updates_automatic;
+                    if next != enabled {
+                        enabled = next;
+                        service.check_releases(&running.borrow());
+                    }
+                }
+            };
             let (lost, mut refresh) = mpsc::channel(1);
             let follow = async {
                 while running.changed().await.is_ok() {
@@ -156,7 +184,7 @@ impl Installations {
             };
             shutdown
                 .run_until_cancelled(async {
-                    tokio::join!(follow, discover);
+                    tokio::join!(preferences, follow, discover);
                 })
                 .await;
             timer.cancel();
@@ -292,7 +320,7 @@ impl Installations {
         key: &Key,
         current: Installed,
     ) -> Result<(), HandlerError> {
-        if current.parsed_version.is_none() {
+        if current.parsed_version.is_none() || !current.build.update.manual {
             return Ok(());
         }
         let latest = match self
@@ -300,22 +328,20 @@ impl Installations {
             .await
             .map_err(|error| HandlerError::Internal(Box::new(error)))?
         {
-            MarkerReading::Available(latest) => latest,
+            MarkerReading::Available {
+                version,
+                automatic: true,
+            } => version,
+            MarkerReading::Available {
+                automatic: false, ..
+            } => return Ok(()),
             MarkerReading::Current(_) => {
                 lock(&self.attempted).remove(key);
                 return Ok(());
             }
             MarkerReading::Replaced | MarkerReading::Uncompared(_) => return Ok(()),
         };
-        let Some(lookup) = self.lookup(key)? else {
-            return Ok(());
-        };
-        if current.build.update.automatic
-            && !matches!(
-                current.build.update.entry(lookup).command,
-                ProviderUpdateCommand::Shown(_)
-            )
-            && lock(&self.attempted).get(key) != Some(&latest)
+        if lock(&self.attempted).get(key) != Some(&Attempt::new(&current, &latest))
             && !matches!(&key.1, Some(Place::Wsl(place)) if !is_live(&self.spawner, place))
         {
             let request = UpdateRequest::Automatic {
@@ -327,6 +353,25 @@ impl Installations {
         Ok(())
     }
 
+    // Page checks can advance the date without changing the request. Only
+    // the selected executable, version, release source and policy matter.
+    async fn marker_target(
+        &self,
+        key: &Key,
+        current: &Installed,
+    ) -> io::Result<Option<StoredPlaceReading>> {
+        let stored = self.stored(key).await.map_err(io::Error::other)?;
+        Ok(stored.filter(|row| {
+            let ProviderInstallation::Installed { parsed_version, .. } = &row.installation else {
+                return false;
+            };
+            row.target.as_ref() == Some(&current.build.target)
+                && row.marker_source.as_ref() == Some(&current.marker_source)
+                && *parsed_version == current.parsed_version
+                && self.policy_matches(key, &current.build.update)
+        }))
+    }
+
     /// Checks the marker for the currently installed command and publishes any newer version.
     pub(super) async fn marker(&self, key: &Key, current: &Installed) -> io::Result<MarkerReading> {
         let lookup = self
@@ -335,23 +380,17 @@ impl Installations {
             .ok_or_else(|| io::Error::other("The command has no release marker."))?;
         let update = current.build.update.entry(lookup);
         let marker = &update.marker;
-        let address = match marker.address {
-            LatestVersionAddress::Fixed(address) => address.to_owned(),
-            LatestVersionAddress::PerChannel(base) => {
-                format!("{base}{}", current.build.update.channel)
-            }
-        };
-        let Some(stored) = self.stored(key).await.map_err(io::Error::other)? else {
+        let address = &current.marker_source;
+        let marker_lock = Arc::clone(&lock(&self.checks).entry(key.clone()).or_default().marker);
+        let _request = marker_lock.lock_owned().await;
+        let Some(stored) = self.marker_target(key, current).await? else {
             return Ok(MarkerReading::Replaced);
         };
-        if stored.target.as_ref() != Some(&current.build.target) {
-            return Ok(MarkerReading::Replaced);
-        }
         let client = outbound_client_builder(0)
             .timeout(Duration::from_secs(20))
             .build()
             .map_err(io::Error::other)?;
-        let mut request = client.get(address);
+        let mut request = client.get(address.as_str());
         if let Some(previous) = &stored.marker {
             request = request.header(IF_NONE_MATCH, previous.etag.as_str());
         }
@@ -377,43 +416,55 @@ impl Installations {
                 etag,
             )
         };
-        let (reading, available) = match &current.parsed_version {
-            Some(version) if is_newer(version, &build).map_err(io::Error::other)? => {
-                (MarkerReading::Available(build.clone()), Some(build.clone()))
-            }
-            Some(version) => (MarkerReading::Current(version.clone()), None),
-            None => (MarkerReading::Uncompared(build.clone()), None),
-        };
         // The file might have changed while the network request was out.
         let _guard = self.check_lock(key).lock_owned().await;
-        let Some(mut stored) = self.stored(key).await.map_err(io::Error::other)? else {
+        let Some(mut stored) = self.marker_target(key, current).await? else {
             return Ok(MarkerReading::Replaced);
         };
-        if stored.target.as_ref() != Some(&current.build.target) {
-            return Ok(MarkerReading::Replaced);
-        }
-        let ProviderInstallation::Installed {
-            parsed_version,
-            latest_version,
-            ..
-        } = &mut stored.installation
+        let ProviderInstallation::Installed { latest_version, .. } = &mut stored.installation
         else {
             return Ok(MarkerReading::Replaced);
         };
-        if *parsed_version != current.parsed_version {
-            return Ok(MarkerReading::Replaced);
+        let reading = match &current.parsed_version {
+            Some(version) if is_newer(version, &build).map_err(io::Error::other)? => {
+                let enabled = match self.settings.read_without_repair().await {
+                    Ok(settings) => settings.provider_updates_automatic,
+                    Err(error) => {
+                        tracing::warn!(
+                            error = &error as &dyn std::error::Error,
+                            "cannot confirm permission to update automatically"
+                        );
+                        false
+                    }
+                };
+                MarkerReading::Available {
+                    version: build.clone(),
+                    automatic: current
+                        .build
+                        .update
+                        .automatic_environment(lookup, enabled)
+                        .is_some(),
+                }
+            }
+            Some(version) => MarkerReading::Current(version.clone()),
+            None => MarkerReading::Uncompared(build.clone()),
+        };
+        let available = match &reading {
+            MarkerReading::Available { version, .. } => Some(version.clone()),
+            _ => None,
+        };
+        let mut statements = Vec::new();
+        if *latest_version != available {
+            latest_version.clone_from(&available);
+            statements.push(record_check(
+                &key.0,
+                key.1.as_ref(),
+                &stored.installation,
+                stored.target.as_ref(),
+                Some(address),
+                &stored.checked_at,
+            ));
         }
-        if etag.is_none() && *latest_version == available {
-            return Ok(reading);
-        }
-        latest_version.clone_from(&available);
-        let mut statements = vec![record_check(
-            &key.0,
-            key.1.as_ref(),
-            &stored.installation,
-            stored.target.as_ref(),
-            &stored.checked_at,
-        )];
         if let Some(etag) = etag {
             statements.push(record_marker(
                 &key.0,
@@ -422,9 +473,10 @@ impl Installations {
             ));
         }
         let mut recorded = false;
-        if let Some(version) = &available
-            && (!current.build.update.automatic
-                || matches!(update.command, ProviderUpdateCommand::Shown(_)))
+        if let MarkerReading::Available {
+            version,
+            automatic: false,
+        } = &reading
         {
             let provider = key.0.clone();
             let printed = version.as_str().to_owned();
@@ -447,6 +499,9 @@ impl Installations {
                 ));
                 recorded = true;
             }
+        }
+        if statements.is_empty() {
+            return Ok(reading);
         }
         self.writer
             .write(statements)

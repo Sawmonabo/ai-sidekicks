@@ -106,7 +106,12 @@ describe("ProvidersMount", () => {
   it("keeps an update on its Windows command when the Windows app has no accounts", async () => {
     const fixture = createFixtureBridge({ scenario: CONCURRENT_STREAMING_SCENARIO });
     const place = {
-      installation: { state: "installed", rawVersion: "1.0", latestVersion: "1.1" },
+      installation: {
+        state: "installed",
+        canUpdate: true,
+        rawVersion: "1.0",
+        latestVersion: "1.1",
+      },
       commandPath: null,
       checkedAt: "2026-01-01T07:00:00.000Z",
     } as const;

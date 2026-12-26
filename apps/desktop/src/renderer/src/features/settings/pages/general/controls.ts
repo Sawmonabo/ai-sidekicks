@@ -13,6 +13,7 @@ export const GENERAL_CONTROLS: Readonly<
     | "architecture"
     | "language"
     | "checkForUpdatesAutomatically"
+    | "automaticallyUpdateProviderClis"
     | "keepCrashReports"
     | "startOnLastModel"
     | "editor"
@@ -28,6 +29,11 @@ export const GENERAL_CONTROLS: Readonly<
   checkForUpdatesAutomatically: {
     id: "check-for-updates-automatically",
     label: "Check for updates automatically",
+    heading: UPDATES_HEADING,
+  },
+  automaticallyUpdateProviderClis: {
+    id: "automatically-update-provider-clis",
+    label: "Automatically update provider CLIs",
     heading: UPDATES_HEADING,
   },
   keepCrashReports: {
@@ -77,6 +83,7 @@ export function generalControlListOn(platform: SupportedPlatform): readonly Sett
     GENERAL_CONTROLS.architecture,
     GENERAL_CONTROLS.language,
     GENERAL_CONTROLS.checkForUpdatesAutomatically,
+    GENERAL_CONTROLS.automaticallyUpdateProviderClis,
     GENERAL_CONTROLS.keepCrashReports,
     GENERAL_CONTROLS.startOnLastModel,
     keepAwakeControlOn(platform),

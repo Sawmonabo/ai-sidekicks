@@ -15,8 +15,10 @@ export function InstallationOutcome({
   name,
   result,
   isReplay,
+  showCommand,
 }: {
   readonly name: string;
+  readonly showCommand: boolean;
   readonly result: ProviderInstallProgress | ProviderInstallUpdateProgress;
   readonly isReplay: boolean | undefined;
 }): ReactNode {
@@ -32,7 +34,9 @@ export function InstallationOutcome({
       <div className="meridian-provider-command__result" data-state={result.state}>
         <FigureSentence parts={parts} />
       </div>
-      {"command" in result && <ManualCommand command={result.command} />}
+      {showCommand && "command" in result && result.command !== undefined && (
+        <ManualCommand command={result.command} />
+      )}
     </div>
   );
 }

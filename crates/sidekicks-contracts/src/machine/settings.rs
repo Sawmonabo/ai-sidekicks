@@ -506,6 +506,8 @@ pub struct CommitTextModel {
 pub struct MachineSettings {
     /// `Check for updates automatically`.
     pub updates_automatic: bool,
+    /// `Automatically update provider CLIs` across every account and session.
+    pub provider_updates_automatic: bool,
     /// `Keep crash reports`.
     pub keep_crash_reports: bool,
     /// `Editor that opens files`; `null` is `System default`.
@@ -578,6 +580,7 @@ impl Default for MachineSettings {
                 .expect("the default pattern is bounded and holds {title} once");
         Self {
             updates_automatic: true,
+            provider_updates_automatic: false,
             keep_crash_reports: true,
             editor_id: None,
             provider_settings: Record::default(),
@@ -648,6 +651,8 @@ pub enum BackupSettingsChange {
 pub enum MachineSettingsChange {
     /// `Check for updates automatically`.
     UpdatesAutomatic(bool),
+    /// `Automatically update provider CLIs`.
+    ProviderUpdatesAutomatic(bool),
     /// `Keep crash reports`.
     KeepCrashReports(bool),
     /// `Editor that opens files`.

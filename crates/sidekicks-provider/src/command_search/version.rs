@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use sidekicks_platforms::{
     FileFacts, PathRules, ProgramStart, Spawner, check_private_run_folder, file_facts,
-    isolated_service_environment, windows_drive_mounts, wsl,
+    isolated_service_environment, wsl,
 };
 use sidekicks_std::child_run::run_child_to_reap;
 
@@ -24,6 +24,8 @@ use crate::spawned_version::start_resolved_build;
 pub(crate) struct VersionProgram {
     /// The name selected before following links to a specific release.
     pub(crate) candidate: PathBuf,
+    /// The fallback folder prepended to the login PATH, when used.
+    pub(crate) folder: Option<String>,
     build: PathBuf,
     facts: FileFacts,
     /// The launcher's own start, before a native service resolves its vendor program.
@@ -36,11 +38,12 @@ pub(crate) struct VersionProgram {
 impl VersionProgram {
     /// Capture the configured command, the shim's runtime and script and the effective
     /// provider binary. Only the runtime inputs for an isolated probe are cached.
-    pub(super) fn select(
+    pub(crate) fn select(
         scope: &CommandScope,
         candidate: &Path,
         build: &Path,
         mut runtime: Vec<(String, String)>,
+        folder: Option<&str>,
         native: Option<ResolveNativeProgram>,
     ) -> io::Result<Option<Self>> {
         let facts = file_facts(build)?;
@@ -49,12 +52,16 @@ impl VersionProgram {
             return Ok(None);
         };
         // A launcher replaced by its native vendor binary needs no interpreter.
-        // The distribution starts its own scripts directly through the guest channel.
-        if !scope.guest && start == launcher {
+        if start == launcher {
             launcher.resolve_env_node(facts, |name| scope.candidates(name, &runtime).next())?;
             if start != launcher {
                 // Keep the script's execute check when invoking Node directly.
                 if scope.executable(build)?.as_deref() != Some(build) {
+                    return Err(changed());
+                }
+                if scope.guest
+                    && scope.executable(&launcher.program)?.as_ref() != Some(&launcher.program)
+                {
                     return Err(changed());
                 }
                 start = launcher.clone();
@@ -68,6 +75,7 @@ impl VersionProgram {
             .collect::<io::Result<_>>()?;
         Ok(Some(Self {
             candidate: candidate.to_owned(),
+            folder: folder.map(str::to_owned),
             build: build.to_owned(),
             facts,
             launcher,
@@ -89,9 +97,31 @@ impl VersionProgram {
             .ok_or_else(changed)
     }
 
-    /// The installation reading and the guarded run use one observation.
-    pub(crate) fn build_facts(&self) -> FileFacts {
-        self.facts
+    /// Stable input to installation checks and command comparisons. Store only
+    /// the digest, never the values from the user's login environment.
+    pub(crate) fn execution(&self) -> io::Result<[u8; 32]> {
+        let mut hash = blake3::Hasher::new();
+        serde_json::to_writer(
+            &mut hash,
+            &(
+                &self.facts,
+                &self.launcher.program,
+                &self.launcher.leading_arguments,
+                &self.start.program,
+                &self.start.leading_arguments,
+                &self.launched,
+                &self.runtime,
+            ),
+        )
+        .map_err(io::Error::other)?;
+        Ok(*hash.finalize().as_bytes())
+    }
+
+    /// Only the native service adds its own PATH to the login search.
+    pub(crate) fn lookup_path(&self) -> Option<String> {
+        PathRules::NATIVE
+            .environment_value(&self.runtime, "PATH")
+            .map(str::to_owned)
     }
 
     /// Re-resolve the same link, Node shim and vendor package after queueing,
@@ -101,15 +131,7 @@ impl VersionProgram {
         spawner: &Spawner,
         native: Option<ResolveNativeProgram>,
     ) -> io::Result<()> {
-        let scope = if let Ok(runtime) = wsl::guest_folders(spawner) {
-            runtime.verify()?;
-            CommandScope {
-                skipped: windows_drive_mounts()?.into(),
-                guest: true,
-            }
-        } else {
-            CommandScope::default()
-        };
+        let scope = CommandScope::at_launch(spawner)?;
         let build = scope.target(&self.candidate)?.ok_or_else(changed)?;
         if build != self.build {
             return Err(changed());
@@ -119,6 +141,7 @@ impl VersionProgram {
             &self.candidate,
             &build,
             runtime_environment(&self.runtime),
+            self.folder.as_deref(),
             native,
         )?;
         if now.as_ref() != Some(self) {
@@ -129,7 +152,7 @@ impl VersionProgram {
 }
 
 /// The captured inputs shared by launcher resolution, isolated probes and their rechecks.
-pub(super) fn runtime_environment(environment: &[(String, String)]) -> Vec<(String, String)> {
+pub(crate) fn runtime_environment(environment: &[(String, String)]) -> Vec<(String, String)> {
     [
         "PATHEXT",
         "NODE_PATH",

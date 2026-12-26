@@ -8,9 +8,8 @@
 // readiness from a percent, and only `downloading` carries one and renders a bar. A failure the
 // updater reports offers `Try again`, which does the failed step again. A control whose call
 // fails draws a fixed line for that control under the controls, which stay drawn. Under the
-// read-out sits the switch for the machine setting `updatesAutomatic`, whose row stands with its
-// label from the first frame and shows the switch only once the settings file has been read; its
-// `Loading…` reads the page's one loading delay.
+// read-out, app update checks and automatic provider CLI installs have independent switches.
+// Each row uses the page's shared settings loading delay.
 
 import { useState, type ReactNode } from "react";
 import type { UpdateFailedStep } from "#shared/preload-api.js";
@@ -47,7 +46,7 @@ export interface UpdatesBlockProps {
   readonly onReadAgain: () => void;
   /** The updater's controls the block's presses call. */
   readonly updater: UpdaterCalls;
-  /** The machine settings the automatic-check switch reads and writes. */
+  /** The shared machine settings for the app and provider update switches. */
   readonly preferences: Pick<
     MachineSettingsBinding,
     "snapshot" | "settings" | "isPending" | "refusalFor" | "choose" | "retry" | "readAgain"
@@ -56,7 +55,7 @@ export interface UpdatesBlockProps {
   readonly isPastLoadingDelay: boolean;
 }
 
-/** The updater's state, the controls that ask it to move, and the automatic-check switch. */
+/** The app updater and the two independent update preferences. */
 export function UpdatesBlock(props: UpdatesBlockProps): ReactNode {
   const { reading, updater, preferences } = props;
   const clock = useClock();
@@ -77,7 +76,7 @@ export function UpdatesBlock(props: UpdatesBlockProps): ReactNode {
   };
 
   return (
-    <section className="meridian-settings-page__block" aria-label="Application updates">
+    <section className="meridian-settings-page__block" aria-label={UPDATES_HEADING}>
       <div className="meridian-settings-updates">
         <div className="meridian-settings-updates__status">
           <h3 className="meridian-settings-page__section-head">{UPDATES_HEADING}</h3>
@@ -142,6 +141,12 @@ export function UpdatesBlock(props: UpdatesBlockProps): ReactNode {
         preferences={preferences}
         member="updatesAutomatic"
         control={GENERAL_CONTROLS.checkForUpdatesAutomatically}
+        isPastLoadingDelay={props.isPastLoadingDelay}
+      />
+      <MachineSettingSwitchRow
+        preferences={preferences}
+        member="providerUpdatesAutomatic"
+        control={GENERAL_CONTROLS.automaticallyUpdateProviderClis}
         isPastLoadingDelay={props.isPastLoadingDelay}
       />
     </section>

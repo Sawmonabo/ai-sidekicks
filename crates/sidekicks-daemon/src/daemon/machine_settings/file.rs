@@ -582,6 +582,9 @@ fn apply_change(
 ) -> Result<MachineSettings, MachineSettingsFileError> {
     match change {
         MachineSettingsChange::UpdatesAutomatic(value) => settings.updates_automatic = value,
+        MachineSettingsChange::ProviderUpdatesAutomatic(value) => {
+            settings.provider_updates_automatic = value;
+        }
         MachineSettingsChange::KeepCrashReports(value) => settings.keep_crash_reports = value,
         MachineSettingsChange::EditorId(value) => settings.editor_id = value,
         MachineSettingsChange::CommandApprovals(value) => settings.command_approvals = value,
