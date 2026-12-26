@@ -24,6 +24,7 @@ use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
+use sidekicks_store::database::writer::messages::WriteRead;
 
 use super::{HealthObservation, ProviderAccountRegistry, RegisteredAccount, StoredValueRefused};
 use crate::account::credential_home::CredentialHome;
@@ -200,6 +201,14 @@ pub fn query_registered_account(
         .prepare_cached(&SELECT_ACCOUNT_SQL)?
         .query_row([account_id.as_str()], read_account)
         .optional()
+}
+
+// Every account the write changed must still be registered in its own savepoint.
+pub(super) fn read_written_account(
+    reader: &WriteRead<'_>,
+    account_id: &str,
+) -> rusqlite::Result<RegisteredAccount> {
+    reader.query_row(&SELECT_ACCOUNT_SQL, [account_id], read_account)
 }
 
 impl RegisteredAccount {

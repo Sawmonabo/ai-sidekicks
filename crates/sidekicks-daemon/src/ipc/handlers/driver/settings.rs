@@ -25,6 +25,7 @@ use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
 use sidekicks_ipc::stream::feed::{Feed, SendGate};
+use sidekicks_provider::account::registry::publication::AccountUpdate;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 mod changes;
 mod plugin;
@@ -58,7 +59,7 @@ struct SectionFeed {
     sources: Arc<DriverMethodSources>,
     settings: watch::Receiver<MachineSettings>,
     capabilities: watch::Receiver<()>,
-    accounts: broadcast::Receiver<ProviderAccountNotification>,
+    accounts: broadcast::Receiver<AccountUpdate>,
     stops: watch::Receiver<ProviderCompactionStops>,
     inputs: SectionSettings,
     installations: Arc<Installations>,
@@ -209,9 +210,9 @@ impl Feed for SectionFeed {
                             return Ok(None);
                         }
                     }
-                    notification = self.accounts.recv() => match notification {
-                        Ok(ProviderAccountNotification::AccountChanged { .. }
-                            | ProviderAccountNotification::AccountRemoved { .. })
+                    row = self.accounts.recv() => match row.map(AccountUpdate::into_notification) {
+                        Ok(Some(ProviderAccountNotification::AccountChanged { .. }
+                            | ProviderAccountNotification::AccountRemoved { .. }) | None)
                         | Err(RecvError::Lagged(_)) => {}
                         Err(RecvError::Closed) => return Ok(None),
                         Ok(_) => continue,

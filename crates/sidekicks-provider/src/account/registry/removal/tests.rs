@@ -152,6 +152,7 @@ impl Fixture {
                 &self.custody,
                 drivers,
                 &self.home_lock,
+                |_, _, _| {},
             )
             .await
     }

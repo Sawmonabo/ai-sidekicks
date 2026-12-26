@@ -36,6 +36,7 @@ use sidekicks_provider::account::observer::{
     AccountLiveTurns, AccountTurnObserver, ProviderAccountObserver, ProviderAccountObserverDeps,
 };
 use sidekicks_provider::account::registry::ProviderAccountRegistry;
+use sidekicks_provider::account::registry::publication::AccountUpdate;
 use sidekicks_provider::account::resolver::ProviderAccounts;
 use sidekicks_provider::account::sign_in::{
     AccountsInFlight, ProviderAccountNotificationPublisher, ProviderSignInBroker,
@@ -334,6 +335,7 @@ pub(crate) async fn build_provider_account_plane(
     ));
     let account_switch = Arc::new(AccountSwitch::new(AccountSwitchDeps {
         accounts: Arc::clone(&registry),
+        publisher: Arc::clone(&publisher),
         accounts_in_flight: Arc::clone(&accounts_in_flight),
         account_reader: Arc::clone(&reader),
         switch_legs,
@@ -541,7 +543,7 @@ impl ProviderAccountObservation {
     }
 
     /// A subscription to the account notices, reading every one published from this call on.
-    pub(crate) fn account_notices(&self) -> broadcast::Receiver<ProviderAccountNotification> {
+    pub(crate) fn account_notices(&self) -> broadcast::Receiver<AccountUpdate> {
         self.publisher.subscribe()
     }
 

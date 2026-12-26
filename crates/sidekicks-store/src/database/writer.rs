@@ -431,37 +431,6 @@ impl DatabaseWriter {
         }
     }
 
-    /// Queues `job` and returns at once, with no await before the send, so a caller can queue
-    /// inside a lock and await the write outside it. `on_commit` runs once the write commits. The
-    /// writer's thread measures the write's statements on the meter of the metered run whose task
-    /// queues it, if any. Fails at once for an ended writer and for a write larger than the queue.
-    pub fn enqueue(
-        &self,
-        job: WriteJob,
-        on_commit: Option<CommitHook>,
-    ) -> Result<PendingWrite, WriteError> {
-        if let Some(reason) = self.shared.end_reason() {
-            return Err(WriteError::Ended(reason));
-        }
-        let size = job.events.len().max(1);
-        if size > WRITE_QUEUE_CAPACITY {
-            return Err(WriteError::TooLarge { size });
-        }
-        let (reply, answer) = oneshot::channel();
-        self.messages
-            .send(QueueMessage::Write(WriteRequest {
-                job: MeteredWrite {
-                    job,
-                    meter: ProcessorMeter::of_current_run(),
-                },
-                size,
-                on_commit,
-                reply,
-            }))
-            .map_err(|_unsent| WriteError::Closed)?;
-        Ok(PendingWrite { answer })
-    }
-
     /// Runs `statements` in order as one write and returns what each did once it committed. Fails
     /// with [`WriteError::Refused`] when a statement's row count is not the one it expected, and as
     /// [`DatabaseWriter::enqueue`] does; either way none of it is kept.
@@ -741,7 +710,11 @@ impl WriteError {
                 statement_index,
                 source,
             }) => Some((*statement_index, source)),
-            Self::Failed(WriteJobFailure::Savepoint(_) | WriteJobFailure::EventRow(_))
+            Self::Failed(
+                WriteJobFailure::Savepoint(_)
+                | WriteJobFailure::Read(_)
+                | WriteJobFailure::EventRow(_),
+            )
             | Self::Refused { .. }
             | Self::BatchFailed(_)
             | Self::TooLarge { .. }

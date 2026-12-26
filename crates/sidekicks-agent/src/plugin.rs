@@ -13,13 +13,14 @@ use sidekicks_contracts::plugin::{
     PluginRef, PluginSummary, PluginToken, PluginUninstallResponse,
 };
 use sidekicks_contracts::provider::account::record::{
-    ProviderAccount, ProviderAccountNotification, ProviderSignInOutcome,
+    ProviderAccount, ProviderAccountNotification as Notification, ProviderSignInOutcome,
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::True;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::account::registry::ProviderAccountRegistry;
+use sidekicks_provider::account::registry::publication::AccountUpdate;
 use sidekicks_provider::driver::contract::ProviderDriver;
 pub use sidekicks_provider::driver::plugin::PluginRoot;
 use sidekicks_provider::driver::plugin::{
@@ -62,7 +63,7 @@ impl PluginLibrary {
     pub async fn start(
         providers: Arc<ProviderRegistry>,
         accounts: Arc<ProviderAccountRegistry>,
-        account_updates: broadcast::Receiver<ProviderAccountNotification>,
+        account_updates: broadcast::Receiver<AccountUpdate>,
         stop: CancellationToken,
     ) -> Result<Arc<Self>, HandlerError> {
         let library = Arc::new(Self {
@@ -111,9 +112,15 @@ impl PluginLibrary {
                     let mut force = false;
                     loop {
                         {
-                            let Some(library) = library.upgrade() else { break };
-                            if let Err(error) = library.refresh(&id,force).await {
-                                tracing::warn!(%error, provider=id.as_str(), "Cannot refresh installed plugins");
+                            let Some(library) = library.upgrade() else {
+                                break;
+                            };
+                            if let Err(error) = library.refresh(&id, force).await {
+                                tracing::warn!(
+                                    %error,
+                                    provider = id.as_str(),
+                                    "Cannot refresh installed plugins"
+                                );
                             }
                         }
                         force = loop {
@@ -121,33 +128,51 @@ impl PluginLibrary {
                                 notice = changes.recv() => match notice {
                                     None => return,
                                     Some(RegistryNotice::Failed(error)) => {
-                                        tracing::error!(%error, "The plugin installation watch stopped");
+                                        tracing::error!(
+                                            %error, "The plugin installation watch stopped"
+                                        );
                                         return;
                                     }
-                                    Some(RegistryNotice::Changed(_) | RegistryNotice::Incomplete) => break false,
+                                    Some(RegistryNotice::Changed(_)
+                                        | RegistryNotice::Incomplete) => break false,
                                 },
-                                notice = notices.recv() => match notice {
-                                    Ok(ProviderAccountNotification::AccountChanged {account}) => {
+                                row = notices.recv() => match row
+                                    .map(AccountUpdate::into_notification)
+                                {
+                                    Ok(Some(Notification::AccountChanged { account })) => {
                                         let (provider,account,generation) = match account {
-                                            ProviderAccount::Observed(entry) => (entry.provider,entry.account_id,entry.credential_generation),
-                                            ProviderAccount::Undecided(entry) => (entry.provider,entry.account_id,entry.credential_generation),
+                                            ProviderAccount::Observed(entry) => (
+                                                entry.provider,
+                                                entry.account_id,
+                                                entry.credential_generation,
+                                            ),
+                                            ProviderAccount::Undecided(entry) => (
+                                                entry.provider,
+                                                entry.account_id,
+                                                entry.credential_generation,
+                                            ),
                                         };
-                                        if provider == id && known.insert(account,generation) != Some(generation) {break true;}
+                                        if provider == id
+                                            && known.insert(account, generation) != Some(generation)
+                                        {
+                                            break true;
+                                        }
                                     }
-                                    Ok(ProviderAccountNotification::AccountRemoved {account_id}) => {
+                                    Ok(Some(Notification::AccountRemoved { account_id })) => {
                                         known.remove(&account_id);
                                     }
-                                    Ok(ProviderAccountNotification::SignInCompleted {
+                                    Ok(Some(Notification::SignInCompleted {
                                         account_id,outcome:ProviderSignInOutcome::Succeeded,..
-                                    }) if known.contains_key(&account_id) => break true,
-                                    Ok(_) => {}
-                                    Err(RecvError::Lagged(_)) => break true,
+                                    })) if known.contains_key(&account_id) => break true,
+                                    Ok(Some(_)) => {}
+                                    Ok(None) | Err(RecvError::Lagged(_)) => break true,
                                     Err(RecvError::Closed) => return,
                                 }
                             }
                         };
                     }
-                }).await;
+                })
+                .await;
             });
         }
         Ok(library)

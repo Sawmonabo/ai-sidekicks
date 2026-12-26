@@ -200,7 +200,8 @@ pub async fn import_memory(
         },
     );
     registry.record_memory_import(&account_id, &outcome).await?;
-    let updated = registry.read(account_id).await?;
+    let publication = registry.publication().await;
+    let updated = publication.read(account_id).await?;
     publish(&updated);
     Ok(outcome)
 }

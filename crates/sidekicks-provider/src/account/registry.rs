@@ -42,10 +42,13 @@ use sidekicks_store::database::statement::{
     DATABASE_NOW_SQL, StatementBindings, StatementResult, WriteStatement, nullable_text_binding,
     text_binding,
 };
+use sidekicks_store::database::stored_column::returned_text;
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 
 pub use self::distribution::HomePlacements;
-use self::record::{query_accounts, query_registered_account};
+use self::record::{
+    ACCOUNT_HEALTH_SQL, query_accounts, query_registered_account, read_written_account,
+};
 use self::tokens::SealedTokens;
 use crate::account::credential_home::marks::{ACCOUNT_ID_BYTES, MarkedHome, clear_minted_mark};
 use crate::account::credential_home::{
@@ -54,6 +57,7 @@ use crate::account::credential_home::{
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::memory_import::MemoryImportError;
 use crate::account::observed_auth_modes::ObservedAuthModes;
+use crate::account::resolver::registered_account_guard;
 use crate::account::sign_in::ProviderAccountNotificationPublisher;
 use crate::account::usage_turns::credential_generation_binding;
 use crate::driver::contract::account::{ObservedAccountIdentity, ProviderAccountLegs};
@@ -62,6 +66,7 @@ use crate::wsl::{GuestHome, prepare_home};
 
 mod distribution;
 mod health;
+pub mod publication;
 pub(crate) mod read_hold;
 pub mod record;
 pub mod removal;
@@ -89,13 +94,25 @@ static INSERT_ACCOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+// A background read already underway can still report a lost sign-in during the folder check.
+// A target held by sign-in or reset defers this check until the hold ends.
+static SIGN_IN_GONE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT 1 FROM provider_accounts
+          WHERE account_id = @account_id AND {ACCOUNT_HEALTH_SQL} = @refused_health"
+    )
+});
+
+// A removal can hand the mark to another account while a switch prepares its moves.
+// Return the id of the account that actually lost the mark.
 static CLEAR_CURRENT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE provider_accounts
      SET is_default = 0, updated_at = {DATABASE_NOW_SQL}
    WHERE is_default = 1
      AND account_id != @account_id
-     AND provider = (SELECT provider FROM provider_accounts WHERE account_id = @account_id)"
+     AND provider = @provider
+  RETURNING account_id"
     )
 });
 
@@ -103,7 +120,7 @@ static SET_CURRENT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE provider_accounts
      SET is_default = 1, updated_at = {DATABASE_NOW_SQL}
-   WHERE account_id = @account_id AND removal_intent = 0"
+   WHERE account_id = @account_id AND removal_intent = 0 AND is_default = 0"
     )
 });
 
@@ -203,6 +220,17 @@ pub struct AccountSettingsChange {
     pub wake_for_window_start_enabled: Option<bool>,
 }
 
+/// The account now current and the account the same write cleared, if any.
+#[derive(Debug)]
+pub struct CurrentAccountMark {
+    /// The target with its default mark.
+    pub account: RegisteredAccount,
+    /// The previous default with its mark cleared.
+    pub left: Option<RegisteredAccount>,
+    /// False when the target already held the mark.
+    pub is_moved: bool,
+}
+
 /// The name the person typed for an account added from a pasted token or API key.
 pub type StoredDisplayLabel = FreeFormText<PROVIDER_ACCOUNT_DISPLAY_LABEL_MAX_LEN>;
 
@@ -261,6 +289,7 @@ pub struct ProviderAccountRegistry {
     pub(super) sealed_tokens: Arc<SealedTokens>,
     pub(super) find_descriptor: ProviderDescriptorLookup,
     publisher: Option<Arc<dyn ProviderAccountNotificationPublisher>>,
+    publications: tokio::sync::Mutex<publication::Choices>,
 }
 
 /// A stored value its type refuses: a damaged row, never a caller's input.
@@ -286,10 +315,11 @@ impl ProviderAccountRegistry {
             observed_auth_modes: Arc::default(),
             find_descriptor,
             publisher: None,
+            publications: tokio::sync::Mutex::default(),
         }
     }
 
-    /// Publishes the account's updated home list when a distribution creates its first home.
+    /// Publishes distribution homes and signals when a committed change requires a fresh list.
     #[must_use]
     pub fn with_notification_publisher(
         mut self,
@@ -517,32 +547,63 @@ impl ProviderAccountRegistry {
             .await
     }
 
-    /// Makes `account_id` its provider's current account: the provider's mark cleared, then set
-    /// on it, in one write. Fails with [`ProviderAccountRegistryError::NotFound`] for an account
-    /// not registered or being removed, and with [`ProviderAccountRegistryError::CurrentConflict`]
-    /// when the one-current index refuses the mark; either keeps the old mark.
+    /// Move `provider`'s default and read both changed accounts within the same write. A missing
+    /// target, a competing mark or an unreadable row rolls back the whole change. A lost
+    /// sign-in leaves the mark untouched and returns `None` unless the switch defers that check.
     pub async fn make_current(
         &self,
-        account_id: ProviderAccountId,
-    ) -> Result<RegisteredAccount, ProviderAccountRegistryError> {
-        let bindings =
-            StatementBindings::Named(vec![text_binding("@account_id", account_id.as_str())]);
-        self.writer
-            .write(vec![
-                WriteStatement {
-                    sql: Cow::Borrowed(CLEAR_CURRENT_SQL.as_str()),
-                    bindings: bindings.clone(),
-                    expected_row_count: None,
-                },
-                WriteStatement {
-                    sql: Cow::Borrowed(SET_CURRENT_SQL.as_str()),
-                    bindings,
-                    expected_row_count: Some(1),
-                },
-            ])
-            .await
-            .map_err(current_refusal_or_failure)?;
-        self.read(account_id).await
+        account_id: &ProviderAccountId,
+        provider: &ProviderId,
+        defers_login_check: bool,
+    ) -> Result<Option<CurrentAccountMark>, ProviderAccountRegistryError> {
+        let id = text_binding("@account_id", account_id.as_str());
+        let refused = (!defers_login_check).then_some(<&'static str>::from(
+            ProviderAccountHealthState::ReauthRequired,
+        ));
+        let statements = vec![
+            registered_account_guard(account_id, provider),
+            WriteStatement {
+                sql: Cow::Borrowed(SIGN_IN_GONE_SQL.as_str()),
+                bindings: StatementBindings::Named(vec![
+                    id.clone(),
+                    nullable_text_binding("@refused_health", refused),
+                ]),
+                expected_row_count: Some(0),
+            },
+            WriteStatement {
+                sql: Cow::Borrowed(CLEAR_CURRENT_SQL.as_str()),
+                bindings: StatementBindings::Named(vec![
+                    id.clone(),
+                    text_binding("@provider", provider.as_str()),
+                ]),
+                expected_row_count: None,
+            },
+            WriteStatement {
+                sql: Cow::Borrowed(SET_CURRENT_SQL.as_str()),
+                bindings: StatementBindings::Named(vec![id]),
+                expected_row_count: None,
+            },
+        ];
+        let target = account_id.clone();
+        let placed = self
+            .writer
+            .write_and_read(statements, move |reader, results| {
+                let left = results[2]
+                    .rows
+                    .first()
+                    .map(|row| read_written_account(&reader, returned_text(row, 0)?))
+                    .transpose()?;
+                Ok(CurrentAccountMark {
+                    account: read_written_account(&reader, target.as_str())?,
+                    left,
+                    is_moved: results[3].row_count == 1,
+                })
+            })
+            .await;
+        match placed {
+            Err(error) if error.refused_statement_index() == Some(1) => Ok(None),
+            other => other.map(Some).map_err(current_refusal_or_failure),
+        }
     }
 
     /// Store the available reset count, or none if the provider omitted it.
@@ -634,10 +695,12 @@ impl ProviderAccountRegistry {
         change: AccountSettingsChange,
     ) -> Result<RegisteredAccount, ProviderAccountRegistryError> {
         self.writer
-            .write(vec![settings_statement(&account_id, &change)])
+            .write_and_read(
+                vec![settings_statement(&account_id, &change)],
+                move |reader, _| read_written_account(&reader, account_id.as_str()),
+            )
             .await
-            .map_err(label_refusal_or_failure)?;
-        self.read(account_id).await
+            .map_err(label_refusal_or_failure)
     }
 
     // Runs `statements` as one write, a refused count answering that no registered account

@@ -12,7 +12,9 @@ use sidekicks_provider::driver::test_registry::first_provider;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
 
-use super::{HealthObservation, HealthObserver, ScriptedMove, WireInstant, actor, fixture};
+use super::{
+    HealthObservation, HealthObserver, ScriptedMove, SwitchTarget, WireInstant, actor, fixture,
+};
 
 // The longest the test waits for the switch's task.
 const SWITCH_WAIT: Duration = Duration::from_secs(10);
@@ -48,13 +50,17 @@ async fn a_switch_holds_its_account_in_flight_until_every_move_has_landed() {
 
     fixture
         .switch
-        .make_current(to.clone(), actor())
+        .make_current(SwitchTarget::Manual(to.clone()), actor())
         .await
         .expect("the switch is made");
     let holder_handles = fixture.switch.locks.handle_count(&first_provider());
     let second_switch = Arc::clone(&fixture.switch);
     let second_to = to.clone();
-    let second = tokio::spawn(async move { second_switch.make_current(second_to, actor()).await });
+    let second = tokio::spawn(async move {
+        second_switch
+            .make_current(SwitchTarget::Manual(second_to), actor())
+            .await
+    });
     fixture
         .switch
         .locks
@@ -104,12 +110,12 @@ async fn a_switch_onto_an_account_signing_in_moves_the_mark_at_once() {
 
     let made = fixture
         .switch
-        .make_current(to.clone(), actor())
+        .make_current(SwitchTarget::Manual(to.clone()), actor())
         .await
         .expect("a switch onto an account signing in is made");
 
-    assert!(made.is_mark_moved);
-    assert_eq!(made.account.account_id, to);
+    assert!(made.mark.is_moved);
+    assert_eq!(made.mark.account.account_id, to);
     assert_eq!(fixture.current().await, std::slice::from_ref(&to));
     assert_eq!(made.moving_sessions, [session]);
     drop(

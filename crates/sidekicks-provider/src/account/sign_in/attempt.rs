@@ -29,6 +29,7 @@ use super::{
 };
 use crate::account::credential_home::{CredentialHome, make_missing_credential_home};
 use crate::account::errors::ProviderAccountRegistryError;
+use crate::account::registry::publication::AccountUpdate;
 use crate::account::registry::{
     HealthObservation, MintedAccount, ProviderAccountRegistry, RegisteredAccount,
 };
@@ -58,6 +59,8 @@ pub(super) struct Reservation {
     pub(super) minted: Option<MintedAccount>,
     /// A registered account's credential selection at the start of the flow.
     pub(super) started: Option<Registration>,
+    /// A committed row could not be published. End the stream only after the attempt's reply.
+    pub(super) needs_resync: bool,
 }
 
 /// The sign-in kind may change only as a result of settling this attempt.
@@ -85,8 +88,8 @@ struct Attempt {
 impl Reservation {
     // Takes the account's home once a renewal running there has ended, marks it as signing in,
     // makes a registered account's home again where it went missing and notes its credential
-    // generation, starts the flow on `arm` in it, lets the home go and answers the caller whether the
-    // flow started, then runs the attempt to its end. A caller that stopped waiting before the home
+    // generation, starts the flow on `arm` in it, lets the home go and answers whether the flow
+    // started, then runs the attempt to its end. A caller that stopped waiting before the home
     // was free, or the broker's stop meanwhile, starts nothing. If the caller disappears
     // before the opening reply, cancel the flow and wait for its actual end.
     pub(super) async fn run_attempt(
@@ -181,6 +184,7 @@ impl Reservation {
                     self.with_attempt(|attempt| attempt.stage = AttemptStage::Settling);
                     self.invalidate().await;
                     opening.fail(error.into());
+                    self.resync_failed_start();
                     if settlement.await.is_err() {
                         self.retain_until_shutdown().await;
                     } else {
@@ -195,6 +199,7 @@ impl Reservation {
                         self.discard_result(legs.as_ref()).await;
                     } else {
                         let _settled = self.observe(Some(legs.as_ref())).await;
+                        self.resync_failed_start();
                     }
                 }
                 self.release(start.may_have_launched()).await;
@@ -223,6 +228,13 @@ impl Reservation {
         attempt
             .run(legs, input, code_prompts, completion, unheard)
             .await;
+    }
+
+    // A failed launch has no SignInCompleted event to wait for.
+    fn resync_failed_start(&self) {
+        if self.needs_resync {
+            self.services.publisher.send_update(AccountUpdate::Resync);
+        }
     }
 
     fn with_attempt<T>(&self, update: impl FnOnce(&mut LiveAttempt) -> T) -> T {
@@ -369,6 +381,7 @@ impl Attempt {
         let publisher = Arc::clone(&reservation.services.publisher);
         let attempt_id = reservation.attempt_id.clone();
         let account_id = reservation.account_id.clone();
+        let needs_resync = reservation.needs_resync;
         // A cancel may arrive before the notification reaches its subscriber.
         lock(&reservation.services.attempts).remember(attempt_id.clone(), outcome);
         let retained = retain.then_some(reservation);
@@ -378,6 +391,9 @@ impl Attempt {
             outcome,
             failure_reason,
         });
+        if needs_resync {
+            publisher.send_update(AccountUpdate::Resync);
+        }
         if let Some(reservation) = retained {
             reservation.retain_until_shutdown().await;
         }
@@ -555,50 +571,45 @@ impl Reservation {
                     .map(|_| ()),
             ),
         };
-        let changed = match &written {
-            Some(Ok(())) => {
-                if observation.is_account_named {
-                    reservation.minted = None;
+        if let Some(Ok(())) = &written {
+            if observation.is_account_named {
+                reservation.minted = None;
+            }
+            let publication = registry.publication().await;
+            // A resync closes the subscription. Defer it until the terminal result has
+            // reached the same broadcast, even for an attempt whose writer must be retained.
+            match registry.read(reservation.account_id.clone()).await {
+                Ok(account)
+                    if account.provider == reservation.provider
+                        && account.credential_home == reservation.home =>
+                {
+                    reservation
+                        .services
+                        .publisher
+                        .send_update(publication.health(&account, observation.is_account_named));
+                    if observation.is_account_named {
+                        reservation.services.watcher.watch_signed_in(&account);
+                    }
                 }
-                match registry.read(reservation.account_id.clone()).await {
-                    Ok(account)
-                        if account.provider == reservation.provider
-                            && account.credential_home == reservation.home =>
-                    {
-                        Some(account)
-                    }
-                    Ok(_) => None,
-                    Err(error) => {
-                        tracing::warn!(
-                            error = &error as &(dyn Error + 'static),
-                            "a signed-in account was not read, so it is not published or observed \
+                Ok(_) => reservation.needs_resync = true,
+                Err(error) => {
+                    reservation.needs_resync = true;
+                    tracing::warn!(
+                        error = &error as &(dyn Error + 'static),
+                        "a signed-in account was not read, so it is not published or observed \
                              until the next start"
-                        );
-                        None
-                    }
+                    );
                 }
             }
-            Some(Err(_)) | None => None,
-        };
+        }
         // A known completion can wake renewal now. During invalidation the
         // reservation keeps this barrier until the original writer has stopped.
         if legs.is_some() {
             reservation.with_attempt(|attempt| drop(attempt.signing_in.take()));
         }
         drop(hold);
-        if let Some(account) = &changed {
-            reservation
-                .services
-                .publisher
-                .publish(ProviderAccountNotification::AccountChanged {
-                    account: account.to_provider_account(),
-                });
-        }
         match written {
             Some(Ok(())) if observation.is_account_named => {
-                if let Some(account) = &changed {
-                    reservation.services.watcher.watch_signed_in(account);
-                }
                 (ProviderSignInOutcome::Succeeded, None)
             }
             Some(Ok(())) | None => (ProviderSignInOutcome::Failed, Some(failure_reason)),

@@ -54,7 +54,7 @@ pub(super) fn register_provider_account_memory_import(
                     Arc::clone(legs),
                     account.account_id,
                     &context.cancellation,
-                    |updated| sources.publish_change(method, &device, updated),
+                    |updated| sources.publisher.publish_change(method, &device, updated),
                 )
                 .await
                 .map_err(HandlerError::from)

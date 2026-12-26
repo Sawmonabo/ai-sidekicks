@@ -11,6 +11,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountNotification;
 use sidekicks_contracts::skill::{SkillId, SkillListEntry, SkillListResponse};
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::Spawner;
+use sidekicks_provider::account::registry::publication::AccountUpdate;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::DatabaseWriter;
@@ -85,7 +86,7 @@ pub struct SkillLibraryStart {
     /// Changes to the set of attached projects.
     pub attachments: snapshots::Receiver<()>,
     /// Changes to the selected account.
-    pub accounts: broadcast::Receiver<ProviderAccountNotification>,
+    pub accounts: broadcast::Receiver<AccountUpdate>,
     /// Stops file watching and releases every hold.
     pub stop: CancellationToken,
 }
@@ -206,8 +207,9 @@ impl SkillLibrary {
                         plugins_changed = true;
                         Vec::new()
                     }
-                    result = accounts.recv() => match result {
-                        Ok(ProviderAccountNotification::AccountChanged {..} | ProviderAccountNotification::AccountRemoved {..})
+                    result = accounts.recv() => match result.map(AccountUpdate::into_notification) {
+                        Ok(Some(ProviderAccountNotification::AccountChanged {..}
+                            | ProviderAccountNotification::AccountRemoved {..}) | None)
                         | Err(broadcast::error::RecvError::Lagged(_)) => {
                             accounts_changed=true;
                             Vec::new()

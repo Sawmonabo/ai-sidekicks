@@ -164,9 +164,18 @@ impl ProviderAccountRegistry {
         .await
         .map_err(io::Error::other)?;
         if let Some(publisher) = &self.publisher {
-            let updated = self
+            if let Err(error) = self
                 .check_guest_selection(account, place, Some(folder))
-                .await?;
+                .await
+            {
+                self.publication().await.resync();
+                return Err(error);
+            }
+            let publication = self.publication().await;
+            let updated = publication
+                .read(account.account_id.clone())
+                .await
+                .map_err(io::Error::other)?;
             publisher.publish(ProviderAccountNotification::AccountChanged {
                 account: updated.to_provider_account(),
             });

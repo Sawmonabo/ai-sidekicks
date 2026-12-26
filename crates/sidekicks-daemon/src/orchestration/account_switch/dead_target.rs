@@ -24,24 +24,12 @@ use super::AccountSwitch;
 type FailureReason = FreeFormText<PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN>;
 
 impl AccountSwitch {
-    // Refresh a stale login before the switch takes the account. Only the provider can
-    // supply a reason. The switch reads the resulting health once the account is held.
+    // Refresh the lost login that held up a switch. Only the provider can supply a reason.
     pub(super) async fn read_sign_in_again(
         &self,
-        account: &RegisteredAccount,
+        account_id: &ProviderAccountId,
     ) -> Option<FailureReason> {
-        if !matches!(
-            derive_account_readiness(account),
-            ProviderReadiness::ReauthRequired { .. }
-        ) {
-            return None;
-        }
-        match self
-            .deps
-            .observer
-            .check_now(account.account_id.clone())
-            .await
-        {
+        match self.deps.observer.check_now(account_id.clone()).await {
             Ok(AccountReadAnswer::Read(reading)) => match reading.observation {
                 Some(ProviderObservation::SignInGone { reason }) => reason,
                 _ => None,
@@ -49,7 +37,7 @@ impl AccountSwitch {
             Ok(AccountReadAnswer::Held { .. } | AccountReadAnswer::NotNow { .. }) => None,
             Err(error) => {
                 tracing::warn!(
-                    account_id = account.account_id.as_str(),
+                    account_id = account_id.as_str(),
                     error = &error as &(dyn Error + 'static),
                     "the sign-in of an account a switch names could not be read again, so the \
                      switch goes by its stored reading"
@@ -59,25 +47,25 @@ impl AccountSwitch {
         }
     }
 
-    // The observer or a concurrent sign-in may have changed health since the first read.
-    pub(super) async fn check_switch_target(
-        &self,
-        account_id: &ProviderAccountId,
-        reason: Option<FailureReason>,
-    ) -> Result<RegisteredAccount, HandlerError> {
-        let account = self.deps.accounts.read(account_id.clone()).await?;
-        self.refuse_dead_target(&account, reason).await?;
-        Ok(account)
-    }
-
-    // Refuses `account` as a target that cannot run: `provider.account.credentialHome.unavailable`
-    // for a home that cannot be used and `provider.account.notAuthenticated` for a sign-in its
-    // stored reading says is gone, each naming the account's own remedy, and as the folders' read
-    // answers otherwise.
+    // A deferred move checks both the home and the login as the sign-in left them.
     pub(super) async fn refuse_dead_target(
         &self,
         account: &RegisteredAccount,
-        provider_failure_detail: Option<FailureReason>,
+    ) -> Result<(), HandlerError> {
+        self.check_switch_home(account).await?;
+        if matches!(
+            derive_account_readiness(account),
+            ProviderReadiness::ReauthRequired { .. }
+        ) {
+            return Err(sign_in_gone(account, None));
+        }
+        Ok(())
+    }
+
+    // A missing home names the account's own remedy.
+    pub(super) async fn check_switch_home(
+        &self,
+        account: &RegisteredAccount,
     ) -> Result<(), HandlerError> {
         let folders = self
             .deps
@@ -100,18 +88,22 @@ impl AccountSwitch {
             }
             return Err(refused);
         }
-        if let ProviderReadiness::ReauthRequired { remedy, .. } = derive_account_readiness(account)
-        {
-            return Err(DomainError::new(
-                "The provider account's sign-in is gone",
-                RefusalCode::ProviderAccountNotAuthenticated,
-            )
-            .with_detail(ProviderAccountRemedyDetails {
-                remedy,
-                provider_failure_detail,
-            })
-            .into());
-        }
         Ok(())
     }
+}
+
+// The credential remedy is the same for a refused press and a delayed move.
+pub(super) fn sign_in_gone(
+    account: &RegisteredAccount,
+    provider_failure_detail: Option<FailureReason>,
+) -> HandlerError {
+    DomainError::new(
+        "The provider account's sign-in is gone",
+        RefusalCode::ProviderAccountNotAuthenticated,
+    )
+    .with_detail(ProviderAccountRemedyDetails {
+        remedy: credential_remedy(account),
+        provider_failure_detail,
+    })
+    .into()
 }

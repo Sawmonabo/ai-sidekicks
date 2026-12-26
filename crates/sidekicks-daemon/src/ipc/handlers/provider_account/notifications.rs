@@ -14,6 +14,7 @@ use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
 use sidekicks_ipc::stream::feed::{Feed, SendGate};
+use sidekicks_provider::account::registry::publication::AccountUpdate;
 use sidekicks_provider::account::sign_in::ProviderAccountNotificationPublisher;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
@@ -26,7 +27,7 @@ const NOTIFICATIONS_HELD: usize = 64;
 /// The account plane's notifications, broadcast to every open subscription; one with none open
 /// is heard by no one, since the notifications are wire-only and kept nowhere.
 pub(crate) struct ProviderAccountNotifications {
-    sender: broadcast::Sender<ProviderAccountNotification>,
+    sender: broadcast::Sender<AccountUpdate>,
 }
 
 /// A subscription that fell further behind the broadcast than it holds, so it missed
@@ -35,10 +36,14 @@ pub(crate) struct ProviderAccountNotifications {
 #[error("the subscription fell behind and missed {0} provider account notifications")]
 struct NotificationsMissed(u64);
 
+#[derive(Debug, thiserror::Error)]
+#[error("a changed account could not be read for the subscription")]
+struct AccountUnreadable;
+
 /// One subscription's notifications, each read only once its lane has credit; the broadcast holds
 /// what waits, so a slow reader costs at most the notifications the broadcast keeps.
 struct NotificationFeed {
-    notifications: broadcast::Receiver<ProviderAccountNotification>,
+    notifications: broadcast::Receiver<AccountUpdate>,
 }
 
 /// Registers `provider.account.subscribe` over `sources`' broadcast: each subscription reads every
@@ -72,15 +77,15 @@ impl ProviderAccountNotifications {
 
     /// A subscription that reads every notification published from this call on, missing the
     /// oldest once it falls further behind than the broadcast holds.
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<ProviderAccountNotification> {
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<AccountUpdate> {
         self.sender.subscribe()
     }
 }
 
 impl ProviderAccountNotificationPublisher for ProviderAccountNotifications {
-    fn publish(&self, notification: ProviderAccountNotification) {
+    fn send_update(&self, update: AccountUpdate) {
         // With no subscription open the send finds no receiver, which is no failure.
-        let _receivers = self.sender.send(notification);
+        let _receivers = self.sender.send(update);
     }
 }
 
@@ -97,7 +102,10 @@ impl Feed for NotificationFeed {
                 return Ok(None);
             }
             match self.notifications.recv().await {
-                Ok(notification) => Ok(Some(notification)),
+                Ok(update) => update
+                    .into_notification()
+                    .map(Some)
+                    .ok_or_else(|| HandlerError::Internal(Box::new(AccountUnreadable))),
                 // The account plane dropped its broadcast at the daemon's stop.
                 Err(RecvError::Closed) => Ok(None),
                 Err(RecvError::Lagged(missed)) => Err(HandlerError::Internal(Box::new(

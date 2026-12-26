@@ -60,7 +60,7 @@ use tokio::sync::watch;
 
 use self::stand_ins::{NoTokens, RecordedLevelMoves, RecordedSwitchLegs, ScriptedMove};
 use super::move_record::SessionAccountMoveRecord;
-use super::{AccountSwitch, AccountSwitchDeps, SessionLevelMoves};
+use super::{AccountSwitch, AccountSwitchDeps, SessionLevelMoves, SwitchTarget};
 use crate::daemon::schema::schema_parts;
 use crate::ipc::handlers::provider_account::notifications::ProviderAccountNotifications;
 
@@ -154,7 +154,10 @@ async fn a_dead_switch_target_is_refused_before_anything_moves(
         }
     };
 
-    let refused = fixture.switch.make_current(target.clone(), actor()).await;
+    let refused = fixture
+        .switch
+        .make_current(SwitchTarget::Manual(target.clone()), actor())
+        .await;
 
     let Err(HandlerError::Refused(refusal)) = refused else {
         panic!("the dead target was made current or failed otherwise");
@@ -227,14 +230,16 @@ async fn a_switch_moves_each_session_off_the_target_and_settles_each_lead_at_its
 
     let made = fixture
         .switch
-        .make_current(to.clone(), actor())
+        .make_current(SwitchTarget::Manual(to.clone()), actor())
         .await
         .expect("the switch is made");
     made.settled.await.expect("the moves settle");
 
-    assert_eq!(made.account.account_id, to);
+    assert_eq!(made.mark.account.account_id, to);
     assert_eq!(
-        made.left.map(|left| (left.account_id, left.is_default)),
+        made.mark
+            .left
+            .map(|left| (left.account_id, left.is_default)),
         Some((old.clone(), false))
     );
     let mut moved = vec![reviewed, refused, handed_back, hand_back_failed];
@@ -325,7 +330,7 @@ async fn a_pinned_session_gets_nothing_from_a_switch() {
 
     let made = fixture
         .switch
-        .make_current(to, actor())
+        .make_current(SwitchTarget::Manual(to), actor())
         .await
         .expect("the switch is made");
     made.settled.await.expect("the moves settle");
@@ -362,12 +367,12 @@ async fn a_switch_to_the_current_account_moves_a_session_left_on_another() {
 
     let made = fixture
         .switch
-        .make_current(current.clone(), actor())
+        .make_current(SwitchTarget::Manual(current.clone()), actor())
         .await
         .expect("the switch is made");
     made.settled.await.expect("the moves settle");
 
-    assert_eq!(made.left.map(|left| left.account_id), None);
+    assert_eq!(made.mark.left.map(|left| left.account_id), None);
     assert_eq!(made.moving_sessions, [left_behind]);
     assert_eq!(fixture.current().await, std::slice::from_ref(&current));
     let calls = lock(&fixture.legs.calls).clone();
@@ -432,9 +437,10 @@ async fn a_session_left_off_the_current_account_moves_onto_it(#[case] mark_left:
             lock(&fixture.legs.script).insert(left_behind, ScriptedMove::FirstRequestNeverComes);
             fixture
                 .accounts
-                .make_current(current.clone())
+                .make_current(&current, &first_provider(), false)
                 .await
-                .expect("the mark moves while the daemon is down");
+                .expect("the mark moves while the daemon is down")
+                .expect("the account is authenticated");
             tokio::time::timeout(
                 Duration::from_secs(10),
                 fixture.switch.follow_current_accounts(&actor()),
@@ -447,9 +453,10 @@ async fn a_session_left_off_the_current_account_moves_onto_it(#[case] mark_left:
             if matches!(mark_left, MarkLeft::BeforeRemoval) {
                 fixture
                     .accounts
-                    .make_current(current.clone())
+                    .make_current(&current, &first_provider(), false)
                     .await
-                    .expect("the mark moves, its session left behind");
+                    .expect("the mark moves, its session left behind")
+                    .expect("the account is authenticated");
             }
             let marked = fixture
                 .accounts
@@ -466,11 +473,16 @@ async fn a_session_left_off_the_current_account_moves_onto_it(#[case] mark_left:
                 .expect("the removed account's row goes");
             let made_current = matches!(mark_left, MarkLeft::ByRemoval).then(|| current.clone());
             assert_eq!(marked.new_current, made_current);
+            let choice = fixture
+                .accounts
+                .publication()
+                .await
+                .choose(&marked.provider);
             tokio::time::timeout(
                 Duration::from_secs(10),
                 fixture
                     .switch
-                    .follow_current_account(marked.provider, actor()),
+                    .follow_current_account(marked.provider, actor(), choice),
             )
             .await
             .expect("the moves land and the first request settles")
@@ -536,6 +548,7 @@ async fn fixture_switching_through(switch_legs: Option<Arc<dyn ProviderSwitchLeg
         Arc::new(ProviderAccounts::new(&accounts, Arc::new(NoTokens)));
     let clock: Arc<dyn WallClock> = Arc::new(TestWallClock::default());
     // No provider here has a limits read, so a switch's read of a sign-in fails.
+    let publisher = Arc::new(ProviderAccountNotifications::new());
     let observer = Arc::new(ProviderAccountObserver::new(ProviderAccountObserverDeps {
         registry: Arc::clone(&accounts),
         account_reader: Arc::clone(&account_reader),
@@ -560,12 +573,13 @@ async fn fixture_switching_through(switch_legs: Option<Arc<dyn ProviderSwitchLeg
         )),
         wall_clock: clock,
         wake_helper: None,
-        publisher: Arc::new(ProviderAccountNotifications::new()),
+        publisher: Arc::clone(&publisher) as _,
         request_held: Arc::new(PortRegistration::new("request held")),
         daemon_started_at: WireInstant::now(),
     }));
     let switch = Arc::new(AccountSwitch::new(AccountSwitchDeps {
         accounts: Arc::clone(&accounts),
+        publisher,
         accounts_in_flight: Arc::clone(&accounts_in_flight),
         account_reader,
         switch_legs: HashMap::from([(

@@ -21,8 +21,8 @@ use crate::database::statement::run_statement;
 use crate::database::writer::backup::{CopyOrder, LOCK_BOUND, ThreadServing, copy_database};
 use crate::database::writer::messages::{
     BatchAnswer, BatchFailure, CheckpointAnswer, CheckpointReport, CommitPosition, CommittedBatch,
-    FailedBatch, MeteredWrite, RequestedCheckpointAnswer, ThreadExit, ThreadRequest, WriteJob,
-    WriteJobFailure, WriteJobOutcome,
+    FailedBatch, MeteredWrite, RequestedCheckpointAnswer, ThreadExit, ThreadRequest,
+    WriteJobFailure, WriteJobOutcome, WriteRead,
 };
 use crate::database::writer::repack::repack;
 use crate::database::writer::{CommitRead, ThreadStop, is_interrupt, sqlite_error_code};
@@ -240,7 +240,7 @@ pub(super) fn serve_request(
 ) -> bool {
     match request {
         ThreadRequest::Batch { jobs, reply } => reply
-            .send(run_batch(connection, encoder, &jobs, stop, commits))
+            .send(run_batch(connection, encoder, jobs, stop, commits))
             .is_ok(),
         ThreadRequest::Checkpoint { mode, meter, reply } => {
             let checkpointed = ProcessorMeter::measure_on(meter.as_ref(), || {
@@ -342,7 +342,7 @@ fn requested_checkpoint(
 fn run_batch(
     connection: &Connection,
     encoder: &mut BodyEncoder,
-    jobs: &[MeteredWrite],
+    jobs: Vec<MeteredWrite>,
     stop: &ThreadStop,
     commits: &mut ThreadCommits,
 ) -> BatchAnswer {
@@ -376,7 +376,7 @@ fn run_batch(
 fn run_transaction(
     connection: &Connection,
     encoder: &mut BodyEncoder,
-    jobs: &[MeteredWrite],
+    jobs: Vec<MeteredWrite>,
     stop: &ThreadStop,
     outcomes: &mut Vec<WriteJobOutcome>,
 ) -> Result<(), Box<CleanupFailures<BatchFailure, rusqlite::Error>>> {
@@ -397,7 +397,7 @@ fn run_transaction(
         })?;
     // Every end below is explicit, so no drop runs SQL whose failure no one sees.
     transaction.set_drop_behavior(DropBehavior::Ignore);
-    for (job_index, write) in jobs.iter().enumerate() {
+    for (job_index, mut write) in jobs.into_iter().enumerate() {
         if stop.is_stopped() {
             return Err(Box::new(roll_back(
                 transaction,
@@ -406,8 +406,8 @@ fn run_transaction(
                 stop,
             )));
         }
-        let ended = ProcessorMeter::measure_on(write.meter.as_ref(), || {
-            run_job(&transaction, encoder, &write.job, stop)
+        let ended = ProcessorMeter::measure_on(write.meter.take().as_ref(), || {
+            run_job(&transaction, encoder, write, stop)
         });
         match ended {
             JobEnd::Settled(outcome) => outcomes.push(outcome),
@@ -507,7 +507,7 @@ fn batch_failure(
 fn run_job(
     connection: &Connection,
     encoder: &mut BodyEncoder,
-    job: &WriteJob,
+    write: MeteredWrite,
     stop: &ThreadStop,
 ) -> JobEnd {
     if let Err(failure) = connection.execute_batch(OPEN_JOB_SAVEPOINT_SQL) {
@@ -517,7 +517,7 @@ fn run_job(
             UnkeptWrite::Failed(WriteJobFailure::Savepoint(failure)),
         );
     }
-    match run_job_work(connection, encoder, job, stop) {
+    match run_job_work(connection, encoder, write, stop) {
         Ok(outcome) => match connection.execute_batch(RELEASE_JOB_SAVEPOINT_SQL) {
             Ok(()) => JobEnd::Settled(outcome),
             Err(release_failure) if connection.is_autocommit() => {
@@ -554,14 +554,15 @@ fn settle_unkept(connection: &Connection, has_savepoint: bool, unkept: UnkeptWri
     }
 }
 
-/// Runs a write's statements in order, then inserts its event rows in order, each at its
-/// session's next sequence with its body encoded by `encoder`.
+/// Runs a write's statements in order, then reads their result or inserts event rows in order,
+/// each at its session's next sequence with its body encoded by `encoder`.
 fn run_job_work(
     connection: &Connection,
     encoder: &mut BodyEncoder,
-    job: &WriteJob,
+    write: MeteredWrite,
     stop: &ThreadStop,
 ) -> Result<WriteJobOutcome, JobFault> {
+    let job = write.job;
     let mut statement_results = Vec::with_capacity(job.statements.len());
     for (statement_index, statement) in job.statements.iter().enumerate() {
         if stop.is_stopped() {
@@ -583,6 +584,14 @@ fn run_job_work(
             }));
         }
         statement_results.push(result);
+    }
+    if let Some(read) = write.read {
+        if stop.is_stopped() {
+            return Err(JobFault::Stopped);
+        }
+        read(WriteRead(connection), &statement_results).map_err(|failure| {
+            JobFault::Unkept(UnkeptWrite::Failed(WriteJobFailure::Read(failure)))
+        })?;
     }
     let mut sequences = Vec::with_capacity(job.events.len());
     for event in &job.events {

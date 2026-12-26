@@ -6,9 +6,10 @@
 //! it. The startup sweep finishes an interrupted removal.
 
 use std::borrow::Cow;
+use std::error::Error;
 use std::io;
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use rusqlite::OptionalExtension;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -28,8 +29,9 @@ use sidekicks_store::database::statement::{
 };
 use sidekicks_store::database::stored_column::{returned_parsed, text_column};
 
+use super::publication::DefaultChoice;
 use super::record::ACCOUNT_ORDER_SQL;
-use super::{ProviderAccountRegistry, StoredValueRefused, refusal_or_failure};
+use super::{ProviderAccountRegistry, RegisteredAccount, StoredValueRefused, refusal_or_failure};
 use crate::account::credential_home::marks::{is_minted_id, mark_removed};
 use crate::account::credential_home::{CredentialHome, home_path};
 use crate::account::errors::ProviderAccountRegistryError;
@@ -203,7 +205,9 @@ pub(in crate::account) fn require_token_owner(
 impl ProviderAccountRegistry {
     /// Removes `account_id` holding its home in `home_lock` throughout, so no sign-in or renewal
     /// writes there meanwhile: refused while `live_turns` names a session on it, then its intent
-    /// marked with its provider's next account made current. Mark the retained home,
+    /// marked with its provider's next account made current. Publish the removal and its
+    /// successor at this point, even if cleanup later fails. The publisher keeps the choice
+    /// until the follow lands, so a concurrent login cannot take its place. Mark the retained home,
     /// stop the account's services and destroy its token before deleting its row,
     /// quota readings and usage turns. Its home stays untouched.
     /// Answers what it marked: the account's provider and the account made
@@ -218,6 +222,7 @@ impl ProviderAccountRegistry {
         token_custody: &ProviderTokenCustody,
         drivers: &ProviderRegistry,
         home_lock: &AccountHomeLock,
+        publish: impl FnOnce(&ProviderId, Option<&RegisteredAccount>, Option<Arc<DefaultChoice>>),
     ) -> Result<MarkedRemoval, ProviderAccountRemovalError> {
         let _home = home_lock.hold(account_id.clone()).await;
         if let Some(sessions) = BoundedVec::new(live_turns.sessions_with_live_turns(account_id)) {
@@ -241,10 +246,50 @@ impl ProviderAccountRegistry {
             {
                 return Err(ProviderAccountRemovalError::StepsWaiting(runs));
             }
-            match self.mark_removal_intent(account_id).await {
-                Err(ProviderAccountRegistryError::StepWaiting) => {}
-                marked => break marked?,
+            let mut publication = self.publication().await;
+            // Another switch may have moved the mark during the home checks. All changes
+            // to an existing default share this hold.
+            let was_current = self.read(account_id.clone()).await?.is_default;
+            let marked = match self.mark_removal_intent(account_id).await {
+                Err(ProviderAccountRegistryError::StepWaiting) => continue,
+                // Only decoding the returned ids can fail after this write committed.
+                Err(error @ ProviderAccountRegistryError::Query(_)) => {
+                    if was_current {
+                        drop(publication.choose(&account.provider));
+                    }
+                    publish(&account.provider, None, None);
+                    publication.resync();
+                    return Err(error.into());
+                }
+                other => other?,
+            };
+            let choice = if was_current {
+                // Even the last removal supersedes older waiting moves. No successor means
+                // no move, even if another account joins while cleanup runs.
+                let choice = publication.choose(&marked.provider);
+                marked.new_current.as_ref().map(|_| choice)
+            } else if publication.automatic(&marked.provider).is_some() {
+                Some(publication.choose(&marked.provider))
+            } else {
+                None
+            };
+            let successor = match &marked.new_current {
+                Some(id) => self.read(id.clone()).await.map(Some),
+                None => Ok(None),
+            };
+            publish(
+                &marked.provider,
+                successor.as_ref().ok().and_then(Option::as_ref),
+                choice,
+            );
+            if let Err(error) = successor {
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "the account a removal made current could not be read"
+                );
+                publication.resync();
             }
+            break marked;
         };
         if let Err(cause) = self
             .finish_marked_removal(account_id, token_custody, drivers)

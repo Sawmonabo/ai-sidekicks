@@ -512,6 +512,7 @@ impl MethodInputs {
         )));
         let account_switch = Arc::new(AccountSwitch::new(AccountSwitchDeps {
             accounts: Arc::clone(&accounts),
+            publisher: Arc::clone(&publisher),
             accounts_in_flight: Arc::clone(&accounts_in_flight),
             account_reader: Arc::clone(&account_reader),
             switch_legs: HashMap::new(),

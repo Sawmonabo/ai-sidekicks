@@ -23,7 +23,7 @@ use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
 
-use super::{actor, fixture_switching_through};
+use super::{SwitchTarget, actor, fixture_switching_through};
 
 // The first switch's moves, held until a second switch joins them: where they land, and the
 // sessions the second names too.
@@ -120,12 +120,14 @@ async fn two_switches_during_held_moves_record_each_landing_once_on_the_newest_a
 
     let replaced = fixture
         .switch
-        .make_current(first, actor())
+        .make_current(SwitchTarget::Manual(first), actor())
         .await
         .expect("the first switch is made");
     let newer = tokio::time::timeout(
         Duration::from_secs(10),
-        fixture.switch.make_current(newest.clone(), actor()),
+        fixture
+            .switch
+            .make_current(SwitchTarget::Manual(newest.clone()), actor()),
     )
     .await
     .expect("the second switch begins while the first's moves are held")
@@ -175,12 +177,12 @@ async fn a_switch_back_during_held_moves_lands_each_session_on_the_account_it_ra
 
     let away = fixture
         .switch
-        .make_current(other, actor())
+        .make_current(SwitchTarget::Manual(other), actor())
         .await
         .expect("the switch away is made");
     let back = fixture
         .switch
-        .make_current(ran_on.clone(), actor())
+        .make_current(SwitchTarget::Manual(ran_on.clone()), actor())
         .await
         .expect("the switch back is made");
     assert_eq!(back.moving_sessions, [session]);

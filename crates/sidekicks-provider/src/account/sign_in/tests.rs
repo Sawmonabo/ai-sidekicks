@@ -252,7 +252,8 @@ impl ProviderSignInLegs for ScriptedLegs {
 }
 
 impl ProviderAccountNotificationPublisher for RecordingPublisher {
-    fn publish(&self, notification: ProviderAccountNotification) {
+    fn send_update(&self, update: crate::account::registry::publication::AccountUpdate) {
+        let notification = update.into_notification().expect("the changed row reads");
         let printed = serde_json::to_string(&notification).expect("a notification writes");
         assert!(!printed.contains(PROMPT_LINE), "{printed}");
         assert!(!printed.contains(CODE), "{printed}");

@@ -43,6 +43,7 @@ async fn a_write_beyond_the_cap_waits_until_the_in_flight_write_settles() {
                 events: Vec::new(),
             },
             meter: None,
+            read: None,
         },
         size,
         on_commit: None,

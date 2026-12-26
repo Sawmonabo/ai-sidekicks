@@ -14,6 +14,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountNotification;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_platforms::WallClock;
+use sidekicks_provider::account::registry::publication::AccountUpdate;
 use sidekicks_provider::driver::ports::DriverPorts;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::pricing::BoxedError;
@@ -94,7 +95,7 @@ pub(crate) struct PricingStart<'a> {
     pub(crate) daemon_started_at: WireInstant,
     /// The account notices, subscribed before the repricing's start pass so no change during the
     /// pass is missed.
-    pub(crate) account_notices: broadcast::Receiver<ProviderAccountNotification>,
+    pub(crate) account_notices: broadcast::Receiver<AccountUpdate>,
 }
 
 /// The held price list and the repricing, registered on the drivers' ports and not yet started.
@@ -102,7 +103,7 @@ pub(crate) struct Pricing {
     calls: CallPrices,
     price_list: Arc<HeldPriceList>,
     repricing: Arc<HeldRequestRepricing>,
-    account_notices: broadcast::Receiver<ProviderAccountNotification>,
+    account_notices: broadcast::Receiver<AccountUpdate>,
 }
 
 /// The pricing's running tasks, which the work's stop ends and the daemon's stop waits out.
@@ -210,26 +211,26 @@ impl PricingTasks {
 // when notices were missed, until the broadcast closes or `stop`.
 async fn follow_account_notices(
     repricing: Arc<HeldRequestRepricing>,
-    mut notices: broadcast::Receiver<ProviderAccountNotification>,
+    mut notices: broadcast::Receiver<AccountUpdate>,
     stop: CancellationToken,
 ) {
     loop {
         let Some(notice) = stop.run_until_cancelled(notices.recv()).await else {
             return;
         };
-        match notice {
-            Ok(ProviderAccountNotification::AccountChanged { account }) => {
+        match notice.map(AccountUpdate::into_notification) {
+            Ok(Some(ProviderAccountNotification::AccountChanged { account })) => {
                 repricing.account_changed(account.account_id());
             }
-            Ok(ProviderAccountNotification::AccountRemoved { account_id }) => {
+            Ok(Some(ProviderAccountNotification::AccountRemoved { account_id })) => {
                 repricing.account_changed(&account_id);
             }
-            Ok(
+            Ok(Some(
                 ProviderAccountNotification::SignInCodeRequested { .. }
                 | ProviderAccountNotification::SignInCompleted { .. }
                 | ProviderAccountNotification::UsageWindowUpdated { .. },
-            ) => {}
-            Err(RecvError::Lagged(_)) => repricing.recheck_held_accounts(),
+            )) => {}
+            Ok(None) | Err(RecvError::Lagged(_)) => repricing.recheck_held_accounts(),
             Err(RecvError::Closed) => return,
         }
     }

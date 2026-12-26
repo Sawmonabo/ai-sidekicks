@@ -10,7 +10,7 @@
 //! on disk. A session's start waits on the switch's own hold of the account it starts on, as a
 //! switch's move does, so none starts while a sign-in or a reset holds it.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::error::Error;
 use std::sync::{Arc, Weak};
 
@@ -18,12 +18,12 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::provider::account::record::{
     ObservedHealthState, ProviderAccount, ProviderAccountId, ProviderAccountNotification,
-    ProviderSignInOutcome,
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::account::errors::ProviderAccountRegistryError;
+use sidekicks_provider::account::registry::publication::{AccountUpdate, DefaultChoice};
 use sidekicks_provider::account::sign_in::InFlightGuard;
 use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_queue::provider_session::account_starts::SessionAccountStarts;
@@ -34,6 +34,29 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 
 use super::AccountSwitch;
+
+/// A person's choice owns the moves until they land. An automatic follow may only act
+/// on the choice that was current when asked, and only once its owner has let go.
+pub(super) enum MoveIntent {
+    /// A switch held up by a reset or a sign-in.
+    Manual(Arc<DefaultChoice>),
+    /// Follow after removal, even when the account now current needs repair.
+    Removal(Arc<DefaultChoice>),
+    /// A successful sign-in or a health crossing, only while still signed in.
+    Login(Weak<DefaultChoice>),
+    /// A resume that found its account gone.
+    Resume(Weak<DefaultChoice>),
+}
+
+impl MoveIntent {
+    /// The choice that must still be current after waiting for the account.
+    pub(super) fn choice(&self) -> Weak<DefaultChoice> {
+        match self {
+            Self::Manual(choice) | Self::Removal(choice) => Arc::downgrade(choice),
+            Self::Login(after) | Self::Resume(after) => after.clone(),
+        }
+    }
+}
 
 /// The switch as each session's start reaches it, its follows made for this machine's own device;
 /// it holds the switch weakly, since the switch holds the provider sessions that hold it.
@@ -76,9 +99,31 @@ impl AccountSwitch {
         self: &Arc<Self>,
         provider: ProviderId,
         actor: DeviceId,
+        choice: Arc<DefaultChoice>,
     ) -> JoinHandle<()> {
         let switch = Arc::clone(self);
-        tokio::spawn(async move { switch.follow_current(provider, actor).await })
+        tokio::spawn(async move {
+            switch
+                .follow_current(provider, actor, MoveIntent::Removal(choice))
+                .await;
+        })
+    }
+
+    /// Follow the account whose login was established only while that choice is current.
+    pub(crate) fn follow_login(
+        self: &Arc<Self>,
+        provider: ProviderId,
+        to: ProviderAccountId,
+        actor: DeviceId,
+        after: Weak<DefaultChoice>,
+    ) {
+        let switch = Arc::clone(self);
+        tokio::spawn(async move {
+            let first_requests = switch
+                .carry_out_once_free(provider, to, actor, MoveIntent::Login(after))
+                .await;
+            first_requests.await;
+        });
     }
 
     /// Follows, for `actor`, the current account of a provider each time `notices` show it able
@@ -86,33 +131,20 @@ impl AccountSwitch {
     /// (an account first seen since the start counts as crossing), and at each signed-in reading
     /// of it while the provider's last follow saw a move fail; never on a reading that leaves it
     /// as it was otherwise. Where notices were missed, every provider's current account is
-    /// followed. Ends when the broadcast closes; an account a sign-in names that cannot be read is
-    /// logged.
+    /// checked. Ends when the broadcast closes.
     pub(crate) async fn follow_accounts_able_to_run(
         self: Arc<Self>,
-        mut notices: broadcast::Receiver<ProviderAccountNotification>,
+        mut notices: broadcast::Receiver<AccountUpdate>,
         actor: DeviceId,
     ) {
-        // Whether each account's last health published was signed in, one entry per account seen.
-        let mut is_signed_in: HashMap<ProviderAccountId, bool> = HashMap::new();
+        let mut seen = HashSet::new();
         loop {
             match notices.recv().await {
-                Ok(ProviderAccountNotification::SignInCompleted {
-                    account_id,
-                    outcome: ProviderSignInOutcome::Succeeded,
-                    ..
-                }) => match self.deps.accounts.read(account_id).await {
-                    Ok(account) if account.is_default => {
-                        drop(self.follow_current_account(account.provider, actor.clone()));
-                    }
-                    Ok(_) | Err(ProviderAccountRegistryError::NotFound) => {}
-                    Err(error) => tracing::warn!(
-                        error = &error as &(dyn Error + 'static),
-                        "an account signed in could not be read, so the sessions following its \
-                         provider's current account stay where they are"
-                    ),
-                },
-                Ok(ProviderAccountNotification::AccountChanged { account }) => {
+                Ok(AccountUpdate::Health {
+                    account,
+                    established_login,
+                    after,
+                }) => {
                     let (provider, is_now_signed_in) = match &account {
                         ProviderAccount::Observed(observed) => (
                             &observed.provider,
@@ -120,29 +152,56 @@ impl AccountSwitch {
                         ),
                         ProviderAccount::Undecided(undecided) => (&undecided.provider, false),
                     };
-                    let was_signed_in =
-                        is_signed_in.insert(account.account_id().clone(), is_now_signed_in);
-                    let is_crossing = was_signed_in != Some(true);
+                    let first = seen.insert(account.account_id().clone());
                     if is_now_signed_in
                         && account.is_default()
-                        && (is_crossing || lock(&self.follows_owed).contains_key(provider))
+                        && (established_login
+                            || first
+                            || lock(&self.follows_owed).contains_key(provider))
+                        && let Some(after) = after
                     {
-                        drop(self.follow_current_account(provider.clone(), actor.clone()));
+                        self.follow_login(
+                            provider.clone(),
+                            account.account_id().clone(),
+                            actor.clone(),
+                            after,
+                        );
                     }
                 }
-                Ok(ProviderAccountNotification::AccountRemoved { account_id }) => {
-                    is_signed_in.remove(&account_id);
+                Ok(AccountUpdate::Event(ProviderAccountNotification::AccountChanged {
+                    account,
+                })) => {
+                    // A mark, rename or usage edit cannot establish a login.
+                    seen.insert(account.account_id().clone());
                 }
-                Ok(
+                Ok(AccountUpdate::Event(ProviderAccountNotification::AccountRemoved {
+                    account_id,
+                })) => {
+                    seen.remove(&account_id);
+                }
+                Ok(AccountUpdate::Event(
                     ProviderAccountNotification::SignInCompleted { .. }
                     | ProviderAccountNotification::SignInCodeRequested { .. }
                     | ProviderAccountNotification::UsageWindowUpdated { .. },
-                ) => {}
+                )) => {}
                 // A change it missed may have left a current account able to run; a follow with
                 // nothing to move moves none.
-                Err(RecvError::Lagged(_)) => {
+                Ok(AccountUpdate::Resync) | Err(RecvError::Lagged(_)) => {
+                    seen.clear();
                     for provider in self.deps.switch_legs.keys() {
-                        drop(self.follow_current_account(provider.clone(), actor.clone()));
+                        let Some(after) =
+                            self.deps.accounts.publication().await.automatic(provider)
+                        else {
+                            continue;
+                        };
+                        let switch = Arc::clone(&self);
+                        let provider = provider.clone();
+                        let actor = actor.clone();
+                        tokio::spawn(async move {
+                            switch
+                                .follow_current(provider, actor, MoveIntent::Login(after))
+                                .await;
+                        });
                     }
                 }
                 Err(RecvError::Closed) => return,
@@ -152,7 +211,12 @@ impl AccountSwitch {
 
     // The follow of `provider`'s current account, read as it runs; a failed read is logged and
     // moves nothing.
-    async fn follow_current(self: &Arc<Self>, provider: ProviderId, actor: DeviceId) {
+    async fn follow_current(
+        self: &Arc<Self>,
+        provider: ProviderId,
+        actor: DeviceId,
+        intent: MoveIntent,
+    ) {
         let current = self
             .deps
             .account_reader
@@ -170,7 +234,7 @@ impl AccountSwitch {
                 return;
             }
         };
-        let first_requests = self.carry_out_once_free(provider, to, actor, true).await;
+        let first_requests = self.carry_out_once_free(provider, to, actor, intent).await;
         first_requests.await;
     }
 }
@@ -224,7 +288,18 @@ impl SessionAccountStarts for SwitchAccountStarts {
                 switch: &switch,
                 provider: &provider,
             };
-            switch.follow_current(provider.clone(), actor).await;
+            let Some(after) = switch
+                .deps
+                .accounts
+                .publication()
+                .await
+                .automatic(&provider)
+            else {
+                return;
+            };
+            switch
+                .follow_current(provider.clone(), actor, MoveIntent::Resume(after))
+                .await;
         }));
     }
 }

@@ -518,8 +518,8 @@ impl RecordedNotifications {
 }
 
 impl ProviderAccountNotificationPublisher for RecordedNotifications {
-    fn publish(&self, notification: ProviderAccountNotification) {
-        lock(&self.0).push(notification);
+    fn send_update(&self, update: crate::account::registry::publication::AccountUpdate) {
+        lock(&self.0).push(update.into_notification().expect("the changed row reads"));
     }
 }
 

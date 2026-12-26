@@ -34,7 +34,6 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use sidekicks_contracts::provider::account::record::{
     CredentialGeneration, ProviderAccountHealthState, ProviderAccountId,
-    ProviderAccountNotification,
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
@@ -805,12 +804,17 @@ impl ObserverShared {
         };
         // A successful manual check can itself advance the generation. File its figures under
         // that generation so a newly repaired sign-in does not immediately read as stale.
-        if let Some(ProviderObservation::Figures(figures)) = &reading.observation {
-            self.store_figures(account, generation, figures, &reading.read_at)
-                .await?;
-            self.registry.clear_read_hold(account_id).await?;
+        // Even a failed window write must let the already committed health reach subscribers.
+        let figures = async {
+            if let Some(ProviderObservation::Figures(figures)) = &reading.observation {
+                self.store_figures(account, generation, figures, &reading.read_at)
+                    .await?;
+                self.registry.clear_read_hold(account_id).await?;
+            }
+            Ok::<_, ProviderAccountObserverError>(())
         }
-        {
+        .await;
+        if figures.is_ok() {
             let mut accounts = lock(&self.accounts);
             let memory = accounts.entry(account_id.clone()).or_default();
             memory.generation = Some(generation);
@@ -818,13 +822,19 @@ impl ObserverShared {
             memory.unanswered_in_a_row = unanswered_in_a_row;
         }
         if stored.is_some() {
-            let account = self.registry.read(account_id.clone()).await?;
+            // A concurrent settings edit can publish the new health before these figures land.
+            // Keep the crossing from the observation itself, taken under the home's hold.
+            let established_login =
+                matches!(stored, Some((ProviderAccountHealthState::Authenticated, _)))
+                    && !account.health.as_ref().is_some_and(|health| {
+                        health.state == ProviderAccountHealthState::Authenticated
+                    });
+            let publication = self.registry.publication().await;
+            let account = publication.read(account_id.clone()).await?;
             self.publisher
-                .publish(ProviderAccountNotification::AccountChanged {
-                    account: account.to_provider_account(),
-                });
+                .send_update(publication.health(&account, established_login));
         }
-        Ok(())
+        figures
     }
 }
 

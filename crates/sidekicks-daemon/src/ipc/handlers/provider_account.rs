@@ -100,20 +100,24 @@ pub(crate) fn register_provider_account_methods(
     notifications::register_provider_account_subscribe(registry, &sources)
 }
 
-impl ProviderAccountMethodSources {
+impl ProviderAccountNotifications {
     /// Publishes `account` as it now is, and names in the service log the device whose `method`
     /// changed it.
-    fn publish_change(&self, method: &'static str, device: &DeviceId, account: &RegisteredAccount) {
+    pub(crate) fn publish_change(
+        &self,
+        method: &'static str,
+        device: &DeviceId,
+        account: &RegisteredAccount,
+    ) {
         tracing::info!(
             method,
             device_id = device.as_str(),
             account_id = account.account_id.as_str(),
             "a provider account changed"
         );
-        self.publisher
-            .publish(ProviderAccountNotification::AccountChanged {
-                account: account.to_provider_account(),
-            });
+        self.publish(ProviderAccountNotification::AccountChanged {
+            account: account.to_provider_account(),
+        });
     }
 
     /// Publishes `account_id`'s removal, and names in the service log the device that removed it.
@@ -129,10 +133,9 @@ impl ProviderAccountMethodSources {
             account_id = account_id.as_str(),
             "a provider account was removed"
         );
-        self.publisher
-            .publish(ProviderAccountNotification::AccountRemoved {
-                account_id: account_id.clone(),
-            });
+        self.publish(ProviderAccountNotification::AccountRemoved {
+            account_id: account_id.clone(),
+        });
     }
 }
 

@@ -533,11 +533,16 @@ async fn signing_out_destroys_the_pasted_credential_and_allows_resupply(
         .reader()
         .execute_batch("DROP TRIGGER refuse_replacement")
         .expect("registry writes can resume");
-    let replaced = fixture
+    fixture
         .custody
         .replace(&hold, None, BillingMode::Subscription, &secret("again"))
         .await
         .expect("the signed-out account takes another token");
+    let replaced = fixture
+        .registry
+        .read(account_id.clone())
+        .await
+        .expect("the replacement is recorded");
     assert_eq!(
         sealed_value(fixture.keychain.inner(), &account_id)
             .await

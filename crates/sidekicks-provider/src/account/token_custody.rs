@@ -30,7 +30,7 @@ use crate::account::observer::READ_BOUND;
 use crate::account::registry::removal::ProviderAccountRemovalError;
 use crate::account::registry::{
     AccountAdmission, AccountSettingsChange, HealthObservation, MintedAccount,
-    ProviderAccountRegistry, RegisteredAccount,
+    ProviderAccountRegistry,
 };
 use crate::account::resolver::credential_home_folders;
 use crate::driver::ProviderAccountFolders;
@@ -195,7 +195,7 @@ impl ProviderTokenCustody {
         display_label: Option<DisplayLabel>,
         billing_mode: BillingMode,
         token: &SecretString,
-    ) -> Result<RegisteredAccount, TokenCustodyError> {
+    ) -> Result<(), TokenCustodyError> {
         let account = self.registry.read(hold.key().clone()).await?;
         if !account.has_pasted_credential() {
             return Err(TokenCustodyError::NotTokenAccount);
@@ -260,8 +260,7 @@ impl ProviderTokenCustody {
         status_legs
             .hand_resupplied_token(account_id, &folders, token)
             .await
-            .map_err(TokenCustodyError::Handing)?;
-        Ok(self.registry.read(account.account_id).await?)
+            .map_err(TokenCustodyError::Handing)
     }
 
     // Even a refused write may have changed the item. Conversely the store can refuse

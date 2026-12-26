@@ -78,11 +78,12 @@ pub(super) fn register_provider_account_credential_home_reset(
                                 | CredentialHomeResetError::Uncertain(_)
                                 | CredentialHomeResetError::TokenCleanup(_))
                     ) {
-                        let reset = match sources.accounts.read(account.account_id.clone()).await {
+                        let publication = sources.accounts.publication().await;
+                        let reset = match publication.read(account.account_id.clone()).await {
                             Ok(reset) => reset,
                             Err(source) => {
                                 report(&source);
-                                // Keep a provider or keychain refusal even if publishing also fails.
+                                // Keep the original refusal even if publishing also fails.
                                 result?;
                                 return Err(CredentialHomeResetError::Recording {
                                     original: None,
@@ -91,7 +92,7 @@ pub(super) fn register_provider_account_credential_home_reset(
                                 .into());
                             }
                         };
-                        sources.publish_change(method, &device, &reset);
+                        sources.publisher.publish_change(method, &device, &reset);
                         if reset.has_pasted_credential() {
                             sources.observer.forget(&reset.account_id);
                         } else {

@@ -34,8 +34,14 @@ pub(super) fn register_provider_account_probe(
                     .observer
                     .check_now(request.account_id.clone())
                     .await?;
-                let account = sources.accounts.read(request.account_id).await?;
-                sources.publish_change(ProviderAccountProbe::DESCRIPTOR.method, &device, &account);
+                let publication = sources.accounts.publication().await;
+                let account = publication.read(request.account_id).await?;
+                sources.publisher.publish_change(
+                    ProviderAccountProbe::DESCRIPTOR.method,
+                    &device,
+                    &account,
+                );
+                drop(publication);
                 let held_until = match &answer {
                     AccountReadAnswer::Held { until } => Some(until.clone()),
                     AccountReadAnswer::Read(_) | AccountReadAnswer::NotNow { .. } => None,

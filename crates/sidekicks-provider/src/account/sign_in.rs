@@ -57,6 +57,7 @@ use self::opening::Opening;
 use crate::account::credential_home::CredentialHome;
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::home_lock::{AccountHomeLock, SigningInMark};
+use crate::account::registry::publication::AccountUpdate;
 use crate::account::registry::{MintedAccount, ProviderAccountRegistry, RegisteredAccount};
 use crate::driver::contract::account::{
     ProviderAccountLegs, ProviderSignInInput, ProviderSignInLegs,
@@ -89,8 +90,13 @@ pub enum SignInOrigin {
 /// Where the account plane sends the wire-only notifications of `provider.account.subscribe`. It
 /// never blocks or fails back into the plane, and keeps nothing.
 pub trait ProviderAccountNotificationPublisher: Send + Sync {
+    /// Broadcasts the cause with a changed account, or asks subscribers for a fresh snapshot.
+    fn send_update(&self, update: AccountUpdate);
+
     /// Publishes one notification to the subscription's open streams.
-    fn publish(&self, notification: ProviderAccountNotification);
+    fn publish(&self, notification: ProviderAccountNotification) {
+        self.send_update(AccountUpdate::Event(notification));
+    }
 }
 
 /// Where an account the broker signed in goes to be observed from then on: the background
@@ -540,6 +546,7 @@ impl AttemptServices {
             home,
             minted,
             started: None,
+            needs_resync: false,
         })
     }
 

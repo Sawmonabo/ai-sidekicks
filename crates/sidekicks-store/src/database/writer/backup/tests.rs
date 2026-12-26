@@ -55,6 +55,7 @@ async fn a_write_made_during_the_copy_lands_in_it_without_restarting_it() {
                     events: Vec::new(),
                 },
                 meter: None,
+                read: None,
             }],
             reply: batch_reply,
         })
