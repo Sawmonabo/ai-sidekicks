@@ -4,7 +4,10 @@ import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { FilePathRef } from "#shared/preload-api.js";
 import { RefusalError } from "#renderer/lib/refusal/contract.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
-import { pickWorkspace } from "#renderer/services/daemon/session/workspace.js";
+import {
+  pickWorkspace,
+  watchSessionWorkspace,
+} from "#renderer/services/daemon/session/workspace.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
@@ -13,7 +16,6 @@ import {
   type AlwaysOpenWindowTriggeredReadHold,
 } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
-import { subscribeToSessionEventKinds } from "#renderer/store/session/events/signal.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 
 /** Follow the current working folder, including moves since the pane first opened. */
@@ -48,21 +50,7 @@ export function useInspectedWorkspace(
           const folder = workspace.fsRoot ? listed.fileRefs?.[workspace.fsRoot] : undefined;
           return { workspace, mount, folder };
         },
-        subscribe: (refresh) =>
-          subscribeToSessionEventKinds(
-            session,
-            [
-              "workspace.preparing",
-              "workspace.prepared",
-              "workspace.archived",
-              "workspace.rootLost",
-              "repoMount.health.changed",
-              "session.converted",
-              "session.sweptToCheckout",
-              "worktree.bound",
-            ],
-            refresh,
-          ),
+        subscribe: (refresh) => watchSessionWorkspace(session, refresh),
       }),
   );
 }

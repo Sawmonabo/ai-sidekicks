@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import type { DraftStore } from "#renderer/store/drafts.js";
+import { mentionAtCaret } from "#renderer/store/session/mentions.js";
 import { draftLineIn } from "../../draft-line/caret.js";
 import { readCommandListPrefix } from "../../slash-command-syntax.js";
 import { useComposerDraftText } from "../../hooks/useComposerDraftText.js";
@@ -17,9 +18,7 @@ export function useCommandListTrigger(
 ): {
   readonly text: string;
   readonly prefix: string | undefined;
-  readonly mention:
-    | { readonly query: string; readonly start: number; readonly end: number }
-    | undefined;
+  readonly mention: ReturnType<typeof mentionAtCaret>;
   readonly dismiss: () => void;
 } {
   const { text, read } = useComposerDraftText(draftStore, draftKey);
@@ -36,8 +35,7 @@ export function useCommandListTrigger(
     return () => line.removeEventListener("selectionchange", changed);
   }, [region]);
   const end = selection?.text === text ? selection.end : text.length;
-  const token = dismissed === text ? undefined : /(?<!\S)@([^\s@]*)$/u.exec(text.slice(0, end));
-  const mention = token == null ? undefined : { query: token[1]!, start: token.index, end };
+  const mention = dismissed === text ? undefined : mentionAtCaret(text, end);
   const prefix = dismissed === text ? undefined : readCommandListPrefix(text);
   const dismiss = useCallback(() => {
     setDismissed(read());

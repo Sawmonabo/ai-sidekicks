@@ -9,6 +9,7 @@ import type { Unsubscribe } from "#shared/preload-api.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { ReadRetries } from "#renderer/lib/reads/refresh/retries.js";
 import { openReopeningSubscription } from "#renderer/services/transport/reopening-subscription.js";
+import { subscribeToSessionEventKinds } from "#renderer/store/session/events/signal.js";
 import { SharedFeed } from "#renderer/store/shared-feed.js";
 import { HeldValueKey } from "#renderer/store/session/held-values.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
@@ -77,6 +78,24 @@ export function pickWorkspace(
   return (
     workspaces.find((candidate) => candidate.state === "ready") ??
     workspaces.find((candidate) => candidate.state !== "archived")
+  );
+}
+
+/** Re-read a session's workspace after a binding change, folder loss, conversion or repair. */
+export function watchSessionWorkspace(session: SessionStore, refresh: () => void): Unsubscribe {
+  return subscribeToSessionEventKinds(
+    session,
+    [
+      "workspace.preparing",
+      "workspace.prepared",
+      "workspace.archived",
+      "workspace.rootLost",
+      "repoMount.health.changed",
+      "session.converted",
+      "session.sweptToCheckout",
+      "worktree.bound",
+    ],
+    refresh,
   );
 }
 

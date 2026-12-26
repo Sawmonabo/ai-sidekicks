@@ -559,7 +559,7 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
             {find.refusal === undefined ? null : (
               <InlineRefusal
                 code={find.refusal.code}
-                detail="Couldn't search this session"
+                detail={find.refusal.detail}
                 attempt={find.refusal}
                 onTryAgain={find.refresh}
               />

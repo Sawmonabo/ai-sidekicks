@@ -53,8 +53,15 @@
   overflow-wrap: anywhere;
 }
 
-.meridian-session-search__hit[data-highlighted] {
+.meridian-session-search__hit[aria-selected="true"] {
   background: var(--meridian-surface);
   border-left-color: var(--meridian-accent);
   color: var(--meridian-text);
+}
+
+.meridian-session-search__hit[aria-disabled="true"] {
+  color: var(--meridian-text-faint);
+  cursor: default;
+  border-left-color: transparent;
+  background: transparent;
 }

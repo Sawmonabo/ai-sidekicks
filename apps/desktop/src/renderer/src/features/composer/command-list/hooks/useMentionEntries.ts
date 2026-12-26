@@ -1,39 +1,33 @@
-import { useEffect, useState } from "react";
-import type { SessionFileSearchResponse } from "@ai-sidekicks/contracts/session/methods";
+import { useMemo } from "react";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import type { SessionDirectoryState } from "#renderer/store/session/directory/state.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
-import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
-import { sessionMentions } from "#renderer/store/session/mentions.js";
+import { useSearchResults } from "#renderer/services/daemon/session/hooks/useSearchResults.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
+import { FILE_PREFIX, fileMention, sessionMentions } from "#renderer/store/session/mentions.js";
 import type { CommandListEntry } from "../entries.js";
 
 /** Read the folder at the current prefix only. Sessions stay available during a slow file read. */
 export function useMentionEntries(
   bridge: PlatformBridge,
   directory: SessionDirectoryState,
-  sender: string | undefined,
+  store: SessionStore | undefined,
   query: string | undefined,
 ): MentionEntries | undefined {
-  const [files, setFiles] = useState<{
-    readonly session: string;
-    readonly prefix: string;
-    readonly reply: DaemonReply<SessionFileSearchResponse>;
-  }>();
+  const sender = store?.sessionId;
   const session = sender === undefined ? undefined : readSessionId(sender);
-  useEffect(() => {
-    if (session === undefined || query === undefined) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    void callDaemon(bridge, "session.file.search", { sessionId: session, query }, { signal }).then(
-      (reply) => {
-        if (!signal.aborted) setFiles({ session, prefix: query, reply });
-      },
-    );
-    return () => controller.abort();
-  }, [bridge, session, query]);
+  const filesOnly = query?.startsWith(FILE_PREFIX);
+  const request = useMemo(
+    () =>
+      session === undefined || query === undefined
+        ? undefined
+        : { sessionId: session, query: filesOnly ? query.slice(FILE_PREFIX.length) : query },
+    [session, query, filesOnly],
+  );
+  const search = useSearchResults(bridge, "session.file.search", request, store);
   if (query === undefined) return undefined;
-  const sessions = sessionMentions(directory, sender);
+  const sessions = filesOnly ? [] : sessionMentions(directory, sender);
   const entries: CommandListEntry[] = sessions
     .filter(({ name }) => query !== "" && name.toLowerCase().includes(query.toLowerCase()))
     .map(({ id, text, activity }) => ({
@@ -44,27 +38,39 @@ export function useMentionEntries(
       name: text,
       description: activity === "waiting" ? "waiting on you" : activity,
     }));
-  const reply =
-    files !== undefined && files.session === session && files.prefix === query
-      ? files.reply
-      : undefined;
-  if (reply?.status === "served") {
-    const names = new Set(sessions.map(({ name }) => name));
-    for (const entry of reply.value.entries) {
-      entries.push({
+  const files: CommandListEntry[] = [];
+  if (search.results) {
+    for (const entry of search.results.entries) {
+      files.push({
         source: "argument",
         group: "Files",
         key: "file:" + entry.path,
-        text: (names.has(entry.path) ? "@./" : "@") + entry.path,
+        text: fileMention(entry.path),
         name: entry.path,
         description: entry.kind,
       });
     }
   }
-  return { entries, refusal: reply?.status === "refused" ? reply.refusal : undefined };
+  if (!search.searching) entries.push(...files);
+  return {
+    entries,
+    pendingEntries: search.searching ? files : undefined,
+    refusal: search.refusal,
+    retry: search.retry,
+    status: search.searching
+      ? "Searching…"
+      : search.results && files.length === 0
+        ? search.results.searchedFileCount === 0
+          ? "No files available"
+          : "No matching files"
+        : undefined,
+  };
 }
 
 interface MentionEntries {
   readonly entries: readonly CommandListEntry[];
+  readonly pendingEntries: readonly CommandListEntry[] | undefined;
+  readonly status: string | undefined;
   readonly refusal: ExtendedRefusal | undefined;
+  readonly retry: () => void;
 }

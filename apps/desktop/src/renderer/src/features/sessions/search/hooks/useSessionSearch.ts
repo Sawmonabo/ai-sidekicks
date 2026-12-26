@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { START_OF_LOG_POSITION, type SessionId } from "@ai-sidekicks/contracts/session/id";
 import { decodeEventCursor } from "@ai-sidekicks/contracts/session/event-cursor";
 import type {
@@ -6,11 +6,14 @@ import type {
   SessionSearchHit,
   SessionSearchResponse,
 } from "@ai-sidekicks/contracts/session/methods";
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { useReadScope } from "#renderer/hooks/useReadScope.js";
 import { useUntilNextAct } from "#renderer/hooks/useUntilNextAct.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { sessionRoute } from "#renderer/routing/readers.js";
+import { useSearchResults } from "#renderer/services/daemon/session/hooks/useSearchResults.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
@@ -32,10 +35,17 @@ export function useSessionSearch(
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [cursors, setCursors] = useState<readonly SessionSearchCursor[]>([]);
-  const [page, setPage] = useState<SessionSearchResponse>();
-  const [failure, setFailure] = useState<Refusal>();
+  const request = useMemo(() => {
+    if (!query.trim()) return;
+    const afterCursor = cursors.at(-1);
+    return { query, limit: PAGE_SIZE, ...(afterCursor === undefined ? {} : { afterCursor }) };
+  }, [query, cursors]);
+  const searchResults = useSearchResults(bridge, "session.search", request);
+  const { searching, results: page } = searchResults;
+  const { value: visitFailure, publish: setVisitFailure } = useSubjectScopedState<
+    VisitFailure | undefined
+  >(page ?? bridge, undefined, () => undefined);
   const [missing, setMissing] = useState<MissingHit>();
-  const retryVisit = useRef<(() => void) | undefined>(undefined);
   const attempt = useRef(0);
   const showMissing = useUntilNextAct(missing?.raisedKey);
   useEffect(
@@ -50,25 +60,11 @@ export function useSessionSearch(
   );
 
   function search(text: string, pages: readonly SessionSearchCursor[] = []): void {
-    const round = scope.openRound();
+    scope.openRound();
     setQuery(text);
     setCursors(pages);
-    setPage(undefined);
-    setFailure(undefined);
+    setVisitFailure(undefined);
     setMissing(undefined);
-    retryVisit.current = undefined;
-    if (text.trim() === "") return;
-    const afterCursor = pages.at(-1);
-    void callDaemon(
-      bridge,
-      "session.search",
-      { query: text, limit: PAGE_SIZE, ...(afterCursor === undefined ? {} : { afterCursor }) },
-      { signal: round.signal },
-    ).then((answer) => {
-      if (!round.isCurrent) return;
-      if (answer.status === "served") setPage(answer.value);
-      else setFailure(answer.refusal);
-    });
   }
 
   function close(): void {
@@ -79,9 +75,10 @@ export function useSessionSearch(
   // Check the exact anchor before leaving the search. A title, group or tag points at the
   // start of the log, where the first row (if any) is its destination.
   function visit(sessionId: SessionId, hit: SessionSearchHit, beside: boolean): void {
+    if (searching) return;
     const round = scope.openRound();
     const atStart = decodeEventCursor(hit.cursor) === START_OF_LOG_POSITION;
-    setFailure(undefined);
+    setVisitFailure(undefined);
     void callDaemon(
       bridge,
       "transcript.read",
@@ -102,8 +99,12 @@ export function useSessionSearch(
             raisedKey: String(++attempt.current),
           });
         } else {
-          retryVisit.current = () => visit(sessionId, hit, beside);
-          setFailure(answer.refusal);
+          setVisitFailure({
+            refusal: { ...answer.refusal, detail: refusedActWords("open session", answer.refusal) },
+            sessionId,
+            hit,
+            beside,
+          });
         }
         return;
       }
@@ -127,14 +128,18 @@ export function useSessionSearch(
     search,
     visit,
     page,
-    failure,
+    searching,
+    failure: visitFailure?.refusal ?? searchResults.refusal,
     missing: showMissing ? missing : undefined,
     retry: () => {
-      if (retryVisit.current) retryVisit.current();
-      else turn(failure?.code === "session.search.cursorUnresolvable" ? [] : cursors);
+      input.current?.focus();
+      if (visitFailure) visit(visitFailure.sessionId, visitFailure.hit, visitFailure.beside);
+      else if (searchResults.refusal?.code === "session.search.cursorUnresolvable") search(query);
+      else searchResults.retry();
     },
-    previous: cursors.length === 0 ? undefined : () => turn(cursors.slice(0, -1)),
-    next: page?.hasMore === true ? () => turn([...cursors, page.nextCursor]) : undefined,
+    previous: searching || cursors.length === 0 ? undefined : () => turn(cursors.slice(0, -1)),
+    next:
+      !searching && page?.hasMore === true ? () => turn([...cursors, page.nextCursor]) : undefined,
   };
 }
 
@@ -152,9 +157,17 @@ interface SessionSearchState {
   readonly search: (text: string) => void;
   readonly visit: (sessionId: SessionId, hit: SessionSearchHit, beside: boolean) => void;
   readonly page: SessionSearchResponse | undefined;
+  readonly searching: boolean;
   readonly failure: Refusal | undefined;
   readonly missing: MissingHit | undefined;
   readonly retry: () => void;
   readonly previous: (() => void) | undefined;
   readonly next: (() => void) | undefined;
+}
+
+interface VisitFailure {
+  readonly refusal: Refusal;
+  readonly sessionId: SessionId;
+  readonly hit: SessionSearchHit;
+  readonly beside: boolean;
 }

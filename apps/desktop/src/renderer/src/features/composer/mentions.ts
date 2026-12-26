@@ -3,6 +3,7 @@ import type { AgentQueueItemCreateRequest } from "@ai-sidekicks/contracts/run/qu
 import {
   matchesMention,
   mentionedSessions,
+  sessionMention,
   type SessionMention,
 } from "#renderer/store/session/mentions.js";
 
@@ -21,9 +22,10 @@ export function addressMessage(
   if (
     to === undefined &&
     canAddress &&
-    sessions.some(
-      ({ name, text: token }) => token !== "@" + name && matchesMention(text, 0, "@" + name),
-    )
+    sessions.some(({ name, text: token }) => {
+      const bare = sessionMention(name);
+      return token !== bare && matchesMention(text, 0, bare);
+    })
   )
     return undefined;
   const mentions = [...names].map(([sessionId, text]) => ({ sessionId, text }));

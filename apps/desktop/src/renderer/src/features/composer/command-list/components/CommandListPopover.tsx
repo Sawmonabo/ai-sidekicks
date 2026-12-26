@@ -1,6 +1,6 @@
-import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
-import { revealInColumn } from "#renderer/lib/scroll/chokepoint.js";
+import { Fragment, useLayoutEffect } from "react";
+import { useListHighlight } from "#renderer/hooks/useListHighlight.js";
+import { structuralKey } from "#renderer/lib/structural-key.js";
 import { draftLineIn } from "../../draft-line/caret.js";
 import { type CommandListEntry, isDeclaredUnavailable } from "../entries.js";
 import type { LineChoice } from "../hooks/useCommandListTrigger.js";
@@ -11,26 +11,36 @@ export function CommandListPopover(props: {
   readonly region: React.RefObject<HTMLElement | null>;
   readonly lineChoice: LineChoice;
   readonly entries: readonly CommandListEntry[];
+  /** Keep a highlighted path across edits to the same mention, once the new rows confirm it. */
+  readonly mention?: {
+    readonly draftKey: string;
+    readonly start: number;
+    readonly pendingEntries: readonly CommandListEntry[] | undefined;
+  };
   readonly text: string;
   readonly label?: string;
   readonly onPick: (entry: CommandListEntry, completeOnly: boolean) => void;
   readonly children: React.ReactNode;
 }): React.JSX.Element | null {
-  const { region, lineChoice, entries, text, onPick } = props;
-  const id = useId();
-  const list = useRef<HTMLUListElement | null>(null);
-  const scrollbar = useDrawOverlayScrollbar<HTMLDivElement>();
-  const [highlight, setHighlight] = useState<{ key: string; text: string }>();
-  const choices = entries.filter((entry) => !isDeclaredUnavailable(entry));
-  const active =
-    (highlight?.text === text ? choices.find((entry) => entry.key === highlight.key) : undefined) ??
-    choices[0];
-  const activeIndex = active === undefined ? -1 : entries.indexOf(active);
-  const current = activeIndex === -1 ? undefined : rowId(id, activeIndex);
-  const move = (event: Pick<KeyboardEvent, "key">): boolean => {
-    if (active === undefined) return false;
+  const { region, lineChoice, text, onPick, mention } = props;
+  const pendingEntries = mention?.pendingEntries;
+  const scope = mention
+    ? structuralKey([mention.draftKey, String(mention.start)])
+    : (props.label ?? "Commands");
+  const entries = pendingEntries ? [...props.entries, ...pendingEntries] : props.entries;
+  const choices = props.entries.filter((entry) => !isDeclaredUnavailable(entry));
+  const { id, scroll, active, current, rowId, highlight, move } = useListHighlight(
+    scope,
+    entries,
+    choices,
+    pendingEntries,
+  );
+  const choose = (event: Pick<KeyboardEvent, "key">): boolean => {
     if (event.key === "Enter" || event.key === "Tab") {
+      if (active === undefined)
+        return mention !== undefined && !!props.children && event.key === "Enter";
       if (
+        !mention &&
         event.key === "Enter" &&
         ((active.source === "argument" && active.text.trimEnd() === text.trimEnd()) ||
           (active.source === "provider" && text === "/" + active.name))
@@ -39,33 +49,23 @@ export function CommandListPopover(props: {
       onPick(active, event.key === "Tab");
       return true;
     }
-    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return false;
-    const next =
-      (choices.indexOf(active) + (event.key === "ArrowDown" ? 1 : -1) + choices.length) %
-      choices.length;
-    const row = choices[next];
-    if (row !== undefined) setHighlight({ text, key: row.key });
-    return true;
+    return move(event.key);
   };
   useLayoutEffect(() => {
-    lineChoice.current = move;
+    lineChoice.current = choose;
     return () => {
       lineChoice.current = undefined;
     };
   });
-  useEffect(() => {
+  useLayoutEffect(() => {
     const element = region.current;
-    const holder = list.current;
-    if (element === null || holder === null) return;
+    if (element === null || !entries.length) return;
     const line = draftLineIn(element);
     if (line === null) return;
     line.setAttribute("aria-controls", id);
     line.setAttribute("aria-autocomplete", "list");
     if (current !== undefined) {
       line.setAttribute("aria-activedescendant", current);
-      const option = holder.ownerDocument.getElementById(current);
-      const parent = holder.parentElement;
-      if (parent !== null && option !== null) revealInColumn(parent, option, "row-reveal");
     }
     return () => {
       line.removeAttribute("aria-controls");
@@ -77,17 +77,21 @@ export function CommandListPopover(props: {
   return (
     <div className="meridian-command-discovery">
       {entries.length === 0 ? null : (
-        <div className="meridian-command-discovery__scroller" ref={scrollbar}>
+        <div className="meridian-command-discovery__scroller" ref={scroll}>
           <ul
             className="meridian-command-discovery__list"
             id={id}
-            ref={list}
             role="listbox"
             aria-label={props.label ?? "Commands"}
             aria-activedescendant={current}
           >
             {entries.map((entry, index) => (
-              <Fragment key={entry.key}>
+              <Fragment
+                key={structuralKey([
+                  entry.key,
+                  index >= props.entries.length ? "pending" : "ready",
+                ])}
+              >
                 {entry.group !== undefined && entry.group !== entries[index - 1]?.group ? (
                   <li className="meridian-command-discovery__heading" role="presentation">
                     {entry.group}
@@ -96,10 +100,9 @@ export function CommandListPopover(props: {
                 <CommandListRow
                   entry={entry}
                   isActive={entry === active}
-                  rowElementId={rowId(id, index)}
-                  onSelect={() => {
-                    if (entry !== active) setHighlight({ key: entry.key, text });
-                  }}
+                  isPending={index >= props.entries.length}
+                  rowElementId={rowId(index)}
+                  onSelect={() => highlight(entry)}
                   onActivate={() => onPick(entry, false)}
                 />
               </Fragment>
@@ -110,8 +113,4 @@ export function CommandListPopover(props: {
       {props.children}
     </div>
   );
-}
-
-function rowId(id: string, index: number): string {
-  return id + "-row-" + String(index);
 }

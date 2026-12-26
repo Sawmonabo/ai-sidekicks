@@ -11,11 +11,13 @@ export function CommandListRow(props: {
   readonly entry: CommandListEntry;
   readonly rowElementId: string;
   readonly isActive: boolean;
+  readonly isPending: boolean;
   readonly onSelect: () => void;
   readonly onActivate: () => void;
 }): React.JSX.Element {
   const { entry } = props;
-  const disabled = isDeclaredUnavailable(entry);
+  const unavailable = isDeclaredUnavailable(entry);
+  const disabled = props.isPending || unavailable;
   const sections = useProviderSections();
   const origin =
     entry.source === "skill"
@@ -53,14 +55,14 @@ export function CommandListRow(props: {
               <span className="meridian-command-discovery__hint">{entry.hint}</span>
             </HoverLabel>
           ) : null}
-          {!disabled && entry.description !== undefined ? (
+          {!unavailable && entry.description !== undefined ? (
             <HoverLabel text={entry.description} textRole="visible-text">
               <span className="meridian-command-discovery__description">{entry.description}</span>
             </HoverLabel>
           ) : null}
         </>
       )}
-      {disabled ? (
+      {unavailable ? (
         <span className="meridian-command-discovery__unavailable">
           {entry.loadError ?? "unavailable · the provider published this entry as disabled"}
         </span>

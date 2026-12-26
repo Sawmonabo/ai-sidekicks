@@ -4,6 +4,7 @@ import type {
   SessionServerPrompt,
 } from "@ai-sidekicks/contracts/session/controls/methods";
 import { useCallback, useRef, useState } from "react";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { useBindComposerControls, useControlChoices } from "#renderer/hooks/useComposerControls.js";
 import { settingsRoute, voiceControlId } from "#renderer/routing/readers.js";
@@ -19,6 +20,7 @@ import { skillListFeedFor } from "#renderer/services/daemon/skills.js";
 import { useAgentDefinitions } from "#renderer/store/agents/hooks/useAgentDefinitions.js";
 import { useSharedFeedsState } from "#renderer/store/hooks/useSharedFeedsState.js";
 import { projectLists } from "#renderer/store/projects/list.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
 import { listedSessionOf } from "#renderer/store/session/directory/state.js";
 import { useSessionDirectory } from "#renderer/store/session/directory/useSessionDirectory.js";
 import { useSkillListState } from "#renderer/store/skills/hooks/useSkillListState.js";
@@ -84,6 +86,7 @@ export function CommandChoices(props: CommandChoicesProps): React.JSX.Element {
 type CommandChoicesProps = PickerProps &
   Pick<DraftComposerProps, "projectId" | "providerName"> & {
     readonly draftKey: string;
+    readonly sessionStore?: SessionStore;
     readonly target: ComposerTarget | undefined;
   };
 
@@ -130,7 +133,12 @@ function CommandPicker(props: CommandChoicesProps): React.JSX.Element | null {
     sessionDirectoryFeedFor(bridge),
     text.includes("@") || (isOpen && target !== undefined),
   );
-  const mentions = useMentionEntries(bridge, directory, target?.sessionId, mention?.query);
+  const mentions = useMentionEntries(
+    bridge,
+    directory,
+    props.sessionStore,
+    props.choices === undefined ? mention?.query : undefined,
+  );
   const insert = useCallback(
     (value: string) => {
       if (draftStore.read(draftKey)?.text !== text) return;
@@ -173,6 +181,7 @@ function CommandPicker(props: CommandChoicesProps): React.JSX.Element | null {
         text={text}
         label="Sessions and files"
         entries={mentions.entries}
+        mention={{ draftKey, start: mention.start, pendingEntries: mentions.pendingEntries }}
         onPick={(entry) => {
           if (entry.source !== "argument") return;
           const before = text.slice(0, mention.start) + entry.text + " ";
@@ -184,7 +193,26 @@ function CommandPicker(props: CommandChoicesProps): React.JSX.Element | null {
           });
         }}
       >
-        {mentions.refusal === undefined ? null : <InlineRefusal {...mentions.refusal} />}
+        {mentions.refusal ? (
+          <InlineRefusal
+            isQuiet
+            code={mentions.refusal.code}
+            detail={mentions.refusal.detail}
+            onTryAgain={() => {
+              if (region.current) draftLineIn(region.current)?.focus();
+              mentions.retry();
+            }}
+            attempt={mentions.refusal}
+          />
+        ) : mentions.status ? (
+          <AnnouncedLine
+            className="meridian-command-discovery__state"
+            element="div"
+            words={mentions.status}
+            politeness="polite"
+            isBusy={mentions.pendingEntries !== undefined}
+          />
+        ) : null}
       </CommandListPopover>
     );
   }

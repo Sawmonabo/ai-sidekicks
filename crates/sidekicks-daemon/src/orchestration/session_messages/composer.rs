@@ -91,7 +91,14 @@ impl SessionMessageService {
                 composer_attachments: ids.clone(),
             };
             let content = request.content.as_str();
-            let name = format!("@{}", context.target_name);
+            // Both plain and quoted relative files have a reserved prefix. A session name
+            // with either prefix gets an extra @, even when it already had an escape.
+            let bare = context.target_name.trim_start_matches('@');
+            let name = if bare.starts_with("./") || bare.starts_with("\"./") {
+                format!("@@{}", context.target_name)
+            } else {
+                format!("@{}", context.target_name)
+            };
             let addressed = format!("{name} · {target}");
             let body = content
                 .strip_prefix(&addressed)
