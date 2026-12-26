@@ -4,7 +4,7 @@ import { formatCount } from "#renderer/lib/wire/figures.js";
 import { canOpenSession } from "#renderer/store/session/directory/state.js";
 import type { CloneDraft } from "../destination-acts.js";
 import type { SessionEdit } from "../hooks/useSessionActions.js";
-import { canDeleteSession, canEditSession } from "./lifecycle.js";
+import { canDeleteSession, canEditSession, isProjectListed } from "./lifecycle.js";
 import type { ProjectPrefix } from "./project-prefixes.js";
 import type { sessionDirectoryRows } from "./session-directory-rows.js";
 
@@ -32,6 +32,13 @@ export type SessionListItem =
   | { readonly kind: "clone"; readonly key: string; readonly draft: CloneDraft }
   | { readonly kind: "section"; readonly key: string; readonly section: SessionSection }
   | {
+      readonly kind: "more";
+      readonly key: string;
+      readonly section: SessionSection | undefined;
+      readonly hidden: readonly SessionListEntry[];
+      readonly firstAction: string | undefined;
+    }
+  | {
       readonly kind: "session";
       readonly key: string;
       readonly row: SessionListEntry;
@@ -49,6 +56,17 @@ export interface SessionListOrder {
   readonly editingIndex: number | undefined;
 }
 
+/** View-specific additions to the complete session traversal. */
+export interface SessionListReading {
+  readonly clones: readonly CloneDraft[];
+  readonly showChats: boolean;
+  readonly showProjectFailure: boolean;
+  readonly prefixes: ReadonlyMap<ProjectId, ProjectPrefix>;
+  readonly isFolded: SessionFoldLookup;
+  readonly isOnScreen: (sessionId: string) => boolean;
+  readonly edit: SessionEdit | undefined;
+}
+
 /** A stable identity through a pin, a move to another group or a change of status. */
 export function sessionRowKey(sessionId: string): string {
   return `session:${sessionId}`;
@@ -60,7 +78,8 @@ export function sessionRowKey(sessionId: string): string {
  */
 export function sessionListOrder(
   groups: ReturnType<typeof sessionDirectoryRows>,
-  reading?: ListReading,
+  reading?: SessionListReading,
+  limit?: GroupLimit,
 ): SessionListOrder {
   const items: SessionListItem[] = [{ kind: "top", key: "top" }];
   const actions: number[] = [];
@@ -74,35 +93,66 @@ export function sessionListOrder(
       section.group !== undefined &&
       edit?.kind === "renameGroup" &&
       edit.groupId === section.group.groupId;
-    if (parentFolded && !renaming) return;
-    if (
-      renaming ||
-      (edit?.kind === "newGroup" &&
-        !section.group &&
-        section.project?.projectId === edit.row.projectId)
-    ) {
-      editingIndex = items.length;
-    }
-    if (!renaming) actions.push(items.length);
+    const creating =
+      edit?.kind === "newGroup" &&
+      !section.group &&
+      section.project?.projectId === edit.row.projectId;
+    const listed = isProjectListed(section.project);
+    if ((!listed || parentFolded) && !renaming && !creating) return;
+    if (renaming || creating) editingIndex = items.length;
+    if (!renaming && listed) actions.push(items.length);
     items.push({ kind: "section", key: section.key, section });
   }
 
-  function append(rows: readonly SessionListEntry[], section?: SessionSection): void {
-    for (const row of rows) {
+  function append(
+    rows: readonly SessionListEntry[],
+    owner: SessionSection | "chats" | "unlisted",
+  ): void {
+    const section = typeof owner === "string" ? undefined : owner;
+    const listed = isProjectListed(section?.project);
+    const moreKey = `more:${typeof owner === "string" ? owner : owner.key}`;
+    const cut = limit && !limit.expanded.has(moreKey) ? limit.capacity : rows.length;
+    const hidden: SessionListEntry[] = [];
+    for (const [index, row] of rows.entries()) {
       const editing =
         (edit?.kind === "rename" || edit?.kind === "convert") &&
         edit.source === "row" &&
         edit.sessionId === row.sessionId;
       // Another window or a late preference read can fold a section during an inline edit.
-      if (section?.folded && !editing && !reading?.isOnScreen(row.sessionId)) continue;
-      const hasMenu = canEditSession(row) || row.state === "archived" || canDeleteSession(row);
+      const key = sessionRowKey(row.sessionId);
+      if (!editing && (!listed || (section?.folded && !reading?.isOnScreen(row.sessionId))))
+        continue;
+      // Window on the number of sessions before the height-dependent cut.
+      sessionCount++;
+      if (
+        index >= cut &&
+        !section?.folded &&
+        row.pinnedAt === undefined &&
+        !editing &&
+        !limit?.held.includes(key) &&
+        !reading?.isOnScreen(row.sessionId)
+      ) {
+        hidden.push(row);
+        continue;
+      }
+      const hasMenu = hasSessionMenu(row);
       if (editing) editingIndex = items.length;
       if (!(editing && edit?.kind === "rename") && (hasMenu || canOpenSession(row))) {
         actions.push(items.length);
         numbered.push(row);
       }
-      items.push({ kind: "session", key: sessionRowKey(row.sessionId), row, section, hasMenu });
-      sessionCount += 1;
+      items.push({ kind: "session", key, row, section, hasMenu });
+    }
+    if (hidden.length) {
+      const first = hidden.find((row) => canOpenSession(row) || hasSessionMenu(row));
+      actions.push(items.length);
+      items.push({
+        kind: "more",
+        key: moreKey,
+        section,
+        hidden,
+        firstAction: first && sessionRowKey(first.sessionId),
+      });
     }
   }
 
@@ -112,7 +162,7 @@ export function sessionListOrder(
   }
   if (reading?.showChats ?? true) {
     items.push({ kind: "chats", key: "chats" });
-    append(groups.chats);
+    append(groups.chats, "chats");
   }
   if (groups.projects.length || groups.unlisted.length || reading?.showProjectFailure) {
     items.push({ kind: "projects", key: "projects" });
@@ -143,7 +193,7 @@ export function sessionListOrder(
     }
     append(rows, parent);
   }
-  append(groups.unlisted);
+  append(groups.unlisted, "unlisted");
   if (groups.archivedCount > 0) {
     const archived: SessionSection = {
       key: "archived",
@@ -163,12 +213,12 @@ export function sessionListOrder(
   };
 }
 
-interface ListReading {
-  readonly clones: readonly CloneDraft[];
-  readonly showChats: boolean;
-  readonly showProjectFailure: boolean;
-  readonly prefixes: ReadonlyMap<ProjectId, ProjectPrefix>;
-  readonly isFolded: SessionFoldLookup;
-  readonly isOnScreen: (sessionId: string) => boolean;
-  readonly edit: SessionEdit | undefined;
+interface GroupLimit {
+  readonly capacity: number;
+  readonly expanded: ReadonlySet<string>;
+  readonly held: readonly (string | undefined)[];
+}
+
+function hasSessionMenu(row: SessionListEntry): boolean {
+  return canEditSession(row) || row.state === "archived" || canDeleteSession(row);
 }

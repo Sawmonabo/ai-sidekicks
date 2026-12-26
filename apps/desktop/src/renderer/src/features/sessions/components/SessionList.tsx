@@ -31,7 +31,7 @@ import { SessionMenuAnchor } from "../hooks/useRowMenu.js";
 import { useSessionFolds } from "../hooks/useSessionFolds.js";
 import { useSessionListWindow } from "../hooks/useSessionListWindow.js";
 import { projectPrefixes } from "../rows/project-prefixes.js";
-import { sessionListOrder, type SessionListItem } from "../rows/session-list-order.js";
+import type { SessionListItem, SessionListReading } from "../rows/session-list-order.js";
 import { SessionPositions, useSessionPositions } from "../hooks/useSessionPositions.js";
 import { useSessionActions } from "../hooks/useSessionActions.js";
 import { PendingClonesContext } from "../SessionDestinationsProvider.js";
@@ -112,8 +112,8 @@ export function SessionList(
   }, [frameStore, isOpen]);
 
   const groups = useMemo(
-    () => sessionDirectoryRows(sessions, projects, query),
-    [sessions, projects, query],
+    () => sessionDirectoryRows(sessions, projects, query, edit),
+    [sessions, projects, query, edit],
   );
   const recentProjects = useMemo(() => projects.filter(canUseProjectFolder), [projects]);
   const prefixes = useMemo(() => projectPrefixes(projects), [projects]);
@@ -132,40 +132,40 @@ export function SessionList(
     needle.length > 0 &&
     !hasMatches &&
     matchingClones.length === 0 &&
-    (sessions.length > 0 || pending.length > 0);
+    (groups.hasSessions || pending.length > 0);
   const { isFolded, toggle } = useSessionFolds(props.uiStateStore, needle);
   const chatCount = directory.status === "served" ? directory.chatCount : undefined;
   const showChats = chatCount !== undefined && chatCount > 0;
   const showProjectFailure = projectList.status === "failed";
-  const order = useMemo(
-    () =>
-      sessionListOrder(groups, {
-        clones: matchingClones,
-        showChats,
-        showProjectFailure,
-        prefixes,
-        isFolded,
-        isOnScreen: (id) => id === current || isOnScreen(id),
-        edit,
-      }),
-    [
-      groups,
-      matchingClones,
+  const reading = useMemo<SessionListReading>(
+    () => ({
+      clones: matchingClones,
       showChats,
       showProjectFailure,
       prefixes,
       isFolded,
-      current,
-      isOnScreen,
+      isOnScreen: (id) => id === current || isOnScreen(id),
       edit,
-    ],
+    }),
+    [matchingClones, showChats, showProjectFailure, prefixes, isFolded, current, isOnScreen, edit],
   );
-  const rows = useSessionListWindow(order, search, query, () => setQuery(""), isOpen, cancelOpen);
+  const rows = useSessionListWindow({
+    groups,
+    reading,
+    search,
+    query,
+    clearFilter: () => setQuery(""),
+    isOpen,
+    cancelOpen,
+    ready: directory.status === "served" && projectList.status !== "reading",
+  });
+  const { order } = rows;
   const positions = useSessionPositions(isOpen, order.numbered, pickerOpen);
   const drawn: (SessionListEntry | readonly SessionListEntry[])[] = [];
   for (const { index } of isOpen ? rows.placements : []) {
     const item = order.items[index]!;
     if (item.kind === "session") drawn.push(item.row);
+    if (item.kind === "more") drawn.push(item.hidden);
     if (item.kind === "section" && item.section.activityRows) drawn.push(item.section.activityRows);
   }
   const nowMilliseconds = useDrawnInstant(clock, drawn, (instant) =>
@@ -190,7 +190,7 @@ export function SessionList(
               destinations={destinations}
               recentProjects={recentProjects}
             />
-            {sessions.length === 0 && pending.length === 0 ? (
+            {!groups.hasSessions && pending.length === 0 ? (
               <SessionListNothing directory={directory} onReadAgain={recheckDirectory} />
             ) : null}
             {noMatches ? (
@@ -248,6 +248,7 @@ export function SessionList(
           </>
         );
       case "section":
+      case "more":
       case "session":
         return (
           <SessionRowGroup
@@ -258,6 +259,7 @@ export function SessionList(
             onOpen={onOpen}
             cancelOpen={cancelOpen}
             onToggle={toggle}
+            onShowMore={rows.showMore}
           />
         );
     }

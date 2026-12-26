@@ -4,7 +4,8 @@ import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory
 import type { SessionGroupId } from "@ai-sidekicks/contracts/session/groups";
 import { compareInstants, parseInstant } from "#renderer/lib/instant.js";
 import { sessionDisplayTitleOf } from "#renderer/store/session/directory/display-title.js";
-import { isRetiredSession } from "./lifecycle.js";
+import type { SessionEdit } from "../hooks/useSessionActions.js";
+import { isProjectListed, isRetiredSession } from "./lifecycle.js";
 import { sessionRowDetail } from "./list-row.js";
 
 /**
@@ -15,25 +16,30 @@ export function sessionDirectoryRows(
   sessions: readonly SessionListEntry[],
   projects: readonly ProjectListEntry[],
   query: string,
+  edit?: SessionEdit,
 ): SessionDirectoryRows {
   const chats: SessionListEntry[] = [];
   const archived: SessionListEntry[] = [];
   const unlisted: SessionListEntry[] = [];
   const byId = new Map(projects.map((project) => [project.projectId, project]));
   const rowsByProject = new Map<string, SessionListEntry[]>();
+  let hasSessions = false;
   for (const row of sessions) {
     const project = row.shape === "project" ? byId.get(row.projectId) : undefined;
-    if (isRetiredSession(row, project)) {
+    if (isRetiredSession(row)) {
       archived.push(row);
     } else if (row.shape === "chat") {
       chats.push(row);
     } else if (project === undefined) {
       unlisted.push(row);
     } else {
+      // Archiving a project leaves its sessions alone. Keep an editor mounted until it closes.
+      if (!isProjectListed(project) && !ownsEditor(row, edit)) continue;
       const rows = rowsByProject.get(row.projectId) ?? [];
       rows.push(row);
       rowsByProject.set(row.projectId, rows);
     }
+    hasSessions = true;
   }
   const needle = query.trim().toLowerCase();
   const matching = (rows: readonly SessionListEntry[]): SessionListEntry[] =>
@@ -52,7 +58,7 @@ export function sessionDirectoryRows(
       .map(({ row }) => row);
 
   const listed = projects
-    .filter((project) => project.state !== "archived")
+    .filter((project) => isProjectListed(project) || rowsByProject.has(project.projectId))
     .map((project): ListedProject => {
       const groups = new Map<SessionGroupId, ListedGroup>();
       const loose: SessionListEntry[] = [];
@@ -80,6 +86,7 @@ export function sessionDirectoryRows(
       return { project, groups, rows, allRows, hasMatches };
     });
   return {
+    hasSessions,
     chats: matching(chats),
     projects: listed,
     unlisted: matching(unlisted),
@@ -106,11 +113,21 @@ interface ListedGroup {
 
 /** A search keeps the headers and the daemon's totals while filtering and ranking their rows. */
 interface SessionDirectoryRows {
+  readonly hasSessions: boolean;
   readonly chats: readonly SessionListEntry[];
   readonly projects: readonly ListedProject[];
   readonly unlisted: readonly SessionListEntry[];
   readonly archived: readonly SessionListEntry[];
   readonly archivedCount: number;
+}
+
+function ownsEditor(
+  row: Extract<SessionListEntry, { shape: "project" }>,
+  edit?: SessionEdit,
+): boolean {
+  if (edit?.kind === "renameGroup") return row.group?.groupId === edit.groupId;
+  if (edit?.kind === "newGroup") return edit.row.sessionId === row.sessionId;
+  return edit?.kind === "rename" && edit.source === "row" && edit.sessionId === row.sessionId;
 }
 
 function searchRank(row: SessionListEntry, path: string | undefined, needle: string): number {

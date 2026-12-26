@@ -11,7 +11,7 @@ import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSe
 import { projectDestinationOf } from "#renderer/services/daemon/folder.js";
 import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { useRowMenu } from "../hooks/useRowMenu.js";
-import { canConvertSession } from "../rows/lifecycle.js";
+import { canConvertSession, isProjectListed } from "../rows/lifecycle.js";
 import { useSessionActions } from "../hooks/useSessionActions.js";
 import { drawnSessionActivityOf, sessionRowAge } from "../rows/list-row.js";
 import type { SessionListItem, SessionSection } from "../rows/session-list-order.js";
@@ -20,9 +20,10 @@ import { SessionRow } from "./SessionRow.js";
 
 /** Every drawn row keeps its group's drop destination even when its header is outside the window. */
 export function SessionRowGroup(props: {
-  readonly item: Extract<SessionListItem, { kind: "session" | "section" }>;
+  readonly item: Extract<SessionListItem, { kind: "session" | "section" | "more" }>;
   readonly target: WindowedRowTargetProps;
   readonly onToggle: (section: SessionSection) => void;
+  readonly onShowMore: (item: Extract<SessionListItem, { kind: "more" }>) => void;
   readonly onOpen: (sessionId: string, waitForRename: boolean) => void;
   readonly cancelOpen: () => void;
   readonly current: string | undefined;
@@ -37,6 +38,7 @@ export function SessionRowGroup(props: {
   function canDrop(row: SessionListEntry): boolean {
     return (
       project !== undefined &&
+      isProjectListed(project) &&
       (row.shape === "chat" ? canConvertSession(row) : row.projectId === project.projectId)
     );
   }
@@ -45,7 +47,7 @@ export function SessionRowGroup(props: {
     <div
       className="meridian-session-list__group"
       data-nested={group !== undefined || undefined}
-      data-child={(item.kind === "session" && section !== undefined) || undefined}
+      data-child={(item.kind !== "section" && section !== undefined) || undefined}
       onDragOver={(event) => {
         if (dragging.current !== undefined && canDrop(dragging.current)) {
           event.preventDefault();
@@ -80,6 +82,16 @@ export function SessionRowGroup(props: {
           onToggle={props.onToggle}
           nowMilliseconds={nowMilliseconds}
         />
+      ) : item.kind === "more" ? (
+        <button
+          className="meridian-session-list__fold meridian-session-list__more"
+          {...target}
+          type="button"
+          onClick={() => props.onShowMore(item)}
+        >
+          Show {formatCount(item.hidden.length)} more
+          <GroupActivity rows={item.hidden} now={nowMilliseconds} />
+        </button>
       ) : (
         <SessionRow
           row={item.row}
@@ -112,14 +124,13 @@ function SectionHeader({
   const destinations = useSessionDestinations();
   const menu = useRowMenu(section.key);
   const tally = group === undefined ? project?.sessionTally : undefined;
-  const activity = activityRows ? groupActivity(activityRows, nowMilliseconds) : undefined;
   const isRenaming =
     group !== undefined && edit?.kind === "renameGroup" && edit.groupId === group.groupId;
   return (
     <>
       {isRenaming ? (
         <SessionNameField edit={edit} initialName={group.name} />
-      ) : (
+      ) : isProjectListed(project) ? (
         <HoverLabel
           text={prefix?.description ?? label}
           textRole={prefix ? "description" : "visible-text"}
@@ -137,12 +148,6 @@ function SectionHeader({
               onToggle(section);
             }}
           >
-            {activity && (
-              <span className="meridian-session-list__activity">
-                <StatusDot state={activity} />
-                <span className="meridian-visually-hidden">{STATUS_DOT_WORDS[activity]}</span>
-              </span>
-            )}
             <span className="meridian-session-list__heading">
               {prefix && <bdi className="meridian-session-list__prefix">{prefix.text}</bdi>}
               <span className="meridian-session-list__name" data-hover-label-overflow="">
@@ -155,17 +160,18 @@ function SectionHeader({
                   tally[state] === 0 ? null : (
                     <span key={state} className="meridian-session-list__tally">
                       <StatusDot state={state} />
-                      <span className="meridian-visually-hidden">{state}</span>
                       {formatCount(tally[state])}
+                      <span className="meridian-visually-hidden">{STATUS_DOT_WORDS[state]}</span>
                     </span>
                   ),
                 )}
             <span className="meridian-session-list__chevron">
               <Glyph name="chevron-right" size={GLYPH_SIZE_CHROME} />
             </span>
+            {activityRows && <GroupActivity rows={activityRows} now={nowMilliseconds} />}
           </button>
         </HoverLabel>
-      )}
+      ) : null}
       {menu.anchor !== undefined && group !== undefined && project !== undefined ? (
         <Menu.Root
           open
@@ -208,11 +214,23 @@ function SectionHeader({
 
 const TALLY_STATES = ["running", "waiting", "done"] as const;
 
-function groupActivity(
-  rows: readonly SessionListEntry[],
-  now: number,
-): SessionListEntry["activity"] {
-  const states = new Set(rows.map((row) => drawnSessionActivityOf(row, now)));
+function GroupActivity({
+  rows,
+  now,
+}: {
+  readonly rows: readonly SessionListEntry[];
+  readonly now: number;
+}): React.JSX.Element {
+  const states = new Set<SessionListEntry["activity"]>();
+  for (const row of rows) states.add(drawnSessionActivityOf(row, now));
   const priority = ["waiting", "failed", "running", "done"] as const;
-  return priority.find((state) => states.has(state)) ?? "idle";
+  const activity = priority.find((state) => states.has(state)) ?? "idle";
+  return (
+    <>
+      <span className="meridian-session-list__activity">
+        <StatusDot state={activity} />
+      </span>
+      <span className="meridian-visually-hidden">{STATUS_DOT_WORDS[activity]}</span>
+    </>
+  );
 }

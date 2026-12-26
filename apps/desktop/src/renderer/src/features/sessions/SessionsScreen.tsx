@@ -12,7 +12,7 @@ import { projectOfSession } from "#renderer/store/projects/list.js";
 import { useGoneSessionRaise } from "#renderer/store/window/hooks/useGoneSessionRaise.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { NewSessionChoices } from "./new-session/components/NewSessionChoices.js";
-import { isRetiredSession } from "./rows/lifecycle.js";
+import { isProjectListed, isRetiredSession } from "./rows/lifecycle.js";
 
 /** Offer a new session when the directory has no active chats or projects. */
 export function SessionsScreen(
@@ -23,7 +23,9 @@ export function SessionsScreen(
   const projects = useProjectList(projectListFeedFor(props.bridge), directory.status === "served");
   const hasNoActiveSessions =
     directory.status === "served" &&
-    directory.sessions.every((row) => isRetiredSession(row, projectOfSession(projects, row)));
+    directory.sessions.every(
+      (row) => isRetiredSession(row) || !isProjectListed(projectOfSession(projects, row)),
+    );
   const pickerOpen = useWindowStore(
     props.frameStore,
     (state) => state.newSessionPicker !== undefined,

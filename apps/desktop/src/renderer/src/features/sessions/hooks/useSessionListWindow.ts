@@ -1,5 +1,5 @@
 import { defaultRangeExtractor, type Range } from "@tanstack/react-virtual";
-import { useCallback, useContext, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { useRootFontSizePx } from "#renderer/hooks/useRootFontSizePx.js";
 import { useRowWindow } from "#renderer/hooks/useRowWindow.js";
@@ -13,8 +13,15 @@ import {
 } from "#renderer/lib/windowed-row-markers.js";
 import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
 import { scaleStep, SPACE_SCALE_REM } from "#renderer/styles/palette.js";
-import { sessionRowKey, type SessionListOrder } from "../rows/session-list-order.js";
+import {
+  sessionListOrder,
+  sessionRowKey,
+  type SessionListItem,
+  type SessionListOrder,
+  type SessionListReading,
+} from "../rows/session-list-order.js";
 import { useSessionActions } from "./useSessionActions.js";
+import { settleSessionRow, useSessionListMotion } from "./useSessionListMotion.js";
 import { OpenSessionListContext } from "./useSessionNavigation.js";
 
 const WINDOW_AT_SESSIONS = 200;
@@ -24,19 +31,25 @@ const OVERSCAN_ROWS = 6;
  * Keep one keyboard cursor across sections. A pending move names a stable key, so scrolling
  * or receiving new directory rows cannot turn a press into a press on another session.
  */
-export function useSessionListWindow(
-  order: SessionListOrder,
-  search: React.RefObject<HTMLInputElement | null>,
-  query: string,
-  clearFilter: () => void,
-  isOpen: boolean,
-  cancelOpen: () => void,
-): SessionListWindow {
-  const { items, actions, numbered, indexes, editingIndex } = order;
-  const first = actions[0] === undefined ? undefined : items[actions[0]];
-  const firstResult =
-    first?.kind === "clone" ? first.key : numbered[0] && sessionRowKey(numbered[0].sessionId);
-  const windowed = order.sessionCount >= WINDOW_AT_SESSIONS;
+export function useSessionListWindow({
+  groups,
+  reading,
+  search,
+  query,
+  clearFilter,
+  isOpen,
+  cancelOpen,
+  ready,
+}: {
+  readonly groups: Parameters<typeof sessionListOrder>[0];
+  readonly reading: SessionListReading;
+  readonly search: React.RefObject<HTMLInputElement | null>;
+  readonly query: string;
+  readonly clearFilter: () => void;
+  readonly isOpen: boolean;
+  readonly cancelOpen: () => void;
+  readonly ready: boolean;
+}): SessionListWindow {
   const container = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLUListElement>(null);
   const scroll = useDrawOverlayScrollbar(container);
@@ -48,6 +61,30 @@ export function useSessionListWindow(
   const [claim, setClaim] = useState<Claim>();
   const rootPx = useRootFontSizePx();
   const estimate = rootPx * scaleStep(SPACE_SCALE_REM, "space-6");
+  const [height, setHeight] = useState(0);
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
+  const capacity = Math.max(1, Math.floor(height / estimate));
+  const filtering = query.trim().length > 0;
+  const order = useMemo(
+    () =>
+      sessionListOrder(
+        groups,
+        reading,
+        filtering
+          ? undefined
+          : {
+              capacity,
+              expanded,
+              held: [focused, drag, menu],
+            },
+      ),
+    [groups, reading, filtering, capacity, expanded, focused, drag, menu],
+  );
+  const { items, actions, numbered, indexes, editingIndex } = order;
+  const first = actions[0] === undefined ? undefined : items[actions[0]];
+  const firstResult =
+    first?.kind === "clone" ? first.key : numbered[0] && sessionRowKey(numbered[0].sessionId);
+  const windowed = order.sessionCount >= WINDOW_AT_SESSIONS;
   const rowKey = useCallback((index: number) => items[index]!.key, [items]);
   const rangeExtractor = useCallback(
     (range: Range) => {
@@ -66,7 +103,8 @@ export function useSessionListWindow(
   );
   const { virtualizer, revealRow } = useRowWindow({
     rowCount: windowed ? items.length : 0,
-    getScrollElement: () => (windowed ? container.current : null),
+    // Keep following the same box while flat. Reattaching would replay a stale opening offset.
+    getScrollElement: () => container.current,
     clock: useBridgeClock(),
     estimateRowHeightPx: () => estimate,
     initialViewportHeightPx: estimate,
@@ -102,11 +140,12 @@ export function useSessionListWindow(
     if (!endedEdit && (!focused || focusedIndex !== undefined)) return;
     const doc = list.current?.ownerDocument;
     if (focusedIndex === undefined) setFocused(undefined);
-    if (isOpen && doc && doc.activeElement === doc.body) {
+    const moving = claim?.act === "focus" && indexes.has(claim.key);
+    if (!moving && isOpen && doc && doc.activeElement === doc.body) {
       setFocused(undefined);
       search.current?.focus({ preventScroll: true });
     }
-  }, [editingIndex, focused, focusedIndex, isOpen, search]);
+  }, [editingIndex, focused, focusedIndex, isOpen, search, claim, indexes]);
 
   useLayoutEffect(() => {
     const box = container.current;
@@ -119,16 +158,22 @@ export function useSessionListWindow(
       box.toggleAttribute("data-more-above", rows.top < frame.top);
       box.toggleAttribute("data-more-below", rows.bottom > frame.bottom);
     };
-    const watch = watchElementsResize(view, fade);
+    const measure = (): void => {
+      setHeight(box.clientHeight);
+      fade();
+    };
+    const watch = watchElementsResize(view, measure);
     watch.observe(box);
     watch.observe(content);
     box.addEventListener("scroll", fade, { passive: true });
-    fade();
+    measure();
     return () => {
       box.removeEventListener("scroll", fade);
       watch.disconnect();
     };
   }, []);
+
+  useSessionListMotion(list, order, capacity, isOpen && ready && height > 0);
 
   // Removing the source during a drag can leave the browser with no dragend target.
   useLayoutEffect(() => {
@@ -147,13 +192,17 @@ export function useSessionListWindow(
   // Expanding a folded section can cross the windowing threshold while the
   // fold button already owns focus deep in the flat list.
   const wasWindowed = useRef(windowed);
+  const previousQuery = useRef(query);
   useLayoutEffect(() => {
     if (wasWindowed.current === windowed) return;
     wasWindowed.current = windowed;
-    if (isOpen && focused && !claim) setClaim({ key: focused, act: "reveal" });
-  }, [windowed, isOpen, focused, claim]);
+    // Stop any re-aim at a virtual index before the flat list handles the next reveal.
+    if (!windowed) virtualizer.cancelScroll();
+    if (isOpen && focused && !claim && previousQuery.current === query) {
+      setClaim({ key: focused, act: "reveal" });
+    }
+  }, [windowed, isOpen, focused, claim, query, virtualizer]);
 
-  const previousQuery = useRef(query);
   useLayoutEffect(() => {
     if (previousQuery.current === query) return;
     previousQuery.current = query;
@@ -172,7 +221,10 @@ export function useSessionListWindow(
     setClaim(undefined);
     if (!row) return;
     if (windowed) revealRow(index);
-    else revealInColumn(box, row, "row-reveal");
+    else {
+      settleSessionRow(row);
+      revealInColumn(box, row, "row-reveal");
+    }
     const target = focusTargetWithin(row);
     if (claim.act === "focus") target?.focus({ preventScroll: true });
     if (claim.act === "press") target?.click();
@@ -181,6 +233,12 @@ export function useSessionListWindow(
   function press(index: number): void {
     const row = numbered[index];
     if (row) setClaim({ key: sessionRowKey(row.sessionId), act: "press" });
+  }
+
+  function showMore(item: Extract<SessionListItem, { kind: "more" }>): void {
+    cancelOpen();
+    setExpanded((keys) => new Set(keys).add(item.key));
+    if (item.firstAction) setClaim({ key: item.firstAction, act: "focus" });
   }
 
   useLayoutEffect(() => {
@@ -237,6 +295,8 @@ export function useSessionListWindow(
   }
 
   return {
+    order,
+    showMore,
     placements: placements.length ? placements : [{ index: 0, start: 0 }],
     activeIndex,
     scroll,
@@ -266,6 +326,8 @@ interface RowPlacement {
 }
 
 interface SessionListWindow {
+  readonly order: SessionListOrder;
+  readonly showMore: (item: Extract<SessionListItem, { kind: "more" }>) => void;
   readonly placements: readonly RowPlacement[];
   readonly activeIndex: number | undefined;
   readonly scroll: React.RefCallback<HTMLDivElement>;

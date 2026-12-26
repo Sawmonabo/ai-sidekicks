@@ -160,6 +160,12 @@
   background: var(--meridian-hover);
 }
 
+.meridian-session-list__more {
+  padding-inline-start: var(--meridian-space-2);
+  color: var(--meridian-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
 .meridian-session-list__chevron {
   display: inline-flex;
   color: var(--meridian-text-muted);
@@ -209,6 +215,7 @@
 
 .meridian-session-list__activity {
   display: inline-flex;
+  order: -1;
   font-size: var(--meridian-text-lg);
 }
 
