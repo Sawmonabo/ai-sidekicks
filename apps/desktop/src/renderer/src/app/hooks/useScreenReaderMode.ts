@@ -1,6 +1,6 @@
 import { useLayoutEffect } from "react";
 
-import { SCREEN_READER_MODE_ATTRIBUTE } from "#renderer/lib/reduced-motion.js";
+import { SCREEN_READER_MODE_ATTRIBUTE } from "#renderer/styles/motion.js";
 import { effectiveSettings } from "#renderer/services/machine-settings/snapshot.js";
 import type { MachineSettingsStore } from "#renderer/services/machine-settings/store.js";
 import type { OpenWindows } from "#renderer/services/window/open-windows.js";

@@ -22,7 +22,10 @@ const TOAST_ACTIVATOR_CLSID = "b66de55d-49b3-464c-8a69-d4169edf3b62";
  * folder to flush.
  */
 export const WINDOWS_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
-  ...pcMainOperatingSystem((run) => new WindowsInstalledEditors(run)),
+  ...pcMainOperatingSystem((run) => new WindowsInstalledEditors(run), {
+    reveal: "Show in File Explorer",
+    wslSignIn: "Windows and the Linux app in WSL have separate sign-ins.",
+  }),
   platform: "win32",
   frontmostWindow,
   daemon: DAEMON_OPERATING_SYSTEMS.win32,

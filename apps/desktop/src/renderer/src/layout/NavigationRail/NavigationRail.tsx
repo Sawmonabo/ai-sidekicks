@@ -9,6 +9,7 @@ import { DerivedFigure } from "#renderer/components/DerivedFigure/DerivedFigure.
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import type { RailDestination } from "#renderer/routing/readers.js";
+import { useAttentionSettlementAnnouncement } from "#renderer/store/attention/hooks/useAttentionSettlementAnnouncement.js";
 import { useRailNames } from "./hooks/useRailNames.js";
 
 import "./NavigationRail.css";
@@ -37,6 +38,8 @@ export interface RailListControl {
 
 /** The attention control: what waits on a person, and the notifications list it opens and shuts. */
 export interface RailAttentionControl extends RailListControl {
+  /** Only the active, uncovered window speaks a change to the bell's count. */
+  readonly announceChanges: boolean;
   /**
    * The sessions and workflow runs waiting on a person now, as the daemon counts them; absent or
    * with none waiting, no pip is drawn and the name carries no figure.
@@ -67,6 +70,7 @@ export interface NavigationRailProps {
 /** The app's icon rail: the handed entries, the current one marked, and the two controls. */
 export function NavigationRail(props: NavigationRailProps): React.JSX.Element {
   const { attention, settingsEntry } = props;
+  useAttentionSettlementAnnouncement(attention.count, attention.announceChanges);
   const names = useRailNames(props);
   return (
     <nav className="meridian-rail" aria-label="Console sections">

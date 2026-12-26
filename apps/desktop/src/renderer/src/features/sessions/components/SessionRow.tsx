@@ -35,6 +35,7 @@ interface SessionRowProps extends WindowedRowTargetProps {
   readonly cancelOpen: () => void;
   readonly isCurrent: boolean;
   readonly hasMenu: boolean;
+  readonly hasUnseenCompletion: boolean;
   readonly age: string;
   readonly activity: SessionActivity;
 }
@@ -42,7 +43,18 @@ interface SessionRowProps extends WindowedRowTargetProps {
 /** A row's menu and the action replacing its age both leave the current view in place. */
 export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.JSX.Element> = memo(
   function SessionRow(props: SessionRowProps): React.JSX.Element {
-    const { row, activity, cancelOpen, isCurrent, age, hasMenu, onOpen, ...target } = props;
+    const {
+      row,
+      activity,
+      cancelOpen,
+      isCurrent,
+      age,
+      hasMenu,
+      hasUnseenCompletion,
+      onOpen,
+      ...target
+    } = props;
+    const unseen = activity === "done" && hasUnseenCompletion;
     const { sessionId, state } = row;
     const position = useContext(SessionPositions)?.get(sessionId);
     const { perform, dragging, setEdit, isDirectoryCurrent } = useSessionActions();
@@ -128,7 +140,7 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
                 }
               }}
             >
-              <StatusDot state={activity} />
+              <StatusDot state={activity} unseen={unseen} />
               <HoverLabel text={label} textRole={detail === undefined ? "visible-text" : "spoken"}>
                 <span className="meridian-session-row__title" data-untitled={isUntitled}>
                   {text}
@@ -143,8 +155,9 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
               ) : null}
               <span className="meridian-visually-hidden">
                 {detail === undefined ? "" : `${detail}, `}
+                {isBeside ? "On screen in another view, " : ""}
+                {unseen ? "Unseen, " : ""}
                 {STATUS_DOT_WORDS[activity]}
-                {isBeside ? ", On screen in another view" : ""}
                 {row.muted ? ", notifications muted" : ""}
               </span>
             </button>

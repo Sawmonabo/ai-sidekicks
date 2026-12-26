@@ -1,6 +1,5 @@
 // The app's one motion module: durations and the settle easing. Motion settles and never
-// bounces. Reduced motion is collapsed to opacity by the generated sheet's own media block, so
-// nothing here reads it, and no View Transitions wrapper exists because nothing starts one.
+// bounces. The generated sheet and scripted motion honor the same two requests for stillness.
 //
 // Motion uses platform primitives (CSS transitions, `@starting-style`, the Web Animations API)
 // with a spring written out as a `linear()` easing, and no animation library on the render path,
@@ -10,6 +9,10 @@
 //
 // This file lives in `styles/` and carries no DOM type: the assets tier reads `styles/` from
 // Node, where `Document` and `Window` do not exist.
+
+/** The machine preference and the system preference each remove motion on their own. */
+export const SCREEN_READER_MODE_ATTRIBUTE = "data-screen-reader-mode";
+export const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
 
 /** The motion duration tokens, so a reader that names one is checked against the set. */
 type MotionDurationToken =

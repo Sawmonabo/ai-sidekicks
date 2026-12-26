@@ -22,6 +22,7 @@ import { SessionRow } from "./SessionRow.js";
 /** Every drawn row keeps its group's drop destination even when its header is outside the window. */
 export function SessionRowGroup(props: {
   readonly item: Extract<SessionListItem, { kind: "session" | "section" | "more" }>;
+  readonly unseenCompletions: ReadonlySet<string> | undefined;
   readonly isProjectListCurrent: () => boolean;
   readonly target: WindowedRowTargetProps;
   readonly onToggle: (section: SessionSection) => void;
@@ -100,6 +101,7 @@ export function SessionRowGroup(props: {
       ) : (
         <SessionRow
           row={item.row}
+          hasUnseenCompletion={props.unseenCompletions?.has(item.row.sessionId) === true}
           hasMenu={item.hasMenu}
           isCurrent={props.current === item.row.sessionId}
           {...target}

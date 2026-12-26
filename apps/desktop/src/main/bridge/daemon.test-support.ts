@@ -302,6 +302,7 @@ export async function bridgeOverLink(
     ...appFactsSwitches({
       version: "0.0.0",
       platform: "darwin",
+      hostWords: { device: "Mac", reveal: "Show in Finder" },
       hasPrimarySelection: false,
       arch: "arm64",
       locale: "en-US",

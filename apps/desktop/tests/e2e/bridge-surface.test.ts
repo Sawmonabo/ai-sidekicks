@@ -34,6 +34,7 @@ function authMaterialNames(value: unknown): string[] {
 const SAMPLE_APP_FACTS: AppFacts = {
   version: "",
   platform: "darwin",
+  hostWords: { device: "Mac", reveal: "Show in Finder" },
   hasPrimarySelection: false,
   arch: "arm64",
   locale: "",

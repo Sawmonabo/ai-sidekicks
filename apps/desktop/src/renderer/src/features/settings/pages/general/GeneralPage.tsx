@@ -37,7 +37,7 @@ export function GeneralPage(props: { readonly context: SettingsPageContext }): R
   const isPastLoadingDelay = useSettingsFileLoadingDelay(preferences.snapshot, clock);
   const { settings } = preferences;
   const modelList = useProviderModelList(bridge, clock, settings.commitTextModel);
-  const keepAwakeControl = keepAwakeControlOn(app.platform);
+  const keepAwakeControl = keepAwakeControlOn(app.hostWords);
   return (
     <div className="meridian-settings-page">
       <dl className="meridian-settings-page__facts meridian-settings-page__facts--install">

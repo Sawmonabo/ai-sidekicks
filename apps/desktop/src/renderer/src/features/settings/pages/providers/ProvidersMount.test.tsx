@@ -148,7 +148,18 @@ describe("ProvidersMount", () => {
         disconnect = undefined;
       };
     });
-    const windows = { ...subscribed, app: { ...subscribed.app, platform: "win32" as const } };
+    const windows = {
+      ...subscribed,
+      app: {
+        ...subscribed.app,
+        platform: "win32" as const,
+        hostWords: {
+          device: "computer",
+          reveal: "Show in File Explorer",
+          wslSignIn: "Windows and the Linux app in WSL have separate sign-ins.",
+        },
+      },
+    };
     const copy = vi.spyOn(windows.native, "copyToClipboard");
     const { container } = render(
       <FixtureBridgeProvider fixture={{ ...fixture, bridge: windows }}>

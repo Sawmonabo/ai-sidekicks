@@ -12,7 +12,8 @@ import { type SessionDirectoryFeed } from "../session/directory/state.js";
 import { sessionDirectoryFeeds } from "../session/directory/feeds.js";
 import { useSessionDirectory } from "../session/directory/useSessionDirectory.js";
 import { useRereadFailedDirectoryOnWindowFocus } from "../session/directory/useRereadFailedDirectoryOnWindowFocus.js";
-import { useAttentionProjection, type AttentionFeed } from "./hooks/useAttentionProjection.js";
+import { useAttentionProjection } from "./hooks/useAttentionProjection.js";
+import type { AttentionFeed } from "./summary.js";
 import { WindowAttentionContext, type WindowAttention } from "./hooks/useAttention.js";
 
 /** The subtree it provides for, and the calls and window handles it keeps answers from. */

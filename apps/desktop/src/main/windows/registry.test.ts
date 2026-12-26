@@ -31,6 +31,7 @@ const PRIMARY_DISPLAY = { id: 0, workAreaX: PRIMARY_WORK_AREA.x, workAreaY: PRIM
 const APP_FACTS_SWITCHES = appFactsSwitches({
   version: "0.0.0",
   platform: "darwin",
+  hostWords: { device: "Mac", reveal: "Show in Finder" },
   hasPrimarySelection: false,
   arch: "arm64",
   locale: "en-US",

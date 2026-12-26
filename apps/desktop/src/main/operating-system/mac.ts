@@ -15,6 +15,7 @@ import { frontmostWindow } from "./window-order/mac.js";
  */
 export const MAC_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
   platform: "darwin",
+  hostWords: { device: "Mac", reveal: "Show in Finder" },
   frontmostWindow,
   daemon: DAEMON_OPERATING_SYSTEMS.darwin,
   // The daemon admits the packaged app by its code signature.

@@ -13,6 +13,7 @@ import { NotificationEntryList } from "./NotificationEntryList.js";
  */
 export function NotificationsListBody(props: {
   readonly reading: AttentionReading;
+  readonly isForeground: boolean;
   readonly activeId: string | undefined;
   readonly clock: Clock;
   readonly nowMilliseconds: number;
@@ -28,6 +29,8 @@ export function NotificationsListBody(props: {
         code={reading.refusal.code}
         detail={`Couldn't load ${ATTENTION_SUBJECT}`}
         isQuiet
+        isStanding={!props.isForeground || reading.retryStanding === "retrying"}
+        attempt={reading.refusal}
         onTryAgain={reading.readAgain}
       />
     );

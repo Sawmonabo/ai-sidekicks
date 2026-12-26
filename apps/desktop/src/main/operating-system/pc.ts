@@ -28,8 +28,10 @@ export type PcMainOperatingSystem = Omit<
 /** The shared window and menu behavior, each system supplying its editor discovery. */
 export function pcMainOperatingSystem(
   installedEditors: MainOperatingSystem["installedEditors"],
+  words: Omit<MainOperatingSystem["hostWords"], "device">,
 ): PcMainOperatingSystem {
   return {
+    hostWords: { device: "computer", ...words },
     isTokenPresented: () => true,
     machineClock: new SystemLocaleClockReader(),
     installedEditors,

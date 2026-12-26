@@ -241,10 +241,8 @@
 
 /* --- The light a landing leaves on a control ------------------------------- */
 
-/* One brief light, and no second state to clear: the animation's end removes the attribute, so
-   nothing schedules a timer. The generated sheet's reduced-motion rule collapses the duration to
-   1ms rather than removing the animation, so `animationend` still fires and a reader who asked
-   for no motion gets a control that settles at once. */
+/* Landing skips the light under reduced motion. Otherwise the end or cancellation
+   of the animation clears the attribute without a timer. */
 @keyframes meridian-settings-landed {
   from {
     background: color-mix(in oklch, var(--meridian-accent) 18%, transparent);

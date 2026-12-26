@@ -1,5 +1,4 @@
-// A status dot: one of a session's five states as a mark sized from its line's text, with its
-// state named in a word on hover. A running or waiting dot steps through an opacity ramp.
+// One of a session's five states, sized from its line's text and named on hover.
 
 import "./StatusDot.css";
 
@@ -19,11 +18,15 @@ export const STATUS_DOT_WORDS: Readonly<Record<SessionActivity, string>> = {
  * The dot for `state`. It is hidden from assistive technology, so the line it sits on speaks the
  * state's word itself.
  */
-export function StatusDot(props: { readonly state: SessionActivity }): React.JSX.Element {
+export function StatusDot(props: {
+  readonly state: SessionActivity;
+  readonly unseen?: boolean;
+}): React.JSX.Element {
   return (
     <HoverLabel text={STATUS_DOT_WORDS[props.state]} textRole="spoken">
       <span
         className={`meridian-status-dot meridian-status-dot--${props.state}`}
+        data-unseen={props.unseen || undefined}
         aria-hidden="true"
       />
     </HoverLabel>

@@ -101,6 +101,8 @@ export class NotificationPoster {
       if (state === undefined) {
         state = await this.#deliver(item, delivery);
         this.#decisions.set(entryId, state);
+        // Keep the OS result across a reconnect, but settle only if the entry is still pending.
+        if (!isCurrent()) return;
       }
       await client.call("attention.banner.settle", { entryId, state });
     }

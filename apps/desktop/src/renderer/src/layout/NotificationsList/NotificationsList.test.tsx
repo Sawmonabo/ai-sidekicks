@@ -9,11 +9,8 @@ import { ManualClock } from "#renderer/lib/clock.js";
 import { refuse } from "#renderer/lib/refusal/contract.js";
 import { settle } from "#test/helpers/settle.js";
 import { NotificationsList } from "./NotificationsList.js";
-import {
-  useAttentionProjection,
-  type AttentionFeed,
-} from "#renderer/store/attention/hooks/useAttentionProjection.js";
-import { AttentionSummary } from "#renderer/store/attention/summary.js";
+import { useAttentionProjection } from "#renderer/store/attention/hooks/useAttentionProjection.js";
+import { AttentionSummary, type AttentionFeed } from "#renderer/store/attention/summary.js";
 import {
   providerBuildItem,
   RELEASE_NOTES_ADDRESS,
@@ -41,7 +38,13 @@ function item(): AttentionItem {
 
 describe("the live notification list", () => {
   function ReadThroughCenter(props: { readonly feed: AttentionFeed }): React.JSX.Element {
-    return <NotificationsList reading={useAttentionProjection(props.feed)} onClose={vi.fn()} />;
+    return (
+      <NotificationsList
+        isForeground
+        reading={useAttentionProjection(props.feed)}
+        onClose={vi.fn()}
+      />
+    );
   }
 
   it("holds one feed across updates and opens it again on Try again", () => {
@@ -61,11 +64,11 @@ describe("the live notification list", () => {
     );
     const list = view.getByRole("region", { name: "Notifications" });
     act(() => {
-      readers[0]!({ items: [item()] });
+      readers[0]!({ items: [item()], isCurrent: () => true });
     });
     expect(list.textContent).toContain("Fix the login flow");
     act(() => {
-      readers[0]!({ items: [] });
+      readers[0]!({ items: [], isCurrent: () => true });
     });
     expect(list.textContent).not.toContain("Fix the login flow");
     expect(readers).toHaveLength(1);
@@ -79,7 +82,7 @@ describe("the live notification list", () => {
     fireEvent.click(view.getByRole("button", { name: "Try again" }));
     expect(release).toHaveBeenCalledOnce();
     act(() => {
-      readers[1]!({ items: [item()] });
+      readers[1]!({ items: [item()], isCurrent: () => true });
     });
     expect(list.textContent).not.toContain("Couldn't load notifications");
     expect(list.textContent).toContain("Fix the login flow");
@@ -99,8 +102,10 @@ describe("a provider's new build in the list", () => {
       <PlatformBridgeProvider bridge={bridgeOpeningLinks} clock={clock}>
         <LiveAnnouncerProvider clock={clock}>
           <NotificationsList
+            isForeground
             reading={{
               phase: "read",
+              isCurrent: () => true,
               summary: new AttentionSummary([item(), providerBuildItem()]),
             }}
             onOpen={onOpen}

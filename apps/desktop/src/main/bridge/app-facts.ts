@@ -19,6 +19,7 @@ export function readAppFacts(
   operatingSystem: Pick<
     MainOperatingSystem,
     | "platform"
+    | "hostWords"
     | "titleBar"
     | "hasPrimarySelection"
     | "usesNativeViewDrag"
@@ -30,6 +31,7 @@ export function readAppFacts(
   return {
     version: app.getVersion(),
     platform: operatingSystem.platform,
+    hostWords: operatingSystem.hostWords,
     ...(operatingSystem.titleBar.titleBarStyle === "hidden" ? { drawsWindowTitle: true } : {}),
     ...(operatingSystem.microphoneSettings === undefined
       ? {}

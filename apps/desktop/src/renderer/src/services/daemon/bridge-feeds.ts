@@ -1,4 +1,8 @@
-import type { PROJECT_LIST_STREAM, SESSION_LIST_STREAM } from "#shared/daemon/streams.js";
+import type {
+  ATTENTION_STREAM,
+  PROJECT_LIST_STREAM,
+  SESSION_LIST_STREAM,
+} from "#shared/daemon/streams.js";
 import { RealClock } from "#renderer/lib/clock.js";
 import { ReadRetries, type RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
@@ -27,10 +31,10 @@ export class BridgeFeeds<Feed> {
   }
 }
 
-/** A list may stay visible during a reconnect, but only its replacement can authorize restore. */
+/** A list can stay visible during reconnect. Only its current stream can authorize an action. */
 export function currentListFeed<Frame>(
   bridge: PlatformBridge,
-  subject: typeof PROJECT_LIST_STREAM | typeof SESSION_LIST_STREAM,
+  subject: typeof PROJECT_LIST_STREAM | typeof SESSION_LIST_STREAM | typeof ATTENTION_STREAM,
   readers: { reread(feed: ListFeed<Frame>): void },
   received: (payload: unknown, isCurrent: () => boolean) => Frame,
   lost: (refusal: Refusal, retryStanding: RetryStanding) => Frame,

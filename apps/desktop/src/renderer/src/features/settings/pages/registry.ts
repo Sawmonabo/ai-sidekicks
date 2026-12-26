@@ -7,7 +7,7 @@
 
 import { createElement } from "react";
 
-import type { SupportedPlatform } from "@ai-sidekicks/contracts/platform";
+import type { AppFacts } from "#shared/app-facts.js";
 
 import { KeyedRegistry } from "#renderer/lib/keyed-registry.js";
 import { LoaderBackedBody, type LazyBodyLoader } from "#renderer/components/LazyBody/loader.js";
@@ -193,30 +193,29 @@ export class SettingsPageRegistry {
 // composition fills it before any screen mounts, and the page that draws it imports no body.
 
 /**
- * A registry holding every page of the table on `platform`, composed for one mount of the screen.
+ * A registry holding every page on this host, composed for one mount of the screen.
  *
  * A fresh registry per call, so a second window composes its own set and a suite renders
  * against a registry it owns.
  */
-export function composeSettingsPages(platform: SupportedPlatform): SettingsPageRegistry {
+export function composeSettingsPages(words: AppFacts["hostWords"]): SettingsPageRegistry {
   const registry = new SettingsPageRegistry();
-  for (const page of settingsPagesOn(platform)) {
+  for (const page of settingsPagesOn(words)) {
     registry.register(page);
   }
   return registry;
 }
 
 /**
- * The settings pages on `platform`, in page-list order: a control a page words by the platform
- * is found in the words the page draws there.
+ * The settings pages in page-list order. Search finds a control by the words drawn on this host.
  */
-export function settingsPagesOn(platform: SupportedPlatform): readonly SettingsPageRegistration[] {
+export function settingsPagesOn(words: AppFacts["hostWords"]): readonly SettingsPageRegistration[] {
   return [
     {
       pageId: "general",
       keywords: ["version", "about", "build", "update", "upgrade"],
       note: "What this install is, how it updates itself, and what a new session starts from.",
-      controls: generalControlListOn(platform),
+      controls: generalControlListOn(words),
       render: (context) => createElement(GeneralPage, { context }),
     },
     {

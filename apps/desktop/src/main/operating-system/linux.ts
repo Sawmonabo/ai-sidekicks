@@ -18,7 +18,7 @@ import { frontmostWindow } from "./window-order/linux.js";
 
 /** Linux: what it shares with Windows, and a rename that needs its folder flushed to reach disk. */
 export const LINUX_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
-  ...pcMainOperatingSystem((run) => new LinuxInstalledEditors(run)),
+  ...pcMainOperatingSystem((run) => new LinuxInstalledEditors(run), { reveal: "Show in Folder" }),
   platform: "linux",
   wakeHelper: WAKE_HELPER,
   daemon: DAEMON_OPERATING_SYSTEMS.linux,

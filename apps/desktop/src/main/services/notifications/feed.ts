@@ -72,22 +72,36 @@ export class NotificationFeed {
 
   #follow(client: MainDaemonClient): void {
     this.#opening = Promise.withResolvers<void>();
+    // The same helper can reconnect. A subscription owns its two streams only for this open.
+    const stops: (() => void)[] = [];
+    const close = (): void => {
+      for (const stop of stops) stop();
+    };
+    this.#close = close;
     const ended = (end: DaemonSubscriptionEnd): void => {
-      this.#failed(describeSubscriptionEnd(end));
+      if (this.#close === close) this.#failed(describeSubscriptionEnd(end));
     };
     const stopSettings = client.subscribe(
       "machine.settings.subscribe",
       {},
       ({ settings }) => {
+        if (this.#close !== close) return;
         this.#isCountShown = settings.notifications.appIconCount;
         this.#updateCount();
       },
       ended,
     );
+    // A missing helper ends the subscription synchronously.
+    if (this.#close !== close) {
+      stopSettings();
+      return;
+    }
+    stops.push(stopSettings);
     const stopAttention = client.subscribe(
       "attention.subscribe",
       { bannerPoster: true },
       (projection) => {
+        if (this.#close !== close) return;
         this.#delivery = projection.bannerDelivery;
         this.#opening?.resolve();
         this.#opening = undefined;
@@ -98,17 +112,12 @@ export class NotificationFeed {
       },
       ended,
     );
-    this.#close = () => {
-      stopAttention();
-      stopSettings();
-    };
+    if (this.#close !== close) stopAttention();
+    else stops.unshift(stopAttention);
   }
 
   #updateCount(): void {
-    if (this.#waiting === undefined || this.#isCountShown === undefined) {
-      return;
-    }
-    const count = this.#isCountShown ? this.#waiting : 0;
+    const count = this.#isCountShown ? (this.#waiting ?? 0) : 0;
     if (this.#count !== count) {
       this.#count = count;
       this.#options.setCount(count);
@@ -121,24 +130,24 @@ export class NotificationFeed {
     }
     this.#isPosting = true;
     try {
-      while (this.#latest !== undefined && this.#client !== undefined) {
+      while (
+        this.#latest !== undefined &&
+        this.#client !== undefined &&
+        this.#close !== undefined
+      ) {
         const current = this.#latest;
         this.#latest = undefined;
-        const client = this.#client;
+        const close = this.#close;
+        const isCurrent = (): boolean => close === this.#close && this.#latest === undefined;
         try {
-          await this.#poster.receive(
-            client,
-            current,
-            () =>
-              client === this.#client && this.#latest === undefined && this.#retry === undefined,
-          );
+          await this.#poster.receive(this.#client, current, isCurrent);
         } catch (failure) {
-          if (client === this.#client) {
+          if (close === this.#close) {
             this.#failed(describeFailure(failure));
           }
           continue;
         }
-        if (client === this.#client && this.#latest === undefined && this.#retry === undefined) {
+        if (isCurrent()) {
           this.#failures = 0;
           this.#options.onSettled();
         }
@@ -154,11 +163,13 @@ export class NotificationFeed {
     this.#delivery = undefined;
     clearTimeout(this.#retry);
     this.#retry = undefined;
-    this.#close?.();
+    const close = this.#close;
     this.#close = undefined;
+    close?.();
     this.#latest = undefined;
     this.#waiting = undefined;
     this.#isCountShown = undefined;
+    if (this.#count !== undefined) this.#updateCount();
   }
 
   #failed(reason: string): void {
@@ -169,9 +180,9 @@ export class NotificationFeed {
     const wait =
       SERVICE_START_BACKOFF_MS[Math.min(this.#failures, SERVICE_START_BACKOFF_MS.length - 1)];
     this.#failures++;
-    this.#latest = undefined;
+    this.#stop();
     this.#retry = setTimeout(() => {
-      this.#stop();
+      this.#retry = undefined;
       if (this.#client !== undefined) {
         this.#follow(this.#client);
       }

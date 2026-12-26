@@ -117,6 +117,10 @@ export function AppearancePage({ appearance, bridge }: SettingsPageContext): Rea
             </label>
           ))}
         </RadioGroup>
+        <p className="meridian-settings-page__aside">
+          System is the default. It follows whatever this {bridge.app.hostWords.device} is set to,
+          and each theme ships both.
+        </p>
         {choices.schemeFailure !== null && (
           <InlineRefusal
             code="scheme-not-saved"

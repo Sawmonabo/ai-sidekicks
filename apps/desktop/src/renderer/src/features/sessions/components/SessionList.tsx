@@ -18,6 +18,7 @@ import { routeSessionId } from "#renderer/routing/readers.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
+import { unseenCompletionsOf } from "#renderer/store/attention/summary.js";
 import { useProjectList } from "#renderer/store/projects/hooks/useProjectList.js";
 import {
   canUseProjectFolder,
@@ -62,7 +63,8 @@ export function SessionList(
   const wasFolded = useRef(frameStore.getState().isFrameFolded);
   const isOpen = useWindowStore(frameStore, (state) => state.sessionsTrackList === "sessions");
   const pickerOpen = useWindowStore(frameStore, (state) => state.newSessionPicker !== undefined);
-  const { directory, recheckDirectory } = useAttention();
+  const { directory, reading: attention, recheckDirectory } = useAttention();
+  const unseenCompletions = unseenCompletionsOf(attention);
   const { edit, isDirectoryCurrent, isServiceUnreachable } = useSessionActions();
   const listed = useLatestRef(directory);
   const projectFeed = projectListFeedFor(bridge);
@@ -298,6 +300,7 @@ export function SessionList(
         return (
           <SessionRowGroup
             item={item}
+            unseenCompletions={unseenCompletions}
             isProjectListCurrent={isProjectListCurrent}
             target={target}
             current={current}

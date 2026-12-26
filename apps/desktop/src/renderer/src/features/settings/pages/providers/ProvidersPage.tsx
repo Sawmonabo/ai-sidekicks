@@ -318,15 +318,11 @@ export function ProvidersPage(props: {
             onDismiss={removal.clear}
           />
         )}
-      {bridge.app.platform === "win32" &&
+      {bridge.app.hostWords.wslSignIn !== undefined &&
         listed?.accounts.length === 0 &&
         providerSections.some(({ places }) =>
           places.some(({ place }) => typeof place === "object"),
-        ) && (
-          <p className="meridian-settings-page__aside">
-            Windows and the Linux app in WSL have separate sign-ins.
-          </p>
-        )}
+        ) && <p className="meridian-settings-page__aside">{bridge.app.hostWords.wslSignIn}</p>}
       <AccountMaintenance preferences={props.preferences} wakeHelper={props.wakeHelper} />
       {providerSections.map((section, index) => {
         const { provider, name } = section;

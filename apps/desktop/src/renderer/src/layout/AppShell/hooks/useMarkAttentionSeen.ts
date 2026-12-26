@@ -20,9 +20,10 @@ export function useMarkAttentionSeen(
   const clock = useClock();
   const session = routeSessionId(route);
   const run = workflowsRunId(route);
+  const isCurrent = reading.phase === "read" ? reading.isCurrent : undefined;
   const newest =
     isVisible && reading.phase === "read" && (session !== undefined || run !== undefined)
-      ? reading.summary.liveItems.findLast((entry) => {
+      ? reading.summary.liveItems.find((entry) => {
           if (entry.trigger === "providerBuild" || entry.seen) return false;
           const target = attentionTarget(entry);
           return target.kind === "session"
@@ -35,7 +36,7 @@ export function useMarkAttentionSeen(
   const runId = target?.kind === "workflowRun" ? target.workflowRunId : undefined;
   const source = newest?.id;
   useLayoutEffect(() => {
-    if (sessionId === undefined || source === undefined) return;
+    if (sessionId === undefined || source === undefined || !isCurrent) return;
     const subject = runId === undefined ? { sessionId } : { sessionId, runId };
     const retries = new ReadRetries(clock);
     let active = true;
@@ -44,12 +45,12 @@ export function useMarkAttentionSeen(
     // The mark advances to the newest event at write time. A queued retry belongs only to
     // this visible subject and must not mark later events after the person moves away.
     const markSeen = (): void => {
-      if (!active || writing) return;
+      if (!active || writing || !isCurrent()) return;
       writing = true;
       withdraw?.();
       void callDaemon(bridge, "attention.seen.update", { subject }).then((reply) => {
         writing = false;
-        if (!active || reply.status === "served") return;
+        if (!active || !isCurrent() || reply.status === "served") return;
         if (retries.noteFailed(markSeen) === "retrying") return;
         withdraw = frameStore.showToast({
           title: "Couldn't mark notifications as seen",
@@ -65,5 +66,5 @@ export function useMarkAttentionSeen(
       retries.cancel();
       withdraw?.();
     };
-  }, [bridge, frameStore, sessionId, runId, source, clock]);
+  }, [bridge, frameStore, sessionId, runId, source, clock, isCurrent]);
 }

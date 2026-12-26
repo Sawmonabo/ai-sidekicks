@@ -1,5 +1,4 @@
 import type { ReactNode } from "react";
-import { REVEAL_WORDS } from "#renderer/lib/reveal-words.js";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
@@ -68,7 +67,7 @@ export function ExportBlock(): ReactNode {
             Exported to <WireFigure value={progress.path} /> ·{" "}
             <WireFigure value={size.text} hoverLabel={size.exactText} />{" "}
             <button className="meridian-clickable-word" type="button" onClick={reveal}>
-              {REVEAL_WORDS[bridge.app.platform]}
+              {bridge.app.hostWords.reveal}
             </button>
           </AnnouncedLine>
           <p>The export is not encrypted; keep it somewhere safe.</p>

@@ -152,8 +152,8 @@ export function WebAddress(props: {
           </div>
           {secret !== undefined && (
             <p className="meridian-settings-page__aside">
-              Shown once. The receiver can check that each message came from this computer; every
-              message is signed the Standard Webhooks way.
+              Shown once. The receiver can check that each message came from this{" "}
+              {bridge.app.hostWords.device}. Every message is signed the Standard Webhooks way.
             </p>
           )}
         </>

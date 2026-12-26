@@ -24,6 +24,12 @@ export type HourCycle = (typeof HOUR_CYCLES)[number];
 export interface AppFacts {
   readonly version: string;
   readonly platform: SupportedPlatform;
+  /** Names and disclosures for this desktop, independent of a project's execution place. */
+  readonly hostWords: {
+    readonly device: string;
+    readonly reveal: string;
+    readonly wslSignIn?: string;
+  };
   /** The microphone privacy pane main offers to open. */
   readonly microphoneSettings?: string;
   /** Installation disclosure and remedies on hosts that schedule wakes through a helper. */
@@ -61,6 +67,9 @@ const WAKE_HELPER_SWITCH = "--sidekicks-wake-helper=";
 const WAKE_HELPER_OFF_SWITCH = "--sidekicks-wake-helper-off=";
 const WAKE_HELPER_MISSING_SWITCH = "--sidekicks-wake-helper-missing=";
 const PLATFORM_SWITCH = "--sidekicks-app-platform=";
+const DEVICE_SWITCH = "--sidekicks-device-word=";
+const REVEAL_SWITCH = "--sidekicks-reveal-action=";
+const WSL_SIGN_IN_SWITCH = "--sidekicks-wsl-sign-in=";
 const ARCH_SWITCH = "--sidekicks-app-arch=";
 const WINDOW_TITLE_SWITCH = "--sidekicks-draw-window-title=";
 const NATIVE_DRAG_SWITCH = "--sidekicks-native-view-drag=";
@@ -110,6 +119,11 @@ export function appFactsSwitches(facts: AppFacts): string[] {
   return [
     `${VERSION_SWITCH}${encodeURIComponent(facts.version)}`,
     `${PLATFORM_SWITCH}${facts.platform}`,
+    `${DEVICE_SWITCH}${encodeURIComponent(facts.hostWords.device)}`,
+    `${REVEAL_SWITCH}${encodeURIComponent(facts.hostWords.reveal)}`,
+    ...(facts.hostWords.wslSignIn === undefined
+      ? []
+      : [`${WSL_SIGN_IN_SWITCH}${encodeURIComponent(facts.hostWords.wslSignIn)}`]),
     ...(facts.microphoneSettings === undefined
       ? []
       : [`${MICROPHONE_SWITCH}${encodeURIComponent(facts.microphoneSettings)}`]),
@@ -138,6 +152,7 @@ export function appFactsSwitches(facts: AppFacts): string[] {
  * passes all required facts, and a made-up value would be a fact nobody read.
  */
 export function readAppFactsSwitches(argv: readonly string[]): AppFacts {
+  const wslSignIn = readSwitchValue(argv, WSL_SIGN_IN_SWITCH);
   const microphoneSettings = readSwitchValue(argv, MICROPHONE_SWITCH);
   const disclosure = readSwitchValue(argv, WAKE_HELPER_SWITCH);
   const turnedOff = readSwitchValue(argv, WAKE_HELPER_OFF_SWITCH);
@@ -158,6 +173,11 @@ export function readAppFactsSwitches(argv: readonly string[]): AppFacts {
           },
         }),
     platform: supportedPlatform(readRequiredSwitchValue(argv, PLATFORM_SWITCH)),
+    hostWords: {
+      device: readRequiredSwitchValue(argv, DEVICE_SWITCH),
+      reveal: readRequiredSwitchValue(argv, REVEAL_SWITCH),
+      ...(wslSignIn === undefined ? {} : { wslSignIn }),
+    },
     arch: supportedArch(readRequiredSwitchValue(argv, ARCH_SWITCH)),
     ...(readSwitchValue(argv, WINDOW_TITLE_SWITCH) === "true" ? { drawsWindowTitle: true } : {}),
     ...(readSwitchValue(argv, NATIVE_DRAG_SWITCH) === "true" ? { usesNativeViewDrag: true } : {}),

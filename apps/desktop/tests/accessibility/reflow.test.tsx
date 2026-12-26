@@ -4,7 +4,8 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { renderAppSettled, renderSettled } from "../helpers/app/harness.js";
-import { liveBridgeWrapper } from "../helpers/app/frame-fixtures.js";
+import { bridgeWrapper } from "../helpers/app/frame-fixtures.js";
+import { createFixture } from "../helpers/fixture/bridge.js";
 import { describeHorizontalOverflow } from "../helpers/horizontal-overflow.js";
 import { narrowTesterViewportTo, restoreTesterViewport } from "./reflow.js";
 import { CONCURRENT_STREAMING_SCENARIO_ID } from "#fixtures/scenarios/concurrent-streaming.js";
@@ -13,6 +14,9 @@ import { formatRoute } from "#renderer/routing/routes.js";
 import { FIX_LOGIN_SESSION_ID } from "#fixtures/data/session-list.js";
 import { sessionListEntry } from "#renderer/store/session/directory/state.test-support.js";
 import { SessionRow } from "#renderer/features/sessions/components/SessionRow.js";
+import { SessionActionsContext } from "#renderer/features/sessions/hooks/useSessionActions.js";
+import { WindowedListRow } from "#renderer/components/WindowedListRow/WindowedListRow.js";
+import { WindowStore } from "#renderer/store/window/store.js";
 // Imported for its side effect: the lazily-loaded settings chunk root imports the settings
 // stylesheets the settings case measures.
 import "#renderer/features/settings/screen-body.js";
@@ -45,20 +49,42 @@ describe("reflow — the console at 320 CSS px", () => {
 
   it("keeps an unbroken session name inside the list", async () => {
     // The row writes its clock figures in the machine's clock, which the bridge carries.
-    const BridgeHost = liveBridgeWrapper();
+    const { bridge } = createFixture();
+    const BridgeHost = bridgeWrapper(bridge);
     const { container } = await renderSettled(
       <BridgeHost>
-        <SessionRow
-          row={sessionListEntry({
-            sessionId: FIX_LOGIN_SESSION_ID,
-            name: UNBREAKABLE_SESSION_NAME,
-          })}
-          onOpen={() => undefined}
-          cancelOpen={() => undefined}
-          isCurrent={false}
-          age="1m"
-          activity="idle"
-        />
+        <SessionActionsContext
+          value={{
+            bridge,
+            frameStore: new WindowStore(),
+            edit: undefined,
+            dragging: { current: undefined },
+            setEdit: () => undefined,
+            isDirectoryCurrent: () => true,
+            isServiceUnreachable: false,
+            canApplyEdit: () => false,
+            perform: () => false,
+          }}
+        >
+          <WindowedListRow as="div" rowIndex={0} totalRowCount={1} isTabbable>
+            {(target) => (
+              <SessionRow
+                {...target}
+                row={sessionListEntry({
+                  sessionId: FIX_LOGIN_SESSION_ID,
+                  name: UNBREAKABLE_SESSION_NAME,
+                })}
+                onOpen={() => undefined}
+                cancelOpen={() => undefined}
+                isCurrent={false}
+                hasMenu
+                hasUnseenCompletion={false}
+                age="1m"
+                activity="idle"
+              />
+            )}
+          </WindowedListRow>
+        </SessionActionsContext>
       </BridgeHost>,
     );
 

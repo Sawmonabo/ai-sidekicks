@@ -14,6 +14,7 @@ import { spiedAnnouncer } from "#test/helpers/spied-announcer.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { ScrollController } from "#renderer/lib/scroll/chokepoint.js";
 import { settingsRoute } from "#renderer/routing/readers.js";
+import { FIXTURE_APP_META } from "#renderer/services/platform/bridge.fixture.js";
 import { SETTINGS_CONTROL_ATTRIBUTE } from "./control/anchor.js";
 import type { SettingsControl } from "./types.js";
 import { APPEARANCE_CONTROLS } from "./pages/appearance/controls.js";
@@ -130,7 +131,9 @@ describe("arriving on a control", () => {
       ),
       [{ id: "folded-control", label: "Folded control" }],
     );
-    const appearancePage = settingsPagesOn("darwin").find((page) => page.pageId === "appearance");
+    const appearancePage = settingsPagesOn(FIXTURE_APP_META.hostWords).find(
+      (page) => page.pageId === "appearance",
+    );
     if (appearancePage === undefined) {
       throw new Error("the Appearance page is not registered");
     }

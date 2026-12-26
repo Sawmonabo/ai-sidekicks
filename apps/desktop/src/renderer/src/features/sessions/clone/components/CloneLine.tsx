@@ -74,8 +74,8 @@ function CloneStatus({
         <>
           <span>
             This repository keeps large files in Git LFS, which isn't installed on this{" "}
-            {bridge.app.platform === "darwin" ? "Mac" : "computer"}, so they arrived as
-            placeholders. Install Git LFS, then press Get large files.
+            {bridge.app.hostWords.device}, so they arrived as placeholders. Install Git LFS, then
+            press Get large files.
           </span>
           <button
             type="button"

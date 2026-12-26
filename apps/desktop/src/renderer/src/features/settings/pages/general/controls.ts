@@ -1,4 +1,4 @@
-import type { SupportedPlatform } from "@ai-sidekicks/contracts/platform";
+import type { AppFacts } from "#shared/app-facts.js";
 
 import type { SettingsControl } from "../../types.js";
 
@@ -58,14 +58,11 @@ export const GENERAL_CONTROLS: Readonly<
   },
 };
 
-/** The keep-awake switch as `platform` words it: a Mac by its name, any other computer as one. */
-export function keepAwakeControlOn(platform: SupportedPlatform): SettingsControl {
+/** The page and its search entry use the same name for this machine. */
+export function keepAwakeControlOn(words: AppFacts["hostWords"]): SettingsControl {
   return {
     id: "keep-awake",
-    label:
-      platform === "darwin"
-        ? "Keep this Mac awake while a sidekick is working"
-        : "Keep this computer awake while a sidekick is working",
+    label: `Keep this ${words.device} awake while a sidekick is working`,
     hint: "Closing the lid still puts it to sleep.",
   };
 }
@@ -75,8 +72,8 @@ export function descriptionLinesOf(control: SettingsControl): readonly string[] 
   return control.hint === undefined ? [] : [control.hint];
 }
 
-/** Every row the General page draws on `platform` that search finds, in the page's order. */
-export function generalControlListOn(platform: SupportedPlatform): readonly SettingsControl[] {
+/** Every row the General page draws that search finds, in the page's order. */
+export function generalControlListOn(words: AppFacts["hostWords"]): readonly SettingsControl[] {
   return [
     GENERAL_CONTROLS.version,
     GENERAL_CONTROLS.platform,
@@ -86,7 +83,7 @@ export function generalControlListOn(platform: SupportedPlatform): readonly Sett
     GENERAL_CONTROLS.automaticallyUpdateProviderClis,
     GENERAL_CONTROLS.keepCrashReports,
     GENERAL_CONTROLS.startOnLastModel,
-    keepAwakeControlOn(platform),
+    keepAwakeControlOn(words),
     GENERAL_CONTROLS.editor,
     GENERAL_CONTROLS.commitTextModel,
     GENERAL_CONTROLS.defaultCheckout,

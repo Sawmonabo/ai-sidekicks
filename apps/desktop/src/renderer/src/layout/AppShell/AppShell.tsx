@@ -79,13 +79,8 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   const isSessionDetail = isFrameFolded && !isBehindList && isViewRoute(route);
   const isWindowFocused = useWindowStore(frameStore, (state) => state.isWindowFocused);
   const covered = props.isUnderBootCover || palette.open || isModalDialogOpen;
-  useMarkAttentionSeen(
-    context.bridge,
-    frameStore,
-    route,
-    reading,
-    props.isActiveWindow && isWindowFocused && !isBehindList && !covered,
-  );
+  const isForeground = props.isActiveWindow && isWindowFocused && !covered;
+  useMarkAttentionSeen(context.bridge, frameStore, route, reading, isForeground && !isBehindList);
   const sessionsTrackWidth = useSessionsTrackWidth(context.uiStateStore);
   const sessionsListId = useId();
   const notificationsListId = useId();
@@ -218,6 +213,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           },
         },
         attention: {
+          announceChanges: isForeground,
           isExpanded: sessionsTrackList === "notifications",
           controlsId: notificationsListId,
           buttonRef: notificationsButton,
@@ -235,6 +231,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
         ) : sessionsTrackList === "notifications" ? (
           <NotificationsList
             key={notificationsOpening.current}
+            isForeground={isForeground}
             id={notificationsListId}
             firstEntryRef={firstEntry}
             onClose={toggleNotifications}

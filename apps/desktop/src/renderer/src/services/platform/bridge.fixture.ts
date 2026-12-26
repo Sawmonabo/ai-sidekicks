@@ -33,6 +33,7 @@ import type { Scenario } from "#fixtures/scenario.js";
 export const FIXTURE_APP_META: AppFacts = {
   version: "0.0.0-fixture",
   platform: "darwin",
+  hostWords: { device: "Mac", reveal: "Show in Finder" },
   hasPrimarySelection: false,
   arch: "arm64",
   locale: "en-US",

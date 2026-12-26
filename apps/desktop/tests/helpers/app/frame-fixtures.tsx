@@ -35,6 +35,7 @@ const RAIL: NavigationRailProps = {
     onToggle: () => undefined,
   },
   attention: {
+    announceChanges: true,
     isExpanded: false,
     controlsId: "frame-fixture-notifications",
     onToggle: () => undefined,

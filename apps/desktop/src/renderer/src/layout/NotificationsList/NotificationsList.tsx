@@ -8,7 +8,6 @@ import { useAgesNow } from "#renderer/hooks/useAgesNow.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { type AttentionReading } from "#renderer/store/attention/summary.js";
-import { useAttentionSettlementAnnouncement } from "./hooks/useAttentionSettlementAnnouncement.js";
 import { useNotificationCursor } from "./hooks/useNotificationCursor.js";
 import { NotificationsListBody } from "./NotificationsListBody.js";
 
@@ -17,6 +16,7 @@ import "./NotificationsList.css";
 /** What the notifications list draws from: the attention reading and how to open an entry. */
 export interface NotificationsListProps {
   readonly id?: string;
+  readonly isForeground: boolean;
   /** The frame can defer opening focus while a modal is still closing. */
   readonly firstEntryRef?: React.RefObject<HTMLElement | null>;
   readonly onClose: () => void;
@@ -42,7 +42,6 @@ export function NotificationsList(props: NotificationsListProps): React.JSX.Elem
     props.firstEntryRef,
     props.onClose,
   );
-  useAttentionSettlementAnnouncement(reading);
   const nowMilliseconds = useAgesNow(
     clock,
     reading.phase === "read" ? reading.summary.liveItems.map((item) => item.createdAt) : [],
@@ -65,6 +64,7 @@ export function NotificationsList(props: NotificationsListProps): React.JSX.Elem
       <div {...cursor.scrollProps} className="meridian-attention__scroll" tabIndex={-1}>
         <NotificationsListBody
           reading={reading}
+          isForeground={props.isForeground}
           activeId={cursor.activeId}
           clock={clock}
           nowMilliseconds={nowMilliseconds}

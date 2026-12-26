@@ -4,7 +4,6 @@ import type { FilePathRef } from "#shared/preload-api.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
-import { REVEAL_WORDS } from "#renderer/lib/reveal-words.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 
@@ -66,7 +65,7 @@ export function SessionActions({
             disabled={busy || !folder}
             onClick={() => void open(true)}
           >
-            {REVEAL_WORDS[bridge.app.platform]}
+            {bridge.app.hostWords.reveal}
           </button>
           {failure ? <AnnouncedLine element="div" politeness="assertive" words={failure} /> : null}
         </>

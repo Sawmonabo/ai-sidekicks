@@ -72,6 +72,7 @@ export interface MainOperatingSystem
   extends OwnerOnlyFileOperatingSystem, ClipboardOperatingSystem {
   /** The system in Node's spelling, which the app's facts hand every page. */
   readonly platform: SupportedPlatform;
+  readonly hostWords: AppFacts["hostWords"];
   /** How to locate the daemon and isolate its home before opening the profile. */
   readonly daemon: DaemonOperatingSystem;
   /** Whether this installation presents a token to the daemon. */

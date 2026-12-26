@@ -29,7 +29,12 @@ import {
 import { APPEARANCE_THEMES, THEME_PALETTES, type AppearanceTheme } from "#shared/theme/registry.js";
 import { formatOklch } from "#shared/color.js";
 import { tokenVariableName } from "#shared/token-variable.js";
-import { CHROME_SETTLE_EASING, MOTION_DURATIONS_MS } from "./motion.js";
+import {
+  CHROME_SETTLE_EASING,
+  MOTION_DURATIONS_MS,
+  REDUCED_MOTION_QUERY,
+  SCREEN_READER_MODE_ATTRIBUTE,
+} from "./motion.js";
 import {
   LEADING_EDGE_WIDTH_PX,
   BOUNDED_ENUMERATION_HEIGHT_REM,
@@ -169,16 +174,9 @@ export function generateMeridianCss(): string {
     "  -webkit-font-smoothing: antialiased;",
     "}",
     "",
-    "/* Reduced motion: `prefers-reduced-motion` collapses everything to opacity. */",
-    "@media (prefers-reduced-motion: reduce) {",
-    "  *,",
-    "  *::before,",
-    "  *::after {",
-    "    animation-duration: 1ms !important;",
-    "    animation-iteration-count: 1 !important;",
-    "    transition-duration: 1ms !important;",
-    "    scroll-behavior: auto !important;",
-    "  }",
+    withoutMotion(`:root[${SCREEN_READER_MODE_ATTRIBUTE}]`),
+    `@media ${REDUCED_MOTION_QUERY} {`,
+    withoutMotion(":root"),
     "}",
   ].join("\n");
 
@@ -194,6 +192,18 @@ export function generateMeridianCss(): string {
     "",
     baseBlock,
     "",
+  ].join("\n");
+}
+
+/** Also cover the root, generated content and the browser's dialog backdrop. */
+function withoutMotion(root: string): string {
+  const element = `:is(${root}, ${root} *)`;
+  return [
+    `${element}, ${element}::before, ${element}::after, ${element}::backdrop {`,
+    "  animation: none !important;",
+    "  transition: none !important;",
+    "  scroll-behavior: auto !important;",
+    "}",
   ].join("\n");
 }
 
