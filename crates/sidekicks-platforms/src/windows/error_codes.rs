@@ -58,6 +58,12 @@ pub fn is_hard_link_unsupported(error: &io::Error) -> bool {
     code == Some(ERROR_NOT_SUPPORTED) || code == Some(ERROR_INVALID_FUNCTION)
 }
 
+/// Whether an exclusive rename of a regular file to a sibling name is unsupported.
+/// The same volume refusals apply to both operations.
+pub fn is_exclusive_file_rename_unsupported(error: &io::Error) -> bool {
+    error.kind() == ErrorKind::Unsupported || is_hard_link_unsupported(error)
+}
+
 /// Whether `error`, from making a symbolic link, says the system refuses this process links
 /// (`ERROR_PRIVILEGE_NOT_HELD`): a process with neither developer mode on nor the right to make
 /// links, which an administrator holds.

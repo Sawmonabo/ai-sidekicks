@@ -19,7 +19,9 @@ use sidekicks_platforms::{IS_MUSL_BUILD, PerSystem, RUNNING_ARCH, create_new_fil
 use sidekicks_provider::port::bun_program::{BunProgram, BunUnavailable};
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::error_description::describe_error;
-use sidekicks_std::file::publish_without_replacing::publish_without_replacing;
+use sidekicks_std::file::publish_without_replacing::{
+    publish_without_replacing, require_published_file,
+};
 use sidekicks_std::file::removal_after_failure::remove_file_after_failure;
 use sidekicks_std::file::version_folders::{
     remove_other_versions, remove_temporary_files, temporary_file_name,
@@ -211,7 +213,10 @@ pub(crate) enum BunInstallError {
     /// The program could not be written out of the archive.
     #[error("bun's program could not be unpacked")]
     Unpack(#[source] CleanupFailures<io::Error>),
-    /// The program could not be given its name.
+    /// The installed entry could not be confirmed as a regular file.
+    #[error("bun's program could not be verified")]
+    Check(#[source] io::Error),
+    /// Publication or cleanup of the temporary program failed.
     #[error("bun's program could not be named")]
     Publish(#[source] CleanupFailures<io::Error>),
     /// The unpacking task ended without an answer.
@@ -333,12 +338,17 @@ impl BunInstall {
     }
 
     /// Uses an existing pinned program for an isolated daemon without starting a download.
+    /// Fails if its name is occupied by a non-file or cannot be inspected.
     pub(crate) async fn skip_download(&self) -> io::Result<()> {
         let program = self
             .bun_folder
             .join(self.pin.version)
             .join(self.pin.program_name);
-        let state = if tokio::fs::try_exists(&program).await? {
+        let state = if require_published_file(&program)
+            .await
+            .none_if_missing()?
+            .is_some()
+        {
             BunInstallState::Installed(program)
         } else {
             BunInstallState::Refused("Bun has not been supplied to the isolated service".to_owned())
@@ -377,9 +387,11 @@ impl BunInstall {
         remove_temporary_files(&version_folder)
             .await
             .map_err(BunInstallError::Folder)?;
-        if tokio::fs::try_exists(&program)
+        if require_published_file(&program)
             .await
-            .map_err(BunInstallError::Folder)?
+            .none_if_missing()
+            .map_err(BunInstallError::Check)?
+            .is_some()
         {
             // Every other version, each about 90 MB, goes.
             remove_other_versions(&self.bun_folder, &[self.pin.version])
@@ -437,6 +449,9 @@ impl BunInstall {
         publish_without_replacing(&unpacked, &program)
             .await
             .map_err(BunInstallError::Publish)?;
+        require_published_file(&program)
+            .await
+            .map_err(BunInstallError::Check)?;
         // Every other version, each about 90 MB, goes.
         remove_other_versions(&self.bun_folder, &[self.pin.version])
             .await
@@ -489,12 +504,14 @@ impl BunProgram for BunInstall {
 }
 
 impl BunInstallError {
-    // Whether a later run can end differently: a network, server or disk failure can, while a
-    // refused archive would only be fetched again for the same refusal.
+    // Fetching the same bytes again cannot fix a refused archive, an occupied program
+    // name with the wrong type, or a volume that cannot publish a file exclusively.
     fn is_passing(&self) -> bool {
         match self {
             Self::Download(failure) => failure.original().is_passing(),
-            Self::Folder(_) | Self::TemporaryName(_) | Self::Unpack(_) | Self::Publish(_) => true,
+            Self::Check(error) => error.kind() != io::ErrorKind::InvalidData,
+            Self::Publish(error) => error.original().kind() != io::ErrorKind::Unsupported,
+            Self::Folder(_) | Self::TemporaryName(_) | Self::Unpack(_) => true,
             Self::Stopped | Self::Archive(_) | Self::ProgramRefused(_) | Self::UnpackTask(_) => {
                 false
             }

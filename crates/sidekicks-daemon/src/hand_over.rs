@@ -6,9 +6,8 @@
 //! - The file is rendered from the canonical fold as the log is read, one hydrated page at a time,
 //!   and a body too long for a page is written a frame at a time, so memory holds one page and the
 //!   segment being written, never the session.
-//! - Each attempt writes under a temporary name of its own, removed on any failure, and the whole
-//!   file then takes its name without replacing one already there, so a reader never meets half a
-//!   file and two attempts, a late one included, leave one whole copy.
+//! - Each attempt writes under a temporary name of its own. The first whole transcript published
+//!   wins the name. Later attempts keep that copy and remove their own temporary files.
 //! - The storage folder goes with its session's purge.
 
 use std::fs::{self, File};
@@ -35,7 +34,9 @@ use sidekicks_provider::hand_over::session_transcript::{
 use sidekicks_provider::wsl::{GuestTarget, prepare_home};
 use sidekicks_session::queue_store::QueueItemReader;
 use sidekicks_std::cleanup_failures::CleanupFailures;
-use sidekicks_std::file::publish_without_replacing::publish_without_replacing;
+use sidekicks_std::file::publish_without_replacing::{
+    publish_without_replacing, require_published_file,
+};
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::random_hex::random_hex;
 use sidekicks_store::data_folder::session_storage_folder;
@@ -66,12 +67,14 @@ pub(crate) enum TranscriptFileError {
     /// The read pool is closed, a connection did not open, or the read did not finish.
     #[error(transparent)]
     Pool(#[from] DatabaseReadError),
+    /// The named entry could not be confirmed as a regular file.
+    #[error("the transcript file could not be verified")]
+    Check(#[source] io::Error),
     /// The transcript could not be read or written; the attempt's temporary file is removed, and
     /// a failure to remove it rides beside the cause.
     #[error(transparent)]
     Render(#[from] Box<CleanupFailures<TranscriptRenderError, io::Error>>),
-    /// The whole file could not be given its name; its temporary file is removed, and a failure to
-    /// remove it rides beside the cause.
+    /// Publication or removal of the temporary file failed. A completed transcript may remain.
     #[error("the transcript file could not be given its name")]
     Publish(#[source] CleanupFailures<io::Error>),
 }
@@ -158,8 +161,8 @@ impl TranscriptFileWriter {
 
     /// Writes `planning_session_id`'s transcript as [`PLANNING_TRANSCRIPT_FILE_NAME`] in
     /// `fresh_session_id`'s storage folder and answers the file's path. A file already there is
-    /// left as it is. Fails when the log cannot be read or the file cannot be written or named,
-    /// leaving no temporary file and nothing under the file's name.
+    /// left as it is. Reports failures reading the log, writing or publishing the transcript,
+    /// verifying the final file or cleaning up the temporary file.
     pub(crate) async fn write_planning_transcript(
         &self,
         planning_session_id: SessionId,
@@ -176,9 +179,9 @@ impl TranscriptFileWriter {
 
     /// Writes `source_session_id`'s transcript as `file_name` in `storage_session_id`'s storage
     /// folder and answers the file's path: the whole of it, or with `after_sequence` only the runs
-    /// created after that sequence. A file already there is left as it is. Fails when the log
-    /// cannot be read or the file cannot be written or named, leaving no temporary file and nothing
-    /// under the file's name.
+    /// created after that sequence. A competing writer's completed transcript counts as success.
+    /// Reports failures reading the log, writing or publishing the transcript, verifying the
+    /// final file or cleaning up the temporary file.
     pub(crate) async fn write_file(
         &self,
         source_session_id: SessionId,
@@ -187,12 +190,20 @@ impl TranscriptFileWriter {
         after_sequence: Option<i64>,
     ) -> Result<PathBuf, TranscriptFileError> {
         let file_path = self.file_path(&storage_session_id, file_name);
+        if require_published_file(&file_path)
+            .await
+            .none_if_missing()
+            .map_err(TranscriptFileError::Check)?
+            .is_some()
+        {
+            return Ok(file_path);
+        }
         let temporary_stem = Path::new(file_name)
             .file_stem()
             .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
         let read_damaged_from_sequence = Arc::clone(&self.read_damaged_from_sequence);
         let read_file_path = file_path.clone();
-        let written = self
+        let temporary_path = self
             .reads
             .read(ReadLength::Long, move |connection| {
                 write_temporary_file(
@@ -206,14 +217,14 @@ impl TranscriptFileWriter {
                 .map_err(TranscriptFileError::from)
             })
             .await?;
-        let Some(temporary_path) = written else {
-            return Ok(file_path);
-        };
         #[cfg(test)]
         self.publish_pause.pass().await;
         publish_without_replacing(&temporary_path, &file_path)
             .await
             .map_err(TranscriptFileError::Publish)?;
+        require_published_file(&file_path)
+            .await
+            .map_err(TranscriptFileError::Check)?;
         Ok(file_path)
     }
 
@@ -258,8 +269,8 @@ impl TranscriptFileWriter {
 // What a rendering failure names as its operation.
 const RENDERING: &str = "writing a transcript file";
 // Renders `source_session_id`'s transcript, past `after_sequence` where given, into a new file
-// beside `file_path`, named `<temporary_stem>.<this attempt's own>.tmp`, and answers its path,
-// `None` when `file_path` is already there. A failure removes the file it made.
+// beside `file_path`, named `<temporary_stem>.<this attempt's own>.tmp`. Returns its path or
+// the rendering failure together with any failure to remove the unfinished file.
 fn write_temporary_file(
     connection: &Connection,
     read_damaged_from_sequence: &DamagedFromSequenceReader,
@@ -267,20 +278,13 @@ fn write_temporary_file(
     after_sequence: Option<i64>,
     file_path: &Path,
     temporary_stem: &str,
-) -> Result<Option<PathBuf>, Box<CleanupFailures<TranscriptRenderError, io::Error>>> {
+) -> Result<PathBuf, Box<CleanupFailures<TranscriptRenderError, io::Error>>> {
     let unmade = |failure: TranscriptRenderError| {
         Box::new(CleanupFailures::new(failure, Vec::new(), RENDERING))
     };
     let storage_folder = file_path
         .parent()
         .expect("a file in a storage folder has a parent");
-    if fs::symlink_metadata(file_path)
-        .none_if_missing()
-        .map_err(|failure| unmade(failure.into()))?
-        .is_some()
-    {
-        return Ok(None);
-    }
     fs::create_dir_all(storage_folder).map_err(|failure| unmade(failure.into()))?;
     let attempt = random_hex(ATTEMPT_NAME_BYTES)
         .map_err(|failure| unmade(TranscriptRenderError::TemporaryName(failure)))?;
@@ -298,7 +302,7 @@ fn write_temporary_file(
         after_sequence,
         file,
     ) {
-        Ok(()) => Ok(Some(temporary_path)),
+        Ok(()) => Ok(temporary_path),
         Err(failure) => {
             let removal_failures = fs::remove_file(&temporary_path).err().into_iter().collect();
             Err(Box::new(CleanupFailures::new(

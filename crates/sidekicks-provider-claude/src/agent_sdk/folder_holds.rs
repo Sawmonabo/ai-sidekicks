@@ -6,7 +6,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use sidekicks_std::file::publish_without_replacing::require_published_file;
 use sidekicks_std::file::version_folders::remove_other_versions;
+use sidekicks_std::missing_entry::MissingEntry as _;
 
 use super::{AgentSdkModule, SDK_FILE_NAME};
 
@@ -28,14 +30,18 @@ pub(super) struct FolderHold {
 }
 
 impl FolderHolds {
-    /// The SDK's file in `folder`, held, or `None` where the folder holds no file. Fails when the
-    /// file's presence cannot be read.
+    /// The SDK's file in `folder`, held, or `None` when absent. Fails if another kind of entry
+    /// occupies the name or the file cannot be inspected.
     pub(super) async fn hold(
         self: &Arc<Self>,
         folder: &Path,
     ) -> io::Result<Option<AgentSdkModule>> {
         let _changes = self.changes.lock().await;
-        if !tokio::fs::try_exists(folder.join(SDK_FILE_NAME)).await? {
+        if require_published_file(&folder.join(SDK_FILE_NAME))
+            .await
+            .none_if_missing()?
+            .is_none()
+        {
             return Ok(None);
         }
         Ok(Some(self.module_at(folder.to_path_buf())))

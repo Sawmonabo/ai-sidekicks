@@ -36,16 +36,19 @@ pub fn is_resource_busy(error: &io::Error) -> bool {
     error.kind() == ErrorKind::ResourceBusy
 }
 
-/// Whether `error`, from hard-linking a regular file the caller made, says the volume makes no hard
-/// links: macOS's exFAT answers `ENOTSUP`, which std leaves unmapped, and Linux's FAT and exFAT
-/// answer `EPERM`, which for a file its owner links means the file system has no links at all.
+/// Whether the volume refuses hard links for a regular file the caller made.
+/// Linux FAT and exFAT report `EPERM` even when the caller owns that file.
 pub fn is_hard_link_unsupported(error: &io::Error) -> bool {
-    // Linux gives both names one value; each is compared, never matched, so neither goes unread.
-    error.raw_os_error().is_some_and(|code| {
-        code == libc::ENOTSUP
-            || code == libc::EOPNOTSUPP
-            || (cfg!(target_os = "linux") && code == libc::EPERM)
-    })
+    error.kind() == ErrorKind::Unsupported
+        || (cfg!(target_os = "linux") && error.raw_os_error() == Some(libc::EPERM))
+}
+
+/// Whether an exclusive rename of a regular file to a sibling name is unsupported.
+/// Linux can reject `RENAME_NOREPLACE` with `EINVAL`. This inference would be unsafe
+/// for a directory move, where the destination could be inside the directory.
+pub fn is_exclusive_file_rename_unsupported(error: &io::Error) -> bool {
+    error.kind() == ErrorKind::Unsupported
+        || (cfg!(target_os = "linux") && error.raw_os_error() == Some(libc::EINVAL))
 }
 
 /// Whether `error`, from making a symbolic link, says the system refuses this process links: never

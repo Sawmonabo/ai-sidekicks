@@ -176,7 +176,10 @@ pub(crate) enum AgentSdkFetchError {
     /// The file could not be made or written.
     #[error("the Agent SDK's file could not be unpacked")]
     Unpack(#[source] CleanupFailures<io::Error>),
-    /// The file could not be given its name.
+    /// The installed entry could not be confirmed as a regular file.
+    #[error("the Agent SDK's file could not be verified")]
+    Check(#[source] io::Error),
+    /// Publication or cleanup of the temporary file failed.
     #[error("the Agent SDK's file could not be named")]
     Publish(#[source] CleanupFailures<io::Error>),
     /// A blocking step ended without an answer.
@@ -346,8 +349,8 @@ impl AgentSdkFetchState {
 }
 
 impl AgentSdkFetchError {
-    // Whether a later try can end differently: a network, server or disk failure can, while a
-    // refused record or tarball would only be fetched again for the same refusal.
+    // Fetching the same bytes again cannot fix a refused record or tarball, an occupied
+    // module name with the wrong type, or a volume without exclusive publication.
     fn is_passing(&self) -> bool {
         match self {
             Self::Record(failure) => failure.is_passing(),
@@ -356,7 +359,9 @@ impl AgentSdkFetchError {
                 CappedBodyError::TooLarge { .. } => false,
             },
             Self::Download(failure) => failure.original().is_passing(),
-            Self::Folder(_) | Self::TemporaryName(_) | Self::Unpack(_) | Self::Publish(_) => true,
+            Self::Check(error) => error.kind() != io::ErrorKind::InvalidData,
+            Self::Publish(error) => error.original().kind() != io::ErrorKind::Unsupported,
+            Self::Folder(_) | Self::TemporaryName(_) | Self::Unpack(_) => true,
             Self::Client(_)
             | Self::RecordParse(_)
             | Self::NoPairedRelease { .. }
@@ -430,10 +435,10 @@ impl AgentSdkAttempt {
             module
         } else {
             self.download(&folder, &folder.join(SDK_FILE_NAME)).await?;
-            // Gone again only where a sweep took a version superseded meanwhile.
+            // Check the winning entry under the same lock as a sweep of old versions.
             self.hold(&folder)
                 .await?
-                .ok_or_else(|| AgentSdkFetchError::Folder(io::ErrorKind::NotFound.into()))?
+                .ok_or_else(|| AgentSdkFetchError::Check(io::ErrorKind::NotFound.into()))?
         };
         self.remove_unasked_versions().await?;
         Ok(module)
@@ -444,7 +449,7 @@ impl AgentSdkAttempt {
         self.holds
             .hold(folder)
             .await
-            .map_err(AgentSdkFetchError::Folder)
+            .map_err(AgentSdkFetchError::Check)
     }
 
     // Reads the record, downloads the paired release's tarball into `folder` and names its

@@ -8,7 +8,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsStr;
-use std::fs::{self, Permissions};
+use std::fs::{self, File, Permissions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -78,6 +78,7 @@ enum EntryOutcome {
 enum WrittenCopy {
     /// The copy is whole at `copy_path`, to be published at `target` and given `permissions`.
     Written {
+        copy: File,
         copy_path: PathBuf,
         target: PathBuf,
         permissions: Permissions,
@@ -294,18 +295,22 @@ async fn copy_entry(
         write_copy(&workspace_root, &working_tree, &relative, &copy_name)
     })
     .await?;
-    let (copy_path, target, permissions) = match written {
+    let (copy, copy_path, target, permissions) = match written {
         WrittenCopy::Written {
+            copy,
             copy_path,
             target,
             permissions,
-        } => (copy_path, target, permissions),
+        } => (copy, copy_path, target, permissions),
         WrittenCopy::Skipped(reason) => return Ok(EntryOutcome::Skipped(reason)),
         WrittenCopy::Gone => return Ok(EntryOutcome::Gone),
     };
     match publish_without_replacing(&copy_path, &target).await? {
         PublishOutcome::Published => {
-            tokio::fs::set_permissions(&target, permissions)
+            // Keep the temporary entry writable for cleanup. Once published, apply permissions
+            // to this copy even if another writer has since taken the target's name.
+            tokio::fs::File::from_std(copy)
+                .set_permissions(permissions)
                 .await
                 .map_err(SessionConversionError::File)?;
             Ok(EntryOutcome::Copied)
@@ -359,6 +364,7 @@ fn write_copy(
         return Err(CleanupFailures::new(failure, removal.into_iter().collect(), COPYING).into());
     }
     Ok(WrittenCopy::Written {
+        copy,
         copy_path,
         target: working_tree.join(relative),
         permissions,

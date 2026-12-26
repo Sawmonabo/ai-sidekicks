@@ -414,8 +414,8 @@ pub use posix::entry_identity::{entry_identity, open_file_identity};
 pub use posix::error_codes::is_illegal_byte_sequence;
 #[cfg(unix)]
 pub use posix::error_codes::{
-    is_hard_link_unsupported, is_held_file_error, is_link_loop, is_link_refusal,
-    is_out_of_open_files, is_resource_busy,
+    is_exclusive_file_rename_unsupported, is_hard_link_unsupported, is_held_file_error,
+    is_link_loop, is_link_refusal, is_out_of_open_files, is_resource_busy,
 };
 #[cfg(unix)]
 pub use posix::file_facts::{
@@ -710,8 +710,8 @@ pub use windows::environment_value_limits::read_environment_value_limits;
 pub use windows::error_codes::is_illegal_byte_sequence;
 #[cfg(target_os = "windows")]
 pub use windows::error_codes::{
-    is_hard_link_unsupported, is_held_file_error, is_link_loop, is_link_refusal,
-    is_out_of_open_files, is_resource_busy,
+    is_exclusive_file_rename_unsupported, is_hard_link_unsupported, is_held_file_error,
+    is_link_loop, is_link_refusal, is_out_of_open_files, is_resource_busy,
 };
 #[cfg(target_os = "windows")]
 pub use windows::file_facts::{

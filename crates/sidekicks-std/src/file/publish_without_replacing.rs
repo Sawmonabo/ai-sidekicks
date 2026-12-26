@@ -1,9 +1,5 @@
-//! Gives a whole file its real name without replacing a file that already has it. The file, written
-//! under a temporary name beside the target, is hard-linked to the target's name, which refuses a
-//! name already taken in the same step, and the temporary name is then removed. A volume with no
-//! hard links (`exFAT` on macOS, FAT and `exFAT` on Linux, `exFAT` and FAT32 on Windows, each of
-//! which refuses the link) takes a check that the name is free and a rename instead: a file made
-//! under the name between the two is the one case replaced.
+//! Publishes a complete file by hard link or, on volumes without hard links, by exclusive rename.
+//! Both operations refuse an occupied name in the same step that gives the file its final name.
 
 use std::fs;
 use std::io;
@@ -16,19 +12,31 @@ use crate::missing_entry::MissingEntry;
 // What a publish's failure names as its operation.
 const PUBLISHING: &str = "publishing the file";
 
-/// How a publish ended: the file has the target's name, or another file had it already.
+/// Whether publication claimed the target name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PublishOutcome {
     /// The file now has the target's name.
     Published,
-    /// Another file had the name, which was left as it was.
+    /// An existing directory entry kept the name. It may be a link, directory or special file.
     TargetExists,
 }
 
-/// Names the whole file at `temporary_path` `target_path` and removes `temporary_path` either way.
-/// A file already at `target_path` is never replaced, but for one made there, on a volume with no
-/// hard links, between the name check and the rename. A failure is returned once `temporary_path`
-/// is removed, with the removal's own failure beside it when that fails too.
+/// Verifies the named entry itself is a regular file. Returns `NotFound` for an absent entry,
+/// `InvalidData` for a link or other non-file, or the system error if inspection fails.
+pub async fn require_published_file(path: &Path) -> io::Result<()> {
+    if !tokio::fs::symlink_metadata(path).await?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the published name is occupied by something other than a regular file",
+        ));
+    }
+    Ok(())
+}
+
+/// Gives a temporary file in the same directory the name `target_path` if that name is free.
+/// Any entry there counts as [`PublishOutcome::TargetExists`]. Call [`require_published_file`]
+/// before using the winner as a file. Fails with `Unsupported` if the volume offers no exclusive
+/// publication. Reports cleanup failures even if publication succeeded.
 pub async fn publish_without_replacing(
     temporary_path: &Path,
     target_path: &Path,
@@ -46,41 +54,19 @@ fn blocking_publish_without_replacing(
     temporary_path: &Path,
     target_path: &Path,
 ) -> Result<PublishOutcome, CleanupFailures<io::Error>> {
-    match fs::hard_link(temporary_path, target_path) {
+    let publication = match fs::hard_link(temporary_path, target_path) {
         Ok(()) => {
             remove_temporary(temporary_path)?;
-            Ok(PublishOutcome::Published)
-        }
-        Err(link_failure) if link_failure.kind() == io::ErrorKind::AlreadyExists => {
-            remove_temporary(temporary_path)?;
-            Ok(PublishOutcome::TargetExists)
+            return Ok(PublishOutcome::Published);
         }
         Err(link_failure) if sidekicks_platforms::is_hard_link_unsupported(&link_failure) => {
             rename_into_free_name(temporary_path, target_path)
         }
-        Err(link_failure) => Err(remove_file_after_failure(
-            link_failure,
-            temporary_path,
-            PUBLISHING,
-        )),
-    }
-}
-
-// The publish on a volume with no hard links: a rename once the name is checked free.
-fn rename_into_free_name(
-    temporary_path: &Path,
-    target_path: &Path,
-) -> Result<PublishOutcome, CleanupFailures<io::Error>> {
-    let renamed = || {
-        if is_name_taken(target_path)? {
-            return Ok(false);
-        }
-        fs::rename(temporary_path, target_path)?;
-        Ok(true)
+        Err(link_failure) => Err(link_failure),
     };
-    match renamed() {
-        Ok(true) => Ok(PublishOutcome::Published),
-        Ok(false) => {
+    match publication {
+        Ok(()) => Ok(PublishOutcome::Published),
+        Err(failure) if failure.kind() == io::ErrorKind::AlreadyExists => {
             remove_temporary(temporary_path)?;
             Ok(PublishOutcome::TargetExists)
         }
@@ -92,9 +78,24 @@ fn rename_into_free_name(
     }
 }
 
-// Anything under the name takes it, a link included; only its absence leaves it free.
-fn is_name_taken(path: &Path) -> io::Result<bool> {
-    Ok(fs::symlink_metadata(path).none_if_missing()?.is_some())
+// Recognize an occupied name, including a dangling link, even on volumes that refuse both
+// operations. Only the exclusive rename can claim a name observed free.
+fn rename_into_free_name(temporary_path: &Path, target_path: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(target_path)
+        .none_if_missing()?
+        .is_some()
+    {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    match sidekicks_platforms::rename_without_replacing(temporary_path, target_path) {
+        Err(error)
+            if error.kind() != io::ErrorKind::Unsupported
+                && sidekicks_platforms::is_exclusive_file_rename_unsupported(&error) =>
+        {
+            Err(io::Error::new(io::ErrorKind::Unsupported, error))
+        }
+        result => result,
+    }
 }
 
 fn remove_temporary(temporary_path: &Path) -> Result<(), CleanupFailures<io::Error>> {
