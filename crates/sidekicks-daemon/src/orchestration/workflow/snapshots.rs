@@ -1,7 +1,6 @@
 //! Workflow snapshots use the run's recorded checkout and its own capture folder, including the
 //! tree at the end of a cancellation wave, which has no ref.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -14,6 +13,7 @@ use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_session::run::checkout::{
     read_command_checkout, read_run_checkout, read_workflow_run_session,
 };
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::data_folder::{session_storage_folder, workflow_run_folder};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -59,7 +59,7 @@ pub(super) struct WorkflowRunSnapshotPoints {
     /// The pool from which the run's immutable checkout binding is read.
     pub(super) reads: Arc<DatabaseReadPool>,
     /// The daemon's data folder, where each workflow run owns a folder.
-    pub(super) data_folder: PathBuf,
+    pub(super) data_folder: RemovalRoot,
 }
 
 impl WorkflowRunSnapshotPoints {
@@ -68,8 +68,8 @@ impl WorkflowRunSnapshotPoints {
         definition_id: WorkflowDefinitionId,
         run_id: WorkflowRunId,
     ) -> Result<Option<(Option<Place>, CheckoutCaptureInput, Arc<CaptureHold>)>, PortError> {
-        let folder = workflow_run_folder(&self.data_folder, &definition_id, &run_id);
-        let hold = CaptureHold::owner(&self.data_folder, &folder)?;
+        let folder = workflow_run_folder(self.data_folder.path(), &definition_id, &run_id);
+        let hold = CaptureHold::owner(self.data_folder.path(), &folder)?;
         let (session, checkout) = self
             .reads
             .read(
@@ -83,7 +83,18 @@ impl WorkflowRunSnapshotPoints {
             .await?;
         // A failed purge can leave the checkout intact. Once admitted, the
         // run's own hold keeps the purge waiting through the last pack.
-        let _session = CaptureHold::session(&self.reads, &self.data_folder, session).await?;
+        let _session = CaptureHold::session(&self.reads, self.data_folder.path(), session).await?;
+        if checkout.is_some() {
+            let root = self.data_folder.clone();
+            let path = folder.clone();
+            let admission = Arc::clone(&hold);
+            self.packing
+                .folder_work()
+                .finish_capture(Arc::clone(&hold), async move {
+                    root.ensure_run(path, admission).await
+                })
+                .await??;
+        }
         Ok(checkout.map(|checkout| {
             let input = checkout.capture(folder, Timestamp::now());
             (checkout.place, input, hold)
@@ -181,7 +192,8 @@ impl ProcessCaptures for WorkflowRunSnapshotPoints {
     ) -> BoxFuture<'_, Result<FinishProcessCapture, PortError>> {
         Box::pin(async move {
             let run_id = step.workflow_run_id;
-            let hold = CaptureHold::session(&self.reads, &self.data_folder, session_id).await?;
+            let hold =
+                CaptureHold::session(&self.reads, self.data_folder.path(), session_id).await?;
             let checkout = self
                 .reads
                 .read(ReadLength::Short, move |reader| {
@@ -203,7 +215,7 @@ impl ProcessCaptures for WorkflowRunSnapshotPoints {
                 return Ok(finish);
             };
             let input = checkout.capture(
-                session_storage_folder(&self.data_folder, &session_id),
+                session_storage_folder(self.data_folder.path(), &session_id),
                 Timestamp::now(),
             );
             let place = checkout.place;
@@ -231,7 +243,7 @@ impl ProcessCaptures for WorkflowRunSnapshotPoints {
                 Box::pin(async move {
                     // The process between these two captures may need to stop
                     // before a purge can drain. Never hold admission across it.
-                    let hold = CaptureHold::session(&reads, &data, session_id).await?;
+                    let hold = CaptureHold::session(&reads, data.path(), session_id).await?;
                     let work = packing.folder_work().clone();
                     work.finish_capture(hold, async move {
                         input.captured_at = Timestamp::now();

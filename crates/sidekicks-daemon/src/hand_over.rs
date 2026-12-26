@@ -219,16 +219,6 @@ impl TranscriptFileWriter {
     }
 }
 
-/// Removes session `session_id`'s storage folder under `data_folder` and everything in it; a
-/// session that has none changes nothing. Fails with the removal's failure.
-pub(crate) async fn remove_session_storage_folder(
-    data_folder: &Path,
-    session_id: SessionId,
-) -> io::Result<()> {
-    let folder = session_storage_folder(data_folder, &session_id);
-    sidekicks_std::file::remove_tree_awaited(&folder).await
-}
-
 // What a rendering failure names as its operation.
 const RENDERING: &str = "writing a transcript file";
 // Renders `source_session_id`'s transcript, past `after_sequence` where given, into a new file

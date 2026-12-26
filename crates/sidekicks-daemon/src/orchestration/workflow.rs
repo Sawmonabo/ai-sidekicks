@@ -134,7 +134,7 @@ pub(crate) fn prepare_workflows(
     let authorizer = Arc::clone(&start.authorizer);
     let followers = Arc::clone(&start.database.followers);
     let scheduler = Arc::clone(&start.scheduler);
-    let data_folder = start.data_folder.to_path_buf();
+    let data_folder = start.data_folder.clone();
     let payloads = Arc::new(WorkflowPayloads::new(
         Arc::clone(&start.artifacts.publisher),
         Arc::clone(&writer),
@@ -183,7 +183,7 @@ pub(crate) fn prepare_workflows(
             processes,
             payloads,
             step_actions: session.approvals.callbacks.clone(),
-            records: Arc::new(workflow_engine_events_bucket(&data_folder)),
+            records: Arc::new(workflow_engine_events_bucket(data_folder.path())),
         };
         let cards = Arc::new(WorkflowGateCards {
             approvals: Arc::clone(&session.approvals.service),

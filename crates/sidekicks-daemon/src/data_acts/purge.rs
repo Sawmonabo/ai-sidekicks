@@ -40,11 +40,8 @@
 use std::collections::HashSet;
 use std::error::Error;
 use std::io;
-use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::daemon::process::DAEMON_STOP_DRAIN_BOUND;
-use crate::plan_verdict::resolve::hand_off_unfinished;
 use futures::future::BoxFuture;
 use sidekicks_approval::rules::{ApprovalRuleError, ApprovalRules};
 use sidekicks_artifact::payload_store::PayloadStore;
@@ -85,8 +82,8 @@ use sidekicks_session::readings::OpenSessions;
 use sidekicks_session::related::ranking::SessionRelatedRanking;
 use sidekicks_session::service::SessionService;
 use sidekicks_shell::table::ShellTable;
-use sidekicks_std::file::remove_tree_awaited;
 use sidekicks_std::keyed_lock::KeyedLock;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::data_folder::{session_storage_folder, workflow_run_folder};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -108,13 +105,14 @@ use sidekicks_workspace::managed::service::{ManagedWorkspaceError, ManagedWorksp
 use sidekicks_workspace::project::list_feed::ProjectListFeed;
 use sidekicks_workspace::repo::mount::service::held_folders::HeldManagedFolder;
 
+use crate::daemon::process::DAEMON_STOP_DRAIN_BOUND;
 use crate::data_acts::purge::rows::{
     FOLDER_GUARDS_START_INDEX, HAND_OFF_GUARD_INDEX, MARK_INDEX, MARKED_GUARD_INDEX, PurgeCaller,
     PurgeReadError, PurgedRow, UPPER_BOUND_GUARD_INDEX, gone_worktree_ids, mark_statements,
     read_gone_worktree_candidates, read_purge_targets, read_range_and_links,
     session_deletion_statements,
 };
-use crate::hand_over::remove_session_storage_folder;
+use crate::plan_verdict::resolve::hand_off_unfinished;
 
 pub(crate) mod rows;
 
@@ -240,7 +238,7 @@ pub(crate) struct SessionPurgeDeps {
     /// Removes a chat's managed workspace folder.
     pub(crate) managed_workspaces: Arc<ManagedWorkspaceService>,
     /// The service's data folder, which holds each session's own storage folder.
-    pub(crate) data_folder: PathBuf,
+    pub(crate) data_folder: RemovalRoot,
     /// The capture folders' packing, which holds a purged session's capture folders while they go
     /// and then forgets what it kept of them.
     pub(crate) packing: Arc<CapturePacking>,
@@ -340,6 +338,13 @@ impl SessionPurge {
     ) -> Result<Vec<SessionId>, SessionPurgeError> {
         let deps = &self.deps;
         let _purge = self.purges.acquire(session_id).await;
+        let work = deps.packing.folder_work();
+        let data = deps.data_folder.clone();
+        work.run_blocking(move || data.verify())
+            .await
+            .map_err(io::Error::other)
+            .flatten()
+            .map_err(SessionPurgeError::StorageFolder)?;
         let messages = deps.messages.upgrade();
         let deliveries = match &messages {
             Some(service) => Some(service.deliveries.acquire(session_id).await),
@@ -383,7 +388,7 @@ impl SessionPurge {
                 .await
                 .map_err(busy)?
                 .map_err(SessionPurgeError::CaptureFolders)?;
-        let _copies = tokio::time::timeout_at(deadline, COPIES_LOCK.write(session_id))
+        let copies = tokio::time::timeout_at(deadline, COPIES_LOCK.write(session_id))
             .await
             .map_err(busy)?;
         let relative = std::path::Path::new("");
@@ -404,7 +409,7 @@ impl SessionPurge {
             })
             .await?;
         for (run_id, definition_id, _) in &targets.workflow_runs {
-            let folder = workflow_run_folder(&deps.data_folder, definition_id, run_id);
+            let folder = workflow_run_folder(deps.data_folder.path(), definition_id, run_id);
             tokio::time::timeout_at(deadline, captures.drain_run(folder))
                 .await
                 .map_err(busy)?;
@@ -427,36 +432,57 @@ impl SessionPurge {
                     .await?;
             }
         }
-        let mut workflow_run_ids = Vec::with_capacity(targets.workflow_runs.len());
-        for (run_id, definition_id, place) in targets.workflow_runs {
-            let folder = workflow_run_folder(&deps.data_folder, &definition_id, &run_id);
-            remove_captured_run_folder(
-                &deps.packing,
-                folder,
-                place.as_ref(),
-                definition_id,
-                run_id,
-            )
+        let root = deps.data_folder.clone();
+        let packing = Arc::clone(&deps.packing);
+        let (_holds, workflow_run_ids) = work
+            .finish_removal(async move {
+                let holds = (captures, copies);
+                let work = packing.folder_work();
+                let mut workflow_run_ids = Vec::with_capacity(targets.workflow_runs.len());
+                for (run_id, definition_id, place) in targets.workflow_runs {
+                    remove_captured_run_folder(
+                        &packing,
+                        &root,
+                        place.as_ref(),
+                        definition_id,
+                        run_id,
+                    )
+                    .await
+                    .map_err(|(_, error)| SessionPurgeError::CaptureFolders(error))?;
+                    workflow_run_ids.push(run_id);
+                }
+                let storage = session_storage_folder(root.path(), &session_id);
+                let data = root.clone();
+                let restored = work
+                    .run_blocking(move || {
+                        data.select(&restored_clones_folder(data.path(), &session_id))
+                    })
+                    .await
+                    .map_err(io::Error::other)
+                    .flatten()
+                    .map_err(SessionPurgeError::VolumeFolder)?;
+                {
+                    let locked = packing
+                        .hold_owner_folders(&root, &storage)
+                        .await
+                        .map_err(SessionPurgeError::CaptureFolders)?;
+                    let selected = locked.owner;
+                    work.run_blocking(move || selected.remove())
+                        .await
+                        .map_err(io::Error::other)
+                        .flatten()
+                        .map_err(SessionPurgeError::StorageFolder)?;
+                    packing.forget_owner(&storage).await;
+                }
+                work.run_blocking(move || restored.remove())
+                    .await
+                    .map_err(io::Error::other)
+                    .flatten()
+                    .map_err(SessionPurgeError::VolumeFolder)?;
+                Ok::<_, SessionPurgeError>((holds, workflow_run_ids))
+            })
             .await
-            .map_err(|(_, error)| SessionPurgeError::CaptureFolders(error))?;
-            workflow_run_ids.push(run_id);
-        }
-        let storage_folder = session_storage_folder(&deps.data_folder, &session_id);
-        // Held through the removal, so a pass, a pack or a fold queued on a capture folder finds
-        // it gone once the hold drops.
-        let capture_hold = deps
-            .packing
-            .hold_owner_folders(&storage_folder)
-            .await
-            .map_err(SessionPurgeError::CaptureFolders)?;
-        remove_session_storage_folder(&deps.data_folder, session_id)
-            .await
-            .map_err(SessionPurgeError::StorageFolder)?;
-        deps.packing.forget_owner(&storage_folder).await;
-        drop(capture_hold);
-        remove_tree_awaited(&restored_clones_folder(&deps.data_folder, &session_id))
-            .await
-            .map_err(SessionPurgeError::VolumeFolder)?;
+            .map_err(SessionPurgeError::CaptureFolders)??;
         let owed_folders = remove_volume_folders(deps.packing.spawner(), targets.volume_folders)
             .await
             .map_err(SessionPurgeError::VolumeFolder)?;

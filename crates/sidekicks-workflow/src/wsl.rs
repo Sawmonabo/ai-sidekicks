@@ -1,41 +1,44 @@
 //! Workflow steps keep approvals and durable data in the daemon. Files, temporary folders and
 //! execution belong to the server in the distribution where the run is bound.
 
-use crate::engine::ports::{ApprovedGitWrite, ApprovedProgram, StepCommand, StepLaunch};
-use crate::runs::step_action::StepActionApproval;
-use crate::secrets::redaction::RunRedaction;
-use secrecy::{ExposeSecret as _, SecretString};
-use sidekicks_contracts::machine::settings::EnvironmentRow;
-use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::text::NonEmptyText;
-use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
-use sidekicks_workspace::git::process::GitRunner;
 use std::ffi::OsString;
 use std::io;
-use std::sync::Arc;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio_util::sync::CancellationToken;
-
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::machine::settings::EnvironmentRow;
+use sidekicks_contracts::place::Place;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
+use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
 use sidekicks_platforms::{
     Spawner,
     wsl::{self, Operation, WslStream},
 };
 use sidekicks_std::file::real_location::resolve_real_path;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::data_folder::workflow_run_folder;
+use sidekicks_workspace::git::process::GitRunner;
+use sidekicks_workspace::git::turn_snapshot::folder_work::CaptureHold;
 use sidekicks_workspace::wsl::distribution_place;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio_util::sync::CancellationToken;
 
-use crate::engine::ports::{PortError, StepProcessLauncher};
+use crate::engine::ports::{
+    ApprovedGitWrite, ApprovedProgram, PortError, StepCommand, StepLaunch, StepProcessLauncher,
+};
 use crate::engine::tick::RunScope;
 use crate::kinds::step_context::StepContext;
 use crate::kinds::{code, files};
 use crate::packages::CodePackages;
+use crate::runs::step_action::StepActionApproval;
+use crate::secrets::redaction::RunRedaction;
 
 /// Operations on a distribution. Inputs and private values travel in the request body.
 #[derive(Serialize, Deserialize)]
@@ -85,17 +88,30 @@ pub async fn serve(
             .await??;
             stream.reply(&peak).await
         }
-        Request::RunFolder(definition, run) => {
-            let folder = workflow_run_folder(&wsl::guest_folders(spawner)?.data, &definition, &run);
-            tokio::fs::create_dir_all(&folder).await?;
-            stream.reply(&folder).await
-        }
-        Request::RemoveFolder(definition, run) => {
-            let folder = workflow_run_folder(&wsl::guest_folders(spawner)?.data, &definition, &run);
-            crate::runs::deletion::remove_run_folder(folder)
-                .await
-                .map_err(|(_, error)| error)?;
-            stream.reply(&()).await
+        Request::RunFolder(definition, run) | Request::RemoveFolder(definition, run) => {
+            let folders = wsl::guest_folders(spawner)?.clone();
+            let root = &packages.data_folder;
+            let folder = workflow_run_folder(root.path(), &definition, &run);
+            let checked = tokio::task::spawn_blocking(move || {
+                folders.verify()?;
+                Ok::<_, io::Error>(folders)
+            })
+            .await??;
+            if matches!(request, Request::RunFolder(..)) {
+                let selected = root.ensure_run(folder.clone(), checked.clone()).await?;
+                tokio::task::spawn_blocking(move || {
+                    selected.verify()?;
+                    checked.verify()
+                })
+                .await??;
+                stream.reply(&folder).await
+            } else {
+                let root = root.clone();
+                let selected = tokio::task::spawn_blocking(move || root.select(&folder)).await??;
+                selected.remove_run().await.map_err(|(_, error)| error)?;
+                tokio::task::spawn_blocking(move || checked.verify()).await??;
+                stream.reply(&()).await
+            }
         }
         Request::CommandFolder => {
             let (folder, directory, level): (PathBuf, String, PermissionLevel) =
@@ -141,29 +157,84 @@ pub(crate) async fn open(
     }
 }
 
+/// A run's lazy guest folder and the original host root that admits its creation.
+pub(crate) struct GuestRunFolder {
+    root: RemovalRoot,
+    folder: tokio::sync::OnceCell<PathBuf>,
+}
+
+impl GuestRunFolder {
+    pub(crate) fn new(root: RemovalRoot) -> Arc<Self> {
+        Arc::new(Self {
+            root,
+            folder: tokio::sync::OnceCell::new(),
+        })
+    }
+}
+
 /// Returns the native working path, resolving a distribution folder once for the whole run.
 pub(crate) async fn working_folder(
     scope: &RunScope,
     processes: &dyn StepProcessLauncher,
 ) -> Result<PathBuf, PortError> {
-    if let (Some(place), Some(cell)) = (
-        distribution_place(scope.place.as_ref()),
-        &scope.guest_folder,
-    ) {
-        let spawner = processes.spawner()?;
+    if let Some(cell) = &scope.guest_folder
+        && distribution_place(scope.place.as_ref()).is_some()
+    {
         let path = cell
-            .get_or_try_init(|| async {
-                wsl::request(
-                    spawner,
-                    place,
-                    &Request::RunFolder(scope.workflow_id, scope.run_id),
+            .folder
+            .get_or_try_init(|| {
+                ensure_run_folder(
+                    &cell.root,
+                    scope.workflow_id,
+                    scope.run_id,
+                    scope.place.as_ref(),
+                    processes,
+                    &scope.cancel,
                 )
-                .await
             })
             .await?;
         return Ok(path.clone());
     }
     Ok(scope.working_folder.clone())
+}
+
+/// Admit the run before creating its storage for work or step scratch. In a
+/// distribution the host keeps the receipt until the guest finishes the disk work.
+/// Fails on cancellation, deletion or an unavailable storage folder.
+pub(crate) async fn ensure_run_folder(
+    root: &RemovalRoot,
+    definition: WorkflowDefinitionId,
+    run: WorkflowRunId,
+    place: Option<&Place>,
+    processes: &dyn StepProcessLauncher,
+    cancel: &CancellationToken,
+) -> Result<PathBuf, PortError> {
+    let owner = workflow_run_folder(Path::new(""), &definition, &run);
+    let folder = root.path().join(&owner);
+    let hold = CaptureHold::owner(root.path(), &folder)?;
+    if cancel.is_cancelled() {
+        return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+    }
+    let Some(place) = distribution_place(place) else {
+        root.ensure_run(folder.clone(), hold).await?;
+        return Ok(folder);
+    };
+    let root = root.clone();
+    tokio::task::spawn_blocking(move || root.verify()).await??;
+    if cancel.is_cancelled() {
+        return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+    }
+    let path = wsl::write_request(
+        processes.spawner()?,
+        place,
+        &owner,
+        &Request::RunFolder(definition, run),
+        None::<&()>,
+        wsl::WritePolicy::AllowBoot,
+    )
+    .await?;
+    drop(hold);
+    Ok(path)
 }
 
 /// A repository path, preserving an absolute Linux path supplied from Windows.

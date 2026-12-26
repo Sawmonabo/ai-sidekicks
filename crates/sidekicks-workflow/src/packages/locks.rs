@@ -196,7 +196,7 @@ impl CodePackages {
     async fn lock_program(&self, program: Program<'_>) -> Result<LockedPackages, PortError> {
         let _guard = self.cache_lock(program.runtime).lock().await;
         let cancel = CancellationToken::new();
-        let staging = tempfile::tempdir_in(&self.data_folder)?;
+        let staging = tempfile::tempdir_in(self.data_folder.path())?;
         let folder = staging.path();
         program.write(folder).await?;
         let packages = match program.runtime {

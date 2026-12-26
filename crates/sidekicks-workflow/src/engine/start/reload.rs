@@ -36,6 +36,7 @@ use sidekicks_contracts::workflow::run::status::{
 use sidekicks_contracts::workflow::run::step::record::{WorkflowPayloadRef, WorkflowStepKey};
 use sidekicks_contracts::workflow::run::trigger::{WorkflowRunMode, WorkflowRunTrigger};
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::data_folder::workflow_run_folder;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -292,7 +293,7 @@ pub(crate) struct RunReloader {
     /// The values each workflow keeps, which its runs read.
     pub(crate) kept_values: Arc<WorkflowKeptValueStore>,
     /// The data folder a run's own folder sits in.
-    pub(crate) data_folder: PathBuf,
+    pub(crate) data_folder: RemovalRoot,
     /// The binder that deletes a workspace bound for a run that never got its row.
     pub(crate) binder: Arc<dyn SessionRunBinder>,
     /// The payload store whose payloads a stop left reserved and unnamed are deleted from, and
@@ -538,7 +539,7 @@ fn read_session_runs(
     connection: &Connection,
     session_id: SessionId,
     kinds: &NodeKindTable,
-    data_folder: &std::path::Path,
+    data_folder: &RemovalRoot,
     browser: &dyn crate::engine::ports::browser::WorkflowBrowser,
 ) -> Result<Vec<(ReloadedRun, Option<WorkflowPayloadRef>)>, RunReloadError> {
     let rows = connection
@@ -653,7 +654,7 @@ fn read_session_runs(
                         .flatten()
                 })
                 .unwrap_or_else(|| {
-                    workflow_run_folder(data_folder, &version.definition_id, &row.run_id)
+                    workflow_run_folder(data_folder.path(), &version.definition_id, &row.run_id)
                 });
             let node_params = nodes
                 .iter()
@@ -693,7 +694,7 @@ fn read_session_runs(
                 },
                 guest_folder: (row.execution_root.is_none()
                     && (row.own_folder || session.working_folder.is_none()))
-                .then(Arc::default),
+                .then(|| crate::wsl::GuestRunFolder::new(data_folder.clone())),
                 is_bound: row.execution_root.is_some(),
                 provider: row.provider.clone(),
                 redaction: Arc::new(RunRedaction::new(&[])),

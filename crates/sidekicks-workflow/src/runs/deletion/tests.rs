@@ -7,6 +7,7 @@ use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::retention::WorkflowRunPurgePreviewResponse;
 use sidekicks_contracts::workflow::run::status::{WorkflowRunStatus, WorkflowStepStatus};
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::data_folder::workflow_run_folder;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
@@ -346,7 +347,7 @@ async fn open_deletion(database: &TestDatabase) -> (WorkflowRunDeletion, Connect
         WorkflowRunDeletion::new(
             Arc::clone(&pool),
             event_log,
-            data_folder,
+            RemovalRoot::open(&data_folder).expect("the test holds its data folder"),
             super::test_snapshot_service(pool),
             Arc::new(crate::engine::ports::RefusingPorts),
         ),

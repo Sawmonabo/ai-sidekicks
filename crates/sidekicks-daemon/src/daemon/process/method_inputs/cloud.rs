@@ -57,7 +57,7 @@ impl CloudStart {
             scheduler: Arc::clone(&start.scheduler),
             stop: start.work_stop.clone(),
             git: start.git.clone(),
-            data_folder: start.data_folder.to_path_buf(),
+            data_folder: start.data_folder.path().to_path_buf(),
             checkout_lock: Arc::clone(&start.repo.checkout_lock),
         })
     }

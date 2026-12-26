@@ -677,7 +677,11 @@ async fn a_purge_waits_for_a_hold_on_its_capture_folders() {
         store_capture_folder(&test_git_runner(), fixture.home.path(), session_id, run_id).await;
     let packing = &fixture.purge.deps.packing;
     let hold = packing
-        .hold_owner_folders(&session_storage_folder(fixture.home.path(), &session_id))
+        .hold_owner_folders(
+            &sidekicks_store::data_folder::removal::RemovalRoot::open(fixture.home.path())
+                .expect("data folder"),
+            &session_storage_folder(fixture.home.path(), &session_id),
+        )
         .await
         .expect("the session's capture folders are held");
     let handles = packing

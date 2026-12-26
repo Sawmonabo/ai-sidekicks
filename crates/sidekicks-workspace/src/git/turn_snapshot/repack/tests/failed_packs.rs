@@ -203,7 +203,10 @@ async fn a_sweep_or_a_pack_queued_behind_the_owners_hold_finds_its_folder_gone(
     // A pass has read the folder, so a capture's fold runs once its lock comes free.
     lock(&packing.swept_folders).insert(folder.clone());
     let hold = packing
-        .hold_owner_folders(&owner)
+        .hold_owner_folders(
+            &sidekicks_store::data_folder::removal::RemovalRoot::open(root.path()).expect("root"),
+            &owner,
+        )
         .await
         .expect("the owner's folders are held");
     let handles = packing.folder_lock.queue_handle_count(folder.clone());

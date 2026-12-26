@@ -16,6 +16,7 @@ use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationE
 use sidekicks_platforms::{ChildTree, ChildTreeOutput, Spawner};
 use sidekicks_provider::driver::child_records::{DaemonChildRecords, spawn_recorded_child};
 use sidekicks_provider::port::bun_program::BunProgram;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_workflow::engine::ports::PortError;
 use sidekicks_workflow::packages::{CodePackages, PackageTools};
 use tokio::process::Command;
@@ -44,7 +45,7 @@ pub(super) fn code_packages(start: &MethodInputsStart<'_>) -> Arc<CodePackages> 
         base_environment: start.base_environment.clone(),
     };
     Arc::new(CodePackages::new(
-        start.data_folder.to_owned(),
+        start.data_folder.clone(),
         Arc::new(tools),
     ))
 }
@@ -52,6 +53,7 @@ pub(super) fn code_packages(start: &MethodInputsStart<'_>) -> Arc<CodePackages> 
 /// Uses local package locks and tools. The caller sends its current cache limit per install.
 pub(super) fn guest_packages(
     services: &sidekicks_provider::driver::command_sandbox::GuestStepServices,
+    data_folder: RemovalRoot,
 ) -> CodePackages {
     let tools = Tools {
         bun: Arc::clone(&services.bun),
@@ -60,7 +62,7 @@ pub(super) fn guest_packages(
         spawner: services.spawner.clone(),
         base_environment: services.environment.clone(),
     };
-    CodePackages::new(services.data_folder.clone(), Arc::new(tools))
+    CodePackages::new(data_folder, Arc::new(tools))
 }
 
 /// Registers the cache read and clear methods. Fails on duplicate registration.
@@ -112,29 +114,38 @@ impl PackageTools for Tools {
     ) -> BoxFuture<'_, Result<ChildTreeOutput, PortError>> {
         async move {
             for (name, value) in self.base_environment.snapshot().iter() {
-                if ["PATH", "SystemRoot", "COMSPEC", "PATHEXT", "LANG"].iter()
+                if ["PATH", "SystemRoot", "COMSPEC", "PATHEXT", "LANG"]
+                    .iter()
                     .any(|key| name.eq_ignore_ascii_case(key))
                 {
                     command.env(name, value);
                 }
             }
-            command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
             if cancel.is_cancelled() {
                 return Err("package setup was canceled".into());
             }
-            let recorded = spawn_recorded_child(
-                &self.spawner, &self.records, command, None, None, |_, _| Ok(()),
-            ).await?;
+            let recorded =
+                spawn_recorded_child(&self.spawner, &self.records, command, None, None, |_, _| {
+                    Ok(())
+                })
+                .await?;
             let mut child = ChildTree::from_process(recorded.child);
             let result = tokio::select! {
                 () = cancel.cancelled() => Err("package setup was canceled".into()),
-                output = child.wait_with_output(None, TOOL_OUTPUT_BYTES) => output.map_err(PortError::from),
+                output = child.wait_with_output(None, TOOL_OUTPUT_BYTES) => {
+                    output.map_err(PortError::from)
+                }
             };
             if result.is_err() {
                 child.end_tree().await?;
             }
             recorded.record.retire().await;
             result
-        }.boxed()
+        }
+        .boxed()
     }
 }

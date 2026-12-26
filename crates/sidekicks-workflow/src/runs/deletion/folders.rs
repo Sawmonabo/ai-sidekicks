@@ -12,6 +12,8 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_platforms::wsl::{self, WritePolicy};
+use sidekicks_std::file::run_on_blocking_thread;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::data_folder::workflow_run_folder;
 #[cfg(test)]
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -34,7 +36,11 @@ impl WorkflowRunDeletion {
     ) -> io::Result<(Arc<CaptureHold>, CaptureDrain)> {
         let (first, rest) = runs.split_first().expect("a delete has at least one run");
         tokio::time::timeout(Duration::from_millis(DAEMON_STOP_DRAIN_BOUND_MS), async {
-            let data = &self.data_folder;
+            let root = self.data_folder.clone();
+            run_on_blocking_thread(move || root.verify())
+                .await
+                .map_err(io::Error::from)?;
+            let data = self.data_folder.path();
             let session = CaptureHold::session(&self.pool, data, first.session_id).await?;
             let mut drain = CaptureHold::drain_owner(data, first.folder(data)).await?;
             for run in rest {
@@ -50,58 +56,45 @@ impl WorkflowRunDeletion {
     }
 
     /// Removes the refs before the folder, so a failed removal leaves no run behind to pin them.
-    pub(super) async fn remove_files(&self, run: RunToDelete) -> Result<(), (PathBuf, io::Error)> {
-        let folder = run.folder(&self.data_folder);
-        let run_key = RunContextKey::from(run.workflow_run_id);
-        let pruned = self
-            .snapshots
-            .prune_snapshots_for_run(run.place.as_ref(), run_key, &folder, run.context)
-            .await;
-        if let TurnSnapshotPruneOutcome::Skipped {
-            reason,
-            cause: Some(error),
-        } = pruned
-        {
-            tracing::warn!(
-                %run_key, ?reason, error = &error as &(dyn Error + 'static),
-                "the run's snapshot refs could not be pruned before folder removal"
-            );
-        }
-        remove_captured_run_folder(
-            self.snapshots.packing(),
-            folder,
-            run.place.as_ref(),
-            run.definition_id,
-            run.workflow_run_id,
-        )
-        .await
-    }
-}
-
-/// Removes a run's folder and the workflow's runs folder when that leaves it empty.
-/// Returns the folder left behind and the reason for the failure.
-pub(crate) async fn remove_run_folder(folder: PathBuf) -> Result<(), (PathBuf, io::Error)> {
-    match tokio::fs::remove_dir_all(&folder).await {
-        Ok(()) => {}
-        Err(removal) if removal.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(removal) => return Err((folder, removal)),
-    }
-    let runs_folder = folder
-        .parent()
-        .expect("a run's folder sits in its workflow's runs folder")
-        .to_path_buf();
-    match tokio::fs::remove_dir(&runs_folder).await {
-        Ok(()) => Ok(()),
-        // Another run of the workflow still has its folder there, or another removal took it.
-        Err(removal)
-            if matches!(
-                removal.kind(),
-                io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotFound
-            ) =>
-        {
-            Ok(())
-        }
-        Err(removal) => Err((runs_folder, removal)),
+    pub(super) async fn remove_files(
+        &self,
+        run: RunToDelete,
+        drain: Arc<(Arc<CaptureHold>, CaptureDrain)>,
+    ) -> Result<(), (PathBuf, io::Error)> {
+        let root = self.data_folder.clone();
+        let snapshots = Arc::clone(&self.snapshots);
+        let folder = run.folder(root.path());
+        let failed = folder.clone();
+        self.snapshots
+            .packing()
+            .folder_work()
+            .finish_removal(async move {
+                let _drain = drain;
+                let run_key = RunContextKey::from(run.workflow_run_id);
+                let pruned = snapshots
+                    .prune_snapshots_for_run(run.place.as_ref(), run_key, &folder, run.context)
+                    .await;
+                if let TurnSnapshotPruneOutcome::Skipped {
+                    reason,
+                    cause: Some(error),
+                } = pruned
+                {
+                    tracing::warn!(
+                        %run_key, ?reason, error = &error as &(dyn Error + 'static),
+                        "the run's snapshot refs could not be pruned before folder removal"
+                    );
+                }
+                remove_captured_run_folder(
+                    snapshots.packing(),
+                    &root,
+                    run.place.as_ref(),
+                    run.definition_id,
+                    run.workflow_run_id,
+                )
+                .await
+            })
+            .await
+            .map_err(|error| (failed, error))?
     }
 }
 
@@ -109,16 +102,17 @@ pub(crate) async fn remove_run_folder(folder: PathBuf) -> Result<(), (PathBuf, i
 /// Returns the folder left behind and the reason when removal fails.
 pub async fn remove_captured_run_folder(
     packing: &CapturePacking,
-    folder: PathBuf,
+    data: &RemovalRoot,
     place: Option<&Place>,
     definition: WorkflowDefinitionId,
     run: WorkflowRunId,
 ) -> Result<(), (PathBuf, io::Error)> {
     // Admission is drained and the run was deleted or its session marked for purge.
     // A failed listing or removal cannot leave a live owner for packing to wait on.
-    let held = packing.hold_owner_folders(&folder).await;
+    let folder = workflow_run_folder(data.path(), &definition, &run);
+    let held = packing.hold_owner_folders(data, &folder).await;
     packing.forget_owner(&folder).await;
-    let _held = held.map_err(|error| (folder.clone(), error))?;
+    let held = held.map_err(|error| (folder.clone(), error))?;
     if let Some(place) = distribution_place(place) {
         // Pruning may have sent a reclaim mark whose reply was lost.
         let owner = workflow_run_folder(Path::new(""), &definition, &run);
@@ -136,7 +130,7 @@ pub async fn remove_captured_run_folder(
         .await
         .map_err(|error| (folder.clone(), error))?;
     }
-    remove_run_folder(folder).await
+    held.owner.remove_run().await
 }
 
 /// The test database's snapshot service, sharing the same packing holds as its pruner.

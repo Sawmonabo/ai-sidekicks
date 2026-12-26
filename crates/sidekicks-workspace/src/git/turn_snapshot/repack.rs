@@ -27,11 +27,12 @@ use std::time::{Duration, SystemTime};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::repo::mount::RepoMountId;
-use sidekicks_platforms::rename_without_replacing;
+use sidekicks_platforms::{HeldFolder, rename_without_replacing};
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::missing_entry::{MissingEntry as _, is_gone};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::budget::run_blocking;
+use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
 use tokio::time::Instant;
 
 use crate::git::process::version::GitFeature;
@@ -213,6 +214,8 @@ pub enum CaptureFolderSweep {
 /// A hold on every capture folder of one owner, taken while a purge removes them: a pack, a fold
 /// or a sweep pass of one waits until it drops and then finds the folder gone.
 pub struct OwnerFoldersHold<'a> {
+    /// The tree selected before listing and waiting for its capture folders.
+    pub owner: StoredTree,
     /// The lock's hold on each folder, released when this drops.
     _holds: Vec<KeyHold<'a, PathBuf>>,
 }
@@ -342,25 +345,37 @@ impl CapturePacking {
         lock(&self.swept_folders).insert(folder.to_path_buf());
     }
 
-    /// Holds every capture folder under the owner folder `owner_folder`, a folder still being made
-    /// aside, once each one's pack, fold or sweep pass under way ends; the hold lasts until the
-    /// answer drops. An owner with no captures folder answers an empty hold. Fails as listing the
-    /// captures folder does.
+    /// Select the owner and hold its completed capture folders against packs,
+    /// folds and sweeps. A missing folder needs no lock. Fail on selection or listing errors.
     pub async fn hold_owner_folders(
         &self,
+        data: &RemovalRoot,
         owner_folder: &Path,
     ) -> io::Result<OwnerFoldersHold<'_>> {
-        let captures = owner_folder.join(CAPTURES_SEGMENT);
-        let mut folders = Vec::new();
-        if let Some(mut entries) = tokio::fs::read_dir(&captures).await.none_if_missing()? {
-            while let Some(entry) = entries.next_entry().await? {
-                let name = entry.file_name();
-                if !is_partial_capture_folder_name(&name) {
-                    folders.push(captures.join(name));
-                }
-            }
-        }
+        let data = data.clone();
+        let path = owner_folder.to_owned();
+        let (owner, folders) = joined(
+            self.folder_work
+                .run_blocking(move || {
+                    let owner = data.select(&path)?;
+                    let captures = path.join(CAPTURES_SEGMENT);
+                    let mut folders = Vec::new();
+                    let listing = HeldFolder::open_stored(data.path(), &captures);
+                    if let Some(held) = listing.none_if_missing()? {
+                        for entry in held.entry_names()? {
+                            let name = entry?;
+                            if !is_partial_capture_folder_name(&name) {
+                                folders.push(captures.join(name));
+                            }
+                        }
+                    }
+                    owner.verify()?;
+                    Ok((owner, folders))
+                })
+                .await,
+        )?;
         Ok(OwnerFoldersHold {
+            owner,
             _holds: self.folder_lock.acquire_all(folders).await,
         })
     }

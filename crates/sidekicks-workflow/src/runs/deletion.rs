@@ -38,6 +38,7 @@ use sidekicks_contracts::workflow::run::status::WorkflowRunStatus;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_std::settle_all::DescribeEach;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::data_folder::workflow_run_folder;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -70,7 +71,6 @@ pub(crate) mod keep;
 mod methods;
 
 pub use self::folders::remove_captured_run_folder;
-pub(crate) use self::folders::remove_run_folder;
 #[cfg(test)]
 pub(crate) use self::folders::test_snapshot_service;
 
@@ -495,7 +495,7 @@ pub struct WorkflowRunDeletion {
     payloads: Arc<dyn RunPayloadCleanup>,
     pool: Arc<DatabaseReadPool>,
     appender: SessionEventAppender,
-    data_folder: PathBuf,
+    data_folder: RemovalRoot,
 }
 
 impl WorkflowRunDeletion {
@@ -504,7 +504,7 @@ impl WorkflowRunDeletion {
     pub fn new(
         pool: Arc<DatabaseReadPool>,
         event_log: Arc<EventLogService>,
-        data_folder: PathBuf,
+        data_folder: RemovalRoot,
         snapshots: Arc<TurnSnapshotService>,
         payloads: Arc<dyn RunPayloadCleanup>,
     ) -> Self {
@@ -646,7 +646,7 @@ impl WorkflowRunDeletion {
         guard: RunGuard<'_>,
         failures: &mut RunDeletionFailures,
     ) -> Result<Vec<WorkflowRunId>, WorkflowRunDeletionError> {
-        let _drain = self.drain_captures(&runs).await?;
+        let drain = Arc::new(self.drain_captures(&runs).await?);
         while let Some((last, earlier)) = runs.split_last() {
             let error = match self.delete_runs(earlier, last, guard, failures).await {
                 Ok(()) => break,
@@ -666,7 +666,7 @@ impl WorkflowRunDeletion {
         let mut deleted = Vec::with_capacity(runs.len());
         for run in runs {
             deleted.push(run.workflow_run_id);
-            if let Err((folder, removal)) = self.remove_files(run).await {
+            if let Err((folder, removal)) = self.remove_files(run, Arc::clone(&drain)).await {
                 failures.push(WorkflowRunDeletionError::FolderLeft { folder, removal });
             }
         }

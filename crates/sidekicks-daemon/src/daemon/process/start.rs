@@ -116,6 +116,7 @@ impl DaemonProcess {
             provider_registrations,
             taken_in_orphans,
         } = options;
+        let removal_root = data_folder_lock.root().clone();
         self.data_folder_lock = Some(data_folder_lock);
         if let Some(taken_in_orphans) = taken_in_orphans {
             taken_in_orphans
@@ -460,7 +461,7 @@ impl DaemonProcess {
                 orphan_guard,
                 copier,
                 home_folder,
-                data_folder: &data_folder,
+                data_folder: &removal_root,
                 run_folder,
                 daemon_program,
                 process_identity,

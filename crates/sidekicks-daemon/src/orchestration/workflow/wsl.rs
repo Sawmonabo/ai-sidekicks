@@ -11,6 +11,7 @@ use sidekicks_platforms::{
 use sidekicks_provider::driver::command_sandbox::GuestStepServices;
 pub(crate) use sidekicks_provider::driver::command_sandbox::stdio::LaunchStdio;
 use sidekicks_shell::orphan::guard::open_orphan_guard;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_workflow::packages::CodePackages;
 use sidekicks_workspace::git::process::GitRunner;
 use tokio::sync::OnceCell;
@@ -28,7 +29,15 @@ struct Services {
 
 impl Services {
     async fn new(spawner: &Spawner) -> io::Result<Self> {
-        let data_folder = guest_folders(spawner)?.data.clone();
+        let folders = guest_folders(spawner)?.clone();
+        let root = tokio::task::spawn_blocking(move || {
+            folders.verify()?;
+            let root = RemovalRoot::open(&folders.data)?;
+            folders.verify()?;
+            Ok::<_, io::Error>(root)
+        })
+        .await??;
+        let data_folder = root.path().to_owned();
         let home_folder = data_folder
             .parent()
             .ok_or_else(|| io::Error::other("The WSL data folder has no parent."))?
@@ -48,7 +57,7 @@ impl Services {
             bun,
         };
         Ok(Self {
-            packages: guest_packages(&services),
+            packages: guest_packages(&services, root),
             launcher: StepLauncher::in_distribution(services)?,
         })
     }

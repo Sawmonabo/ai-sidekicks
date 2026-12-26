@@ -142,7 +142,7 @@ pub(crate) async fn register_method_inputs(
         orphan_guard,
         copier,
         home_folder,
-        data_folder,
+        data_folder: storage,
         run_folder,
         daemon_program,
         process_identity,
@@ -156,6 +156,7 @@ pub(crate) async fn register_method_inputs(
         close_data_folder,
         work_stop,
     } = start;
+    let data_folder = storage.path();
     let resource_copy_spawner = spawner.clone();
     let reads = Arc::clone(&database.pool);
     let writer = Arc::clone(&database.writer);
@@ -618,7 +619,7 @@ pub(crate) async fn register_method_inputs(
         backups: &backups,
         in_flight,
         accept_stop: &accept_stop,
-        data_folder,
+        data_folder: storage,
         copier,
         stop_intent,
         mcp_dispatch: Arc::clone(&mcp_dispatch),

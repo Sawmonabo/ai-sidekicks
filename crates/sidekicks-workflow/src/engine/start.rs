@@ -9,7 +9,6 @@
 //! run's `workflow.chain.runJoined` in its chain's first run's session.
 use std::collections::HashMap;
 use std::fmt;
-use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
 use jiff::tz::TimeZone;
@@ -26,6 +25,7 @@ use sidekicks_contracts::workflow::definition::document::{
     WorkflowVersionId,
 };
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
+use sidekicks_contracts::workflow::kept_values::WorkflowKeptValue;
 use sidekicks_contracts::workflow::run::events::{
     WorkflowChainRunJoinedPayload, WorkflowNodeRun, WorkflowRunStartedPayload,
 };
@@ -36,6 +36,7 @@ use sidekicks_contracts::workflow::run::trigger::{
     WorkflowTriggerKind,
 };
 use sidekicks_policy::authorizer::Authorizer;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::stored_column::optional_text_column;
 use sidekicks_store::database::writer::DatabaseWriter;
@@ -67,9 +68,7 @@ use crate::runs::creation::{
     execution_context_statement_index, is_chain_full, trigger_step_key,
     workflow_run_creation_statements,
 };
-use crate::runs::deletion::remove_run_folder;
 use crate::secrets::redaction::RunRedaction;
-use sidekicks_contracts::workflow::kept_values::WorkflowKeptValue;
 
 use self::folder::{PreparedStart, RunFolder};
 use self::pins::started_pins;
@@ -255,7 +254,7 @@ pub(crate) struct WorkflowRunStarterDependencies {
     /// workspace of its own, and is told once the run's write holding its context commits.
     pub(crate) binder: Arc<dyn SessionRunBinder>,
     /// The data folder a run's own folder is made in.
-    pub(crate) data_folder: PathBuf,
+    pub(crate) data_folder: RemovalRoot,
     /// The engine's record, which takes what a held start could not clean up.
     pub(crate) recorder: Arc<EngineRecorder>,
     /// The runs under way, each start holding its run's id until it returns and the run it hands
@@ -278,7 +277,7 @@ pub(crate) struct WorkflowRunStarter {
     kept_values: Arc<WorkflowKeptValueStore>,
     kinds: Arc<NodeKindTable>,
     binder: Arc<dyn SessionRunBinder>,
-    data_folder: PathBuf,
+    data_folder: RemovalRoot,
     recorder: Arc<EngineRecorder>,
     runs_under_way: Arc<RunsUnderWay>,
 }
@@ -446,7 +445,7 @@ impl WorkflowRunStarter {
             };
         }
         if let RunFolder::Own(folder) = prepared.folder
-            && let Err((folder, removal)) = remove_run_folder(folder).await
+            && let Err((folder, removal)) = folder.remove_run().await
         {
             ended = match ended {
                 Ok(held) => {
@@ -753,7 +752,8 @@ impl WorkflowRunStarter {
                     place: checked
                         .project_root
                         .map_or(checked.session.place, |root| root.place),
-                    guest_folder: matches!(&prepared.folder, RunFolder::Own(_)).then(Arc::default),
+                    guest_folder: matches!(&prepared.folder, RunFolder::Own(_))
+                        .then(|| crate::wsl::GuestRunFolder::new(self.data_folder.clone())),
                     is_bound: prepared.binding.is_some(),
                     provider: checked.provider,
                     page: self.browser.page(

@@ -1,23 +1,24 @@
 //! A full step can reach the package tools only with approval. Its program runs through the
 //! same sandbox, recording, time limit and redaction as a command step.
 
-use crate::packages::{CodePackages, locks::LockedPackages};
-use crate::wsl::{self, Request};
+use std::ffi::OsString;
+use std::io;
+use std::path::PathBuf;
+
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::definition::item::{WorkflowItem, WorkflowStepError};
 use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
 use sidekicks_platforms::wsl::WslStream;
 use sidekicks_store::database::connection::read_pool::ReadLength;
-use std::ffi::OsString;
-use std::io;
-use std::path::PathBuf;
 use tokio::io::AsyncReadExt as _;
 use tokio_util::sync::CancellationToken;
 
 use super::{Code, Program, StepContext, StepFailure, checked_output, failed};
 use crate::definitions::versions::history::WorkflowVersions;
 use crate::engine::ports::{PortError, ScriptRuntime};
+use crate::packages::{CodePackages, locks::LockedPackages};
+use crate::wsl::{self, Request};
 
 impl Code {
     /// Runs the exact version the run pinned, with its own locked packages. Fails on a decline,
@@ -48,6 +49,20 @@ impl Code {
                     .await);
             }
         };
+        // A project run can need its first private folder for this step. Finish
+        // creating it before the cancellable approval and installation exchange.
+        if let Err(error) = wsl::ensure_run_folder(
+            &self.packages.data_folder,
+            definition,
+            context.step.workflow_run_id,
+            context.place.as_ref(),
+            &*context.processes,
+            &context.cancel,
+        )
+        .await
+        {
+            return Err(self.packages.install_failure(error).await);
+        }
         let cache_limit = self.packages.tools.cache_limit();
         let (command, temporary) = if let Some(mut stream) =
             wsl::open(context, Request::Install).await.map_err(failed)?

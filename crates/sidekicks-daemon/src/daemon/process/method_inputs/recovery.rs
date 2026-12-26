@@ -1,7 +1,6 @@
 //! The recovery services the start builds: the projection rebuild, the restart's settle, the
 //! resumed runs' finalize, the stored data's methods and the startup recovery pass.
 
-use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use sidekicks_contracts::machine::id::MachineId;
@@ -20,6 +19,7 @@ use sidekicks_recovery::startup::{StartupRecovery, StartupRecoveryDeps};
 use sidekicks_recovery::stop_intent::StopIntentFile;
 use sidekicks_shell::table::ShellTable;
 use sidekicks_std::scheduler::Scheduler;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_workspace::project::list_feed::ProjectListFeed;
@@ -78,7 +78,7 @@ pub(super) struct RecoveryServiceStart<'start> {
     /// Starts the daemon's stop for the reason given.
     pub(super) accept_stop: &'start Arc<dyn Fn(DaemonStopReason) + Send + Sync>,
     /// The daemon's data folder.
-    pub(super) data_folder: &'start Path,
+    pub(super) data_folder: &'start RemovalRoot,
     /// The copy the recovery pass copies the store's files aside with.
     pub(super) copier: Arc<DatabaseFileCopier>,
     /// The intent the person's Stop writes, the one the process holds from its start.
@@ -198,7 +198,7 @@ pub(super) fn build_recovery_services(
         status: Arc::clone(&database.status),
         damage: Arc::clone(&database.damage),
         database_path: database.database_path.clone(),
-        data_folder: data_folder.to_path_buf(),
+        data_folder: data_folder.path().to_path_buf(),
         copier,
         stop_intent,
         mcp_sweep: McpRestartSweep::new(Arc::clone(mcp_client), mcp_dispatch, Arc::clone(reads)),

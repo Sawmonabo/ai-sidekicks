@@ -102,7 +102,7 @@ impl CodePackages {
                 if tokio::fs::try_exists(path).await? {
                     self.command(
                         runtime,
-                        &self.data_folder,
+                        self.data_folder.path(),
                         &["cache", "clean"],
                         &CancellationToken::new(),
                     )

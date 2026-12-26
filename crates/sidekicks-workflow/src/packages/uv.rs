@@ -80,7 +80,7 @@ impl CodePackages {
             .iter()
             .find(|asset| asset.arch == RUNNING_ARCH && asset.musl == IS_MUSL_BUILD)
             .ok_or("uv has no pinned release for this build")?;
-        let root = tools_folder(&self.data_folder).join("uv");
+        let root = tools_folder(self.data_folder.path()).join("uv");
         let version = root.join(VERSION);
         let is_zip = Path::new(asset.target)
             .extension()

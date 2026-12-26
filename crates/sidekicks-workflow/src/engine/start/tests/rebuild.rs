@@ -46,7 +46,7 @@ async fn a_deleted_run_and_a_run_past_the_rebuilds_end_are_left_out() {
     let deletion = WorkflowRunDeletion::new(
         Arc::clone(&pool),
         Arc::clone(&fixture.roots.log.service),
-        fixture.data_folder(),
+        fixture.starter.data_folder.clone(),
         crate::runs::deletion::test_snapshot_service(pool),
         Arc::new(crate::engine::ports::RefusingPorts),
     );

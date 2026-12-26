@@ -1,11 +1,11 @@
 //! One daemon life's loop over the harness's database, and the restart that ends the running
 //! life and takes the unfinished runs back in a new one, as the daemon's start does.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_std::scheduler::test_wall_clock::TestWallClock;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::writer::test_file::TestDatabase;
@@ -222,7 +222,13 @@ impl Harness {
                 Arc::clone(&self.log.writer),
                 Arc::clone(&self.payloads) as Arc<dyn StepPayloadArtifacts>,
             )),
-            data_folder: PathBuf::from("/data"),
+            data_folder: RemovalRoot::open(
+                self.database
+                    .path()
+                    .parent()
+                    .expect("the database has a parent"),
+            )
+            .expect("the test holds its data folder"),
             binder: Arc::clone(&self.notices) as Arc<dyn SessionRunBinder>,
             payloads: Arc::clone(&self.payloads) as Arc<dyn StepPayloadArtifacts>,
             writer: Arc::clone(&self.log.writer),

@@ -3,7 +3,6 @@
 //! damaged history, and the flush a quit sends, which reaches the serving socket's record of
 //! mutating calls.
 
-use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use sidekicks_artifact::payload_store::PayloadStore;
@@ -20,6 +19,7 @@ use sidekicks_recovery::stop_intent::StopIntentFile;
 use sidekicks_session::conversations::purge::ConversationPurge;
 use sidekicks_shell::table::ShellTable;
 use sidekicks_std::scheduler::Scheduler;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::database::writer::repack::RepackJobDeps;
 use sidekicks_workspace::project::list_feed::ProjectListFeed;
 
@@ -44,7 +44,7 @@ pub(crate) struct StoredDataMethodsStart<'start> {
     /// packing forgets a purged session's capture folders.
     pub(crate) repo: &'start RepoServices,
     /// The service's data folder, whose session storage folders a purge deletes.
-    pub(crate) data_folder: &'start Path,
+    pub(crate) data_folder: &'start RemovalRoot,
     /// The session services.
     pub(crate) session_services: &'start SessionServices,
     /// The artifact store's payloads, which a purge unlinks once no manifest names them.
@@ -129,7 +129,7 @@ pub(crate) fn build_stored_data_methods(start: StoredDataMethodsStart<'_>) -> St
             providers,
         )),
         managed_workspaces: Arc::clone(&repo.workspaces),
-        data_folder: data_folder.to_path_buf(),
+        data_folder: data_folder.clone(),
         packing: Arc::clone(&repo.packing),
         command_windows: Arc::clone(&session_services.command_windows),
         project_rules: Arc::clone(&session_services.approvals.rules),

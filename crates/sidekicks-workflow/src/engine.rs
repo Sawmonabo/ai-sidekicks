@@ -28,7 +28,6 @@ pub(crate) mod tick;
 pub(crate) mod under_way;
 pub mod waits;
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::runs::gate_resolution::{ApprovalCardAnswer, WorkflowGateAnswer};
@@ -44,6 +43,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_policy::authorizer::Authorizer;
 use sidekicks_std::scheduler::Scheduler;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::log_service::EventLogService;
@@ -118,7 +118,7 @@ pub struct WorkflowEngineServices {
     /// The execution context a run holds through its ending point.
     pub binder: Arc<dyn SessionRunBinder>,
     /// The root of the runs' own folders.
-    pub data_folder: PathBuf,
+    pub data_folder: RemovalRoot,
     /// The scheduler that wakes steps and enforces run limits.
     pub scheduler: Arc<Scheduler>,
     /// The current run and chain limits.

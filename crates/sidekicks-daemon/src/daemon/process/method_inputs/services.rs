@@ -49,6 +49,7 @@ use sidekicks_shell::table::ShellTable;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_store::credential_store::items::SecretItems;
 use sidekicks_store::data_folder::lock::DataFolderLock;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::machine::identity_key::MachineIdentity;
 use sidekicks_store::machine::local::LocalMachine;
 use sidekicks_workspace::clone::service::CloneService;
@@ -121,7 +122,7 @@ pub(crate) struct MethodInputsStart<'start> {
     /// The person's home folder.
     pub(crate) home_folder: &'start Path,
     /// The daemon's data folder.
-    pub(crate) data_folder: &'start Path,
+    pub(crate) data_folder: &'start RemovalRoot,
     /// The daemon's run folder.
     pub(crate) run_folder: &'start DaemonRunFolder,
     /// The daemon's own program.

@@ -9,6 +9,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_platforms::ChildTreeOutput;
 use sidekicks_std::keyed_lock::KeyedLock;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -46,7 +47,7 @@ pub trait PackageTools: Send + Sync {
 
 /// One service per daemon, shared by the version store, the executors and Runtime settings.
 pub struct CodePackages {
-    data_folder: PathBuf,
+    pub(crate) data_folder: RemovalRoot,
     pub(crate) tools: Arc<dyn PackageTools>,
     pub(crate) folders: KeyedLock<WorkflowDefinitionId>,
     bun: Mutex<()>,
@@ -55,7 +56,7 @@ pub struct CodePackages {
 
 impl CodePackages {
     /// A service rooted in the daemon's data folder. Fetches nothing until a save needs a tool.
-    pub fn new(data_folder: PathBuf, tools: Arc<dyn PackageTools>) -> Self {
+    pub fn new(data_folder: RemovalRoot, tools: Arc<dyn PackageTools>) -> Self {
         Self {
             data_folder,
             tools,
@@ -73,7 +74,7 @@ impl CodePackages {
     }
 
     fn cache_folder(&self, runtime: ScriptRuntime) -> PathBuf {
-        self.data_folder.join("cache").join(match runtime {
+        self.data_folder.path().join("cache").join(match runtime {
             ScriptRuntime::Bun => "bun",
             ScriptRuntime::Python => "uv",
         })
@@ -88,7 +89,7 @@ impl CodePackages {
         args: &[&str],
         cancel: &CancellationToken,
     ) -> Result<Vec<u8>, PortError> {
-        let scratch = self.data_folder.join("cache").join("build");
+        let scratch = self.data_folder.path().join("cache").join("build");
         tokio::fs::create_dir_all(&scratch).await?;
         let cache = self.cache_folder(runtime);
         let mut command = match runtime {
@@ -115,10 +116,13 @@ impl CodePackages {
                     .env("UV_CACHE_DIR", cache)
                     .env("UV_PYTHON_INSTALL_REGISTRY", "0")
                     .env("UV_PYTHON_INSTALL_BIN", "0")
-                    .env("UV_PYTHON_INSTALL_DIR", self.data_folder.join("python"))
+                    .env(
+                        "UV_PYTHON_INSTALL_DIR",
+                        self.data_folder.path().join("python"),
+                    )
                     .env(
                         "UV_PYTHON_BIN_DIR",
-                        self.data_folder.join("python").join("bin"),
+                        self.data_folder.path().join("python").join("bin"),
                     )
                     .env("UV_PYTHON_PREFERENCE", "only-managed")
                     .arg("--no-config")
@@ -152,8 +156,9 @@ impl CodePackages {
 /// A test service that refuses a command before any program is started.
 #[cfg(test)]
 pub(crate) fn test_packages(data_folder: PathBuf) -> Arc<CodePackages> {
+    std::fs::create_dir_all(&data_folder).expect("the package folder is available");
     Arc::new(CodePackages::new(
-        data_folder,
+        RemovalRoot::open(&data_folder).expect("the test holds the package folder"),
         Arc::new(crate::engine::ports::RefusingPorts),
     ))
 }

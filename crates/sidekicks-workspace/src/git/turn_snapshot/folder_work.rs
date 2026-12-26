@@ -185,6 +185,29 @@ impl OwnerFolderWork {
         finished.await.map_err(io::Error::other)
     }
 
+    /// Keep the admission and packing holds inside an admitted removal until its
+    /// disk calls and owner eviction finish, even when its caller stops waiting.
+    /// Shutdown waits for this task just as it waits for a started blocking call.
+    /// Fails if the task ends without returning an answer.
+    pub async fn finish_removal<Answer: Send + 'static>(
+        &self,
+        work: impl Future<Output = Answer> + Send + 'static,
+    ) -> io::Result<Answer> {
+        if self.is_cut() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let meter = ProcessorMeter::of_current_run();
+        self.tracker
+            .spawn(async move {
+                match meter {
+                    Some(meter) => meter.scope(work).await,
+                    None => work.await,
+                }
+            })
+            .await
+            .map_err(io::Error::other)
+    }
+
     /// Runs `work` on a blocking thread, metered as `run_blocking` meters it, as a call
     /// [`OwnerFolderWork::end`] waits for whether or not its caller still waits. Fails as the
     /// blocking task fails.

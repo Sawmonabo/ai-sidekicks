@@ -75,19 +75,26 @@ impl CodePackages {
     ) -> Result<Installation, PortError> {
         // A node id is arbitrary text, including separators, parent references and device names.
         let node = blake3::hash(step.node_id.as_str().as_bytes()).to_hex();
-        let folder = workflow_folder(&self.data_folder, &definition)
+        let folder = workflow_folder(self.data_folder.path(), &definition)
             .join("versions")
             .join(version.get().to_string())
             .join("steps")
             .join(node.as_str());
-        let run_folder = workflow_run_folder(&self.data_folder, &definition, &step.workflow_run_id);
-        tokio::fs::create_dir_all(&run_folder).await?;
+        let run_folder =
+            workflow_run_folder(self.data_folder.path(), &definition, &step.workflow_run_id);
+        let root = self.data_folder.clone();
         // A run can write its own working folder. Create the step's directory exclusively so
         // a symlink left there by another step cannot add a writable folder to the sandbox.
         let temporary = tokio::task::spawn_blocking(move || {
-            tempfile::Builder::new()
+            let selected = root.select(&run_folder)?;
+            if !selected.is_present() {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            let temporary = tempfile::Builder::new()
                 .prefix(node.as_str())
-                .tempdir_in(run_folder)
+                .tempdir_in(selected.path())?;
+            selected.verify()?;
+            Ok::<_, std::io::Error>(temporary)
         })
         .await??;
         tokio::fs::create_dir(temporary.path().join("tmp")).await?;
@@ -194,7 +201,7 @@ impl CodePackages {
             .iter()
             .any(|message| lower.contains(message));
         let (reason, message) = if no_room {
-            let folder = self.data_folder.clone();
+            let folder = self.data_folder.path().to_owned();
             let reading = tokio::task::spawn_blocking(move || volume_free_bytes(&folder)).await;
             let free = match reading {
                 Ok(Ok(bytes)) => format!("{} MB free.", bytes / 1_000_000),
@@ -204,8 +211,8 @@ impl CodePackages {
             (
                 WorkflowCodeInstallFailedReason::DiskSpace,
                 format!(
-                    "Not enough disk space to install this step's packages. {free} Free up space or \
-                 clear the package caches in Settings › Runtime, then retry."
+                    "Not enough disk space to install this step's packages. {free} \
+                     Free up space or clear the package caches in Settings › Runtime, then retry."
                 ),
             )
         } else {

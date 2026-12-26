@@ -273,7 +273,7 @@ pub(crate) async fn test_purge(
         mcp_client: Arc::clone(&mcp_client),
         conversations,
         managed_workspaces,
-        data_folder: home.path().to_path_buf(),
+        data_folder: super::RemovalRoot::open(home.path()).expect("the test holds its data folder"),
         packing,
         command_windows,
         project_rules,

@@ -15,6 +15,7 @@ use sidekicks_platforms::{
 use sidekicks_std::missing_entry::MissingEntry as _;
 
 pub mod lock;
+pub mod removal;
 
 // The agent memory folder's name in the data folder.
 const AGENT_MEMORY_FOLDER_NAME: &str = "agent-memory";

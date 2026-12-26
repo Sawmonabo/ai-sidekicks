@@ -15,7 +15,7 @@ pub(super) fn register(
     let browser = Arc::new(Browser::new(
         Arc::clone(&page_host),
         sidekicks_browser::headless::Launch {
-            folder: start.data_folder.join("browser"),
+            folder: start.data_folder.path().join("browser"),
             headroom: start.artifacts.memory_gate.headroom_bytes(),
             spawner: start.spawner.clone(),
             environment: start.base_environment.clone(),
@@ -29,7 +29,7 @@ pub(super) fn register(
         builder,
         Arc::clone(&browser),
         page_host,
-        start.data_folder.join("preview-staging"),
+        start.data_folder.path().join("preview-staging"),
     )?;
     Ok(browser)
 }

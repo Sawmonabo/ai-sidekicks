@@ -4,10 +4,10 @@
 use std::collections::HashSet;
 
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
-use sidekicks_std::missing_entry::MissingEntry as _;
+use sidekicks_platforms::HeldFolder;
+use sidekicks_std::file::run_on_blocking_thread;
 use sidekicks_store::data_folder::workflow_folder;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
-
 use sidekicks_store::database::stored_column::unsigned_integer_column;
 
 use super::CodePackages;
@@ -58,34 +58,38 @@ impl CodePackages {
         definition: WorkflowDefinitionId,
         keep: &HashSet<u64>,
     ) -> Result<(), PortError> {
-        let root = workflow_folder(&self.data_folder, &definition);
-        if keep.is_empty() {
-            tokio::fs::remove_dir_all(root.join("versions"))
-                .await
-                .none_if_missing()?;
-            match tokio::fs::remove_dir(root).await.none_if_missing() {
-                Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
-                result => {
-                    result?;
+        let data = self.data_folder.clone();
+        let keep = keep.clone();
+        let unpinned = run_on_blocking_thread(move || {
+            let workflow = data.select(&workflow_folder(data.path(), &definition))?;
+            if !workflow.is_present() {
+                return Ok(None);
+            }
+            let versions = data.select(&workflow.path().join("versions"))?;
+            workflow.verify()?;
+            if keep.is_empty() {
+                versions.remove()?;
+                return Ok(Some(workflow));
+            }
+            if versions.is_present() {
+                let selected = HeldFolder::open_stored(data.path(), versions.path())?;
+                versions.verify()?;
+                for entry in selected.entry_names()? {
+                    let name = entry?;
+                    if let Ok(number) = name.to_string_lossy().parse::<u64>()
+                        && !keep.contains(&number)
+                    {
+                        let child = data.select(&versions.path().join(&name))?;
+                        versions.verify()?;
+                        child.remove()?;
+                    }
                 }
             }
-            return Ok(());
-        }
-        let Some(mut folders) = tokio::fs::read_dir(root.join("versions"))
-            .await
-            .none_if_missing()?
-        else {
-            return Ok(());
-        };
-        while let Some(entry) = folders.next_entry().await? {
-            if let Ok(number) = entry.file_name().to_string_lossy().parse::<u64>()
-                && !keep.contains(&number)
-                && entry.file_type().await?.is_dir()
-            {
-                tokio::fs::remove_dir_all(entry.path())
-                    .await
-                    .none_if_missing()?;
-            }
+            Ok(None)
+        })
+        .await?;
+        if let Some(workflow) = unpinned {
+            workflow.remove_empty_workflow().await?;
         }
         Ok(())
     }

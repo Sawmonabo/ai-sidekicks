@@ -18,6 +18,8 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::wire::AnyValue;
 use sidekicks_platforms::{LeftoverSweep, replace_file_atomically_without_flush};
 
+use super::removal::RemovalRoot;
+
 /// How long a held lock is tried again before the start is refused: a child the holder started is
 /// briefly between fork and exec sharing the lock file, until its exec closes it.
 const HELD_RETRY_BOUND: Duration = Duration::from_secs(1);
@@ -86,9 +88,15 @@ pub enum DataFolderLockError {
 /// The system opens the lock file close-on-exec and not inheritable, so no child holds it.
 pub struct DataFolderLock {
     _file: File,
+    root: RemovalRoot,
 }
 
 impl DataFolderLock {
+    /// The original data folder held across storage operations and retries.
+    pub fn root(&self) -> &RemovalRoot {
+        &self.root
+    }
+
     /// Takes the data folder at `data_folder` for this process and records its process id beside
     /// the lock; a held lock is tried again for up to a second. Fails with `Held` naming the
     /// holder's process id once it stays held, and with the system's error when the lock file
@@ -101,6 +109,7 @@ impl DataFolderLock {
             source,
         };
         sidekicks_platforms::wsl::check_native_storage(data_folder).map_err(lock_error)?;
+        let root = RemovalRoot::open(data_folder).map_err(lock_error)?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -126,6 +135,7 @@ impl DataFolderLock {
                 }
             }
         }
+        root.verify().map_err(lock_error)?;
         let process_id_path = data_folder.join(DAEMON_PROCESS_ID_FILE_NAME);
         replace_file_atomically_without_flush(
             &process_id_path,
@@ -137,7 +147,8 @@ impl DataFolderLock {
             path: process_id_path,
             source: io::Error::new(error.failure.kind(), error),
         })?;
-        Ok(Self { _file: file })
+        root.verify().map_err(lock_error)?;
+        Ok(Self { _file: file, root })
     }
 }
 

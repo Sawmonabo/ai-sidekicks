@@ -1,0 +1,274 @@
+//! Keep the data folder and the selected tree open through waits for
+//! capture folders, guest cleanup and the last local removal.
+
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, LazyLock};
+
+use sidekicks_platforms::HeldFolder;
+use sidekicks_std::file::run_on_blocking_thread;
+use sidekicks_std::keyed_lock::KeyedLock;
+use sidekicks_std::missing_entry::MissingEntry as _;
+use sidekicks_std::scheduler::budget::run_blocking;
+
+use super::WORKFLOW_RUNS_FOLDER_NAME;
+
+// An empty-folder removal may briefly move the runs folder out of the way.
+// Serialize that step with sibling publication on the machine doing the work.
+static RUNS: LazyLock<KeyedLock<PathBuf>> = LazyLock::new(KeyedLock::new);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selection {
+    Existing,
+    New,
+    Ensure,
+}
+
+/// The data folder this operation may remove trees from.
+#[derive(Clone)]
+pub struct RemovalRoot {
+    path: PathBuf,
+    held: Arc<HeldFolder>,
+}
+
+/// A session or run tree, including the case where it was never made.
+pub struct StoredTree {
+    root: RemovalRoot,
+    parents: Vec<(PathBuf, HeldFolder)>,
+    path: PathBuf,
+    selected: Option<HeldFolder>,
+}
+
+impl RemovalRoot {
+    /// Open the data folder itself. A missing or redirected root is an error.
+    pub fn open(data: &Path) -> io::Result<Self> {
+        Ok(Self {
+            path: data.to_owned(),
+            held: Arc::new(HeldFolder::open_stored(data, data)?),
+        })
+    }
+
+    /// The base for the session or workflow owner's names.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Reject a missing data folder or replacement of the original root.
+    pub fn verify(&self) -> io::Result<()> {
+        self.held.require_named_entry(&self.path)
+    }
+
+    /// Select an existing tree or its absence. Reject changed ancestors,
+    /// links and mounts below the data folder.
+    pub fn select(&self, path: &Path) -> io::Result<StoredTree> {
+        self.bind(path, Selection::Existing)
+    }
+
+    /// Create a new run folder and retain its creating handle for failed
+    /// starts. Reject occupied names, unsafe ancestors and creation failures.
+    pub async fn create_run(&self, path: PathBuf) -> io::Result<StoredTree> {
+        self.publish_run(path, Selection::New, ()).await
+    }
+
+    /// Open a run's storage, creating it for first use. Reject unsafe ancestors
+    /// and propagate creation or verification failures. The caller's admission
+    /// stays with the worker even if the waiting future is dropped.
+    pub async fn ensure_run(
+        &self,
+        path: PathBuf,
+        admission: impl Send + 'static,
+    ) -> io::Result<StoredTree> {
+        self.publish_run(path, Selection::Ensure, admission).await
+    }
+
+    async fn publish_run(
+        &self,
+        path: PathBuf,
+        selection: Selection,
+        admission: impl Send + 'static,
+    ) -> io::Result<StoredTree> {
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let held = RUNS.acquire(parent.to_owned()).await;
+        let root = self.clone();
+        run_on_blocking_thread(move || {
+            let _held = (held, admission);
+            root.bind(&path, selection)
+        })
+        .await
+        .map_err(io::Error::from)
+    }
+
+    fn bind(&self, path: &Path, selection: Selection) -> io::Result<StoredTree> {
+        let relative = path.strip_prefix(&self.path).map_err(io::Error::other)?;
+        if relative.file_name().is_none()
+            || relative
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_)))
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.verify()?;
+        let mut tree = StoredTree {
+            root: self.clone(),
+            parents: Vec::new(),
+            path: path.to_owned(),
+            selected: None,
+        };
+        let mut parent = self.path.clone();
+        for part in relative {
+            let child = parent.join(part);
+            let held = if let Some(existing) =
+                HeldFolder::open_stored(&self.path, &child).none_if_missing()?
+            {
+                if selection == Selection::New && child == path {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+                existing
+            } else if selection != Selection::Existing {
+                let previous = tree.parents.last().map_or(&*self.held, |(_, held)| held);
+                match previous.create_held_private_child(&parent, part) {
+                    Err(error) if child != path && error.kind() == io::ErrorKind::AlreadyExists => {
+                        HeldFolder::open_stored(&self.path, &child)?
+                    }
+                    result => result?,
+                }
+            } else {
+                break;
+            };
+            if child == path {
+                tree.selected = Some(held);
+                break;
+            }
+            tree.parents.push((child.clone(), held));
+            parent = child;
+        }
+        tree.verify()?;
+        Ok(tree)
+    }
+}
+
+impl StoredTree {
+    /// The selected tree's name, whether or not it was present.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether an existing folder was selected.
+    pub fn is_present(&self) -> bool {
+        self.selected.is_some()
+    }
+
+    /// Confirm the same data root, ancestors, mount and selected entry or absence.
+    pub fn verify(&self) -> io::Result<()> {
+        self.root.verify()?;
+        for (path, parent) in &self.parents {
+            parent.require_named_entry(path)?;
+        }
+        let current = HeldFolder::open_stored(&self.root.path, &self.path).none_if_missing()?;
+        match (&self.selected, current) {
+            (Some(held), Some(current)) => {
+                current.require_named_entry(&self.path)?;
+                held.require_named_entry(&self.path)?;
+            }
+            (None, None) => {}
+            _ => return Err(io::Error::other("the selected storage folder changed")),
+        }
+        self.root.verify()
+    }
+
+    /// Remove only the selected tree. Refuse a changed entry or failed removal.
+    pub fn remove(mut self) -> io::Result<()> {
+        self.remove_selected()?;
+        self.verify()
+    }
+
+    /// Remove a run's tree and the original runs folder if empty. Report
+    /// the folder that could not be removed and the cause.
+    pub async fn remove_run(mut self) -> Result<(), (PathBuf, io::Error)> {
+        let path = self.path.clone();
+        let existed = self.selected.is_some();
+        let remaining = run_on_blocking_thread(move || {
+            self.remove_selected()?;
+            Ok(self)
+        })
+        .await
+        .map_err(|error| (path.clone(), io::Error::from(error)))?;
+        if !existed {
+            return Ok(());
+        }
+        let held = RUNS
+            .acquire(
+                path.parent()
+                    .expect("a selected run has a parent")
+                    .to_owned(),
+            )
+            .await;
+        run_blocking(move || {
+            let _held = held;
+            remaining.remove_parent()
+        })
+        .await
+        .map_err(|error| (path, io::Error::other(error)))?
+    }
+
+    fn remove_parent(mut self) -> Result<(), (PathBuf, io::Error)> {
+        let Some((path, parent)) = self.parents.pop() else {
+            return Err((self.path, io::ErrorKind::InvalidInput.into()));
+        };
+        self.verify().map_err(|error| (path.clone(), error))?;
+        self.remove_empty(&path, &parent)
+            .map_err(|error| (path, error))
+    }
+
+    /// Retire only an empty, unchanged workflow folder. Use the same gate as
+    /// publication of its runs, including when there was no runs folder yet.
+    /// Fail if the selection changed or the directory could not be inspected.
+    pub async fn remove_empty_workflow(self) -> io::Result<()> {
+        let held = RUNS
+            .acquire(self.path.join(WORKFLOW_RUNS_FOLDER_NAME))
+            .await;
+        run_on_blocking_thread(move || {
+            let _held = held;
+            self.verify()?;
+            if let Some(folder) = &self.selected {
+                self.remove_empty(&self.path, folder)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(io::Error::from)
+    }
+
+    fn remove_empty(&self, path: &Path, folder: &HeldFolder) -> io::Result<()> {
+        let Some(current) = HeldFolder::open_stored(self.root.path(), path).none_if_missing()?
+        else {
+            return Ok(());
+        };
+        let has_children = current.entry_names()?.next().transpose()?.is_some();
+        folder.require_named_entry(path)?;
+        if has_children {
+            return Ok(());
+        }
+        match folder.remove_empty(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {
+                folder.require_named_entry(path)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match HeldFolder::open_stored(self.root.path(), path).none_if_missing()? {
+                    None => Ok(()),
+                    Some(_) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn remove_selected(&mut self) -> io::Result<()> {
+        self.verify()?;
+        if let Some(held) = self.selected.take() {
+            held.remove_tree(&self.path, None)?;
+        }
+        Ok(())
+    }
+}

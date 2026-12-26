@@ -27,6 +27,7 @@ use sidekicks_contracts::workflow::run::trigger::{
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_policy::authorizer::Authorizer;
+use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::schema::session_directory::insert_session_row;
 use sidekicks_store::database::writer::test_file::TestDatabase;
@@ -383,7 +384,11 @@ impl Fixture {
                 .expect("the kinds build"),
             ),
             binder: Arc::clone(&binder) as Arc<dyn SessionRunBinder>,
-            data_folder: test_folder(database).join("data"),
+            data_folder: {
+                let folder = test_folder(database).join("data");
+                std::fs::create_dir_all(&folder).expect("the data folder is available");
+                RemovalRoot::open(&folder).expect("the test holds its data folder")
+            },
             recorder: Arc::new(EngineRecorder::new(Arc::new(KeptEngineRecords::default()))),
             runs_under_way: Arc::new(RunsUnderWay::default()),
         });

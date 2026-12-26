@@ -2,13 +2,13 @@
 //! project's run in a workspace of its own, the session's own folder, or a folder the start makes
 //! for the run alone.
 
-use std::io;
 use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
+use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_store::data_folder::workflow_run_folder;
 use sidekicks_workspace::run_setup_gates::execution_root::context::RunContextBinding;
 
@@ -18,7 +18,7 @@ use super::{CheckedStart, WorkflowRunStartError, WorkflowRunStarter};
 /// ends without a run.
 pub(super) enum RunFolder {
     Session(PathBuf),
-    Own(PathBuf),
+    Own(StoredTree),
 }
 
 /// What a start prepared once its checks passed: the run's id, its start, its folder and, for a
@@ -38,7 +38,8 @@ pub(super) struct PreparedStart {
 impl RunFolder {
     pub(super) fn path(&self) -> &Path {
         match self {
-            Self::Session(path) | Self::Own(path) => path,
+            Self::Session(path) => path,
+            Self::Own(tree) => tree.path(),
         }
     }
 }
@@ -79,12 +80,17 @@ impl WorkflowRunStarter {
         } else if let Some(folder) = &checked.session.working_folder {
             RunFolder::Session(folder.clone())
         } else {
-            let folder =
-                workflow_run_folder(&self.data_folder, &checked.definition_id, &workflow_run_id);
-            make_own_folder(&folder)
+            let folder = workflow_run_folder(
+                self.data_folder.path(),
+                &checked.definition_id,
+                &workflow_run_id,
+            );
+            let selected = self
+                .data_folder
+                .create_run(folder)
                 .await
                 .map_err(WorkflowRunStartError::Folder)?;
-            RunFolder::Own(folder)
+            RunFolder::Own(selected)
         };
         Ok(PreparedStart {
             workflow_run_id,
@@ -92,23 +98,5 @@ impl WorkflowRunStarter {
             folder,
             binding,
         })
-    }
-}
-
-// Makes `folder` new and empty: its parents as needed, then the folder itself, which must not be
-// there yet, so a removal never takes a folder another start made. A run's delete removes the
-// workflow's runs folder once it empties, so a parent gone between the two steps is made again;
-// that single retry is the bound, and a parent gone a second time fails the start.
-async fn make_own_folder(folder: &Path) -> io::Result<()> {
-    let parent = folder
-        .parent()
-        .expect("a run's folder sits in its workflow's runs folder");
-    tokio::fs::create_dir_all(parent).await?;
-    match tokio::fs::create_dir(folder).await {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            tokio::fs::create_dir_all(parent).await?;
-            tokio::fs::create_dir(folder).await
-        }
-        made => made,
     }
 }
