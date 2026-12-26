@@ -31,13 +31,6 @@ use crate::account::credential_home::marks::{MarkedHome, clear_minted_mark, pend
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::driver::contract::account::ObservedAccountIdentity;
 
-/// Sign-in and limits reads report different subsets of the account's identity.
-pub(in crate::account) const RECORD_IDENTITY_SQL: &str = "
-         observed_account_email = COALESCE(@email, observed_account_email),
-         observed_account_plan = COALESCE(@plan, observed_account_plan),
-         observed_account_org_id = COALESCE(@org_id, observed_account_org_id),
-         observed_account_org_name = COALESCE(@org_name, observed_account_org_name)";
-
 // An account whose removal has begun is no longer read as registered.
 const ACCOUNT_COLUMNS_SQL: &str = "
   SELECT account_id, provider, credential_home_path, credential_generation, billing_mode,
@@ -152,7 +145,7 @@ impl ProviderAccountRegistry {
 }
 
 impl ObservedAccountIdentity {
-    /// The fields a provider supplied, for a write using `RECORD_IDENTITY_SQL`.
+    /// The identity fields a provider supplied at sign-in or on a limits read.
     pub(in crate::account) fn bindings(&self) -> Vec<(Cow<'static, str>, Value)> {
         vec![
             nullable_text_binding("@email", self.email.as_ref().map(FreeFormText::as_str)),

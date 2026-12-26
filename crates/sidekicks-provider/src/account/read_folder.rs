@@ -3,10 +3,11 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_platforms::{PathRules, remove_tree};
-use sidekicks_std::file::remove_tree_awaited;
+use sidekicks_platforms::{HeldFolder, PathRules, check_no_nested_mounts, real_path, remove_tree};
+use sidekicks_std::file::run_on_blocking_thread;
 
 use crate::driver::contract::error::DriverError;
 use crate::wsl::GuestHome;
@@ -14,7 +15,22 @@ use crate::wsl::GuestHome;
 /// A temporary working folder owned by one account operation, removed when the owner drops.
 pub struct ReadFolder {
     path: PathBuf,
-    host_path: Option<PathBuf>,
+    selected: Option<Arc<Selection>>,
+}
+
+// Hold the host entry continuously, including for a path projected into a distribution.
+struct Selection {
+    host_path: PathBuf,
+    held: HeldFolder,
+}
+
+impl Selection {
+    fn remove(&self) -> io::Result<()> {
+        self.held.require_named_entry(&self.host_path)?;
+        check_no_nested_mounts(&real_path(&self.host_path)?)?;
+        self.held.require_named_entry(&self.host_path)?;
+        remove_tree(&self.host_path)
+    }
 }
 
 impl ReadFolder {
@@ -34,13 +50,40 @@ impl ReadFolder {
             }
             None => (folder.clone(), folder),
         };
-        tokio::fs::create_dir_all(&host_path)
-            .await
-            .map_err(|error| DriverError::Internal(Box::new(error)))?;
-        Ok(Self {
-            path,
-            host_path: Some(host_path),
+        // Build the owner on the blocking thread. If the caller disappears while the
+        // directory is being made, dropping its result still runs the same cleanup.
+        let host_root = guest.map_or_else(|| root.to_owned(), |guest| guest.host_path(root));
+        run_on_blocking_thread(move || {
+            std::fs::create_dir_all(&host_root)?;
+            let mut parent = host_root;
+            let mut held = HeldFolder::open(&parent)?;
+            let children = host_path
+                .strip_prefix(&parent)
+                .map_err(|_| io::ErrorKind::InvalidInput)?
+                .to_owned();
+            let mut parts = children.iter().peekable();
+            while let Some(name) = parts.next() {
+                match held.create_private_child(&parent, name) {
+                    Ok(()) => {}
+                    Err(error)
+                        if parts.peek().is_some()
+                            && error.kind() == io::ErrorKind::AlreadyExists =>
+                    {
+                        held.require_named_entry(&parent)?;
+                    }
+                    Err(error) => return Err(error),
+                }
+                parent.push(name);
+                held = HeldFolder::open(&parent)?;
+                held.require_named_entry(&parent)?;
+            }
+            Ok(Self {
+                path,
+                selected: Some(Arc::new(Selection { host_path, held })),
+            })
         })
+        .await
+        .map_err(|error| DriverError::Internal(Box::new(error)))
     }
 
     /// The folder in the provider's path spelling.
@@ -48,13 +91,20 @@ impl ReadFolder {
         &self.path
     }
 
+    /// Require the original folder at its selected name. Fails on a replacement,
+    /// a link, a missing folder or an unreadable entry.
+    pub async fn verify(&self) -> Result<(), DriverError> {
+        let selected = Arc::clone(self.selected.as_ref().expect("the read owns its folder"));
+        run_on_blocking_thread(move || selected.held.require_named_entry(&selected.host_path))
+            .await
+            .map_err(|error| DriverError::Internal(Box::new(error)))
+    }
+
     /// Removes this operation's folder before its owner releases the account.
     pub async fn remove(mut self) {
-        let path = self
-            .host_path
-            .take()
-            .expect("the read owns its folder until cleanup");
-        log_unremoved(remove_tree_awaited(&path).await);
+        let selected = self.selected.take().expect("the read owns its folder");
+        let removed = run_on_blocking_thread(move || selected.remove()).await;
+        log_unremoved(removed.map_err(io::Error::from));
     }
 }
 
@@ -68,7 +118,9 @@ pub async fn run_in_read_folder<Answer>(
 ) -> Result<Answer, DriverError> {
     let held = ReadFolder::create(data_folder, guest, reads_folder).await?;
     let answer = read(held.path()).await;
+    let verified = held.verify().await;
     held.remove().await;
+    verified?;
     answer
 }
 
@@ -81,10 +133,10 @@ pub fn compose_reads_folder(data_folder: &Path, reads_folder: &[&str]) -> PathBu
 
 impl Drop for ReadFolder {
     fn drop(&mut self) {
-        let Some(folder) = self.host_path.take() else {
+        let Some(folder) = self.selected.take() else {
             return;
         };
-        let remove = move || log_unremoved(remove_tree(&folder));
+        let remove = move || log_unremoved(folder.remove());
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => drop(runtime.spawn_blocking(remove)),
             // Dropped off the runtime, where a blocking removal holds no task up.

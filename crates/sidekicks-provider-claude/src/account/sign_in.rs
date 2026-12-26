@@ -30,21 +30,20 @@ use sidekicks_provider::account::resolver::credential_home_folders;
 use sidekicks_provider::child_ending::ChildEnding;
 use sidekicks_provider::driver::contract::account::{
     ProviderSignInEnd, ProviderSignInHandle, ProviderSignInInput, ProviderSignInObservation,
-    read_sign_in_address,
+    ProviderSignInStart, read_sign_in_address,
 };
 use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
 use sidekicks_provider::driver::error_causes::provider_failure_refusal;
 use sidekicks_provider::lenient_json::read_lenient;
-use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::terminal_text::strip_terminal_controls;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, Take};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::DESCRIPTOR;
-use crate::account::ClaudeAccountLegs;
 use crate::account::credentials::CUSTOM_SIGN_IN_HOST_VARIABLE;
 use crate::account::sign_in::process::{Input, Output, SignInChild, SignInProcess};
+use crate::account::{ClaudeAccountCommand, ClaudeAccountLegs, CompletedLogin};
 use crate::session::settings_file::ClaudeSettingsReadError;
 use crate::spawn::launch::control_only::{
     CLAUDE_SUBSCRIPTION_SOURCE, ClaudeSignInSources, probe_claude_sign_in,
@@ -212,13 +211,16 @@ pub(super) async fn start_claude_sign_in(
     provider_account_id: ProviderAccountId,
     home: CredentialHome,
     arm: ProviderSignInArm,
+    start: &mut ProviderSignInStart,
 ) -> Result<ProviderSignInHandle, DriverError> {
     let folders = credential_home_folders(Some(&DESCRIPTOR), &home);
     let guest = legs.account_guest().await?;
+    folders.verify().await.map_err(crate::lifecycle::internal)?;
     let command = legs
         .sources
-        .resolve_account_command(guest, &folders)
+        .resolve_sign_in_command(guest, &folders)
         .await?;
+    command.verify(&legs.sources, &folders).await?;
     let executable = &command.executable;
     let (account_home, working_folder) = legs
         .sources
@@ -233,6 +235,8 @@ pub(super) async fn start_claude_sign_in(
         compose_claude_subcommand_settings(&executable.environment, Some(&settings_home))
             .await
             .map_err(ClaudeSignInError::SettingsCopy)?;
+    command.verify(&legs.sources, &folders).await?;
+    start.launch()?;
     let SignInProcess {
         child,
         input,
@@ -274,20 +278,49 @@ pub(super) async fn start_claude_sign_in(
     if let Some(host) = custom.as_ref().and_then(url::Url::host_str) {
         hosts.push(host);
     }
-    let address = match tokio::time::timeout(ADDRESS_WAIT, flow.read_address()).await {
-        Ok(Ok(line)) => read_sign_in_address(strip_terminal_controls(&line).trim(), &hosts)
-            .ok_or_else(|| sign_in_unavailable(ClaudeSignInError::AddressRefused, None)),
-        Ok(Err(error)) => Err(error),
-        Err(_) => Err(sign_in_unavailable(ClaudeSignInError::NoAddress, None)),
-    };
-    let verification_uri = match address {
-        Ok(address) => address,
-        Err(error) => {
-            flow.child.stop().await;
-            return Err(error);
+    let address = tokio::select! {
+        biased;
+        result = flow.read_address() => result.and_then(|line| {
+            read_sign_in_address(strip_terminal_controls(&line).trim(), &hosts)
+                .ok_or_else(|| sign_in_unavailable(ClaudeSignInError::AddressRefused, None))
+        }),
+        () = start.cancellation.cancelled() => Err(ClaudeSignInError::Ended.into()),
+        () = tokio::time::sleep(ADDRESS_WAIT) => {
+            Err(sign_in_unavailable(ClaudeSignInError::NoAddress, None))
         }
     };
     let finished = Arc::clone(&legs.finished_sign_ins);
+    let completion = async move {
+        let outcome = completion
+            .await
+            .unwrap_or(ProviderSignInEnd::Failed { reason: None });
+        if outcome == ProviderSignInEnd::Finished {
+            lock(&finished).insert(provider_account_id, CompletedLogin { home, command });
+        } else if let Some(folder) = command.temporary {
+            folder.remove().await;
+        }
+        outcome
+    }
+    .boxed();
+    let verification_uri = match address {
+        Ok(address) => address,
+        Err(error) => {
+            // Drain both pipes and wait for the actual exit, including after escalation.
+            // The browser may have completed the login before its address reached us.
+            if let Err(stop) = flow.child.ask(&mut flow.ending, ChildEnd::Stop) {
+                tracing::debug!(
+                    error = &stop as &(dyn std::error::Error + 'static),
+                    "Claude Code's sign-in could not be asked to stop"
+                );
+            }
+            drop(inputs);
+            flow.run().await;
+            if completion.await == ProviderSignInEnd::Finished {
+                start.finished_before_opening();
+            }
+            return Err(error);
+        }
+    };
     tokio::spawn(flow.run());
     Ok(ProviderSignInHandle {
         verification_uri,
@@ -296,33 +329,28 @@ pub(super) async fn start_claude_sign_in(
         is_browser_opened_by_provider,
         code_prompts: Box::pin(code_prompts),
         input: Box::new(ClaudeSignInInput { inputs }),
-        completion: async move {
-            let outcome = completion
-                .await
-                .unwrap_or(ProviderSignInEnd::Failed { reason: None });
-            if outcome == ProviderSignInEnd::Finished {
-                lock(&finished).insert(provider_account_id, command);
-            } else if let Some(folder) = command.temporary {
-                folder.remove().await;
-            }
-            outcome
-        }
-        .boxed(),
+        completion,
     })
 }
 
 /// Reads who signed in through the same build and configuration that completed the flow.
 /// A new account is admitted only after the provider identifies it.
-pub(super) async fn observe_claude_sign_in(
+pub(super) async fn finish_claude_sign_in(
     legs: &ClaudeAccountLegs,
     provider_account_id: ProviderAccountId,
-    home: CredentialHome,
-) -> Result<ProviderSignInObservation, DriverError> {
-    let command = lock(&legs.finished_sign_ins)
+    home: Option<CredentialHome>,
+) -> Result<Option<ProviderSignInObservation>, DriverError> {
+    let login = lock(&legs.finished_sign_ins)
         .remove(&provider_account_id)
         .ok_or(ClaudeSignInError::NoFinishedSignIn)?;
-    let answer = read_completed_login(legs, &command.executable, &home).await;
-    if let Some(folder) = command.temporary {
+    let answer = match home {
+        Some(home) if home != login.home => Err(ClaudeSignInError::NoFinishedSignIn.into()),
+        Some(home) => read_completed_login(legs, &login.command, &home)
+            .await
+            .map(Some),
+        None => Ok(None),
+    };
+    if let Some(folder) = login.command.temporary {
         folder.remove().await;
     }
     answer
@@ -330,12 +358,19 @@ pub(super) async fn observe_claude_sign_in(
 
 async fn read_completed_login(
     legs: &ClaudeAccountLegs,
-    executable: &ResolvedProviderExecutable,
+    command: &ClaudeAccountCommand,
     home: &CredentialHome,
 ) -> Result<ProviderSignInObservation, DriverError> {
-    let status = tokio::time::timeout(STATUS_WAIT, read_login_status(legs, executable, home)).await;
+    let folders = credential_home_folders(Some(&DESCRIPTOR), home);
+    command.verify(&legs.sources, &folders).await?;
+    let status = tokio::time::timeout(STATUS_WAIT, read_login_status(legs, command, home))
+        .await
+        .ok()
+        .flatten();
+    command.verify(&legs.sources, &folders).await?;
+    let is_authenticated = status.is_some();
     let mut estimate = None;
-    if let Ok(Some(status)) = status {
+    if let Some(status) = status {
         estimate = status
             .login_expires_at
             .and_then(|text| WireInstant::try_from(text).ok());
@@ -352,10 +387,20 @@ async fn read_completed_login(
         tracing::warn!("Claude Code's login status was unavailable, checking its process instead");
     }
     // A fresh configuration can need its first process to fetch the profile.
-    let sources = probe_claude_sign_in(&legs.launcher, executable, None, None).await?;
-    let mode = read_claude_sign_in_mode(&sources);
-    let mut observation = ProviderSignInObservation::read_now(mode, sources.email.is_some());
-    observation.identity.email = sources.email;
+    let profile = probe_claude_sign_in(&legs.launcher, &command.executable, None, None).await;
+    command.verify(&legs.sources, &folders).await?;
+    // A failed profile lookup cannot erase an authenticated status reading.
+    let (mode, email) = match profile {
+        Ok(sources) => (
+            read_claude_sign_in_mode(&sources)
+                .or(is_authenticated.then_some(ProviderAuthMode::OauthSubscription)),
+            sources.email,
+        ),
+        Err(_) if is_authenticated => (Some(ProviderAuthMode::OauthSubscription), None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut observation = ProviderSignInObservation::read_now(mode, email.is_some());
+    observation.identity.email = email;
     if mode == Some(ProviderAuthMode::OauthSubscription) {
         observation.sign_in_needed_at_estimate = estimate;
     }
@@ -366,15 +411,17 @@ async fn read_completed_login(
 // out of diagnostics because it includes the person's profile.
 async fn read_login_status(
     legs: &ClaudeAccountLegs,
-    executable: &ResolvedProviderExecutable,
+    command: &ClaudeAccountCommand,
     home: &CredentialHome,
 ) -> Option<LoginStatus> {
+    let executable = &command.executable;
     let folders = credential_home_folders(Some(&DESCRIPTOR), home);
     let (account_home, working_folder) = legs
         .sources
         .command_folders(executable, &folders)
         .await
         .ok()?;
+    command.verify(&legs.sources, &folders).await.ok()?;
     let (ended, reply) = run_claude_one_shot_reply(
         &legs.sources.0.spawner,
         executable,
@@ -523,9 +570,8 @@ impl Flow {
     }
 
     // Reports each wait for a code, writes each code, and stops the flow on a cancel, at its bound
-    // or once its handle is dropped, then answers how it ended. A cancel always ends the flow: one
-    // whose stop could not be asked is answered once the kill past the grace ended it, and with
-    // an error only where that kill failed too, the flow left running.
+    // or once its handle is dropped. The exit result determines whether Stop won
+    // the race. If stop and kill both fail, the flow stays open.
     async fn run(mut self) {
         self.report_prompts();
         let bound = tokio::time::sleep(SIGN_IN_BOUND);
@@ -595,7 +641,7 @@ impl Flow {
                     } else if asked_end.is_none() && unanswered_cancels.is_empty() {
                         match self.child.ask(&mut self.ending, ChildEnd::Stop) {
                             Ok(()) => {
-                                answer_cancel(answer, Ok(SignInAttemptCancelStatus::Canceled));
+                                unanswered_cancels.push(answer);
                                 Some(ProviderSignInEnd::Canceled)
                             }
                             // The kill the failed stop armed ends the flow past its grace.
@@ -656,12 +702,16 @@ impl Flow {
         if is_errors_open {
             self.drain_errors(error_line, &mut last_error).await;
         }
-        let end = asked_end.unwrap_or(match status {
+        let end = match status {
             Ok(true) => ProviderSignInEnd::Finished,
-            // A flow a cancel was asked of ended unfinished: it is canceled.
-            Ok(_) | Err(_) if !unanswered_cancels.is_empty() => ProviderSignInEnd::Canceled,
-            Ok(_) | Err(_) => ProviderSignInEnd::Failed { reason: last_error },
-        });
+            Ok(false) | Err(_) => asked_end.unwrap_or_else(|| {
+                if unanswered_cancels.is_empty() {
+                    ProviderSignInEnd::Failed { reason: last_error }
+                } else {
+                    ProviderSignInEnd::Canceled
+                }
+            }),
+        };
         let canceled = if end == ProviderSignInEnd::Canceled {
             SignInAttemptCancelStatus::Canceled
         } else {
@@ -767,10 +817,11 @@ impl ProviderSignInInput for ClaudeSignInInput {
 
     fn cancel(&self) -> BoxFuture<'_, Result<SignInAttemptCancelStatus, DriverError>> {
         async move {
-            Ok(self
-                .send(FlowInput::Cancel)
-                .await?
-                .map_err(ClaudeSignInError::Unended)?)
+            match self.send(FlowInput::Cancel).await {
+                Ok(answer) => Ok(answer.map_err(ClaudeSignInError::Unended)?),
+                Err(ClaudeSignInError::Ended) => Ok(SignInAttemptCancelStatus::NotFound),
+                Err(error) => Err(error.into()),
+            }
         }
         .boxed()
     }

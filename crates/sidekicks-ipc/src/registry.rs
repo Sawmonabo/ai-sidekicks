@@ -21,6 +21,7 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::attachment::{ReceivedError, parse_received, write};
 use sidekicks_platforms::PinnedProcess;
 use sidekicks_std::mutex_lock::lock;
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -51,18 +52,19 @@ pub struct HandlerContext {
     /// The call's place among the mutating calls the daemon is running, which a flush or a stop
     /// waits behind; `None` for a call that is not recorded.
     pub recorded_call: Option<RecordedCallId>,
-    /// What the connection runs once the call's result is queued ahead of any close; an error
-    /// reply, a subscription or a closed connection drops it unrun.
+    /// Actions tied to queuing the result or to writing its last frame successfully.
     pub after_reply: AfterReply,
 }
 
-/// An action a handler leaves for its connection, run once the call's result is queued on the
-/// connection, whose close still writes it: a stop the result announces starts only then.
+/// A queued result can initiate shutdown. Only a successful final write confirms delivery.
 #[derive(Clone, Default)]
-pub struct AfterReply(Arc<Mutex<Option<ReplyAction>>>);
+pub struct AfterReply(Arc<Mutex<ReplyActions>>);
 
-// What a handler leaves to run after its reply.
-type ReplyAction = Box<dyn FnOnce() + Send>;
+#[derive(Default)]
+struct ReplyActions {
+    queued: Option<Box<dyn FnOnce() + Send>>,
+    written: Option<oneshot::Sender<()>>,
+}
 
 /// A call whose handler needs the calling device arrived on a connection that carries none.
 #[derive(Debug, thiserror::Error)]
@@ -231,17 +233,29 @@ struct CheckedFeed<Emission> {
 }
 
 impl AfterReply {
-    /// Leaves `action` to run after the reply, in place of any left before.
+    /// Leaves `action` to run once the result is queued, in place of any left before.
     pub fn set(&self, action: impl FnOnce() + Send + 'static) {
-        *lock(&self.0) = Some(Box::new(action));
+        lock(&self.0).queued = Some(Box::new(action));
     }
 
     /// Runs the action left, if any, once.
     pub fn run(&self) {
-        let action = lock(&self.0).take();
+        let action = lock(&self.0).queued.take();
         if let Some(action) = action {
             action();
         }
+    }
+
+    /// Request a receipt for the result. A canceled call, error or failed write closes it unsent.
+    pub fn when_written(&self) -> oneshot::Receiver<()> {
+        let (sender, receiver) = oneshot::channel();
+        lock(&self.0).written = Some(sender);
+        receiver
+    }
+
+    /// Take the requested receipt for the transport to send after the result's final frame.
+    pub fn take_write_receipt(&self) -> Option<oneshot::Sender<()>> {
+        lock(&self.0).written.take()
     }
 }
 

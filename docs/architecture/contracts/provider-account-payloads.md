@@ -570,13 +570,12 @@ interface ProviderAccountUsageListResponse {
 // `providerFailureDetail`, which the person reads under `Sign-in did not finish`. A provider arm
 // emitting neither cannot be brokered and is refused
 // `provider.account.signInUnsupported` rather than spawning a flow the person cannot finish.
-// A SECOND START REPLACES THE OPEN ATTEMPT, and nothing is refused: a start on an account whose
-// attempt is open — from another device, a page opened again, or another window of this machine —
-// ends that attempt through its provider's own cancel, waits for it to settle and let go of the
-// account, then starts a new attempt with a new code. Two starts that race end with one attempt
-// open, the later one. The same holds where a browser start meets another account's open attempt
+// A start on an account whose attempt is open asks the provider to cancel it, waits for it
+// to settle and let go of the account, then starts a new attempt with a new code. The same
+// holds where a browser start meets another account's open attempt
 // holding the one callback port a provider's browser arm takes per machine (Codex's
-// `127.0.0.1:1455`). The replaced attempt settles `signInCompleted` with outcome `failed` and no
+// `127.0.0.1:1455`). If the provider finished first, that result stands. An attempt canceled
+// by its replacement settles `signInCompleted` with outcome `failed` and no
 // `failureReason`, so wherever it is drawn it reads `Sign-in did not finish` with `Sign in` still
 // there. A start that meets a switch onto the account or its home's reset waits for that act to let
 // go of the account, which the switch's landing or the reset's end bounds, then starts. A Codex
@@ -585,8 +584,11 @@ interface ProviderAccountUsageListResponse {
 // `{accountId}` signs in an account already registered; `{provider}` adds one. The second arm mints
 // the account id and its home, holds the attempt in memory, and inserts the row only once the
 // health observation reports the provider's identity, its billing mode `unknown` (drawn `Billing
-// not set`) until the person corrects it in place. A sign-in that ends without an identity leaves
-// no row.
+// not set`) until the person corrects it in place. A new account needs both a written
+// challenge and an identified account. If the daemon cannot deliver the challenge, it stops
+// the attempt. It signs out a new home where the provider launched before removing it.
+// A finished login on a registered account always invalidates the previous credential's
+// readings, even if the challenge was lost or the provider cannot identify the account.
 type ProviderAccountSignInRequest =
   | { accountId: ProviderAccountId; arm?: ProviderSignInArm }
   | { provider: ProviderId; arm?: ProviderSignInArm };
@@ -599,22 +601,25 @@ interface ProviderAccountSignInResponse {
   isBrowserOpenedByProvider: boolean; // true where the provider opened the address in a browser itself (Claude Code's browser arm): the client opens nothing, and still draws `Open the sign-in page` with the address
 }
 
-// Cancellation is a FIRST-CLASS OUTCOME, not an abandonment: a broker that could only be abandoned
-// would leave a provider-side login slot occupied until it timed out. `notFound` is the honest arm
-// for an attempt that already completed, already canceled, or never existed — it is NOT an error,
-// because a client racing a completion should not see a refusal for having lost the race.
+// The provider can finish just before Stop. While the broker is saving that result, it
+// answers `settling` and the client awaits `signInCompleted`. A retry can recover a missed
+// notification from the broker's bounded list of recent attempt IDs and outcomes. A client
+// refreshes the account list on `notFound`. It never repeats a successful or unknown login
+// automatically.
 interface ProviderAccountSignInAttemptCancelRequest {
   attemptId: string;
 }
-interface ProviderAccountSignInAttemptCancelResponse {
-  status: "canceled" | "notFound";
-}
+type ProviderAccountSignInAttemptCancelResponse =
+  | { status: "canceled" }
+  | { status: "settling" }
+  | { status: "completed"; outcome: "succeeded" | "failed" | "expired" | "canceled" }
+  | { status: "notFound" };
 
 // The code a Claude Code sign-in page shows when the browser cannot reach Claude Code's local
 // callback, sent after `signInCodeRequested`. It is written to that sign-in process's input and
 // nowhere else. It is a one-time authorization code bound to that flow's own PKCE verifier in the
 // provider's process, not credential material (I-023-10), and it is never logged, stored, evented or
-// echoed. `notFound` answers an attempt that is not waiting for a code, as cancel does.
+// echoed. `notFound` answers an attempt that is not waiting for a code.
 interface ProviderAccountSignInCodeSubmitRequest {
   attemptId: string;
   code: string;
@@ -640,11 +645,10 @@ type ProviderAccountSubscribeStream = AsyncIterable<ProviderAccountNotification>
 type ProviderAccountNotification =
   | { kind: "accountChanged"; account: ProviderAccount } // registered, corrected, default moved (by a press or by the current account's removal), or a stored reading rewritten by ANY of its writers
   | { kind: "accountRemoved"; accountId: ProviderAccountId }
-  // Correlated on `attemptId`. `succeeded` is a report FROM THE PROVIDER that its flow finished —
-  // it is NOT itself a reading that the account is authenticated. The daemon takes an ordinary
-  // health observation next and publishes the result as `accountChanged`; a client that treats
-  // this notification as the authentication verdict will render an account as ready that a spawn
-  // would refuse. `failureReason` is message text shown to the person under `Sign-in did not
+  // Correlated on `attemptId`. `succeeded` means the provider finished, identified the account
+  // and the daemon recorded that observation. Clients read current readiness from the registry.
+  // The daemon publishes `accountChanged` for the written row before `signInCompleted`.
+  // `failureReason` is message text shown to the person under `Sign-in did not
   // finish`: the provider's own reason where its flow reported one (Codex's completion `error`,
   // the last line Claude Code wrote to its error stream), cut to the cap, else the daemon's. Every
   // address, code, token, credential and path in it is replaced before it leaves the daemon.

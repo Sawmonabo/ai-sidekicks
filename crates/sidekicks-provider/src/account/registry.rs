@@ -183,6 +183,7 @@ pub struct HealthObservation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HealthObserver {
     /// The probe verb, the person's `Check now`, or a sign-in's status read.
+    /// Reauthentication advances a signed-in account even when its name is unavailable.
     Probe,
     /// The background observer's cadence.
     Background,

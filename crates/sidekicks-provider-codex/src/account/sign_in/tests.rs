@@ -11,7 +11,9 @@ use sidekicks_contracts::sign_in_attempt::SignInAttemptCancelStatus;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::account::credential_home::CredentialHome;
 use sidekicks_provider::account::registry::open_test_registry;
-use sidekicks_provider::driver::contract::account::{ProviderSignInEnd, ProviderSignInLegs};
+use sidekicks_provider::driver::contract::account::{
+    ProviderSignInEnd, ProviderSignInLegs, ProviderSignInStart,
+};
 use sidekicks_provider::driver::schema::schema_parts;
 use sidekicks_provider::driver::test_registry::NothingServed;
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
@@ -61,6 +63,7 @@ async fn a_device_code_sign_in_runs_the_arm_it_is_given_and_ends_only_on_its_own
             test_provider_account_id(),
             home(&scripted),
             ProviderSignInArm::DeviceCode,
+            &mut ProviderSignInStart::new(tokio_util::sync::CancellationToken::new()),
         )
         .await
         .expect("the sign-in starts");
@@ -92,9 +95,10 @@ async fn a_device_code_sign_in_runs_the_arm_it_is_given_and_ends_only_on_its_own
         .expect("the stand-in ran");
     assert_eq!(params, json!({"type": "chatgptDeviceCode"}));
     let observed = legs
-        .observe_sign_in(test_provider_account_id(), home(&scripted))
+        .finish_sign_in(test_provider_account_id(), Some(home(&scripted)))
         .await
-        .expect("the finished login's read is kept");
+        .expect("the finished login's read is kept")
+        .expect("the same home gets the result");
     assert_eq!(
         observed.health.state,
         ProviderAccountHealthState::Authenticated
@@ -104,7 +108,7 @@ async fn a_device_code_sign_in_runs_the_arm_it_is_given_and_ends_only_on_its_own
         observed.observed_auth_mode,
         Some(ProviderAuthMode::OauthSubscription)
     );
-    legs.observe_sign_in(test_provider_account_id(), home(&scripted))
+    legs.finish_sign_in(test_provider_account_id(), Some(home(&scripted)))
         .await
         .expect_err("the read is taken by the first observe");
 }
@@ -155,6 +159,7 @@ async fn a_cancel_sends_codex_s_own_cancel_for_this_login(
             test_provider_account_id(),
             home(&scripted),
             ProviderSignInArm::DeviceCode,
+            &mut ProviderSignInStart::new(tokio_util::sync::CancellationToken::new()),
         )
         .await
         .expect("the sign-in starts");
@@ -200,7 +205,9 @@ async fn legs_holding(
 }
 
 fn home(scripted: &ScriptedCodexService) -> CredentialHome {
-    CredentialHome::at(scripted.service.home().codex_home.clone())
+    let home = scripted.service.home().codex_home.clone();
+    std::fs::create_dir_all(&home).expect("the account's home is made");
+    CredentialHome::existing(home, Some(&crate::DESCRIPTOR)).expect("the account is selected")
 }
 
 // Answers the login's start with `reply` as Codex does, answering the start's params.

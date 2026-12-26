@@ -27,9 +27,11 @@ use sidekicks_contracts::web_address::HttpsAddress;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::redaction::sanitize_sign_in_failure_reason;
 use sidekicks_provider::account::credential_home::CredentialHome;
+use sidekicks_provider::account::resolver::credential_home_folders;
+use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
     ObservedAccountIdentity, ProviderSignInEnd, ProviderSignInHandle, ProviderSignInInput,
-    ProviderSignInObservation, read_sign_in_address,
+    ProviderSignInObservation, ProviderSignInStart, read_sign_in_address,
 };
 use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
 use sidekicks_provider::driver::error_causes::provider_failure_refusal;
@@ -50,6 +52,7 @@ use crate::auth_status::{
 };
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::registry::account_home_read::HeldServiceOnHome;
+use crate::service::supervisor::CodexServiceId;
 use crate::session::errors::{CodexError, CodexUnansweredCause};
 use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
 use crate::transport::login_notices::{LoginNotice, LoginNotices};
@@ -79,8 +82,14 @@ enum CodexAccountSignInError {
 
 /// The status read each account's last finished sign-in took on its own connection, kept until
 /// the broker observes it, a later finished sign-in's replacing it.
-pub(super) type FinishedSignInReads =
-    Mutex<HashMap<ProviderAccountId, Result<ProviderSignInObservation, DriverError>>>;
+pub(super) type FinishedSignInReads = Mutex<HashMap<ProviderAccountId, FinishedLogin>>;
+
+/// The result is valid only for the directories used by this flow.
+pub(super) struct FinishedLogin {
+    folders: ProviderAccountFolders,
+    lasting: Option<CodexServiceId>,
+    status: Result<ProviderSignInObservation, DriverError>,
+}
 
 // Read ownership separately so even a malformed challenge or completion
 // can be canceled by its own id.
@@ -142,6 +151,7 @@ struct Login {
 // service of to restart.
 struct LoginFinish {
     provider_account_id: ProviderAccountId,
+    folders: ProviderAccountFolders,
     registry: Arc<CodexServiceRegistry>,
     finished_sign_ins: Arc<FinishedSignInReads>,
 }
@@ -162,7 +172,14 @@ pub(super) async fn start_codex_sign_in(
     provider_account_id: ProviderAccountId,
     home: CredentialHome,
     arm: ProviderSignInArm,
+    start: &mut ProviderSignInStart,
 ) -> Result<ProviderSignInHandle, DriverError> {
+    let folders = credential_home_folders(Some(&DESCRIPTOR), &home);
+    folders
+        .verify()
+        .await
+        .map_err(|error| DriverError::Internal(Box::new(error)))?;
+    start.launch()?;
     let held = legs
         .registry
         .hold_credential_service(account_service_home(
@@ -179,7 +196,14 @@ pub(super) async fn start_codex_sign_in(
             return Err(error.into());
         }
     };
-    let started = start_login(&connection, arm).await;
+    let started = match folders.verify().await {
+        Ok(()) if start.cancellation.is_cancelled() => Err(DriverError::Internal(
+            std::io::Error::from(std::io::ErrorKind::Interrupted).into(),
+        )),
+        // After sending, retain the request until its reply identifies the login to cancel.
+        Ok(()) => start_login(&connection, arm).await,
+        Err(error) => Err(DriverError::Internal(Box::new(error))),
+    };
     let (login_id, shown) = match started {
         Ok(started) => started,
         Err(error) => {
@@ -200,6 +224,7 @@ pub(super) async fn start_codex_sign_in(
         held,
         finish: LoginFinish {
             provider_account_id,
+            folders,
             registry: Arc::clone(&legs.registry),
             finished_sign_ins: Arc::clone(&legs.finished_sign_ins),
         },
@@ -222,19 +247,42 @@ pub(super) async fn start_codex_sign_in(
     })
 }
 
-/// Who signed in on `provider_account_id`'s home, as the sign-in that finished there last read it
-/// through `account/read` on its own connection before it let the home's service go: a `ChatGPT`
-/// sign-in is a subscription, named where Codex names its email or, with none, its plan, an API
-/// key is one, a Bedrock sign-in comes from elsewhere, and none is signed out. Taken, so a second
-/// observe reads none. Fails as that read failed, where its reply could not be read, and where no
-/// sign-in of the account finished since the last observe.
-pub(super) fn observe_codex_sign_in(
+/// Take the status the login read on its own connection before releasing the
+/// service. An abandoned attempt discards that result without another status read.
+pub(super) async fn finish_codex_sign_in(
     legs: &CodexAccountLegs,
-    provider_account_id: &ProviderAccountId,
-) -> Result<ProviderSignInObservation, DriverError> {
-    lock(&legs.finished_sign_ins)
-        .remove(provider_account_id)
-        .unwrap_or_else(|| Err(CodexAccountSignInError::NoFinishedSignIn.into()))
+    provider_account_id: ProviderAccountId,
+    home: Option<CredentialHome>,
+) -> Result<Option<ProviderSignInObservation>, DriverError> {
+    let result = lock(&legs.finished_sign_ins)
+        .remove(&provider_account_id)
+        .ok_or(CodexAccountSignInError::NoFinishedSignIn)?;
+    let Some(home) = home else {
+        return Ok(None);
+    };
+    if result.folders != credential_home_folders(Some(&DESCRIPTOR), &home) {
+        return Err(CodexAccountSignInError::NoFinishedSignIn.into());
+    }
+    result
+        .folders
+        .verify()
+        .await
+        .map_err(|error| DriverError::Internal(Box::new(error)))?;
+    // Only the broker's verified selection may restart the exact service that
+    // overlapped the transient login. A reused path alone conveys no ownership.
+    if let Some(id) = result.lasting
+        && let Some(lasting) = legs.registry.home_service(home.path())
+        && lasting.id() == id
+        && lasting.home().provider_account_id() == Some(&provider_account_id)
+        && lasting.is_serving()
+    {
+        lasting
+            .dependencies()
+            .events
+            .restart_in_place_requested(&lasting);
+    }
+    // The credentials have changed even when the final status request failed.
+    result.status.map(Some)
 }
 
 /// Reads the sign-in mode and any usable email or plan on this connection.
@@ -257,8 +305,8 @@ pub(super) async fn read_signed_in_mode(
 impl Login {
     // Waits for Codex's completion of this login, a cancel or the handle's drop; Codex ends a login
     // its own wait outlived with a completion of its own. A finished login reads who signed in on
-    // its connection and keeps it. Then closes the connection, asks the home's lasting service to
-    // read the new sign-in, and answers the end before it lets the service go, so no other act
+    // its connection and keeps it. Then closes the connection and answers the end
+    // before it lets the service go, so no other act
     // holding the service delays the end; a sign-out or removal that follows holds the home's
     // service itself, whose stop it waits for.
     async fn run(mut self) {
@@ -274,26 +322,33 @@ impl Login {
         drop(self.inputs);
         let is_finished = end == ProviderSignInEnd::Finished;
         if is_finished {
-            let observation = read_signed_in_account(&connection).await;
-            lock(&finish.finished_sign_ins).insert(finish.provider_account_id, observation);
+            let status = match finish.folders.verify().await {
+                Ok(()) => read_signed_in_account(&connection).await,
+                Err(error) => Err(DriverError::Internal(Box::new(error))),
+            };
+            let lasting = if held.is_transient() {
+                finish
+                    .registry
+                    .home_service(&held.service().home().codex_home)
+                    .filter(|service| service.is_serving())
+                    .map(|service| service.id())
+            } else {
+                None
+            };
+            lock(&finish.finished_sign_ins).insert(
+                finish.provider_account_id.clone(),
+                FinishedLogin {
+                    folders: finish.folders,
+                    lasting,
+                    status,
+                },
+            );
         }
         close(&connection).await;
-        // The home's lasting service started beside the sign-in holds the sign-in it read at its
-        // start, and Codex adopts another process's `auth.json` only for the account it holds, so
-        // it restarts in place to read the new one, asked before the end lets sessions onto it.
-        if is_finished
-            && held.is_transient()
-            && let Some(lasting) = finish
-                .registry
-                .home_service(&held.service().home().codex_home)
-                .filter(|lasting| lasting.is_serving())
-        {
-            lasting
-                .dependencies()
-                .events
-                .restart_in_place_requested(&lasting);
-        }
         if end_sender.send(end).is_err() {
+            if is_finished {
+                lock(&finish.finished_sign_ins).remove(&finish.provider_account_id);
+            }
             tracing::debug!("a Codex sign-in ended after its handle was dropped");
         }
         held.release().await;
@@ -343,8 +398,13 @@ impl Login {
                     Some(CancelInput(answer)) => {
                         match send_cancel(&self.connection, &self.id).await {
                             Ok(SignInAttemptCancelStatus::Canceled) => cancel_answer = Some(answer),
-                            status => {
-                                let _unheard = answer.send(status);
+                            Ok(SignInAttemptCancelStatus::NotFound) => {
+                                let _unheard = answer.send(Ok(SignInAttemptCancelStatus::NotFound));
+                            }
+                            Err(error) => {
+                                // A refusal leaves the login running and a later Stop may succeed.
+                                let _unheard = answer.send(Err(error));
+                                continue;
                             }
                         }
                         deadline = Some(Instant::now() + CODEX_ACCOUNT_READ_TIMEOUT);
@@ -476,7 +536,11 @@ async fn start_login(
         ProviderSignInArm::DeviceCode => CodexLoginAccountParams::ChatgptDeviceCode {},
     };
     let reply = connection
-        .request(ACCOUNT_LOGIN_START_METHOD, &params)
+        .request_within(
+            ACCOUNT_LOGIN_START_METHOD,
+            &params,
+            CODEX_ACCOUNT_READ_TIMEOUT,
+        )
         .await
         .map_err(read_start_refusal)?;
     let login_id = read_login_id(reply.get()).ok_or(CodexAccountSignInError::ReplyUnreadable)?;

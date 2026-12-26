@@ -25,6 +25,7 @@ use crate::account::registry::open_test_registry;
 use crate::account::sign_in::{ProviderSignInBroker, SignInOrigin};
 use crate::driver::contract::account::{
     ProviderAccountLegs, ProviderSignInHandle, ProviderSignInLegs, ProviderSignInObservation,
+    ProviderSignInStart,
 };
 use crate::driver::contract::error::DriverError;
 use crate::driver::schema::schema_parts;
@@ -39,24 +40,26 @@ struct FirstStartFails {
 }
 
 impl ProviderSignInLegs for FirstStartFails {
-    fn start_sign_in(
-        &self,
+    fn start_sign_in<'call>(
+        &'call self,
         provider_account_id: ProviderAccountId,
         home: CredentialHome,
         arm: ProviderSignInArm,
-    ) -> BoxFuture<'_, Result<ProviderSignInHandle, DriverError>> {
+        start: &'call mut ProviderSignInStart,
+    ) -> BoxFuture<'call, Result<ProviderSignInHandle, DriverError>> {
         if !self.has_failed.swap(true, Ordering::SeqCst) {
             return async { Err(DriverError::Internal("the flow could not start".into())) }.boxed();
         }
-        self.inner.start_sign_in(provider_account_id, home, arm)
+        self.inner
+            .start_sign_in(provider_account_id, home, arm, start)
     }
 
-    fn observe_sign_in(
+    fn finish_sign_in(
         &self,
         provider_account_id: ProviderAccountId,
-        home: CredentialHome,
-    ) -> BoxFuture<'_, Result<ProviderSignInObservation, DriverError>> {
-        self.inner.observe_sign_in(provider_account_id, home)
+        home: Option<CredentialHome>,
+    ) -> BoxFuture<'_, Result<Option<ProviderSignInObservation>, DriverError>> {
+        self.inner.finish_sign_in(provider_account_id, home)
     }
 }
 

@@ -20,7 +20,7 @@ use sidekicks_provider::account::credential_home::CredentialHome;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
     ProviderSignInHandle, ProviderSignInInput, ProviderSignInLegs, ProviderSignInObservation,
-    ProviderTokenStatusLegs,
+    ProviderSignInStart, ProviderTokenStatusLegs,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 
@@ -66,12 +66,13 @@ impl SessionLevelMoves for NoSessions {
 }
 
 impl ProviderSignInLegs for EndlessSignIn {
-    fn start_sign_in(
-        &self,
+    fn start_sign_in<'call>(
+        &'call self,
         _provider_account_id: ProviderAccountId,
         _home: CredentialHome,
         _arm: ProviderSignInArm,
-    ) -> BoxFuture<'_, Result<ProviderSignInHandle, DriverError>> {
+        _start: &'call mut ProviderSignInStart,
+    ) -> BoxFuture<'call, Result<ProviderSignInHandle, DriverError>> {
         async {
             Ok(ProviderSignInHandle {
                 verification_uri: HttpsAddress::new("https://example.test/oauth/authorize")
@@ -87,11 +88,11 @@ impl ProviderSignInLegs for EndlessSignIn {
         .boxed()
     }
 
-    fn observe_sign_in(
+    fn finish_sign_in(
         &self,
         _provider_account_id: ProviderAccountId,
-        _home: CredentialHome,
-    ) -> BoxFuture<'_, Result<ProviderSignInObservation, DriverError>> {
+        _home: Option<CredentialHome>,
+    ) -> BoxFuture<'_, Result<Option<ProviderSignInObservation>, DriverError>> {
         unreachable!("the flow never ends")
     }
 }

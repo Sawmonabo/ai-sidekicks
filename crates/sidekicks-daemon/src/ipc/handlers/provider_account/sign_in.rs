@@ -10,35 +10,46 @@ use sidekicks_contracts::provider::account::methods::{
     ProviderAccountSignIn, ProviderAccountSignInAttemptCancel, ProviderAccountSignInCodeSubmit,
 };
 use sidekicks_contracts::provider::account::sign_in::{
-    ProviderAccountSignInAttemptCancelRequest, ProviderAccountSignInAttemptCancelResponse,
-    ProviderAccountSignInCodeSubmitRequest, ProviderAccountSignInCodeSubmitResponse,
-    ProviderAccountSignInRequest,
+    ProviderAccountSignInAttemptCancelRequest, ProviderAccountSignInCodeSubmitRequest,
+    ProviderAccountSignInCodeSubmitResponse,
 };
-use sidekicks_ipc::registry::{HandlerContext, MethodRegistryBuilder, RegistrationError};
+use sidekicks_ipc::registry::{
+    HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
+};
 use sidekicks_provider::account::sign_in::SignInOrigin;
 
 use super::ProviderAccountMethodSources;
 
 /// Registers the three verbs: `signIn` tells the broker whether this machine's own device or
-/// another one called, which bounds the arm, and is refused as the broker refuses; a code or a
-/// cancel for an attempt not waiting answers `notFound`, no refusal. Fails the start when a verb is
-/// already registered.
+/// another one called, which bounds the arm. A cancel can also report the outcome
+/// of an attempt that finished first. Fails when a verb is already registered.
 pub(super) fn register_provider_account_sign_in(
     registry: &mut MethodRegistryBuilder,
     sources: &Arc<ProviderAccountMethodSources>,
 ) -> Result<(), RegistrationError> {
     let starting = Arc::clone(sources);
-    registry.register::<ProviderAccountSignIn, _>(
-        move |request: ProviderAccountSignInRequest, context: HandlerContext| {
-            let sources = Arc::clone(&starting);
+    registry.register_ordered::<ProviderAccountSignIn, _, _, _>(
+        move |context, request| {
+            let device = context.calling_device(ProviderAccountSignIn::DESCRIPTOR.method)?;
+            let origin = if device == starting.machine_device_id {
+                SignInOrigin::ThisMachine
+            } else {
+                SignInOrigin::AnotherDevice
+            };
+            let opening = starting.sign_in.start_on_connection(
+                request.clone(),
+                origin,
+                context.cancellation.clone(),
+                context.after_reply.when_written(),
+            )?;
+            Ok((opening, context.cancellation.clone()))
+        },
+        |(opening, cancellation)| {
             async move {
-                let device = context.calling_device(ProviderAccountSignIn::DESCRIPTOR.method)?;
-                let origin = if device == sources.machine_device_id {
-                    SignInOrigin::ThisMachine
-                } else {
-                    SignInOrigin::AnotherDevice
-                };
-                Ok(sources.sign_in.start(request, origin).await?)
+                Ok(cancellation
+                    .run_until_cancelled(opening)
+                    .await
+                    .ok_or(HandlerError::Canceled)??)
             }
             .boxed()
         },
@@ -64,8 +75,7 @@ pub(super) fn register_provider_account_sign_in(
             let sources = Arc::clone(&canceling);
             async move {
                 context.calling_device(ProviderAccountSignInAttemptCancel::DESCRIPTOR.method)?;
-                let status = sources.sign_in.cancel(&request.attempt_id).await?;
-                Ok(ProviderAccountSignInAttemptCancelResponse { status })
+                Ok(sources.sign_in.cancel(&request.attempt_id).await?)
             }
             .boxed()
         },

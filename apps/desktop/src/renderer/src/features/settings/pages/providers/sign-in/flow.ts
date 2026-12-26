@@ -56,7 +56,8 @@ export type ProviderSignInFlowState =
 /** When an attempt might have ended without a notice, keep listening and offer a restart. */
 interface PendingSignIn {
   readonly target: ProviderAccountSignInRequest;
-  readonly recovery?: "reopened" | "codeNotSent" | undefined;
+  readonly recovery?: "reopened" | "codeNotSent" | "settling" | undefined;
+  readonly hasShownChallenge?: boolean;
 }
 
 /** The state a flow starts in and returns to. */

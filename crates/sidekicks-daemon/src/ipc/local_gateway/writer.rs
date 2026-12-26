@@ -35,7 +35,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, oneshot};
 use tokio_util::codec::FramedWrite;
 
 use super::SupervisionDisconnectReason;
-use super::connection::ConnectionClose;
+use super::connection::{ConnectionClose, WriteReceipt};
 
 /// The bytes of each piece while more than one lane waits, so a lane waits behind at most one
 /// piece of each busy lane.
@@ -64,6 +64,8 @@ pub(crate) enum MessageEncodeError {
 enum AfterWritten {
     /// Nothing.
     Nothing,
+    /// A result requested a receipt for this write.
+    Result(WriteReceipt),
     /// A subscribe call's acknowledgment is on the wire: its subscription may send.
     Acknowledged(oneshot::Sender<()>),
     /// The subscription's lane closed: dropping it answers a cancel waiting on the close.
@@ -76,7 +78,7 @@ struct OutgoingMessage {
     remaining: Bytes,
     /// Whether the lane closes with this message.
     closes_lane: bool,
-    /// The call slot or the reply place this message holds until its last piece is cut.
+    /// The call slot or reply place held until the last piece is cut.
     permit: Option<OwnedSemaphorePermit>,
     after_written: AfterWritten,
 }
@@ -102,6 +104,8 @@ struct Piece {
 enum NextPiece {
     /// Writes this piece.
     Piece(Piece),
+    /// An error response could not be encoded.
+    Unwritable(MessageEncodeError),
     /// Waits for a message, a grant or the close.
     Idle,
     /// Ends: the connection closed and lane 0 is written.
@@ -191,16 +195,61 @@ pub(crate) async fn write_pieces<W>(
                 let Piece {
                     frame,
                     permit,
-                    after_written,
+                    mut after_written,
                 } = piece;
-                // The slot frees as the reply's last piece is cut.
+                // The client can send another call as soon as it sees this piece.
+                // Only the write receipt stays registered until the frame is flushed.
                 drop(permit);
-                if let Err(error) = frames.send(frame).await {
+                let sent = if let AfterWritten::Result(receipt) = &mut after_written {
+                    // Each preceding send flushed its frame. Until any byte of this last
+                    // frame leaves the buffer, a withdrawal can still replace the result.
+                    if let Err(error) = frames.feed(frame.clone()).await {
+                        close.fail(SupervisionDisconnectReason::TransportError, &error);
+                        return;
+                    }
+                    let buffered = frames.write_buffer().len();
+                    let flushed = tokio::select! {
+                        biased;
+                        () = receipt.withdrawn() => None,
+                        result = frames.flush() => Some(result),
+                    };
+                    let Some(sent) = flushed else {
+                        if frames.write_buffer().len() != buffered {
+                            // ABORT can only follow a whole frame.
+                            close.end(SupervisionDisconnectReason::ServerClose);
+                            return;
+                        }
+                        frames.write_buffer_mut().clear();
+                        let Frame::Data { body, .. } = frame else {
+                            unreachable!("only a result's last DATA frame has a receipt")
+                        };
+                        let mut state = outbox.lock();
+                        let unspent = u32::try_from(body.len()).expect("a frame fits a u32");
+                        state.lanes.grant(LaneId::CONTROL, unspent);
+                        state.is_writing = false;
+                        state.pieces_cut -= 1;
+                        state.control_lane.push_front(OutgoingMessage {
+                            remaining: body,
+                            closes_lane: false,
+                            permit: None,
+                            after_written,
+                        });
+                        continue;
+                    };
+                    sent
+                } else {
+                    frames.send(frame).await
+                };
+                if let Err(error) = sent {
                     close.fail(SupervisionDisconnectReason::TransportError, &error);
                     return;
                 }
                 outbox.finish_piece();
                 after_written.release();
+            }
+            Ok(NextPiece::Unwritable(error)) => {
+                close.fail(SupervisionDisconnectReason::ServerClose, &error);
+                return;
             }
             Ok(NextPiece::Idle) => wake.await,
             Ok(NextPiece::Done) => {
@@ -319,13 +368,18 @@ impl Outbox {
     }
 
     /// Queues a response, a notification or a request the daemon sends on lane 0, holding
-    /// `permit` until its last piece is cut; dropped at once once the connection closed.
-    pub(crate) fn push_reply(&self, message: Bytes, permit: Option<OwnedSemaphorePermit>) {
+    /// `permit` until the last piece is cut and any receipt until that piece is written.
+    pub(super) fn push_reply(
+        &self,
+        message: Bytes,
+        permit: Option<OwnedSemaphorePermit>,
+        receipt: Option<WriteReceipt>,
+    ) {
         self.push_control_lane(OutgoingMessage {
             remaining: message,
             closes_lane: false,
             permit,
-            after_written: AfterWritten::Nothing,
+            after_written: receipt.map_or(AfterWritten::Nothing, AfterWritten::Result),
         });
     }
 
@@ -565,6 +619,7 @@ impl AfterWritten {
     fn release(self) {
         match self {
             Self::Nothing => {}
+            Self::Result(receipt) => receipt.confirm(),
             Self::Acknowledged(sender) => {
                 if sender.send(()).is_err() {
                     tracing::debug!("A subscription closed before its acknowledgment was written");
@@ -597,7 +652,32 @@ impl OutboxState {
     }
 
     fn next_piece(&mut self) -> Result<NextPiece, LanesExhausted> {
-        let piece = if let Some(piece) = self.next_control_frame() {
+        // Check before each piece. A handler may have withdrawn a queued result
+        // while an earlier reply was blocked or the control lane had no credit.
+        let partial = if let Some(message) = self.control_lane.front_mut()
+            && let AfterWritten::Result(receipt) = &message.after_written
+            && receipt.is_withdrawn()
+        {
+            let partial = receipt.has_prefix;
+            message.remaining = match receipt.canceled_reply() {
+                Ok(bytes) => bytes,
+                Err(error) => return Ok(NextPiece::Unwritable(error)),
+            };
+            message.after_written = AfterWritten::Nothing;
+            partial
+        } else {
+            false
+        };
+        let piece = if partial {
+            Some(Piece {
+                frame: Frame::Abort {
+                    lane: LaneId::CONTROL,
+                    closes_lane: false,
+                },
+                permit: None,
+                after_written: AfterWritten::Nothing,
+            })
+        } else if let Some(piece) = self.next_control_frame() {
             Some(piece)
         } else {
             let is_control_lane_ready =
@@ -659,6 +739,9 @@ impl OutboxState {
             .expect("lane 0 holds a message when it is ready");
         let frame = cut_piece(message, LaneId::CONTROL, piece_limit, &mut self.lanes);
         if !is_last_piece(&frame) {
+            if let AfterWritten::Result(receipt) = &mut message.after_written {
+                receipt.has_prefix = true;
+            }
             return Piece {
                 frame,
                 permit: None,

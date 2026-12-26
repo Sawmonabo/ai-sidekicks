@@ -14,6 +14,12 @@ import type { ProviderSignInCodeRequest } from "#renderer/services/provider-acco
 import type { ProviderSignInCodeCall, ProviderSignInFlowState } from "../sign-in/flow.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 
+const RECOVERY_WORDS = {
+  codeNotSent: "Code wasn't sent",
+  reopened: "Sign-in status unknown",
+  settling: "Finishing sign-in",
+} as const;
+
 /** Guides a provider sign-in. The account registry reports whether it succeeded. */
 export function ProviderSignInCard(props: SignInCardProps): ReactNode {
   const { flow, onSignInAgain } = props;
@@ -65,7 +71,7 @@ function SignInInProgress(
   const { refusal, openSignInPage, isOpening } = useOpenSignInPage({
     attemptId: attempt.attemptId,
     address: attempt.verificationUri,
-    openAutomatically: !attempt.isBrowserOpenedByProvider,
+    openAutomatically: !attempt.isBrowserOpenedByProvider && !flow.hasShownChallenge,
   });
   return (
     <div className="meridian-accounts__signin">
@@ -73,7 +79,7 @@ function SignInInProgress(
         <AnnouncedLine
           element="p"
           className="meridian-settings-page__aside"
-          words={recovery === "codeNotSent" ? "Code wasn't sent" : "Sign-in status unknown"}
+          words={RECOVERY_WORDS[recovery]}
           politeness={recovery === "codeNotSent" ? "assertive" : "polite"}
         />
       )}

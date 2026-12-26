@@ -4,15 +4,15 @@
 //! - The arm is the one the request names, else the browser arm at this machine and the
 //!   device-code arm from another device, whose browser cannot reach a callback here; another
 //!   device naming the browser arm is refused.
-//! - One attempt per account and one browser sign-in on this machine. A new browser sign-in
-//!   ends an open one through its provider's own cancel, which settles it as failed with no reason, and
-//!   starts once it has settled; a start that meets a switch onto the account or its home's reset
-//!   waits for it to let the account go. Nothing refuses a start for either.
+//! - One attempt per account and one browser sign-in on this machine. A replacement asks the
+//!   provider to cancel the previous flow and waits for settlement. Cancellation by replacement
+//!   reports a failure without a reason. A provider that finished first keeps its actual result.
+//!   A start waits for a switch or home reset to release the account.
 //!   The account's home is held only while the flow starts and while the status read after it is
 //!   stored, never across the person's round trip. A new account's id and home are minted at the
 //!   start and held in memory; its row is written only once the status read after the flow names
 //!   who signed in, with billing `unknown` and the kind of sign-in the read reports. Any other end
-//!   has the minted home removed, signed out first where its flow showed an address, and writes no
+//!   has the minted home removed, signed out first where its flow launched, and writes no
 //!   row. A sign-in on a registered account makes its home again first where it went missing, and
 //!   keeps its row whatever the end, storing the status read it took and its kind of sign-in,
 //!   unless the home's sign-in changed since the flow started (a reset or another credential),
@@ -26,19 +26,19 @@
 //! - A pasted code goes to the input of the attempt that waits for one and nowhere else.
 //! - The registry stays un-evented: completion is a wire notification, never a session event.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use sidekicks_contracts::jsonrpc::message::MAX_CALLS_IN_FLIGHT;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::{
     PROVIDER_SIGN_IN_ATTEMPT_ID_MAX_LEN, PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN,
-    ProviderAccountId, ProviderAccountNotification,
+    ProviderAccountId, ProviderAccountNotification, ProviderSignInOutcome,
 };
 use sidekicks_contracts::provider::account::sign_in::{
-    PROVIDER_SIGN_IN_CODE_MAX_LEN, ProviderAccountSignInRequest, ProviderAccountSignInResponse,
-    ProviderSignInArm,
+    PROVIDER_SIGN_IN_CODE_MAX_LEN, ProviderAccountSignInAttemptCancelResponse,
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::sign_in_attempt::{SignInAttemptCancelStatus, SignInCodeSubmitStatus};
@@ -47,13 +47,13 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::random_hex::random_hex;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
-use self::arm::resolve_sign_in_arm;
 use self::attempt::{Reservation, abandon};
+use self::opening::Opening;
 use crate::account::credential_home::CredentialHome;
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::home_lock::AccountHomeLock;
@@ -65,6 +65,7 @@ use crate::driver::contract::error::DriverError;
 
 mod arm;
 mod attempt;
+mod opening;
 
 // The random bytes of a minted attempt id, written as hexadecimal.
 const ATTEMPT_ID_BYTES: usize = 16;
@@ -160,7 +161,7 @@ pub struct ProviderSignInBroker {
     // Cancel the current group before erase. A refused erase can open a new group
     // while the permanent service stop still cancels them all.
     starts: Mutex<CancellationToken>,
-    legs: HashMap<ProviderId, Arc<dyn ProviderSignInLegs>>,
+    legs: Arc<HashMap<ProviderId, Arc<dyn ProviderSignInLegs>>>,
 }
 
 /// What an attempt reaches beyond its own flow: the registry, each provider's account legs that
@@ -185,6 +186,8 @@ struct AttemptServices {
 struct LiveAttempts {
     attempts: HashMap<AttemptId, LiveAttempt>,
     waiting: Vec<WaitingAttempt>,
+    // Only the result needed by a racing Stop. Keep no challenge or account details.
+    completed: VecDeque<(AttemptId, ProviderSignInOutcome)>,
 }
 
 /// A start reserves its order before the first account read or home creation.
@@ -210,15 +213,10 @@ struct LiveAttempt {
     stage: AttemptStage,
 }
 
-/// The account a tracked sign-in start will reserve after making any new home.
-enum StartingHome {
-    Registered(ProviderAccountId, CredentialHome),
-    New(ProviderId),
-}
-
 /// An attempt awaiting its account and, for an interactive browser login, the machine's browser.
 struct StartingAttempt {
     attempt_id: AttemptId,
+    provider: ProviderId,
     holds_browser: bool,
     account_id: ProviderAccountId,
     home: CredentialHome,
@@ -255,12 +253,11 @@ enum AttemptStage {
 }
 
 impl ProviderSignInBroker {
-    /// A broker writing through `registry`, starting each provider's flow through its entry in
-    /// `legs` and storing its end under the account's hold on `home_lock`, a new account's home
-    /// that no row took signed out through its provider's entry in `account_legs`, where its flow
-    /// showed an address, and removed, holding each account in `accounts_in_flight` while its
-    /// attempt runs, sending its notifications to `publisher` and each account it signs in to
-    /// `watcher`.
+    /// Run each provider's sign-in through `legs` and store its result in `registry`
+    /// under the account's hold on `home_lock`. If a provider launched in a new home
+    /// that no row took, use `account_legs` to sign it out before removal. Hold the
+    /// account in `accounts_in_flight` until settlement, sending its notifications
+    /// to `publisher` and each signed-in account to `watcher`.
     pub fn new(
         registry: Arc<ProviderAccountRegistry>,
         legs: HashMap<ProviderId, Arc<dyn ProviderSignInLegs>>,
@@ -284,108 +281,8 @@ impl ProviderSignInBroker {
                 tasks: TaskTracker::new(),
                 stopping,
             },
-            legs,
+            legs: Arc::new(legs),
         }
-    }
-
-    /// Starts the provider's own sign-in for `request`'s account, or for a new account whose id
-    /// and home it mints, on the arm `request` names or, naming none, the one `origin` calls for,
-    /// and answers what the person needs. An open attempt on that account, or the machine’s
-    /// open browser attempt when another browser sign-in is requested, is ended
-    /// first as replaced, and a switch onto the account or its home's reset is waited out; the
-    /// start then takes the account once its home is free. A registered account's home that went
-    /// missing is made again there, under the home's hold, as its registration made it, since
-    /// neither provider signs in to a home that is not there. Fails with
-    /// [`ProviderSignInError::BrowserFromAnotherDevice`], before anything is read or minted, where
-    /// another device names the browser arm; [`ProviderSignInError::PastedCredential`], nothing
-    /// reserved or started, for an account with a pasted key or token;
-    /// [`ProviderSignInError::Unsupported`] for a provider with no legs, the registry's error for
-    /// an account not registered or a home that cannot be made, the driver's where the flow does
-    /// not start, and [`ProviderSignInError::StartEnded`], before anything is read or minted, once
-    /// the broker has stopped, where it stops while the start waits, or where the attempt's task
-    /// ended first. If the opening reply cannot reach its caller, the broker cancels the
-    /// provider flow and signs out any new home. Failed cleanups remain marked for recovery.
-    pub async fn start(
-        &self,
-        request: ProviderAccountSignInRequest,
-        origin: SignInOrigin,
-    ) -> Result<ProviderAccountSignInResponse, ProviderSignInError> {
-        let reading = self.begin_account_change()?;
-        let mut services = self.attempt.clone();
-        services.stopping = lock(&self.starts).clone();
-        let (requested_arm, account) = match &request {
-            ProviderAccountSignInRequest::Registered(registered) => {
-                (registered.arm, Some(registered.account_id.clone()))
-            }
-            ProviderAccountSignInRequest::New(new) => (new.arm, None),
-        };
-        let arm = resolve_sign_in_arm(requested_arm, origin)?;
-        let attempt_id = mint_attempt_id()?;
-        let place = StartPlace {
-            attempts: Arc::clone(&services.attempts),
-            accounts: Arc::clone(&services.accounts_in_flight),
-            id: attempt_id.clone(),
-        };
-        lock(&place.attempts).waiting.push(WaitingAttempt {
-            id: attempt_id.clone(),
-            account,
-            browser: arm == ProviderSignInArm::Browser,
-        });
-        let (legs, home) = match request {
-            ProviderAccountSignInRequest::Registered(registered) => {
-                let account = self.attempt.registry.read(registered.account_id).await?;
-                if account.has_pasted_credential() {
-                    return Err(ProviderSignInError::PastedCredential);
-                }
-                let legs = self.legs_of(&account.provider)?;
-                (
-                    legs,
-                    StartingHome::Registered(account.account_id, account.credential_home),
-                )
-            }
-            ProviderAccountSignInRequest::New(new) => (
-                self.legs_of(&new.provider)?,
-                StartingHome::New(new.provider),
-            ),
-        };
-        let (mut answer, answered) = oneshot::channel();
-        // Keep ownership from the first disk operation through cleanup if the caller leaves.
-        self.attempt.tasks.spawn(async move {
-            if services.stopping.is_cancelled() || answer.is_closed() {
-                return;
-            }
-            let (account_id, home, minted) = match home {
-                StartingHome::Registered(id, home) => (id, home, None),
-                // Mint before replacing an attempt so a failed creation ends no open attempt.
-                StartingHome::New(provider) => match services.registry.mint(provider).await {
-                    Ok(minted) => (
-                        minted.account_id().clone(),
-                        minted.home().clone(),
-                        Some(minted),
-                    ),
-                    Err(error) => {
-                        let _unheard = answer.send(Err(error.into()));
-                        return;
-                    }
-                },
-            };
-            let starting = StartingAttempt {
-                attempt_id,
-                holds_browser: arm == ProviderSignInArm::Browser,
-                account_id,
-                home,
-                minted,
-            };
-            let reserved = services.reserve(starting, &mut answer).await;
-            drop(place);
-            if let Some(reservation) = reserved {
-                reservation.run_attempt(legs, arm, answer).await;
-            }
-        });
-        drop(reading);
-        answered
-            .await
-            .map_err(|_ended| ProviderSignInError::StartEnded)?
     }
 
     /// Writes `code` to the input of attempt `attempt_id` while it waits for one, and to nothing
@@ -422,30 +319,45 @@ impl ProviderSignInBroker {
         Ok(SignInCodeSubmitStatus::Submitted)
     }
 
-    /// Cancels attempt `attempt_id` through its provider's own cancel; its end then settles as
-    /// canceled. An attempt whose flow is still starting is canceled as soon as it has started.
-    /// An ended attempt, an unknown one, or one whose flow had already ended on its own answers
-    /// `notFound`, no refusal. Fails with the driver's error where the cancel could not be sent.
+    /// Ask the provider to stop. A provider that already finished can still be
+    /// settling, or its final notification may be in transit. Report a known
+    /// outcome so a caller retrying after a disconnect never repeats a success.
+    /// Fails with the driver's error where the cancel could not be sent.
     pub async fn cancel(
         &self,
         attempt_id: &AttemptId,
-    ) -> Result<SignInAttemptCancelStatus, ProviderSignInError> {
+    ) -> Result<ProviderAccountSignInAttemptCancelResponse, ProviderSignInError> {
+        use ProviderAccountSignInAttemptCancelResponse as Response;
+
         let asked = lock(&self.attempt.attempts)
             .attempts
             .get_mut(attempt_id)
-            .map_or(CancelAsk::Ended, LiveAttempt::ask_cancel_for_person);
-        match asked {
-            CancelAsk::Deferred => Ok(SignInAttemptCancelStatus::Canceled),
-            CancelAsk::Send(input) => Ok(input.cancel().await?),
-            CancelAsk::Ended => Ok(SignInAttemptCancelStatus::NotFound),
+            .map(LiveAttempt::ask_cancel_for_person);
+        let canceled = match asked {
+            Some(CancelAsk::Deferred) => true,
+            Some(CancelAsk::Send(input)) => {
+                input.cancel().await? == SignInAttemptCancelStatus::Canceled
+            }
+            Some(CancelAsk::Ended) | None => false,
+        };
+        if canceled {
+            return Ok(Response::Canceled {});
         }
+        // A provider's cancel can race both completion and removal from the live set.
+        let live = lock(&self.attempt.attempts);
+        if let Some((_, outcome)) = live.completed.iter().find(|(id, _)| id == attempt_id) {
+            return Ok(Response::Completed { outcome: *outcome });
+        }
+        if live.attempts.contains_key(attempt_id) {
+            return Ok(Response::Settling {});
+        }
+        Ok(Response::NotFound {})
     }
 
-    /// Ends every attempt, as the daemon's stop does: one still waiting for its account to be free
-    /// or for its home starts nothing, a new account's minted home removed, and an open flow is
-    /// canceled through its provider's own cancel and settles as canceled, a new account's minted
-    /// home signed out and removed; then waits up to `bound` for every attempt to settle, answering
-    /// whether all did. Every later start is refused.
+    /// Stop accepting starts, cancel open flows and wait up to `bound` for settlement.
+    /// A provider that already finished supplies the result even if Stop raced it.
+    /// Unadmitted homes are removed after any launched provider has signed out.
+    /// Returns whether all attempts settled.
     pub async fn stop(&self, bound: Duration) -> bool {
         self.attempt.stopping.cancel();
         self.wait_for_accounts(bound).await
@@ -479,16 +391,6 @@ impl ProviderSignInBroker {
             return Err(ProviderSignInError::StartEnded);
         }
         Ok(held)
-    }
-
-    fn legs_of(
-        &self,
-        provider: &ProviderId,
-    ) -> Result<Arc<dyn ProviderSignInLegs>, ProviderSignInError> {
-        self.legs
-            .get(provider)
-            .cloned()
-            .ok_or(ProviderSignInError::Unsupported)
     }
 }
 
@@ -576,7 +478,7 @@ impl AttemptServices {
     async fn reserve(
         &self,
         starting: StartingAttempt,
-        answer: &mut oneshot::Sender<Result<ProviderAccountSignInResponse, ProviderSignInError>>,
+        opening: &mut Opening,
     ) -> Option<Reservation> {
         let reserved = self
             .accounts_in_flight
@@ -585,11 +487,12 @@ impl AttemptServices {
         let in_flight_guard = tokio::select! {
             biased;
             () = self.stopping.cancelled() => None,
-            () = answer.closed() => None,
+            () = opening.closed() => None,
             in_flight_guard = reserved => Some(in_flight_guard),
         };
         let StartingAttempt {
             attempt_id,
+            provider,
             account_id,
             home,
             minted,
@@ -606,10 +509,11 @@ impl AttemptServices {
             signing_in: None,
             services: self.clone(),
             attempt_id,
+            provider,
             account_id,
             home,
             minted,
-            started_generation: None,
+            started: None,
         })
     }
 
@@ -684,6 +588,13 @@ impl Drop for StartPlace {
 }
 
 impl LiveAttempts {
+    // Retain a full connection's worth of outcomes for racing requests. The
+    // broker can forget older attempts without anyone inferring that they failed.
+    fn remember(&mut self, id: AttemptId, outcome: ProviderSignInOutcome) {
+        self.completed.push_front((id, outcome));
+        self.completed.truncate(MAX_CALLS_IN_FLIGHT);
+    }
+
     // Cancel each conflicting attempt once, even when multiple new starts are waiting for it.
     fn replace_attempts_in_the_way(
         &mut self,

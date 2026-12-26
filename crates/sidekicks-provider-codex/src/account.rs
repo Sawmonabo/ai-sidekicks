@@ -24,8 +24,8 @@ use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
     MemoryImportStore, ProviderAccountLegs, ProviderMemoryImportLegs, ProviderObservation,
     ProviderObserveLegs, ProviderSignInHandle, ProviderSignInLegs, ProviderSignInObservation,
-    ProviderSwitchLegs, ProviderTokenLimitsLegs, ProviderTokenStatusLegs, ProviderWindowTurnLegs,
-    SessionAccountMove, SessionToMove, SwitchMovesAccepted,
+    ProviderSignInStart, ProviderSwitchLegs, ProviderTokenLimitsLegs, ProviderTokenStatusLegs,
+    ProviderWindowTurnLegs, SessionAccountMove, SessionToMove, SwitchMovesAccepted,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
@@ -265,22 +265,22 @@ impl ProviderObserveLegs for CodexAccountLegs {
 }
 
 impl ProviderSignInLegs for CodexAccountLegs {
-    fn start_sign_in(
-        &self,
+    fn start_sign_in<'call>(
+        &'call self,
         provider_account_id: ProviderAccountId,
         home: CredentialHome,
         arm: ProviderSignInArm,
-    ) -> BoxFuture<'_, Result<ProviderSignInHandle, DriverError>> {
-        sign_in::start_codex_sign_in(self, provider_account_id, home, arm).boxed()
+        start: &'call mut ProviderSignInStart,
+    ) -> BoxFuture<'call, Result<ProviderSignInHandle, DriverError>> {
+        sign_in::start_codex_sign_in(self, provider_account_id, home, arm, start).boxed()
     }
 
-    // The status the account's sign-in that finished read in its home on its own connection.
-    fn observe_sign_in(
+    fn finish_sign_in(
         &self,
         provider_account_id: ProviderAccountId,
-        _home: CredentialHome,
-    ) -> BoxFuture<'_, Result<ProviderSignInObservation, DriverError>> {
-        async move { sign_in::observe_codex_sign_in(self, &provider_account_id) }.boxed()
+        home: Option<CredentialHome>,
+    ) -> BoxFuture<'_, Result<Option<ProviderSignInObservation>, DriverError>> {
+        sign_in::finish_codex_sign_in(self, provider_account_id, home).boxed()
     }
 }
 

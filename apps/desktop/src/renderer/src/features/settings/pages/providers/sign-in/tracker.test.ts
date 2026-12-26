@@ -27,9 +27,7 @@ function trackerOver(
 ): ProviderSignInFlowTracker {
   return new ProviderSignInFlowTracker({
     startProviderSignIn: async (accountId) => await startProviderSignIn(calls.signIn, accountId),
-    cancelProviderSignIn: async (attempt) => {
-      await calls.cancelSignIn({ attemptId: attempt.attemptId });
-    },
+    cancelProviderSignIn: calls.cancelSignIn,
     onFlowSettled,
   });
 }

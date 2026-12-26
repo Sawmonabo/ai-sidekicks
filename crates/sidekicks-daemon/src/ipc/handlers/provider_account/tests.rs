@@ -573,12 +573,17 @@ impl MethodInputs {
 
     // Calls `method` with `params` from this machine's device and reads its result as `Answer`.
     async fn call<Answer: DeserializeOwned>(&self, method: &str, params: &Value) -> Answer {
+        let caller = context(1);
+        let after_reply = caller.after_reply.clone();
         match self
             .registry
-            .dispatch(request(method, Some(params)), context(1))
+            .dispatch(request(method, Some(params)), caller)
             .await
         {
             Ok(Reply::Result(result)) => {
+                if let Some(written) = after_reply.take_write_receipt() {
+                    written.send(()).expect("the sign-in waits for the reply");
+                }
                 serde_json::from_slice(&result.json).expect("the result reads as its type")
             }
             Ok(Reply::Subscription { .. }) => panic!("{method} answered a subscription"),

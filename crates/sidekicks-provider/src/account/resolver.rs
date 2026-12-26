@@ -549,9 +549,13 @@ mod tests {
             Some(ProviderAuthMode::OauthToken)
         );
 
+        let selected = registry
+            .read(account_id.clone())
+            .await
+            .expect("the account reads after replacement");
         registry
             .record_sign_in(
-                account_id,
+                &selected,
                 &WireInstant::now(),
                 &ProviderSignInObservation::read_now(
                     Some(ProviderAuthMode::OauthSubscription),

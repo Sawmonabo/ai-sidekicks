@@ -654,7 +654,7 @@ pub struct ProviderAccountListResponse {
 )]
 #[serde(rename_all = "camelCase")]
 pub enum ProviderSignInOutcome {
-    /// The provider's flow finished; the account's health is observed next.
+    /// The provider finished and identified the account, and the registry recorded the reading.
     Succeeded,
     /// The flow did not finish: it failed, or a newer start on the account, or on what the machine
     /// has only one of, ended it, which carries no failure reason.
@@ -696,8 +696,8 @@ pub enum ProviderAccountNotification {
         /// The attempt.
         attempt_id: FreeFormText<PROVIDER_SIGN_IN_ATTEMPT_ID_MAX_LEN>,
     },
-    /// A brokered sign-in ended. `succeeded` means only that the provider's flow finished; the
-    /// account's health follows as `accountChanged`.
+    /// A brokered sign-in ended. The broker publishes any account update before this outcome.
+    /// Read the registry for the account's current health.
     SignInCompleted {
         /// The attempt.
         attempt_id: FreeFormText<PROVIDER_SIGN_IN_ATTEMPT_ID_MAX_LEN>,

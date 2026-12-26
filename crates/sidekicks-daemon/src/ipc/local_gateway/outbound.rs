@@ -106,7 +106,7 @@ impl OutboundCalls {
             protocol_version: None,
         };
         self.outbox
-            .push_reply(encode_message(&request, attachments)?, None);
+            .push_reply(encode_message(&request, attachments)?, None, None);
         let answer = receiver.await;
         drop(entry);
         match answer {

@@ -3,7 +3,7 @@
 //! calls that took no slot and `MAX_CALLS_IN_FLIGHT` running slotless calls. Terminal writes use
 //! their own per-shell window. Closing the connection fails outbound calls and ends the page host.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::error::Error;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -41,6 +41,8 @@ use tokio_util::codec::{FramedRead, FramedWrite};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
+pub(super) use self::cancellation::WriteReceipt;
+use self::cancellation::{CallRegistration, CancelTable};
 use super::outbound::{OutboundCalls, OutboundResult};
 use super::page_host::is_page_host_claim;
 use super::writer::{
@@ -49,6 +51,8 @@ use super::writer::{
 use super::{
     CONNECTION_CLOSE_WAIT, GatewayServices, SupervisionDisconnectReason, SupervisionHooks,
 };
+
+mod cancellation;
 
 /// The most replies to messages that took no call slot lane 0 holds unsent; past it the reader
 /// takes no further message until one is cut, though it still reads frames.
@@ -70,13 +74,6 @@ pub(crate) struct ConnectionClose {
     state: Mutex<CloseState>,
     /// Canceled once a close is asked for, which stops the reader.
     requested: CancellationToken,
-}
-
-/// Every call in flight on one connection by its request id, so `$/cancelRequest` reaches each
-/// call under that id; each call leaves as it answers.
-#[derive(Default)]
-struct CancelTable {
-    calls: Mutex<HashMap<JsonRpcId, Vec<(u64, CancellationToken)>>>,
 }
 
 /// The reading side of one connection and what its calls share.
@@ -123,7 +120,7 @@ struct CountedRequest {
 /// One dispatched call waiting for its answer.
 struct PendingCall {
     id: JsonRpcId,
-    call: u64,
+    registration: CallRegistration,
     /// The call's slot; `None` for a slotless method, whose reply takes a place once it is ready.
     permit: Option<OwnedSemaphorePermit>,
     /// A counted slotless call's running count, given up once its reply holds its place.
@@ -133,7 +130,6 @@ struct PendingCall {
     outbox: Arc<Outbox>,
     close: Arc<ConnectionClose>,
     connection_calls: CancellationToken,
-    cancel_table: Arc<CancelTable>,
     slotless_replies: Arc<Semaphore>,
     /// What the handler left to run once its result is queued.
     after_reply: AfterReply,
@@ -598,7 +594,8 @@ impl ConnectionReader {
         let cancellation = self.calls.child_token();
         let call = self.next_call;
         self.next_call += 1;
-        self.cancel_table
+        let registration = self
+            .cancel_table
             .insert(id.clone(), call, cancellation.clone());
         let after_reply = AfterReply::default();
         let context = HandlerContext {
@@ -613,7 +610,7 @@ impl ConnectionReader {
         let answer = self.services.dispatch.dispatch(request, context);
         let pending = PendingCall {
             id,
-            call,
+            registration,
             permit,
             running,
             transport: self.transport,
@@ -621,7 +618,6 @@ impl ConnectionReader {
             outbox: Arc::clone(&self.outbox),
             close: Arc::clone(&self.close),
             connection_calls: self.calls.clone(),
-            cancel_table: Arc::clone(&self.cancel_table),
             slotless_replies: Arc::clone(&self.slotless_replies),
             after_reply,
             claims_page_host,
@@ -657,11 +653,13 @@ impl ConnectionReader {
 }
 
 impl PendingCall {
-    /// Awaits the dispatch, leaves the cancel table, and queues the answer: a result, an error, or
-    /// a subscription's acknowledgment followed by its stream.
+    /// A result requiring a write receipt remains cancelable until its last frame is written.
     async fn answer(mut self, answer: BoxFuture<'static, Result<Reply, DispatchError>>) {
         let outcome = answer.await;
-        self.cancel_table.remove(&self.id, self.call);
+        let receipt = self
+            .after_reply
+            .take_write_receipt()
+            .map(|sender| self.registration.until_written(sender));
         if self.claims_page_host {
             self.services
                 .page_host
@@ -684,9 +682,18 @@ impl PendingCall {
             self.running = None;
         }
         match outcome {
+            Ok(Reply::Result(_)) if receipt.as_ref().is_some_and(WriteReceipt::is_withdrawn) => {
+                push_error_reply(
+                    &self.outbox,
+                    &self.close,
+                    CallFailure::Dispatch(DispatchError::Canceled),
+                    self.id,
+                    self.permit,
+                );
+            }
             Ok(Reply::Result(value)) => match encode_response(self.id.clone(), value) {
                 Ok(message) => {
-                    self.outbox.push_reply(message, self.permit);
+                    self.outbox.push_reply(message, self.permit, receipt);
                     // Queued now, the reply is written before any close this action starts.
                     self.after_reply.run();
                 }
@@ -754,38 +761,6 @@ impl PendingCall {
     }
 }
 
-impl CancelTable {
-    fn insert(&self, id: JsonRpcId, call: u64, cancellation: CancellationToken) {
-        self.lock()
-            .entry(id)
-            .or_default()
-            .push((call, cancellation));
-    }
-
-    fn remove(&self, id: &JsonRpcId, call: u64) {
-        let mut calls = self.lock();
-        if let Some(entries) = calls.get_mut(id) {
-            entries.retain(|(number, _token)| *number != call);
-            if entries.is_empty() {
-                calls.remove(id);
-            }
-        }
-    }
-
-    /// Cancels every call in flight under `id`; an unknown or answered id is ignored.
-    fn cancel(&self, id: &JsonRpcId) {
-        if let Some(entries) = self.lock().get(id) {
-            for (_call, cancellation) in entries {
-                cancellation.cancel();
-            }
-        }
-    }
-
-    fn lock(&self) -> MutexGuard<'_, HashMap<JsonRpcId, Vec<(u64, CancellationToken)>>> {
-        lock(&self.calls)
-    }
-}
-
 /// The contract of `method` the gateway's gates read: the protocol's own subscription cancel, or
 /// the method a contract table declares.
 fn method_contract(method: &str) -> Option<&'static MethodDescriptor> {
@@ -818,10 +793,14 @@ fn push_error_reply(
     id: JsonRpcId,
     permit: Option<OwnedSemaphorePermit>,
 ) {
-    match encode_message(&map_json_rpc_error(failure, id), Vec::new()) {
-        Ok(message) => outbox.push_reply(message, permit),
+    match encode_error_reply(failure, id) {
+        Ok(message) => outbox.push_reply(message, permit, None),
         Err(error) => close.fail(SupervisionDisconnectReason::ServerClose, &error),
     }
+}
+
+fn encode_error_reply(failure: CallFailure, id: JsonRpcId) -> Result<Bytes, MessageEncodeError> {
+    encode_message(&map_json_rpc_error(failure, id), Vec::new())
 }
 
 /// Answers a call whose answer could not be written: one past its cap gets the error response its

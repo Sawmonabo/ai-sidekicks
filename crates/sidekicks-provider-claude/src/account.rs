@@ -15,14 +15,14 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::account::command::preferred_guest;
-use sidekicks_provider::account::credential_home::CredentialHome;
+use sidekicks_provider::account::credential_home::{CredentialHome, home_account};
 use sidekicks_provider::account::read_folder::{ReadFolder, run_in_read_folder};
 use sidekicks_provider::account::registry::ProviderAccountRegistry;
 use sidekicks_provider::driver::contract::account::{
     MemoryImportStore, ProviderAccountLegs, ProviderHomeSetupLegs, ProviderMemoryImportLegs,
     ProviderObserveLegs, ProviderSignInHandle, ProviderSignInLegs, ProviderSignInObservation,
-    ProviderSwitchLegs, ProviderTokenLimitsLegs, ProviderTokenStatusLegs, ProviderWindowTurnLegs,
-    SessionAccountMove, SessionToMove, SwitchMovesAccepted,
+    ProviderSignInStart, ProviderSwitchLegs, ProviderTokenLimitsLegs, ProviderTokenStatusLegs,
+    ProviderWindowTurnLegs, SessionAccountMove, SessionToMove, SwitchMovesAccepted,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::ports::DriverPorts;
@@ -67,10 +67,47 @@ mod window_start;
 struct ClaudeAccountProcessSources(HelperModeServices);
 
 // The sign-in's configuration must be the same when its process exits and the broker reads
-// who signed in. A guest does not need a permanent account home until the first session.
+// who signed in. Until admission only the credential store belongs to the new account.
+struct CompletedLogin {
+    home: CredentialHome,
+    command: ClaudeAccountCommand,
+}
+
 struct ClaudeAccountCommand {
     executable: ResolvedProviderExecutable,
     temporary: Option<ReadFolder>,
+}
+
+impl ClaudeAccountCommand {
+    // Recheck the mounted credential home and the configuration selected at launch
+    // before trusting either a process or its answer.
+    async fn verify(
+        &self,
+        sources: &ClaudeAccountProcessSources,
+        folders: &ProviderAccountFolders,
+    ) -> Result<(), DriverError> {
+        folders.verify().await.map_err(crate::lifecycle::internal)?;
+        if let Some(guest) = &self.executable.guest {
+            let account =
+                home_account(&folders.configuration_folder).map_err(crate::lifecycle::internal)?;
+            guest
+                .check_account_home(&sources.0.spawner, &DESCRIPTOR, &account)
+                .await?;
+        }
+        if let Some(folder) = &self.temporary {
+            let (selected, _) = sources
+                .command_folders(&self.executable, folders)
+                .await
+                .map_err(crate::lifecycle::internal)?;
+            if selected != folder.path() {
+                return Err(crate::lifecycle::internal(io::Error::from(
+                    io::ErrorKind::NotFound,
+                )));
+            }
+            folder.verify().await?;
+        }
+        Ok(())
+    }
 }
 
 /// What Claude Code's account legs start their processes from: the sources every Claude Code
@@ -82,7 +119,7 @@ struct ClaudeAccountCommand {
 pub(crate) struct ClaudeAccountLegs {
     sources: ClaudeAccountProcessSources,
     pool: Arc<DatabaseReadPool>,
-    finished_sign_ins: Arc<Mutex<HashMap<ProviderAccountId, ClaudeAccountCommand>>>,
+    finished_sign_ins: Arc<Mutex<HashMap<ProviderAccountId, CompletedLogin>>>,
     launcher: Arc<ClaudeProcessLauncher>,
     /// The hand-over held while a plugin and its options are installed together.
     pub(crate) own_setup: Arc<ClaudeOwnSetup>,
@@ -236,21 +273,22 @@ impl ProviderMemoryImportLegs for ClaudeAccountLegs {
 }
 
 impl ProviderSignInLegs for ClaudeAccountLegs {
-    fn start_sign_in(
-        &self,
+    fn start_sign_in<'call>(
+        &'call self,
         provider_account_id: ProviderAccountId,
         home: CredentialHome,
         arm: ProviderSignInArm,
-    ) -> BoxFuture<'_, Result<ProviderSignInHandle, DriverError>> {
-        sign_in::start_claude_sign_in(self, provider_account_id, home, arm).boxed()
+        start: &'call mut ProviderSignInStart,
+    ) -> BoxFuture<'call, Result<ProviderSignInHandle, DriverError>> {
+        sign_in::start_claude_sign_in(self, provider_account_id, home, arm, start).boxed()
     }
 
-    fn observe_sign_in(
+    fn finish_sign_in(
         &self,
         provider_account_id: ProviderAccountId,
-        home: CredentialHome,
-    ) -> BoxFuture<'_, Result<ProviderSignInObservation, DriverError>> {
-        sign_in::observe_claude_sign_in(self, provider_account_id, home).boxed()
+        home: Option<CredentialHome>,
+    ) -> BoxFuture<'_, Result<Option<ProviderSignInObservation>, DriverError>> {
+        sign_in::finish_claude_sign_in(self, provider_account_id, home).boxed()
     }
 }
 
@@ -304,7 +342,7 @@ impl ClaudeAccountLegs {
         async move {
             let stopping = self.stop_account_sessions(&account);
             self.own_setup.forget_account(&account).await;
-            if let Some(folder) = command.and_then(|command| command.temporary) {
+            if let Some(folder) = command.and_then(|login| login.command.temporary) {
                 folder.remove().await;
             }
             let forgotten = if owner.is_some_and(|id| id == DESCRIPTOR.provider_id()) {
@@ -435,7 +473,19 @@ impl ClaudeAccountProcessSources {
         guest: Option<Arc<GuestHome>>,
         folders: &ProviderAccountFolders,
     ) -> Result<(), DriverError> {
-        let command = self.resolve_account_command(guest, folders).await?;
+        let command = if guest.is_some() {
+            self.resolve_sign_in_command(guest, folders).await?
+        } else {
+            let home = ClaudeAccountFolders::from(folders);
+            let executable = self
+                .resolve_build_on(None, ClaudeProcessHome::Account { folders: &home })
+                .await?;
+            ClaudeAccountCommand {
+                executable,
+                temporary: None,
+            }
+        };
+        command.verify(self, folders).await?;
         let answer = sign_out::sign_out_claude_home(self, &command.executable, folders).await;
         if let Some(folder) = command.temporary {
             folder.remove().await;
@@ -443,25 +493,21 @@ impl ClaudeAccountProcessSources {
         answer
     }
 
-    async fn resolve_account_command(
+    // Login, status and the fallback control probe must share one configuration. No
+    // pre-admission process can use a registered account's trust or personal settings.
+    async fn resolve_sign_in_command(
         &self,
         guest: Option<Arc<GuestHome>>,
         folders: &ProviderAccountFolders,
     ) -> Result<ClaudeAccountCommand, DriverError> {
-        let Some(guest) = guest else {
-            let folders = ClaudeAccountFolders::from(folders);
-            let executable = self
-                .resolve_build_on(None, ClaudeProcessHome::Account { folders: &folders })
-                .await?;
-            return Ok(ClaudeAccountCommand {
-                executable,
-                temporary: None,
-            });
-        };
-        let temporary =
-            ReadFolder::create(&self.0.data_folder, Some(&guest), &["claude", "sign-in"]).await?;
+        let temporary = ReadFolder::create(
+            &self.0.data_folder,
+            guest.as_deref(),
+            &["claude", "sign-in"],
+        )
+        .await?;
         let executable = self
-            .resolve_read_build(Some(&guest), temporary.path(), folders)
+            .resolve_read_build(guest.as_ref(), temporary.path(), folders)
             .await?;
         Ok(ClaudeAccountCommand {
             executable,
@@ -476,9 +522,16 @@ impl ClaudeAccountProcessSources {
         folders: &ProviderAccountFolders,
     ) -> Result<ResolvedProviderExecutable, DriverError> {
         let store = match guest {
-            Some(guest) => guest
-                .mounted_path(&self.0.data_folder, &folders.credential_store_folder)
-                .map_err(|error| DriverError::Internal(Box::new(error)))?,
+            Some(guest) => {
+                let account = home_account(&folders.configuration_folder)
+                    .map_err(crate::lifecycle::internal)?;
+                guest
+                    .check_account_home(&self.0.spawner, &DESCRIPTOR, &account)
+                    .await?;
+                guest
+                    .mounted_path(&self.0.data_folder, &folders.credential_store_folder)
+                    .map_err(crate::lifecycle::internal)?
+            }
             None => folders.credential_store_folder.clone(),
         };
         self.resolve_build_on(
@@ -497,9 +550,13 @@ impl ClaudeAccountProcessSources {
         executable: &ResolvedProviderExecutable,
         folders: &ProviderAccountFolders,
     ) -> io::Result<(PathBuf, PathBuf)> {
-        if executable.guest.is_some() {
-            let folder = claude_config_folder(&executable.environment, PathRules::Posix)
-                .expect("the sign-in command has a temporary configuration folder");
+        let rules = executable
+            .guest
+            .as_ref()
+            .map_or(PathRules::NATIVE, |_| PathRules::Posix);
+        let folder = claude_config_folder(&executable.environment, rules)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        if executable.guest.is_some() || folder != folders.configuration_folder {
             return Ok((folder.clone(), folder));
         }
         let scratch = compose_claude_scratch_folder(

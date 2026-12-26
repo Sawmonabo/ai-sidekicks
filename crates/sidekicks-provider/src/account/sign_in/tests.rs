@@ -13,8 +13,9 @@ use sidekicks_contracts::provider::account::record::{
     ProviderAuthMode, ProviderSignInOutcome,
 };
 use sidekicks_contracts::provider::account::sign_in::{
-    NewAccountSignIn, PROVIDER_SIGN_IN_CODE_MAX_LEN, ProviderAccountSignInRequest,
-    ProviderSignInArm, RegisteredAccountSignIn,
+    NewAccountSignIn, PROVIDER_SIGN_IN_CODE_MAX_LEN, ProviderAccountSignInAttemptCancelResponse,
+    ProviderAccountSignInRequest, ProviderAccountSignInResponse, ProviderSignInArm,
+    RegisteredAccountSignIn,
 };
 use sidekicks_contracts::sign_in_attempt::{SignInAttemptCancelStatus, SignInCodeSubmitStatus};
 use sidekicks_contracts::web_address::HttpsAddress;
@@ -40,7 +41,7 @@ use crate::account::registry::{
 };
 use crate::driver::contract::account::{
     ProviderAccountLegs, ProviderSignInEnd, ProviderSignInHandle, ProviderSignInInput,
-    ProviderSignInLegs, ProviderSignInObservation,
+    ProviderSignInLegs, ProviderSignInObservation, ProviderSignInStart,
 };
 use crate::driver::contract::error::DriverError;
 use crate::driver::schema::schema_parts;
@@ -154,13 +155,37 @@ impl ProviderSignInInput for ScriptedInput {
     }
 }
 
-impl ProviderSignInLegs for ScriptedLegs {
-    fn start_sign_in(
+impl ProviderSignInBroker {
+    /// These callers take the challenge directly, without a gateway writer.
+    pub(crate) async fn start(
         &self,
+        request: ProviderAccountSignInRequest,
+        origin: SignInOrigin,
+    ) -> Result<ProviderAccountSignInResponse, ProviderSignInError> {
+        let (written, receipt) = tokio::sync::oneshot::channel();
+        let response = self
+            .start_on_connection(
+                request,
+                origin,
+                tokio_util::sync::CancellationToken::new(),
+                receipt,
+            )?
+            .await?;
+        written
+            .send(())
+            .expect("the broker waits for the challenge");
+        Ok(response)
+    }
+}
+
+impl ProviderSignInLegs for ScriptedLegs {
+    fn start_sign_in<'call>(
+        &'call self,
         provider_account_id: ProviderAccountId,
         home: CredentialHome,
         _arm: ProviderSignInArm,
-    ) -> BoxFuture<'_, Result<ProviderSignInHandle, DriverError>> {
+        _start: &'call mut ProviderSignInStart,
+    ) -> BoxFuture<'call, Result<ProviderSignInHandle, DriverError>> {
         lock(&self.homes).push(home.path().to_owned());
         if matches!(self.status, Status::Unsupported) {
             let refusal = DomainError::new(
@@ -202,18 +227,21 @@ impl ProviderSignInLegs for ScriptedLegs {
         async move { Ok(handle) }.boxed()
     }
 
-    fn observe_sign_in(
+    fn finish_sign_in(
         &self,
         _provider_account_id: ProviderAccountId,
-        _home: CredentialHome,
-    ) -> BoxFuture<'_, Result<ProviderSignInObservation, DriverError>> {
+        home: Option<CredentialHome>,
+    ) -> BoxFuture<'_, Result<Option<ProviderSignInObservation>, DriverError>> {
         let status = self.status;
         async move {
+            if home.is_none() {
+                return Ok(None);
+            }
             match status {
-                Status::Read { is_account_named } => Ok(ProviderSignInObservation::read_now(
+                Status::Read { is_account_named } => Ok(Some(ProviderSignInObservation::read_now(
                     Some(OBSERVED_AUTH_MODE),
                     is_account_named,
-                )),
+                ))),
                 Status::Unreadable | Status::Unsupported => {
                     Err(DriverError::Internal(PROMPT_LINE.into()))
                 }
@@ -322,7 +350,7 @@ fn refusal_of(error: ProviderSignInError) -> (RefusalCode, Option<serde_json::Va
 // event is appended. Killed by a row inserted at the start, by a raw line forwarded as the failure
 // text, by the provider's own reason for a failed flow dropped or passing a code or an address
 // through, by a code written before the prompt or twice, by a failed new account keeping its home
-// or its minted mark, by a start that failed before showing an address signing its home out, by
+// or its minted mark, by a start that failed before launch signing its home out, by
 // the home held across the flow or after it, by a written row not published, and by the reported
 // kind not written or an earlier kind kept over it, a registered account's included. A second
 // start on a registered account with an open attempt (the case `is_replaced`) is not refused: it
@@ -426,7 +454,7 @@ async fn one_sign_in_attempt_settles_as_its_end_says(
         assert!(!homes[0].exists(), "a refused new account keeps no home");
         assert!(
             sign_outs.signed_out().is_empty(),
-            "no address showed, so none signs out"
+            "the provider never launched, so no sign-out is needed"
         );
         let marks = read_minted_homes(data_folder.path()).expect("the marks read");
         assert!(
@@ -489,7 +517,10 @@ async fn one_sign_in_attempt_settles_as_its_end_says(
         assert_eq!(second.account_id, flow.account_id);
     } else if end == ProviderSignInEnd::Canceled {
         let canceled = broker.cancel(&attempt_id).await.expect("a cancel");
-        assert_eq!(canceled, SignInAttemptCancelStatus::Canceled);
+        assert_eq!(
+            canceled,
+            ProviderAccountSignInAttemptCancelResponse::Canceled {}
+        );
     } else {
         flow.finish(end.clone());
     }
@@ -541,9 +572,12 @@ async fn one_sign_in_attempt_settles_as_its_end_says(
         assert!(watched.is_empty(), "{watched:?}");
     }
 
-    // The ended attempt takes no code and no cancel.
+    // The ended attempt takes no code and reports its outcome on a late cancel.
     let late_cancel = broker.cancel(&attempt_id).await.expect("a cancel");
-    assert_eq!(late_cancel, SignInAttemptCancelStatus::NotFound);
+    assert_eq!(
+        late_cancel,
+        ProviderAccountSignInAttemptCancelResponse::Completed { outcome }
+    );
     let late_code = broker.submit_code(&attempt_id, code(CODE)).await;
     assert_eq!(
         late_code.expect("a submit"),
@@ -665,7 +699,7 @@ async fn a_sign_in_whose_home_changed_under_it_writes_nothing() {
         let settling_cancel = broker.cancel(&started.attempt_id).await;
         assert_eq!(
             settling_cancel.expect("a cancel"),
-            SignInAttemptCancelStatus::NotFound
+            ProviderAccountSignInAttemptCancelResponse::Settling {}
         );
         drop(reset_hold);
     };
@@ -755,7 +789,10 @@ async fn a_cancel_while_the_flow_starts_cancels_it_once_started() {
         canceled_while_starting
     );
 
-    assert_eq!(canceled, SignInAttemptCancelStatus::Canceled);
+    assert_eq!(
+        canceled,
+        ProviderAccountSignInAttemptCancelResponse::Canceled {}
+    );
     assert_eq!(started.expect("the sign-in starts").attempt_id, attempt_id);
     let ProviderAccountNotification::SignInCompleted { outcome, .. } =
         next_notification(&mut published).await

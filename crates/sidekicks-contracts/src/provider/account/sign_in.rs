@@ -17,12 +17,10 @@ use crate::jsonrpc::refusal::RefusalCode;
 use crate::keychain::KeychainRefusalCause;
 use crate::provider::account::record::{
     BillingMode, CredentialGeneration, DisplayLabel, PROVIDER_SIGN_IN_ATTEMPT_ID_MAX_LEN,
-    ProviderAccount, ProviderAccountHealthState, ProviderAccountId,
+    ProviderAccount, ProviderAccountHealthState, ProviderAccountId, ProviderSignInOutcome,
 };
 use crate::provider::id::ProviderId;
-use crate::sign_in_attempt::{
-    REDACTED_TEXT_MARKER, SignInAttemptCancelStatus, SignInCodeSubmitStatus,
-};
+use crate::sign_in_attempt::{REDACTED_TEXT_MARKER, SignInCodeSubmitStatus};
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::web_address::HttpsAddress;
 use crate::wire::Never;
@@ -400,15 +398,24 @@ pub struct ProviderAccountSignInAttemptCancelRequest {
     pub attempt_id: FreeFormText<PROVIDER_SIGN_IN_ATTEMPT_ID_MAX_LEN>,
 }
 
-/// How the cancel ended.
+/// The broker's answer to Stop, including the outcome when the provider finished first.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate,
 )]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(tag = "status", rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
-pub struct ProviderAccountSignInAttemptCancelResponse {
-    /// The outcome.
-    pub status: SignInAttemptCancelStatus,
+pub enum ProviderAccountSignInAttemptCancelResponse {
+    /// The provider accepted the cancel.
+    Canceled {},
+    /// The provider finished first. Wait for the broker's completion.
+    Settling {},
+    /// The broker settled this attempt before the cancel arrived.
+    Completed {
+        /// The same outcome carried by the completion notification.
+        outcome: ProviderSignInOutcome,
+    },
+    /// The broker has no result for this attempt. Its outcome is unknown.
+    NotFound {},
 }
 
 /// Sends the code a Claude Code sign-in page shows to the sign-in waiting for it, after

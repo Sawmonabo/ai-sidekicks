@@ -1,13 +1,9 @@
-import type {
-  ProviderAccountSignInRequest,
-  ProviderAccountSignInResponse,
-} from "@ai-sidekicks/contracts/provider/account/sign-in";
+import type { ProviderAccountSignInRequest } from "@ai-sidekicks/contracts/provider/account/sign-in";
 
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
 import { Emitter } from "#renderer/lib/emitter.js";
-import type { Refusal } from "#renderer/lib/refusal/contract.js";
-import { GenerationLatch } from "#renderer/lib/reads/generation-latch.js";
+import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import type {
   ProviderSignInCodeRequest,
   ProviderSignInCompletion,
@@ -18,11 +14,17 @@ import {
   IDLE_PROVIDER_SIGN_IN_FLOW,
   flowAfterSignInCompleted,
   signInTargetKey,
+  type ProviderAccountSignInCancelCall,
   type ProviderSignInFlowState,
   type ProviderSignInStartOutcome,
 } from "./flow.js";
 
-const PROVIDER_SIGN_IN_FLOW_KEY = "brokered-sign-in";
+/** A new start needs room to correlate its reply and any earlier notifications. */
+export const SIGN_IN_START_LIMIT = refuse(
+  "provider-account-sign-in",
+  "sign-in-start-limit",
+  "Wait for a sign-in request to finish",
+);
 
 /** The active attempt and what each other control has to say about its last attempt. */
 export interface ProviderSignInFlowTrackerSnapshot {
@@ -37,7 +39,7 @@ export interface ProviderSignInFlowTrackerOptions {
   readonly startProviderSignIn: (
     target: ProviderAccountSignInRequest,
   ) => Promise<ProviderSignInStartOutcome>;
-  readonly cancelProviderSignIn: (attempt: ProviderAccountSignInResponse) => Promise<void>;
+  readonly cancelProviderSignIn: ProviderAccountSignInCancelCall;
   readonly onFlowSettled: () => void;
 }
 
@@ -45,9 +47,11 @@ export interface ProviderSignInFlowTrackerOptions {
 export class ProviderSignInFlowTracker {
   readonly #options: ProviderSignInFlowTrackerOptions;
   readonly #changes = new Emitter<void>("sign-in flow change");
-  readonly #flows = new GenerationLatch();
+  readonly #openings: Opening[] = [];
+  // A hidden card can still finish. Keep its request and ID, never its challenge or code.
+  readonly #latest = new Map<string, Opening>();
   readonly #early = new Map<string, ProviderSignInCompletion | ProviderSignInCodeRequest>();
-  #previous: ProviderSignInStartOutcome | undefined;
+  #active: ActiveAttempt | undefined;
   #snapshot: ProviderSignInFlowTrackerSnapshot = {
     flow: IDLE_PROVIDER_SIGN_IN_FLOW,
     prompt: undefined,
@@ -72,108 +76,87 @@ export class ProviderSignInFlowTracker {
     return this.#changes.subscribe(sink);
   }
 
-  /** Ignore a double press on the same control, but always let another control start. */
+  /** Admit each start before calling the service, including when another reply is outstanding. */
   public start(target: ProviderAccountSignInRequest): void {
     const key = signInTargetKey(target);
     if (this.#isDisposed || runningSignInKey(this.#snapshot) === key) return;
-    this.#early.clear();
-    const claim = this.#flows.supersedeAndClaim(this, PROVIDER_SIGN_IN_FLOW_KEY);
-    const { flow } = this.#snapshot;
-    if (flow.kind === "live") this.#previous = flow;
-    const refusalByTarget = new Map(this.#snapshot.refusalByTarget);
+    const refusalByTarget = this.#withoutRefusal(key);
     const replaced = new Set(this.#snapshot.replaced);
-    refusalByTarget.delete(key);
     replaced.delete(key);
-    this.#publish({ flow: { kind: "starting", target }, refusalByTarget, replaced });
+    if (this.#openings.length >= PROVIDER_QUOTA_PENDING_NOTIFICATION_CAP) {
+      refusalByTarget.set(key, SIGN_IN_START_LIMIT);
+      this.#publish({ refusalByTarget, replaced }, this.#snapshot.flow);
+      return;
+    }
+    const opening = { target };
+    this.#latest.delete(key);
+    this.#latest.set(key, opening);
+    if (this.#latest.size > PROVIDER_QUOTA_PENDING_NOTIFICATION_CAP) {
+      // Starts still awaiting a reply need their correlation even as newer calls finish.
+      for (const [olderKey, request] of this.#latest) {
+        if (request.attemptId === undefined) continue;
+        this.#latest.delete(olderKey);
+        break;
+      }
+    }
+    if (this.#active && !this.#visibleOpening()) {
+      // If this card returns after a refusal, its browser handoff has already happened.
+      this.#active.flow = { ...this.#active.flow, hasShownChallenge: true };
+      this.#active.restart = false;
+    }
+    this.#openings.push(opening);
+    this.#publish({ refusalByTarget, replaced });
     void this.#options.startProviderSignIn(target).then(
-      (outcome) => {
-        if (!claim.isCurrent) {
-          // An even newer start landed before this one received its attempt id.
-          if (!this.#isDisposed && runningSignInKey(this.#snapshot) !== key) {
-            this.#markReplaced(key);
-          }
-          return;
-        }
-        if (this.#previous !== undefined) {
-          const previousKey = signInTargetKey(this.#previous.target);
-          if (previousKey !== key) this.#markReplaced(previousKey);
-          this.#previous = undefined;
-        }
-        const early = this.#early.get(outcome.attempt.attemptId);
-        this.#early.clear();
-        if (early?.kind === "signInCompleted") {
-          claim.release();
-          this.#settleEndedFlow(flowAfterSignInCompleted(early, target));
-          return;
-        }
-        const pending = this.#snapshot.flow;
-        const recovery = pending.kind === "starting" ? pending.recovery : undefined;
-        this.#publish({ flow: recovery ? { ...outcome, recovery } : outcome, prompt: early });
-      },
-      (error: unknown) => {
-        claim.settle(() => {
-          this.#early.clear();
-          const refusal = coerceToRefusal(error, "provider-account-sign-in", "sign-in-call-failed");
-          const failure = readSignInFailure(refusal);
-          // A refusal before the broker took its slot leaves the old attempt usable.
-          const previous = this.#previous;
-          this.#previous = undefined;
-          if (previous === undefined) claim.release();
-          if (failure !== undefined && previous === undefined) {
-            this.#publish({ flow: { kind: "unfinished", target, ...failure }, prompt: undefined });
-          } else {
-            this.#publish({
-              flow: previous ?? IDLE_PROVIDER_SIGN_IN_FLOW,
-              prompt: previous === undefined ? undefined : this.#snapshot.prompt,
-              refusalByTarget: new Map(this.#snapshot.refusalByTarget).set(key, refusal),
-            });
-          }
-        });
-      },
+      (outcome) => this.#opened(opening, outcome),
+      (error: unknown) => this.#refused(opening, error),
     );
   }
 
   /** End this window's attempt without leaving a failure on its row. */
   public cancel(): void {
-    this.#cancelThen(() => undefined);
+    this.#cancel(false);
   }
 
-  /** Restart a sign-in after its cancel has settled, unless a late success got there first. */
+  /** A late success settles a requested restart without starting another flow. */
   public signInAgain(): void {
     const { flow } = this.#snapshot;
     if (flow.kind === "expired") this.start(flow.target);
-    if (flow.kind === "live") this.#cancelThen(() => this.start(flow.target));
+    if (flow.kind === "live") this.#cancel(true);
   }
 
   /** A lost notification cannot be reconstructed from the account's current health. */
   public noteSubscriptionReopened(): void {
     if (this.#isDisposed) return;
-    const { flow } = this.#snapshot;
-    if (this.#previous && !this.#previous.recovery) {
-      this.#previous = { ...this.#previous, recovery: "reopened" };
+    if (!this.#active && !this.#visibleOpening()) return;
+    for (const opening of this.#openings) opening.reopened = true;
+    if (this.#active) {
+      // A lost cancel reply must leave the person a way to ask again.
+      this.#active = {
+        ...this.#active,
+        flow: { ...this.#active.flow, kind: "live", recovery: "reopened" },
+      };
     }
-    if ((flow.kind === "starting" || "attempt" in flow) && !flow.recovery) {
-      this.#publish({ flow: { ...flow, recovery: "reopened" } });
-    }
+    this.#publish();
   }
 
   /** The service wasn't waiting for this code. Another prompt or the end can still arrive. */
   public noteCodeNotFound(prompt: ProviderSignInCodeRequest): void {
-    const { flow } = this.#snapshot;
-    if (this.#isDisposed || this.#snapshot.prompt !== prompt || flow.kind !== "live") return;
-    this.#publish({ flow: { ...flow, recovery: "codeNotSent" }, prompt: undefined });
+    const active = this.#active;
+    if (this.#isDisposed || active?.prompt !== prompt || active.flow.kind !== "live") return;
+    active.flow = { ...active.flow, recovery: "codeNotSent" };
+    active.prompt = undefined;
+    this.#publish();
   }
 
   /** Only the card for the named attempt can draw a code field. */
   public noteCodeRequested(prompt: ProviderSignInCodeRequest): void {
     if (this.#isDisposed) return;
-    const { flow } = this.#snapshot;
-    if ("attempt" in flow && flow.attempt.attemptId === prompt.attemptId) {
-      this.#publish({ flow: { ...flow, recovery: undefined }, prompt });
-    } else if (this.#previous?.attempt.attemptId === prompt.attemptId) {
-      this.#previous = { ...this.#previous, recovery: undefined };
-      this.#publish({ prompt });
-    } else if (flow.kind === "starting") {
+    const active = this.#active;
+    if (active?.flow.attempt.attemptId === prompt.attemptId) {
+      active.flow = { ...active.flow, recovery: undefined };
+      active.prompt = prompt;
+      this.#publish();
+    } else if (this.#visibleOpening()) {
       this.#holdUntilStart(prompt);
     }
   }
@@ -181,35 +164,112 @@ export class ProviderSignInFlowTracker {
   /** Correlate the tail by attempt id, including a completion that beat its start reply. */
   public noteSignInCompleted(completion: ProviderSignInCompletion): void {
     if (this.#isDisposed) return;
-    if (this.#previous?.attempt.attemptId === completion.attemptId) {
-      const key = signInTargetKey(this.#previous.target);
-      this.#previous = undefined;
-      if (completion.outcome === "failed" && runningSignInKey(this.#snapshot) !== key) {
-        this.#markReplaced(key);
+    if (this.#active?.flow.attempt.attemptId === completion.attemptId) {
+      this.#end(this.#active, completion);
+      return;
+    }
+    for (const [key, request] of this.#latest) {
+      if (request.attemptId === completion.attemptId) {
+        this.#endHidden(key, completion);
+        return;
       }
-      return;
     }
-    const { flow } = this.#snapshot;
-    if (flow.kind === "starting") {
-      this.#holdUntilStart(completion);
-      return;
-    }
-    if (!("attempt" in flow) || flow.attempt.attemptId !== completion.attemptId) return;
-    // A pending restart still needs its cancel reply to issue the next start.
-    if (flow.kind !== "canceling" || completion.outcome === "succeeded") {
-      this.#flows.supersedeAll();
-    }
-    this.#settleEndedFlow(flowAfterSignInCompleted(completion, flow.target));
+    if (this.#openings.length > 0) this.#holdUntilStart(completion);
   }
 
   /** A settlement after the page is gone installs nothing. */
   public dispose(): void {
     this.#isDisposed = true;
-    this.#flows.supersedeAll();
+    this.#active = undefined;
+    this.#openings.length = 0;
+    this.#latest.clear();
+    this.#early.clear();
   }
 
-  // Only the last event for an attempt matters. A completion closes any preceding prompt.
+  // An accepted start replaces only its predecessors. A newer request may still fail,
+  // in which case this attempt and any prompt it received must be available again.
+  #opened(opening: Opening, outcome: ProviderSignInStartOutcome): void {
+    if (this.#isDisposed) return;
+    const key = signInTargetKey(opening.target);
+    opening.attemptId = outcome.attempt.attemptId;
+    const early = this.#early.get(opening.attemptId);
+    this.#early.delete(opening.attemptId);
+    const index = this.#openings.indexOf(opening);
+    if (index < 0) return;
+    this.#openings.splice(index, 1);
+    if (opening.displaced) {
+      if (this.#latest.get(key) === opening && early?.kind === "signInCompleted") {
+        this.#endHidden(key, early);
+      }
+      return;
+    }
+    // Earlier calls still count against the limit until their own replies arrive.
+    for (const previous of this.#openings.slice(0, index)) previous.displaced = true;
+    const replaced = new Set(this.#snapshot.replaced);
+    replaced.delete(key);
+    const active: ActiveAttempt = {
+      flow: opening.reopened ? { ...outcome, recovery: "reopened" } : outcome,
+      prompt: early?.kind === "signInCodeRequested" ? early : undefined,
+      restart: false,
+    };
+    this.#active = active;
+    if (early?.kind === "signInCompleted") {
+      this.#end(active, early, replaced);
+    } else {
+      this.#publish({ refusalByTarget: this.#withoutRefusal(key), replaced });
+    }
+  }
+
+  #withoutRefusal(key: string): Map<string, Refusal> {
+    const remaining = new Map(this.#snapshot.refusalByTarget);
+    remaining.delete(key);
+    for (const [target, refusal] of remaining) {
+      if (refusal === SIGN_IN_START_LIMIT) remaining.delete(target);
+    }
+    return remaining;
+  }
+
+  #refused(opening: Opening, error: unknown): void {
+    const { target } = opening;
+    const key = signInTargetKey(target);
+    const isLatest = this.#latest.get(key) === opening;
+    if (isLatest) this.#latest.delete(key);
+    const index = this.#openings.indexOf(opening);
+    if (index < 0) return;
+    this.#openings.splice(index, 1);
+    if (opening.displaced) return;
+    // A late start refusal cannot describe a newer request or a restored live card's cancel.
+    if (!isLatest || (this.#active && signInTargetKey(this.#active.flow.target) === key)) {
+      this.#publish();
+      return;
+    }
+    const refusal = coerceToRefusal(error, "provider-account-sign-in", "sign-in-call-failed");
+    const failure = readSignInFailure(refusal);
+    if (failure && !this.#active && !this.#visibleOpening()) {
+      this.#publish({}, { kind: "unfinished", target, ...failure });
+      return;
+    }
+    const refusalByTarget = this.#withoutRefusal(key);
+    refusalByTarget.set(key, refusal);
+    this.#publish({ refusalByTarget });
+  }
+
+  #visibleOpening(): Opening | undefined {
+    return this.#openings.findLast((request) => !request.displaced);
+  }
+
+  #endHidden(key: string, completion: ProviderSignInCompletion): void {
+    this.#latest.delete(key);
+    const replaced = new Set(this.#snapshot.replaced);
+    if (completion.outcome === "failed") replaced.add(key);
+    else replaced.delete(key);
+    this.#publish({ refusalByTarget: this.#withoutRefusal(key), replaced }, this.#snapshot.flow);
+    this.#options.onFlowSettled();
+  }
+
+  // A completion closes any preceding prompt. Other windows share this notification stream.
   #holdUntilStart(event: ProviderSignInCodeRequest | ProviderSignInCompletion): void {
+    if (this.#early.get(event.attemptId)?.kind === "signInCompleted") return;
     this.#early.delete(event.attemptId);
     this.#early.set(event.attemptId, event);
     if (this.#early.size > PROVIDER_QUOTA_PENDING_NOTIFICATION_CAP) {
@@ -218,49 +278,98 @@ export class ProviderSignInFlowTracker {
     }
   }
 
-  #markReplaced(key: string): void {
-    this.#publish({ replaced: new Set(this.#snapshot.replaced).add(key) });
-  }
-
-  #cancelThen(afterEnded: () => void): void {
+  #cancel(restart: boolean): void {
     const { flow } = this.#snapshot;
-    if (this.#isDisposed || flow.kind !== "live") return;
-    const { target, attempt } = flow;
-    const round = this.#flows.currentClaim(this, PROVIDER_SIGN_IN_FLOW_KEY);
-    this.#publish({ flow: { ...flow, kind: "canceling" } });
-    void this.#options.cancelProviderSignIn(attempt).then(
-      () => {
-        round.settle(() => {
-          this.#flows.supersedeAll();
-          if (this.#snapshot.flow.kind === "canceling") {
-            this.#settleEndedFlow(IDLE_PROVIDER_SIGN_IN_FLOW);
-          }
-          afterEnded();
-        });
+    if (this.#isDisposed || flow.kind !== "live" || !this.#active) return;
+    const active: ActiveAttempt = {
+      ...this.#active,
+      flow: { ...flow, kind: "canceling" },
+      restart,
+    };
+    this.#active = active;
+    const key = signInTargetKey(flow.target);
+    this.#publish({ refusalByTarget: this.#withoutRefusal(key) });
+    void this.#options.cancelProviderSignIn({ attemptId: flow.attempt.attemptId }).then(
+      (answer) => {
+        if (this.#active !== active) return;
+        switch (answer.status) {
+          case "settling":
+            // A retry can recover the outcome if the final notification was lost.
+            active.flow = { ...active.flow, kind: "live", recovery: "settling" };
+            active.prompt = undefined;
+            this.#publish();
+            return;
+          case "completed":
+            this.#end(active, answer);
+            return;
+          case "canceled":
+            this.#end(active, { outcome: "canceled" });
+            return;
+          case "notFound":
+            this.#end(active);
+            return;
+        }
       },
       (error: unknown) => {
-        round.settle(() => {
-          if (this.#snapshot.flow.kind !== "canceling") return;
-          const refusal = coerceToRefusal(error, "provider-account-sign-in", "cancel-failed");
-          this.#publish({
-            flow: { ...flow, recovery: this.#snapshot.flow.recovery },
-            refusalByTarget: new Map(this.#snapshot.refusalByTarget).set(
-              signInTargetKey(target),
-              refusal,
-            ),
-          });
-        });
+        if (this.#active !== active) return;
+        active.flow = { ...active.flow, kind: "live" };
+        active.restart = false;
+        const superseded = this.#openings.some(
+          (item) => !item.displaced && signInTargetKey(item.target) === key,
+        );
+        if (superseded) return;
+        const refusal = coerceToRefusal(error, "provider-account-sign-in", "cancel-failed");
+        const refusalByTarget = new Map(this.#snapshot.refusalByTarget);
+        refusalByTarget.set(key, refusal);
+        this.#publish({ refusalByTarget });
       },
     );
   }
 
-  #settleEndedFlow(flow: ProviderSignInFlowState): void {
-    this.#publish({ flow, prompt: undefined });
+  #end(
+    active: ActiveAttempt,
+    completion?: Pick<ProviderSignInCompletion, "outcome" | "failureReason">,
+    replaced = this.#snapshot.replaced,
+  ): void {
+    const { target } = active.flow;
+    const key = signInTargetKey(target);
+    const isLatest = this.#latest.get(key)?.attemptId === active.flow.attempt.attemptId;
+    if (isLatest) this.#latest.delete(key);
+    this.#active = undefined;
+    const ended = completion
+      ? flowAfterSignInCompleted(completion, target)
+      : IDLE_PROVIDER_SIGN_IN_FLOW;
+    if (isLatest && completion?.outcome === "failed" && this.#visibleOpening()) {
+      replaced = new Set(replaced).add(key);
+    }
+    this.#publish({ refusalByTarget: this.#withoutRefusal(key), replaced }, ended);
     this.#options.onFlowSettled();
+    // An unknown result may have succeeded. Refresh and leave the next start to the person.
+    if (
+      active.restart &&
+      completion &&
+      completion.outcome !== "succeeded" &&
+      !this.#visibleOpening()
+    ) {
+      this.start(target);
+    }
   }
 
-  #publish(changes: Partial<ProviderSignInFlowTrackerSnapshot>): void {
-    this.#snapshot = { ...this.#snapshot, ...changes };
+  #publish(
+    changes: Partial<Pick<ProviderSignInFlowTrackerSnapshot, "refusalByTarget" | "replaced">> = {},
+    ended: ProviderSignInFlowState = IDLE_PROVIDER_SIGN_IN_FLOW,
+  ): void {
+    const opening = this.#visibleOpening();
+    if (this.#openings.length === 0) this.#early.clear();
+    const flow: ProviderSignInFlowState = opening
+      ? {
+          kind: "starting",
+          target: opening.target,
+          ...(opening.reopened && { recovery: "reopened" as const }),
+        }
+      : (this.#active?.flow ?? ended);
+    const prompt = opening ? undefined : this.#active?.prompt;
+    this.#snapshot = { ...this.#snapshot, ...changes, flow, prompt };
     this.#changes.emit();
   }
 }
@@ -271,4 +380,17 @@ export function runningSignInKey(snapshot: ProviderSignInFlowTrackerSnapshot): s
   return flow.kind === "starting" || flow.kind === "live" || flow.kind === "canceling"
     ? signInTargetKey(flow.target)
     : undefined;
+}
+
+interface Opening {
+  readonly target: ProviderAccountSignInRequest;
+  reopened?: boolean;
+  attemptId?: string;
+  displaced?: boolean;
+}
+
+interface ActiveAttempt {
+  flow: Extract<ProviderSignInFlowState, { kind: "live" | "canceling" }>;
+  prompt: ProviderSignInCodeRequest | undefined;
+  restart: boolean;
 }

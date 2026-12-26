@@ -32,6 +32,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
 use sidekicks_platforms::{DirectoryIdentity, KeychainSignIn};
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 use crate::account::credential_home::CredentialHome;
 use crate::account::registry::{HealthObservation, ProviderAccountRegistry};
@@ -164,28 +165,78 @@ pub trait HelperModeAccountLegs: Send + Sync {
     ) -> BoxFuture<'_, Result<(), DriverError>>;
 }
 
+/// The broker can cancel startup before a challenge exists. Once the provider may
+/// have accessed the home, even a failed start needs provider-side cleanup.
+pub struct ProviderSignInStart {
+    /// Stop preparing the sign-in and release any provider resources.
+    pub cancellation: CancellationToken,
+    /// How far the provider got if the challenge could not be returned.
+    pub(crate) progress: SignInProgress,
+}
+
+/// The provider may finish even before a usable challenge arrives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SignInProgress {
+    /// The provider has had no access to the home.
+    Preparing,
+    /// A launch may have touched this home.
+    Launched,
+    /// A successful login needs observation even though the opening failed.
+    Finished,
+}
+
+impl ProviderSignInStart {
+    /// Begin before the provider has access to the selected home.
+    pub fn new(cancellation: CancellationToken) -> Self {
+        Self {
+            cancellation,
+            progress: SignInProgress::Preparing,
+        }
+    }
+
+    /// Record the handoff just before launching the provider. Fails if the caller
+    /// has already left, in which case the provider must stay stopped.
+    pub fn launch(&mut self) -> Result<(), DriverError> {
+        if self.cancellation.is_cancelled() {
+            return Err(DriverError::Internal(
+                io::Error::from(io::ErrorKind::Interrupted).into(),
+            ));
+        }
+        self.progress = SignInProgress::Launched;
+        Ok(())
+    }
+
+    /// Retain a successful login for the broker when the challenge could not be shown.
+    pub fn finished_before_opening(&mut self) {
+        self.progress = SignInProgress::Finished;
+    }
+}
+
 /// A provider's own interactive sign-in, run in one account's home: the flow's start, and the
 /// status read that names who signed in once the flow has ended.
 pub trait ProviderSignInLegs: Send + Sync {
     /// Starts the provider's own sign-in for `provider_account_id` in `home` and no other, on
-    /// `arm`, and answers once the flow has shown what the person needs. Fails with a
-    /// `provider.account.signInUnsupported` refusal, nothing started, where the arm emits neither
-    /// an address nor a code, and with the driver's error where the flow could not start.
-    fn start_sign_in(
-        &self,
+    /// `arm`. Return a handle once the challenge is ready or the driver's error on failure.
+    /// Call [`ProviderSignInStart::launch`] before exposing the home to the provider. A launch
+    /// can require cleanup even if no challenge arrived. If the provider finished first,
+    /// retain the result and call [`ProviderSignInStart::finished_before_opening`] before
+    /// returning an opening error. Settle or return the handle even on cancellation.
+    fn start_sign_in<'call>(
+        &'call self,
         provider_account_id: ProviderAccountId,
         home: CredentialHome,
         arm: ProviderSignInArm,
-    ) -> BoxFuture<'_, Result<ProviderSignInHandle, DriverError>>;
+        start: &'call mut ProviderSignInStart,
+    ) -> BoxFuture<'call, Result<ProviderSignInHandle, DriverError>>;
 
-    /// Reads the provider's own status in `home` after a sign-in there ended: the account's
-    /// health, whether the provider named the account and the kind of sign-in it reports. Opens
-    /// no credential file. Fails with the driver's error where the status could not be read.
-    fn observe_sign_in(
+    /// Consume one completed result. With a verified home, return who signed in and
+    /// how. Without it, release the result without asking the provider to read any
+    /// account. Fails if a requested status cannot be obtained.
+    fn finish_sign_in(
         &self,
         provider_account_id: ProviderAccountId,
-        home: CredentialHome,
-    ) -> BoxFuture<'_, Result<ProviderSignInObservation, DriverError>>;
+        home: Option<CredentialHome>,
+    ) -> BoxFuture<'_, Result<Option<ProviderSignInObservation>, DriverError>>;
 }
 
 /// A started sign-in as the provider's flow reported it, parsed into typed fields and never a line

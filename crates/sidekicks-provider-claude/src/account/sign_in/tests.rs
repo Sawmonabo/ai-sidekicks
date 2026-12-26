@@ -10,7 +10,9 @@ use sidekicks_contracts::provider::account::sign_in::{
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::NO_BROWSER_OPENER;
 use sidekicks_provider::account::credential_home::CredentialHome;
-use sidekicks_provider::driver::contract::account::{ProviderSignInEnd, ProviderSignInLegs};
+use sidekicks_provider::driver::contract::account::{
+    ProviderSignInEnd, ProviderSignInLegs, ProviderSignInStart,
+};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::diagnostics::RecordedEvents;
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
@@ -100,7 +102,9 @@ async fn legs_running(root: &Path, script: String) -> ClaudeAccountLegs {
 }
 
 fn home(root: &Path) -> CredentialHome {
-    CredentialHome::at(root.join("account"))
+    let home = root.join("account");
+    std::fs::create_dir_all(home.join("store")).expect("the account's store is made");
+    CredentialHome::existing(home, Some(&crate::DESCRIPTOR)).expect("the account is selected")
 }
 
 fn code() -> FreeFormText<PROVIDER_SIGN_IN_CODE_MAX_LEN> {
@@ -125,6 +129,7 @@ async fn device_sign_in_prompts_again_without_exposing_credentials() {
             test_provider_account_id(),
             home(root.path()),
             ProviderSignInArm::DeviceCode,
+            &mut ProviderSignInStart::new(tokio_util::sync::CancellationToken::new()),
         )
         .await
         .expect("the sign-in starts");
@@ -200,6 +205,7 @@ async fn a_sign_in_address_on_another_host_refuses_and_stops_the_child() {
             test_provider_account_id(),
             home(elsewhere.path()),
             ProviderSignInArm::DeviceCode,
+            &mut ProviderSignInStart::new(tokio_util::sync::CancellationToken::new()),
         )
         .await
         .err()

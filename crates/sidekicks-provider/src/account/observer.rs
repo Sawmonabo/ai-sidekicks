@@ -806,7 +806,7 @@ impl ObserverShared {
         // A successful manual check can itself advance the generation. File its figures under
         // that generation so a newly repaired sign-in does not immediately read as stale.
         if let Some(ProviderObservation::Figures(figures)) = &reading.observation {
-            self.store_figures(account, figures, &reading.read_at)
+            self.store_figures(account, generation, figures, &reading.read_at)
                 .await?;
             self.registry.clear_read_hold(account_id).await?;
         }

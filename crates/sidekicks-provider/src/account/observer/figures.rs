@@ -10,7 +10,9 @@
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
-use sidekicks_contracts::provider::account::record::ProviderAccountNotification;
+use sidekicks_contracts::provider::account::record::{
+    CredentialGeneration, ProviderAccountNotification,
+};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{
@@ -20,23 +22,26 @@ use sidekicks_store::database::statement::{
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::observer::window_store::query_usage_windows;
 use crate::account::observer::{ObserverShared, ProviderAccountObserverError};
-use crate::account::registry::record::RECORD_IDENTITY_SQL;
 use crate::account::registry::{RegisteredAccount, refusal_or_failure};
+use crate::account::usage_turns::credential_generation_binding;
 use crate::driver::contract::account::ProviderAccountFigures;
 
 static RECORD_READ_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE provider_accounts
      SET limits_read_at = @read_at,
-         {RECORD_IDENTITY_SQL},
+         observed_account_email = COALESCE(@email, observed_account_email),
+         observed_account_plan = COALESCE(@plan, observed_account_plan),
+         observed_account_org_id = COALESCE(@org_id, observed_account_org_id),
+         observed_account_org_name = COALESCE(@org_name, observed_account_org_name),
          last_refresh_observed_at = COALESCE(@refreshed_at, last_refresh_observed_at),
          updated_at = {DATABASE_NOW_SQL}
-   WHERE account_id = @account_id AND removal_intent = 0"
+   WHERE account_id = @account_id AND credential_generation = @generation AND removal_intent = 0"
     )
 });
 
 impl ObserverShared {
-    /// Records `figures`, what a read of `account` taken at `read_at` answered: its windows as the
+    /// Records `figures` under the generation returned by the health write: its windows as the
     /// account's whole set, or as a partial set where a turn read them, then the read's time and
     /// what it reported of the account on its row, then publishes each of the account's windows as
     /// it now reads. Fails when the windows cannot be recorded or read back, and with
@@ -45,6 +50,7 @@ impl ObserverShared {
     pub(super) async fn store_figures(
         &self,
         account: &RegisteredAccount,
+        generation: CredentialGeneration,
         figures: &ProviderAccountFigures,
         read_at: &WireInstant,
     ) -> Result<(), ProviderAccountObserverError> {
@@ -67,6 +73,7 @@ impl ObserverShared {
         let mut bindings = figures.identity.bindings();
         bindings.extend([
             text_binding("@account_id", account.account_id.as_str()),
+            credential_generation_binding("@generation", generation),
             // A sparse read says nothing about windows the provider omitted.
             nullable_text_binding("@read_at", is_whole.then_some(read_at.as_str())),
             nullable_text_binding(

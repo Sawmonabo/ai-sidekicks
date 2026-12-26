@@ -10,15 +10,13 @@ use sidekicks_contracts::provider::account::sign_in::ProviderSignInArm;
 use sidekicks_platforms::{
     ChildEnd, ChildExit, NO_BROWSER_OPENER, can_open_browser, wrap_child_command,
 };
-use sidekicks_provider::child_ending::{ChildEnding, ChildEnds, stop_child};
+use sidekicks_provider::child_ending::{ChildEnding, ChildEnds};
 use sidekicks_provider::driver::HelperModeServices;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use sidekicks_provider::wsl::{self, GuestCommand};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 
-use super::STOP_GRACE;
 use crate::spawn::command::compose_claude_command;
 
 /// The variable naming the program Claude Code opens its sign-in page with.
@@ -152,16 +150,6 @@ impl SignInChild {
             Self::Guest { ends, .. } => {
                 ends.ask(end);
                 Ok(())
-            }
-        }
-    }
-
-    /// Stops a child whose address never arrived or was refused.
-    pub(super) async fn stop(&mut self) {
-        match self {
-            Self::Native(child) => stop_child(&mut **child, STOP_GRACE).await,
-            Self::Guest { ends, exit } => {
-                let _status = ends.stop_until(exit, Instant::now() + STOP_GRACE).await;
             }
         }
     }

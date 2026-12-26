@@ -88,9 +88,7 @@ export function ProvidersPage(props: {
     () =>
       new ProviderSignInFlowTracker({
         startProviderSignIn: (target) => startProviderSignIn(operations.signIn, target),
-        cancelProviderSignIn: async (attempt) => {
-          await operations.cancelSignIn({ attemptId: attempt.attemptId });
-        },
+        cancelProviderSignIn: operations.cancelSignIn,
         onFlowSettled: requestRegistryRead,
       }),
     CONTROLLER_DISPOSAL,

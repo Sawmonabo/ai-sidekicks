@@ -352,8 +352,11 @@ async fn a_sign_in_s_own_service_is_never_the_one_a_session_starts_on() {
     let sign_in = legs
         .start_sign_in(
             test_provider_account_id(),
-            CredentialHome::at(codex_home),
+            CredentialHome::existing(codex_home, Some(&DESCRIPTOR)).expect("the selected home"),
             ProviderSignInArm::DeviceCode,
+            &mut sidekicks_provider::driver::contract::account::ProviderSignInStart::new(
+                tokio_util::sync::CancellationToken::new(),
+            ),
         )
         .await
         .expect("the sign-in starts");

@@ -1,8 +1,9 @@
 import { ACCOUNT_SIGN_IN_UNFINISHED } from "@ai-sidekicks/contracts/account/sign-in";
 import type { ReactNode } from "react";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
-import { refusedActWords } from "#renderer/lib/code-words.js";
+import { failedActWords, refusedActWords } from "#renderer/lib/code-words.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import { SIGN_IN_START_LIMIT } from "../sign-in/tracker.js";
 
 /** The same control starts a new account or renews one the provider signed in before. */
 export function ProviderSignInButton(props: {
@@ -30,13 +31,17 @@ export function ProviderSignInButton(props: {
         <InlineRefusal
           code={refusal.code}
           isQuiet
-          detail={
-            refusal.code === "provider.account.signInUnsupported"
-              ? "Couldn't sign in · Not available for this account"
-              : refusedActWords(props.isSigningIn ? "cancel sign-in" : "sign in", refusal)
-          }
+          detail={signInRefusalWords(refusal, props.isSigningIn)}
         />
       )}
     </div>
   );
+}
+
+function signInRefusalWords(refusal: Refusal, isSigningIn: boolean): string {
+  if (refusal === SIGN_IN_START_LIMIT) return failedActWords("sign in", refusal.detail);
+  if (refusal.code === "provider.account.signInUnsupported") {
+    return "Couldn't sign in · Not available for this account";
+  }
+  return refusedActWords(isSigningIn ? "cancel sign-in" : "sign in", refusal);
 }
