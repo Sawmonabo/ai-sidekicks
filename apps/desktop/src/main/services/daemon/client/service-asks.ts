@@ -2,12 +2,12 @@
 // addon, which runs the ending's whole sequence, and reading a process's identity. Each is
 // answered once, an ask that threw as failed, so main's ask settles.
 
+import { validateServiceStatusFile } from "@ai-sidekicks/contracts/daemon/service-status";
 import type { ProcessIdentity } from "@ai-sidekicks/contracts/process-identity";
 
 import type { WhileSignedOut } from "#shared/daemon/status-topic.js";
 import { describeFailure } from "#shared/failure-message.js";
 
-import { readServiceStatusFile } from "../service/status-file.js";
 import type { ClientHelperAddon } from "./addon.js";
 import type { ClientHelperServiceAnswer, ClientHelperServiceAsk } from "./messages.js";
 
@@ -18,12 +18,17 @@ export async function answerServiceAsk(
 ): Promise<ClientHelperServiceAnswer> {
   try {
     switch (ask.kind) {
-      case "daemon.readStatusFile":
+      case "daemon.readStatusFile": {
+        const status = await addon.instance.readServiceStatus();
+        if (status !== null && !validateServiceStatusFile(status)) {
+          throw new Error("The background service's saved status does not match its contract.");
+        }
         return {
           kind: "daemon.statusFile",
           askId: ask.askId,
-          status: await readServiceStatusFile(addon.instance.daemonStatusFilePath()),
+          status: status ?? undefined,
         };
+      }
       case "daemon.startScheduled":
         return {
           kind: "daemon.scheduled",

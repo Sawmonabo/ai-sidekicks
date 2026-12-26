@@ -127,9 +127,11 @@ pub async fn end_daemon(
     terms: &DaemonEndingTerms,
 ) -> Result<DaemonEnd, DaemonEndingError> {
     let ended = end_reached_daemon(endpoint.clone(), verb, terms).await?;
-    run_on_blocking_thread(move || remove_stale_stopping(endpoint.status_path()?))
-        .await
-        .map_err(DaemonEndingError::StaleStopRecord)?;
+    run_on_blocking_thread(move || {
+        remove_stale_stopping(endpoint.checked_folder().map_err(io::Error::other)?)
+    })
+    .await
+    .map_err(DaemonEndingError::StaleStopRecord)?;
     Ok(ended)
 }
 

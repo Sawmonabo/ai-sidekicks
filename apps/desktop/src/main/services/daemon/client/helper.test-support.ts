@@ -1,5 +1,5 @@
 // The addon as the client helper's suites play it: their own connect and wait, the client's bounds
-// and a status file's place; none of these suites ends the service or reads a process's identity.
+// and no saved status. These suites leave the service and its process identity alone.
 
 import type { ClientHelperAddon } from "./addon.js";
 
@@ -16,7 +16,7 @@ export function scriptedAddon(
       startScheduledService: () => Promise.resolve(false),
       whileSignedOut: () => Promise.resolve(null),
       withdrawBanner: () => Promise.resolve(),
-      daemonStatusFilePath: () => "status.json",
+      readServiceStatus: () => Promise.resolve(null),
     },
     endDaemonProcess: () => Promise.reject(new Error(NO_ENDING)),
     waitForDaemonErase: () => Promise.reject(new Error(NO_ENDING)),

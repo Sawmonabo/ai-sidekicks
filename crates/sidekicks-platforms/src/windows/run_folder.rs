@@ -16,7 +16,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData;
 
-use crate::entry_identity::EntryIdentity;
+use crate::entry_identity::{EntryIdentity, require_named_entry};
 use crate::run_folder::{DaemonRunFolder, RUN_FOLDER_NAME, RunFolderRefused};
 use crate::windows::folder_security::{FolderSecurity, is_admitted};
 use crate::windows::known_folder::{known_folder, native_local_application_data};
@@ -144,7 +144,7 @@ pub fn check_private_run_folder(folder: &Path) -> Result<(), RunFolderRefused> {
         return Err(not_own_folder());
     }
     match security.first_other_account(&user).map_err(read_error)? {
-        None => Ok(()),
+        None => require_named_entry(folder, &opened).map_err(read_error),
         Some(account) => Err(RunFolderRefused::OpenToAccount {
             folder: folder.to_path_buf(),
             account,

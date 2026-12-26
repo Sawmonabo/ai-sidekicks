@@ -1,6 +1,6 @@
 // What the client helper uses of the daemon client's Node-API addon: its one connect, the wait for
 // a daemon that is starting, the client a connect answers with, the client's ending of the
-// service, a process's identity, the status file's place and the client's bounds.
+// service, a process's identity, the saved service status and the client's bounds.
 
 import type {
   DaemonClient,
@@ -41,7 +41,7 @@ export interface ClientHelperConnectAnswer {
 /**
  * What the helper uses of the addon: its one connect, its wait for a daemon that is starting, which
  * hands each answer that the daemon is repairing to `onRepairing`, the client's ending, the read of
- * a process's identity, the status file's place, and the client's two bounds.
+ * a process's identity, the saved service status, and the client's two bounds.
  */
 export interface ClientHelperAddon {
   readonly instance: {
@@ -58,8 +58,8 @@ export interface ClientHelperAddon {
     startScheduledService(program: string): Promise<boolean>;
     whileSignedOut(): Promise<unknown>;
     withdrawBanner(momentId: string): Promise<void>;
-    /** Throws when this instance has no run folder. */
-    daemonStatusFilePath(): string;
+    /** Returns null when no status exists. Rejects unsafe or unreadable records. */
+    readServiceStatus(): Promise<unknown>;
   };
   /** Takes the identity as the JSON the addon reads. */
   endDaemonProcess(processIdentityJson: string): Promise<DaemonEndingOutcome>;

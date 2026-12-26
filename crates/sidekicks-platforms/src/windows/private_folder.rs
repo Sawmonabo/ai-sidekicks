@@ -7,7 +7,7 @@ use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::FALSE;
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Security::{PSID, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
@@ -15,7 +15,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use crate::windows::file_facts::file_facts_of;
-use crate::windows::folder_security::FolderSecurity;
+use crate::windows::folder_security::{FolderSecurity, is_admitted};
 use crate::windows::process_user::{ProcessUser, UserOnlyDescriptor, read_user_sid_text};
 use crate::windows::real_path::verbatim_path;
 
@@ -66,6 +66,16 @@ pub(crate) fn verify_private_lock_file(file: &File, parent: &File) -> io::Result
 
 /// Check the actual file's owner and grants, including inherited entries.
 pub(crate) fn verify_private_file(file: &File) -> io::Result<()> {
+    verify_file_access(file, ProcessUser::has_sid)
+}
+
+/// A service run file can also belong to SYSTEM or the elevated Administrators group.
+/// Keep the same checks on links and grants as for a personal file.
+pub(crate) fn verify_run_file(file: &File) -> io::Result<()> {
+    verify_file_access(file, is_admitted)
+}
+
+fn verify_file_access(file: &File, may_own: fn(&ProcessUser, PSID) -> bool) -> io::Result<()> {
     let metadata = file.metadata()?;
     let security = FolderSecurity::read(file)?;
     let user = ProcessUser::of_this_process()?;
@@ -73,7 +83,7 @@ pub(crate) fn verify_private_file(file: &File) -> io::Result<()> {
         || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
         || file_facts_of(file)?.link_count != 1
         || security.owner.is_null()
-        || !user.has_sid(security.owner)
+        || !may_own(&user, security.owner)
         || security.first_other_account(&user)?.is_some()
     {
         return Err(io::ErrorKind::PermissionDenied.into());

@@ -15,7 +15,6 @@
 use std::fs;
 use std::future::Future;
 use std::io;
-use std::path::Path;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -194,13 +193,8 @@ impl DaemonEndpoint {
         daemon_run_folder().map(Self::new)
     }
 
-    /// The status file in the endpoint's current run folder.
-    pub(crate) fn status_path(&self) -> io::Result<&Path> {
-        Ok(&self.checked_folder().map_err(io::Error::other)?.status_path)
-    }
-
     /// Recheck the private home after a wait before using an address or file in it.
-    fn checked_folder(&self) -> Result<&DaemonRunFolder, RunFolderRefused> {
+    pub(crate) fn checked_folder(&self) -> Result<&DaemonRunFolder, RunFolderRefused> {
         if let Some(instance) = &self.isolated {
             instance
                 .run_folder()
@@ -406,7 +400,20 @@ impl DaemonConnector for DaemonEndpoint {
             })
             .await?;
         }
-        let stream = connect_local_socket(&self.run_folder.socket_path).await?;
+        let stream = match connect_local_socket(&self.run_folder.socket_path).await {
+            Ok(stream) => stream,
+            Err(error) if error.is_not_listening() && self.isolated.is_none() => {
+                // An absent socket can lead to a launch or offline work. Refuse an
+                // unsafe existing folder even when there is no token to present.
+                self.read_run_folder(|endpoint| {
+                    endpoint.run_folder.check_private_if_present()?;
+                    Ok(())
+                })
+                .await?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         // A folder another account made or can write could hold a token of its own, and on macOS
         // and Linux a socket of its own, which would then prove nothing.
         self.read_run_folder(|endpoint| {

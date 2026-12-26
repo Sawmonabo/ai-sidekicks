@@ -12,6 +12,7 @@ use serde_json::Value;
 use sidekicks_client::daemon_connection::handshake_wait::{HandshakeWaitEnd, wait_for_handshake};
 use sidekicks_client::daemon_connection::{DaemonConnection, DaemonEndpoint, HANDSHAKE_DEADLINE};
 use sidekicks_client::daemon_ending::{self, DaemonEnd, DaemonEndingTerms, DaemonEndingVerb};
+use sidekicks_client::service_status::read_service_status;
 use sidekicks_contracts::daemon::recovery::DaemonRepairingDetails;
 use sidekicks_contracts::jsonrpc::message::JsonRpcError;
 use sidekicks_platforms::service::{scheduled_service, while_signed_out, withdraw_banner};
@@ -207,19 +208,16 @@ impl DaemonInstance {
             .map_err(|error| napi::Error::from_reason(error.clone()))
     }
 
-    /// The path of the service's status file in this machine's run folder, which the daemon writes
-    /// for its clients to read while it is not answering. Fails when this system has no run folder.
-    #[napi(catch_unwind)]
-    pub fn daemon_status_file_path(&self) -> napi::Result<String> {
-        let run_folder = self
-            .instance()
-            .and_then(Instance::run_folder)
-            .map_err(|error| {
-                napi::Error::from_reason(format!(
-                    "This system has no run folder for the service: {error}"
-                ))
-            })?;
-        Ok(run_folder.status_path.to_string_lossy().into_owned())
+    /// Read this instance's private service status, returning null when no record exists.
+    /// Reject an unsafe run folder, an unreadable file or an invalid record.
+    #[napi]
+    pub async fn read_service_status(&self) -> napi::Result<Value> {
+        let instance = self.instance.clone().map_err(napi::Error::from_reason)?;
+        blocking(move || {
+            let status = read_service_status(&instance.run_folder()?).map_err(io::Error::other)?;
+            serde_json::to_value(status).map_err(io::Error::other)
+        })
+        .await
     }
 
     fn endpoint(&self, presents_token: bool) -> Result<DaemonEndpoint, Value> {

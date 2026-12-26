@@ -4,7 +4,7 @@
 
 import { type ChildProcess, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -68,7 +68,15 @@ it(
     try {
       daemon = await startDaemon(home);
       const instance = new DaemonInstance(home);
-      expect(instance.daemonStatusFilePath()).toContain(path.basename(home));
+      // Use the folder the daemon chose on this platform, without reading its token.
+      const entries = await readdir(home, { recursive: true, withFileTypes: true });
+      const token = entries.find((entry) => entry.isFile() && entry.name === "daemon.token");
+      if (token === undefined) throw new Error("The isolated daemon did not publish its token.");
+      const statusPath = path.join(token.parentPath, "service-status.json");
+      const saved = { cannotStart: { reason: "savedSessionsUnrepaired", asideFolder: home } };
+      await writeFile(statusPath, JSON.stringify(saved), { flag: "wx", mode: 0o600 });
+      expect(await instance.readServiceStatus()).toStrictEqual(saved);
+      await rm(statusPath);
       const connected = await instance.connect(true, () => {});
       expect(connected.error).toBeUndefined();
       client = connected.client!;

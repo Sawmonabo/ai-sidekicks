@@ -92,12 +92,25 @@ impl FileSnapshot {
         path: &Path,
         limit: usize,
     ) -> io::Result<Option<Self>> {
+        Self::read_isolated_checked(parent, path, limit, |_| Ok(()))
+    }
+
+    /// Read as in [`Self::read_isolated`], checking the open file's access before
+    /// reading any bytes and again before returning them. Fail on either refusal.
+    pub fn read_isolated_checked(
+        parent: &HeldFolder,
+        path: &Path,
+        limit: usize,
+        check: impl Fn(&File) -> io::Result<()>,
+    ) -> io::Result<Option<Self>> {
         let folder = path.parent().ok_or(ErrorKind::InvalidInput)?;
         let name = Path::new(path.file_name().ok_or(ErrorKind::InvalidInput)?);
         let Some((file, facts)) = parent.open_isolated_file(folder, name)? else {
             return Ok(None);
         };
+        check(&file)?;
         let snapshot = Self::read_open(file, facts, limit)?;
+        check(snapshot.file())?;
         parent.require_named_entry(folder)?;
         if entry_identity(path)?.identity != facts.identity {
             return Err(ErrorKind::NotFound.into());

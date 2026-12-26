@@ -4,6 +4,7 @@
 //! socket is the person's own named pipe. Each platform resolves the folder and checks it is
 //! private before any bind or byte.
 
+use std::fs::File;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -12,13 +13,18 @@ pub use sidekicks_contracts::daemon::lifecycle::{ISOLATED_HOME_OPTION, ISOLATED_
 
 use crate::entry_identity::EntryIdentity;
 #[cfg(unix)]
+use crate::posix::private_folder::verify_private_file as verify_run_file;
+#[cfg(unix)]
 use crate::posix::run_folder::{account_run_paths, isolated_run_folder, native_account_home};
 #[cfg(windows)]
 use crate::windows::known_folder::native_account_home;
 #[cfg(windows)]
+use crate::windows::private_folder::verify_run_file;
+#[cfg(windows)]
 use crate::windows::run_folder::{account_run_paths, check_isolated_path, isolated_run_folder};
 use crate::{
-    check_isolated_file, check_private_run_folder, daemon_run_folder, entry_identity, real_path,
+    HeldFolder, check_isolated_file, check_private_run_folder, daemon_run_folder, entry_identity,
+    real_path,
 };
 
 /// The run folder's name, and the start of the names derived from it: the folder in the session's
@@ -28,9 +34,6 @@ pub(crate) const RUN_FOLDER_NAME: &str = "ai-sidekicks";
 
 /// The session token file's name in the run folder.
 pub(crate) const SESSION_TOKEN_FILE_NAME: &str = "daemon.token";
-
-/// The service status file's name in the run folder.
-pub(crate) const SERVICE_STATUS_FILE_NAME: &str = "service-status.json";
 
 // The askpass program's socket's name in the run folder.
 const ASKPASS_SOCKET_FILE_NAME: &str = "askpass.sock";
@@ -143,13 +146,9 @@ impl DaemonInstance {
         }
         check_account_separation(home)?;
         let folder = isolated_run_folder(&home.path, home.identity)?;
-        match check_privacy(&folder.folder_path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-            Ok(()) => {
-                for name in [SESSION_TOKEN_FILE_NAME, SERVICE_STATUS_FILE_NAME] {
-                    check_isolated_file(&folder.folder_path, Path::new(name))?;
-                }
+        if folder.check_private_if_present().map_err(privacy_error)? {
+            for name in [SESSION_TOKEN_FILE_NAME, DaemonRunFolder::STATUS_FILE_NAME] {
+                check_isolated_file(&folder.folder_path, Path::new(name))?;
             }
         }
         Ok(folder)
@@ -173,14 +172,45 @@ impl IsolatedDaemonHome {
 }
 
 impl DaemonRunFolder {
+    /// The service status file's name in this folder.
+    pub const STATUS_FILE_NAME: &str = "service-status.json";
+
     /// The local socket and the two files its clients read from the run folder.
     pub(crate) fn with_socket(folder_path: PathBuf, socket_path: PathBuf) -> Self {
         Self {
             socket_path,
             token_path: folder_path.join(SESSION_TOKEN_FILE_NAME),
-            status_path: folder_path.join(SERVICE_STATUS_FILE_NAME),
+            status_path: folder_path.join(Self::STATUS_FILE_NAME),
             folder_path,
         }
+    }
+
+    /// Check a run folder even when no socket answers. A missing folder needs no creation.
+    /// Refuse any other lookup failure or a folder that is not private to this account.
+    pub fn check_private_if_present(&self) -> Result<bool, RunFolderRefused> {
+        // Only the initial no-follow lookup can establish absence. Once an entry
+        // exists, NotFound can also mean the checked directory lost its name.
+        if let Err(source) = std::fs::symlink_metadata(&self.folder_path) {
+            if source.kind() == io::ErrorKind::NotFound {
+                return Ok(false);
+            }
+            return Err(RunFolderRefused::Read {
+                folder: self.folder_path.clone(),
+                source,
+            });
+        }
+        check_private_run_folder(&self.folder_path)?;
+        Ok(true)
+    }
+
+    /// Check the selected folder and status file by identity and access before using them.
+    /// Refuse a displaced entry, another name for the file or an unsafe owner or grant.
+    pub fn verify_status_file(&self, parent: &HeldFolder, file: &File) -> io::Result<()> {
+        parent.require_named_entry(&self.folder_path)?;
+        check_privacy(&self.folder_path)?;
+        verify_run_file(file)?;
+        crate::entry_identity::require_named_entry(&self.status_path, file)?;
+        parent.require_named_entry(&self.folder_path)
     }
 
     /// The askpass socket to prepare at startup, when the platform binds one in the run folder.
@@ -206,15 +236,17 @@ fn private_home_identity(home: &Path) -> io::Result<EntryIdentity> {
 }
 
 fn check_privacy(folder: &Path) -> io::Result<()> {
-    check_private_run_folder(folder).map_err(|refusal| {
-        let kind = match &refusal {
-            RunFolderRefused::Read { source, .. } => source.kind(),
-            RunFolderRefused::NotOwnFolder { .. }
-            | RunFolderRefused::OpenToOthers { .. }
-            | RunFolderRefused::OpenToAccount { .. } => io::ErrorKind::PermissionDenied,
-        };
-        io::Error::new(kind, refusal)
-    })
+    check_private_run_folder(folder).map_err(privacy_error)
+}
+
+fn privacy_error(refusal: RunFolderRefused) -> io::Error {
+    let kind = match &refusal {
+        RunFolderRefused::Read { source, .. } => source.kind(),
+        RunFolderRefused::NotOwnFolder { .. }
+        | RunFolderRefused::OpenToOthers { .. }
+        | RunFolderRefused::OpenToAccount { .. } => io::ErrorKind::PermissionDenied,
+    };
+    io::Error::new(kind, refusal)
 }
 
 fn check_account_separation(home: &IsolatedDaemonHome) -> io::Result<()> {

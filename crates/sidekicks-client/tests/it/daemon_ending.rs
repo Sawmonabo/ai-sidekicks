@@ -188,15 +188,21 @@ async fn the_ending_removes_a_stopping_record_only_once_its_process_has_ended() 
     let running_process = StandInProcess::start();
     let running_identity = running_process.identity();
 
-    std::fs::write(&run_folder.status_path, stopping_record(&running_identity))
+    let write_record = |identity| {
+        sidekicks_std::file::atomic_write::write_without_flush(
+            &run_folder.status_path,
+            stopping_record(identity).as_bytes(),
+            sidekicks_platforms::RUN_FOLDER_FILE_MODE,
+        )
         .expect("the status file is written");
+    };
+    write_record(&running_identity);
     assert_eq!(
         ended(start_stop(&run_folder, &terms)).await,
         DaemonEnd::NotRunning
     );
     let kept = std::fs::read_to_string(&run_folder.status_path);
-    std::fs::write(&run_folder.status_path, stopping_record(&ended_identity))
-        .expect("the status file is written");
+    write_record(&ended_identity);
     assert_eq!(
         ended(start_stop(&run_folder, &terms)).await,
         DaemonEnd::NotRunning

@@ -2,7 +2,6 @@
 //! why its last start failed, and a stop that did not happen, each in the lines a command prints.
 
 use std::io::{self, Write};
-use std::path::Path;
 
 use anyhow::Context as _;
 use jiff::{SignedDuration, Timestamp};
@@ -12,7 +11,7 @@ use sidekicks_contracts::daemon::service_status::{
     DaemonCannotStart, DaemonCannotStop, DaemonStopping, ServiceStatusFile,
 };
 use sidekicks_contracts::daemon::status;
-use sidekicks_platforms::{DaemonInstance, pin_identified_process};
+use sidekicks_platforms::{DaemonInstance, DaemonRunFolder, pin_identified_process};
 
 use crate::commands::daemon::status::ended_lines;
 
@@ -39,15 +38,15 @@ pub(crate) fn read_status_file(
     let run_folder = instance
         .run_folder()
         .context("could not find where the background service records its status")?;
-    read_status_file_at(&run_folder.status_path, stderr)
+    read_status_file_at(&run_folder, stderr)
 }
 
-/// [`read_status_file`] over the status file at `path`.
+/// [`read_status_file`] in the selected run folder.
 pub(crate) fn read_status_file_at(
-    path: &Path,
+    run_folder: &DaemonRunFolder,
     stderr: &mut impl Write,
 ) -> anyhow::Result<Option<ServiceStatusFile>> {
-    match read_service_status(path) {
+    match read_service_status(run_folder) {
         Ok(file) => Ok(file),
         Err(unparsed @ ServiceStatusReadError::Unparsed { .. }) => {
             writeln!(stderr, "warning: {:#}", anyhow::Error::new(unparsed))?;
@@ -128,22 +127,43 @@ fn is_past_stop_bound(stopping: &DaemonStopping) -> bool {
         .is_none_or(|started| Timestamp::now().duration_since(started) >= bound)
 }
 
+/// Write a complete or deliberately torn record with the daemon's normal file permissions.
+#[cfg(test)]
+pub(super) fn write_status_fixture(root: &std::path::Path, bytes: &[u8]) -> DaemonRunFolder {
+    let folder_path = root.join("run");
+    sidekicks_platforms::create_private_run_folder(&folder_path).expect("a private run folder");
+    let run = DaemonRunFolder {
+        status_path: folder_path.join(DaemonRunFolder::STATUS_FILE_NAME),
+        socket_path: folder_path.join("daemon.sock"),
+        token_path: folder_path.join("daemon.token"),
+        folder_path,
+    };
+    sidekicks_std::file::atomic_write::write_without_flush(
+        &run.status_path,
+        bytes,
+        sidekicks_platforms::RUN_FOLDER_FILE_MODE,
+    )
+    .expect("the status file is written");
+    run
+}
+
 #[cfg(test)]
 mod tests {
-    use super::read_status_file_at;
+    use super::{read_status_file_at, write_status_fixture};
 
     #[test]
     fn a_torn_service_status_record_warns_and_still_allows_status_to_be_read() {
         let folder = tempfile::tempdir().expect("a temporary folder");
-        let path = folder.path().join("service-status.json");
-        std::fs::write(&path, r#"{"cannotStop":{"reason":"stop"#)
-            .expect("the partial record is written");
+        let run = write_status_fixture(folder.path(), br#"{"cannotStop":{"reason":"stop"#);
         let mut stderr = Vec::new();
 
-        let file = read_status_file_at(&path, &mut stderr).expect("the status file's read answers");
+        let file = read_status_file_at(&run, &mut stderr).expect("the status file's read answers");
 
         assert_eq!(file, None);
         let stderr = String::from_utf8(stderr).expect("UTF-8");
-        assert!(stderr.contains(&path.display().to_string()), "{stderr}");
+        assert!(
+            stderr.contains(&run.status_path.display().to_string()),
+            "{stderr}"
+        );
     }
 }

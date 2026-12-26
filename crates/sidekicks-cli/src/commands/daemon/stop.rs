@@ -6,7 +6,6 @@
 //! did not.
 
 use std::io::Write;
-use std::path::Path;
 use std::pin::pin;
 use std::time::Duration;
 
@@ -20,8 +19,8 @@ use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::session::controls::methods::{
     ProviderTerminalSessionList, ProviderTerminalSessionListResponse,
 };
-use sidekicks_platforms::ServiceOwner;
 use sidekicks_platforms::service::scheduled_service;
+use sidekicks_platforms::{DaemonRunFolder, ServiceOwner};
 use sidekicks_std::number::LocalNumberFormat;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -146,7 +145,7 @@ pub(crate) fn stop<Output: Write, ErrorOutput: Write>(
     let run_folder = instance
         .run_folder()
         .context("could not find where the background service records its status")?;
-    match report_stop(ended, &run_folder.status_path, &mut context.stderr)? {
+    match report_stop(ended, &run_folder, &mut context.stderr)? {
         StopReport::Done(line) => {
             context.stdout.write_all(line.as_bytes())?;
             context.stdout.flush()?;
@@ -161,18 +160,18 @@ pub(crate) fn stop<Output: Write, ErrorOutput: Write>(
 }
 
 /// What the stop that ended as `ended` says: nothing running reads as such, whatever an earlier
-/// stop left in the status file; otherwise the status file at `path` says whether the stop
+/// stop left in the status file; otherwise the selected run folder's record says whether the stop
 /// happened, a torn file's warning written to `stderr`. Fails as that read or the record's process
 /// pin fails.
 fn report_stop(
     ended: DaemonEnd,
-    path: &Path,
+    run_folder: &DaemonRunFolder,
     stderr: &mut impl Write,
 ) -> anyhow::Result<StopReport> {
     if ended == DaemonEnd::NotRunning {
         return Ok(StopReport::Done(NOT_RUNNING_LINE));
     }
-    let failed = match read_status_file_at(path, stderr)? {
+    let failed = match read_status_file_at(run_folder, stderr)? {
         Some(file) => describe_failed_stop(&file, StopRecordReader::Stop)
             .context("could not read whether the background service's stop happened")?,
         None => None,
@@ -298,6 +297,7 @@ mod tests {
     use sidekicks_client::daemon_ending::DaemonEnd;
 
     use super::{STOPPED_LINE, StopReport, report_stop};
+    use crate::commands::daemon::service_status::write_status_fixture;
 
     /// Which process a `stopping` record names.
     #[derive(Clone, Copy, Debug)]
@@ -366,15 +366,14 @@ mod tests {
         #[case] expected: StopReport,
     ) {
         let folder = tempfile::tempdir().expect("a temporary folder");
-        let path = folder.path().join("service-status.json");
         let contents = match status_file {
             StatusFile::CannotStop => r#"{"cannotStop":{"reason":"stopIntent"}}"#.to_owned(),
             StatusFile::Stopping(process) => stopping_record(process),
         };
-        std::fs::write(&path, contents).expect("the status file is written");
+        let run = write_status_fixture(folder.path(), contents.as_bytes());
         let mut stderr = Vec::new();
 
-        let report = report_stop(ended, &path, &mut stderr).expect("the stop's report reads");
+        let report = report_stop(ended, &run, &mut stderr).expect("the stop's report reads");
 
         assert_eq!(report, expected);
         assert_eq!(String::from_utf8(stderr).expect("UTF-8"), "");

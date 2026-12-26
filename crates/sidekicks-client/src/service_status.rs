@@ -6,7 +6,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::daemon::service_status::ServiceStatusFile;
-use sidekicks_platforms::pin_identified_process;
+use sidekicks_platforms::{DaemonRunFolder, HeldFolder, pin_identified_process};
+use sidekicks_std::file::bounded_read::FileSnapshot;
+
+/// Room for a full repair path even if each code point needs a JSON surrogate pair,
+/// plus the status fields. The other records hold only short identifiers and a timestamp.
+const STATUS_BYTES: usize = 64 * 1024;
 
 /// Why the status file did not read.
 #[derive(Debug, thiserror::Error)]
@@ -31,51 +36,70 @@ pub enum ServiceStatusReadError {
     },
 }
 
-/// The status file at `path`; `None` where there is none. Blocking; fails as
-/// [`ServiceStatusReadError`] names.
+/// Read a private service record, returning `None` for an absent run folder or file.
+/// Blocks on the filesystem. Fails as [`ServiceStatusReadError`] describes.
 pub fn read_service_status(
-    path: &Path,
+    run: &DaemonRunFolder,
 ) -> Result<Option<ServiceStatusFile>, ServiceStatusReadError> {
-    read_status_bytes(path)?
-        .map(|bytes| parse_status(path, &bytes))
+    let opened = open_status(run).map_err(|source| ServiceStatusReadError::Read {
+        path: run.status_path.clone(),
+        source,
+    })?;
+    opened
+        .map(|(_, snapshot)| parse_status(&run.status_path, &snapshot.bytes))
         .transpose()
 }
 
-/// Removes the status file at `path` where it holds a `stopping` record whose process no longer
-/// runs with the identity it names, and still holds the same bytes once that is known, so a record
-/// a new service wrote meanwhile stays; any other fact, and bytes that do not parse, are left as
-/// they are. Blocking; fails as the read other than a parse, the process's pin, or the removal
-/// fails.
-pub(crate) fn remove_stale_stopping(path: &Path) -> io::Result<()> {
-    let read = |path: &Path| read_status_bytes(path).map_err(io::Error::other);
-    let Some(bytes) = read(path)? else {
+/// Remove only a stale `stopping` record. Leave torn data, a live stop or a new record
+/// alone. Blocks on the filesystem and process lookup. Fails on unsafe files, an
+/// unreadable process or an unsuccessful removal.
+pub(crate) fn remove_stale_stopping(run: &DaemonRunFolder) -> io::Result<()> {
+    let Some((parent, original)) = open_status(run)? else {
         return Ok(());
     };
-    let stopping = match parse_status(path, &bytes) {
-        Ok(ServiceStatusFile::Stopping(stopping)) => stopping,
-        Ok(ServiceStatusFile::CannotStart(_) | ServiceStatusFile::CannotStop(_)) | Err(_) => {
-            return Ok(());
-        }
+    let Ok(ServiceStatusFile::Stopping(stopping)) = parse_status(&run.status_path, &original.bytes)
+    else {
+        return Ok(());
     };
-    if pin_identified_process(&stopping.process)?.is_some() || read(path)? != Some(bytes) {
+    if pin_identified_process(&stopping.process)?.is_some() {
         return Ok(());
     }
-    match std::fs::remove_file(path) {
+    // The process lookup can outlast this record. Recheck the name and grants
+    // before starting removal, then compare the contents inside the native operation.
+    let removed = run
+        .verify_status_file(&parent, original.file())
+        .and_then(|()| {
+            parent.remove_regular_file_while(
+                &run.folder_path,
+                Path::new(DaemonRunFolder::STATUS_FILE_NAME),
+                original.file(),
+                || match read_snapshot(run, &parent)? {
+                    Some(current) => original.still_matches(&current),
+                    None => Ok(false),
+                },
+            )
+        });
+    match removed {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
 }
 
-// The status file's bytes, `None` where there is none.
-fn read_status_bytes(path: &Path) -> Result<Option<Vec<u8>>, ServiceStatusReadError> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(ServiceStatusReadError::Read {
-            path: path.to_path_buf(),
-            source,
-        }),
+fn open_status(run: &DaemonRunFolder) -> io::Result<Option<(HeldFolder, FileSnapshot)>> {
+    if !run.check_private_if_present().map_err(io::Error::other)? {
+        return Ok(None);
     }
+    if run.status_path != run.folder_path.join(DaemonRunFolder::STATUS_FILE_NAME) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let parent = HeldFolder::open(&run.folder_path)?;
+    Ok(read_snapshot(run, &parent)?.map(|snapshot| (parent, snapshot)))
+}
+
+fn read_snapshot(run: &DaemonRunFolder, parent: &HeldFolder) -> io::Result<Option<FileSnapshot>> {
+    FileSnapshot::read_isolated_checked(parent, &run.status_path, STATUS_BYTES, |file| {
+        run.verify_status_file(parent, file)
+    })
 }
 
 fn parse_status(path: &Path, bytes: &[u8]) -> Result<ServiceStatusFile, ServiceStatusReadError> {
