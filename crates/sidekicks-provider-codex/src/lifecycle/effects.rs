@@ -110,7 +110,7 @@ impl CodexFrameEffects for CodexDriverEffects {
             run_id: run.run_id,
             text: text.to_owned(),
             plan_file_path: None,
-            holds_request: false,
+            request_withdrawn: None,
         };
         let turn_id = turn_id.to_owned();
         let item_id = item_id.to_owned();

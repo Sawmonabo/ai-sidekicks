@@ -52,7 +52,7 @@ async fn a_pass_settles_what_a_restart_left_in_a_session_in_order() {
             run_id: ended_run,
             text: "# The plan\n\nBuild it.".to_owned(),
             plan_file_path: None,
-            holds_request: true,
+            request_withdrawn: Some(CancellationToken::new()),
         })
         .await
         .expect("the plan is held");

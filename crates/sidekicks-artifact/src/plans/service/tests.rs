@@ -190,7 +190,7 @@ async fn a_newer_plan_supersedes_the_older_waiting_one_in_its_own_write() {
             run_id: fixture.store.run_id,
             text: "# Ship it again\n".to_owned(),
             plan_file_path: None,
-            holds_request: false,
+            request_withdrawn: None,
         })
         .await;
     assert!(retaken.is_err(), "a plan id already recorded is refused");

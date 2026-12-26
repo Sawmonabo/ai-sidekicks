@@ -62,7 +62,7 @@ pub(crate) fn compose_plan_proposed_payload(
         file_count: SafeInt::from_usize(reading.file_count),
         plan_file_path: plan.plan_file_path,
         artifact_id,
-        holds_request: plan.holds_request,
+        holds_request: plan.request_withdrawn.is_some(),
     }
 }
 
@@ -235,6 +235,7 @@ mod tests {
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::wire::id::mint_uuid_v7;
     use sidekicks_provider::port::plan::{ProviderPlan, mint_plan_id};
+    use tokio_util::sync::CancellationToken;
 
     use super::compose_plan_proposed_payload;
     use crate::id::mint_artifact_id;
@@ -247,7 +248,7 @@ mod tests {
                 run_id: RunId::try_from(mint_uuid_v7()).expect("a minted UUID"),
                 text: markdown.to_owned(),
                 plan_file_path: None,
-                holds_request: true,
+                request_withdrawn: Some(CancellationToken::new()),
             },
             mint_artifact_id(),
         )

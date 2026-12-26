@@ -7,6 +7,7 @@
 
 use std::sync::{Arc, LazyLock, Mutex};
 
+use futures::FutureExt as _;
 use serde_json::{Map, Value};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::plan::{PlanHoldEndedReason, PlanId};
@@ -15,7 +16,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, bound_diagnostic_token, emit_driver_diagnostic,
 };
-use sidekicks_provider::port::plan::{ProviderPlan, ProviderPlanHoldEnd, mint_plan_id};
+use sidekicks_provider::port::plan::{PlanIntake, ProviderPlan, ProviderPlanHoldEnd, mint_plan_id};
 use sidekicks_provider::record_readers::read_non_empty_string;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::keyed_lock::KeyedLock;
@@ -24,7 +25,10 @@ use uuid::Uuid;
 
 use super::answers::{UNADMITTED_ASK_REASON, compose_claude_ask_deny};
 use super::pending::{HeldRequest, RequestTables, UnsentAnswer, write_answer};
-use super::{AdmitRefusal, ClaudeInboundRequests, ClaudeRequestSession, record_hand_off_failure};
+use super::{
+    AdmitRefusal, ClaudeInboundRequests, ClaudeRequestAnswerError, ClaudeRequestSession,
+    record_hand_off_failure,
+};
 use crate::DESCRIPTOR;
 use crate::run::routes::ClaudeBoundRun;
 use crate::session::transport::channel::ClaudeProcessChannel;
@@ -50,7 +54,7 @@ const PLAN_KEPT_REASON: &str =
 
 impl ClaudeInboundRequests {
     /// The id and the recording of the request the session holds open for the plan `plan_id`, from
-    /// the moment it is admitted.
+    /// the moment it is registered with the plan record.
     pub(crate) fn held_plan_request(
         &self,
         session_id: SessionId,
@@ -64,9 +68,8 @@ impl ClaudeInboundRequests {
     // Holds the plan the request carries, Claude Code's `plan` text and the plan file it wrote
     // beside it, under a plan id minted before the take, so a verdict finds it once admitted. One
     // with no plan text, no plan record registered, no admission on its run or a take that fails is
-    // refused, unless Claude Code let it go meanwhile; once the take returns, the held requests of
-    // the plans its record set aside are answered to wait, since the newer one stands in their
-    // place.
+    // refused, unless Claude Code let it go meanwhile. The plan record releases superseded
+    // requests through the process that admitted each of them.
     pub(super) async fn hold_plan(
         &self,
         session: &ClaudeRequestSession<'_>,
@@ -79,7 +82,7 @@ impl ClaudeInboundRequests {
         let account_id = session.stream.provider_account_id().clone();
         let plan_id = mint_plan_id();
         let held = HeldRequest::Plan { plan_id };
-        let (admitted, admission) = match self
+        let (admitted, admission, withdrawn) = match self
             .admit(
                 session,
                 &request_id,
@@ -90,7 +93,7 @@ impl ClaudeInboundRequests {
             )
             .await
         {
-            Ok((admitted, admission, _let_go)) => (admitted, admission),
+            Ok(admitted) => admitted,
             // Its run did not take it, yet Claude Code still waits on it, so the plan is denied.
             Err(AdmitRefusal::Refused) => {
                 self.answer(
@@ -115,7 +118,8 @@ impl ClaudeInboundRequests {
                 "no plan record is registered"
             };
             // The take that never starts ends here, so the session keeps no mark of it.
-            self.lock()
+            let _unrecorded = self
+                .lock()
                 .end_plan_take(session_id, &request_id, admission, false);
             record_plan_not_recorded(session_id, &account_id, &request_id, cause.to_owned());
             deny_plan_request(
@@ -136,7 +140,7 @@ impl ClaudeInboundRequests {
             text: text.to_owned(),
             plan_file_path: read_non_empty_string(&input, "planFilePath")
                 .and_then(|path| FilesystemPath::new(path.to_owned()).ok()),
-            holds_request: true,
+            request_withdrawn: Some(withdrawn),
         };
         let (tables, channel) = (Arc::clone(&self.tables), Arc::clone(&session.channel));
         let line = PLAN_WRITES.try_acquire((session_id, request_id.clone()));
@@ -145,23 +149,47 @@ impl ClaudeInboundRequests {
                 Ok(hold) => hold,
                 Err(wait) => wait.await,
             };
-            let taken = port.take_plan(plan).await;
-            let (is_withdrawn, is_held, set_aside) = {
+            let refusal = {
+                let tables = Arc::downgrade(&tables);
+                let channel = Arc::downgrade(&channel);
+                let request_id = request_id.clone();
+                async move {
+                    if let (Some(tables), Some(channel)) = (tables.upgrade(), channel.upgrade()) {
+                        deny_plan_request(
+                            &tables,
+                            &*channel,
+                            session_id,
+                            &request_id,
+                            admission,
+                            PLAN_KEPT_REASON,
+                        )
+                        .await;
+                    }
+                }
+                .boxed()
+            };
+            let taken = if let Some(registration) =
+                port.requests().register(session_id, plan_id, refusal)
+            {
+                if !lock(&tables).register_plan(session_id, &request_id, admission, registration) {
+                    let _unrecorded =
+                        lock(&tables).end_plan_take(session_id, &request_id, admission, false);
+                    return;
+                }
+                port.take_plan(plan).await
+            } else {
+                Err("another request already holds this plan".into())
+            };
+            let (ended, is_held) = {
                 let mut tables = lock(&tables);
-                let is_withdrawn =
-                    tables.end_plan_take(session_id, &request_id, admission, taken.is_ok());
+                let ended = tables.end_plan_take(
+                    session_id,
+                    &request_id,
+                    admission,
+                    matches!(taken, Ok(PlanIntake::Recorded)),
+                );
                 let is_held = tables.is_pending(session_id, &request_id, admission);
-                let set_aside: Vec<(String, Uuid)> = match &taken {
-                    Ok(superseded) => superseded
-                        .iter()
-                        .filter_map(|&older| tables.held_plan(session_id, older))
-                        .map(|(older_request_id, older_admission)| {
-                            (older_request_id.to_owned(), older_admission)
-                        })
-                        .collect(),
-                    Err(_) => Vec::new(),
-                };
-                (is_withdrawn, is_held, set_aside)
+                (ended, is_held)
             };
             if let Err(error) = taken {
                 record_plan_not_recorded(
@@ -185,25 +213,14 @@ impl ClaudeInboundRequests {
                 }
                 return;
             }
-            // The newer plan's record set these plans aside, so their requests wait no more.
-            for (older_request_id, older_admission) in set_aside {
-                deny_plan_request(
-                    &tables,
-                    &*channel,
-                    session_id,
-                    &older_request_id,
-                    older_admission,
-                    PLAN_KEPT_REASON,
-                )
-                .await;
-            }
-            // Claude Code's withdrawal while the record was written is reported now that it is.
-            if !is_withdrawn {
-                return;
-            }
-            if let Err(error) = port
-                .end_plan_hold(withdrawn_hold_end(session_id, plan_id))
-                .await
+            if let Some(reason) = ended
+                && let Err(error) = port
+                    .end_plan_hold(ProviderPlanHoldEnd {
+                        session_id,
+                        plan_id,
+                        reason,
+                    })
+                    .await
             {
                 record_hand_off_failure(session_id, admitted, error.as_ref());
             }
@@ -241,6 +258,7 @@ async fn deny_plan_request(
         UnsentAnswer::StopProcess,
     )
     .await
+        && !matches!(error, ClaudeRequestAnswerError::NotHeld { .. })
     {
         record_hand_off_failure(session_id, "plan", &error);
     }

@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 use sidekicks_contracts::plan::{PlanHoldEndedReason, PlanId};
 use sidekicks_provider::driver::contract::plan_verdict::PlanVerdict;
 use sidekicks_provider::driver::diagnostics::RecordedEvents;
-use sidekicks_provider::port::plan::{PlanPort, ProviderPlan, ProviderPlanHoldEnd};
+use sidekicks_provider::port::plan::{
+    PlanIntake, PlanPort, PlanRequests, ProviderPlan, ProviderPlanHoldEnd,
+};
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::Semaphore;
 
@@ -31,7 +33,7 @@ async fn a_verdict_while_the_take_runs_answers_the_plan_once() {
     let taken = record.taken();
     assert_eq!(taken.len(), 1);
     assert_eq!(taken[0].text, "1. Read the code.\n2. Change it.");
-    assert!(taken[0].holds_request);
+    assert!(taken[0].request_withdrawn.is_some());
     let plan_id = taken[0].plan_id;
     let (request_id, admission) = session
         .requests
@@ -171,9 +173,10 @@ async fn the_plan_recorded_last_stands_whatever_order_they_were_asked() {
 // commits: it sets aside every plan still waiting, as the record's write does.
 #[derive(Default)]
 struct PlanRecord {
+    requests: Arc<PlanRequests>,
     taken: Mutex<Vec<ProviderPlan>>,
     hold_ends: Mutex<Vec<ProviderPlanHoldEnd>>,
-    waiting: Arc<Mutex<Vec<PlanId>>>,
+    waiting: Mutex<Vec<PlanId>>,
     is_holding: Mutex<bool>,
     take_gates: Mutex<Vec<Arc<Semaphore>>>,
     is_failing: Mutex<bool>,
@@ -227,11 +230,16 @@ impl PlanRecord {
 }
 
 impl PlanPort for PlanRecord {
+    fn requests(&self) -> &Arc<PlanRequests> {
+        &self.requests
+    }
+
     fn take_plan(
         &self,
         plan: ProviderPlan,
-    ) -> BoxFuture<'_, Result<Vec<PlanId>, Box<dyn Error + Send + Sync>>> {
+    ) -> BoxFuture<'_, Result<PlanIntake, Box<dyn Error + Send + Sync>>> {
         let plan_id = plan.plan_id;
+        let session_id = plan.session_id;
         lock(&self.taken).push(plan);
         let gate = lock(&self.is_holding).then(|| {
             let gate = Arc::new(Semaphore::new(0));
@@ -239,7 +247,6 @@ impl PlanPort for PlanRecord {
             gate
         });
         let is_failing = *lock(&self.is_failing);
-        let waiting = Arc::clone(&self.waiting);
         async move {
             if let Some(gate) = gate {
                 // The gate only ever closes, which lets the take through.
@@ -248,7 +255,11 @@ impl PlanPort for PlanRecord {
             if is_failing {
                 return Err("the plan record could not be written".into());
             }
-            Ok(std::mem::replace(&mut *lock(&waiting), vec![plan_id]))
+            self.requests
+                .record(session_id, async {
+                    Ok(std::mem::replace(&mut *lock(&self.waiting), vec![plan_id]))
+                })
+                .await
         }
         .boxed()
     }

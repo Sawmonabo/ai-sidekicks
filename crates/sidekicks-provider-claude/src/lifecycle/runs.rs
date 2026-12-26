@@ -133,10 +133,7 @@ impl ClaudeDriver {
         }
         requests
             .answer_held_plan(&live, &request_id, admission, params.verdict)
-            .await?;
-        Ok(PlanVerdictAnswer::Answered {
-            follow_up_message: None,
-        })
+            .await
     }
 
     /// Compacts the live session's conversation with Claude Code's own `/compact`, after the

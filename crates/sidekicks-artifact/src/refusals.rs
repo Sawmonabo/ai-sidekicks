@@ -38,6 +38,9 @@ pub enum ArtifactError {
     /// An earlier write on the ingest stream was dropped mid-chunk, so the stream was ended.
     #[error("an earlier write on the ingest stream was dropped before it finished")]
     StreamWriteDropped,
+    /// The plan's request ended before publication. Discard any newly stored bytes.
+    #[error("the plan request was withdrawn before publication")]
+    PlanWithdrawn,
     /// The write of a manifest and its event was not kept.
     #[error(transparent)]
     Append(#[from] SessionEventAppendError),
@@ -242,6 +245,7 @@ fn into_refusal(error: ArtifactError) -> Result<DomainError, ArtifactError> {
         fault @ (ArtifactError::Disk(_)
         | ArtifactError::Interrupted(_)
         | ArtifactError::StreamWriteDropped
+        | ArtifactError::PlanWithdrawn
         | ArtifactError::Append(_)
         | ArtifactError::Read(_)
         | ArtifactError::Database(_)

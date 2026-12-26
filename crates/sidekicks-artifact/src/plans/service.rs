@@ -16,7 +16,9 @@ use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::plan::{PlanHoldEndedReason, PlanId};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::JsonRecord;
-use sidekicks_provider::port::plan::{PlanPort, ProviderPlan, ProviderPlanHoldEnd};
+use sidekicks_provider::port::plan::{
+    PlanIntake, PlanPort, PlanRequests, ProviderPlan, ProviderPlanHoldEnd,
+};
 use sidekicks_session::plan_holds::HeldPlan;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use sidekicks_store::database::connection::read_pool::{
@@ -26,6 +28,7 @@ use sidekicks_store::events::session::append_lock::SESSION_APPEND_LOCK;
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventAppender, SessionEventDraft, SessionEventLinkage,
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::id::mint_artifact_id;
 use crate::manifest_write::{
@@ -76,6 +79,7 @@ pub struct PlansService {
     publisher: Arc<ArtifactPublishService>,
     appender: Arc<SessionEventAppender>,
     reads: Arc<DatabaseReadPool>,
+    requests: Arc<PlanRequests>,
 }
 
 impl PlansService {
@@ -90,17 +94,33 @@ impl PlansService {
             publisher,
             appender,
             reads,
+            requests: Arc::default(),
         }
     }
 
     /// Records `plan` `waiting`: its artifact, `artifact.published`, the plan's row and
     /// `plan.proposed` naming the artifact, in one write, under the plan id its driver minted. The
     /// same write reopens every older plan of the session still waiting, each with
-    /// `plan.hold.ended {superseded}` first, read under the session's append lock; answers the ids
-    /// of the plans it reopened. Fails with `session.notFound` or `agent.run.notFound`, as the
-    /// store fails, or as the write does, a plan id already recorded among them, and then nothing
-    /// of it is written.
-    pub async fn take_plan(&self, plan: ProviderPlan) -> Result<Vec<PlanId>, PlanError> {
+    /// `plan.hold.ended {superseded}` first, read under the session's append lock. Their native
+    /// requests are refused after commit. Fails with `session.notFound` or `agent.run.notFound`,
+    /// as the store fails, or as the write does, a plan id already recorded among them, and then
+    /// nothing of it is written. A withdrawal before the write leaves the older plans alone.
+    pub async fn take_plan(&self, plan: ProviderPlan) -> Result<PlanIntake, PlanError> {
+        match self
+            .requests
+            .record(plan.session_id, self.write_plan(plan))
+            .await
+        {
+            // A failure cleaning up the payload remains an error.
+            Err(ArtifactError::PlanWithdrawn) => Ok(PlanIntake::Withdrawn),
+            result => result.map_err(PlanError::from),
+        }
+    }
+
+    // First polled once the session's earlier proposals and wire answers have finished.
+    async fn write_plan(&self, plan: ProviderPlan) -> Result<Vec<PlanId>, ArtifactError> {
+        let withdrawn = plan.request_withdrawn.clone();
+        check_request(withdrawn.as_ref())?;
         let metadata = match &plan.plan_file_path {
             Some(path) => file_name_metadata(path.as_str()),
             None => JsonRecord::default(),
@@ -158,18 +178,17 @@ impl PlansService {
                         preceding_events.push(ended);
                     }
                     preceding_events.push(published.clone());
-                    let appended = appender
-                        .append_held(
-                            &hold,
-                            event.clone(),
-                            SessionEventLinkage {
-                                occurred_at: Some(created_at.clone()),
-                                transactional_prelude,
-                                preceding_events,
-                                ..SessionEventLinkage::default()
-                            },
-                        )
-                        .await;
+                    let draft = event.clone();
+                    let linkage = SessionEventLinkage {
+                        occurred_at: Some(created_at.clone()),
+                        transactional_prelude,
+                        preceding_events,
+                        ..SessionEventLinkage::default()
+                    };
+                    // Staging and waiting for the append lock can outlive the request.
+                    // Once issued, finish the write and let the driver end a lost hold.
+                    check_request(withdrawn.as_ref())?;
+                    let appended = appender.append_held(&hold, draft, linkage).await;
                     match appended {
                         Ok(_receipt) => return Ok::<_, ArtifactError>(older),
                         // A write queued before the lock settled an older plan after the read; it
@@ -187,7 +206,6 @@ impl PlansService {
                 }
             })
             .await
-            .map_err(PlanError::from)
     }
 
     /// Reopens the plan `hold_end` names, recording `plan.hold.ended` with its reason, when it
@@ -255,10 +273,14 @@ pub(super) async fn end_hold(
 }
 
 impl PlanPort for PlansService {
+    fn requests(&self) -> &Arc<PlanRequests> {
+        &self.requests
+    }
+
     fn take_plan(
         &self,
         plan: ProviderPlan,
-    ) -> BoxFuture<'_, Result<Vec<PlanId>, Box<dyn Error + Send + Sync>>> {
+    ) -> BoxFuture<'_, Result<PlanIntake, Box<dyn Error + Send + Sync>>> {
         PlansService::take_plan(self, plan)
             .map(|taken| taken.map_err(Into::into))
             .boxed()
@@ -272,6 +294,13 @@ impl PlanPort for PlansService {
             .map(|ended| ended.map_err(Into::into))
             .boxed()
     }
+}
+
+fn check_request(withdrawn: Option<&CancellationToken>) -> Result<(), ArtifactError> {
+    if withdrawn.is_some_and(CancellationToken::is_cancelled) {
+        return Err(ArtifactError::PlanWithdrawn);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

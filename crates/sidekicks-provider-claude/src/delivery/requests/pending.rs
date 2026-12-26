@@ -8,11 +8,12 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
-use sidekicks_contracts::plan::PlanId;
+use sidekicks_contracts::plan::{PlanHoldEndedReason, PlanId};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::diagnostics::bound_diagnostic_token;
+use sidekicks_provider::port::plan::PlanRegistration;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -57,6 +58,8 @@ pub(super) struct PendingRequest {
     let_go: CancellationToken,
     // A service refusal must wait for any answer already on its way to the same request.
     answer: Arc<tokio::sync::Mutex<AnswerState>>,
+    // A newer plan can come from another process. Keep the registration only until close.
+    plan: Option<Arc<PlanRegistration>>,
 }
 
 #[derive(Default)]
@@ -138,6 +141,7 @@ impl RequestTables {
                 is_handed_on: false,
                 let_go: request_id.withdrawn.clone(),
                 answer: Arc::default(),
+                plan: None,
             },
         );
         if let Some(prior) = &prior {
@@ -201,28 +205,54 @@ impl RequestTables {
         Some(pending.let_go.clone())
     }
 
-    /// Ends the take of the plan recorded as `admission`: one `is_recorded` and still pending is
-    /// marked handed on. Answers whether Claude Code withdrew it while the take ran, said once.
+    /// Attach a refusal only to the request that started this take.
+    pub(super) fn register_plan(
+        &mut self,
+        session_id: SessionId,
+        request_id: &str,
+        admission: Uuid,
+        registration: PlanRegistration,
+    ) -> bool {
+        let Some(pending) = self
+            .by_session
+            .get_mut(&session_id)
+            .and_then(|requests| requests.pending.get_mut(request_id))
+            .filter(|pending| pending.admission == admission && !pending.let_go.is_cancelled())
+        else {
+            return false;
+        };
+        pending.plan = Some(Arc::new(registration));
+        true
+    }
+
+    /// Marks a recorded plan handed on. Report withdrawal during the take or a process
+    /// that ended before its run could see the recorded plan.
     pub(super) fn end_plan_take(
         &mut self,
         session_id: SessionId,
         request_id: &str,
         admission: Uuid,
         is_recorded: bool,
-    ) -> bool {
+    ) -> Option<PlanHoldEndedReason> {
         let Some(requests) = self.by_session.get_mut(&session_id) else {
-            return false;
+            return is_recorded.then_some(PlanHoldEndedReason::RunEnded);
         };
         let take = requests.plan_takes.remove(&admission);
-        if is_recorded
-            && let Some(pending) = requests
-                .pending
-                .get_mut(request_id)
-                .filter(|pending| pending.admission == admission)
+        if !is_recorded {
+            return None;
+        }
+        if let Some(pending) = requests
+            .pending
+            .get_mut(request_id)
+            .filter(|pending| pending.admission == admission)
         {
             pending.is_handed_on = true;
         }
-        take == Some(PlanTake::Withdrawn)
+        match take {
+            Some(PlanTake::Running) => None,
+            Some(PlanTake::Withdrawn) => Some(PlanHoldEndedReason::Withdrawn),
+            None => Some(PlanHoldEndedReason::RunEnded),
+        }
     }
 
     /// The id and the recording of the request held for the plan `plan_id`.
@@ -231,6 +261,7 @@ impl RequestTables {
             .get(&session_id)?
             .pending
             .iter()
+            .filter(|(_, pending)| pending.plan.is_some())
             .find(|(_, pending)| {
                 matches!(pending.held, HeldRequest::Plan { plan_id: held } if held == plan_id)
             })
@@ -304,7 +335,7 @@ impl RequestTables {
     }
 
     /// Takes every request the session holds and lets each go, letting its waiters go unanswered;
-    /// a plan take still running then reports nothing.
+    /// a plan take still running can detect the lost admission when it commits.
     pub(super) fn take_session(
         &mut self,
         session_id: SessionId,
@@ -335,14 +366,28 @@ pub(super) async fn write_answer(
         request_id: bound_diagnostic_token(request_id).to_owned(),
         sent,
     };
-    let (withdrawn, writing) = lock(tables)
+    let (withdrawn, writing, plan) = lock(tables)
         .by_session
         .get(&session_id)
         .and_then(|requests| requests.pending.get(request_id))
         .filter(|pending| pending.admission == admission)
-        .map(|pending| (pending.let_go.clone(), Arc::clone(&pending.answer)))
+        .map(|pending| {
+            (
+                pending.let_go.clone(),
+                Arc::clone(&pending.answer),
+                pending.plan.clone(),
+            )
+        })
         .ok_or_else(|| not_held(false))?;
     let mut state = writing.lock().await;
+    // Supersession consumes the registration's refusal. Only verdicts need to check
+    // that the original plan can still be answered.
+    let verdict = match (&plan, &unsent) {
+        (Some(plan), UnsentAnswer::KeepPending) => {
+            Some(plan.answer().await.ok_or_else(|| not_held(false))?)
+        }
+        (None, UnsentAnswer::KeepPending) | (_, UnsentAnswer::StopProcess) => None,
+    };
     if withdrawn.is_cancelled() || !lock(tables).is_pending(session_id, request_id, admission) {
         return Err(not_held(false));
     }
@@ -369,6 +414,7 @@ pub(super) async fn write_answer(
             ),
         },
     };
+    drop(verdict);
     match attempt {
         ClaudeWriteAttempt::Written => {}
         ClaudeWriteAttempt::Failed {

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use sidekicks_contracts::plan::PlanId;
 use sidekicks_provider::port::plan::{ProviderPlan, mint_plan_id};
+use tokio_util::sync::CancellationToken;
 
 use super::PlansService;
 use crate::test_store::ArtifactTestStore;
@@ -43,7 +44,7 @@ impl Fixture {
                 run_id: self.store.run_id,
                 text: PLAN_TEXT.to_owned(),
                 plan_file_path: None,
-                holds_request,
+                request_withdrawn: holds_request.then(CancellationToken::new),
             })
             .await
             .expect("the plan is recorded");

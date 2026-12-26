@@ -7,7 +7,9 @@ use std::sync::Arc;
 use serde_json::json;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::contract::plan_verdict::{BuildAuthority, PlanVerdict};
+use sidekicks_provider::driver::contract::plan_verdict::{
+    BuildAuthority, PlanVerdict, PlanVerdictAnswer,
+};
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::session_control::permission_level_not_offered;
 use sidekicks_std::mutex_lock::lock;
@@ -22,15 +24,15 @@ use crate::session::state::LiveClaudeSession;
 
 impl ClaudeInboundRequests {
     /// Answers the plan request `request_id`, recorded as `admission`, with `verdict` and closes
-    /// that recording. Fails on withdrawal or replacement. An unsent answer leaves the
-    /// recording open unless Claude Code withdrew it.
+    /// that recording. Returns `NotHeld` if the request was lost before sending. Fails on
+    /// a refused build level, a failed write or delivery that cannot be confirmed.
     pub(crate) async fn answer_held_plan(
         &self,
         live: &LiveClaudeSession,
         request_id: &str,
         admission: Uuid,
         verdict: PlanVerdict,
-    ) -> Result<(), DriverError> {
+    ) -> Result<PlanVerdictAnswer, DriverError> {
         let (answer, change) = match &verdict {
             PlanVerdict::Keep {} | PlanVerdict::HandOff {} => {
                 (compose_claude_ask_deny(PLAN_KEPT_REASON), None)
@@ -65,20 +67,26 @@ impl ClaudeInboundRequests {
             )
             .await
         };
-        if !matches!(verdict, PlanVerdict::HandOff {}) {
-            write.await?;
-            if let Some(change) = change {
-                change.acknowledge();
-                lock(&live.settings).session_mode = SessionMode::Build;
-            }
-            return Ok(());
+        let written = if matches!(verdict, PlanVerdict::HandOff {}) {
+            // The hand-off deadline includes earlier work. Let the channel's own bounded
+            // write settle the admission even if the hand-off stops waiting first.
+            tokio::spawn(write)
+                .await
+                .map_err(|error| ClaudeRequestAnswerError::WriteCut(std::io::Error::other(error)))?
+        } else {
+            write.await
+        };
+        if let Err(ClaudeRequestAnswerError::NotHeld { sent: false, .. }) = written {
+            return Ok(PlanVerdictAnswer::NotHeld {});
         }
-        // The hand-off deadline includes earlier work. Let the channel's own bounded
-        // write settle the admission even if the hand-off stops waiting first.
-        tokio::spawn(write)
-            .await
-            .map_err(|error| ClaudeRequestAnswerError::WriteCut(std::io::Error::other(error)))?
-            .map_err(DriverError::from)
+        written?;
+        if let Some(change) = change {
+            change.acknowledge();
+            lock(&live.settings).session_mode = SessionMode::Build;
+        }
+        Ok(PlanVerdictAnswer::Answered {
+            follow_up_message: None,
+        })
     }
 }
 
