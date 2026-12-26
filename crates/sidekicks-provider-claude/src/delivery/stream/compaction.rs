@@ -18,15 +18,17 @@ use sidekicks_std::mutex_lock::lock;
 use uuid::Uuid;
 
 use super::body::read_frame_members;
-use super::{ClaudeDeliveryStream, ClaudeSessionStream};
+use super::{ClaudeDeliveryStream, ClaudeFirstRequest, ClaudeSessionStream};
 use crate::DESCRIPTOR;
-use crate::compaction::names_compaction_command;
 use crate::compaction::summary::{read_compaction_summary, strip_claude_framing};
+use crate::compaction::{CLAUDE_COMPACTION_COMMAND_NAME, names_compaction_command};
 use crate::delivery::messages::ClaudeMessageFrame;
 use crate::delivery::system::{ClaudeCommandLifecycle, read_claude_command_lifecycle};
 use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::run::routes::ClaudeBoundRun;
-use crate::session::transport::declarations::ClaudeCompactionBoundaryObservation;
+use crate::session::transport::declarations::{
+    ClaudeCompactionBoundaryObservation, ClaudeInboundFrameObservation,
+};
 
 /// The `status` Claude Code reports while it compacts.
 const CLAUDE_COMPACTING_STATUS: &str = "compacting";
@@ -51,6 +53,8 @@ pub(crate) struct ClaudeCompactionReading {
     pending: Option<ClaudePendingBoundary>,
     // Held so a boundary frame read twice lands one row.
     last_landed_boundary: Option<String>,
+    // A /compact can answer the moved account's first request without a message_start.
+    request: Option<ClaudeCompactionRequest>,
     // A failed compaction's `compact_error`, which wins over the command's answer.
     compact_error: Option<String>,
     // Claude Code's own answer to the compaction's command, in that command's turn.
@@ -76,12 +80,53 @@ pub(super) struct ClaudeCompactionFrame<'frame> {
     pub(super) members: &'frame Map<String, Value>,
     /// The message an `assistant` or `user` frame carries.
     pub(super) message: Option<&'frame ClaudeMessageFrame>,
-    /// The boundary it carries, with the counts it states.
-    pub(super) boundary: Option<ClaudeCompactionBoundaryObservation>,
+    /// The boundary counts or the result's input and per-model usage, where reported.
+    pub(super) observation: &'frame ClaudeInboundFrameObservation,
     /// The run that leads the turn, `None` where none does.
     pub(super) lead: Option<&'frame ClaudeBoundRun>,
     /// Whether the turn is the session's own `/compact`'s, which no run leads.
     pub(super) is_command_turn: bool,
+}
+
+// A held command's written uuid or a steer's input named by its init. A manual boundary
+// proves it compacted. Only the same input's result can confirm it generated model output.
+struct ClaudeCompactionRequest {
+    input: Uuid,
+    has_manual_boundary: bool,
+}
+
+impl ClaudeCompactionRequest {
+    fn from_init(frame: &ClaudeCompactionFrame<'_>, command_uuid: Option<Uuid>) -> Option<Self> {
+        let input = if frame.is_command_turn {
+            command_uuid?
+        } else {
+            let [named] = init_inputs(frame.members) else {
+                return None;
+            };
+            Uuid::parse_str(named.as_str()?).ok()?
+        };
+        Some(Self {
+            input,
+            has_manual_boundary: false,
+        })
+    }
+
+    fn answered_by(&self, frame: &ClaudeCompactionFrame<'_>) -> bool {
+        // The held command is identified by its written uuid. A steer must also identify
+        // itself as /compact because a run can take other inputs.
+        self.has_manual_boundary
+            && (frame.is_command_turn
+                || (frame.lead.is_some()
+                    && read_non_empty_string(frame.members, "local_command")
+                        == Some(CLAUDE_COMPACTION_COMMAND_NAME)))
+            && *frame.kind == ClaudeWireFrameKind::ResultSuccess
+            && frame.members.get("is_error").and_then(Value::as_bool) == Some(false)
+            // This result's output only. A resumed process can inherit the previous payer's
+            // totals and even a cancelled /compact can return a successful result.
+            && frame.observation.model_costs.as_ref().is_some_and(|models| {
+                models.iter().any(|model| model.counts.output.is_some_and(|tokens| tokens > 0))
+            })
+    }
 }
 
 // A boundary read whose row waits for the frame after it, which may be its summary.
@@ -121,7 +166,15 @@ impl ClaudeDeliveryStream {
                 return true;
             }
         }
-        if *frame.kind == ClaudeWireFrameKind::SystemStatus {
+        if *frame.kind == ClaudeWireFrameKind::SystemInit {
+            let watching = session.is_watching_first_request();
+            let mut reading = lock(&session.compaction);
+            reading.request = if watching && (frame.is_command_turn || frame.lead.is_some()) {
+                ClaudeCompactionRequest::from_init(&frame, reading.command_uuid)
+            } else {
+                None
+            };
+        } else if *frame.kind == ClaudeWireFrameKind::SystemStatus {
             self.read_compaction_status(session, frame.members);
         } else if *frame.kind == ClaudeWireFrameKind::SystemCompactBoundary {
             self.publish_compacting(session, false);
@@ -135,11 +188,18 @@ impl ClaudeDeliveryStream {
             let uuid = read_non_empty_string(frame.members, "uuid").map(str::to_owned);
             let mut reading = lock(&session.compaction);
             if uuid.is_none() || reading.last_landed_boundary != uuid {
+                if uuid.is_some()
+                    && let Some(request) = &mut reading.request
+                    && let Some(metadata) = frame.members.get("compact_metadata")
+                    && metadata.get("trigger").and_then(Value::as_str) == Some("manual")
+                {
+                    request.has_manual_boundary = true;
+                }
                 reading.pending = Some(ClaudePendingBoundary {
                     uuid,
                     frame_kind: frame.frame_kind.to_owned(),
                     run: frame.lead.cloned(),
-                    observation: frame.boundary,
+                    observation: frame.observation.compaction_boundary,
                 });
             }
         } else if *frame.kind == ClaudeWireFrameKind::Assistant && frame.is_command_turn {
@@ -150,6 +210,12 @@ impl ClaudeDeliveryStream {
                 lock(&session.compaction).command_answer = Some(words.to_owned());
             }
         } else if frame.kind.is_result() {
+            let request = lock(&session.compaction)
+                .request
+                .take_if(|request| frame.observation.result_input_uuid == Some(request.input));
+            if request.is_some_and(|request| request.answered_by(&frame)) {
+                session.settle_first_request(ClaudeFirstRequest::Answered);
+            }
             self.publish_compacting(session, false);
         }
         false
@@ -208,6 +274,13 @@ impl ClaudeDeliveryStream {
                     reading.has_command_turn_ended = true;
                 }
             }
+            if reading
+                .request
+                .as_ref()
+                .is_some_and(|request| request.input == command_uuid)
+            {
+                reading.request = None;
+            }
             reading.command_uuid = None;
             command_uuid
         };
@@ -228,6 +301,7 @@ impl ClaudeDeliveryStream {
     pub(crate) async fn settle_compaction_at_exit(&self, session: &ClaudeSessionStream) {
         let pending = {
             let mut reading = lock(&session.compaction);
+            reading.request = None;
             reading.command_uuid = None;
             reading.is_command_turn = false;
             reading.has_command_turn_ended = false;
@@ -433,13 +507,15 @@ impl ClaudeSessionStream {
 
 // Whether a `system/init`'s `members` name `command_uuid` among the messages its turn takes.
 fn is_named_by_init(members: &Map<String, Value>, command_uuid: Uuid) -> bool {
+    init_inputs(members)
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|named| names_compaction_command(named, command_uuid))
+}
+
+fn init_inputs(members: &Map<String, Value>) -> &[Value] {
     members
         .get("user_message_uuids")
         .and_then(Value::as_array)
-        .is_some_and(|uuids| {
-            uuids
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|named| names_compaction_command(named, command_uuid))
-        })
+        .map_or_default(Vec::as_slice)
 }

@@ -311,10 +311,8 @@ impl ClaudeDeliveryStream {
             after.is_turn_end_set_aside = is_turn_ending;
             return after;
         }
-        // The reader released the turn as it read a turn-ending `result`, so that frame ends the
-        // turn the stream opened; any other frame belongs to the run that held the turn as it was
-        // read, the reader being ahead of this task. The session's own `/compact`'s turn, known by
-        // the uuid Claude Code names it with, is no run's.
+        // The reader releases the hold at the result. End the stream's open turn there and
+        // otherwise use the run holding the turn at read time. A held /compact has no run.
         let is_command_turn = session.read_compaction_command_turn(
             &kind,
             &members,
@@ -333,13 +331,24 @@ impl ClaudeDeliveryStream {
             session.turn_at_read()
         };
         let lead = open_turn.or(turn.lead).filter(|_| !is_command_turn);
+        // The session's own /compact has no lead, but can still be refused for its login.
+        let request_error = if kind == ClaudeWireFrameKind::SystemApiRetry {
+            read_non_empty_string(&members, "error")
+        } else if kind == ClaudeWireFrameKind::Assistant {
+            message.as_ref().and_then(ClaudeMessageFrame::error)
+        } else {
+            None
+        };
+        if (is_command_turn || lead.is_some()) && request_error == Some(CLAUDE_LOGIN_REFUSAL) {
+            session.settle_first_request(ClaudeFirstRequest::LoginRefused);
+        }
         let compaction = ClaudeCompactionFrame {
             kind: &kind,
             frame_kind,
             text: &frame.text,
             members: &members,
             message: message.as_ref(),
-            boundary: frame.observation.compaction_boundary,
+            observation: &frame.observation,
             lead: lead.as_ref(),
             is_command_turn,
         };
@@ -516,9 +525,6 @@ impl ClaudeDeliveryStream {
                     .await;
             }
             ClaudeWireFrameKind::SystemApiRetry => {
-                if members.get("error").and_then(Value::as_str) == Some(CLAUDE_LOGIN_REFUSAL) {
-                    session.settle_first_request(ClaudeFirstRequest::LoginRefused);
-                }
                 let retried = read_claude_api_retry(&members, session.session_id, lead.run_id);
                 let row = LateAppendableRow::UsageApiRequestRetried(retried);
                 self.send_row(session, &lead, row, frame_kind).await;
@@ -582,10 +588,6 @@ impl ClaudeDeliveryStream {
             ClaudeWireFrameKind::StreamEvent => self.stream_event(session, &lead, &frame.text),
             ClaudeWireFrameKind::Assistant => {
                 if let Some(mut message) = message {
-                    // A login refusal is heard here; an answered request at its `message_start`.
-                    if message.error() == Some(CLAUDE_LOGIN_REFUSAL) {
-                        session.settle_first_request(ClaudeFirstRequest::LoginRefused);
-                    }
                     let usage = frame.observation.message_usage.as_ref();
                     self.assistant(
                         session,
