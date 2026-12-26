@@ -486,10 +486,11 @@ pub use relayed_terminal::{
     RelayedInputWait, RelayedTerminalCommand, RelayedTerminalObserver, RelayedTerminalReading,
     RelayedTerminalStop, TerminalWrapperRestart,
 };
-// The daemon's own socket on macOS and Linux is AF_UNIX too, so one dial serves both.
+// On Unix only the account dial requires the listener to share our effective UID.
 #[cfg(unix)]
 pub use posix::socket::connection::{
-    UnixDomainStream, connect_unix_domain_socket, connect_unix_domain_socket as connect_socket,
+    UnixDomainStream, connect_account_socket, connect_unix_domain_socket,
+    connect_unix_domain_socket as connect_socket,
 };
 #[cfg(unix)]
 pub use posix::socket::link::{read_socket_link, remove_socket_link, replace_socket_link};
@@ -778,7 +779,7 @@ pub use windows::shell_start::{
 #[cfg(target_os = "windows")]
 pub use windows::shell_start_confirmation::{ShellLaunchWriter, ShellStartConfirmation};
 #[cfg(target_os = "windows")]
-pub use windows::socket::connection::connect_socket;
+pub use windows::socket::connection::{connect_socket, connect_socket as connect_account_socket};
 #[cfg(target_os = "windows")]
 pub use windows::socket::link::{read_socket_link, remove_socket_link, replace_socket_link};
 #[cfg(all(target_os = "windows", any(test, feature = "test-support")))]

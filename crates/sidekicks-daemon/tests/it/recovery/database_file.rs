@@ -680,13 +680,16 @@ async fn a_start_on_a_file_its_repair_heals_serves_the_fresh_file_beside_the_cop
     let run_folder = home.run_folder();
     create_missing_private_folders(&run_folder.folder_path).expect("the run folder is made");
     let earlier_status = ServiceStatusFile::CannotStart(DaemonCannotStart::TokenFileMissing {});
-    fs::write(
+    sidekicks_std::file::atomic_write::write_without_flush(
         &run_folder.status_path,
-        serde_json::to_vec(&earlier_status).expect("the status serializes"),
+        &serde_json::to_vec(&earlier_status).expect("the status serializes"),
+        sidekicks_platforms::RUN_FOLDER_FILE_MODE,
     )
     .expect("an earlier start's status is written");
 
     let (mut service, standard_error) = start_ready_service(&home).await;
+    // A stop writes its own record and would hide a missed startup cleanup.
+    let startup_status = fs::symlink_metadata(&run_folder.status_path);
     let connection = DaemonConnection::connect(DaemonEndpoint::new(run_folder.clone()))
         .await
         .expect("the client connects");
@@ -712,8 +715,12 @@ async fn a_start_on_a_file_its_repair_heals_serves_the_fresh_file_beside_the_cop
     assert_eq!(session_ids(&copy.join(DAEMON_DATABASE_FILE_NAME)), sessions);
     assert_eq!(session_ids(&database_path), sessions);
     assert!(
+        matches!(&startup_status, Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+        "the status file at readiness was {startup_status:?}"
+    );
+    assert!(
         !run_folder.status_path.exists(),
-        "the earlier start's status file is left"
+        "the stopped service left a status file"
     );
 }
 

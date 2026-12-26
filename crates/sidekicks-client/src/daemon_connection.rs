@@ -12,7 +12,6 @@
 //! its database file refuses the handshake as `daemon.repairing`; the repairing form of the connect
 //! keeps that link, which serves the lifecycle verbs, so the repair can be stopped or restarted.
 
-use std::fs;
 use std::future::Future;
 use std::io;
 use std::pin::pin;
@@ -25,7 +24,7 @@ use sidekicks_contracts::daemon::lifecycle::{
 use sidekicks_contracts::daemon::recovery::DaemonRepairingDetails;
 use sidekicks_contracts::jsonrpc::negotiation::{
     CURRENT_PROTOCOL_VERSION, ConnectionInitializeRequest, ConnectionInitializeResponse,
-    NegotiationText, ProtocolVersion, SUPPORTED_PROTOCOL_VERSIONS,
+    NEGOTIATION_FIELD_MAX_LEN, NegotiationText, ProtocolVersion, SUPPORTED_PROTOCOL_VERSIONS,
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method::{KEYED_CALL_RESEND_WINDOW, Method};
@@ -34,6 +33,7 @@ use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_platforms::{
     DaemonInstance, DaemonRunFolder, RunFolderRefused, check_private_run_folder, daemon_run_folder,
 };
+use sidekicks_std::file::bounded_read::FileSnapshot;
 use sidekicks_std::scheduler::budget::run_blocking;
 use subtle::ConstantTimeEq as _;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -406,7 +406,7 @@ impl DaemonConnector for DaemonEndpoint {
                 // An absent socket can lead to a launch or offline work. Refuse an
                 // unsafe existing folder even when there is no token to present.
                 self.read_run_folder(|endpoint| {
-                    endpoint.run_folder.check_private_if_present()?;
+                    drop(endpoint.run_folder.hold_private_if_present()?);
                     Ok(())
                 })
                 .await?;
@@ -431,18 +431,45 @@ impl DaemonConnector for DaemonEndpoint {
             return Ok(None);
         }
         self.read_run_folder(|endpoint| {
-            let path = &endpoint.checked_folder()?.token_path;
+            let run = endpoint.checked_folder()?;
+            let path = &run.token_path;
             let token_error = |source: io::Error| ClientError::Token {
                 path: path.clone(),
                 source,
             };
-            let text = fs::read_to_string(path).map_err(token_error)?;
-            NegotiationText::new(text).map(Some).ok_or_else(|| {
-                token_error(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "the token file holds no session token",
-                ))
-            })
+            if path != &run.folder_path.join(DaemonRunFolder::TOKEN_FILE_NAME) {
+                return Err(token_error(io::ErrorKind::InvalidInput.into()));
+            }
+            let parent = run
+                .hold_private_if_present()?
+                .ok_or_else(|| endpoint.folder_read_error(io::ErrorKind::NotFound.into()))?;
+            // Bound the bytes before decoding a negotiation field counted in code points.
+            let token = FileSnapshot::read_isolated_checked(
+                &parent,
+                path,
+                NEGOTIATION_FIELD_MAX_LEN * 4,
+                |file| run.verify_file(&parent, path, file),
+            )
+            .map_err(|source| {
+                // Only a missing child returns None. A lost name during a checked
+                // read must not be reported as a daemon still writing its token.
+                if source.kind() == io::ErrorKind::NotFound {
+                    token_error(io::Error::new(io::ErrorKind::InvalidData, source))
+                } else {
+                    token_error(source)
+                }
+            })?
+            .ok_or_else(|| token_error(io::ErrorKind::NotFound.into()))?;
+            String::from_utf8(token.bytes)
+                .ok()
+                .and_then(NegotiationText::new)
+                .map(Some)
+                .ok_or_else(|| {
+                    token_error(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "the token file holds no session token",
+                    ))
+                })
         })
         .await
     }

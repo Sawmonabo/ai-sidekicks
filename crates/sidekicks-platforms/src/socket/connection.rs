@@ -4,8 +4,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-#[cfg(unix)]
-use interprocess::local_socket::traits::StreamCommon as _;
 use notify::{Config, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher as _};
 use tokio::sync::watch;
 
@@ -45,17 +43,11 @@ impl PinnedUnixDomainStream {
         #[cfg(unix)]
         {
             // The kernel supplies the original peer directly for both purposes.
-            let stream = crate::connect_unix_domain_socket(path).await?;
+            let stream = match purpose {
+                SocketUse::Service => crate::connect_account_socket(path).await?,
+                SocketUse::Probe => crate::connect_unix_domain_socket(path).await?,
+            };
             tokio::task::spawn_blocking(move || {
-                if purpose == SocketUse::Service
-                    && stream.peer_creds().map_err(peer_read_error)?.euid()
-                        != Some(nix::unistd::geteuid().as_raw())
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "the listener belongs to another account",
-                    ));
-                }
                 let process = crate::read_peer_process(&stream).map_err(peer_read_error)?;
                 Ok(process.map(|peer| Self { stream, peer }))
             })
@@ -251,7 +243,7 @@ fn socket_folders(path: &Path) -> io::Result<SocketPaths> {
     Ok(paths)
 }
 
-/// A missing process-table entry after a successful dial never proves the socket is vacant.
+/// A peer inspection failure after a successful dial never proves the socket is vacant.
 pub(crate) fn peer_read_error(error: io::Error) -> io::Error {
     if found_no_listener(&error) {
         io::Error::other(error)

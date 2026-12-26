@@ -7,15 +7,32 @@ use std::io;
 use std::path::Path;
 
 use interprocess::local_socket::tokio::Stream;
+use interprocess::local_socket::traits::StreamCommon as _;
 use interprocess::local_socket::traits::tokio::Stream as _;
 use interprocess::local_socket::{GenericFilePath, ToFsName as _};
 
 use crate::posix::real_path::real_path;
 use crate::posix::socket::path::check_socket_path;
+use crate::socket::connection::peer_read_error;
 use crate::socket::path::SocketPathRefused;
 
 /// An open `AF_UNIX` stream to a local socket, read and written as tokio's streams are.
 pub type UnixDomainStream = Stream;
+
+/// Connect as in [`connect_unix_domain_socket`] and check the kernel's peer credentials
+/// before returning the stream. Fail on inspection errors or with `PermissionDenied`
+/// unless the listener runs as this account.
+pub async fn connect_account_socket(socket_path: &Path) -> io::Result<UnixDomainStream> {
+    let stream = connect_unix_domain_socket(socket_path).await?;
+    if stream.peer_creds().map_err(peer_read_error)?.euid() != Some(nix::unistd::geteuid().as_raw())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the listener belongs to another account",
+        ));
+    }
+    Ok(stream)
+}
 
 /// Connects to the `AF_UNIX` socket at `socket_path`; a path past the longest a socket address
 /// holds is dialed at the socket its links name. Fails with the system's error: `NotFound` or

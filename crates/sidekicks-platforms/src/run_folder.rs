@@ -22,18 +22,12 @@ use crate::windows::known_folder::native_account_home;
 use crate::windows::private_folder::verify_run_file;
 #[cfg(windows)]
 use crate::windows::run_folder::{account_run_paths, check_isolated_path, isolated_run_folder};
-use crate::{
-    HeldFolder, check_isolated_file, check_private_run_folder, daemon_run_folder, entry_identity,
-    real_path,
-};
+use crate::{HeldFolder, check_private_run_folder, daemon_run_folder, entry_identity, real_path};
 
 /// The run folder's name, and the start of the names derived from it: the folder in the session's
 /// runtime folder on Linux, the application's folder on Windows, its named pipe, and the user's
 /// own folder on a volume.
 pub(crate) const RUN_FOLDER_NAME: &str = "ai-sidekicks";
-
-/// The session token file's name in the run folder.
-pub(crate) const SESSION_TOKEN_FILE_NAME: &str = "daemon.token";
 
 // The askpass program's socket's name in the run folder.
 const ASKPASS_SOCKET_FILE_NAME: &str = "askpass.sock";
@@ -146,9 +140,12 @@ impl DaemonInstance {
         }
         check_account_separation(home)?;
         let folder = isolated_run_folder(&home.path, home.identity)?;
-        if folder.check_private_if_present().map_err(privacy_error)? {
-            for name in [SESSION_TOKEN_FILE_NAME, DaemonRunFolder::STATUS_FILE_NAME] {
-                check_isolated_file(&folder.folder_path, Path::new(name))?;
+        if let Some(parent) = folder.hold_private_if_present().map_err(privacy_error)? {
+            for name in [
+                DaemonRunFolder::TOKEN_FILE_NAME,
+                DaemonRunFolder::STATUS_FILE_NAME,
+            ] {
+                drop(parent.open_isolated_file(&folder.folder_path, Path::new(name))?);
             }
         }
         Ok(folder)
@@ -172,6 +169,9 @@ impl IsolatedDaemonHome {
 }
 
 impl DaemonRunFolder {
+    /// The session token file's name in this folder.
+    pub const TOKEN_FILE_NAME: &str = "daemon.token";
+
     /// The service status file's name in this folder.
     pub const STATUS_FILE_NAME: &str = "service-status.json";
 
@@ -179,38 +179,86 @@ impl DaemonRunFolder {
     pub(crate) fn with_socket(folder_path: PathBuf, socket_path: PathBuf) -> Self {
         Self {
             socket_path,
-            token_path: folder_path.join(SESSION_TOKEN_FILE_NAME),
+            token_path: folder_path.join(Self::TOKEN_FILE_NAME),
             status_path: folder_path.join(Self::STATUS_FILE_NAME),
             folder_path,
         }
     }
 
-    /// Check a run folder even when no socket answers. A missing folder needs no creation.
-    /// Refuse any other lookup failure or a folder that is not private to this account.
-    pub fn check_private_if_present(&self) -> Result<bool, RunFolderRefused> {
+    /// Hold an existing private folder for child operations. Only initial absence
+    /// returns none. Refuse an unsafe or displaced directory.
+    pub fn hold_private_if_present(&self) -> Result<Option<HeldFolder>, RunFolderRefused> {
+        let read_error = |source| RunFolderRefused::Read {
+            folder: self.folder_path.clone(),
+            source,
+        };
         // Only the initial no-follow lookup can establish absence. Once an entry
         // exists, NotFound can also mean the checked directory lost its name.
-        if let Err(source) = std::fs::symlink_metadata(&self.folder_path) {
-            if source.kind() == io::ErrorKind::NotFound {
-                return Ok(false);
-            }
-            return Err(RunFolderRefused::Read {
+        let entry = match entry_identity(&self.folder_path) {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(read_error(error)),
+        };
+        check_private_run_folder(&self.folder_path)?;
+        let parent = HeldFolder::open(&self.folder_path).map_err(read_error)?;
+        if !entry.is_folder || parent.identity().map_err(read_error)? != entry.identity {
+            return Err(RunFolderRefused::NotOwnFolder {
                 folder: self.folder_path.clone(),
-                source,
             });
         }
-        check_private_run_folder(&self.folder_path)?;
-        Ok(true)
+        parent
+            .require_named_entry(&self.folder_path)
+            .map_err(read_error)?;
+        Ok(Some(parent))
     }
 
-    /// Check the selected folder and status file by identity and access before using them.
-    /// Refuse a displaced entry, another name for the file or an unsafe owner or grant.
-    pub fn verify_status_file(&self, parent: &HeldFolder, file: &File) -> io::Result<()> {
+    /// Recheck that this private folder is still the one held by the caller.
+    /// Fail on a change of name, owner or access.
+    pub fn verify_parent(&self, parent: &HeldFolder) -> io::Result<()> {
         parent.require_named_entry(&self.folder_path)?;
         check_privacy(&self.folder_path)?;
-        verify_run_file(file)?;
-        crate::entry_identity::require_named_entry(&self.status_path, file)?;
         parent.require_named_entry(&self.folder_path)
+    }
+
+    /// Check the selected folder and one direct child by identity and access before use.
+    /// Refuse a displaced entry, another name for the file or an unsafe owner or grant.
+    pub fn verify_file(&self, parent: &HeldFolder, path: &Path, file: &File) -> io::Result<()> {
+        if path.parent() != Some(self.folder_path.as_path()) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.verify_parent(parent)?;
+        verify_run_file(file)?;
+        crate::entry_identity::require_named_entry(path, file)?;
+        parent.require_named_entry(&self.folder_path)
+    }
+
+    /// Clear an earlier status without reading its contents. Missing entries are harmless.
+    /// Refuse a link, a shared or unsafe file, a displaced entry or a failed removal.
+    pub fn remove_status_file(&self) -> io::Result<()> {
+        if let Some(parent) = self.hold_private_if_present().map_err(privacy_error)? {
+            self.remove_file(&parent, &self.folder_path.join(Self::STATUS_FILE_NAME))?;
+        }
+        Ok(())
+    }
+
+    /// Remove a private run file only while it still names the selected entry.
+    /// Refuse a change in parent, identity, access or file metadata during cleanup.
+    pub(crate) fn remove_file(&self, parent: &HeldFolder, path: &Path) -> io::Result<()> {
+        let name = path
+            .strip_prefix(&self.folder_path)
+            .map_err(|_| io::ErrorKind::InvalidInput)?;
+        let Some((file, facts)) = parent.open_isolated_file(&self.folder_path, name)? else {
+            return Ok(());
+        };
+        self.verify_file(parent, path, &file)?;
+        parent.remove_regular_file_while(&self.folder_path, name, &file, || {
+            self.verify_file(parent, path, &file)?;
+            if crate::file_facts_of(&file)? != facts {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(true)
+        })?;
+        Ok(())
     }
 
     /// The askpass socket to prepare at startup, when the platform binds one in the run folder.

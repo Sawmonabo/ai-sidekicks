@@ -2,13 +2,11 @@
 //! messages, returning lane 0's credit as it takes each as the daemon does, records every CREDIT
 //! frame the client sends, and writes answers, refusals and subscription frames.
 
-use std::path::Path;
 use std::time::Duration;
 
 use futures::{SinkExt as _, StreamExt as _};
 use interprocess::local_socket::tokio::{Listener, Stream};
 use interprocess::local_socket::traits::tokio::Listener as _;
-use interprocess::local_socket::{GenericFilePath, ListenerOptions, ToFsName as _};
 use serde_json::{Value, json};
 use sidekicks_client::transport::json_rpc::{JsonRpcClient, RawRequest};
 use sidekicks_client::transport::link::Link;
@@ -25,7 +23,7 @@ use sidekicks_contracts::jsonrpc::streaming::{
     SUBSCRIPTION_END_METHOD, SUBSCRIPTION_NOTIFY_METHOD,
 };
 use sidekicks_contracts::method::MethodDescriptor;
-use sidekicks_platforms::DaemonRunFolder;
+use sidekicks_platforms::{DaemonInstance, DaemonRunFolder};
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadHalf, WriteHalf};
 use tokio_util::codec::{FramedRead, FramedWrite};
 
@@ -334,26 +332,28 @@ pub(crate) fn raw_request(descriptor: &'static MethodDescriptor, params: &Value)
     }
 }
 
-/// The run folder at `folder_path`, its socket and files in `socket_folder`.
-pub(crate) fn run_folder(folder_path: &Path, socket_folder: &Path) -> DaemonRunFolder {
-    DaemonRunFolder {
-        folder_path: folder_path.to_path_buf(),
-        socket_path: socket_folder.join("daemon.sock"),
-        token_path: socket_folder.join("token"),
-        status_path: socket_folder.join("service-status.json"),
-    }
+/// An isolated daemon's run folder with its native socket address and private token.
+pub(crate) fn run_folder(token: &str) -> (tempfile::TempDir, DaemonRunFolder) {
+    let root = sidekicks_platforms::short_socket_folder().expect("a short temporary folder");
+    let home = root.path().join("home");
+    sidekicks_platforms::create_new_private_folder(&home).expect("a private home");
+    let run = DaemonInstance::isolated(&home)
+        .expect("the home is isolated")
+        .run_folder()
+        .expect("the run folder resolves");
+    sidekicks_platforms::create_private_run_folder(&run.folder_path).expect("a private run folder");
+    sidekicks_std::file::atomic_write::write_without_flush(
+        &run.token_path,
+        token.as_bytes(),
+        sidekicks_platforms::RUN_FOLDER_FILE_MODE,
+    )
+    .expect("the token is written");
+    (root, run)
 }
 
 /// Binds the socket of `run_folder`.
 pub(crate) fn listen(run_folder: &DaemonRunFolder) -> Listener {
-    let name = run_folder
-        .socket_path
-        .as_path()
-        .to_fs_name::<GenericFilePath>()
-        .expect("a socket path in a temporary folder");
-    ListenerOptions::new()
-        .name(name)
-        .create_tokio()
+    sidekicks_platforms::bind_socket_listener(&run_folder.socket_path)
         .expect("the test binds its socket")
 }
 

@@ -38,8 +38,7 @@ const TRANSIT_SLACK: Duration = Duration::from_millis(50);
 
 #[tokio::test]
 async fn a_daemon_that_takes_the_stop_and_stays_is_ended_after_the_drain_and_only_by_identity() {
-    let folder = tempfile::tempdir().expect("a temporary folder");
-    let run_folder = stand_in_run_folder(&folder);
+    let (_home, run_folder) = run_folder(TOKEN);
     let listener = listen(&run_folder);
     let mut process = StandInProcess::start();
     let identity = process.identity();
@@ -85,8 +84,7 @@ async fn a_daemon_that_takes_the_stop_and_stays_is_ended_after_the_drain_and_onl
 
 #[tokio::test]
 async fn a_daemon_on_another_protocol_is_ended_at_once_from_its_identity_read_raw() {
-    let folder = tempfile::tempdir().expect("a temporary folder");
-    let run_folder = stand_in_run_folder(&folder);
+    let (_home, run_folder) = run_folder(TOKEN);
     let listener = listen(&run_folder);
     let mut process = StandInProcess::start();
     let (terms, calls) = recording_terms();
@@ -133,8 +131,7 @@ async fn a_daemon_on_another_protocol_is_ended_at_once_from_its_identity_read_ra
 #[tokio::test]
 async fn a_repairing_daemon_s_stop_ends_only_once_its_socket_stops_answering() {
     const LINGER: Duration = Duration::from_millis(300);
-    let folder = tempfile::tempdir().expect("a temporary folder");
-    let run_folder = stand_in_run_folder(&folder);
+    let (_home, run_folder) = run_folder(TOKEN);
     let listener = listen(&run_folder);
     let (terms, _calls) = recording_terms();
     let terms = DaemonEndingTerms {
@@ -178,8 +175,7 @@ async fn a_repairing_daemon_s_stop_ends_only_once_its_socket_stops_answering() {
 // stop under way forever, or when the record of a process still running is removed.
 #[tokio::test]
 async fn the_ending_removes_a_stopping_record_only_once_its_process_has_ended() {
-    let folder = tempfile::tempdir().expect("a temporary folder");
-    let run_folder = stand_in_run_folder(&folder);
+    let (_home, run_folder) = run_folder(TOKEN);
     let (terms, _calls) = recording_terms();
     let mut ended_process = StandInProcess::start();
     let ended_identity = ended_process.identity();
@@ -298,15 +294,6 @@ fn recording_terms() -> (DaemonEndingTerms, Arc<Mutex<Vec<EndCall>>>) {
         }),
     };
     (terms, calls)
-}
-
-/// A private run folder in a temporary folder, its token written.
-fn stand_in_run_folder(folder: &tempfile::TempDir) -> DaemonRunFolder {
-    let private = folder.path().join("run");
-    sidekicks_platforms::create_private_folder(&private).expect("the run folder is made private");
-    let run_folder = run_folder(&private, &private);
-    std::fs::write(&run_folder.token_path, TOKEN).expect("the token is written");
-    run_folder
 }
 
 fn start_stop(

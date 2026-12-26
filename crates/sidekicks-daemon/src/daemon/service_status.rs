@@ -152,13 +152,10 @@ impl StopRecord {
 /// pool, whole before this answers. Fails with the system's error, or when the removal's task ends
 /// first.
 pub(crate) async fn remove_service_status(run_folder: &DaemonRunFolder) -> io::Result<()> {
-    let path = run_folder.status_path.clone();
-    tokio::task::spawn_blocking(move || match std::fs::remove_file(&path) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
-    })
-    .await
-    .unwrap_or_else(|ended| Err(io::Error::other(ended)))
+    let run_folder = run_folder.clone();
+    tokio::task::spawn_blocking(move || run_folder.remove_status_file())
+        .await
+        .unwrap_or_else(|ended| Err(io::Error::other(ended)))
 }
 
 /// Records an account name collision before the runtime and the service log exist.

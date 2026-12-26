@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use sidekicks_contracts::jsonrpc::message::ConnectionUnavailableReason;
-use sidekicks_platforms::{connect_socket, found_no_listener};
+use sidekicks_platforms::{connect_account_socket, found_no_listener};
 
 use crate::error::{ClientError, LinkFault};
 
@@ -16,10 +16,12 @@ pub type LocalSocketStream = interprocess::local_socket::tokio::Stream;
 
 /// Connects to the daemon's socket at `socket_path`; fails with `ClientError::Unavailable`, its
 /// reason `NotListening` when no socket or no listener is there, `AccessDenied` when the socket
-/// may not be opened or another account's process serves the Windows pipe, and `NotConnected` for
+/// may not be opened or another account's process serves it, and `NotConnected` for
 /// any other failure.
 pub async fn connect_local_socket(socket_path: &Path) -> Result<LocalSocketStream, ClientError> {
-    connect_socket(socket_path).await.map_err(unavailable)
+    connect_account_socket(socket_path)
+        .await
+        .map_err(unavailable)
 }
 
 /// The unavailable error a failed connect is, its reason read from the failure's kind; no link

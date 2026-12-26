@@ -1,7 +1,6 @@
 //! Task Scheduler owns both launches. Only its console tool sees a password.
 
 use std::ffi::OsString;
-use std::fs;
 use std::io::{self, Write as _};
 use std::os::windows::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
@@ -161,9 +160,10 @@ impl ScheduledService for Scheduler {
     fn uninstall(&self) -> io::Result<()> {
         with_account(|account| {
             let tasks = account.tasks()?;
-            if hold::is_running()? {
+            // Keep a new service from publishing a replacement token during removal.
+            let Some(_guard) = take_mutex()? else {
                 return Err(io::Error::other("the background service is still running"));
-            }
+            };
             if tasks.signed_out.is_some() {
                 account.remove(SIGNED_OUT)?;
             }
@@ -171,18 +171,13 @@ impl ScheduledService for Scheduler {
                 account.remove(LOGIN)?;
             }
             let folder = daemon_run_folder()?;
-            if folder.folder_path.try_exists()? {
-                check_private_run_folder(&folder.folder_path).map_err(io::Error::other)?;
+            if let Some(parent) = folder.hold_private_if_present().map_err(io::Error::other)? {
                 let program_file = folder.bridge_program()?.map(|(path, _)| path);
-                for path in [folder.token_path, folder.status_path]
+                for path in [&folder.token_path, &folder.status_path]
                     .into_iter()
-                    .chain(program_file)
+                    .chain(program_file.as_ref())
                 {
-                    if let Err(error) = fs::remove_file(path)
-                        && error.kind() != io::ErrorKind::NotFound
-                    {
-                        return Err(error);
-                    }
+                    folder.remove_file(&parent, path)?;
                 }
             }
             Ok(())

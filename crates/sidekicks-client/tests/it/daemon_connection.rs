@@ -46,12 +46,8 @@ const TOKEN: &str = "token";
 
 #[tokio::test]
 async fn a_refused_token_is_read_again_and_retried_once_only_when_the_file_changed() {
-    let folder = tempfile::tempdir().expect("a temporary folder");
-    let private = folder.path().join("run");
-    sidekicks_platforms::create_private_folder(&private).expect("the run folder is made private");
-    let run_folder = run_folder(&private, &private);
+    let (_home, run_folder) = run_folder("first-token");
     let listener = listen(&run_folder);
-    std::fs::write(&run_folder.token_path, "first-token").expect("the token is written");
 
     let connecting = tokio::spawn(DaemonConnection::connect(DaemonEndpoint::new(
         run_folder.clone(),
@@ -59,7 +55,12 @@ async fn a_refused_token_is_read_again_and_retried_once_only_when_the_file_chang
     let mut first = accept(&listener).await;
     let id = read_initialize(&mut first, "first-token").await;
     // The daemon restarted and wrote a new token after the client read the old one.
-    std::fs::write(&run_folder.token_path, "second-token").expect("the token is rewritten");
+    sidekicks_std::file::atomic_write::write_without_flush(
+        &run_folder.token_path,
+        b"second-token",
+        sidekicks_platforms::RUN_FOLDER_FILE_MODE,
+    )
+    .expect("the token is rewritten");
     first.refuse(&id, RefusalCode::AuthTokenInvalid).await;
     let mut second = accept(&listener).await;
     second.answer_initialize_with_token("second-token").await;
@@ -91,13 +92,11 @@ async fn a_refused_token_is_read_again_and_retried_once_only_when_the_file_chang
 
 #[tokio::test]
 async fn a_run_folder_that_is_not_a_private_folder_is_refused_before_any_byte_is_written() {
-    let folder = tempfile::tempdir().expect("a temporary folder");
+    let (folder, mut run_folder) = run_folder("a-token");
     // A file where the folder should be is no folder this account keeps to itself.
-    let not_a_folder = folder.path().join("not-a-folder");
-    std::fs::write(&not_a_folder, "").expect("the file is written");
-    let run_folder = run_folder(&not_a_folder, folder.path());
+    run_folder.folder_path = folder.path().join("not-a-folder");
+    std::fs::write(&run_folder.folder_path, "").expect("the file is written");
     let listener = listen(&run_folder);
-    std::fs::write(&run_folder.token_path, "a-token").expect("the token is written");
 
     let connecting = tokio::spawn(DaemonConnection::connect(DaemonEndpoint::new(run_folder)));
     let mut stream = tokio::time::timeout(PATIENCE, listener.accept())
