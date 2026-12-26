@@ -1,6 +1,5 @@
-//! Recover interrupted reclaim first, then retire only stale Git temporaries and
-//! capture scratch files under the original owner. A loose object is never unlinked
-//! here. The sweep checks which ones need packing.
+//! Recover interrupted reclaims and retire stale files under the original owner.
+//! Keep shared Git temporaries. The sweep decides which loose objects need packing.
 
 use std::ffi::OsStr;
 use std::io;
@@ -33,6 +32,8 @@ use crate::git::turn_snapshot::capture_steps::joined;
 
 /// Longer than a capture and the longest Git operation allowed in the folder.
 pub(super) const STALE_LEFTOVER_AGE: Duration = Duration::from_hours(1);
+
+const TEMPORARY_OBJECT_PREFIX: &str = "tmp_obj_";
 
 /// Clear the owner's stale partial folders even when the repository is gone.
 /// Reject changes to the selected folder or its ancestry.
@@ -154,9 +155,13 @@ impl SweepStorage {
             }) && pack_stem(path).is_some()
             {
                 let data = path.with_extension(PACK_EXTENSION);
-                return Ok(
-                    absent(packs, &data)? && absent(packs, Path::new(&temporary_name(&data)))?
-                );
+                // Git can leave the temporary and published names linked. Even a
+                // shared pack keeps its sidecars. Recovery still requires isolation.
+                return Ok(packs
+                    .held()?
+                    .open_regular_file(packs.path(), &data)?
+                    .is_none()
+                    && absent(packs, Path::new(&temporary_name(&data)))?);
             }
             Ok(name.to_str().is_some_and(is_temporary_pack))
         })?;
@@ -190,7 +195,7 @@ impl SweepStorage {
                 self.clear_stale_files(&folder, stale_cutoff(), |name| {
                     Ok(name
                         .to_str()
-                        .is_some_and(|name| is_git_temporary(name, "tmp_obj_")))
+                        .is_some_and(|name| is_git_temporary(name, TEMPORARY_OBJECT_PREFIX)))
                 })?;
             }
             let parent = folder.held()?;
@@ -226,6 +231,7 @@ impl SweepStorage {
         eligible: impl Fn(&OsStr) -> io::Result<bool>,
     ) -> io::Result<()> {
         let parent = folder.held()?;
+        let mut shared = 0_usize;
         for entry in listed_entries(parent, folder.path())? {
             let name = entry?;
             let child = Path::new(&name);
@@ -255,8 +261,26 @@ impl SweepStorage {
             if entry.metadata.modified()? > cutoff {
                 continue;
             }
-            let Some(file) = SelectedFile::open(folder, child)? else {
-                continue;
+            let file = match SelectedFile::open(folder, child) {
+                Ok(Some(file)) => file,
+                Ok(None) => continue,
+                Err(error) => {
+                    // Git can stop after linking the object but before unlinking its
+                    // temporary. Keep that name without blocking unrelated retries.
+                    if error.kind() == io::ErrorKind::InvalidData
+                        && name.to_str().is_some_and(|name| {
+                            is_temporary_pack(name)
+                                || is_git_temporary(name, TEMPORARY_OBJECT_PREFIX)
+                        })
+                        && let Some((_, facts)) = parent.open_regular_file(folder.path(), child)?
+                        && facts.identity == entry.identity
+                        && facts.link_count > 1
+                    {
+                        shared += 1;
+                        continue;
+                    }
+                    return Err(error);
+                }
             };
             if file.facts.identity != entry.identity {
                 return Err(io::ErrorKind::InvalidData.into());
@@ -271,7 +295,11 @@ impl SweepStorage {
                 })?;
             }
         }
-        folder.verify()
+        folder.verify()?;
+        if shared > 0 {
+            tracing::debug!(shared, "kept stale Git temporaries with other names");
+        }
+        Ok(())
     }
 }
 
