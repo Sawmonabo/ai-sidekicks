@@ -266,15 +266,18 @@ impl JsonSchema for ComposedText {
     }
 }
 
-/// Text with no NUL, possibly empty, of at most `MAX` code points (`usize::MAX` leaves it bounded
-/// only by the message cap): a query the person types, an environment value.
+/// Text with no NUL and at most `MAX` code points. With `NON_EMPTY` it must have at least
+/// one character, which can be whitespace. `usize::MAX` leaves only the message cap.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
-pub struct NulFreeText<const MAX: usize>(String);
+pub struct NulFreeText<const MAX: usize, const NON_EMPTY: bool = false>(String);
 
-impl<const MAX: usize> NulFreeText<MAX> {
-    /// Checks `text`; refuses a NUL or more than `MAX` code points.
+impl<const MAX: usize, const NON_EMPTY: bool> NulFreeText<MAX, NON_EMPTY> {
+    /// Refuses an empty string when required, a NUL or more than the allowed code points.
     pub fn new(text: String) -> Result<Self, TextError> {
+        if NON_EMPTY && text.is_empty() {
+            return Err(TextError::Blank);
+        }
         if text.contains('\0') {
             return Err(TextError::HoldsNul);
         }
@@ -302,23 +305,25 @@ impl<const MAX: usize> From<FreeFormText<MAX>> for NulFreeText<MAX> {
     }
 }
 
-impl<'de, const MAX: usize> Deserialize<'de> for NulFreeText<MAX> {
+impl<'de, const MAX: usize, const NON_EMPTY: bool> Deserialize<'de>
+    for NulFreeText<MAX, NON_EMPTY>
+{
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Self::new(String::deserialize(deserializer)?).map_err(D::Error::custom)
     }
 }
 
-impl<const MAX: usize> JsonSchema for NulFreeText<MAX> {
+impl<const MAX: usize, const NON_EMPTY: bool> JsonSchema for NulFreeText<MAX, NON_EMPTY> {
     fn inline_schema() -> bool {
         true
     }
 
     fn schema_name() -> Cow<'static, str> {
-        format!("NulFreeText{MAX}").into()
+        format!("NulFreeText{}To{MAX}", usize::from(NON_EMPTY)).into()
     }
 
     fn json_schema(_generator: &mut SchemaGenerator) -> Schema {
-        let mut schema = length_schema(0, MAX);
+        let mut schema = length_schema(usize::from(NON_EMPTY), MAX);
         schema.insert("pattern".into(), "^[^\\x00]*$".into());
         schema
     }

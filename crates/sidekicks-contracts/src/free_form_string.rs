@@ -22,14 +22,11 @@ ts_constants! {
 /// single space.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
-pub struct FilesystemPath(NulFreeText<FILE_PATH_MAX_LEN>);
+pub struct FilesystemPath(NulFreeText<FILE_PATH_MAX_LEN, true>);
 
 impl FilesystemPath {
     /// Checks `path`: refused as blank when empty, else with the first other rule it breaks.
     pub fn new(path: String) -> Result<Self, TextError> {
-        if path.is_empty() {
-            return Err(TextError::Blank);
-        }
         NulFreeText::new(path).map(Self)
     }
 
@@ -55,9 +52,7 @@ impl JsonSchema for FilesystemPath {
     }
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let mut schema = NulFreeText::<FILE_PATH_MAX_LEN>::json_schema(generator);
-        schema.insert("minLength".into(), 1.into());
-        schema
+        NulFreeText::<FILE_PATH_MAX_LEN, true>::json_schema(generator)
     }
 }
 
