@@ -2,6 +2,7 @@
 //! original server settings and recovered with the same receipt as a declaration write.
 
 use serde::Serialize;
+use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
 use sidekicks_contracts::mcp::server::inventory::{McpToolOverride, McpToolOverrideFacet};
 use sidekicks_contracts::mcp::server::requests::{
     McpDaemonEnforcedGrade, McpToolOverrideApplication, McpToolOverrideClearRequest,
@@ -11,6 +12,7 @@ use sidekicks_contracts::mcp::server::{
     McpApplicationGrade, McpServerBindingRef, McpToolName, McpWritableBindingRef,
 };
 use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::mcp_server::write::{McpServerObservedEntry, McpServerWrite};
 
@@ -260,6 +262,7 @@ impl McpMutationParts {
         &self,
         intent: &McpIntentReceipt,
         binding: &McpServerBindingRef,
+        reload_failure: Option<FreeFormText<ERROR_MESSAGE_MAX_LEN>>,
     ) -> Result<McpLandedCommit, DomainError> {
         let change = intent
             .tool_change
@@ -280,6 +283,7 @@ impl McpMutationParts {
             response: response_value(&McpToolOverrideMutationResponse {
                 server,
                 applied: change.applied.clone(),
+                reload_failure,
             }),
             rows: change.statements(&intent.binding),
         })

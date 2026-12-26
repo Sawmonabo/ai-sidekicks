@@ -656,7 +656,8 @@ impl McpMutationParts {
                 rows: Vec::new(),
             },
             McpOperation::UpdateOverride | McpOperation::ClearOverride => {
-                self.landed_tool_override(intent, binding).await?
+                self.landed_tool_override(intent, binding, reload_failure)
+                    .await?
             }
             McpOperation::Upsert | McpOperation::SetEnabled => {
                 // A switch the provider keeps leaves the daemon's as it stands.

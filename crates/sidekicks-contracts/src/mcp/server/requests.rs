@@ -361,9 +361,8 @@ pub struct McpServerMutationResponse {
     )]
     #[schemars(with = "Vec<McpLiveApplicationResult>")]
     pub live_results: Option<Vec<McpLiveApplicationResult>>,
-    /// Present when the provider holds the change but its running service did not reload it, so
-    /// the change applies at that service's next start; it says why, with no config value or file
-    /// path.
+    /// Explains a failed or unconfirmed reload after a saved change.
+    /// Contains no configuration value or file path.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -390,9 +389,8 @@ pub struct McpServerDeleteResponse {
     )]
     #[schemars(with = "Vec<McpLiveApplicationResult>")]
     pub live_results: Option<Vec<McpLiveApplicationResult>>,
-    /// Present when the provider holds the change but its running service did not reload it, so
-    /// the change applies at that service's next start; it says why, with no config value or file
-    /// path.
+    /// Explains a failed or unconfirmed reload after a saved change.
+    /// Contains no configuration value or file path.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -449,6 +447,15 @@ pub struct McpToolOverrideMutationResponse {
     pub server: McpServerInventoryEntry,
     /// Each touched facet's grade.
     pub applied: McpToolOverrideApplication,
+    /// Explains a failed or unconfirmed reload after a native tool setting was saved.
+    /// Absent when the change needs no reload.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<ERROR_MESSAGE_MAX_LEN>")]
+    pub reload_failure: Option<FreeFormText<ERROR_MESSAGE_MAX_LEN>>,
 }
 
 /// What starting a sign-in answers with: the sign-in page's address for the client to open. A

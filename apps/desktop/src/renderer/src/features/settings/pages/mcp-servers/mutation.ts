@@ -240,5 +240,9 @@ export function settlementOfToolOverride(
   const grades = [enabled, approvalMode, idempotencyClass].filter(
     (grade): grade is McpApplicationGrade => grade !== undefined,
   );
-  return { grades: [...new Set(grades)], liveResults: undefined };
+  return {
+    grades: [...new Set(grades)],
+    liveResults: undefined,
+    reloadFailure: result.reloadFailure,
+  };
 }

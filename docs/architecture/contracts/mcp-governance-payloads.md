@@ -432,10 +432,10 @@ interface McpLiveApplicationResult {
 // and it and reconnect show through the status notices they induce; reconnect is unreceipted:
 //   mcp.server.upsert      McpWritableBindingRef & {clientIdempotencyKey: string, config:
 // McpServerConfigInput} → {server: McpServerInventoryEntry, applied: McpApplicationGrade,
-// liveResults?: McpLiveApplicationResult[], reloadFailure?: string} // reloadFailure, on this reply,
-// delete's and enabled.update's, is present when the provider holds the change but its running
-// service did not reload it, so the change applies at that service's next start; it says why, with
-// no config value or file path. Every change reply that carries `server` carries in it the status
+// liveResults?: McpLiveApplicationResult[], reloadFailure?: string} // reloadFailure on these
+// mutation replies explains a failed or unconfirmed reload after the change was saved. It is
+// absent when no reload was needed and contains no config value or file path.
+// Every change reply that carries `server` carries in it the status
 // the daemon last recorded and no plugin verdict, which only mcp.server.list and mcp.server.read
 // read. A server a provider's policy keeps out at the binding's scope is refused with
 // mcp.server.blockedByPolicy and nothing is written, its `providerFailureDetail` the provider's own
@@ -465,12 +465,14 @@ interface McpLiveApplicationResult {
 // project, kept under the project at that root so it follows the project's folder, and a root no
 // attached project is at is refused `project.notFound`
 //   mcp.toolOverride.update   McpServerBindingRef & {clientIdempotencyKey: string, override:
-// McpToolOverride} → {server: McpServerInventoryEntry, applied: McpToolOverrideApplication}
+// McpToolOverride} → {server: McpServerInventoryEntry, applied: McpToolOverrideApplication,
+// reloadFailure?: string}
 //   mcp.toolOverride.clear McpServerBindingRef & {clientIdempotencyKey: string, toolName: string,
 // facet: McpToolOverrideFacet} → {server: McpServerInventoryEntry, applied:
-// McpToolOverrideApplication} // clears that one facet back to the server's own value (a Codex
-// facet restored from the binding's baseline) and leaves the tool's other facets set; clearing a
-// tool's last set facet drops its override row; `applied` carries the cleared facet's grade alone
+// McpToolOverrideApplication, reloadFailure?: string} // clears one facet to the server's own
+// value (a Codex facet restored from the binding's baseline) and leaves the tool's other facets
+// set. Clearing a tool's last set facet drops its override row. The reply gives only the cleared
+// facet's grade.
 //   mcp.server.signIn        McpServerBindingRef & {clientIdempotencyKey: string} →
 // {authorizationUrl?: string} // starts the daemon's own sign-in for that server, whatever kind of
 // server it is, and returns the address of the sign-in page for the client to open; it reads the
