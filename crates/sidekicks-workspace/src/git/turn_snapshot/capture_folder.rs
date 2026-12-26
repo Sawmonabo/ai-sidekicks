@@ -7,13 +7,14 @@
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_platforms::{
-    create_new_private_folder, create_private_folder, entry_identity, is_folder_beneath,
-    os_text_bytes, os_text_stable_bytes, path_from_program_output, remove_tree,
+    HeldFolder, create_new_private_folder, create_private_folder, entry_identity,
+    is_folder_beneath, os_text_bytes, os_text_stable_bytes, path_from_program_output,
     rename_without_replacing,
 };
 use sidekicks_std::cleanup_failures::CleanupFailures;
@@ -98,7 +99,7 @@ pub(crate) struct CaptureFolder {
     /// as one quoted entry of git's alternate list.
     repository_objects: Option<PathBuf>,
     /// The unquoted original binding that a queued pack can resolve after a move.
-    binding: Option<(RepoMountId, PathBuf)>,
+    binding: Option<(RepoMountId, Option<PathBuf>)>,
     /// Whether this open made the folder, so it holds nothing an earlier daemon run left.
     is_made_in_this_run: bool,
     /// The file work in owners' folders the stop waits for, which every blocking write in this
@@ -353,20 +354,25 @@ impl CaptureFolder {
         lineage: RepoMountId,
         work: &OwnerFolderWork,
     ) -> io::Result<Self> {
-        if plain {
-            Self::new(folder.to_owned(), None, work)
+        let mut opened = if plain {
+            Self::new(folder.to_owned(), None, work)?
         } else {
-            let mut opened = Self::for_repository(folder, repository, work)?;
-            opened.binding = Some((lineage, repository.to_owned()));
-            Ok(opened)
-        }
+            Self::for_repository(folder, repository, work)?
+        };
+        opened.binding = Some((lineage, (!plain).then(|| repository.to_owned())));
+        Ok(opened)
     }
 
     /// The original binding for a pack queued before a project move.
     pub(super) fn binding(&self) -> Option<(RepoMountId, &Path)> {
         self.binding
             .as_ref()
-            .map(|(lineage, common)| (*lineage, common.as_path()))
+            .and_then(|(lineage, common)| common.as_deref().map(|path| (*lineage, path)))
+    }
+
+    /// The lineage of an opened capture, including a plain project's store.
+    pub(super) fn lineage(&self) -> Option<RepoMountId> {
+        self.binding.as_ref().map(|(lineage, _)| *lineage)
     }
 
     /// Bind the capture store to the repository that supplies its borrowed objects.
@@ -466,11 +472,17 @@ impl CaptureFolder {
         let suffix = random_hex(PARTIAL_NAME_BYTES).map_err(CaptureFolderError::PartialName)?;
         let partial = captures.join(format!("{name}.{suffix}.{PARTIAL_EXTENSION}"));
         let (parent, made) = (captures.to_path_buf(), partial.clone());
-        joined(
+        let selected = joined(
             self.work
                 .run_blocking(move || {
                     create_private_folder(&parent)?;
-                    create_new_private_folder(&made)
+                    let owner = parent.parent().ok_or(io::ErrorKind::InvalidInput)?;
+                    let captures = HeldFolder::open_stored(owner, &parent)?;
+                    let child = captures.create_held_private_child(
+                        &parent,
+                        made.file_name().ok_or(io::ErrorKind::InvalidInput)?,
+                    )?;
+                    Ok(Arc::new((captures, child)))
                 })
                 .await,
         )
@@ -478,11 +490,19 @@ impl CaptureFolder {
         let placed = match self.set_up(git, place, repository, &partial).await {
             Ok(()) => {
                 let (from, to) = (partial.clone(), self.folder.clone());
+                let selected = Arc::clone(&selected);
                 joined(
                     self.work
                         .run_blocking(move || {
-                            create_new_private_folder(&from.join(lineage_marker(lineage)))?;
-                            rename_without_replacing(&from, &to)
+                            let parent = from.parent().ok_or(io::ErrorKind::InvalidInput)?;
+                            selected.0.require_named_entry(parent)?;
+                            selected
+                                .1
+                                .create_private_child(&from, lineage_marker(lineage).as_ref())?;
+                            selected.0.require_named_entry(parent)?;
+                            selected.1.require_named_entry(&from)?;
+                            rename_without_replacing(&from, &to)?;
+                            selected.1.require_named_entry(&to)
                         })
                         .await,
                 )
@@ -493,7 +513,16 @@ impl CaptureFolder {
         let Err(failure) = placed else {
             return Ok(());
         };
-        let removed = joined(self.work.run_blocking(move || remove_tree(&partial)).await);
+        let removed = joined(
+            self.work
+                .run_blocking(move || {
+                    selected.0.require_named_entry(
+                        partial.parent().ok_or(io::ErrorKind::InvalidInput)?,
+                    )?;
+                    selected.1.remove_tree(&partial, None)
+                })
+                .await,
+        );
         Err(CaptureFolderError::Setup(Box::new(CleanupFailures::new(
             failure,
             removed.err().into_iter().collect(),
@@ -601,7 +630,11 @@ pub fn is_capture_folder(folder: &Path) -> bool {
 /// Whether `name` is a sha256 as [`capture_folder_name`] and [`real_path_name`] give it: 64
 /// lowercase hex digits.
 pub(crate) fn is_sha256_name(name: &str) -> bool {
-    name.len() == SHA256_NAME_LENGTH
+    is_hex_name(name, SHA256_NAME_LENGTH)
+}
+
+fn is_hex_name(name: &str, length: usize) -> bool {
+    name.len() == length
         && name
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
@@ -613,7 +646,10 @@ pub(crate) fn is_partial_capture_folder_name(name: &OsStr) -> bool {
     name.to_str()
         .and_then(|name| name.strip_suffix(PARTIAL_EXTENSION))
         .and_then(|stem| stem.strip_suffix('.'))
-        .is_some_and(|stem| !stem.is_empty())
+        .and_then(|stem| stem.split_once('.'))
+        .is_some_and(|(folder, suffix)| {
+            is_sha256_name(folder) && is_hex_name(suffix, 2 * PARTIAL_NAME_BYTES)
+        })
 }
 
 /// Whether `name`, an entry of a capture folder's indexes folder, names a scratch index or git's
@@ -626,7 +662,8 @@ pub(crate) fn is_scratch_index_file_name(name: &OsStr) -> bool {
     index_name
         .strip_prefix(SCRATCH_INDEX_PREFIX)
         .and_then(|rest| rest.strip_suffix(SCRATCH_INDEX_EXTENSION))
-        .is_some_and(|rest| rest.ends_with('.'))
+        .and_then(|rest| rest.strip_suffix('.'))
+        .is_some_and(|suffix| is_hex_name(suffix, 2 * super::service::SCRATCH_INDEX_NAME_BYTES))
 }
 
 /// The name of the capture folder of the mount lineage `lineage_id` for the repository whose common

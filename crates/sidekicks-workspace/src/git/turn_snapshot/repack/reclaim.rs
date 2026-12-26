@@ -5,20 +5,17 @@
 //! entries. A pack written or touched within the hour is left as it is, since a capture under way
 //! may have found an object in it; the marks go once the folder holds nothing outside that set.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
-use sidekicks_contracts::repo::mount::RepoMountId;
-use sidekicks_platforms::wsl::GuestFolders;
-use sidekicks_platforms::{DirectoryIdentity, FileFacts, HeldFolder, file_facts_of};
+use sidekicks_platforms::{FileFacts, HeldFolder, file_facts_of};
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::scheduler::budget::run_blocking;
@@ -26,18 +23,17 @@ use sidekicks_store::data_folder::removal::StoredTree;
 use tokio::time::Instant;
 
 use super::answers::read_object_ids;
-use super::leftovers::STALE_LEFTOVER_AGE;
+use super::leftovers::{pack_id, stale_cutoff};
+use super::pack_file::{PackFiles, remaining};
+use super::storage::{SelectedFile, SweepStorage, listed_entries, require_exact_name};
 use super::{
-    CapturePacking, FOLD_TIMEOUT, PACK_EXTENSION, PACK_INDEX_EXTENSION,
-    PACK_REVERSE_INDEX_EXTENSION, PACK_SEGMENT, PACK_SIZE_LIMIT_PIN, PATH_WALK_PIN, PackingError,
-    SweepPoints, pack_name_base,
+    CapturePacking, PACK_INDEX_EXTENSION, PACK_REVERSE_INDEX_EXTENSION, PACK_SIZE_LIMIT_PIN,
+    PATH_WALK_PIN, PackingError, SweepPoints, pack_name_base,
 };
 use crate::git::cat_file::object_lines;
 use crate::git::process::{GitCall, GitError};
 use crate::git::turn_snapshot::capture::CORE_FSYNC_PIN;
-use crate::git::turn_snapshot::capture_folder::{
-    INDEXES_SEGMENT, OBJECTS_SEGMENT, in_git_folder, is_scratch_index_file_name,
-};
+use crate::git::turn_snapshot::capture_folder::{in_git_folder, is_sha256_name};
 use crate::git::turn_snapshot::capture_steps::joined;
 use crate::git::turn_snapshot::refs::build_run_snapshot_ref_prefix;
 use crate::git::turn_snapshot::retention::RunContextKey;
@@ -47,9 +43,7 @@ use crate::git::turn_snapshot::service::prune::PruneTarget;
 /// it and whose objects a sweep has yet to reclaim, each named for the run's key.
 const RECLAIMS_SEGMENT: &str = "reclaims";
 
-/// The name prefix an old pack takes while the reclaim checks it is untouched before removing it:
-/// a `tmp_` name, should the daemon stop between, which the leftovers' clearing puts back in place
-/// while its index stands and removes an hour on once its index is gone.
+/// A set-aside data file retains its index until recovery or retirement.
 pub(super) const RECLAIM_PACK_PREFIX: &str = "tmp_reclaim_";
 
 // One open file per due run stays pinned through packing. Leave room for
@@ -57,12 +51,22 @@ pub(super) const RECLAIM_PACK_PREFIX: &str = "tmp_reclaim_";
 // Only due marks take a slot. A full batch advances the next pass even on refusal.
 const HELD_MARK_LIMIT: usize = 32;
 
-/// One pack of the folder, by its data file, and when it was last written.
+// Keep a bounded number of open files even for a folder with thousands of packs.
+// Check all three identities again before pinning one family for retirement.
 struct FolderPack {
-    /// The pack's `.pack` file.
-    data_file: PathBuf,
-    /// Its modified time when listed.
-    modified: SystemTime,
+    name: PathBuf,
+    data: FileFacts,
+    index: FileFacts,
+    reverse: Option<FileFacts>,
+}
+
+type KeptIndexes = BTreeMap<PathBuf, FileFacts>;
+
+struct ReclaimSelection {
+    due: Arc<DueMarks>,
+    indexes: Arc<KeptIndexes>,
+    replacement: Option<PackFiles>,
+    started: Instant,
 }
 
 /// The original empty mark, retained with its parent through the ref transaction.
@@ -73,14 +77,13 @@ pub struct ReclaimMark {
 }
 
 struct ListedMarks {
-    target: Arc<PruneTarget>,
     parent: Arc<HeldFolder>,
     runs: Vec<RunContextKey>,
 }
 
 /// Only these open marks may be retired by this pass.
 pub(super) struct DueMarks {
-    target: Arc<PruneTarget>,
+    storage: Arc<SweepStorage>,
     marks: Vec<(RunContextKey, ReclaimMark)>,
 }
 
@@ -187,20 +190,36 @@ impl DueMarks {
     // One verified mark suffices to reclaim the folder. Each removal must
     // still pass its own final check, even if another mark was verified here.
     fn still_due(&self) -> io::Result<bool> {
-        self.target.verify()?;
+        self.storage.verify()?;
         for (run, mark) in &self.marks {
-            match mark.verify(&self.target.capture, *run) {
+            match mark.verify(&self.storage.target.capture, *run) {
                 Ok(()) => return Ok(true),
-                Err(error) => report_blocked(&self.target, &mark.folder, *run, error)?,
+                Err(error) => report_blocked(&self.storage.target, &mark.folder, *run, error)?,
             }
         }
         Ok(false)
     }
 
-    fn remove(&self) -> io::Result<()> {
+    fn require_selection(&self, indexes: &KeptIndexes) -> io::Result<()> {
+        if !self.still_due()? {
+            return Err(io::Error::other("the capture reclaim selection changed"));
+        }
+        self.require_indexes(indexes)
+    }
+
+    fn require_indexes(&self, indexes: &KeptIndexes) -> io::Result<()> {
+        if list_kept_indexes(&self.storage.indexes)? != *indexes {
+            return Err(io::Error::other("the kept capture indexes changed"));
+        }
+        Ok(())
+    }
+
+    fn remove(&self, indexes: &KeptIndexes) -> io::Result<()> {
+        self.require_indexes(indexes)?;
         for (run, mark) in &self.marks {
-            if let Err(error) = mark.remove(&self.target, *run) {
-                report_blocked(&self.target, &mark.folder, *run, error)?;
+            self.storage.verify()?;
+            if let Err(error) = mark.remove(&self.storage.target, *run) {
+                report_blocked(&self.storage.target, &mark.folder, *run, error)?;
             }
         }
         Ok(())
@@ -229,28 +248,21 @@ impl CapturePacking {
     pub(super) async fn read_due_marks(
         &self,
         place: Option<&Place>,
-        capture: StoredTree,
-        lineage: RepoMountId,
-        guest: Option<GuestFolders>,
+        storage: Arc<SweepStorage>,
         after: Option<RunContextKey>,
         hold: &KeyHold<'_, PathBuf>,
     ) -> Result<Option<DueMarks>, PackingError> {
         let folder = hold.key();
-        let listing =
-            joined(run_blocking(move || list_marks(capture, lineage, guest, after)).await)
-                .map_err(PackingError::Folder)?;
-        let Some(ListedMarks {
-            target,
-            parent,
-            runs,
-        }) = listing
-        else {
+        let capture = storage.target.capture.clone();
+        let listing = joined(run_blocking(move || list_marks(&capture, after)).await)
+            .map_err(PackingError::Folder)?;
+        let Some(ListedMarks { parent, runs }) = listing else {
             return Ok(None);
         };
         let mut marks = Vec::new();
         for run in runs {
             let parent = Arc::clone(&parent);
-            let selected = Arc::clone(&target);
+            let selected = Arc::clone(&storage.target);
             let mark =
                 joined(run_blocking(move || ReclaimMark::open(&selected, parent, run)).await)
                     .map_err(PackingError::Folder)?;
@@ -276,7 +288,7 @@ impl CapturePacking {
                 }
             }
         }
-        Ok((!marks.is_empty()).then_some(DueMarks { target, marks }))
+        Ok((!marks.is_empty()).then_some(DueMarks { storage, marks }))
     }
 
     /// Repacks the held capture folder, with nothing attached, from what its refs, the objects
@@ -299,35 +311,20 @@ impl CapturePacking {
             return Ok(());
         }
         let started = Instant::now();
-        let kept = self.read_kept_objects(place, folder, kept, started).await?;
-        let pack_folder = folder.join(OBJECTS_SEGMENT).join(PACK_SEGMENT);
-        let listed_folder = pack_folder.clone();
-        let packs = joined(run_blocking(move || list_packs(&listed_folder)).await)
+        let storage = &due_marks.storage;
+        let (kept, indexes) = self
+            .read_kept_objects(place, storage, started, kept)
+            .await?;
+        let indexes = Arc::new(indexes);
+        let selected = Arc::clone(storage);
+        let older = joined(run_blocking(move || list_old_packs(&selected)).await)
             .map_err(PackingError::Folder)?;
-        let cutoff = SystemTime::now()
-            .checked_sub(STALE_LEFTOVER_AGE)
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        // A pack written or touched within the hour may hold what a capture whose row or ref
-        // lands after the reads above relies on.
-        let older: Vec<FolderPack> = packs
-            .into_iter()
-            .filter(|pack| pack.modified <= cutoff)
-            .collect();
         let mut is_dropping = false;
         for pack in &older {
-            let index = pack.data_file.with_extension(PACK_INDEX_EXTENSION);
-            let index_bytes = joined(run_blocking(move || fs::read(index)).await)
-                .map_err(PackingError::Folder)?;
-            let arguments = in_git_folder(folder, &[], &["show-index"]);
-            let output = self
-                .git
-                .run_within(
-                    place,
-                    GitCall::read(arguments).with_input(index_bytes),
-                    remaining(started),
-                )
-                .await?;
-            if read_show_index(&output.stdout)?
+            let name = pack.name.with_extension(PACK_INDEX_EXTENSION);
+            if self
+                .read_pack_index(place, storage, name, pack.index, started)
+                .await?
                 .iter()
                 .any(|object| !kept.contains(object))
             {
@@ -335,6 +332,7 @@ impl CapturePacking {
                 break;
             }
         }
+        let mut published = None;
         if is_dropping {
             let mut arguments = in_git_folder(
                 folder,
@@ -342,27 +340,35 @@ impl CapturePacking {
                 &["pack-objects", "-q", "--non-empty"],
             );
             arguments.push(pack_name_base(folder));
+            let before = Arc::clone(&due_marks);
+            let selected = Arc::clone(&indexes);
+            joined(run_blocking(move || before.require_selection(&selected)).await)
+                .map_err(PackingError::Folder)?;
             let call = GitCall::read(arguments).with_input(object_lines(&kept));
             let output = self.git.run_within(place, call, remaining(started)).await?;
-            let new_pack = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            let selected = Arc::clone(&due_marks);
-            let removed = joined(
+            let replacement = self
+                .replacement_pack(place, storage, &output.stdout, &kept, started)
+                .await?;
+            let selection = Arc::new(ReclaimSelection {
+                due: Arc::clone(&due_marks),
+                indexes: Arc::clone(&indexes),
+                replacement,
+                started,
+            });
+            let retiring = Arc::clone(&selection);
+            joined(
                 self.folder_work
                     .run_blocking(move || {
-                        if !selected.still_due()? {
-                            return Ok(false);
+                        for pack in &older {
+                            retiring.remove_pack(pack)?;
                         }
-                        remove_old_packs(&pack_folder, older, &new_pack)?;
-                        selected.target.verify()?;
-                        Ok(true)
+                        retiring.verify()
                     })
                     .await,
             )
             .map_err(PackingError::Folder)?;
-            if !removed {
-                return Ok(());
-            }
-            self.prune_packed(place, folder).await?;
+            self.prune_packed(place, storage).await?;
+            published = Some(selection);
         }
         let arguments = in_git_folder(
             folder,
@@ -380,13 +386,23 @@ impl CapturePacking {
             .await?;
         // A fresh pack, or a capture under way, may still hold what the deleted run alone reached;
         // the marks stay for the next pass then.
-        let is_reclaimed = read_object_ids(&output.stdout, "cat-file")?
-            .iter()
-            .all(|object| kept.contains(object));
-        if is_reclaimed {
+        let present: HashSet<_> = read_object_ids(&output.stdout, "cat-file")?
+            .into_iter()
+            .collect();
+        if !kept.is_subset(&present) {
+            return Err(PackingError::Folder(io::Error::other(
+                "the capture store lost a retained object",
+            )));
+        }
+        if present == kept {
             joined(
                 self.folder_work
-                    .run_blocking(move || due_marks.remove())
+                    .run_blocking(move || {
+                        if let Some(selection) = &published {
+                            selection.verify()?;
+                        }
+                        due_marks.remove(&indexes)
+                    })
                     .await,
             )
             .map_err(PackingError::Folder)?;
@@ -399,10 +415,10 @@ impl CapturePacking {
     async fn read_kept_objects(
         &self,
         place: Option<&Place>,
-        folder: &Path,
-        kept: &SweepPoints,
+        storage: &SweepStorage,
         started: Instant,
-    ) -> Result<HashSet<GitObjectId>, PackingError> {
+        kept: &SweepPoints,
+    ) -> Result<(HashSet<GitObjectId>, KeptIndexes), PackingError> {
         const LISTING: [&str; 5] = [
             "rev-list",
             "--objects",
@@ -410,6 +426,7 @@ impl CapturePacking {
             "--no-walk",
             "--missing=allow-any",
         ];
+        let folder = storage.target.capture.path();
         let mut arguments = LISTING.to_vec();
         arguments.extend(["--all", "--stdin"]);
         // Older Git accepts missing descendants but rejects a missing starting object.
@@ -438,43 +455,29 @@ impl CapturePacking {
         let mut kept: HashSet<GitObjectId> = read_object_ids(&output.stdout, "rev-list")?
             .into_iter()
             .collect();
-        let indexes = folder.join(INDEXES_SEGMENT);
+        let indexes = storage.indexes.clone();
         let kept_indexes = joined(run_blocking(move || list_kept_indexes(&indexes)).await)
             .map_err(PackingError::Folder)?;
         // A command capture under way reuses its kept index's entries without writing them again.
         let mut arguments = LISTING.to_vec();
         arguments.extend(["--indexed-objects", "--stdin"]);
-        for index in kept_indexes {
+        for (name, &facts) in &kept_indexes {
+            let indexes = storage.indexes.clone();
+            let name = name.clone();
+            let index =
+                joined(run_blocking(move || SelectedFile::require(&indexes, &name, facts)).await)
+                    .map_err(PackingError::Folder)?;
             let call = GitCall::read(in_git_folder(folder, &[], &arguments))
-                .with_environment("GIT_INDEX_FILE", index)
+                .with_environment("GIT_INDEX_FILE", storage.indexes.path().join(&index.name))
                 .with_input(Vec::new());
             let output = self.git.run_within(place, call, remaining(started)).await?;
+            let indexes = storage.indexes.clone();
+            joined(run_blocking(move || index.verify(&indexes)).await)
+                .map_err(PackingError::Folder)?;
             kept.extend(read_object_ids(&output.stdout, "rev-list")?);
         }
-        Ok(kept)
+        Ok((kept, kept_indexes))
     }
-}
-
-// What is left of the fold's bound since `started`.
-fn remaining(started: Instant) -> std::time::Duration {
-    FOLD_TIMEOUT.saturating_sub(started.elapsed())
-}
-
-// The ids `show-index` lists in `stdout`, the second field of each line.
-fn read_show_index(stdout: &[u8]) -> Result<Vec<GitObjectId>, PackingError> {
-    String::from_utf8_lossy(stdout)
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            line.split(' ')
-                .nth(1)
-                .and_then(|id| GitObjectId::new(id.to_owned()))
-                .ok_or(PackingError::UnreadableAnswer {
-                    command: "show-index",
-                    reason: "a line does not name an object id second",
-                })
-        })
-        .collect()
 }
 
 // Only child failures are recoverable here. A displaced capture, changed
@@ -503,34 +506,10 @@ fn verify_parent(capture: &StoredTree, folder: &HeldFolder) -> io::Result<()> {
     folder.require_named_entry(&path)
 }
 
-// A successful open can resolve a case alias. Compare the actual directory
-// entry, retaining the same parent across enumeration.
-fn require_exact_name(parent: &HeldFolder, path: &Path, expected: &OsStr) -> io::Result<()> {
-    for name in listed_entries(parent, path)? {
-        if name? == expected {
-            return parent.require_named_entry(path);
-        }
-    }
-    Err(io::ErrorKind::InvalidData.into())
-}
-
-fn listed_entries(
-    parent: &HeldFolder,
-    path: &Path,
-) -> io::Result<impl Iterator<Item = io::Result<OsString>>> {
-    let identity = DirectoryIdentity::read(path)?;
-    parent.require_identity(path, identity)?;
-    let listing = HeldFolder::open_stored(path, path)?;
-    listing.require_identity(path, identity)?;
-    listing.entry_names()
-}
-
 // List only canonical spellings produced by RunContextKey. Keep the
 // reclaims directory open separately from the consuming iterator.
 fn list_marks(
-    capture: StoredTree,
-    lineage: RepoMountId,
-    guest: Option<GuestFolders>,
+    capture: &StoredTree,
     after: Option<RunContextKey>,
 ) -> io::Result<Option<ListedMarks>> {
     capture.verify()?;
@@ -539,7 +518,7 @@ fn list_marks(
     let Some(held) = HeldFolder::open_stored(folder, &path).none_if_missing()? else {
         return Ok(None);
     };
-    verify_parent(&capture, &held)?;
+    verify_parent(capture, &held)?;
     let mut runs = Vec::new();
     for name in listed_entries(&held, &path)? {
         let name = name?;
@@ -557,83 +536,170 @@ fn list_marks(
         let start = runs.partition_point(|run| *run <= last);
         runs.rotate_left(start);
     }
-    let target = PruneTarget::select(capture, lineage, guest)?;
     Ok(Some(ListedMarks {
-        target: Arc::new(target),
         parent: Arc::new(held),
         runs,
     }))
 }
 
-// Each kept index in `indexes`: a file with no extension that is no scratch index. Blocking.
-fn list_kept_indexes(indexes: &Path) -> io::Result<Vec<PathBuf>> {
-    let Some(entries) = fs::read_dir(indexes).none_if_missing()? else {
-        return Ok(Vec::new());
-    };
-    let mut kept = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        if path.extension().is_none()
-            && !is_scratch_index_file_name(&entry.file_name())
-            && entry.file_type()?.is_file()
-        {
-            kept.push(path);
+// Only the real-path digests that command captures write can be kept indexes.
+fn list_kept_indexes(folder: &StoredTree) -> io::Result<KeptIndexes> {
+    let mut indexes = KeptIndexes::new();
+    if folder.is_present() {
+        for name in listed_entries(folder.held()?, folder.path())? {
+            let name = name?;
+            let Some(text) = name.to_str() else {
+                continue;
+            };
+            if is_sha256_name(text) {
+                let index =
+                    SelectedFile::open(folder, Path::new(&name))?.ok_or(io::ErrorKind::NotFound)?;
+                indexes.insert(index.name, index.facts);
+            } else if is_sha256_name(&text.to_ascii_lowercase()) {
+                // A checkout on a case-insensitive disk can still open this spelling.
+                return Err(io::ErrorKind::InvalidData.into());
+            }
         }
     }
-    Ok(kept)
+    folder.verify()?;
+    Ok(indexes)
 }
 
-// Each `pack-*.pack` in `pack_folder` with its modified time. Blocking.
-fn list_packs(pack_folder: &Path) -> io::Result<Vec<FolderPack>> {
-    let Some(entries) = fs::read_dir(pack_folder).none_if_missing()? else {
-        return Ok(Vec::new());
-    };
-    let mut packs = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        let is_pack = entry.file_name().to_str().is_some_and(|name| {
-            name.starts_with(&format!("{PACK_SEGMENT}-"))
-                && path
-                    .extension()
-                    .is_some_and(|extension| extension == PACK_EXTENSION)
+fn list_old_packs(storage: &SweepStorage) -> io::Result<Vec<FolderPack>> {
+    storage.verify()?;
+    let folder = &storage.packs;
+    let mut older = Vec::new();
+    let cutoff = stale_cutoff();
+    let names =
+        listed_entries(folder.held()?, folder.path())?.collect::<io::Result<HashSet<_>>>()?;
+    for name in &names {
+        let path = Path::new(name);
+        if pack_id(path).is_none() {
+            continue;
+        }
+        let index = path.with_extension(PACK_INDEX_EXTENSION);
+        let reverse = path.with_extension(PACK_REVERSE_INDEX_EXTENSION);
+        // Git may have published only the data file. A later publication
+        // may also have occupied a name still owed to interrupted recovery.
+        if !names.contains(index.as_os_str()) || names.contains(&temporary_name(path)) {
+            continue;
+        }
+        let data = SelectedFile::open(folder, path)?.ok_or(io::ErrorKind::NotFound)?;
+        if data.file.metadata()?.modified()? > cutoff {
+            continue;
+        }
+        let reverse_file = SelectedFile::open(folder, &reverse)?;
+        if names.contains(reverse.as_os_str()) != reverse_file.is_some() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let index = SelectedFile::open(folder, &index)?.ok_or(io::ErrorKind::NotFound)?;
+        older.push(FolderPack {
+            name: data.name,
+            data: data.facts,
+            index: index.facts,
+            reverse: reverse_file.map(|file| file.facts),
         });
-        if is_pack {
-            packs.push(FolderPack {
-                modified: entry.metadata()?.modified()?,
-                data_file: path,
-            });
-        }
     }
-    Ok(packs)
+    storage.verify()?;
+    Ok(older)
 }
 
-// Removes each of `older` but the pack `new_pack` names: its data file is first renamed to a
-// temporary name and its time read again, and a pack a capture touched since it was listed is
-// renamed back and kept; once renamed, a capture's touch of it fails and git writes that object
-// loose. Blocking.
-fn remove_old_packs(pack_folder: &Path, older: Vec<FolderPack>, new_pack: &str) -> io::Result<()> {
-    let new_pack_name = format!("{PACK_SEGMENT}-{new_pack}.{PACK_EXTENSION}");
-    for pack in older {
-        let Some(name) = pack.data_file.file_name() else {
-            continue;
-        };
-        if name.to_str() == Some(new_pack_name.as_str()) {
-            continue;
+/// Name under the same parent while checking for concurrent touches.
+pub(super) fn temporary_name(pack: &Path) -> OsString {
+    let mut name = OsString::from(RECLAIM_PACK_PREFIX);
+    name.push(pack);
+    name
+}
+
+impl ReclaimSelection {
+    fn verify(&self) -> io::Result<()> {
+        if remaining(self.started).is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
         }
-        let mut renamed_name = OsString::from(RECLAIM_PACK_PREFIX);
-        renamed_name.push(name);
-        let renamed = pack_folder.join(renamed_name);
-        fs::rename(&pack.data_file, &renamed)?;
-        if fs::metadata(&renamed)?.modified()? != pack.modified {
-            fs::rename(&renamed, &pack.data_file)?;
-            continue;
+        self.due.require_selection(&self.indexes)?;
+        if let Some(pair) = &self.replacement {
+            pair.verify(&self.due.storage)?;
         }
-        fs::remove_file(pack.data_file.with_extension(PACK_INDEX_EXTENSION))?;
-        fs::remove_file(pack.data_file.with_extension(PACK_REVERSE_INDEX_EXTENSION))
-            .none_if_missing()?;
-        fs::remove_file(&renamed)?;
+        Ok(())
     }
-    Ok(())
+
+    // Pin one family at a time. A capture may touch a pack after the listing.
+    // After the exclusive rename, such a touch fails and Git writes a loose copy.
+    fn remove_pack(&self, pack: &FolderPack) -> io::Result<()> {
+        if self
+            .replacement
+            .as_ref()
+            .is_some_and(|pair| pair.data.name == pack.name)
+        {
+            return Ok(());
+        }
+        let folder = &self.due.storage.packs;
+        let mut data = SelectedFile::open(folder, &pack.name)?.ok_or(io::ErrorKind::NotFound)?;
+        if data.facts.identity == pack.data.identity && data.facts.modified != pack.data.modified {
+            return Ok(());
+        }
+        if data.facts != pack.data {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let index_name = pack.name.with_extension(PACK_INDEX_EXTENSION);
+        let index = SelectedFile::require(folder, &index_name, pack.index)?;
+        let reverse_name = pack.name.with_extension(PACK_REVERSE_INDEX_EXTENSION);
+        let reverse = SelectedFile::open(folder, &reverse_name)?;
+        if reverse.as_ref().map(|file| file.facts) != pack.reverse {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let temporary = temporary_name(&pack.name);
+        data.rename(folder, Path::new(&temporary), || {
+            self.verify()?;
+            index.verify(folder)?;
+            if let Some(reverse) = &reverse {
+                reverse.verify(folder)?;
+            }
+            Ok(())
+        })?;
+        let restore = || {
+            self.due.storage.verify()?;
+            SelectedFile::require(folder, &index_name, pack.index).map(drop)
+        };
+        if data.facts.modified != pack.data.modified || data.facts.size != pack.data.size {
+            return data.rename(folder, &pack.name, restore);
+        }
+
+        // Keep the matching index for as long as the data can need recovery.
+        // Once the data goes, only orphan sidecars remain for a later pass.
+        let check = || {
+            self.verify()?;
+            if SelectedFile::open(folder, &pack.name)?.is_some() {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            Ok(())
+        };
+        if let Err(error) = data.remove(folder, || {
+            check()?;
+            index.verify(folder)
+        }) {
+            if let Err(restore) = data.rename(folder, &pack.name, restore) {
+                tracing::warn!(
+                    error = &restore as &(dyn Error + 'static),
+                    "an interrupted pack retirement needs recovery"
+                );
+            }
+            return Err(error);
+        }
+        drop(data);
+        let orphaned = || {
+            check()?;
+            if SelectedFile::open(folder, Path::new(&temporary))?.is_some() {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            Ok(())
+        };
+        if let Some(reverse) = reverse {
+            reverse.remove(folder, || {
+                orphaned()?;
+                index.verify(folder)
+            })?;
+        }
+        index.remove(folder, orphaned)
+    }
 }

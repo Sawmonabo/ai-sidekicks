@@ -12,7 +12,9 @@ use sidekicks_platforms::{is_superuser, make_unwritable};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 
-use super::{collect_garbage, counted, selected_owner, service_and_packing, stage_file};
+use super::{
+    SweepStorage, collect_garbage, counted, selected_owner, service_and_packing, stage_file,
+};
 use crate::git::process::{GitCall, GitRunner, in_folder, read_git_common_folder, test_git_runner};
 use crate::git::turn_snapshot::capture::GitFloorReports;
 use crate::git::turn_snapshot::capture_folder::{CaptureFolder, git_folder_argument};
@@ -209,6 +211,9 @@ async fn a_sweep_or_a_pack_queued_behind_the_owners_hold_finds_its_folder_gone(
         )
         .await
         .expect("the owner's folders are held");
+    let storage = SweepStorage::for_pack(&folder, workspace_mount_id(), None)
+        .await
+        .expect("the store is selected");
     let handles = packing.folder_lock.queue_handle_count(folder.clone());
     let selected = hold.owner.clone();
     let commit = GitObjectId::new(commit).expect("the commit is an object id");
@@ -231,10 +236,7 @@ async fn a_sweep_or_a_pack_queued_behind_the_owners_hold_finds_its_folder_gone(
                 packing.pack(None, &captured).await;
                 Ok(None)
             }
-            HeldBack::Fold => packing
-                .fold_when_due(None, folder.clone())
-                .await
-                .map(|()| None),
+            HeldBack::Fold => packing.fold_when_due(None, &storage).await.map(|()| None),
         }
     });
 

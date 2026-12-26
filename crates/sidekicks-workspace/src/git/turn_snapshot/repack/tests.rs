@@ -9,7 +9,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
 use sidekicks_store::database::writer::test_file::TestDatabase;
 
-use super::{CaptureFolderSweep, CapturePacking, SweepPoints};
+use super::{CaptureFolderSweep, CapturePacking, SweepPoints, SweepStorage};
 use crate::git::process::{GitCall, GitRunner, in_folder, read_git_common_folder, test_git_runner};
 use crate::git::turn_snapshot::capture::GitFloorReports;
 use crate::git::turn_snapshot::capture_folder::{CaptureFolder, git_folder_argument};
@@ -97,7 +97,10 @@ async fn a_fold_merges_the_folders_own_packs_and_nothing_it_borrows() {
     let lock = KeyedLock::new();
     let hold = lock.acquire(PathBuf::from("fold")).await;
 
-    let folded = packing.fold_held(None, &folder, &hold).await;
+    let storage = SweepStorage::for_pack(&folder, workspace_mount_id(), None)
+        .await
+        .expect("the store is selected");
+    let folded = packing.fold_held(None, &storage, &hold).await;
 
     assert!(folded.is_ok(), "got {folded:?}");
     assert!(counted(&git, &folder, "packs").await < 11);
@@ -127,10 +130,13 @@ async fn a_capture_fold_waits_for_the_folders_first_sweep_pass() {
     let (_, folder) = folder_with_eleven_packs(&git, root.path()).await;
     let packing = CapturePacking::new(git.clone(), Arc::new(GitFloorReports::default()));
 
-    let before_the_pass = packing.fold_when_due(None, folder.clone()).await;
+    let storage = SweepStorage::for_pack(&folder, workspace_mount_id(), None)
+        .await
+        .expect("the store is selected");
+    let before_the_pass = packing.fold_when_due(None, &storage).await;
     let packs_before_the_pass = counted(&git, &folder, "packs").await;
     lock(&packing.swept_folders).insert(folder.clone());
-    let after_the_pass = packing.fold_when_due(None, folder.clone()).await;
+    let after_the_pass = packing.fold_when_due(None, &storage).await;
 
     assert!(before_the_pass.is_ok(), "got {before_the_pass:?}");
     assert_eq!(packs_before_the_pass, 11);
@@ -181,18 +187,18 @@ async fn a_sweep_pass_clears_what_a_cut_git_or_a_crash_left_and_keeps_the_rest()
     let kept_index = "ab".repeat(32);
     let packless = format!("pack-{}", "cd".repeat(20));
     let stale = [
-        pack_folder.join("tmp_pack_stale"),
-        pack_folder.join(".tmp-12-pack-stale.pack"),
+        pack_folder.join("tmp_pack_stale1"),
+        pack_folder.join(format!(".tmp-12-{packless}.pack")),
         pack_folder.join(format!("{packless}.idx")),
         pack_folder.join(format!("{packless}.rev")),
-        folder.join("objects").join("ab").join("tmp_obj_stale"),
-        indexes.join("scratch-0011223344556677.index"),
-        indexes.join("scratch-0011223344556677.index.lock"),
+        folder.join("objects").join("ab").join("tmp_obj_stale1"),
+        indexes.join("scratch-00112233445566778899aabbccddeeff.index"),
+        indexes.join("scratch-00112233445566778899aabbccddeeff.index.lock"),
     ];
     let kept = [
-        pack_folder.join("tmp_pack_live"),
-        pack_folder.join(".tmp-13-pack-live.pack"),
-        indexes.join("scratch-live.index"),
+        pack_folder.join("tmp_pack_live01"),
+        pack_folder.join(format!(".tmp-13-{packless}.pack")),
+        indexes.join("scratch-112233445566778899aabbccddeeff00.index"),
         indexes.join(&kept_index),
         indexes.join(format!("{kept_index}.head")),
         indexes.join(format!("{kept_index}.lock")),
@@ -207,8 +213,8 @@ async fn a_sweep_pass_clears_what_a_cut_git_or_a_crash_left_and_keeps_the_rest()
         })
         .collect();
     assert!(!finished_packs.is_empty(), "the capture wrote a pack");
-    let stale_partial = captures.join("other.8899aabbccddeeff.partial");
-    let fresh_partial = captures.join("other.0123456789abcdef.partial");
+    let stale_partial = captures.join(format!("{}.8899aabbccddeeff.partial", "ef".repeat(32)));
+    let fresh_partial = captures.join(format!("{}.0123456789abcdef.partial", "ef".repeat(32)));
     for path in stale.iter().chain(&kept) {
         fs::create_dir_all(path.parent().expect("a planted file has a folder"))
             .expect("the folder is made");
@@ -413,7 +419,9 @@ async fn a_sweep_of_a_deleted_repository_answers_its_absence_and_keeps_its_folde
         .await;
     let capture_folder = made_capture_folder(&git, &owner, &repository).await;
     fs::remove_dir_all(&repository).expect("the repository is removed");
-    let partial = owner.join("captures").join("gone.8899aabbccddeeff.partial");
+    let partial = owner
+        .join("captures")
+        .join(format!("{}.8899aabbccddeeff.partial", "ef".repeat(32)));
     fs::create_dir_all(&partial).expect("the partial folder is made");
     fs::set_times(
         &partial,

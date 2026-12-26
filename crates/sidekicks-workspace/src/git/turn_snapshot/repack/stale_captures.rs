@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use sha2::{Digest as _, Sha256};
@@ -14,8 +15,8 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::budget::run_blocking;
 
 use super::answers::{read_loose_points, read_object_ids, read_object_types};
-use super::leftovers::loose_objects;
 use super::ref_state::read_ref_state;
+use super::storage::SweepStorage;
 use super::{
     BaseReach, CapturePacking, CapturedCommit, PACK_SIZE_LIMIT_PIN, PATH_WALK_PIN, PackingError,
     SnapshotPoint, log_base_lost, pack_name_base,
@@ -105,30 +106,33 @@ impl CapturePacking {
     pub(super) async fn pack_failed_captures(
         &self,
         place: Option<&Place>,
-        folder: &Path,
+        storage: &Arc<SweepStorage>,
         hold: &KeyHold<'_, PathBuf>,
     ) -> Result<(), PackingError> {
+        let folder = storage.folder();
         let Some(failed) = lock(&self.failed_packs).get(folder).cloned() else {
             return Ok(());
         };
+        storage.confirm().await?;
         let capture = &failed.capture_folder;
         let points = if let Some(point) = failed.single {
             vec![point]
         } else {
-            let path = folder.to_owned();
-            let loose = joined(run_blocking(move || loose_objects(&path, None)).await)
+            // Coalescing revokes background folds until a sweep holds the original store.
+            let selected = Arc::clone(storage);
+            let loose = joined(run_blocking(move || selected.loose_objects(None)).await)
                 .map_err(PackingError::Folder)?;
             self.loose_commits(place, folder, &loose, hold).await?
         };
         let packable = self.read_failed_points(place, capture, points).await?;
         if !packable.is_empty() {
             let points: Vec<_> = packable.iter().collect();
-            self.pack_stale_points(place, capture, &points, false, hold)
+            self.pack_stale_points(place, capture, &points, false, storage, hold)
                 .await?;
             let commits: Vec<_> = packable.into_iter().map(|point| point.commit).collect();
-            self.pack_listed_objects(place, folder, &commits, hold)
-                .await?;
+            self.pack_listed_objects(place, storage, &commits).await?;
         }
+        storage.confirm().await?;
         lock(&self.failed_packs).remove(folder);
         Ok(())
     }
@@ -343,6 +347,7 @@ impl CapturePacking {
         capture_folder: &CaptureFolder,
         common_folder: &Path,
         trees: &[&GitObjectId],
+        storage: &Arc<SweepStorage>,
         hold: &KeyHold<'_, PathBuf>,
     ) -> Result<(), PackingError> {
         let mut revisions = String::new();
@@ -389,7 +394,7 @@ impl CapturePacking {
             Err(unresolved) if unresolved.exit_code() == Some(UNRESOLVED_NAME_EXIT_CODE) => {}
             Err(failure) => return Err(failure.into()),
         }
-        self.pack_revisions(place, capture_folder, revisions.into_bytes(), hold)
+        self.pack_revisions(place, capture_folder, revisions.into_bytes(), storage, hold)
             .await?;
         Ok(())
     }
@@ -403,6 +408,7 @@ impl CapturePacking {
         capture_folder: &CaptureFolder,
         points: &[&SnapshotPoint],
         verify: bool,
+        storage: &Arc<SweepStorage>,
         hold: &KeyHold<'_, PathBuf>,
     ) -> Result<(), PackingError> {
         let mut trees_by_base: HashMap<Option<&GitObjectId>, Vec<&GitObjectId>> = HashMap::new();
@@ -424,10 +430,16 @@ impl CapturePacking {
                 revisions.push_str("^{tree}\n");
             }
             if verify {
-                self.pack_present_objects(place, capture_folder, revisions.into_bytes(), None)
-                    .await?;
+                self.pack_present_objects(
+                    place,
+                    capture_folder,
+                    revisions.into_bytes(),
+                    None,
+                    storage,
+                )
+                .await?;
             } else {
-                self.pack_revisions(place, capture_folder, revisions.into_bytes(), hold)
+                self.pack_revisions(place, capture_folder, revisions.into_bytes(), storage, hold)
                     .await?;
             }
         }
@@ -439,10 +451,10 @@ impl CapturePacking {
     pub(super) async fn pack_listed_objects(
         &self,
         place: Option<&Place>,
-        folder: &Path,
+        storage: &Arc<SweepStorage>,
         objects: &[GitObjectId],
-        _hold: &KeyHold<'_, PathBuf>,
     ) -> Result<(), PackingError> {
+        let folder = storage.folder();
         // `--incremental` leaves out what the passes above packed; nothing is borrowed here.
         let mut arguments = in_git_folder(
             folder,
@@ -451,8 +463,9 @@ impl CapturePacking {
         );
         arguments.push(pack_name_base(folder));
         let call = GitCall::read(arguments).with_input(object_lines(objects));
+        storage.confirm().await?;
         self.git.run(place, call).await?;
-        self.prune_packed(place, folder).await?;
+        self.prune_packed(place, storage).await?;
         Ok(())
     }
 }

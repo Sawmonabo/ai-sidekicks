@@ -2,10 +2,14 @@
 //! the gone objects are logged and the present ones packed as a bare list, so one gone object never
 //! stops every later pack of the folder.
 
+use std::sync::Arc;
+
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 
-use super::{CapturePacking, PACK_SIZE_LIMIT_PIN, PATH_WALK_PIN, PackingError, pack_name_base};
+use super::{
+    CapturePacking, PACK_SIZE_LIMIT_PIN, PATH_WALK_PIN, PackingError, SweepStorage, pack_name_base,
+};
 use crate::git::cat_file::object_lines;
 use crate::git::process::{GitCall, GitError};
 use crate::git::turn_snapshot::capture::CORE_FSYNC_PIN;
@@ -23,6 +27,7 @@ impl CapturePacking {
         capture_folder: &CaptureFolder,
         revisions: Vec<u8>,
         failure: Option<GitError>,
+        storage: &Arc<SweepStorage>,
     ) -> Result<(), PackingError> {
         let folder = capture_folder.folder();
         // A tip gone from both stores is printed missing too, never failed.
@@ -89,8 +94,9 @@ impl CapturePacking {
         for (name, value) in capture_folder.write_environment() {
             pack = pack.with_environment(name, value);
         }
+        storage.confirm().await?;
         self.git.run(place, pack).await?;
-        Ok(())
+        storage.confirm().await
     }
 }
 

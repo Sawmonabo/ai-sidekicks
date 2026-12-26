@@ -236,8 +236,8 @@ pub(crate) fn verify_parent(
 
 /// Replace one regular file through a checked parent. Runs the final check after the
 /// write and flush. An exact mode restores a saved version and must also match the
-/// entry selected before staging. A skipped write or a lost creation race returns false. Any failure
-/// to clean up an unused temporary is reported even after a skip.
+/// entry selected before staging. A skipped write or a lost creation race returns false.
+/// Any failure to clean up an unused temporary is reported even after a skip.
 pub fn replace_regular_file_while(
     root: &Path,
     relative: &Path,
@@ -492,6 +492,39 @@ impl HeldFolder {
             check,
             |_| Ok(true),
         ))
+    }
+
+    /// Rename an open, single-link file within this parent to an unoccupied name.
+    /// Fail on displacement, a refused check, a collision or an unsuccessful rename.
+    pub fn rename_regular_file_while(
+        &self,
+        parent: &Path,
+        name: &Path,
+        file: &File,
+        target: &Path,
+        check: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        check_child_name(name.as_os_str())?;
+        check_child_name(target.as_os_str())?;
+        if !file.metadata()?.is_file() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.require_named_entry(parent)?;
+        #[cfg(target_os = "windows")]
+        let pinned = crate::windows::file_system::pin_for_removal(&parent.join(name), file)?;
+        #[cfg(target_os = "windows")]
+        let file = &pinned;
+        self.publish_temporary(parent, name, file, target, || {
+            check()?;
+            self.require_named_entry(parent)?;
+            crate::entry_identity::require_named_entry(&parent.join(name), file)?;
+            if crate::file_facts_of(file)?.link_count != 1 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(RegularFileChange::Create)
+        })?;
+        self.require_named_entry(parent)?;
+        crate::entry_identity::require_named_entry(&parent.join(target), file)
     }
 
     /// Remove only the open file in this selected parent if `check` still permits it.

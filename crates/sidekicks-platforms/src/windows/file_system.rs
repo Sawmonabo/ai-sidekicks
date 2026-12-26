@@ -544,7 +544,8 @@ pub(crate) fn remove_selected_file(
     Ok(true)
 }
 
-fn pin_for_removal(path: &Path, file: &File) -> io::Result<File> {
+/// Hold DELETE on the same entry for a guarded rename or removal. Fail on replacement.
+pub(crate) fn pin_for_removal(path: &Path, file: &File) -> io::Result<File> {
     let target = OpenOptions::new()
         .access_mode(DELETE | FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ)

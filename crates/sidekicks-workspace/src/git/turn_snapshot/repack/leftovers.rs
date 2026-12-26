@@ -1,262 +1,331 @@
-//! What a git cut at its bound, or a daemon stopped mid-write, leaves in a capture folder and in
-//! its owner's captures folder: git's temporary packs and loose objects, a capture's scratch index
-//! and the lock beside it, and a capture folder still being made. Each is removed by its name once
-//! it is an hour old, as git's prune removes its own temporaries, and a scratch index also once it
-//! was written before this daemon run began; nothing else is touched. The walk of the loose objects
-//! also finds those an hour old, and those written before this daemon run began at any age, which
-//! a capture whose own pack failed left loose.
+//! Recover interrupted reclaim first, then retire only stale Git temporaries and
+//! capture scratch files under the original owner. A loose object is never unlinked
+//! here. The sweep checks which ones need packing.
 
 use std::ffi::OsStr;
-use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
-use sidekicks_platforms::remove_tree;
+use sidekicks_platforms::wsl::GuestFolders;
+use sidekicks_platforms::{StageSelection, entry_identity};
 use sidekicks_std::file::time_precision::COARSEST_TIME_PRECISION;
-use sidekicks_std::missing_entry::{MissingEntry as _, is_gone};
+use sidekicks_std::missing_entry::MissingEntry as _;
+use sidekicks_store::data_folder::removal::StoredTree;
+use tokio::time::Instant;
 
-use super::reclaim::RECLAIM_PACK_PREFIX;
-use super::{PACK_EXTENSION, PACK_INDEX_EXTENSION, PACK_REVERSE_INDEX_EXTENSION, PACK_SEGMENT};
-use crate::git::turn_snapshot::capture_folder::{
-    CAPTURES_SEGMENT, INDEXES_SEGMENT, OBJECTS_SEGMENT, is_partial_capture_folder_name,
-    is_scratch_index_file_name,
+use super::pack_file::remaining;
+use super::reclaim::{RECLAIM_PACK_PREFIX, temporary_name};
+use super::storage::{
+    SelectedFile, SweepStorage, fan_out_name, listed_entries, require_exact_name, select_child,
 };
+use super::{
+    CapturePacking, PACK_EXTENSION, PACK_INDEX_EXTENSION, PACK_REVERSE_INDEX_EXTENSION,
+    PACK_SEGMENT, PackingError,
+};
+use crate::git::turn_snapshot::capture_folder::{
+    CAPTURES_SEGMENT, is_partial_capture_folder_name, is_scratch_index_file_name,
+};
+use crate::git::turn_snapshot::capture_steps::joined;
 
-/// How long since its last write an entry waits before it is taken for a leftover: past every git
-/// call's bound in a capture folder, the fold's the longest, and past any one capture, which a
-/// partial folder and a scratch index never outlive.
+/// Longer than a capture and the longest Git operation allowed in the folder.
 pub(super) const STALE_LEFTOVER_AGE: Duration = Duration::from_hours(1);
 
-/// The name prefixes of the temporary files a pack write keeps in the pack folder until it
-/// finishes: `pack-objects`' and `index-pack`'s `tmp_`, and `repack`'s `.tmp-`.
-const TEMPORARY_PACK_PREFIXES: [&str; 2] = ["tmp_", ".tmp-"];
+/// Clear the owner's stale partial folders even when the repository is gone.
+/// Reject changes to the selected folder or its ancestry.
+pub(super) fn clear_partial_capture_folders(
+    owner: &StoredTree,
+    guest: Option<&GuestFolders>,
+) -> io::Result<()> {
+    let captures = select_child(owner, CAPTURES_SEGMENT)?;
+    if !captures.is_present() {
+        return captures.verify();
+    }
+    let cutoff = stale_cutoff();
+    let parent = captures.held()?;
+    for entry in listed_entries(parent, captures.path())? {
+        let name = entry?;
+        if !is_partial_capture_folder_name(&name) {
+            continue;
+        }
+        let path = captures.path().join(&name);
+        let Some(entry) = entry_identity(&path).none_if_missing()? else {
+            continue;
+        };
+        if !entry.is_folder || entry.metadata.modified()? > cutoff {
+            continue;
+        }
+        let partial = captures.descendant(&path)?;
+        if partial.is_present() {
+            if let Some(guest) = guest {
+                guest.verify()?;
+            }
+            require_exact_name(parent, captures.path(), &name)?;
+            if partial.held()?.identity()? != entry.identity {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            if entry_identity(&path)?.metadata.modified()? <= cutoff {
+                partial.remove()?;
+            }
+        }
+    }
+    captures.verify()
+}
 
-/// The name prefix of the temporary file a loose object's write keeps in its fan-out folder until
-/// it finishes.
-const TEMPORARY_OBJECT_PREFIX: &str = "tmp_obj_";
+impl CapturePacking {
+    /// Restore only an intact pair whose original name is free. Keep uncertain
+    /// files and check independent candidates even if one recovery fails.
+    pub(super) async fn recover_packs(
+        &self,
+        place: Option<&Place>,
+        storage: &Arc<SweepStorage>,
+        pending: Vec<GitObjectId>,
+    ) -> Result<(), PackingError> {
+        let started = Instant::now();
+        let mut failure = None;
+        for id in pending {
+            if remaining(started).is_zero() {
+                return Err(PackingError::Folder(io::ErrorKind::TimedOut.into()));
+            }
+            let original = format!("{PACK_SEGMENT}-{}.{PACK_EXTENSION}", id.as_str());
+            let name = temporary_name(Path::new(&original));
+            let mut pair = match self
+                .verify_pack(place, storage, name.into(), id, started)
+                .await
+            {
+                Ok(pair) => pair,
+                Err(error) => {
+                    failure.get_or_insert(error);
+                    continue;
+                }
+            };
+            let selected = Arc::clone(storage);
+            let restored = joined(
+                self.folder_work
+                    .run_blocking(move || {
+                        pair.data.rename(&selected.packs, Path::new(&original), || {
+                            selected.verify()?;
+                            require_exact_name(
+                                selected.packs.held()?,
+                                selected.packs.path(),
+                                pair.index.name.as_os_str(),
+                            )?;
+                            pair.index.verify(&selected.packs)
+                        })
+                    })
+                    .await,
+            );
+            if let Err(error) = restored {
+                failure.get_or_insert(PackingError::Folder(error));
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+}
 
-/// Puts back in place each pack data file a reclaim stopped after setting it aside left beside its
-/// index, then removes from `pack_folder` each temporary pack, a file or a folder, and each index
-/// or reverse index whose pack's data file is gone, as a reclaim stopped between the two leaves
-/// one, each last written an hour or more ago, and answers how many it removed. Run under the
-/// folder's lock, so no reclaim is under way. Blocking. Fails as a listing, a stat, a rename or a
-/// removal does; a folder or an entry already gone is none.
-pub(super) fn remove_stale_temporary_packs(pack_folder: &Path) -> io::Result<u64> {
-    restore_set_aside_packs(pack_folder)?;
-    remove_stale_entries(pack_folder, stale_cutoff(), |name| {
-        has_any_prefix(name, &TEMPORARY_PACK_PREFIXES) || is_index_without_pack(pack_folder, name)
+impl SweepStorage {
+    /// Release stale storage and list interrupted retirements for verification.
+    /// Leave any uncertain data files alone, including a republished pack.
+    pub(super) fn prepare(&self, run_began_at: SystemTime) -> io::Result<Vec<GitObjectId>> {
+        let packs = &self.packs;
+        let mut pending = Vec::new();
+        for name in listed_entries(packs.held()?, packs.path())? {
+            let name = name?;
+            if let Some(original) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix(RECLAIM_PACK_PREFIX))
+            {
+                let original = Path::new(original);
+                if let Some(id) = pack_id(original)
+                    && absent(packs, original)?
+                    && !absent(packs, &original.with_extension(PACK_INDEX_EXTENSION))?
+                {
+                    pending.push(id);
+                }
+            }
+        }
+        self.clear_stale_files(packs, stale_cutoff(), |name| {
+            let path = Path::new(name);
+            if path.extension().is_some_and(|extension| {
+                extension == PACK_INDEX_EXTENSION || extension == PACK_REVERSE_INDEX_EXTENSION
+            }) && pack_stem(path).is_some()
+            {
+                let data = path.with_extension(PACK_EXTENSION);
+                return Ok(
+                    absent(packs, &data)? && absent(packs, Path::new(&temporary_name(&data)))?
+                );
+            }
+            Ok(name.to_str().is_some_and(is_temporary_pack))
+        })?;
+        if self.indexes.is_present() {
+            let before_run = run_began_at
+                .checked_sub(COARSEST_TIME_PRECISION)
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            self.clear_stale_files(&self.indexes, stale_cutoff().max(before_run), |name| {
+                Ok(is_scratch_index_file_name(name))
+            })?;
+        }
+        self.verify()?;
+        Ok(pending)
+    }
+
+    /// List all loose objects on explicit retry. During a sweep, also retire old
+    /// temporary files and return objects older than the cutoff. Fail on unsafe entries.
+    pub(super) fn loose_objects(&self, cutoff: Option<SystemTime>) -> io::Result<Vec<GitObjectId>> {
+        let mut loose = Vec::new();
+        let objects = &self.objects;
+        for name in listed_entries(objects.held()?, objects.path())? {
+            let name = name?;
+            let Some(fan_out) = fan_out_name(&name)? else {
+                continue;
+            };
+            let folder = objects.descendant(&objects.path().join(&name))?;
+            if !folder.is_present() {
+                continue;
+            }
+            if cutoff.is_some() {
+                self.clear_stale_files(&folder, stale_cutoff(), |name| {
+                    Ok(name
+                        .to_str()
+                        .is_some_and(|name| is_git_temporary(name, "tmp_obj_")))
+                })?;
+            }
+            let parent = folder.held()?;
+            for entry in listed_entries(parent, folder.path())? {
+                let name = entry?;
+                let Some(object) = name
+                    .to_str()
+                    .and_then(|rest| GitObjectId::new(format!("{fan_out}{rest}")))
+                else {
+                    continue;
+                };
+                let Some((file, _)) = parent.open_isolated_file(folder.path(), Path::new(&name))?
+                else {
+                    continue;
+                };
+                if let Some(cutoff) = cutoff
+                    && file.metadata()?.modified()? > cutoff
+                {
+                    continue;
+                }
+                loose.push(object);
+            }
+            folder.verify()?;
+        }
+        self.verify()?;
+        Ok(loose)
+    }
+
+    fn clear_stale_files(
+        &self,
+        folder: &StoredTree,
+        cutoff: SystemTime,
+        eligible: impl Fn(&OsStr) -> io::Result<bool>,
+    ) -> io::Result<()> {
+        let parent = folder.held()?;
+        for entry in listed_entries(parent, folder.path())? {
+            let name = entry?;
+            let child = Path::new(&name);
+            if name
+                .to_str()
+                .is_some_and(|name| StageSelection::Retirements.recognizes(name))
+            {
+                parent.remove_idle_stage(
+                    folder.path(),
+                    child,
+                    StageSelection::Retirements,
+                    |_, time| {
+                        self.verify()?;
+                        folder.verify()?;
+                        Ok(time <= cutoff)
+                    },
+                )?;
+                continue;
+            }
+            if !eligible(&name)? {
+                continue;
+            }
+            // A live Git writer may hold an exclusive handle. Check the age before opening.
+            let Some(entry) = entry_identity(&folder.path().join(child)).none_if_missing()? else {
+                continue;
+            };
+            if entry.metadata.modified()? > cutoff {
+                continue;
+            }
+            let Some(file) = SelectedFile::open(folder, child)? else {
+                continue;
+            };
+            if file.facts.identity != entry.identity {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            if file.file.metadata()?.modified()? <= cutoff {
+                file.remove(folder, || {
+                    self.verify()?;
+                    if !eligible(&name)? {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        folder.verify()
+    }
+}
+
+fn absent(parent: &StoredTree, name: &Path) -> io::Result<bool> {
+    Ok(SelectedFile::open(parent, name)?.is_none())
+}
+
+// Git's mkstemp templates end with six random letters or digits.
+fn is_git_temporary(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|suffix| {
+        suffix.len() == 6 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
     })
 }
 
-// Renames each data file a reclaim set aside under its own prefix back to its pack's name where the
-// pack's index still stands and no data file took its place: the reclaim stopped before it either
-// removed the pack or put it back, and a pack kept costs nothing where one lost loses a capture.
-fn restore_set_aside_packs(pack_folder: &Path) -> io::Result<()> {
-    let Some(entries) = fs::read_dir(pack_folder).none_if_missing()? else {
-        return Ok(());
-    };
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(pack_name) = name
-            .to_str()
-            .and_then(|name| name.strip_prefix(RECLAIM_PACK_PREFIX))
-            .filter(|pack_name| {
-                pack_name.starts_with(PACK_SEGMENT)
-                    && Path::new(pack_name)
-                        .extension()
-                        .is_some_and(|extension| extension == PACK_EXTENSION)
+fn is_temporary_pack(name: &str) -> bool {
+    ["tmp_pack_", "tmp_idx_", "tmp_rev_", "tmp_mtimes_"]
+        .iter()
+        .any(|prefix| is_git_temporary(name, prefix))
+        || name
+            .strip_prefix(".tmp-")
+            .and_then(|suffix| suffix.split_once('-'))
+            .is_some_and(|(pid, pack)| {
+                let path = Path::new(pack);
+                !pid.is_empty()
+                    && pid.bytes().all(|byte| byte.is_ascii_digit())
+                    && pack_stem(path).is_some()
+                    && path.extension().is_some_and(|extension| {
+                        extension == PACK_EXTENSION
+                            || extension == PACK_INDEX_EXTENSION
+                            || extension == PACK_REVERSE_INDEX_EXTENSION
+                    })
             })
-        else {
-            continue;
-        };
-        let pack = pack_folder.join(pack_name);
-        let is_index_standing = fs::symlink_metadata(pack.with_extension(PACK_INDEX_EXTENSION))
-            .none_if_missing()?
-            .is_some();
-        if is_index_standing && fs::symlink_metadata(&pack).none_if_missing()?.is_none() {
-            match fs::rename(entry.path(), &pack) {
-                Ok(()) => {}
-                Err(gone) if is_gone(&gone) => {}
-                Err(failure) => return Err(failure),
-            }
-        }
+}
+
+/// Only canonical Git data names can enter a reclaim.
+pub(super) fn pack_id(path: &Path) -> Option<GitObjectId> {
+    if path.extension()? != PACK_EXTENSION {
+        return None;
     }
-    Ok(())
+    pack_stem(path)
 }
 
-// Whether `name` in `pack_folder` is a pack's index or reverse index whose data file reads as
-// gone; one whose data file cannot be read is kept.
-fn is_index_without_pack(pack_folder: &Path, name: &OsStr) -> bool {
-    let path = Path::new(name);
-    let is_index = path.extension().is_some_and(|extension| {
-        extension == PACK_INDEX_EXTENSION || extension == PACK_REVERSE_INDEX_EXTENSION
-    });
-    is_index
-        && name
-            .to_str()
-            .is_some_and(|name| name.starts_with(PACK_SEGMENT))
-        && matches!(
-            fs::symlink_metadata(pack_folder.join(path.with_extension(PACK_EXTENSION))),
-            Err(missing) if missing.kind() == io::ErrorKind::NotFound
-        )
+fn pack_stem(path: &Path) -> Option<GitObjectId> {
+    let id = path
+        .file_stem()?
+        .to_str()?
+        .strip_prefix(PACK_SEGMENT)?
+        .strip_prefix('-')?;
+    GitObjectId::new(id.to_owned())
 }
 
-/// Clears old temporary packs, scratch indexes and locks, allowing for coarse timestamps
-/// on indexes from before this run. When walking the object folders, clears stale temporary
-/// files and returns loose objects at least an hour old or written before this run.
-/// Blocking. Fails on listing, stat or removal errors. Missing entries need no cleanup.
-pub(super) fn clear_capture_folder_leftovers(
-    folder: &Path,
-    is_object_folder_walked: bool,
-    run_began_at: SystemTime,
-) -> io::Result<Vec<GitObjectId>> {
-    let objects = folder.join(OBJECTS_SEGMENT);
-    remove_stale_temporary_packs(&objects.join(PACK_SEGMENT))?;
-    let run_cutoff = run_began_at
-        .checked_sub(COARSEST_TIME_PRECISION)
-        .unwrap_or(SystemTime::UNIX_EPOCH);
-    remove_stale_entries(
-        &folder.join(INDEXES_SEGMENT),
-        stale_cutoff().max(run_cutoff),
-        is_scratch_index_file_name,
-    )?;
-    if is_object_folder_walked {
-        // A completed object is immutable. Include even a commit written just before a
-        // restart on a coarse clock so a fold cannot hide it from recovery.
-        loose_objects(folder, Some(stale_cutoff().max(run_began_at)))
-    } else {
-        Ok(Vec::new())
-    }
-}
-
-/// Lists loose objects through the sweep's cutoff, or all of them for an explicit
-/// retry. Temporary files are only cleaned by a sweep, with their usual grace period.
-pub(super) fn loose_objects(
-    folder: &Path,
-    cutoff: Option<SystemTime>,
-) -> io::Result<Vec<GitObjectId>> {
-    let objects = folder.join(OBJECTS_SEGMENT);
-    let mut loose = Vec::new();
-    if let Some(entries) = fs::read_dir(&objects).none_if_missing()? {
-        for entry in entries {
-            let entry = entry?;
-            let name = entry.file_name();
-            if let Some(fan_out) = fan_out_name(&name)
-                && entry.file_type()?.is_dir()
-            {
-                let fan_out_folder = entry.path();
-                if cutoff.is_some() {
-                    remove_stale_entries(&fan_out_folder, stale_cutoff(), |name| {
-                        has_any_prefix(name, &[TEMPORARY_OBJECT_PREFIX])
-                    })?;
-                }
-                read_loose_objects(&fan_out_folder, fan_out, cutoff, &mut loose)?;
-            }
-        }
-    }
-    Ok(loose)
-}
-
-/// Removes, whole, each capture folder still being made in the captures folder of the owner whose
-/// folder is `owner_folder` that was last written an hour or more ago, and answers how many it
-/// removed. Blocking. Fails as a listing, a stat or a removal does; a folder or an entry already
-/// gone is none.
-pub(super) fn clear_partial_capture_folders(owner_folder: &Path) -> io::Result<u64> {
-    remove_stale_entries(
-        &owner_folder.join(CAPTURES_SEGMENT),
-        stale_cutoff(),
-        is_partial_capture_folder_name,
-    )
-}
-
-// A name that is no object id is passed over.
-fn read_loose_objects(
-    fan_out_folder: &Path,
-    fan_out: &str,
-    cutoff: Option<SystemTime>,
-    loose: &mut Vec<GitObjectId>,
-) -> io::Result<()> {
-    let Some(entries) = fs::read_dir(fan_out_folder).none_if_missing()? else {
-        return Ok(());
-    };
-    for entry in entries {
-        let entry = entry?;
-        let Some(object) = entry
-            .file_name()
-            .to_str()
-            .and_then(|rest| GitObjectId::new(format!("{fan_out}{rest}")))
-        else {
-            continue;
-        };
-        if let Some(cutoff) = cutoff {
-            match entry.metadata().and_then(|metadata| metadata.modified()) {
-                Ok(modified) if modified <= cutoff => {}
-                Ok(_) => continue,
-                Err(gone) if is_gone(&gone) => continue,
-                Err(failure) => return Err(failure),
-            }
-        }
-        loose.push(object);
-    }
-    Ok(())
-}
-
-// Removes each entry of `folder` whose name `is_leftover` reads true for and that was last written
-// at or before `stale_before`, a folder whole, and answers how many it removed.
-fn remove_stale_entries(
-    folder: &Path,
-    stale_before: SystemTime,
-    is_leftover: impl Fn(&OsStr) -> bool,
-) -> io::Result<u64> {
-    let Some(entries) = fs::read_dir(folder).none_if_missing()? else {
-        return Ok(0);
-    };
-    let mut removed = 0;
-    for entry in entries {
-        let entry = entry?;
-        if !is_leftover(&entry.file_name()) {
-            continue;
-        }
-        let modified = match entry.metadata().and_then(|metadata| metadata.modified()) {
-            Ok(modified) => modified,
-            Err(gone) if is_gone(&gone) => continue,
-            Err(failure) => return Err(failure),
-        };
-        if modified > stale_before {
-            continue;
-        }
-        match remove_tree(&entry.path()) {
-            Ok(()) => removed += 1,
-            Err(gone) if is_gone(&gone) => {}
-            Err(failure) => return Err(failure),
-        }
-    }
-    Ok(removed)
-}
-
-// The last write time at or before which an entry is old enough to be a leftover; a time ahead of
-// the clock reads as just written.
-fn stale_cutoff() -> SystemTime {
+/// Include entries through this time. Future timestamps are never stale.
+pub(super) fn stale_cutoff() -> SystemTime {
     SystemTime::now()
         .checked_sub(STALE_LEFTOVER_AGE)
         .unwrap_or(SystemTime::UNIX_EPOCH)
-}
-
-// Whether `name` is UTF-8 and starts with one of `prefixes`.
-fn has_any_prefix(name: &OsStr, prefixes: &[&str]) -> bool {
-    name.to_str()
-        .is_some_and(|name| prefixes.iter().any(|prefix| name.starts_with(prefix)))
-}
-
-// `name` when it is a fan-out folder's: two lowercase hex digits, the first byte of an object id.
-fn fan_out_name(name: &OsStr) -> Option<&str> {
-    name.to_str().filter(|name| {
-        name.len() == 2
-            && name
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    })
 }

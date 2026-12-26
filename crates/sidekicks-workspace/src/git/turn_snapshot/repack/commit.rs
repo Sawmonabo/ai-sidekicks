@@ -7,7 +7,10 @@ use std::sync::Arc;
 use sidekicks_contracts::place::Place;
 use sidekicks_platforms::wsl;
 
-use super::{CaptureDiagnostic, CapturePacking, CapturedCommit, is_folder_removed};
+use super::{
+    CaptureDiagnostic, CapturePacking, CapturedCommit, PackingError, SweepStorage,
+    is_folder_removed,
+};
 use crate::git::turn_snapshot::capture_folder::CaptureFolder;
 use crate::git::turn_snapshot::distribution::{Location, Task};
 use crate::wsl::{Request, Work};
@@ -114,15 +117,33 @@ impl CapturePacking {
             revisions.push_str(base.as_str());
             revisions.push('\n');
         }
+        let selected = if let Some(lineage) = capture_folder.lineage() {
+            let guest = wsl::guest_folders(self.spawner()).ok().cloned();
+            SweepStorage::for_pack(&folder, lineage, guest).await
+        } else {
+            Err(PackingError::Folder(io::ErrorKind::InvalidInput.into()))
+        };
         let hold = self.folder_lock.acquire(folder.clone()).await;
         if is_folder_removed(&folder).await {
             return false;
         }
-        let packed = self
-            .pack_revisions(place, capture_folder, revisions.into_bytes(), &hold)
-            .await;
-        let counts = match packed {
-            Ok(counts) => counts,
+        let packed = async {
+            let storage = selected?;
+            let counts = self
+                .pack_revisions(
+                    place,
+                    capture_folder,
+                    revisions.into_bytes(),
+                    &storage,
+                    &hold,
+                )
+                .await?;
+            storage.confirm().await?;
+            Ok::<_, PackingError>((storage, counts))
+        }
+        .await;
+        let (storage, counts) = match packed {
+            Ok(result) => result,
             Err(failure) => {
                 CaptureDiagnostic::PackFailed {
                     capture_folder: folder.clone(),
@@ -138,7 +159,7 @@ impl CapturePacking {
             let packing = Arc::clone(self);
             let place = place.cloned();
             let fold = async move {
-                if let Err(failure) = packing.fold_when_due(place.as_ref(), folder.clone()).await {
+                if let Err(failure) = packing.fold_when_due(place.as_ref(), &storage).await {
                     CaptureDiagnostic::FoldFailed {
                         capture_folder: folder,
                         detail: Box::new(failure),

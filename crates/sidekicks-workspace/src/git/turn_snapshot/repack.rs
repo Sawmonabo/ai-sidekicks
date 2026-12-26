@@ -35,7 +35,6 @@ use sidekicks_std::scheduler::budget::run_blocking;
 use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
 use tokio::time::Instant;
 
-use crate::git::process::version::GitFeature;
 use crate::git::process::{GitCall, GitError, GitRunner};
 use crate::git::turn_snapshot::capture::{CORE_FSYNC_PIN, GitFloorReports};
 use crate::git::turn_snapshot::capture_folder::carry::CaptureCarries;
@@ -49,27 +48,26 @@ use crate::git::turn_snapshot::kept_index::remove_kept_indexes;
 use crate::git::turn_snapshot::refs::SNAPSHOT_REFS_PREFIX;
 use crate::git::turn_snapshot::retention::RunContextKey;
 use answers::{ObjectCounts, read_object_counts, read_points};
-use leftovers::{
-    clear_capture_folder_leftovers, clear_partial_capture_folders, remove_stale_temporary_packs,
-};
+use leftovers::{clear_partial_capture_folders, stale_cutoff};
 use object_folders::{ObjectFolderState, read_object_folder_state};
 use ref_state::{RefState, read_ref_state};
 use stale_captures::FailedPacks;
+use storage::SweepStorage;
 
 mod answers;
 mod commit;
+mod fold;
 mod gone_objects;
 mod leftovers;
 mod object_folders;
+mod pack_file;
 mod reclaim;
 mod ref_state;
 mod stale_captures;
+mod storage;
 
 pub use reclaim::ReclaimMark;
 pub use stale_captures::SweepPoints;
-
-/// The packs a capture folder may hold before a fold is due, when no fold has run there yet.
-const FOLD_PACK_THRESHOLD: u64 = 10;
 
 /// Keeps one pack per call whatever the host's `pack.packSizeLimit` says, which would split one
 /// capture's pack into several.
@@ -83,10 +81,6 @@ const PATH_WALK_PIN: [&str; 2] = ["-c", "pack.usePathWalk=false"];
 /// How long one fold may run, past the runner's bound for other calls, since its work grows with
 /// every pack the folder holds.
 const FOLD_TIMEOUT: Duration = Duration::from_mins(10);
-
-/// How long a folder whose fold failed waits before a fold is due there again, so a failing fold
-/// is not run again at every capture.
-const FOLD_RETRY_WAIT: Duration = Duration::from_hours(1);
 
 /// The folder of an object folder that holds its packs.
 const PACK_SEGMENT: &str = "pack";
@@ -463,12 +457,10 @@ impl CapturePacking {
         // Owner-wide and before the repository is resolved, so a half-made folder of a repository
         // since deleted is cleared too.
         let selected = owner.clone();
+        let mounted = guest.clone();
         joined(
             self.folder_work
-                .run_blocking(move || {
-                    selected.verify()?;
-                    clear_partial_capture_folders(selected.path())
-                })
+                .run_blocking(move || clear_partial_capture_folders(&selected, mounted.as_ref()))
                 .await,
         )
         .map_err(PackingError::Folder)?;
@@ -508,6 +500,20 @@ impl CapturePacking {
         }
         // A failed or interrupted pass cannot authorize a later fold over unrecovered objects.
         let known = lock(&self.swept_folders).remove(&folder);
+        // Restore interrupted renames and release stale storage before even
+        // the first pack retry. A failed cleanup keeps background folds out.
+        let began_at = self.began_at;
+        let (storage, pending) = joined(
+            self.folder_work
+                .run_blocking(move || {
+                    let storage = SweepStorage::select(capture, lineage_id, guest)?;
+                    let pending = storage.prepare(began_at)?;
+                    Ok((Arc::new(storage), pending))
+                })
+                .await,
+        )
+        .map_err(PackingError::Folder)?;
+        self.recover_packs(place, &storage, pending).await?;
         let roots = recorded.fingerprint(&folder, read_at).await?;
         let verify = !known || roots.is_none() || last_pass.is_none_or(|last| last.roots != roots);
         let objects = folder.join(OBJECTS_SEGMENT);
@@ -515,7 +521,7 @@ impl CapturePacking {
             .map_err(PackingError::Folder)?;
         let after = last_pass.and_then(|pass| pass.last_mark);
         let due_marks = self
-            .read_due_marks(place, capture, lineage_id, guest, after, &hold)
+            .read_due_marks(place, Arc::clone(&storage), after, &hold)
             .await?;
         let is_unchanged = last_pass.is_some_and(|last| last.is_unchanged_by(&ref_state));
         let is_held_back =
@@ -534,25 +540,35 @@ impl CapturePacking {
             && !is_held_back
             && !self.is_fold_due(&folder, packs)
         {
-            self.clear_leftovers(&folder, false).await?;
+            storage.confirm().await?;
             lock(&self.swept_folders).insert(folder.clone());
             pass.counted_packs = Some(packs);
             return Ok(CaptureFolderSweep::Skipped(pass));
         }
-        self.pack_failed_captures(place, &folder, &hold).await?;
+        self.pack_failed_captures(place, &storage, &hold).await?;
         let counts = self.count_objects(place, &folder, &hold).await?;
         // A temporary loose object counts as garbage and a stale one as loose, so the fan-out
         // folders are listed only then.
-        let is_object_folder_walked = counts.garbage > 0 || counts.loose > 0;
-        let stale_objects = self
-            .clear_leftovers(&folder, is_object_folder_walked)
-            .await?;
+        let stale_objects = if counts.garbage > 0 || counts.loose > 0 {
+            let selected = Arc::clone(&storage);
+            // Completed objects are immutable, even across a coarse-clock restart.
+            let cutoff = stale_cutoff().max(began_at);
+            joined(
+                self.folder_work
+                    .run_blocking(move || selected.loose_objects(Some(cutoff)))
+                    .await,
+            )
+            .map_err(PackingError::Folder)?
+        } else {
+            Vec::new()
+        };
         if is_unchanged
             && counts.loose == 0
             && !is_held_back
             && !self.is_fold_due(&folder, counts.packs)
         {
             pass.counted_packs = (counts.garbage == 0).then_some(counts.packs);
+            storage.confirm().await?;
             lock(&self.swept_folders).insert(folder);
             return Ok(CaptureFolderSweep::Skipped(pass));
         }
@@ -604,6 +620,7 @@ impl CapturePacking {
                 &capture_folder,
                 common_folder,
                 &unreached_trees,
+                &storage,
                 &hold,
             )
             .await?;
@@ -623,37 +640,27 @@ impl CapturePacking {
                         .is_none_or(|base| reach.reached.contains(base))
                 })
                 .collect();
-            self.pack_stale_points(place, &capture_folder, &failed_points, verify, &hold)
-                .await?;
+            self.pack_stale_points(
+                place,
+                &capture_folder,
+                &failed_points,
+                verify,
+                &storage,
+                &hold,
+            )
+            .await?;
             if !stale.is_empty() {
-                self.pack_listed_objects(place, &folder, &stale_objects, &hold)
+                self.pack_listed_objects(place, &storage, &stale_objects)
                     .await?;
             }
         }
         if let Some(marks) = due_marks {
             self.reclaim(place, &recorded, marks, &hold).await?;
         }
-        self.fold_held(place, &folder, &hold).await?;
+        self.fold_held(place, &storage, &hold).await?;
+        storage.confirm().await?;
         lock(&self.swept_folders).insert(folder);
         Ok(CaptureFolderSweep::Swept(pass))
-    }
-
-    // Clears the capture folder `folder`'s stale leftovers, its fan-out folders walked when
-    // requested, returning loose objects from before this run or at least an hour old.
-    async fn clear_leftovers(
-        &self,
-        folder: &Path,
-        is_object_folder_walked: bool,
-    ) -> Result<Vec<GitObjectId>, PackingError> {
-        let (cleared, run_began_at) = (folder.to_path_buf(), self.began_at);
-        joined(
-            self.folder_work
-                .run_blocking(move || {
-                    clear_capture_folder_leftovers(&cleared, is_object_folder_walked, run_began_at)
-                })
-                .await,
-        )
-        .map_err(PackingError::Folder)
     }
 
     // Packs the objects `revisions` name on standard input into the capture folder, the repository
@@ -664,6 +671,7 @@ impl CapturePacking {
         place: Option<&Place>,
         capture_folder: &CaptureFolder,
         revisions: Vec<u8>,
+        storage: &Arc<SweepStorage>,
         hold: &KeyHold<'_, PathBuf>,
     ) -> Result<ObjectCounts, PackingError> {
         let folder = capture_folder.folder();
@@ -682,20 +690,27 @@ impl CapturePacking {
         for (name, value) in capture_folder.write_environment() {
             call = call.with_environment(name, value);
         }
+        storage.confirm().await?;
         if let Err(failure) = self.git.run(place, call).await {
-            self.pack_present_objects(place, capture_folder, revisions, Some(failure))
+            storage.confirm().await?;
+            self.pack_present_objects(place, capture_folder, revisions, Some(failure), storage)
                 .await?;
         }
-        self.prune_packed(place, folder).await?;
+        self.prune_packed(place, storage).await?;
         self.count_objects(place, folder, hold).await
     }
 
     // Removes the folder's loose objects its packs hold. No alternate attached, so only what the
     // folder's own packs hold is removed.
-    async fn prune_packed(&self, place: Option<&Place>, folder: &Path) -> Result<(), GitError> {
-        let arguments = in_git_folder(folder, &[], &["prune-packed", "-q"]);
+    async fn prune_packed(
+        &self,
+        place: Option<&Place>,
+        storage: &Arc<SweepStorage>,
+    ) -> Result<(), PackingError> {
+        let arguments = in_git_folder(storage.folder(), &[], &["prune-packed", "-q"]);
+        storage.before_prune().await?;
         self.git.run(place, GitCall::read(arguments)).await?;
-        Ok(())
+        storage.confirm().await
     }
 
     // The capture folder's loose objects and packs.
@@ -708,120 +723,6 @@ impl CapturePacking {
         let arguments = in_git_folder(folder, &[], &["count-objects", "-v"]);
         let output = self.git.run(place, GitCall::read(arguments)).await?;
         read_object_counts(&output.stdout)
-    }
-
-    // Whether a fold of `folder` holding `packs` packs is due: more than the threshold and more
-    // than the last fold left, since packs already in geometric order would otherwise be folded
-    // again, with nothing merged, after every capture, and not while a failed fold there waits.
-    fn is_fold_due(&self, folder: &Path, packs: u64) -> bool {
-        let left = lock(&self.packs_left_by_fold).get(folder).copied();
-        let since_failure = lock(&self.failed_folds).get(folder).map(Instant::elapsed);
-        is_fold_due(packs, left, since_failure)
-    }
-
-    // Whether the git for `place` can fold; a git that cannot is reported once and the fold
-    // skipped. Fails when the version cannot be read.
-    async fn can_fold(&self, place: Option<&Place>) -> Result<bool, PackingError> {
-        let version = self.git.version(place, GitFeature::RepackGeometric).await?;
-        if version.has(GitFeature::RepackGeometric) {
-            return Ok(true);
-        }
-        self.floor_reports
-            .report_once(place, version, GitFeature::RepackGeometric);
-        Ok(false)
-    }
-
-    // A fold a capture's pack found due, run when the folder's lock comes free and only when it is
-    // still due and still there then, and once a sweep pass of this daemon run has read the
-    // folder or this run made it, so no fold rolls up what an earlier run's failed pack left loose
-    // before that pass packs it. Fails as the fold does.
-    async fn fold_when_due(
-        &self,
-        place: Option<&Place>,
-        folder: PathBuf,
-    ) -> Result<(), PackingError> {
-        let hold = self.folder_lock.acquire(folder.clone()).await;
-        if is_folder_removed(&folder).await || !lock(&self.swept_folders).contains(&folder) {
-            return Ok(());
-        }
-        self.fold_held(place, &folder, &hold).await
-    }
-
-    // Packs again the captures of `folder` whose own pack failed, then folds its packs into
-    // geometric order when a fold is due and the git for `place` can fold, and keeps how many
-    // packs it left, or when it failed, a failed read of git's version included, so the next fold
-    // there waits; a fold that finds its folder gone keeps nothing.
-    async fn fold_held(
-        &self,
-        place: Option<&Place>,
-        folder: &Path,
-        hold: &KeyHold<'_, PathBuf>,
-    ) -> Result<(), PackingError> {
-        self.pack_failed_captures(place, folder, hold).await?;
-        let counts = self.count_objects(place, folder, hold).await?;
-        // A completed commit may still be waiting for its own pack. Leave it loose so a
-        // failure or interruption can still be recovered by the next sweep.
-        if counts.loose != 0 || !self.is_fold_due(folder, counts.packs) {
-            return Ok(());
-        }
-        let folded = match self.can_fold(place).await {
-            Ok(true) => self.fold(place, folder, hold).await,
-            Ok(false) => return Ok(()),
-            Err(failure) => Err(failure),
-        };
-        // A folder removed while its fold ran, as a purge removes its owner's, has its entries
-        // forgotten, so none is kept for it here. The check is made under the lock the purge's
-        // forgetting takes, so a purge that removes the folder after it forgets what this keeps.
-        let mut failed_folds = lock(&self.failed_folds);
-        match &folded {
-            Ok(()) => {
-                failed_folds.remove(folder);
-            }
-            Err(_) if matches!(folder.try_exists(), Ok(false)) => {}
-            Err(_) => {
-                failed_folds.insert(folder.to_path_buf(), Instant::now());
-            }
-        }
-        folded
-    }
-
-    // Removes the stale temporary packs a git cut short left, folds `folder`'s packs under the
-    // fold's own bound, and keeps how many packs it left.
-    async fn fold(
-        &self,
-        place: Option<&Place>,
-        folder: &Path,
-        hold: &KeyHold<'_, PathBuf>,
-    ) -> Result<(), PackingError> {
-        let pack_folder = folder.join(OBJECTS_SEGMENT).join(PACK_SEGMENT);
-        joined(
-            self.folder_work
-                .run_blocking(move || remove_stale_temporary_packs(&pack_folder))
-                .await,
-        )
-        .map_err(PackingError::Folder)?;
-        // No alternate attached, and never `-l`, which with a store attached would leave out every
-        // object that store holds; `-n` writes neither `info/refs` nor `objects/info/packs`, and no
-        // bitmap is written, which a `pack.writeBitmaps` setting would otherwise fail on. Never
-        // `-a`, `-A` or `-m`, which fail on a folder whose objects are borrowed.
-        let arguments = in_git_folder(
-            folder,
-            &[&CORE_FSYNC_PIN, &PACK_SIZE_LIMIT_PIN, &PATH_WALK_PIN],
-            &[
-                "repack",
-                "--geometric=2",
-                "-d",
-                "-n",
-                "-q",
-                "--no-write-bitmap-index",
-            ],
-        );
-        self.git
-            .run_within(place, GitCall::read(arguments), FOLD_TIMEOUT)
-            .await?;
-        let left = self.count_objects(place, folder, hold).await?;
-        lock(&self.packs_left_by_fold).insert(folder.to_path_buf(), left.packs);
-        Ok(())
     }
 
     // The captures the folder's refs under `refs/sidekicks/runs/` name; a ref that does not read
@@ -867,13 +768,6 @@ fn pack_name_base(folder: &Path) -> OsString {
         .join(PACK_SEGMENT)
         .join(PACK_SEGMENT)
         .into_os_string()
-}
-
-// Whether a fold of a folder holding `packs` packs is due, when the last fold there left `left`
-// and its last fold failed `since_failure` ago.
-fn is_fold_due(packs: u64, left: Option<u64>, since_failure: Option<Duration>) -> bool {
-    since_failure.is_none_or(|since_failure| since_failure >= FOLD_RETRY_WAIT)
-        && packs > left.unwrap_or(0).max(FOLD_PACK_THRESHOLD)
 }
 
 // Logs that `base`, under the captures of `folder`, is gone or names a `found_type` object.
