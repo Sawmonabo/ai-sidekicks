@@ -10,7 +10,7 @@ use std::time::Duration;
 use ::windows::Win32::System::Threading::PROCESS_CREATION_FLAGS;
 use process_wrap::tokio::{ChildWrapper, CommandWrap, CreationFlags, JobObject};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_NOT_FOUND, ERROR_OPERATION_ABORTED};
 use windows_sys::Win32::System::IO::CancelIoEx;
 use windows_sys::Win32::System::Pipes::PeekNamedPipe;
@@ -32,13 +32,14 @@ const CANCEL_ATTEMPTS: u32 = 5;
 pub(crate) fn spawn_child_tree_process(
     mut command: Command,
     _daemon_pid: u32,
+    spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
 ) -> io::Result<Box<dyn ChildWrapper>> {
     command.kill_on_drop(true);
     let mut wrap = CommandWrap::from(command);
     // The job sets the creation flags itself, from this wrapper alone.
     wrap.wrap(CreationFlags(PROCESS_CREATION_FLAGS(CREATE_NO_WINDOW)))
         .wrap(JobObject);
-    wrap.spawn()
+    wrap.spawn_with(spawn)
 }
 
 /// Ends every process in the child's job on this thread. Fails with the system's error.

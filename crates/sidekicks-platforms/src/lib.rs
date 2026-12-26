@@ -537,8 +537,7 @@ pub use process::claim::ProcessClaim;
 pub use process::containment::CAN_TAKE_IN_ORPHANS;
 pub use process::containment::{
     ShellContainment, TakenInOrphans, contain_daemon_descendants, end_leftover_shell_containments,
-    reap_taken_in_orphans_except, short_children_end_with_daemon, stable_working_folder,
-    take_in_orphans,
+    reap_taken_in_orphans_except, stable_working_folder, take_in_orphans,
 };
 pub use process::identity::{pin_identified_process, process_identity};
 pub use process::start::{ProcessStart, VerifiedHelperArguments, read_verified_helper_arguments};

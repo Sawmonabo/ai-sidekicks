@@ -11,7 +11,7 @@ use std::process::ExitStatus;
 use nix::sys::signal::Signal;
 use process_wrap::tokio::ChildWrapper;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 #[cfg(unix)]
 use crate::posix::child_tree::{
@@ -82,12 +82,21 @@ impl<Pipe: AsyncRead + std::os::windows::io::AsRawHandle + Unpin> ChildPipe for 
 /// handle does not end. Runs on the daemon's spawner thread. Fails with the spawn's error, or on
 /// Windows the job's.
 pub fn start_child_tree(command: Command, daemon_pid: u32) -> io::Result<ChildTree> {
-    Ok(ChildTree::from_process(spawn_child_tree_process(
-        command, daemon_pid,
-    )?))
+    ChildTree::start_with(command, daemon_pid, Command::spawn)
 }
 
 impl ChildTree {
+    /// As [`start_child_tree`], with the caller performing the native spawn after
+    /// preparation and before job setup can fail on an already running child.
+    /// Fails with the spawn's or wrapper's error.
+    pub fn start_with(
+        command: Command,
+        daemon_pid: u32,
+        spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
+    ) -> io::Result<Self> {
+        spawn_child_tree_process(command, daemon_pid, spawn).map(Self::from_process)
+    }
+
     /// Takes ownership of a freshly spawned group or job leader, including a recorded child.
     pub fn from_process(process: Box<dyn ChildWrapper>) -> Self {
         Self {
@@ -110,8 +119,8 @@ impl ChildTree {
         input: Option<Vec<u8>>,
         bound: usize,
     ) -> Result<ChildTreeOutput, ChildTreeOutputError> {
-        let mut stdout = Vec::new();
-        let (status, stderr) = self.wait_with_stdout(input, bound, &mut stdout).await?;
+        let (stdout, stderr) = self.read_output_until_exit(input, bound).await?;
+        let status = self.wait().await.map_err(ChildTreeOutputError::Io)?;
         Ok(ChildTreeOutput {
             status,
             stdout,
@@ -119,44 +128,35 @@ impl ChildTree {
         })
     }
 
-    /// As [`Self::wait_with_output`], keeping the standard output already read in
-    /// `stdout` even on cancellation or failure. A final line may be incomplete.
-    /// Returns the child's status and bounded standard error.
-    pub async fn wait_with_stdout(
-        &mut self,
-        input: Option<Vec<u8>>,
-        bound: usize,
-        stdout: &mut Vec<u8>,
-    ) -> Result<(ExitStatus, Vec<u8>), ChildTreeOutputError> {
-        stdout.clear();
-        let read = self.read_output_into(input, bound, stdout).await;
-        stdout.truncate(bound);
-        let stderr = read?;
-        let status = self.wait().await.map_err(ChildTreeOutputError::Io)?;
-        Ok((status, stderr))
-    }
-
     /// Exchanges the child's input and bounded output and waits for its exit without reaping it.
     /// The caller can then end survivors while the leader still holds the group's id.
+    /// Fails on an input, output or wait error, or if either output exceeds the bound.
     pub async fn read_output_until_exit(
         &mut self,
         input: Option<Vec<u8>>,
         bound: usize,
     ) -> Result<(Vec<u8>, Vec<u8>), ChildTreeOutputError> {
+        let mut pipe = self.take_stdout();
         let mut stdout = Vec::new();
-        let stderr = self.read_output_into(input, bound, &mut stdout).await?;
+        let stderr = self
+            .read_output_into(input, bound, &mut pipe, &mut stdout)
+            .await?;
         Ok((stdout, stderr))
     }
 
-    async fn read_output_into(
+    /// As [`Self::read_output_until_exit`], reading the pipe taken by [`Self::take_stdout`].
+    /// Keep the pipe and bytes even on cancellation or failure, so the caller can drain
+    /// what was written during stop. The last line may be incomplete. Returns standard error,
+    /// failing with the same I/O and size errors as the owned read.
+    pub async fn read_output_into(
         &mut self,
         input: Option<Vec<u8>>,
         bound: usize,
+        stdout: &mut Option<ChildStdout>,
         stdout_bytes: &mut Vec<u8>,
     ) -> Result<Vec<u8>, ChildTreeOutputError> {
         let process = self.process();
         let stdin = process.stdin().take();
-        let mut stdout = process.stdout().take();
         let mut stderr = process.stderr().take();
         let mut stderr_bytes = Vec::new();
         let is_output_read_to_end = {
@@ -265,10 +265,13 @@ impl ChildTree {
     /// that took the id is reached; a child already reaped has nothing ended on macOS and Linux.
     /// Fails with the system's error from the end or the wait.
     pub async fn end_tree(&mut self) -> io::Result<()> {
+        self.end_tree_with_status().await.map(drop)
+    }
+
+    /// As [`Self::end_tree`], returning the leader's exit status from the same reap.
+    pub async fn end_tree_with_status(&mut self) -> io::Result<ExitStatus> {
         end_child_tree(self.process()).await?;
-        self.process().inner_mut().wait().await?;
-        self.is_reaped = true;
-        Ok(())
+        self.wait().await
     }
 
     /// Ends a tree whose terminal can lead a separate session. On Windows the job includes

@@ -8,7 +8,7 @@ use std::os::fd::AsFd;
 use nix::errno::Errno;
 use nix::sys::signal::Signal;
 use process_wrap::tokio::ChildWrapper;
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 
 use crate::child_tree::{ChildTreeOutputError, check_output_bound};
 use crate::posix::child_command::prepare_child_command;
@@ -23,10 +23,11 @@ const READY_OUTPUT_CHUNK: usize = 64 * 1024;
 pub(crate) fn spawn_child_tree_process(
     mut command: Command,
     daemon_pid: u32,
+    spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
 ) -> io::Result<Box<dyn ChildWrapper>> {
     prepare_child_command(&mut command, daemon_pid);
     command.process_group(0).kill_on_drop(true);
-    Ok(Box::new(command.spawn()?))
+    Ok(Box::new(spawn(&mut command)?))
 }
 
 /// Kills every process in the dropped child's group without sleeping on an async worker: one kill

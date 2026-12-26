@@ -45,12 +45,6 @@ pub(crate) const JOB_NAME_RANDOM_BYTES: usize = 16;
 /// process. Unset where an outer job refused it.
 static DAEMON_JOB: OnceLock<OwnedHandle> = OnceLock::new();
 
-/// Whether the daemon actually holds its kill-on-close job. Only short children
-/// launched without breakaway inherit this guarantee.
-pub fn short_children_end_with_daemon() -> bool {
-    DAEMON_JOB.get().is_some()
-}
-
 // The shell owns its handle. The lock keeps its final close ordered after membership reads.
 static SHELL_JOBS: LazyLock<Mutex<HashMap<u32, Weak<OwnedHandle>>>> = LazyLock::new(Mutex::default);
 
