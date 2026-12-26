@@ -132,6 +132,7 @@ export class ScriptedService {
     call: (method) => this.#call(method),
     subscribe: () => () => undefined,
     whileSignedOut: () => Promise.resolve(undefined),
+    wasStopped: () => Promise.resolve(false),
     readServiceStatus: () => Promise.resolve(this.statusFile),
     facts: () =>
       Promise.resolve({

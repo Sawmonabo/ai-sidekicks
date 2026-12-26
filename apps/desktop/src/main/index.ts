@@ -396,7 +396,7 @@ function startApplication(): void {
           ? undefined
           : async (canStart) => {
               const scheduled = await helperProcess.startScheduledService(serviceProgram.command);
-              if (scheduled || !canStart()) return undefined;
+              if (scheduled || (await helperProcess.wasStopped()) || !canStart()) return undefined;
               return startServiceDetached(serviceProgram, isolatedService);
             },
         log,

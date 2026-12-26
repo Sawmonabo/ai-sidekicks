@@ -32,6 +32,7 @@ use crate::daemon::process::start::error::DaemonStartError;
 use crate::daemon::process::stop::data_folder::close_data_folder_contents;
 use crate::daemon::process::stop::mcp::{stop_mcp_settle, stop_mcp_sign_ins};
 use crate::daemon::process::{DAEMON_STOP_DRAIN_BOUND, DaemonProcess};
+use crate::daemon::service_status::record_manual_stop;
 use crate::daemon::stop_drain::describe_drain;
 use crate::data_acts::erase::EraseStep;
 
@@ -198,10 +199,11 @@ pub(crate) async fn stop_work(
     );
     let mut failures = Vec::new();
     // Before anything stops, so the next start ends whatever this stop leaves as the stop does.
-    if reason.is_persons_stop()
-        && let Err(error) = process.stop_intent.write_whole().await
-    {
-        failures.push(DaemonStopFailure::StopIntent(error));
+    if reason.is_persons_stop() {
+        if let Err(error) = process.stop_intent.write_whole().await {
+            failures.push(DaemonStopFailure::StopIntent(error));
+        }
+        process.stop_record.notify_manual_stop().await;
     }
     process.process_state.mark_stopping();
     process.work_stop.cancel();
@@ -265,11 +267,11 @@ pub(crate) async fn stop_work(
     let asked = *process.stop_asked.borrow();
     let joined = asked.map_or(reason, |asked| reason.joined(asked));
     // A Stop that replaced a restart writes its intent here, before the drivers hear of it.
-    if joined.is_persons_stop()
-        && !reason.is_persons_stop()
-        && let Err(error) = process.stop_intent.write_whole().await
-    {
-        failures.push(DaemonStopFailure::StopIntent(error));
+    if joined.is_persons_stop() && !reason.is_persons_stop() {
+        record_manual_stop(&process.stop_record.run_folder).await;
+        if let Err(error) = process.stop_intent.write_whole().await {
+            failures.push(DaemonStopFailure::StopIntent(error));
+        }
     }
     let reason = joined;
     // Held only by a start that failed before the tool server took the key, so the read writes

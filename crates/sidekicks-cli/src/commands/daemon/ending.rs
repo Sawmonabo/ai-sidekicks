@@ -24,7 +24,10 @@ pub(crate) async fn end_running_daemon(
     let endpoint = daemon_endpoint(instance, ctrl_c).await?;
     let terms = DaemonEndingTerms::default();
     interruptible(ctrl_c, async {
-        end_daemon(endpoint, verb, &terms).await.context(doing)
+        end_daemon(endpoint, verb, &terms)
+            .await
+            .map(|ending| ending.end)
+            .context(doing)
     })
     .await
 }

@@ -20,7 +20,7 @@ use sidekicks_contracts::session::controls::methods::{
     ProviderTerminalSessionList, ProviderTerminalSessionListResponse,
 };
 use sidekicks_platforms::service::scheduled_service;
-use sidekicks_platforms::{DaemonRunFolder, ServiceOwner};
+use sidekicks_platforms::{DaemonRunFolder, ServiceOwner, service_registration};
 use sidekicks_std::number::LocalNumberFormat;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -31,6 +31,7 @@ use crate::commands::daemon::registration::read_schedule;
 use crate::commands::daemon::service_status::{
     StopRecordReader, describe_failed_stop, read_status_file_at,
 };
+use crate::commands::daemon::start::has_system_service_to_start;
 use crate::confirmation::{ConfirmationArgs, confirm};
 use crate::connected_command::{daemon_endpoint, run_listening_for_ctrl_c, with_cancellation};
 use crate::exit_codes::ExitCode;
@@ -58,6 +59,9 @@ const STOPPED_LINE: &str = "Stopped the background service.\n";
 pub(crate) struct StopArgs {
     #[command(flatten)]
     confirmation: ConfirmationArgs,
+    /// The account half of a confirmed system service restart.
+    #[arg(long, hide = true, requires = "yes")]
+    for_system_restart: bool,
 }
 
 /// What the stop's question found out.
@@ -72,7 +76,7 @@ enum StopAnswer {
 
 /// The sessions typed in a terminal the question names.
 enum TerminalSessionCount {
-    /// Not read: `--yes` skips the question, and a service repairing its database file runs none.
+    /// A service repairing its database file runs none.
     NotRead,
     /// The read failed or passed its bound.
     Unread,
@@ -99,6 +103,19 @@ pub(crate) fn stop<Output: Write, ErrorOutput: Write>(
     context: &mut CommandContext<Output, ErrorOutput>,
 ) -> anyhow::Result<ExitCode> {
     let instance = &context.instance;
+    let verb = if args.for_system_restart {
+        anyhow::ensure!(
+            instance.isolated_home().is_none()
+                && service_registration()
+                    .map(has_system_service_to_start)
+                    .transpose()?
+                    == Some(true),
+            "The system service for this account is unavailable."
+        );
+        DaemonEndingVerb::Restart
+    } else {
+        DaemonEndingVerb::Stop
+    };
     let mut cancel_restart = None;
     let mut scheduled = false;
     if instance.isolated_home().is_none()
@@ -113,23 +130,31 @@ pub(crate) fn stop<Output: Write, ErrorOutput: Write>(
     }
     let prompt = &mut context.stderr;
     let ended = run_listening_for_ctrl_c(async |ctrl_c| {
-        let endpoint = daemon_endpoint(instance, ctrl_c).await?;
-        let answer = with_cancellation(ctrl_c, async |cancel| {
-            ask_to_stop(endpoint, &args.confirmation, prompt, cancel, scheduled).await
-        })
-        .await?;
+        // A confirmed stop selects its instance once, even during a restart backoff.
+        // Probing and dialing again could stop a listener that arrived in between.
+        let answer = if args.confirmation.yes {
+            StopAnswer::Confirmed
+        } else {
+            let endpoint = daemon_endpoint(instance, ctrl_c).await?;
+            with_cancellation(ctrl_c, async |cancel| {
+                ask_to_stop(endpoint, &args.confirmation, prompt, cancel, scheduled).await
+            })
+            .await?
+        };
         match answer {
             StopAnswer::NotRunning => Ok(Some(DaemonEnd::NotRunning)),
             StopAnswer::Declined => Ok(None),
             StopAnswer::Confirmed => {
                 let ended = end_running_daemon(
                     instance,
-                    DaemonEndingVerb::Stop,
+                    verb,
                     "could not stop the background service",
                     ctrl_c,
                 )
                 .await?;
-                if let Some(cancel) = cancel_restart {
+                if let Some(cancel) = cancel_restart
+                    && (scheduled || ended != DaemonEnd::NotRunning)
+                {
                     tokio::task::spawn_blocking(cancel).await??;
                     if scheduled && ended == DaemonEnd::NotRunning {
                         return Ok(Some(DaemonEnd::Exited));
@@ -183,7 +208,7 @@ fn report_stop(
 }
 
 /// Opens one connection to see whether the service answers, reads its sessions typed in a
-/// terminal unless `--yes` skips the question, closes it, then asks. Fails with
+/// terminal, closes it, then asks. Fails with
 /// `ClientError::Canceled` once `cancel` is canceled, on a failed connection unless the
 /// listener is absent, and as [`confirm`] does.
 async fn ask_to_stop(
@@ -208,10 +233,6 @@ async fn ask_to_stop(
         Err(failure) => return Err(failure.into()),
         // Dropped, the repairing link closes; the ending opens its own.
         Ok(OpenedConnection::Repairing(_repairing)) => TerminalSessionCount::NotRead,
-        Ok(OpenedConnection::Open(connection)) if args.yes => {
-            connection.close().await;
-            TerminalSessionCount::NotRead
-        }
         Ok(OpenedConnection::Open(connection)) => {
             let count = read_terminal_sessions(&connection, cancel).await;
             connection.close().await;

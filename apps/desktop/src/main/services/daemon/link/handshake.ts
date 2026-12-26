@@ -125,9 +125,10 @@ export class OpeningLink {
         if (handshake.verifiedProcess !== null) {
           return { handshake, identity: handshake.verifiedProcess };
         }
+        const read = new AbortController();
         try {
           const status = await Promise.race([
-            helper.call("daemon.status.read", {}),
+            helper.call("daemon.status.read", {}, read.signal),
             changed,
             deadline.promise,
           ]);
@@ -155,6 +156,9 @@ export class OpeningLink {
           if (handshake === this.#current) {
             return { handshake, identity: started.hasExited() ? undefined : identity };
           }
+        } finally {
+          // The deadline can expire while this link still has the read queued.
+          read.abort();
         }
       }
     } finally {

@@ -558,7 +558,7 @@ pub use regular_write::{
 };
 pub use run_folder::{
     DaemonInstance, DaemonRunFolder, ISOLATED_HOME_OPTION, ISOLATED_SERVICE_MODE,
-    IsolatedDaemonHome, RunFolderRefused, askpass_socket_path,
+    IsolatedDaemonHome, ManualStopSource, RunFolderRefused, askpass_socket_path,
 };
 #[cfg(not(target_os = "linux"))]
 pub(crate) use running_program::replaced_mark::is_program_path_marked_replaced;

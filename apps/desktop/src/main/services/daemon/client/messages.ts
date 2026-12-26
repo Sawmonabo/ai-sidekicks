@@ -50,7 +50,17 @@ export interface ClientHelperFacts {
 /** Main's asks that end the service or read a process's identity, each answered by its `askId`. */
 export type ClientHelperServiceAsk =
   | { readonly kind: "daemon.readStatusFile"; readonly askId: number }
-  | { readonly kind: "daemon.startScheduled"; readonly askId: number; readonly program: string }
+  | {
+      readonly kind: "daemon.readManualStop";
+      readonly askId: number;
+      readonly previous: string | undefined;
+    }
+  | {
+      readonly kind: "daemon.startScheduled";
+      readonly askId: number;
+      readonly program: string;
+      readonly lastStop: string | undefined;
+    }
   | { readonly kind: "daemon.whileSignedOut"; readonly askId: number }
   | { readonly kind: "banner.withdraw"; readonly askId: number; readonly momentId: string }
   | {
@@ -77,6 +87,7 @@ export type ClientHelperServiceAnswer =
       readonly status: ServiceStatusFile | undefined;
     }
   | { readonly kind: "daemon.scheduled"; readonly askId: number; readonly didStart: boolean }
+  | { readonly kind: "daemon.manualStop"; readonly askId: number; readonly lastStop: string | null }
   | {
       readonly kind: "daemon.signedOutStatus";
       readonly askId: number;
@@ -134,6 +145,8 @@ export type MainToClientHelperMessage =
       readonly presentsToken: boolean;
       /** Whether to wait for a daemon that is starting rather than try once. */
       readonly waitsForStart: boolean;
+      /** The Stop already known at app launch or explicit Start, retained across helper exits. */
+      readonly lastStop?: string;
     }
   /**
    * Close the link: every call and stream on it ends, a connect under way is dropped, and the next

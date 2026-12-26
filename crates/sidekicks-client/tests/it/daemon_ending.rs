@@ -78,7 +78,11 @@ async fn a_daemon_that_takes_the_stop_and_stays_is_ended_after_the_drain_and_onl
         "the process was signaled {:?} after the stop, within the drain bound",
         call.at.duration_since(stop_at)
     );
-    assert_eq!(call.grace, KILL_GRACE);
+    assert!(call.grace <= KILL_GRACE);
+    assert!(
+        (call.at.duration_since(stop_at) + call.grace).abs_diff(DRAIN_BOUND + KILL_GRACE)
+            <= TRANSIT_SLACK
+    );
     assert!(!process.is_running(), "the ended process still runs");
 }
 
@@ -122,7 +126,11 @@ async fn a_daemon_on_another_protocol_is_ended_at_once_from_its_identity_read_ra
         "the process was ended {:?} after its status, not at once",
         call.at.duration_since(answered_at)
     );
-    assert_eq!(call.grace, DRAIN_BOUND + KILL_GRACE);
+    assert!(call.grace <= DRAIN_BOUND + KILL_GRACE);
+    assert!(
+        (call.at.duration_since(answered_at) + call.grace).abs_diff(DRAIN_BOUND + KILL_GRACE)
+            <= TRANSIT_SLACK
+    );
     assert!(!process.is_running(), "the ended process still runs");
 }
 
@@ -301,7 +309,11 @@ fn start_stop(
 ) -> JoinHandle<Result<DaemonEnd, DaemonEndingError>> {
     let endpoint = DaemonEndpoint::new(run_folder.clone());
     let terms = terms.clone();
-    tokio::spawn(async move { end_daemon(endpoint, DaemonEndingVerb::Stop, &terms).await })
+    tokio::spawn(async move {
+        end_daemon(endpoint, DaemonEndingVerb::Stop, &terms)
+            .await
+            .map(|ending| ending.end)
+    })
 }
 
 async fn ended(ending: JoinHandle<Result<DaemonEnd, DaemonEndingError>>) -> DaemonEnd {

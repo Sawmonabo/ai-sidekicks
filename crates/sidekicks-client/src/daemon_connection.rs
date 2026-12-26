@@ -49,6 +49,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::daemon_ending::verify_scheduled_service_on;
 use crate::error::{ClientError, LinkFault, RemoteError};
+use crate::service_status::observe_manual_stop;
 use crate::transport::json_rpc::calls::ClientShared;
 use crate::transport::json_rpc::{HandshakeAnswer, JsonRpcClient};
 use crate::transport::link::Link;
@@ -99,6 +100,7 @@ pub struct DaemonEndpoint {
 pub struct ScheduledStart {
     selected: Arc<Mutex<Option<SelectedService>>>,
     link: Arc<std::sync::Mutex<AppLink>>,
+    last_stop: Option<(DaemonInstance, String)>,
 }
 
 #[derive(Debug, Default)]
@@ -211,12 +213,10 @@ impl DaemonEndpoint {
         })
     }
 
-    /// Shares the app's scheduled launch across the account connection's dial attempts.
+    /// Shares this app's launch and first observation of Stop across dial attempts.
     #[must_use]
     pub fn with_scheduled_start(mut self, start: &ScheduledStart) -> Self {
-        if self.isolated.is_none() {
-            self.scheduled_start = Some(start.clone());
-        }
+        self.scheduled_start = Some(start.clone());
         self
     }
 
@@ -266,6 +266,19 @@ impl DaemonEndpoint {
 }
 
 impl ScheduledStart {
+    /// Tie this attempt to the last Stop seen when the app opened or the person
+    /// chose Start. This copy also guards the native client's reconnects.
+    pub fn observe_manual_stop(&mut self, instance: DaemonInstance, last_stop: String) {
+        self.last_stop = Some((instance, last_stop));
+    }
+
+    fn stopped(&self) -> io::Result<bool> {
+        let Some((instance, previous)) = &self.last_stop else {
+            return Ok(false);
+        };
+        Ok(observe_manual_stop(&instance.run_folder()?, Some(previous))?.is_none())
+    }
+
     /// Ends this app link and its outstanding waits. Only the next link may
     /// verify a still pending launch.
     pub fn close_link(&mut self) {
@@ -300,9 +313,10 @@ impl ScheduledStart {
             return Ok(true);
         }
         let reconnecting = active.is_some_and(|client| client.is_waiting());
+        let start = self.clone();
         run_blocking(move || {
             let current = schedule.service.read()?;
-            if cancel.is_cancelled() {
+            if start.stopped()? || cancel.is_cancelled() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             // Only a fresh start after the previous client ended can select again.
@@ -484,9 +498,16 @@ impl DaemonConnector for DaemonEndpoint {
     }
 
     async fn open_stream(&self) -> Result<LocalSocketStream, ClientError> {
-        if self.isolated.is_some() {
+        if self.isolated.is_some() || self.scheduled_start.is_some() {
             self.read_run_folder(|endpoint| {
                 endpoint.checked_folder()?;
+                if let Some(start) = &endpoint.scheduled_start
+                    && start
+                        .stopped()
+                        .map_err(|error| endpoint.folder_read_error(error))?
+                {
+                    return Err(ClientError::Canceled);
+                }
                 Ok(())
             })
             .await?;
@@ -625,6 +646,9 @@ async fn reopen_on_schedule<C: DaemonConnector>(
         sleep_until(attempt_at).await;
         match open_link(client, connector).await {
             Ok(opened) => return Ok(opened),
+            Err(ClientError::Canceled) if connector.scheduled_start().is_some() => {
+                return Err(fault.clone());
+            }
             Err(ClientError::Unavailable {
                 cause: LinkFault::DeviceChanged,
                 ..
@@ -783,6 +807,14 @@ async fn open_link_with_token<C: DaemonConnector>(
                         .await
                         .map_err(ClientError::ScheduledService)?,
                 );
+            }
+            let check = start.clone();
+            if run_blocking(move || check.stopped())
+                .await
+                .map_err(|error| ClientError::ScheduledService(io::Error::other(error)))?
+                .map_err(ClientError::ScheduledService)?
+            {
+                return Err(ClientError::Canceled);
             }
             // Close may have overtaken the status read. Hold the lifetime lock only
             // over the synchronous install and consumption of this link's proof.

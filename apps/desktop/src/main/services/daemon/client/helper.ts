@@ -163,6 +163,7 @@ class ClientHelper {
         }
         return;
       case "daemon.readStatusFile":
+      case "daemon.readManualStop":
       case "daemon.startScheduled":
       case "daemon.whileSignedOut":
       case "banner.withdraw":
@@ -189,6 +190,7 @@ class ClientHelper {
 
   async #connect({
     generation,
+    lastStop,
     presentsToken,
     waitsForStart,
   }: Extract<MainToClientHelperMessage, { kind: "link.connect" }>): Promise<void> {
@@ -218,12 +220,17 @@ class ClientHelper {
     let connected: ClientHelperConnectAnswer | undefined;
     try {
       connected = await (waitsForStart
-        ? this.#addon.instance.waitForDaemon(presentsToken, onState, (details) => {
-            if (isCurrent()) {
-              this.#parentPort.postMessage({ kind: "link.repairing", generation, details });
-            }
-          })
-        : this.#addon.instance.connect(presentsToken, onState));
+        ? this.#addon.instance.waitForDaemon(
+            presentsToken,
+            onState,
+            (details) => {
+              if (isCurrent()) {
+                this.#parentPort.postMessage({ kind: "link.repairing", generation, details });
+              }
+            },
+            lastStop,
+          )
+        : this.#addon.instance.connect(presentsToken, onState, lastStop));
       if (isCurrent() && connected.client !== undefined) {
         this.#pageRequests.register(connected.client, isCurrent);
       }
@@ -521,6 +528,7 @@ class ClientHelper {
         method,
         JSON.stringify(params),
         request.attachments.map(bufferOf),
+        channel.kind === "main" && method === "daemon.status.read",
       );
       held.addon = { client: link.client, callId: addonCallId };
       const { reply, error, unsentRefusal } = await outcome;

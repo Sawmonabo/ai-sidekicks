@@ -96,7 +96,7 @@ export class ClientAddonLoadError extends Error {
 }
 
 /** The helper's answer that a service ask threw in the addon, as the ask rejects with it. */
-export class ServiceAskFailed extends Error {
+class ServiceAskFailed extends Error {
   public constructor(message: string) {
     super(message);
     this.name = "ServiceAskFailed";
@@ -198,6 +198,8 @@ export class ClientHelperProcess implements MainDaemonClient {
   readonly #calls = new Map<number, PendingCall>();
   readonly #streams = new Map<number, OpenStream>();
   readonly #scheduledStarts = new Map<number, PromiseWithResolvers<boolean>>();
+  readonly #stopReads = new Map<number, PromiseWithResolvers<string | null>>();
+  #lastStop: string | undefined;
   readonly #statusReads = new Map<number, PromiseWithResolvers<ServiceStatusFile | undefined>>();
   readonly #signedOutReads = new Map<number, PromiseWithResolvers<WhileSignedOut | undefined>>();
   readonly #withdrawals = new Map<number, PromiseWithResolvers<void>>();
@@ -254,6 +256,18 @@ export class ClientHelperProcess implements MainDaemonClient {
     return this.#pendingFacts.promise;
   }
 
+  /** Remember stops predating this app launch or explicit Start across helper exits. */
+  public async wasStopped(freshStart = false): Promise<boolean> {
+    const current = await this.#askService(this.#stopReads, (askId) => ({
+      kind: "daemon.readManualStop",
+      askId,
+      previous: freshStart ? undefined : this.#lastStop,
+    }));
+    if (current === null) return true;
+    if (freshStart || this.#lastStop === undefined) this.#lastStop = current;
+    return false;
+  }
+
   /** Starts a scheduled account service, returning false when main should start it detached. */
   public async startScheduledService(program: string): Promise<boolean> {
     try {
@@ -261,6 +275,7 @@ export class ClientHelperProcess implements MainDaemonClient {
         kind: "daemon.startScheduled",
         askId,
         program,
+        lastStop: this.#lastStop,
       }));
     } catch (failure) {
       if (failure instanceof ServiceAskFailed || failure instanceof ClientAddonLoadError)
@@ -298,13 +313,22 @@ export class ClientHelperProcess implements MainDaemonClient {
    * End the service through the client's one ending: the flush, `request`, the drain bound, then
    * the terminate signal and the kill. Resolves once the service has ended, or with the error.
    */
-  public endDaemon(request: DaemonEndingRequest): Promise<DaemonEndingOutcome> {
-    return this.#askService(this.#endings, (askId) => ({
+  public async endDaemon(
+    request: DaemonEndingRequest,
+    purpose?: "restore",
+  ): Promise<DaemonEndingOutcome> {
+    const outcome = await this.#askService(this.#endings, (askId) => ({
       kind: "daemon.end",
       askId,
       request,
       presentsToken: this.#options.presentsToken,
     }));
+    // Only adopt the record captured by this ending. Another Stop may have
+    // arrived during cleanup or while the reply crossed the helper boundary.
+    if (purpose === "restore" && outcome.end !== undefined && outcome.manualStop !== undefined) {
+      this.#lastStop = outcome.manualStop;
+    }
+    return outcome;
   }
 
   /** Wait until the erasing service has released its data folder. Never signal it. */
@@ -364,6 +388,7 @@ export class ClientHelperProcess implements MainDaemonClient {
       generation: ++this.#linkGeneration,
       presentsToken: this.#options.presentsToken,
       waitsForStart,
+      ...(this.#lastStop === undefined ? {} : { lastStop: this.#lastStop }),
     });
     return this.#pendingConnect.promise;
   }
@@ -416,6 +441,7 @@ export class ClientHelperProcess implements MainDaemonClient {
   public call<Method extends keyof MainMethodTypes>(
     method: Method,
     params: unknown,
+    signal?: AbortSignal,
   ): Promise<MainMethodTypes[Method]["result"]> {
     const helper = this.#helper;
     if (helper === undefined) {
@@ -423,9 +449,20 @@ export class ClientHelperProcess implements MainDaemonClient {
     }
     const callId = this.#nextRequestId++;
     const answered = Promise.withResolvers<ClientHelperAnswer | undefined>();
+    const cancel = (): void => {
+      if (this.#calls.delete(callId)) {
+        helper.postMessage({ kind: "call.cancel", callId });
+        answered.resolve(undefined);
+      }
+    };
+    signal?.throwIfAborted();
+    signal?.addEventListener("abort", cancel, { once: true });
     this.#calls.set(callId, { settle: answered.resolve });
     helper.postMessage({ kind: "call", callId, method, params, attachments: [] });
-    return answered.promise.then((answer) => valueOf(answer) as MainMethodTypes[Method]["result"]);
+    return answered.promise.then((answer) => {
+      signal?.removeEventListener("abort", cancel);
+      return valueOf(answer) as MainMethodTypes[Method]["result"];
+    });
   }
 
   public subscribe<Method extends MainStreamMethod>(
@@ -567,6 +604,9 @@ export class ClientHelperProcess implements MainDaemonClient {
       case "daemon.scheduled":
         takeAsk(this.#scheduledStarts, message.askId)?.resolve(message.didStart);
         return;
+      case "daemon.manualStop":
+        takeAsk(this.#stopReads, message.askId)?.resolve(message.lastStop);
+        return;
       case "daemon.statusFile":
         takeAsk(this.#statusReads, message.askId)?.resolve(message.status);
         return;
@@ -588,6 +628,7 @@ export class ClientHelperProcess implements MainDaemonClient {
       case "service.askFailed":
         (
           takeAsk(this.#scheduledStarts, message.askId) ??
+          takeAsk(this.#stopReads, message.askId) ??
           takeAsk(this.#statusReads, message.askId) ??
           takeAsk(this.#signedOutReads, message.askId) ??
           takeAsk(this.#withdrawals, message.askId) ??
@@ -667,6 +708,7 @@ export class ClientHelperProcess implements MainDaemonClient {
     pendingFacts?.reject(failure ?? new Error("The client helper exited before it started."));
     const asks = [
       ...this.#scheduledStarts.values(),
+      ...this.#stopReads.values(),
       ...this.#statusReads.values(),
       ...this.#signedOutReads.values(),
       ...this.#withdrawals.values(),
@@ -674,6 +716,7 @@ export class ClientHelperProcess implements MainDaemonClient {
       ...this.#identityReads.values(),
     ];
     this.#scheduledStarts.clear();
+    this.#stopReads.clear();
     this.#statusReads.clear();
     this.#signedOutReads.clear();
     this.#withdrawals.clear();

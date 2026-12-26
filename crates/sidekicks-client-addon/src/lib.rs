@@ -202,6 +202,8 @@ pub enum DaemonEnded {
 pub struct DaemonEndingOutcome {
     /// The end, when the ending succeeded.
     pub end: Option<DaemonEnded>,
+    /// The observed stop of this instance, for resuming after a restore.
+    pub manual_stop: Option<String>,
     /// The error, when it failed.
     pub error: Option<Value>,
 }
@@ -235,7 +237,7 @@ impl DaemonClient {
     /// Calls `method` with `params_json` and its attachments, after checking the params against the
     /// method's contract; `call_id` is the page's own, for `cancel_call`, which reaches the call as
     /// soon as this returns. A refused check answers as the outcome's `unsent_refusal`, sending
-    /// nothing.
+    /// nothing. A read with `current_link_only` ends with its socket even if still queued.
     #[napi(catch_unwind)]
     pub fn call(
         &self,
@@ -244,12 +246,17 @@ impl DaemonClient {
         method: String,
         params_json: String,
         attachments: Vec<Buffer>,
+        current_link_only: Option<bool>,
     ) -> napi::Result<AsyncBlock<CallOutcome>> {
         let checked = checked_request(&method, params_json, attachments, false);
         let answer = checked.map(|request| {
             let cancel = CancellationToken::new();
             lock(&self.calls).insert(call_id, cancel.clone());
-            self.client.call_raw(request, &cancel)
+            if current_link_only == Some(true) {
+                futures::future::Either::Left(self.client.call_raw_current(request, &cancel))
+            } else {
+                futures::future::Either::Right(self.client.call_raw(request, &cancel))
+            }
         });
         let calls = Arc::clone(&self.calls);
         AsyncBlockBuilder::new(async move {
@@ -501,7 +508,7 @@ pub async fn end_daemon_process(process_identity_json: String) -> DaemonEndingOu
             .map(child_ended)
             .map_err(|error| ending_error(&error))
     };
-    ending_outcome(ended.await)
+    ending_outcome(ended.await, None)
 }
 
 /// Wait for an erasing service to exit on its own. A timeout leaves the erase running.
@@ -520,7 +527,7 @@ pub async fn wait_for_daemon_erase(process_identity_json: String) -> DaemonEndin
             .map_err(|error| ending_error(&DaemonEndingError::Wait(error)))?;
         Ok(DaemonEnded::Exited)
     };
-    ending_outcome(exited.await)
+    ending_outcome(exited.await, None)
 }
 
 fn daemon_process(identity_json: &str) -> Result<Option<PinnedProcess>, Value> {
@@ -690,6 +697,7 @@ fn ending_error(error: &DaemonEndingError) -> Value {
         | DaemonEndingError::End(_)
         | DaemonEndingError::EndTask(_)
         | DaemonEndingError::RepairingNotEnded { .. }
+        | DaemonEndingError::ManualStop(_)
         | DaemonEndingError::StaleStopRecord(_) => {
             wire_value(&JsonRpcError::internal(untyped_call::error_text(error)))
         }
@@ -697,14 +705,19 @@ fn ending_error(error: &DaemonEndingError) -> Value {
 }
 
 /// An ending's result as JavaScript reads it.
-fn ending_outcome(ended: Result<DaemonEnded, Value>) -> DaemonEndingOutcome {
+fn ending_outcome(
+    ended: Result<DaemonEnded, Value>,
+    manual_stop: Option<String>,
+) -> DaemonEndingOutcome {
     match ended {
         Ok(end) => DaemonEndingOutcome {
             end: Some(end),
+            manual_stop,
             error: None,
         },
         Err(error) => DaemonEndingOutcome {
             end: None,
+            manual_stop: None,
             error: Some(error),
         },
     }

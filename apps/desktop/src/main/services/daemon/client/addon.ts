@@ -46,16 +46,19 @@ export interface ClientHelperAddon {
     connect(
       presentsToken: boolean,
       onState: (state: ClientHelperLinkState) => void,
+      lastStop?: string,
     ): Promise<ClientHelperConnectAnswer>;
     waitForDaemon(
       presentsToken: boolean,
       onState: (state: ClientHelperLinkState) => void,
       onRepairing: (details: DaemonRepairingDetails) => void,
+      lastStop?: string,
     ): Promise<ClientHelperConnectAnswer>;
     /** Invalidate this lifetime synchronously, including any pending native wait. */
     cancelLink(): void;
     endDaemon(request: DaemonEndingRequest, presentsToken: boolean): Promise<DaemonEndingOutcome>;
-    startScheduledService(program: string): Promise<boolean>;
+    startScheduledService(program: string, lastStop?: string): Promise<boolean>;
+    readManualStop(previous?: string): Promise<string | null>;
     whileSignedOut(): Promise<unknown>;
     withdrawBanner(momentId: string): Promise<void>;
     /** Returns null when no status exists. Rejects unsafe or unreadable records. */

@@ -243,6 +243,7 @@ describe("watching the link", () => {
 
     service.loseLink();
 
+    await vi.advanceTimersByTimeAsync(0);
     expect(service.endings).toStrictEqual(
       isExternallyManaged ? [] : [{ at: 0, ending: `process ${String(FOUND_SERVICE_PROCESS_ID)}` }],
     );

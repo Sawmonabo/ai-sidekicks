@@ -85,6 +85,8 @@ pub enum RunFile {
     Status,
     /// Progress that matters only while the service lives.
     Stopping,
+    /// The last deliberate stop, observed by already running desktop clients.
+    ManualStop,
     /// The bound socket of the terminal bridge.
     BridgeAddress,
     /// The Windows CLI used to reach the service from a distribution.
@@ -113,6 +115,7 @@ impl RunFile {
         match self {
             Self::Token => DaemonRunFolder::TOKEN_FILE_NAME,
             Self::Status | Self::Stopping => DaemonRunFolder::STATUS_FILE_NAME,
+            Self::ManualStop => "manual-stop",
             Self::BridgeAddress => "bridge.address",
             Self::BridgeProgram => "bridge.program",
         }
@@ -130,6 +133,16 @@ impl RunFile {
         self,
         run: &DaemonRunFolder,
         contents: &[u8],
+    ) -> Result<Option<RunFilePublication>, AtomicWriteError> {
+        self.replace_while(run, contents, || Ok(true))
+    }
+
+    /// As in [Self::replace], but skip a superseded stop before the final rename.
+    pub(crate) fn replace_while(
+        self,
+        run: &DaemonRunFolder,
+        contents: &[u8],
+        current: impl FnOnce() -> io::Result<bool>,
     ) -> Result<Option<RunFilePublication>, AtomicWriteError> {
         let parent = run
             .hold_private_if_present()
@@ -151,6 +164,7 @@ impl RunFile {
         };
         let permissions = WritePermissions::RunFile(self);
         let mut address = None;
+        let mut superseded = false;
         let written = write_regular_file(
             &run.folder_path,
             name,
@@ -177,9 +191,13 @@ impl RunFile {
                         return Err(io::ErrorKind::InvalidData.into());
                     }
                 }
-                Ok(true)
+                superseded = !current()?;
+                Ok(!superseded)
             },
         )?;
+        if superseded {
+            return Ok(None);
+        }
         if !written {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
         }

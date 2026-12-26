@@ -14,7 +14,9 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::process_identity::ProcessIdentity;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_platforms::service::is_connection_name_taken;
-use sidekicks_platforms::{DaemonInstance, DaemonRunFolder, RunFile, create_private_run_folder};
+use sidekicks_platforms::{
+    DaemonInstance, DaemonRunFolder, ManualStopSource, RunFile, create_private_run_folder,
+};
 use sidekicks_std::file::atomic_write::AtomicWriteError;
 
 use crate::daemon::process::database::DatabaseFileOpenError;
@@ -47,6 +49,22 @@ async fn write_service_status(
     write_run_file(run_folder, file, contents).await
 }
 
+/// Notify desktop supervisors before closing the listener. A failure is logged
+/// independently of the recovery record that settles unfinished work.
+pub(crate) async fn record_manual_stop(run: &DaemonRunFolder) {
+    let run = run.clone();
+    if let Err(error) = sidekicks_std::file::run_on_blocking_thread(move || {
+        run.record_manual_stop_while(ManualStopSource::Service, || Ok(true))
+    })
+    .await
+    {
+        tracing::error!(
+            error = &error as &(dyn Error + 'static),
+            "could not tell the desktop the service was stopped"
+        );
+    }
+}
+
 impl StopRecord {
     /// The record of the service running as `process`, its status file in `run_folder`, not yet
     /// begun.
@@ -61,6 +79,14 @@ impl StopRecord {
     /// Begins the stop's record, its start read from the wall clock now.
     pub(crate) fn begin(&mut self) {
         self.stop_started = Some(WireInstant::now());
+    }
+
+    /// A repair already notified the desktop before closing its temporary listener.
+    /// Only a begun stop of a running service needs to notify it here.
+    pub(crate) async fn notify_manual_stop(&self) {
+        if self.stop_started.is_some() {
+            record_manual_stop(&self.run_folder).await;
+        }
     }
 
     /// Records `step` as the one the stop waits on, whole before it answers, so no write runs on

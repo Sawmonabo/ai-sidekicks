@@ -2,8 +2,8 @@
 //! main process share. It reads the process the daemon runs as and pins it, so no process given its
 //! id later is ever signaled; asks the daemon to flush, then sends the stop or the restart and
 //! gives the daemon's own drain its whole bound to end the process; only a process still running
-//! after that is ended by the system, and one that never answered the request, or speaks a
-//! protocol this client cannot, is ended at once with a grace that still covers the drain. A daemon
+//! after that is ended by the system. A failed send, broken link or refusal starts termination
+//! immediately, with the rest of the drain included in the grace before the kill. A daemon
 //! repairing its database file is stopped on the link it refused and waited for, within the drain
 //! bound, until it closes that link and its listener disappears. Only an absent listener counts
 //! as already stopped. Once the daemon ends, remove its stale `stopping` record from the
@@ -31,8 +31,8 @@ use tokio_util::sync::CancellationToken;
 use crate::daemon_connection::{
     DaemonConnection, DaemonConnector, DaemonEndpoint, LINK_REOPEN_BACKOFF_MS, OpenedConnection,
 };
-use crate::error::ClientError;
-use crate::service_status::remove_stale_stopping;
+use crate::error::{ClientError, LinkFault};
+use crate::service_status::{PendingStop, remove_stale_stopping};
 use crate::transport::json_rpc::{JsonRpcClient, typed_request};
 use crate::transport::link::LinkShared;
 use crate::{DAEMON_FLUSH_WAIT, DAEMON_KILL_GRACE};
@@ -81,6 +81,14 @@ pub enum DaemonEnd {
     ProcessNotFound,
 }
 
+/// What the shared ending observed, before any service-manager or status cleanup.
+pub struct DaemonEnding {
+    /// Which end took effect.
+    pub end: DaemonEnd,
+    /// The selected service's manual stop, for callers resuming after their own stop.
+    pub manual_stop: Option<String>,
+}
+
 /// Why the ending failed.
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonEndingError {
@@ -117,6 +125,9 @@ pub enum DaemonEndingError {
     /// not be read or removed.
     #[error("The background service's record of its stop could not be cleared")]
     StaleStopRecord(#[source] BlockingStepError),
+    /// The supervisor's record of the last deliberate stop could not be checked or written.
+    #[error("The last stop of the background service could not be recorded")]
+    ManualStop(#[source] BlockingStepError),
 }
 
 /// Ends the daemon at `endpoint` with `verb`, within `terms`, then removes its run folder's
@@ -126,14 +137,49 @@ pub async fn end_daemon(
     endpoint: DaemonEndpoint,
     verb: DaemonEndingVerb,
     terms: &DaemonEndingTerms,
-) -> Result<DaemonEnd, DaemonEndingError> {
-    let ended = end_reached_daemon(endpoint.clone(), verb, terms).await?;
+) -> Result<DaemonEnding, DaemonEndingError> {
+    let mut previous = if verb == DaemonEndingVerb::Stop {
+        let endpoint = endpoint.clone();
+        run_on_blocking_thread(move || {
+            PendingStop::select(endpoint.checked_folder().map_err(io::Error::other)?)
+        })
+        .await
+        .map_err(DaemonEndingError::ManualStop)?
+    } else {
+        None
+    };
+    let (end, manual_stop) = match end_reached_daemon(&endpoint, verb, terms, &mut previous).await?
+    {
+        EndingStep::Complete(end) => {
+            // Complete a missing record after an orderly exit, repair or absent listener.
+            let stop = if let Some(previous) = previous {
+                let endpoint = endpoint.clone();
+                let accepted = previous.accepted;
+                let recorded = run_on_blocking_thread(move || {
+                    previous.record(endpoint.checked_folder().map_err(io::Error::other)?)
+                })
+                .await
+                .map_err(DaemonEndingError::ManualStop)?;
+                // An absent listener still needs the requested Stop published,
+                // but cannot authorize automatically resuming a linked restore.
+                recorded.filter(|_| accepted)
+            } else {
+                None
+            };
+            (end, stop)
+        }
+        EndingStep::Terminate { process, kill_at } => {
+            let stop = previous.map(|pending| (endpoint.clone(), pending));
+            let (end, recorded) = end_process(terms, process, kill_at, stop).await?;
+            (DaemonEnd::Ended(end), recorded)
+        }
+    };
     run_on_blocking_thread(move || {
         remove_stale_stopping(endpoint.checked_folder().map_err(io::Error::other)?)
     })
     .await
     .map_err(DaemonEndingError::StaleStopRecord)?;
-    Ok(ended)
+    Ok(DaemonEnding { end, manual_stop })
 }
 
 /// Ends `process`, a daemon that never answered, through `terms`' ending at once, with a grace that
@@ -143,7 +189,14 @@ pub async fn end_unanswered_process(
     terms: &DaemonEndingTerms,
     process: PinnedProcess,
 ) -> Result<ChildEnd, DaemonEndingError> {
-    end_process(terms, process, terms.drain_bound + terms.kill_grace).await
+    end_process(
+        terms,
+        process,
+        Instant::now() + terms.drain_bound + terms.kill_grace,
+        None,
+    )
+    .await
+    .map(|(end, _)| end)
 }
 
 /// The real bounds, and the daemon's process ended alone, the lasting sessions it started spared.
@@ -158,106 +211,150 @@ impl Default for DaemonEndingTerms {
     }
 }
 
-/// Ends the daemon `connector` reaches with `verb`, within `terms`; answers which end took effect.
+/// An ending completed on the selected connection or requiring system termination.
+enum EndingStep {
+    Complete(DaemonEnd),
+    Terminate {
+        process: PinnedProcess,
+        kill_at: Instant,
+    },
+}
+
+/// Recheck the pre-dial selection on the answering link before sending a Stop.
+async fn require_selected(
+    endpoint: &DaemonEndpoint,
+    previous: &mut Option<PendingStop>,
+) -> Result<(), DaemonEndingError> {
+    let endpoint = endpoint.clone();
+    let selected = previous.take();
+    *previous = Some(
+        run_on_blocking_thread(move || {
+            let selected = selected.ok_or_else(|| {
+                io::Error::other("The background service appeared during the stop.")
+            })?;
+            selected.require_selected(endpoint.checked_folder().map_err(io::Error::other)?)?;
+            Ok(selected)
+        })
+        .await
+        .map_err(DaemonEndingError::ManualStop)?,
+    );
+    Ok(())
+}
+
+/// Ends the daemon `endpoint` reaches with `verb`, within `terms`; answers which end took effect.
 /// Fails as [`end_daemon`] does, the status file aside.
-async fn end_reached_daemon<C: DaemonConnector + Clone>(
-    connector: C,
+async fn end_reached_daemon(
+    endpoint: &DaemonEndpoint,
     verb: DaemonEndingVerb,
     terms: &DaemonEndingTerms,
-) -> Result<DaemonEnd, DaemonEndingError> {
-    let probe = connector.clone();
-    let connection = match DaemonConnection::connect_or_repairing(connector).await {
+    previous: &mut Option<PendingStop>,
+) -> Result<EndingStep, DaemonEndingError> {
+    let connection = match DaemonConnection::connect_or_repairing(endpoint.clone()).await {
         Ok(OpenedConnection::Open(connection)) => connection,
         // The repairing daemon ends on either verb by itself; it has no process to follow here, so
         // the ending waits for its link to close and its socket to stop answering, within the
         // drain bound, before a start that follows can meet it.
         Ok(OpenedConnection::Repairing(repairing)) => {
+            if verb == DaemonEndingVerb::Stop {
+                require_selected(endpoint, previous).await?;
+            }
             let ending = async {
                 match verb {
-                    DaemonEndingVerb::Stop => repairing.stop().await?,
+                    DaemonEndingVerb::Stop => {
+                        repairing.stop().await?;
+                        if let Some(pending) = previous {
+                            pending.accepted = true;
+                        }
+                    }
                     DaemonEndingVerb::Restart => repairing.restart().await?,
                 }
-                wait_until_not_answering(&probe).await
+                wait_until_not_answering(endpoint).await
             };
             return match timeout(terms.drain_bound, ending).await {
                 Ok(ended) => ended
-                    .map(|()| DaemonEnd::StoppedWhileRepairing)
+                    .map(|()| EndingStep::Complete(DaemonEnd::StoppedWhileRepairing))
                     .map_err(DaemonEndingError::from),
                 Err(_elapsed) => Err(DaemonEndingError::RepairingNotEnded {
                     waited: terms.drain_bound,
                 }),
             };
         }
-        Err(error) if error.is_not_listening() => return Ok(DaemonEnd::NotRunning),
+        Err(error) if error.is_not_listening() => {
+            return Ok(EndingStep::Complete(DaemonEnd::NotRunning));
+        }
         Err(error) => return Err(error.into()),
     };
     let client = connection.client().clone();
-    let identity = read_process_identity(&client, None).await?;
+    let link = client.current_link()?;
+    let identity = timeout(
+        crate::daemon_connection::HANDSHAKE_DEADLINE,
+        read_process_identity(&client, Some(&link)),
+    )
+    .await
+    .map_err(|_| ClientError::not_connected(LinkFault::Silent))??;
     // Pinned before the flush, so a daemon that ends meanwhile is still followed and a process
     // given its id afterwards is never signaled.
     let process = pin_identified_process(&identity).map_err(DaemonEndingError::Pin)?;
-    if !connection.initialize_response().compatible {
-        // The daemon refuses every mutating call on this protocol, the flush and the stop among
-        // them, so its process is ended as one that never answered.
-        connection.close().await;
-        let Some(process) = process else {
-            return Ok(DaemonEnd::ProcessNotFound);
-        };
-        return end_unanswered_process(terms, process)
-            .await
-            .map(DaemonEnd::Ended);
+    if verb == DaemonEndingVerb::Stop {
+        require_selected(endpoint, previous).await?;
     }
-
-    flush(&client, terms.flush_wait).await;
-    let sent_at = Instant::now();
-    let answered = {
-        let mut answer = pin!(send(&client, verb));
+    let compatible = connection.initialize_response().compatible;
+    if compatible {
+        flush(&client, Some(&link), terms.flush_wait).await;
+    }
+    let drain_at = Instant::now() + terms.drain_bound;
+    let kill_at = drain_at + terms.kill_grace;
+    let answered = if compatible {
+        let mut answer = pin!(send(&client, &link, verb));
         let mut ended = pin!(async {
             match &process {
                 Some(process) => process.wait_for_end().await,
                 None => std::future::pending().await,
             }
         });
-        let mut drained_at = pin!(sleep_until(sent_at + terms.drain_bound));
+        let mut drained_at = pin!(sleep_until(drain_at));
         let mut answered = None;
         loop {
             tokio::select! {
-                end = &mut ended => {
-                    end.map_err(DaemonEndingError::Wait)?;
-                    connection.close().await;
-                    return Ok(DaemonEnd::Exited);
-                }
+                // Take a ready acknowledgment before a simultaneous process exit.
+                biased;
                 reply = &mut answer, if answered.is_none() => {
+                    if let Some(pending) = previous.as_mut() {
+                        pending.accepted = reply.is_ok();
+                    }
                     answered = Some(reply);
-                    // A process the ending cannot follow is waited on no further than the answer.
                     if process.is_none() {
                         break;
                     }
                 }
+                end = &mut ended => {
+                    end.map_err(DaemonEndingError::Wait)?;
+                    client.abandon(LinkFault::Closed);
+                    return Ok(EndingStep::Complete(DaemonEnd::Exited));
+                }
+                // Check for an already completed exit before forcing a failed call.
+                () = std::future::ready(()), if matches!(answered, Some(Err(_))) => break,
                 () = &mut drained_at => break,
             }
         }
         answered
+    } else {
+        // An incompatible daemon refuses every mutating call.
+        None
     };
-    connection.close().await;
+    drop(connection);
+    client.abandon(LinkFault::Closed);
 
     let Some(process) = process else {
         return match answered {
             // A link that ended before the answer is the daemon leaving.
             None | Some(Ok(()) | Err(ClientError::Unavailable { .. })) => {
-                Ok(DaemonEnd::ProcessNotFound)
+                Ok(EndingStep::Complete(DaemonEnd::ProcessNotFound))
             }
             Some(Err(error)) => Err(error.into()),
         };
     };
-    // A daemon that took the request had its drain; any other gets the drain's time once more.
-    let grace = match answered {
-        Some(Ok(())) => terms.kill_grace,
-        None | Some(Err(_)) => terms.drain_bound + terms.kill_grace,
-    };
-    end_process(terms, process, grace)
-        .await
-        .map(DaemonEnd::Ended)
+    Ok(EndingStep::Terminate { process, kill_at })
 }
 
 /// Checks a scheduled launch after the handshake. A competing detached process can answer on
@@ -339,7 +436,7 @@ pub async fn flush_daemon<C: DaemonConnector>(
 ) -> Result<(), ClientError> {
     match DaemonConnection::connect_or_repairing(connector).await {
         Ok(OpenedConnection::Open(connection)) => {
-            flush(connection.client(), flush_wait).await;
+            flush(connection.client(), None, flush_wait).await;
             connection.close().await;
             Ok(())
         }
@@ -351,8 +448,12 @@ pub async fn flush_daemon<C: DaemonConnector>(
 
 /// Asks the daemon to make every pending write durable, waiting at most `flush_wait`; a flush that
 /// fails or takes longer is logged and the ending goes on, since the daemon's drain writes too.
-async fn flush(client: &JsonRpcClient, flush_wait: Duration) {
-    match timeout(flush_wait, client.call::<DaemonFlush>(&EmptyPayload {})).await {
+async fn flush(client: &JsonRpcClient, link: Option<&Arc<LinkShared>>, flush_wait: Duration) {
+    let answer = match link {
+        Some(link) => Either::Left(client.call_on::<DaemonFlush>(&EmptyPayload {}, link)),
+        None => Either::Right(client.call::<DaemonFlush>(&EmptyPayload {})),
+    };
+    match timeout(flush_wait, answer).await {
         Ok(Ok(_flushed)) => {}
         Ok(Err(error)) => tracing::warn!(
             error = &error as &(dyn std::error::Error + 'static),
@@ -381,23 +482,45 @@ async fn wait_until_not_answering<C: DaemonConnector>(connector: &C) -> Result<(
 }
 
 /// Sends `verb`; settles once the daemon took it.
-async fn send(client: &JsonRpcClient, verb: DaemonEndingVerb) -> Result<(), ClientError> {
+async fn send(
+    client: &JsonRpcClient,
+    link: &Arc<LinkShared>,
+    verb: DaemonEndingVerb,
+) -> Result<(), ClientError> {
     let answer = match verb {
-        DaemonEndingVerb::Stop => Either::Left(client.call::<DaemonStop>(&EmptyPayload {})),
-        DaemonEndingVerb::Restart => Either::Right(client.call::<DaemonRestart>(&EmptyPayload {})),
+        DaemonEndingVerb::Stop => {
+            Either::Left(client.call_on::<DaemonStop>(&EmptyPayload {}, link))
+        }
+        DaemonEndingVerb::Restart => {
+            Either::Right(client.call_on::<DaemonRestart>(&EmptyPayload {}, link))
+        }
     };
     answer.await.map(|_accepted| ())
 }
 
-/// Ends `process` with `grace` through `terms`' ending, on the blocking pool.
+/// Commit a deliberate Stop before signaling. The same blocking operation owns
+/// both steps, even when Ctrl-C drops the caller while the signal is in flight.
 async fn end_process(
     terms: &DaemonEndingTerms,
     process: PinnedProcess,
-    grace: Duration,
-) -> Result<ChildEnd, DaemonEndingError> {
+    kill_at: Instant,
+    stop: Option<(DaemonEndpoint, PendingStop)>,
+) -> Result<(ChildEnd, Option<String>), DaemonEndingError> {
     let ending = Arc::clone(&terms.end_process);
-    tokio::task::spawn_blocking(move || ending(&process, grace))
-        .await
-        .map_err(DaemonEndingError::EndTask)?
-        .map_err(DaemonEndingError::End)
+    tokio::task::spawn_blocking(move || {
+        let recorded = if let Some((endpoint, pending)) = stop {
+            endpoint
+                .checked_folder()
+                .map_err(io::Error::other)
+                .and_then(|run| pending.record(run))
+                .map_err(|error| DaemonEndingError::ManualStop(BlockingStepError::Step(error)))?
+        } else {
+            None
+        };
+        let end = ending(&process, kill_at.saturating_duration_since(Instant::now()))
+            .map_err(DaemonEndingError::End)?;
+        Ok((end, recorded))
+    })
+    .await
+    .map_err(DaemonEndingError::EndTask)?
 }

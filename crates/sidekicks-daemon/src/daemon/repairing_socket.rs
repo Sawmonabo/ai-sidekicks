@@ -36,6 +36,7 @@ use crate::daemon::process::stop::DaemonStopReason;
 use crate::daemon::run_folder::{
     RunFolderError, bind_socket, mint_session_token, prepare_run_folder,
 };
+use crate::daemon::service_status::record_manual_stop;
 use crate::ipc::local_gateway::{
     GatewayServices, LocalGateway, SupervisionDisconnectReason, SupervisionHooks,
 };
@@ -124,9 +125,18 @@ pub(crate) async fn repair_database_file_while_answering(
         &repair_stop,
     )
     .await;
+    // A Stop already accepted by this socket must be visible before a desktop
+    // waiting for the repair can mistake its disappearance for a failed start.
+    let stopping = lock(&asked_stop).is_some_and(DaemonStopReason::is_persons_stop);
+    if stopping {
+        record_manual_stop(deps.run_folder).await;
+    }
     gateway.stop().await;
     // Read once the socket is gone, so no stop asked over it comes after.
     let asked = *lock(&asked_stop);
+    if !stopping && asked.is_some_and(DaemonStopReason::is_persons_stop) {
+        record_manual_stop(deps.run_folder).await;
+    }
     repair_end(repaired, repair_stop.is_cancelled(), asked)
 }
 

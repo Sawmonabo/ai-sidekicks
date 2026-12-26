@@ -47,6 +47,8 @@ enum Phase {
 pub(crate) enum Answer {
     /// A caller waiting for the reply.
     Call(oneshot::Sender<Result<RawReply, ClientError>>),
+    /// A read of this link's responder. It still waits for a slot, but never for another link.
+    Current(oneshot::Sender<Result<RawReply, ClientError>>),
     /// A caller waiting for a subscription's acknowledgment and stream.
     Subscribe(oneshot::Sender<Result<OpenedSubscription, ClientError>>),
     /// Nobody: the cancel a stream sends as it is dropped, for the subscription it names; a
@@ -115,7 +117,7 @@ impl Answer {
     /// Settles the call with `error`.
     fn fail(self, error: ClientError) {
         match self {
-            Self::Call(sender) => deliver(sender, Err(error)),
+            Self::Call(sender) | Self::Current(sender) => deliver(sender, Err(error)),
             Self::Subscribe(sender) => deliver(sender, Err(error)),
             Self::Detached(_) => tracing::warn!(
                 error = &error as &(dyn Error + 'static),
@@ -235,6 +237,20 @@ impl ClientState {
         }
         failed
     }
+
+    fn retire_held_reads(&mut self, failed: &mut Vec<Call>) {
+        self.held.retain(|key| {
+            if !self
+                .calls
+                .get(key)
+                .is_some_and(|call| matches!(call.answer, Answer::Current(_)))
+            {
+                return true;
+            }
+            failed.push(self.calls.remove(key).expect("the held read was found"));
+            false
+        });
+    }
 }
 
 impl ClientShared {
@@ -256,7 +272,8 @@ impl ClientShared {
         let key = CallKey(id);
         let method = request.descriptor.method;
         let takes_slot = pinned.is_none() && request.descriptor.takes_call_slot;
-        let resend = request.descriptor.keyed.then(|| request.clone());
+        let current = matches!(answer, Answer::Current(_));
+        let resend = (request.descriptor.keyed && !current).then(|| request.clone());
         let message = match encode_request(id, request) {
             Ok(message) => message,
             Err(error) => {
@@ -302,6 +319,11 @@ impl ClientShared {
                 let link = Arc::clone(link);
                 state.calls.insert(key, call);
                 state.send(&self.next_id, key, &link);
+            }
+            LinkStatus::Waiting if current => {
+                drop(guard);
+                call.answer
+                    .fail(ClientError::not_connected(LinkFault::Closed));
             }
             LinkStatus::Open(_) | LinkStatus::Waiting => {
                 state.calls.insert(key, call);
@@ -394,7 +416,9 @@ impl ClientShared {
             call
         };
         match call.answer {
-            Answer::Call(sender) => deliver(sender, outcome.map_err(ClientError::Remote)),
+            Answer::Call(sender) | Answer::Current(sender) => {
+                deliver(sender, outcome.map_err(ClientError::Remote))
+            }
             Answer::Subscribe(sender) => {
                 let opened = outcome
                     .map_err(ClientError::Remote)
@@ -470,11 +494,12 @@ impl ClientShared {
             return;
         };
         let generation = link.generation();
+        let mut failed = state.take_link_calls(generation);
         if matches!(&state.link, LinkStatus::Open(open) if open.generation() == generation) {
             state.link = LinkStatus::Waiting;
             state.slots_in_use = 0;
+            state.retire_held_reads(&mut failed);
         }
-        let failed = state.take_link_calls(generation);
         drop(state);
         notify();
         for call in failed {

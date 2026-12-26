@@ -18,6 +18,7 @@ export function scriptedAddon(
       whileSignedOut: () => Promise.resolve(null),
       withdrawBanner: () => Promise.resolve(),
       readServiceStatus: () => Promise.resolve(null),
+      readManualStop: () => Promise.resolve(""),
     },
     endDaemonProcess: () => Promise.reject(new Error(NO_ENDING)),
     waitForDaemonErase: () => Promise.reject(new Error(NO_ENDING)),

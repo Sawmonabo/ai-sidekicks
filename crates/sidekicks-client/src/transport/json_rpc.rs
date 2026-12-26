@@ -220,6 +220,23 @@ impl JsonRpcClient {
         self.issue(Ok(request), Answer::Call, Some(cancel.clone()), None)
     }
 
+    /// Read from the current responder within the normal call cap. A missing or lost
+    /// link fails even an unsent read, so the next responder never sees the request.
+    pub fn call_raw_current(
+        &self,
+        request: RawRequest,
+        cancel: &CancellationToken,
+    ) -> impl Future<Output = Result<RawReply, ClientError>> + Send + 'static + use<> {
+        self.issue(Ok(request), Answer::Current, Some(cancel.clone()), None)
+    }
+
+    /// Capture the responder for a sequence of lifecycle calls. Fail on a lost link.
+    pub(crate) fn current_link(&self) -> Result<Arc<LinkShared>, ClientError> {
+        self.shared
+            .open_link()
+            .ok_or_else(|| ClientError::not_connected(LinkFault::Closed))
+    }
+
     /// Sends a call on this link alone, bypassing held calls. A lost link fails the call.
     pub(crate) fn call_raw_on(
         &self,

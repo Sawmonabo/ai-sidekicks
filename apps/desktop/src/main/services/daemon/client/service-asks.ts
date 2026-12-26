@@ -29,11 +29,17 @@ export async function answerServiceAsk(
           status: status ?? undefined,
         };
       }
+      case "daemon.readManualStop":
+        return {
+          kind: "daemon.manualStop",
+          askId: ask.askId,
+          lastStop: await addon.instance.readManualStop(ask.previous),
+        };
       case "daemon.startScheduled":
         return {
           kind: "daemon.scheduled",
           askId: ask.askId,
-          didStart: await addon.instance.startScheduledService(ask.program),
+          didStart: await addon.instance.startScheduledService(ask.program, ask.lastStop),
         };
       case "daemon.whileSignedOut":
         return {

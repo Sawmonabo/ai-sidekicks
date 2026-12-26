@@ -22,7 +22,9 @@ use crate::windows::known_folder::native_account_home;
 use crate::windows::private_folder::verify_run_file;
 #[cfg(windows)]
 use crate::windows::run_folder::{account_run_paths, check_isolated_path, isolated_run_folder};
-use crate::{HeldFolder, check_private_run_folder, daemon_run_folder, entry_identity, real_path};
+use crate::{
+    HeldFolder, RunFile, check_private_run_folder, daemon_run_folder, entry_identity, real_path,
+};
 
 /// The run folder's name, and the start of the names derived from it: the folder in the session's
 /// runtime folder on Linux, the application's folder on Windows, its named pipe, and the user's
@@ -31,6 +33,36 @@ pub(crate) const RUN_FOLDER_NAME: &str = "ai-sidekicks";
 
 // The askpass program's socket's name in the run folder.
 const ASKPASS_SOCKET_FILE_NAME: &str = "askpass.sock";
+
+/// Who wrote the private manual-stop record. Only a service can acknowledge
+/// the request that reached it. A later client can also stop an absent service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ManualStopSource {
+    /// The service accepted Stop before giving up its listener.
+    Service = 1,
+    /// A client completed a missing record or is forcing an ending.
+    Client = 2,
+}
+
+impl ManualStopSource {
+    const NONCE_BYTES: usize = 16;
+
+    /// Decode the source and nonce together. Fail on a torn or unrecognized record.
+    pub fn decode(record: &[u8]) -> io::Result<(Self, [u8; Self::NONCE_BYTES])> {
+        let Some((&tag, nonce)) = record.split_first() else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        let source = [Self::Service, Self::Client]
+            .into_iter()
+            .find(|source| *source as u8 == tag)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        Ok((
+            source,
+            nonce.try_into().map_err(|_| io::ErrorKind::InvalidData)?,
+        ))
+    }
+}
 
 /// The daemon belonging to the account or to a private fixture home.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,6 +201,9 @@ impl IsolatedDaemonHome {
 }
 
 impl DaemonRunFolder {
+    /// A writer tag and a fresh nonce for each manual stop.
+    pub const MANUAL_STOP_BYTES: usize = 1 + ManualStopSource::NONCE_BYTES;
+
     /// The session token file's name in this folder.
     pub const TOKEN_FILE_NAME: &str = "daemon.token";
 
@@ -230,6 +265,29 @@ impl DaemonRunFolder {
         verify_run_file(file)?;
         crate::entry_identity::require_named_entry(path, file)?;
         parent.require_named_entry(&self.folder_path)
+    }
+
+    /// Notify supervisors already following this instance. A new app opening reads
+    /// this as its baseline. Return the published nonce, or none for a superseded
+    /// stop. Fail on unsafe entries or I/O errors.
+    pub fn record_manual_stop_while(
+        &self,
+        source: ManualStopSource,
+        current: impl FnOnce() -> io::Result<bool>,
+    ) -> io::Result<Option<[u8; ManualStopSource::NONCE_BYTES]>> {
+        let mut nonce = [0; ManualStopSource::NONCE_BYTES];
+        getrandom::fill(&mut nonce).map_err(io::Error::other)?;
+        let mut record = [0; Self::MANUAL_STOP_BYTES];
+        record[0] = source as u8;
+        record[1..].copy_from_slice(&nonce);
+        if let Some(publication) = RunFile::ManualStop
+            .replace_while(self, &record, current)
+            .map_err(io::Error::other)?
+        {
+            drop(publication.finish(self)?);
+            return Ok(Some(nonce));
+        }
+        Ok(None)
     }
 
     /// Clear an earlier status without reading its contents. Missing entries are harmless.

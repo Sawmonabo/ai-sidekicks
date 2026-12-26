@@ -111,9 +111,9 @@ pub(crate) fn restart<Output: Write, ErrorOutput: Write>(
 
 /// Restarts this account's system service with root's rights through `registration` once the
 /// person confirms, and answers 0 with the restarted line on stdout, nothing for a no. Root cannot
-/// reach the service, so the question is asked whether or not it runs, its stop runs this
-/// program's `daemon stop --yes` as the account, whose failure lines show and whose exit code this
-/// run then answers, and the start is waited for as [`wait_for_system_service`] waits. Fails as
+/// reach the service, so the question is asked whether or not it runs. The account sends
+/// the restart verb and reports any failure with its exit code. Root waits for startup
+/// through [`wait_for_system_service`]. Fails as
 /// [`refuse_other_system_program`] does with nothing asked, with
 /// `CommandFailure::ConfirmationUnavailable` with no terminal and no `--yes`,
 /// `ClientError::Canceled` after a Ctrl-C, and as the stop's run, the start, its wait or a write
@@ -135,7 +135,11 @@ pub(crate) fn restart_system_service<Output: Write, ErrorOutput: Write>(
         return Ok(ExitCode::Success);
     }
     // Its own line is dropped for the restart's.
-    let stopped = run_as_account(registration, ["daemon", "stop", "--yes"], Stdio::null())?;
+    let stopped = run_as_account(
+        registration,
+        ["daemon", "stop", "--yes", "--for-system-restart"],
+        Stdio::null(),
+    )?;
     if stopped != ExitCode::Success {
         return Ok(stopped);
     }

@@ -15,7 +15,7 @@ use sidekicks_client::daemon_connection::{
 };
 use sidekicks_client::daemon_ending::{self, DaemonEnd, DaemonEndingTerms, DaemonEndingVerb};
 use sidekicks_client::error::ClientError;
-use sidekicks_client::service_status::read_service_status;
+use sidekicks_client::service_status::{observe_manual_stop, read_service_status};
 use sidekicks_contracts::daemon::recovery::DaemonRepairingDetails;
 use sidekicks_contracts::jsonrpc::message::JsonRpcError;
 use sidekicks_platforms::DaemonInstance as Instance;
@@ -58,8 +58,9 @@ impl DaemonInstance {
         env: Env,
         presents_token: bool,
         on_state: ThreadsafeFunction<Value, (), Value, napi::Status, false>,
+        last_stop: Option<String>,
     ) -> napi::Result<AsyncBlock<ConnectOutcome>> {
-        self.open(&env, presents_token, on_state, None)
+        self.open(&env, presents_token, on_state, None, last_stop)
     }
 
     /// Waits for a starting daemon's handshake, doubling pauses from 50 ms to 1 s while no
@@ -73,8 +74,15 @@ impl DaemonInstance {
         presents_token: bool,
         on_state: ThreadsafeFunction<Value, (), Value, napi::Status, false>,
         on_repairing: ThreadsafeFunction<Value, (), Value, napi::Status, false>,
+        last_stop: Option<String>,
     ) -> napi::Result<AsyncBlock<ConnectOutcome>> {
-        self.open(&env, presents_token, on_state, Some(on_repairing))
+        self.open(
+            &env,
+            presents_token,
+            on_state,
+            Some(on_repairing),
+            last_stop,
+        )
     }
 
     /// Invalidates a pending handshake and prevents stale retries from claiming a later start.
@@ -83,16 +91,25 @@ impl DaemonInstance {
         lock(&self.scheduled_start).close_link();
     }
 
+    fn start_attempt(&self, last_stop: Option<String>) -> ScheduledStart {
+        let mut start = lock(&self.scheduled_start).clone();
+        if let (Ok(instance), Some(last_stop)) = (&self.instance, last_stop) {
+            start.observe_manual_stop(instance.clone(), last_stop);
+        }
+        start
+    }
+
     fn open(
         &self,
         env: &Env,
         presents_token: bool,
         on_state: ThreadsafeFunction<Value, (), Value, napi::Status, false>,
         on_repairing: Option<ThreadsafeFunction<Value, (), Value, napi::Status, false>>,
+        last_stop: Option<String>,
     ) -> napi::Result<AsyncBlock<ConnectOutcome>> {
         // Capture the lifetime on the helper's thread. Its close can precede the
         // first poll of this operation on the runtime.
-        let start = lock(&self.scheduled_start).clone();
+        let start = self.start_attempt(last_stop);
         let instance = self.instance.clone();
         AsyncBlockBuilder::new(async move {
             let cancel = start.cancellation();
@@ -155,21 +172,28 @@ impl DaemonInstance {
             }
             Err(error) => Err(error),
         };
-        if ended.is_ok()
-            && verb == DaemonEndingVerb::Stop
+        let ending = match ended {
+            Ok(ending) => ending,
+            Err(error) => return ending_outcome(Err(error), None),
+        };
+        if verb == DaemonEndingVerb::Stop
             && matches!(self.instance, Ok(Instance::Account))
             && let Some(cancel) = scheduled_service().and_then(|schedule| schedule.cancel_restart)
             && let Err(error) = blocking(cancel).await
         {
-            return ending_outcome(Err(wire_value(&JsonRpcError::internal(error.to_string()))));
+            return ending_outcome(
+                Err(wire_value(&JsonRpcError::internal(error.to_string()))),
+                None,
+            );
         }
-        ending_outcome(ended.map(|end| match end {
+        let end = match ending.end {
             DaemonEnd::NotRunning => DaemonEnded::NotRunning,
             DaemonEnd::StoppedWhileRepairing => DaemonEnded::StoppedWhileRepairing,
             DaemonEnd::Exited => DaemonEnded::Exited,
             DaemonEnd::Ended(end) => child_ended(end),
             DaemonEnd::ProcessNotFound => DaemonEnded::ProcessNotFound,
-        }))
+        };
+        ending_outcome(Ok(end), ending.manual_stop)
     }
 
     /// Starts the account daemon unless its connection already returned. Answers false
@@ -179,9 +203,10 @@ impl DaemonInstance {
         &self,
         env: Env,
         program: String,
+        last_stop: Option<String>,
     ) -> napi::Result<AsyncBlock<bool>> {
         let account = self.is_account()?;
-        let start = lock(&self.scheduled_start).clone();
+        let start = self.start_attempt(last_stop);
         AsyncBlockBuilder::new(async move {
             if !account {
                 return Ok(false);
@@ -219,6 +244,13 @@ impl DaemonInstance {
             .as_ref()
             .map(|instance| matches!(instance, Instance::Account))
             .map_err(|error| napi::Error::from_reason(error.clone()))
+    }
+
+    /// Return the launch baseline or null for a new Stop. Reject unsafe or unreadable files.
+    #[napi]
+    pub async fn read_manual_stop(&self, previous: Option<String>) -> napi::Result<Option<String>> {
+        let instance = self.instance.clone().map_err(napi::Error::from_reason)?;
+        blocking(move || observe_manual_stop(&instance.run_folder()?, previous.as_deref())).await
     }
 
     /// Read this instance's private service status, returning null when no record exists.

@@ -300,9 +300,11 @@ pub fn scheduled_service() -> Option<ServiceSchedule> {
     None
 }
 
-/// Reads the signed-out registration on systems offering it through a scheduler.
+/// Read the desktop's signed-out setting. Linux lingering belongs to the CLI registration.
+/// Fail if the scheduler refuses the read.
 pub fn while_signed_out() -> io::Result<Option<WhileSignedOut>> {
     scheduled_service()
+        .filter(|schedule| schedule.registration == ScheduledRegistration::LoginTasks)
         .map(|schedule| {
             schedule
                 .service
