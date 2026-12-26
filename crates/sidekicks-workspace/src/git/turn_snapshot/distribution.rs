@@ -22,6 +22,7 @@ use super::refs::RunSnapshotPoint;
 use super::repack::{CaptureFolderPass, CapturePacking, CapturedCommit, SnapshotPoint};
 use super::retention::RunContextKey;
 use super::service::TurnSnapshotCaptureInput;
+use super::service::recovery::TurnComparison;
 use super::source::CheckoutSource;
 use super::uncommitted_work::{RestoreTarget, TreeRunCaptures, put_back_uncommitted_work};
 use crate::folder::canonical_path::folder_key;
@@ -38,7 +39,7 @@ pub(crate) enum Capture {
     /// Capture and pack the current tree without making a ref.
     Tree(WorkflowRunId),
     /// Compare the files to a previous turn or the session start.
-    Compare(RunSnapshotPoint, bool),
+    Compare(RunSnapshotPoint, TurnComparison),
     /// Capture before or after one command.
     Command(Option<(GitObjectId, Box<FileEvidence>)>, Vec<PathBuf>),
 }
@@ -300,12 +301,12 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
                         .reply(&recorder.capture(None, &checkout, before, shadows).await)
                         .await
                 }
-                Capture::Compare(point, start) => {
+                Capture::Compare(point, comparison) => {
                     let changes = recorder
                         .read_turn_changes(
                             None,
                             &TurnSnapshotCaptureInput { checkout, point },
-                            start,
+                            comparison,
                         )
                         .await
                         .map_err(io::Error::other)?;

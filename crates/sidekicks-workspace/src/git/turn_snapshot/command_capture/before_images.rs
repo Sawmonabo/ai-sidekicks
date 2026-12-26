@@ -149,6 +149,14 @@ impl<'read> BeforeImages<'read> {
         })
     }
 
+    /// The sizes Git reported without reading any blob payload.
+    pub(super) fn sizes(&self) -> impl Iterator<Item = Option<u64>> + '_ {
+        self.answers.iter().map(|(_, answer)| match answer {
+            ObjectAnswer::Found { size, .. } => Some(*size),
+            ObjectAnswer::Missing => None,
+        })
+    }
+
     /// Hash each complete blob in its bounded group. Missing or oversized
     /// objects have no digest. Fails on a malformed reply or an interrupted read.
     pub async fn digests<T: Send + 'static>(

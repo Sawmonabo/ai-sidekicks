@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_contracts::event::registry::SessionEventType;
@@ -30,7 +30,7 @@ use super::shadows::{Shadow, ShadowId, VolumeFolder, read_shadow, volume_folders
 use super::uncovered::{UncoveredWork, uncovered_work};
 use super::{
     Checkpoint, CheckpointBoundary, CheckpointVersion, ReachedBindings, StoredCheckpointVersion,
-    failed_edits, versions_after,
+    failed_edits,
 };
 use crate::checkpoints::after_images::{AfterImage, RecordedImage};
 use crate::checkpoints::command_windows::CommandWindows;
@@ -77,7 +77,7 @@ fn opening_words(
 }
 
 const WINDOWS: &str = concat!(
-    "SELECT commands.ignored_folders
+    "SELECT commands.ignored_folders, commands.covered IS NOT 1
      FROM checkpoint_commands AS commands
      JOIN session_checkpoints AS checkpoints ON checkpoints.checkpoint_id = commands.checkpoint_id
      WHERE ",
@@ -153,7 +153,7 @@ static WRITES: LazyLock<String> = LazyLock::new(|| {
      JOIN checkpoint_versions AS changes ON changes.path = paths.path
      JOIN session_checkpoints AS other ON other.checkpoint_id = changes.checkpoint_id
      JOIN sessions AS other_session ON other_session.id = other.session_id
-     WHERE other.session_id <> @sessionId
+     WHERE @onlyTurn IS NULL AND other.session_id <> @sessionId
        AND {active}
        AND other_session.place IS (SELECT place FROM sessions WHERE id = @sessionId)
        AND changes.recorded_at >= (SELECT created_at FROM session_checkpoints
@@ -173,6 +173,9 @@ impl Checkpoint {
     }
 }
 
+/// A blocking image writer may outlive the request waiting on it.
+pub(in crate::checkpoints) type CopyHold = Arc<KeyReadHold<'static, SessionId>>;
+
 /// One reading held from before fork creation through the final live checkout checks.
 pub struct HeldFilePlan {
     /// The requested point, including the session that owns the copies.
@@ -180,7 +183,7 @@ pub struct HeldFilePlan {
     /// Keep an unavailable plan as a file outcome on an otherwise successful fork.
     pub(in crate::checkpoints) plan: Result<FilePlan, PutBackError>,
     /// Sweeps cannot reclaim an image before the fork has consumed it.
-    pub(in crate::checkpoints) _copies: KeyReadHold<'static, SessionId>,
+    pub(in crate::checkpoints) _copies: CopyHold,
 }
 
 impl HeldFilePlan {
@@ -217,6 +220,12 @@ pub(in crate::checkpoints) struct FilePlan {
     pub(in crate::checkpoints) origins: HashMap<FilesystemPath, Vec<usize>>,
     /// One earliest version per path, in path order.
     pub(in crate::checkpoints) versions: Vec<StoredCheckpointVersion>,
+    /// Some files at the selected message could not be verified.
+    pub(in crate::checkpoints) incomplete_anchor: bool,
+    /// A fork must check this creation mode before counting omitted files as unchanged.
+    pub(in crate::checkpoints) omitted_mode: Option<u32>,
+    /// Only a fork can authorize these saved paths against a new worktree.
+    pub(in crate::checkpoints) anchor_paths: HashSet<FilesystemPath>,
     /// The last state recorded for each path. Missing evidence never authorizes a write.
     pub(in crate::checkpoints) after_images: HashMap<FilesystemPath, AfterImage>,
     /// Large files, including those superseded at a later capture.
@@ -299,18 +308,22 @@ impl FilePlan {
         }
     }
 
-    /// A previous attempt may already have restored a patch path. Only the
-    /// exact before-image satisfies it, and only after all consent checks.
-    pub(in crate::checkpoints) fn restored_patch_lines(
+    /// A previous attempt may already have restored a patch path. A new
+    /// checkout may already match a normalized file from the saved turn.
+    /// Neither case needs a rewrite when bytes and permissions match.
+    pub(in crate::checkpoints) fn restored_lines(
         &self,
         version: &CheckpointVersion,
         current: &AfterImage,
         expected: Option<&AfterImage>,
         fork: bool,
     ) -> Option<u64> {
-        if fork
-            || !self.bring_back
-            || version.leg != CheckpointVersionLeg::BringBack
+        let can_skip_write = if fork {
+            expected == Some(current)
+        } else {
+            self.bring_back && version.leg == CheckpointVersionLeg::BringBack
+        };
+        if !can_skip_write
             || !matches!(
                 expected,
                 Some(AfterImage::Regular { .. } | AfterImage::Gone)
@@ -354,11 +367,18 @@ pub(in crate::checkpoints) fn first_open_window(
         .optional()
 }
 
+/// Special cases for reading stored versions. A fork can use only the
+/// steers between the chosen message and the end of its captured turn.
+pub(in crate::checkpoints) enum FileRead<'a> {
+    Preview(LastRunSettled, i64, &'a CommandWindows),
+    Steers,
+}
+
 /// Reads the same reach as the conversation, with coverage details only for a preview.
 pub(in crate::checkpoints) fn read_file_plan(
     reader: &Connection,
     point: &Checkpoint,
-    preview: Option<(LastRunSettled, i64, &CommandWindows)>,
+    purpose: Option<FileRead<'_>>,
 ) -> Result<FilePlan, PutBackError> {
     let snapshot = reader.unchecked_transaction()?;
     let session_id = point.session_id;
@@ -381,8 +401,17 @@ pub(in crate::checkpoints) fn read_file_plan(
         (Some(root), true) => Some(root.clone()),
         _ => folder.working_folder.clone(),
     };
-    let later = point.later_runs(&snapshot)?;
-    let versions = versions_after(&snapshot, session_id, point, &later)?;
+    let steers = matches!(purpose, Some(FileRead::Steers));
+    let later = if steers {
+        Vec::new()
+    } else {
+        point.later_runs(&snapshot)?
+    };
+    let mut bindings = ReachedBindings::new(session_id, point, &later);
+    if steers {
+        bindings.only_turn = Some(i64::from(point.turn_number));
+    }
+    let versions = bindings.versions(&snapshot)?;
     if point.is_bring_back()
         && (versions.is_empty()
             || versions.iter().any(|stored| {
@@ -398,14 +427,13 @@ pub(in crate::checkpoints) fn read_file_plan(
     {
         return Err(PutBackError::MissingPatch);
     }
-    let bindings = ReachedBindings::new(session_id, point, &later);
     let branch_moved = snapshot
         .prepare_cached(BRANCH_MOVED)?
         .query_map(bindings.params().as_slice(), |row| {
             text_column(row, 0, FilesystemPath::new)
         })?
         .collect::<rusqlite::Result<HashSet<_>>>()?;
-    let head_moves = if is_git && preview.is_none() {
+    let head_moves = if is_git && purpose.is_none() {
         let parse = |text| {
             GitObjectId::new(text).ok_or(super::StoredCheckpointMemberInvalid("command HEAD"))
         };
@@ -532,18 +560,23 @@ pub(in crate::checkpoints) fn read_file_plan(
     let mut unfinished = Vec::new();
     let mut shadows = HashMap::new();
     let mut volumes = Vec::new();
-    if let Some((settled, bound, windows)) = preview {
+    let mut incomplete_anchor = false;
+    if purpose.is_some() {
         for entry in snapshot
             .prepare_cached(WINDOWS)?
             .query_map(bindings.params().as_slice(), |row| {
-                row.get::<_, Option<String>>(0)
+                Ok((row.get::<_, Option<String>>(0)?, row.get::<_, bool>(1)?))
             })?
         {
             commands_ran_after_point = true;
-            if let Some(json) = entry? {
+            let (folders, missing) = entry?;
+            incomplete_anchor |= steers && missing;
+            if let Some(json) = folders {
                 ignored.extend(serde_json::from_str::<Vec<FilesystemPath>>(&json)?);
             }
         }
+    }
+    if let Some(FileRead::Preview(settled, bound, windows)) = purpose {
         for work in uncovered_work(&snapshot, settled, session_id, point, &later)? {
             uncovered.push(match work {
                 UncoveredWork::Command(command)
@@ -622,6 +655,9 @@ pub(in crate::checkpoints) fn read_file_plan(
         sources,
         origins,
         versions,
+        incomplete_anchor,
+        omitted_mode: None,
+        anchor_paths: HashSet::new(),
         after_images,
         shadows,
         volumes,

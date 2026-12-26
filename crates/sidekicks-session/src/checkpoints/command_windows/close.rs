@@ -19,7 +19,9 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_workspace::git::turn_snapshot::command_capture::CommandCaptureAfter;
 use sidekicks_workspace::git::turn_snapshot::command_capture::before_images::BeforeImage;
-use sidekicks_workspace::git::turn_snapshot::command_capture::evidence::FileEvidence;
+use sidekicks_workspace::git::turn_snapshot::command_capture::evidence::{
+    FileEvidence, crlf_bytes,
+};
 use sidekicks_workspace::git::turn_snapshot::repack::CapturedCommit;
 use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 
@@ -29,9 +31,10 @@ use super::versions::{PlannedContent, PlannedVersion, WindowReading};
 use super::{BeforeCapture, OpenWindow, WindowFailure, WindowRecorder, uncovered_close_statements};
 use crate::checkpoints::after_images::record;
 use crate::checkpoints::copies::{
-    COPIES_LOCK, CopyStore, FileCopyError, mark_unnamed_keep_session,
+    COPIES_LOCK, CopyStore, FileCopyError, copy_hashing, mark_unnamed_keep_session,
 };
 use crate::checkpoints::schema::{CheckpointVersionContent, CheckpointVersionLeg, NotKeptReason};
+use crate::checkpoints::store::files::CopyHold;
 use crate::checkpoints::store::shadows::{
     delete_unused_shadow_statement, retire_current_shadow_statement,
     unlink_window_shadows_statement, unused_shadows, window_shadows,
@@ -41,6 +44,13 @@ use crate::checkpoints::store::{
     close_command_window_statement, insert_version_statement,
 };
 
+/// Preview computes exactly the same hashes without publishing any bytes.
+pub(super) enum ImageUse {
+    Preview,
+    Temporary(SessionId, CopyHold),
+    Record(SessionId),
+}
+
 /// What a before-image's copy kept.
 pub(super) enum KeptImage {
     /// The copy, by its content's hash.
@@ -48,6 +58,7 @@ pub(super) enum KeptImage {
         hash: Sha256Hex,
         lines: u64,
         size: u64,
+        crlf: Option<(Sha256Hex, u64)>,
     },
     /// No copy, for this reason.
     NotKept(NotKeptReason),
@@ -62,8 +73,20 @@ pub(super) fn kept_content(
 ) -> CheckpointVersionContent {
     match &planned.content {
         PlannedContent::BeforeImage { blob } => match kept.get(blob) {
-            Some(KeptImage::Copied { hash, lines, size }) => {
-                let Some(mode) = before.permissions(planned.path.as_str(), *size, hash.as_str())
+            Some(KeptImage::Copied {
+                hash,
+                lines,
+                size,
+                crlf,
+            }) => {
+                // Two files sharing one blob can have different raw line endings.
+                let Some((hash, mode)) = std::iter::once((hash, *size))
+                    .chain(crlf.as_ref().map(|(hash, size)| (hash, *size)))
+                    .find_map(|(hash, size)| {
+                        before
+                            .permissions(planned.path.as_str(), size, hash.as_str())
+                            .map(|mode| (hash, mode))
+                    })
                 else {
                     return CheckpointVersionContent::NotKept {
                         reason: NotKeptReason::Failed,
@@ -281,7 +304,7 @@ impl WindowRecorder {
                 Inspection {
                     source: checkout.source.clone(),
                     before: before.evidence.clone(),
-                    evidence: std::mem::take(&mut after.capture.evidence),
+                    evidence: Some(std::mem::take(&mut after.capture.evidence)),
                     linked,
                     first: std::mem::take(&mut results.first),
                     absent_before: window.absent_before.clone(),
@@ -311,9 +334,10 @@ impl WindowRecorder {
         let kept = self
             .keep_before_images(
                 window_id.text().as_str(),
-                session_id,
+                ImageUse::Record(session_id),
                 window.checkout.place.as_ref(),
                 &before.objects,
+                &before.evidence,
                 &reading,
             )
             .await;
@@ -450,17 +474,24 @@ impl WindowRecorder {
     pub(super) async fn keep_before_images(
         &self,
         anchor: &str,
-        session_id: SessionId,
+        usage: ImageUse,
         place: Option<&Place>,
         objects: &CapturedCommit,
+        evidence: &FileEvidence,
         reading: &WindowReading,
     ) -> HashMap<GitObjectId, KeptImage> {
         let mut kept = HashMap::new();
+        let mut sizes: HashMap<GitObjectId, HashSet<u64>> = HashMap::new();
         let blobs: Vec<GitObjectId> = reading
             .versions
             .iter()
             .filter_map(|planned| match &planned.content {
-                PlannedContent::BeforeImage { blob } => Some(blob.clone()),
+                PlannedContent::BeforeImage { blob } => {
+                    if let Some(size) = evidence.filtered_size(planned.path.as_str()) {
+                        sizes.entry(blob.clone()).or_default().insert(size);
+                    }
+                    Some(blob.clone())
+                }
                 PlannedContent::Created
                 | PlannedContent::NotKept(_)
                 | PlannedContent::Shadow(_) => None,
@@ -471,21 +502,31 @@ impl WindowRecorder {
         if blobs.is_empty() {
             return kept;
         }
-        let owner_folder = session_storage_folder(&self.data_folder, &session_id);
-        let store = match self
-            .packing
-            .folder_work()
-            .run_blocking(move || CopyStore::open(&owner_folder))
-            .await
-        {
-            Ok(Ok(store)) => store,
-            Ok(Err(error)) => {
-                log_unkept_images(anchor, &error);
-                return kept;
-            }
-            Err(error) => {
-                log_unkept_images(anchor, &error);
-                return kept;
+        let (store, temporary) = match usage {
+            ImageUse::Preview => (None, None),
+            ImageUse::Record(session_id) | ImageUse::Temporary(session_id, _) => {
+                let owner_folder = session_storage_folder(&self.data_folder, &session_id);
+                let store = match self
+                    .packing
+                    .folder_work()
+                    .run_blocking(move || CopyStore::open(&owner_folder))
+                    .await
+                {
+                    Ok(Ok(store)) => store,
+                    Ok(Err(error)) => {
+                        log_unkept_images(anchor, &error);
+                        return kept;
+                    }
+                    Err(error) => {
+                        log_unkept_images(anchor, &error);
+                        return kept;
+                    }
+                };
+                let temporary = match usage {
+                    ImageUse::Temporary(_, hold) => Some((session_id, hold)),
+                    _ => None,
+                };
+                (Some(store), temporary)
             }
         };
         let mut images = match self
@@ -499,6 +540,7 @@ impl WindowRecorder {
                 return kept;
             }
         };
+        let sizes = Arc::new(sizes);
         let mut failed_copies = 0_usize;
         let mut first_failure: Option<FileCopyError> = None;
         loop {
@@ -511,14 +553,25 @@ impl WindowRecorder {
                 }
             };
             let store = store.clone();
+            let temporary = temporary.clone();
+            let sizes = Arc::clone(&sizes);
             let copied = self
                 .packing
                 .folder_work()
                 .run_blocking(move || {
-                    batch
+                    let copied = batch
                         .into_iter()
-                        .map(|(blob, image)| (blob, keep_image(&store, image)))
-                        .collect::<Vec<_>>()
+                        .map(|(blob, image)| {
+                            let kept = keep_image(store.as_ref(), image, sizes.get(&blob));
+                            (blob, kept)
+                        })
+                        .collect::<Vec<_>>();
+                    // A canceled request can drop its future before this
+                    // blocking batch finishes publishing temporary images.
+                    if let Some((session_id, _hold)) = temporary {
+                        mark_unnamed_keep_session(session_id);
+                    }
+                    copied
                 })
                 .await;
             let copied = match copied {
@@ -611,11 +664,36 @@ impl WindowRecorder {
 }
 
 // What `image` keeps: its bytes as a copy, or why none is kept.
-fn keep_image(store: &CopyStore, image: BeforeImage) -> Result<KeptImage, FileCopyError> {
+fn keep_image(
+    store: Option<&CopyStore>,
+    image: BeforeImage,
+    sizes: Option<&HashSet<u64>>,
+) -> Result<KeptImage, FileCopyError> {
+    let measure = |mut bytes: &[u8]| match store {
+        Some(store) => store.keep_copy_from(bytes),
+        None => copy_hashing(&mut bytes, &mut std::io::sink()).map_err(FileCopyError::Io),
+    };
     match image {
         BeforeImage::Read(bytes) => {
-            let (hash, lines) = store.keep_copy_from(&bytes[..])?;
+            let (hash, lines) = measure(&bytes)?;
+            let crlf = if let Some(sizes) = sizes
+                && sizes.iter().any(|&size| size > bytes.len() as u64)
+                && let Some(candidate) = crlf_bytes(&bytes)
+                && sizes.contains(&(candidate.len() as u64))
+            {
+                // An unavailable alternate must not discard a valid raw copy.
+                match measure(&candidate) {
+                    Ok((hash, _)) => Some((hash, candidate.len() as u64)),
+                    Err(error) => {
+                        tracing::warn!(%error, "the CRLF copy could not be kept");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             Ok(KeptImage::Copied {
+                crlf,
                 hash,
                 lines,
                 size: bytes.len() as u64,

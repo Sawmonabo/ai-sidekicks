@@ -21,7 +21,6 @@ use sidekicks_contracts::session::events::{
     SessionCreatedParent, SessionCreatedPayload, SessionRenameOrigin,
 };
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::restore::SessionRestorePreviewResponse;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::domain_error::DomainError;
@@ -119,17 +118,21 @@ impl SessionForks {
                     .fork_name(&project.mount_id, &source.session.id, &project.prompt)
                     .await?,
             );
-            preview.base_commit = Some(self.head(&source, project).await?);
+            let head = self.head(&source, project).await?;
             preview.working_folder = Some(FilesystemPath::new(
                 project.folder.to_string_lossy().into_owned(),
             )?);
-            if let Some(next) = &source.next {
-                let mut files = SessionRestorePreviewResponse::default();
+            preview.files = Some(
                 self.files
-                    .preview(next, &mut files, source.read_bound)
-                    .await?;
-                preview.files = Some(files);
-            }
+                    .preview_fork(
+                        &source.opening,
+                        source.next.as_ref(),
+                        &head,
+                        &project.prompt,
+                    )
+                    .await,
+            );
+            preview.base_commit = Some(head);
         }
         Ok(preview)
     }
@@ -215,17 +218,7 @@ impl SessionForks {
             .project
             .is_none()
             .then(|| ChatBeingCreated::enter(&self.creation.chats_being_created, session_id));
-        // Select the file set before checkout hooks or setup can change the
-        // conversion rules. A read failure still belongs to the file outcome.
-        let files = match (&source.project, &source.next) {
-            (Some(_), Some(point)) => Some(self.files.hold_plan(point).await),
-            _ => None,
-        };
-        let paths = files
-            .as_ref()
-            .map(HeldFilePlan::fork_paths)
-            .unwrap_or_default();
-        let destination = self.prepare_folder(&source, session_id, paths).await?;
+        let (destination, files) = self.prepare_folder(&source, session_id).await?;
         let result = match self
             .make_copy(&source, &destination, history, resume, &request, files)
             .await
@@ -277,21 +270,29 @@ impl SessionForks {
         &self,
         source: &Source,
         session_id: SessionId,
-        paths: Vec<String>,
-    ) -> Result<Destination, ForkError> {
+    ) -> Result<(Destination, Option<HeldFilePlan>), ForkError> {
         let Some(project) = &source.project else {
             let chat = self
                 .creation
                 .managed_workspaces
                 .create(session_id, source.session.place.as_ref())
                 .await?;
-            return Ok(Destination {
-                session_id,
-                folder: chat.path,
-                tree: None,
-            });
+            return Ok((
+                Destination {
+                    session_id,
+                    folder: chat.path,
+                    tree: None,
+                },
+                None,
+            ));
         };
         let head = self.head(source, project).await?;
+        // Select the immutable anchor and checkout rules against one base
+        // before checkout hooks, setup or the provider can change files.
+        let files = self
+            .files
+            .hold_fork_plan(&source.opening, source.next.as_ref(), &head)
+            .await;
         let tree = self
             .creator
             .prepare_fork(
@@ -301,14 +302,17 @@ impl SessionForks {
                     .fork_name(&project.mount_id, &source.session.id, &project.prompt)
                     .await?,
                 GitRefName::new(head.as_str().to_owned())?,
-                paths,
+                files.fork_paths(),
             )
             .await?;
-        Ok(Destination {
-            session_id,
-            folder: tree.folder().to_path_buf(),
-            tree: Some(tree),
-        })
+        Ok((
+            Destination {
+                session_id,
+                folder: tree.folder().to_path_buf(),
+                tree: Some(tree),
+            },
+            Some(files),
+        ))
     }
 
     async fn make_copy(
@@ -355,11 +359,10 @@ impl SessionForks {
                 None => SessionForkResponse::Chat { session_id },
                 Some(tree) => {
                     tree.require_current(&self.git).await?;
-                    let (files, failure) = if let (Some(point), Some(files)) = (&source.next, files)
-                    {
+                    let (files, failure) = if let Some(files) = files {
                         match self
                             .files
-                            .put_back(point, Some((tree, files)), &[], &[])
+                            .put_back(&source.opening, Some((tree, files)), &[], &[])
                             .await
                         {
                             FilesPutBack::Restored(files) => (Some(files), None),

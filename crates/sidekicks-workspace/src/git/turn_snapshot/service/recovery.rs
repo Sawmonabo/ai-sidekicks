@@ -14,21 +14,34 @@ use crate::git::turn_snapshot::capture::{
     LEFT_OUT_PATHS_TRAILER, SKIPPED_EMBEDDED_REPOSITORIES_TRAILER, SPARSE_BOUNDARY_PATHS_TRAILER,
 };
 use crate::git::turn_snapshot::capture_folder::{CaptureFolder, in_git_folder};
-use crate::git::turn_snapshot::capture_steps::SnapshotCheckout;
-use crate::git::turn_snapshot::command_capture::TreeChange;
 use crate::git::turn_snapshot::command_capture::evidence::{EVIDENCE_TRAILER, FileEvidence};
+use crate::git::turn_snapshot::command_capture::{TreeChange, read_tree_changes};
+use crate::git::turn_snapshot::held_checkout::hold_checkout;
 use crate::git::turn_snapshot::refs::{
     USE_REPLACE_REFS_PIN, build_session_start_ref, build_snapshot_ref,
 };
 use crate::git::turn_snapshot::repack::CapturedCommit;
+
+/// Which two trees must agree with the user's selection.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum TurnComparison {
+    /// Compare the session start to the current checkout.
+    Start,
+    /// Compare a turn end to the current checkout.
+    Recovery,
+    /// Compare a turn end to the commit used to create a fork.
+    Fork(GitObjectId),
+}
 
 /// File changes after a turn, with the object store holding their original bytes.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct TurnChanges {
     /// The raw file facts at the saved turn and at this comparison.
     pub before: FileEvidence,
-    /// Current facts, read before staging any blobs.
-    pub evidence: FileEvidence,
+    /// Live facts for recovery. A fork checks the new checkout separately.
+    pub evidence: Option<FileEvidence>,
+    /// Files changed by intervening commits on the way to the fork base.
+    pub committed: Vec<PathBuf>,
     /// The checkout's real root for resolving tree paths.
     pub root: PathBuf,
     /// The capture folder from which changed files can be read in batches.
@@ -39,6 +52,10 @@ pub struct TurnChanges {
     pub excluded: Vec<PathBuf>,
     /// A changed base prevents the restore from reversing new commits.
     pub branch_moved: bool,
+    /// Some file facts needed for the fork were not available.
+    pub incomplete_anchor: bool,
+    /// Projected creation mode for equal files left out of a fork plan.
+    pub omitted_mode: Option<u32>,
 }
 
 /// Why a previously captured turn could not be compared safely.
@@ -81,7 +98,7 @@ impl TurnSnapshotService {
         &self,
         place: Option<&Place>,
         input: &TurnSnapshotCaptureInput,
-        from_session_start: bool,
+        comparison: TurnComparison,
     ) -> Result<TurnChanges, TurnChangesError> {
         if let Some(distribution) = crate::wsl::distribution_place(place) {
             return Ok(self
@@ -91,13 +108,13 @@ impl TurnSnapshotService {
                     &input.checkout,
                     crate::git::turn_snapshot::distribution::Capture::Compare(
                         input.point,
-                        from_session_start,
+                        comparison,
                     ),
                 )
                 .await?);
         }
         self.recorder
-            .read_turn_changes(place, input, from_session_start)
+            .read_turn_changes(place, input, comparison)
             .await
     }
 }
@@ -108,33 +125,44 @@ impl super::CommandCaptureService {
         &self,
         place: Option<&Place>,
         input: &TurnSnapshotCaptureInput,
-        from_session_start: bool,
+        comparison: TurnComparison,
     ) -> Result<TurnChanges, TurnChangesError> {
         let run_key = Some(input.point.run_key());
-        let snapshot_ref = if from_session_start {
+        let snapshot_ref = if matches!(comparison, TurnComparison::Start) {
             build_session_start_ref()
         } else {
             build_snapshot_ref(&input.point)
         };
-        let (held, current) = self
-            .hold_and_commit(
+        // Forks only read immutable objects. Never stage the parent's
+        // present work, invoke its filters or create a comparison commit.
+        let (held, current) = if matches!(comparison, TurnComparison::Fork(_)) {
+            let held = hold_checkout(
+                &self.git,
                 place,
-                run_key,
-                None,
-                snapshot_subject(&input.point),
+                &self.checkout_lock,
+                &self.packing,
+                &self.floor_reports,
                 &input.checkout,
             )
             .await
-            .map_err(|(_, cause)| TurnChangesError::Compare(cause))?;
-        current.warn_skipped(run_key, None);
+            .map_err(|error| TurnChangesError::Compare(format!("{error:?}")))?;
+            (held, None)
+        } else {
+            let (held, current) = self
+                .hold_and_commit(
+                    place,
+                    run_key,
+                    None,
+                    snapshot_subject(&input.point),
+                    &input.checkout,
+                )
+                .await
+                .map_err(|(_, cause)| TurnChangesError::Compare(cause))?;
+            current.warn_skipped(run_key, None);
+            (held, Some(current))
+        };
         let root = held.root.clone();
-        let objects = release(
-            held,
-            current.snapshot_commit,
-            current.tree,
-            current.base_commit,
-        );
-        let folder = objects.capture_folder();
+        let folder = &held.capture_folder;
         let mut excluded = HashSet::new();
         let before = self
             .snapshot(place, folder, &root, &snapshot_ref, &mut excluded)
@@ -147,12 +175,7 @@ impl super::CommandCaptureService {
             .source
             .snapshot_binding(input.checkout.lineage_id)
             .ok_or(TurnChangesError::Invalid)?;
-        let checkout = SnapshotCheckout {
-            git: &self.git,
-            place,
-            root: &root,
-            capture_folder: folder,
-        };
+        let checkout = held.checkout(&self.git, place);
         if !checkout
             .matches_binding(&snapshot_ref, &before.commit, &binding)
             .await
@@ -162,36 +185,80 @@ impl super::CommandCaptureService {
                 "The saved files belong to a different checkout".into(),
             ));
         }
-        let after = self
-            .snapshot(
-                place,
-                folder,
-                &root,
-                objects.commit().as_str(),
-                &mut excluded,
-            )
-            .await?;
+        let mut committed = Vec::new();
+        let (target, evidence, branch_moved) = match (&comparison, &current) {
+            (TurnComparison::Fork(head), None) => {
+                let parent = before.parent.as_ref().ok_or(TurnChangesError::Invalid)?;
+                if head != parent {
+                    committed = read_tree_changes(&self.git, place, &root, folder, parent, head)
+                        .await
+                        .map_err(|error| TurnChangesError::Compare(error.to_string()))?
+                        .into_iter()
+                        .map(|change| change.path().to_owned())
+                        .collect();
+                }
+                (head.clone(), None, false)
+            }
+            (_, Some(current)) => {
+                let after = self
+                    .snapshot(
+                        place,
+                        folder,
+                        &root,
+                        current.snapshot_commit.as_str(),
+                        &mut excluded,
+                    )
+                    .await?;
+                (
+                    after.tree,
+                    Some(after.evidence),
+                    before.parent != after.parent,
+                )
+            }
+            _ => return Err(TurnChangesError::Invalid),
+        };
         if excluded
             .iter()
             .any(|path| !crate::git::is_checkout_path(path))
         {
             return Err(TurnChangesError::Invalid);
         }
-        let changes = checkout
-            .file_changes(
-                (&before.tree, &before.evidence),
-                (&after.tree, &after.evidence),
-            )
+        let saved = (&before.tree, &before.evidence);
+        let (changes, incomplete_anchor, omitted_mode) = match &evidence {
+            Some(live) => checkout
+                .file_changes(saved, (&target, live))
+                .await
+                .map(|changes| (changes, false, None)),
+            None => {
+                checkout
+                    .fork_changes(saved, &target, &input.checkout.source.execution_root)
+                    .await
+            }
+        }
+        .map_err(|error| TurnChangesError::Compare(error.to_string()))?;
+        held.recheck(&self.git, place, &input.checkout)
             .await
             .map_err(|error| TurnChangesError::Compare(error.to_string()))?;
+        let objects = match current {
+            Some(current) => release(
+                held,
+                current.snapshot_commit,
+                current.tree,
+                current.base_commit,
+            ),
+            None => release(held, before.commit, before.tree, before.parent),
+        };
         Ok(TurnChanges {
             before: before.evidence,
-            evidence: after.evidence,
+            evidence,
+            committed,
             root,
             objects,
             changes,
             excluded: excluded.into_iter().collect(),
-            branch_moved: before.parent != after.parent,
+            branch_moved,
+            incomplete_anchor,
+            omitted_mode,
         })
     }
 

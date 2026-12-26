@@ -20,7 +20,7 @@
 //! it unsettled.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -55,7 +55,7 @@ use sidekicks_workspace::git::turn_snapshot::service::{
 };
 use tokio::runtime::Handle;
 use tokio::sync::watch;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::TaskTracker;
 
 use crate::checkpoints::schema::UncapturedTurnCause;
@@ -164,12 +164,19 @@ struct TurnCheckout {
     turn: EpochPosition,
 }
 
+// A fork only waits on a live attempt for its own turn. Replayed
+// entries and ends heard after shutdown have no task to wait on.
+struct PendingCapture {
+    turn_number: SafeInt<1>,
+    finished: CancellationToken,
+}
+
 // Where one run's turn ends stand in this service's run: those taken and not yet settled, the
 // latest settled, the mark last written, and whether a stored turn end of it did not read, which
 // holds its mark where it stands.
 #[derive(Default)]
 struct RunTurnEnds {
-    unsettled: BTreeSet<u64>,
+    unsettled: BTreeMap<u64, Option<PendingCapture>>,
     latest_settled: Option<u64>,
     written_mark: Option<u64>,
     has_unreadable_end: bool,
@@ -416,6 +423,24 @@ impl TurnCapture {
         });
     }
 
+    /// Wait for a committed turn's in-flight attempt, without waiting for
+    /// its pack. Only the bound snapshot itself can prove success.
+    pub(crate) async fn wait_for_capture(&self, run_id: RunId, turn_number: SafeInt<1>) {
+        // The caller can see a committed end before the writer has
+        // delivered it to the follower that registers the capture.
+        self.writer.flush().await;
+        let finished = lock(&self.turn_ends).runs.get(&run_id).and_then(|run| {
+            run.unsettled
+                .values()
+                .flatten()
+                .find(|pending| pending.turn_number == turn_number)
+                .map(|pending| pending.finished.clone())
+        });
+        if let Some(finished) = finished {
+            finished.cancelled().await;
+        }
+    }
+
     // Lists `ending` as taken and spawns its capture, unless the captures have stopped, which
     // leaves it past its run's mark.
     fn take_end(self: &Arc<Self>, ending: TurnEnding, runtime: &Handle) {
@@ -425,10 +450,21 @@ impl TurnCapture {
                 .entry(ending.session_id)
                 .or_insert(ending.sequence);
         }
+        let pending = (!turn_ends.is_stopped).then(|| PendingCapture {
+            turn_number: ending.turn_number,
+            finished: CancellationToken::new(),
+        });
+        let signal = pending
+            .as_ref()
+            .map(|capture| capture.finished.clone().drop_guard());
         let run = turn_ends.runs.entry(ending.run_id).or_default();
-        run.unsettled.insert(ending.sequence);
-        if !turn_ends.is_stopped {
-            self.spawn_until_cut(&self.cut, Arc::clone(self).capture_end(ending), runtime);
+        run.unsettled.insert(ending.sequence, pending);
+        if let Some(signal) = signal {
+            self.spawn_until_cut(
+                &self.cut,
+                Arc::clone(self).capture_end(ending, signal),
+                runtime,
+            );
         }
     }
 
@@ -454,7 +490,7 @@ impl TurnCapture {
     // Captures the checkout at `ending`, where its run has one, settling it once its ref is
     // written and before the pack, and records the end when it was not captured: a failed read is
     // logged once with its cause, and the snapshot service logs a failed capture.
-    async fn capture_end(self: Arc<Self>, ending: TurnEnding) {
+    async fn capture_end(self: Arc<Self>, ending: TurnEnding, signal: DropGuard) {
         let checkout = match self.read_checkout(ending).await {
             Ok(Some(checkout)) => checkout,
             Ok(None) => {
@@ -489,6 +525,7 @@ impl TurnCapture {
             TurnSnapshotCaptureOutcome::Captured { .. }
             | TurnSnapshotCaptureOutcome::AlreadyCaptured { .. } => self.settle(ending),
         }
+        drop(signal);
         if let Some(pack) = pack {
             pack.run().await;
         }
@@ -606,8 +643,8 @@ impl RunTurnEnds {
         if self.has_unreadable_end {
             return None;
         }
-        match self.unsettled.first() {
-            Some(first) => first.checked_sub(1),
+        match self.unsettled.first_key_value() {
+            Some((first, _)) => first.checked_sub(1),
             None => self.latest_settled,
         }
     }

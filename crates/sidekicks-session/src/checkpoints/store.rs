@@ -144,7 +144,9 @@ macro_rules! reached_checkpoints {
         "checkpoints.session_id = @sessionId
    AND (checkpoints.run_id, checkpoints.epoch, checkpoints.position) >= (@runId, @epoch, @position)
    AND (checkpoints.run_id = @runId
-        OR checkpoints.run_id IN (SELECT value FROM json_each(@laterRunIds)))"
+        OR checkpoints.run_id IN (SELECT value FROM json_each(@laterRunIds)))
+   AND (@onlyTurn IS NULL OR (checkpoints.run_id = @runId AND checkpoints.epoch = @epoch
+        AND checkpoints.turn_number = @onlyTurn))"
     };
 }
 
@@ -669,6 +671,7 @@ struct ReachedBindings {
     position: i64,
     // The later lead runs' ids, as one JSON array.
     later_run_ids: String,
+    only_turn: Option<i64>,
 }
 
 impl ReachedBindings {
@@ -682,18 +685,20 @@ impl ReachedBindings {
             run_id: point.run_id.text().as_str().to_owned(),
             epoch: i64::from(point.turn.epoch.0),
             position: i64::from(point.turn.position.0),
+            only_turn: None,
             later_run_ids: serde_json::to_string(&later_run_ids)
                 .expect("a list of run ids writes as JSON"),
         }
     }
 
-    fn params(&self) -> [(&'static str, &dyn ToSql); 5] {
+    fn params(&self) -> [(&'static str, &dyn ToSql); 6] {
         [
             ("@sessionId", &self.session_id),
             ("@runId", &self.run_id),
             ("@epoch", &self.epoch),
             ("@position", &self.position),
             ("@laterRunIds", &self.later_run_ids),
+            ("@onlyTurn", &self.only_turn),
         ]
     }
 }
@@ -708,11 +713,16 @@ pub fn versions_after(
     point: &Checkpoint,
     later_run_ids: &[RunId],
 ) -> rusqlite::Result<Vec<StoredCheckpointVersion>> {
-    let bindings = ReachedBindings::new(session_id, point, later_run_ids);
-    connection
-        .prepare_cached(VERSIONS_AFTER_SQL)?
-        .query_map(bindings.params().as_slice(), stored_version_of)?
-        .collect()
+    ReachedBindings::new(session_id, point, later_run_ids).versions(connection)
+}
+
+impl ReachedBindings {
+    fn versions(&self, connection: &Connection) -> rusqlite::Result<Vec<StoredCheckpointVersion>> {
+        connection
+            .prepare_cached(VERSIONS_AFTER_SQL)?
+            .query_map(self.params().as_slice(), stored_version_of)?
+            .collect()
+    }
 }
 
 /// The edits of `session_id` in the checkpoints an undo to `point` that also cuts the later lead

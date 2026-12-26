@@ -45,7 +45,7 @@ pub(in crate::checkpoints) struct Inspection {
     pub(super) large: Vec<LargeFile>,
     pub(super) unread: Vec<PathBuf>,
     pub(super) before: FileEvidence,
-    pub(super) evidence: FileEvidence,
+    pub(super) evidence: Option<FileEvidence>,
     pub(super) digests: HashMap<GitObjectId, (String, u64)>,
 }
 
@@ -187,16 +187,42 @@ impl Inspection {
             !checkout_path(None, &checkout, relative)
                 .is_some_and(|path| self.first.contains_key(&path))
         });
-        reading.has_unverified_paths |= self.before.has_unrecorded_changes(
-            &self.evidence,
-            reading.versions.iter().map(|version| version.path.as_str()),
-        );
+        if let Some(evidence) = &self.evidence {
+            reading.has_unverified_paths |= self.before.has_unrecorded_changes(
+                evidence,
+                reading.versions.iter().map(|version| version.path.as_str()),
+            );
+        }
         let root = self.source.execution_root;
         if root != checkout {
             reading
                 .versions
                 .retain(|version| Path::new(version.path.as_str()).starts_with(&root));
         }
+        // Forks compare with an immutable commit. The destination's
+        // after-images can only be established once Git has created it.
+        let Some(evidence) = self.evidence else {
+            for version in &mut reading.versions {
+                let path = version.path.as_str();
+                let relative = Path::new(path)
+                    .strip_prefix(&checkout)
+                    .map_err(io::Error::other)?;
+                if self.before.is_large(path) {
+                    version.content = PlannedContent::NotKept(NotKeptReason::TooLarge);
+                } else if self.before.excludes(path)
+                    || relative
+                        .ancestors()
+                        .any(|part| turn_exclusions.contains(part))
+                {
+                    version.content = PlannedContent::NotKept(NotKeptReason::Failed);
+                }
+            }
+            return Ok(Report {
+                reading,
+                counts: HashMap::new(),
+                after_images: HashMap::new(),
+            });
+        };
         // A provider-only turn has no opening clones. Equal size and mode cannot prove
         // an omitted file was untouched, even when Git reports no change at all.
         let mut skipped = HashSet::new();
@@ -207,7 +233,7 @@ impl Inspection {
                     .ancestors()
                     .any(|part| turn_exclusions.contains(part))
             {
-                if self.before.is_large(path) || self.evidence.is_large(path) {
+                if self.before.is_large(path) || evidence.is_large(path) {
                     version.content = PlannedContent::NotKept(NotKeptReason::TooLarge);
                     skipped.insert(version.path.clone());
                 } else {
@@ -221,7 +247,7 @@ impl Inspection {
         let listed = reading.versions.len();
         reading.versions.retain(|version| {
             let path = version.path.as_str();
-            !self.before.excludes(path) && !self.evidence.excludes(path)
+            !self.before.excludes(path) && !evidence.excludes(path)
         });
         reading.has_unverified_paths |= listed != reading.versions.len();
         let mut after_images = read_images(
@@ -254,10 +280,10 @@ impl Inspection {
                     .strip_prefix(&checkout)
                     .map_err(io::Error::other)?;
                 let agrees = match &first.image {
-                    AfterImage::Gone => self.evidence.missing(path.as_str()),
+                    AfterImage::Gone => evidence.missing(path.as_str()),
                     AfterImage::Large { facts, mode, .. } => {
                         large.get(relative).copied() == Some(facts)
-                            && self.evidence.mode(path.as_str()) == Some(*mode)
+                            && evidence.mode(path.as_str()) == Some(*mode)
                     }
                     AfterImage::Regular { .. } | AfterImage::Unverified => false,
                 };
@@ -280,17 +306,16 @@ impl Inspection {
                 false
             } else if let Some(expected) = large.get(relative) {
                 matches!(&*image, AfterImage::Large { facts, mode, .. }
-                    if facts == *expected && self.evidence.mode(path.as_str()) == Some(*mode))
+                    if facts == *expected && evidence.mode(path.as_str()) == Some(*mode))
             } else {
                 match (changes.get(relative), &*image) {
                     (Some(TreeChange::Deleted { .. }), AfterImage::Gone) => true,
-                    (_, AfterImage::Gone) => self.evidence.missing(path.as_str()),
+                    (_, AfterImage::Gone) => evidence.missing(path.as_str()),
                     (Some(change), AfterImage::Regular { digest, mode }) => after_file(change)
                         .and_then(|object| self.digests.get(object))
                         .is_some_and(|(expected, size)| {
                             digest == expected
-                                && self.evidence.permissions(path.as_str(), *size, digest)
-                                    == Some(*mode)
+                                && evidence.permissions(path.as_str(), *size, digest) == Some(*mode)
                         }),
                     _ => false,
                 }

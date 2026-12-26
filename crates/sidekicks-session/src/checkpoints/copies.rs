@@ -312,7 +312,10 @@ pub fn is_copy_temporary(name: &OsStr) -> bool {
 }
 
 // Writes every byte of `reader` to `writer` and counts the lines as they pass.
-fn copy_hashing(reader: &mut impl Read, writer: &mut impl Write) -> io::Result<(Sha256Hex, u64)> {
+pub(super) fn copy_hashing(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+) -> io::Result<(Sha256Hex, u64)> {
     let mut count = LineCount::default();
     let digest = copy_with_sha256(reader, writer, |chunk| count.observe(chunk))?;
     let hash = Sha256Hex::new(base16ct::lower::encode_string(&digest))

@@ -150,11 +150,11 @@ impl TurnCapture {
             let run = turn_ends.runs.entry(ending.run_id).or_default();
             match recorded {
                 None => {
-                    run.unsettled.insert(ending.sequence);
+                    run.unsettled.insert(ending.sequence, None);
                     taken.push((ending, false));
                 }
                 Some(UncapturedTurnCause::CaptureUnchecked) => {
-                    run.unsettled.insert(ending.sequence);
+                    run.unsettled.insert(ending.sequence, None);
                     taken.push((ending, true));
                 }
                 Some(

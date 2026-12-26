@@ -1,4 +1,4 @@
-//! File restoration from the earliest image in each path's reach. Preview reads only rows.
+//! Restore the earliest recorded image in each path's reach or a saved turn for a fork.
 //! Applying the same plan checks the live checkout again before touching each path.
 
 use std::collections::HashSet;
@@ -33,6 +33,7 @@ use sidekicks_workspace::git::diff::working::{committed_paths, unmerged_paths};
 use sidekicks_workspace::git::is_checkout_path;
 use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::turn_snapshot::folder_work::OwnerFolderWork;
+use sidekicks_workspace::git::turn_snapshot::service::recovery::TurnComparison;
 use sidekicks_workspace::git::worktree::creation::fork::{ForkChanges, ForkRestore, ForkWorktree};
 use sidekicks_workspace::trust_envelope::is_contained_at;
 use sidekicks_workspace::working_folder::{
@@ -47,11 +48,13 @@ use super::restore_cuts::FilesPutBack;
 use super::schema::{CheckpointVersionContent, NotKeptReason};
 use super::shadows::large_folder;
 pub use super::store::files::HeldFilePlan;
-use super::store::files::{FilePlan, read_file_plan};
+use super::store::files::{CopyHold, FilePlan, FileRead, read_file_plan};
 use super::store::shadows::{ShadowContent, ShadowId};
-use super::store::{Checkpoint, CheckpointVersion};
+use super::store::{Checkpoint, CheckpointBoundary, CheckpointVersion};
 use super::volume_folders::{VolumeFolderState, read_volume_folder_state, restored_clone_folder};
 use crate::run::turn_capture::{LastRunSettled, LastRunUnreadError, TurnCapture};
+
+mod fork;
 
 /// The prepared reads for restore metadata, copies, coverage and a saved retry.
 pub const RESTORE_STATEMENT_CAPACITY: usize = 20;
@@ -97,6 +100,9 @@ pub struct CheckpointFiles {
 /// Why the restore's rows or its checkout could not be read.
 #[derive(Debug, thiserror::Error)]
 pub enum PutBackError {
+    /// The saved turn could not be compared with the fork base.
+    #[error("The saved files for this message are unavailable")]
+    MissingAnchor,
     /// The cloud task has no current, recorded application to undo.
     #[error("The saved changes for this cloud task are unavailable.")]
     MissingPatch,
@@ -138,10 +144,10 @@ pub enum PutBackError {
 impl CheckpointFiles {
     /// Keep the selected copies alive across setup and provider handoff.
     pub(crate) async fn hold_plan(&self, point: &Checkpoint) -> HeldFilePlan {
-        let copies = COPIES_LOCK.read(point.session_id).await;
+        let copies = Arc::new(COPIES_LOCK.read(point.session_id).await);
         HeldFilePlan {
             point: point.clone(),
-            plan: self.read(point, None).await,
+            plan: self.read(point, None, Some(Arc::clone(&copies))).await,
             _copies: copies,
         }
     }
@@ -154,15 +160,20 @@ impl CheckpointFiles {
         read_bound: i64,
     ) -> Result<(), PutBackError> {
         let settled = self.turn_capture.wait_for_last_run().await?;
-        let _copies = if point.compares_live_files() {
-            Some(COPIES_LOCK.read(point.session_id).await)
-        } else {
-            None
-        };
-        let mut plan = self.read(point, Some((settled, read_bound))).await?;
+        let mut plan = self.read(point, Some((settled, read_bound)), None).await?;
         if point.compares_live_files() {
             plan.check_recovery_writers(&self.reads, point).await?;
         }
+        self.describe(point, plan, response);
+        Ok(())
+    }
+
+    fn describe(
+        &self,
+        point: &Checkpoint,
+        plan: FilePlan,
+        response: &mut SessionRestorePreviewResponse,
+    ) {
         let mut counts = Counts::default();
         response.compared_files = plan.comparisons(point).map(|(_, digest)| digest).collect();
         for stored in &plan.versions {
@@ -195,7 +206,6 @@ impl CheckpointFiles {
                 .uncovered_work
                 .push(SessionRestoreUncoveredWork::UnrecordedCommand {});
         }
-        Ok(())
     }
 
     /// Waits for the database writes of stopped command windows in the undo's reach.
@@ -225,18 +235,29 @@ impl CheckpointFiles {
         &self,
         point: &Checkpoint,
         preview: Option<(LastRunSettled, i64)>,
+        copies: Option<CopyHold>,
     ) -> Result<FilePlan, PutBackError> {
         if point.compares_live_files() {
             return self
                 .windows
-                .read_turn_plan(point, self.turn_capture.snapshots())
+                .read_turn_plan(
+                    point,
+                    self.turn_capture.snapshots(),
+                    if point.boundary == CheckpointBoundary::Start {
+                        TurnComparison::Start
+                    } else {
+                        TurnComparison::Recovery
+                    },
+                    copies,
+                )
                 .await;
         }
         let point = point.clone();
         let windows = Arc::clone(&self.windows);
         self.reads
             .read(ReadLength::Long, move |reader| {
-                let preview = preview.map(|(settled, bound)| (settled, bound, windows.as_ref()));
+                let preview = preview
+                    .map(|(settled, bound)| FileRead::Preview(settled, bound, windows.as_ref()));
                 read_file_plan(reader, &point, preview)
             })
             .await
@@ -300,7 +321,10 @@ impl CheckpointFiles {
             None => self.hold_plan(point).await,
         };
         let mut plan = held.plan?;
-        if plan.versions.is_empty() {
+        if destination.is_none() && !plan.anchor_paths.is_empty() {
+            return Err(PutBackError::NoCheckout);
+        }
+        if plan.versions.is_empty() && !plan.incomplete_anchor && plan.omitted_mode.is_none() {
             return Ok(FilesPutBack::Restored(Counts::default().outcome()));
         }
         let root = plan
@@ -428,10 +452,12 @@ impl FilePlan {
         if self.branch_moved.contains(&version.path) {
             return FileAction::Skip(SessionRestoreSkipReason::BranchMovedByCommand);
         }
-        if matches!(
-            self.after_images.get(&version.path),
-            None | Some(AfterImage::Unverified | AfterImage::Large { shadow: None, .. })
-        ) {
+        if !self.anchor_paths.contains(&version.path)
+            && matches!(
+                self.after_images.get(&version.path),
+                None | Some(AfterImage::Unverified | AfterImage::Large { shadow: None, .. })
+            )
+        {
             return FileAction::Skip(SessionRestoreSkipReason::ChangedSinceCapture);
         }
         if let Some(origins) = self.origins.get(&version.path)
@@ -463,6 +489,13 @@ impl FilePlan {
             .collect();
         let mut counts = Counts::default();
         let mut failures = Vec::new();
+        if self.incomplete_anchor
+            || self.omitted_mode.is_some_and(|mode| {
+                fork.is_none_or(|(target, _)| !target.matches_creation_mode(mode))
+            })
+        {
+            failures.push("Some files at this message could not be verified".to_owned());
+        }
         for stored in &self.versions {
             let version = &stored.version;
             match self.action(version) {
@@ -581,7 +614,7 @@ impl FilePlan {
         let expected = baseline
             .as_ref()
             .or_else(|| self.after_images.get(&version.path));
-        let satisfied = self.restored_patch_lines(version, &current, expected, fork.is_some());
+        let satisfied = self.restored_lines(version, &current, expected, fork.is_some());
         let proof = match (&current, expected) {
             (AfterImage::Unverified, _) => return Ok(changed),
             (

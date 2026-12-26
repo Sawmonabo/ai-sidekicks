@@ -32,7 +32,7 @@ use super::{ForkError, SessionForks, refused};
 use crate::checkpoints::store::Checkpoint;
 use crate::checkpoints::store::kept::{
     lead_message_checkpoint_before, list_checkpoints, read_provider_message_id,
-    read_provider_turn_id,
+    read_provider_turn_id, turn_start_checkpoint,
 };
 use crate::run::agent::{SessionLead, read_session_lead};
 use crate::run::ids::read_agent_run_ids;
@@ -59,8 +59,8 @@ pub(super) struct Source {
     pub(super) is_user_message: bool,
     pub(super) turn_id: Option<ProviderTurnId>,
     pub(super) turn_count: SafeInt<0>,
+    pub(super) opening: Checkpoint,
     pub(super) next: Option<Checkpoint>,
-    pub(super) read_bound: i64,
 }
 
 impl SessionForks {
@@ -220,8 +220,11 @@ fn read_source(
         message_id: read_provider_message_id(reader, message_id)?,
         is_user_message,
         session,
+        // Snapshot refs use the opening position even when the selected
+        // message was a steer later in that same turn.
+        opening: turn_start_checkpoint(reader, id, last.run_id, last.turn_number)?
+            .map_or(last, |stored| stored.checkpoint),
         next,
         project,
-        read_bound,
     })
 }

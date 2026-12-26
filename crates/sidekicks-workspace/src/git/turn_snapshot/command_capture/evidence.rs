@@ -10,11 +10,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_platforms::{
-    RegularFileOpen, file_facts_of, file_mode_from_metadata, file_mode_of, open_regular_file,
-    path_from_program_output,
+    PathRules, RegularFileOpen, file_facts_of, file_mode_from_metadata, file_mode_of,
+    open_regular_file, path_from_program_output,
 };
 use sidekicks_std::file::checked_file_digest;
 
+use super::before_images::BeforeImages;
 use super::{TreeChange, TreeEntry, read_diff_tree_side, read_tree_changes, split_at_nul};
 use crate::git::is_checkout_path;
 use crate::git::turn_snapshot::capture::{
@@ -23,6 +24,7 @@ use crate::git::turn_snapshot::capture::{
 use crate::git::turn_snapshot::capture_steps::{
     CaptureStepError, DiffTreeReadError, SnapshotCheckout, joined,
 };
+use crate::git::worktree::creation::fork::{checkout_mode, root_creation_mode, unconverted_paths};
 
 // A repository may apply a custom filter to every file. Never hash the entire
 // checkout a second time. An unverified original cannot authorize a restore.
@@ -112,6 +114,13 @@ impl FileEvidence {
             && !self.saved.unchecked_filters
             && self.saved.excluded.is_empty()
             && self.missing.is_empty()
+    }
+
+    /// The raw length when Git was allowed to convert the captured file.
+    pub fn filtered_size(&self, path: &str) -> Option<u64> {
+        let key = path.strip_prefix(&self.prefix)?;
+        self.saved.filtered.get(key)?;
+        self.saved.exceptions.get(key).map(|&(size, _)| size)
     }
 
     /// The original mode only if the captured blob can restore the raw bytes.
@@ -285,6 +294,127 @@ impl FileEvidence {
 }
 
 impl SnapshotCheckout<'_> {
+    /// Even an identical blob can materialize differently on checkout.
+    /// Preserve the captured raw files where mode or conversion may differ.
+    pub(in crate::git::turn_snapshot) async fn fork_changes(
+        &self,
+        (tree, before): (&GitObjectId, &FileEvidence),
+        head: &GitObjectId,
+        execution_root: &Path,
+    ) -> Result<(Vec<TreeChange>, bool, Option<u32>), CaptureStepError> {
+        let mut changes = read_tree_changes(
+            self.git,
+            self.place,
+            self.root,
+            self.capture_folder,
+            tree,
+            head,
+        )
+        .await?;
+        if before.saved.incomplete {
+            return Ok((changes, true, None));
+        }
+        let mut incomplete = before.saved.unchecked_filters;
+        let recorded: HashSet<_> = changes.iter().map(TreeChange::path).collect();
+        let selected = execution_root
+            .strip_prefix(self.root)
+            .map_err(|_| CaptureStepError::CheckoutMismatch)?;
+        let listing = self
+            .tree_output(&["ls-tree", "-r", "-z", tree.as_str()])
+            .await?;
+        let mut equal = Vec::new();
+        tree_entries(&listing, tree.as_str().len(), |path, entry| {
+            if !entry.is_regular_file()
+                || !path.starts_with(selected)
+                || recorded.contains(path.as_path())
+            {
+                return Ok(());
+            }
+            let Some(key) = name(&path) else {
+                incomplete = true;
+                return Ok(());
+            };
+            if !before.saved.large(&key) && !before.excludes(&format!("{}{key}", before.prefix)) {
+                equal.push((path, entry, key));
+            }
+            Ok(())
+        })?;
+        if equal.is_empty() {
+            return Ok((changes, incomplete, None));
+        }
+        let root = self.root.to_owned();
+        // If this estimate lets us omit any file, verify it again at
+        // the destination. Requested files use their actual parent.
+        let mode = tokio::task::spawn_blocking(move || root_creation_mode(&root))
+            .await
+            .map_err(|error| CaptureStepError::PathSizes(io::Error::other(error)))?;
+        let same_mode = |entry: &TreeEntry, key: &str| {
+            before
+                .saved
+                .mode_of(key)
+                .is_some_and(|old| mode.map(|bits| checkout_mode(entry, bits)) == Some(old))
+        };
+        let names = equal
+            .iter()
+            .filter(|(_, entry, key)| {
+                same_mode(entry, key) && !before.saved.filtered.contains_key(key)
+            })
+            .map(|(path, _, _)| PathRules::NATIVE.posix_form(path))
+            .collect();
+        let unchanged = unconverted_paths(self.git, self.place, self.root, head.as_str(), names)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not rule out checkout conversions for equal blobs");
+                HashSet::new()
+            });
+        // Bound the extra metadata that crosses the guest boundary separately
+        // from the ordinary tree diff. An omitted candidate is a visible gap.
+        let mut omitted_mode = None;
+        let mut budget = EVIDENCE_BYTES;
+        let mut extras = Vec::new();
+        let mut blobs = Vec::new();
+        for (path, entry, _) in equal {
+            if unchanged.contains(&PathRules::NATIVE.posix_form(&path)) {
+                omitted_mode = mode;
+                continue;
+            }
+            let blob = entry.object.clone();
+            let change = TreeChange::Modified {
+                path,
+                before: entry.clone(),
+                after: entry,
+            };
+            let size = serde_json::to_vec(&change)
+                .map_err(|error| CaptureStepError::PathSizes(io::Error::other(error)))?
+                .len()
+                + 1;
+            if size > budget {
+                incomplete = true;
+                break;
+            }
+            budget -= size;
+            blobs.push(blob);
+            extras.push(change);
+        }
+        let images = BeforeImages::in_checkout(self.git, self.place, self.root, blobs)
+            .await
+            .map_err(|error| CaptureStepError::PathSizes(io::Error::other(error)))?;
+        let mut remaining = FILTER_READ_BYTES;
+        for (change, size) in extras.into_iter().zip(images.sizes()) {
+            if let Some(size) = size
+                && size <= LARGE_FILE_BYTES
+                && size <= remaining
+            {
+                remaining -= size;
+                changes.push(change);
+            } else {
+                incomplete = true;
+            }
+        }
+        changes.sort_unstable_by(|a, b| a.path().as_os_str().cmp(b.path().as_os_str()));
+        Ok((changes, incomplete, omitted_mode))
+    }
+
     /// Git stores only the executable bit and may normalize file contents. Read
     /// the saved blob for a worktree-only change from the immutable tree, even
     /// when both captures have the same tree ID.
@@ -387,6 +517,25 @@ pub(crate) fn tree_entries(
         visit(path, entry)?;
     }
     Ok(())
+}
+
+/// A candidate for a normalized blob's original bytes. Only use it when
+/// Git selected CRLF for checkout or the saved raw digest confirms it.
+pub fn crlf_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut result = Vec::new();
+    let mut start = 0;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if byte == b'\n' && (index == 0 || bytes[index - 1] != b'\r') {
+            result.extend_from_slice(&bytes[start..index]);
+            result.push(b'\r');
+            start = index;
+        }
+    }
+    if result.is_empty() {
+        return None;
+    }
+    result.extend_from_slice(&bytes[start..]);
+    Some(result)
 }
 
 // Follow the same component spelling as the recorded checkout path.

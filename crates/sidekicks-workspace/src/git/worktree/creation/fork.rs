@@ -24,10 +24,8 @@ use super::{
 };
 use crate::git::index_objects::{read_git_mode, read_stage_entry};
 use crate::git::process::version::GitFeature;
-use crate::git::process::{CONFIG_UNSET_EXIT_CODE, GitCall, GitRunner, in_folder};
-use crate::git::turn_snapshot::capture::{
-    join_nul_terminated_listing, split_nul_terminated_listing_bytes,
-};
+use crate::git::process::{GitCall, GitRunner, in_folder};
+use crate::git::turn_snapshot::capture::split_nul_terminated_listing_bytes;
 use crate::git::turn_snapshot::command_capture::TreeEntry;
 use crate::git::turn_snapshot::command_capture::before_images::BeforeImages;
 use crate::git::turn_snapshot::command_capture::evidence::{conversions, tree_entries};
@@ -39,6 +37,28 @@ use crate::git::worktree::naming::suggest_tail_for;
 use crate::git::worktree::rows::{AttachedMountRow, CreationWrite};
 use crate::trust_envelope::linux_suffix;
 use crate::wsl::distribution_place;
+
+mod line_endings;
+pub(in crate::git) use line_endings::unconverted_paths;
+use line_endings::{Blob, CheckoutRules, Conversion, LineEndings, attributes_call, split_action};
+
+/// Project the checkout's default file permissions without changing the folder.
+pub(in crate::git) fn root_creation_mode(root: &Path) -> Option<u32> {
+    HeldFolder::open(root)
+        .ok()?
+        .creation_mode(0o777)
+        .ok()
+        .flatten()
+}
+
+/// Apply Git's executable bit to the creation mode allowed by the parent.
+pub(in crate::git) fn checkout_mode(entry: &TreeEntry, mode: u32) -> u32 {
+    if entry.mode == 0o100_644 {
+        mode & PathRules::WRITABLE_FILE_MODE
+    } else {
+        mode
+    }
+}
 
 /// A made checkout whose session has yet to be recorded. Append its binding in the session's
 /// birth or call [`WorktreeCreator::discard_fork`] when the birth fails.
@@ -85,6 +105,12 @@ impl ForkRestore {
     /// The destination on the filesystem owning the fork.
     pub fn folder(&self) -> &Path {
         &self.target.tree
+    }
+
+    /// Confirm that files omitted from the plan because their modes
+    /// already matched will inherit the same permissions in the fork.
+    pub fn matches_creation_mode(&self, expected: u32) -> bool {
+        self.require_original().is_ok() && root_creation_mode(self.folder()) == Some(expected)
     }
 
     /// Check the original commit, then read local changes and recheck the
@@ -143,6 +169,9 @@ impl ForkRestore {
                     .map_err(io::Error::other)?
                     .digests(work, Blob::measure)
                     .await?;
+            let automatic = self
+                .automatic_endings(git, &tracked, &digests, &conversions)
+                .await?;
             let root = self.folder().to_owned();
             changes = work
                 .run_blocking(move || {
@@ -157,13 +186,13 @@ impl ForkRestore {
                         });
                         if let Some(blob) = digests.get(&entry.object)
                             && let Some(conversion) = conversions.get(&path)
-                            && blob.unchanged_by(*conversion)
-                            && let Some(mut mode) = mode
+                            && let Some(digest) = blob
+                                .checkout_digest(*conversion, automatic.get(&entry.object).copied())
+                            && let Some(mode) = mode
                         {
-                            if entry.mode == 0o100_644 {
-                                mode &= PathRules::WRITABLE_FILE_MODE;
-                            }
-                            changes.tracked.insert(path, (blob.digest.clone(), mode));
+                            changes
+                                .tracked
+                                .insert(path, (digest.to_owned(), checkout_mode(&entry, mode)));
                         } else {
                             changes.kept.insert(path);
                         }
@@ -191,7 +220,7 @@ impl ForkRestore {
         tracked: &HashMap<PathBuf, TreeEntry>,
         mut attributes: HashMap<PathBuf, TreeEntry>,
         kept: &mut BTreeSet<PathBuf>,
-    ) -> io::Result<HashMap<PathBuf, Conversion>> {
+    ) -> io::Result<HashMap<PathBuf, (Conversion, Conversion)>> {
         let formatted = git
             .version(None, GitFeature::AttributeSource)
             .await
@@ -253,13 +282,11 @@ impl ForkRestore {
                 kept.insert(path.clone());
             }
             if let Some(original) = tracked.get(&path) {
-                let initial = path.to_str().and_then(|name| self.conversions.get(name));
+                let initial = self.conversions.get(&PathRules::NATIVE.posix_form(&path));
                 if matches(original)
                     && let Some(initial) = initial
                     && let Some(current) = defaults.action(eol)
-                    && verified
-                        .insert(path.clone(), current.max(*initial))
-                        .is_none()
+                    && verified.insert(path.clone(), (*initial, current)).is_none()
                 {
                     continue;
                 }
@@ -281,262 +308,6 @@ impl ForkRestore {
         self.target
             .registration
             .require_pair(self.folder(), &self.common)
-    }
-}
-
-// Only Git interprets attribute precedence. Require bytes for which
-// neither observation of the rules can have changed the checkout.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
-enum Conversion {
-    None,
-    Automatic,
-    CrLf,
-}
-
-struct Blob {
-    digest: String,
-    no_lf: bool,
-    binary: bool,
-}
-
-impl Blob {
-    fn measure(digest: String, bytes: &[u8]) -> Self {
-        Self {
-            digest,
-            no_lf: !bytes.contains(&b'\n'),
-            binary: bytes.contains(&0),
-        }
-    }
-
-    fn unchanged_by(&self, conversion: Conversion) -> bool {
-        self.no_lf
-            || conversion == Conversion::None
-            || (conversion == Conversion::Automatic && self.binary)
-    }
-}
-
-fn attributes_call<'a>(
-    root: &Path,
-    head: &str,
-    pinned: bool,
-    paths: impl Iterator<Item = &'a str>,
-) -> GitCall {
-    let mut args = USE_REPLACE_REFS_PIN.to_vec();
-    args.extend(["check-attr", "--all", "-z", "--stdin"]);
-    if !pinned {
-        args.push("--cached");
-    }
-    GitCall::read(in_folder(root, &args))
-        .with_environment("GIT_ALLOW_PROTOCOL", "")
-        .with_environment("GIT_ATTR_SOURCE", head)
-        .with_input(join_nul_terminated_listing(paths))
-}
-
-// Git runs post-checkout inside worktree add. Read the effective settings,
-// including info/attributes and global attributes, before that call. Keep
-// only evidence for the selected paths, including across a guest boundary.
-async fn before_checkout(
-    git: &GitRunner,
-    mount: &AttachedMountRow,
-    head: &str,
-    paths: Vec<String>,
-) -> io::Result<HashMap<String, Conversion>> {
-    if paths.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let place = mount.place.as_ref();
-    let root = Path::new(mount.canonical_root.as_str());
-    let pinned = git
-        .version(place, GitFeature::AttributeSource)
-        .await
-        .map_err(io::Error::other)?
-        .has(GitFeature::AttributeSource);
-    let call = attributes_call(root, head, pinned, paths.iter().map(String::as_str));
-    let (reply, defaults) = tokio::join!(git.run(place, call), LineEndings::read(git, place, root));
-    let defaults = defaults?;
-    let reply = reply.map_err(io::Error::other)?;
-    if !reply.stderr.is_empty() || defaults.conditional {
-        return Ok(HashMap::new());
-    }
-    let mut unproved = HashSet::new();
-    let mut eol = HashSet::new();
-    conversions(&reply.stdout, |path, key, _| {
-        let name = std::str::from_utf8(path)
-            .map_err(io::Error::other)?
-            .to_owned();
-        if pinned && matches!(key, b"text" | b"eol" | b"crlf") {
-            eol.insert(name);
-        } else {
-            unproved.insert(name);
-        }
-        Ok(())
-    })?;
-    if !pinned {
-        // Older Git reads the mounted index. Its attribute sources must
-        // agree with the fork base before we can trust even an empty answer.
-        let mut args = USE_REPLACE_REFS_PIN.to_vec();
-        args.extend([
-            "diff",
-            "--cached",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            head,
-            "--",
-            ":(glob)**/.gitattributes",
-        ]);
-        let diff = git
-            .run(
-                place,
-                GitCall::read(in_folder(root, &args)).with_environment("GIT_ALLOW_PROTOCOL", ""),
-            )
-            .await
-            .map_err(io::Error::other)?;
-        if !diff.stderr.is_empty() || (!diff.stdout.is_empty() && !diff.stdout.ends_with(&[0])) {
-            return Ok(HashMap::new());
-        }
-        for path in split_nul_terminated_listing_bytes(&diff.stdout) {
-            let prefix = path
-                .strip_suffix(b".gitattributes")
-                .ok_or(io::ErrorKind::InvalidData)?;
-            unproved.extend(
-                paths
-                    .iter()
-                    .filter(|name| name.as_bytes().starts_with(prefix))
-                    .cloned(),
-            );
-        }
-    }
-    let default = defaults
-        .action(b"")
-        .expect("no attribute uses the configured default");
-    let mut result: HashMap<_, _> = paths
-        .into_iter()
-        .filter(|name| !unproved.contains(name) && !eol.contains(name))
-        .map(|name| (name, default))
-        .collect();
-    // check-attr prints the same value for -text and text=unset. Ask Git
-    // for its resolved action only for names that need this distinction.
-    // --with-tree includes paths missing from the mounted index. No object
-    // or mode from that index participates in the proof.
-    eol.retain(|name| !unproved.contains(name));
-    let mut names = eol.iter().peekable();
-    while names.peek().is_some() {
-        let mut args = USE_REPLACE_REFS_PIN.to_vec();
-        args.extend([
-            "--literal-pathspecs",
-            "ls-files",
-            "-z",
-            "--full-name",
-            "--format=%(eolattr)%x09%(path)",
-            "--with-tree",
-            head,
-            "--",
-        ]);
-        // Leave room for quoting, transport and Git's other arguments on Windows.
-        let mut size = 0;
-        while let Some(name) = names.next_if(|name| size == 0 || size + name.len() < 8192) {
-            size += name.len() + 1;
-            args.push(name);
-        }
-        let call = GitCall::read(in_folder(root, &args))
-            .with_environment("GIT_ALLOW_PROTOCOL", "")
-            .with_environment("GIT_ATTR_SOURCE", head);
-        let output = git.run(place, call).await.map_err(io::Error::other)?;
-        if !output.stderr.is_empty() || !output.stdout.ends_with(&[0]) {
-            continue;
-        }
-        for row in split_nul_terminated_listing_bytes(&output.stdout) {
-            let (action, name) = split_action(row)?;
-            if let Ok(name) = std::str::from_utf8(name)
-                && eol.contains(name)
-                && let Some(mode) = defaults.action(action)
-            {
-                result.insert(name.to_owned(), mode);
-            }
-        }
-    }
-    Ok(result)
-}
-
-fn split_action(row: &[u8]) -> io::Result<(&[u8], &[u8])> {
-    let tab = row
-        .iter()
-        .position(|&b| b == b'\t')
-        .ok_or(io::ErrorKind::InvalidData)?;
-    Ok((&row[..tab], &row[tab + 1..]))
-}
-
-// Only the defaults are outside Git's eolattr field. An omitted text
-// attribute uses autocrlf alone. Explicit text also consults core.eol.
-struct LineEndings {
-    auto_crlf: Option<bool>,
-    native_crlf: bool,
-    conditional: bool,
-}
-
-impl LineEndings {
-    async fn read(git: &GitRunner, place: Option<&Place>, root: &Path) -> io::Result<Self> {
-        let call = GitCall::read(in_folder(
-            root,
-            &[
-                "config",
-                "--includes",
-                "-z",
-                "--type=bool-or-str",
-                "--get-regexp",
-                "^(core[.](autocrlf|eol)|includeif[.].*[.]path)$",
-            ],
-        ));
-        let native = distribution_place(place).is_none()
-            && PathRules::NATIVE.has_carriage_return_line_ends();
-        let mut settings = Self {
-            auto_crlf: None,
-            native_crlf: native,
-            conditional: false,
-        };
-        let output = match git.run(place, call).await {
-            Ok(output) if output.stderr.is_empty() && output.stdout.ends_with(&[0]) => output,
-            Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
-            Err(error) if error.exit_code() == Some(CONFIG_UNSET_EXIT_CODE) => return Ok(settings),
-            Err(error) => return Err(io::Error::other(error)),
-        };
-        for row in split_nul_terminated_listing_bytes(&output.stdout) {
-            match row.to_ascii_lowercase().as_slice() {
-                b"core.autocrlf\ntrue" => settings.auto_crlf = Some(true),
-                b"core.autocrlf\ninput" => settings.auto_crlf = Some(false),
-                b"core.autocrlf\nfalse" => settings.auto_crlf = None,
-                b"core.eol\nlf" => settings.native_crlf = false,
-                b"core.eol\ncrlf" => settings.native_crlf = true,
-                b"core.eol\nnative" => settings.native_crlf = native,
-                // The not-yet-created checkout's Git directory and branch
-                // can select configuration unseen in the source checkout.
-                name if name.starts_with(b"includeif.gitdir")
-                    || name.starts_with(b"includeif.onbranch:") =>
-                {
-                    settings.conditional = true
-                }
-                name if name.starts_with(b"includeif.") => {}
-                _ => return Err(io::ErrorKind::InvalidData.into()),
-            }
-        }
-        Ok(settings)
-    }
-
-    fn action(&self, eol: &[u8]) -> Option<Conversion> {
-        Some(match eol {
-            b"-text" | b"text eol=lf" | b"text=auto eol=lf" => Conversion::None,
-            b"" if self.auto_crlf == Some(true) => Conversion::Automatic,
-            b"" => Conversion::None,
-            b"text" | b"text=auto" if !self.auto_crlf.unwrap_or(self.native_crlf) => {
-                Conversion::None
-            }
-            b"text=auto" | b"text=auto eol=crlf" => Conversion::Automatic,
-            b"text" | b"text eol=crlf" => Conversion::CrLf,
-            _ => return None,
-        })
     }
 }
 
@@ -662,16 +433,14 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         let base_ref = self
             .resolve_base_ref(&mount, input.base_ref.as_ref())
             .await?;
-        let mut conversions = before_checkout(&self.deps.git, &mount, base_ref.as_str(), paths)
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, "could not establish the fork's checkout conversions");
-                HashMap::new()
-            });
+        let rules =
+            CheckoutRules::before_add(&self.deps.git, &mount, base_ref.as_str(), paths).await;
         let tree = self.begin_tree(&input, &mount, &base_ref, None).await?;
-        if tree.base.commit.as_str() != base_ref.as_str() {
-            conversions.clear();
-        }
+        let conversions = if tree.base.commit.as_str() == base_ref.as_str() {
+            rules.before_setup(&self.deps.git, &mount, &tree).await
+        } else {
+            HashMap::new()
+        };
         let pending = ForkWorktree {
             input,
             mount,
