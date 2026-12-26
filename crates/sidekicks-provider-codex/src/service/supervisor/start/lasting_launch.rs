@@ -15,13 +15,14 @@ use sidekicks_provider::service_log::{
 use tokio_util::sync::CancellationToken;
 
 use crate::DESCRIPTOR;
-use crate::service::process::{CodexProcessLaunch, CodexServiceExit, start_lasting_codex_service};
+use crate::service::process::{CodexServiceExit, start_lasting_codex_service};
 use crate::service::record::{LastingServiceRecord, LockedServiceRecord};
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::own_record::{EarlierRecordFile, PublishedRecordFile};
 use crate::service::supervisor::start::kept_records::on_record;
-use crate::service::supervisor::start::{CodexServiceProcess, StartFailure, start_failed};
-use crate::service::telemetry_switches::CodexLaunchTelemetry;
+use crate::service::supervisor::start::{
+    CodexServiceProcess, ServiceLaunch, StartFailure, start_failed,
+};
 use crate::session::errors::CodexError;
 use crate::transport::connection::{CodexAppServerConnection, open_codex_connection};
 use crate::transport::socket::{CodexDial, dial_service};
@@ -73,16 +74,15 @@ pub(super) async fn launch_lasting_service(
     service: &Arc<CodexService>,
     launch: u64,
     cancel: &CancellationToken,
-    process_launch: (CodexProcessLaunch, Option<CodexLaunchTelemetry>),
+    process_launch: ServiceLaunch,
     log_file: &RunningServiceLog,
     locked: &Arc<LockedServiceRecord>,
     launch_socket: &Path,
 ) -> Result<LaunchedLastingService, StartFailure> {
-    let (process_launch, telemetry) = process_launch;
     let lasting = start_lasting_codex_service(
         &service.dependencies().spawner,
-        process_launch,
-        telemetry,
+        process_launch.process,
+        process_launch.telemetry,
         log_file,
         cancel,
     )
@@ -97,6 +97,7 @@ pub(super) async fn launch_lasting_service(
         lasting.kept_telemetry(),
     );
     launched.personal_home_key = Some(provider_home_key(&service.launch_personal_home()));
+    launched.restrictions = process_launch.restrictions;
     let answered = launched.clone();
     if let Err(error) = on_record(locked, move |locked| locked.write(&launched)).await {
         return Err(StartFailure {

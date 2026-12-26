@@ -28,7 +28,7 @@ use crate::app_server_protocol::{
 use crate::exec_relay::session_environments::SessionEnvironmentKind;
 use crate::exec_relay::{CodexExecRelay, RelayedThread};
 use crate::native_program::CodexNativeCommand;
-use crate::privacy::CodexPrivacyReading;
+use crate::privacy::{LaunchRestrictions, LaunchSettings};
 use crate::service::command::catalog::CatalogCredential;
 use crate::service::command_line::{CodexServiceCommandLineInput, compose_codex_service_arguments};
 use crate::service::home::{CodexHomeKind, CodexServiceKind};
@@ -233,37 +233,65 @@ pub(super) async fn start_codex_service(
     let prepare = async {
         service.select_personal_home().await?;
         service.hook_identities.clear().await;
-        service
+        let executable = service
             .dependencies()
             .program
             .resolve(service.home())
             .await
-            .map_err(|error| start_failed("The Codex command could not be resolved.", error))
+            .map_err(|error| start_failed("The Codex command could not be resolved.", error))?;
+        let settings =
+            LaunchSettings::for_launch(&service, &service.launch_personal_home()).await?;
+        if settings.destination.is_some() {
+            // Pair the guest's local receipt with the original selection held by the host.
+            service
+                .verify_launch_folders(sidekicks_platforms::wsl::LaunchPolicy::RunningOnly)
+                .await?;
+        }
+        Ok((executable, settings))
     };
     let deadline = tokio::time::Instant::now() + service.dependencies().startup_timeout;
-    let executable = while_starting(&cancel, deadline, prepare).await?;
+    let (executable, settings) = while_starting(&cancel, deadline, prepare).await?;
+    let restrictions = settings.restrictions;
     service.set_native_command(None);
     // A transient service is the daemon's own child on any home, as the capability read's is.
     let mut started = if service.kind() == CodexServiceKind::Transient {
-        start_own_child_service(&service, launch, &cancel, &executable, None).await
+        start_own_child_service(&service, launch, &cancel, &executable, &settings, None).await
     } else {
         match service.home().kind {
             CodexHomeKind::Account(_)
             | CodexHomeKind::ApiKeyAccount(_)
             | CodexHomeKind::Switching => {
-                start_relayed_service(&service, launch, &cancel, &executable, selected).await
+                start_relayed_service(&service, launch, &cancel, &executable, &settings, selected)
+                    .await
             }
             CodexHomeKind::CapabilityRead
             | CodexHomeKind::McpSignIn
             | CodexHomeKind::RemovedAccount
             | CodexHomeKind::TokenStatusRead => {
-                start_own_child_service(&service, launch, &cancel, &executable, None).await
+                start_own_child_service(&service, launch, &cancel, &executable, &settings, None)
+                    .await
             }
             CodexHomeKind::PersonalFolder => {
                 start_terminal_service(&service, launch, &cancel, &executable, vacancy).await
             }
         }
     }?;
+    // The start has completed its required login. Verify the effective target,
+    // including exact managed requirements, before publishing this connection.
+    if started.kind != CodexServiceKind::Terminal && started.kind != CodexServiceKind::Joined {
+        let confirm = async {
+            restrictions.confirm(&started.connection).await?;
+            settings.verify(&service).await?;
+            service.remember_settings(launch, &settings);
+            Ok(())
+        };
+        let deadline = tokio::time::Instant::now() + service.dependencies().startup_timeout;
+        if let Err(mut failure) = while_starting(&cancel, deadline, confirm).await {
+            failure.process = started.process.map(Box::new);
+            failure.earlier_record_file = started.earlier_record_file;
+            return Err(failure);
+        }
+    }
     started.credential = credential;
     if started.process.is_none() {
         // Joined services can use the selected command for a new sandbox. Their
@@ -534,18 +562,25 @@ pub(crate) async fn is_thread_unloaded(
     }
 }
 
+// The same switches govern the process launch and the record kept for rejoin.
+struct ServiceLaunch {
+    process: CodexProcessLaunch,
+    telemetry: Option<CodexLaunchTelemetry>,
+    restrictions: LaunchRestrictions,
+}
+
 // The launch of a service on the native program the build runs, with the launcher's variables
 // set, in the dedicated empty working folder, and its export tag and own telemetry token where it
 // exports to the daemon. Its home's telemetry switches come first, composed against the
-// telemetry target as registered now, with their environment pairs set past the withhold; every
-// service carries the privacy choices read now from the person's own Codex folder, last, so they
-// win over any switch before them, whichever home it runs on. Fails as the token's mint does.
+// telemetry target as registered now, with their environment pairs set past the withhold.
+// Managed services carry the selected launch restrictions last.
 async fn compose_launch(
     service: &Arc<CodexService>,
     executable: &ResolvedProviderExecutable,
+    settings: &LaunchSettings,
     additional_config_overrides: Vec<String>,
     launch_socket: &Path,
-) -> Result<(CodexProcessLaunch, Option<CodexLaunchTelemetry>), StartFailure> {
+) -> Result<ServiceLaunch, StartFailure> {
     let target = service
         .dependencies()
         .telemetry_target
@@ -585,11 +620,16 @@ async fn compose_launch(
         export.listener = listener;
     }
     let personal = service.launch_personal_home();
-    crate::plugins::accounts::prepare(service, &personal).await?;
-    let privacy = CodexPrivacyReading::for_launch(service.dependencies(), &personal).await?;
+    crate::plugins::accounts::prepare(service, settings).await?;
     let mut config_overrides = switches.config_overrides;
     config_overrides.extend(additional_config_overrides);
-    config_overrides.extend(privacy.config_overrides());
+    if service.uses_skill_packs() {
+        config_overrides.push(format!(
+            "features.plugins={}",
+            !settings.restrictions.no_plugins
+        ));
+    }
+    config_overrides.extend(settings.restrictions.config_overrides());
     let arguments = compose_codex_service_arguments(&CodexServiceCommandLineInput {
         kind: service.kind(),
         listen_address: service.listen_address(launch_socket),
@@ -602,13 +642,16 @@ async fn compose_launch(
         .await?;
     launch.environment.extend(switches.environment);
     launch.check = service.launch_check();
-    launch.personal = crate::service::process::PersonalLaunchCheck::native(
-        &service.dependencies().personal_home,
-        personal,
-    );
+    launch.personal = Some(crate::service::process::PersonalLaunchCheck::for_service(
+        service, settings, personal,
+    ));
     service.check_personal_home()?;
     service.set_native_command(Some(command));
-    Ok((launch, switches.launch))
+    Ok(ServiceLaunch {
+        process: launch,
+        telemetry: switches.launch,
+        restrictions: settings.restrictions,
+    })
 }
 
 /// Creates the service's private working folder on the system that runs it.

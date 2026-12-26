@@ -1,7 +1,7 @@
 //! Codex's settings as the daemon reads them. A reader with a service running on the Codex home it
 //! reads asks Codex itself through `config/read`: the effective config Codex merged from its layers
 //! for a folder or for none, the layer that set each key, and on request each layer as it stands.
-//! The privacy read before each start, which has no service to ask, reads the person's
+//! The shared privacy and plugin input before a managed start reads the person's
 //! `config.toml` itself through [`read_codex_config_file`]. The service's processing region is read
 //! here too, from the host of the base URL its model provider sends requests to.
 
@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use sidekicks_platforms::PathRules;
+use sidekicks_platforms::{HeldFolder, PathRules, real_path, wsl};
+use sidekicks_std::file::bounded_read::{FileSnapshot, read_within_ceiling};
 use url::Url;
 
 use crate::app_server_protocol::{
@@ -64,7 +65,7 @@ pub(crate) const OPENAI_REGION_PREFIXES: [&str; 10] =
 pub(crate) const OPENAI_PROVIDER_ID: &str = "openai";
 
 /// Why a Codex `config.toml` could not be read. No variant quotes the file's text, which can hold
-/// an MCP server's token: a parse failure keeps the line and the TOML reader's own words alone.
+/// an MCP server's token: a parse failure keeps the line and a fixed diagnosis.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CodexConfigFileError {
     /// The file could not be read.
@@ -87,7 +88,7 @@ pub(crate) enum CodexConfigFileError {
         path: PathBuf,
         /// The line the failure is on, counted from 1, where the reader names a place.
         line: Option<usize>,
-        /// The TOML reader's words for the failure, which hold none of the file's text.
+        /// A diagnosis independent of the file's text.
         message: String,
     },
     /// A key holds a value of another type than Codex reads there.
@@ -310,34 +311,83 @@ pub(crate) fn unreadable_config_reply() -> CodexError {
     unreadable_reply(CONFIG_READ_METHOD)
 }
 
+/// A parsed Codex input. The original handle protects a conditional update of an
+/// account copy and is dropped immediately for a personal read.
+pub(crate) struct CodexConfigFile {
+    /// The settings as read.
+    pub(crate) table: toml::Table,
+    /// The original file and bytes, including any comments.
+    pub(crate) snapshot: FileSnapshot,
+}
+
 /// The table of the `config.toml` at `path`, `None` where there is no file. Fails with
 /// [`CodexConfigFileError::Read`] where it cannot be read and
 /// [`CodexConfigFileError::Unparsable`] where it is not TOML.
 pub(crate) async fn read_codex_config_file(
     path: &Path,
-) -> Result<Option<toml::Table>, CodexConfigFileError> {
-    let text = match tokio::fs::read_to_string(path).await {
-        Ok(text) => text,
-        Err(failure) if failure.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(failure) => {
-            return Err(CodexConfigFileError::Read {
-                path: path.to_path_buf(),
-                failure,
-            });
-        }
-    };
-    // The parse error is dropped once its line and words are read: it holds the file's text and
-    // shows it.
-    toml::from_str(&text)
-        .map(Some)
-        .map_err(|failure| CodexConfigFileError::Unparsable {
-            path: path.to_path_buf(),
-            line: failure
-                .span()
-                .and_then(|span| text.get(..span.start))
-                .map(|before| before.matches('\n').count() + 1),
-            message: failure.message().to_owned(),
-        })
+) -> Result<Option<CodexConfigFile>, CodexConfigFileError> {
+    read_within_ceiling(path, |path| Ok(read_config_on_worker(path)))
+        .await
+        .map_err(|failure| read_failure(path, failure))?
+}
+
+/// A managed destination must be a single file under its original account.
+/// Return the hold to the caller for the same conditional replacement.
+pub(crate) async fn read_account_config(
+    path: &Path,
+    parent: HeldFolder,
+) -> Result<(HeldFolder, Option<CodexConfigFile>), CodexConfigFileError> {
+    let (held, parsed) = read_within_ceiling(path, move |path| {
+        let file = FileSnapshot::read_isolated(&parent, path, wsl::MAX_FRAME_BYTES)?;
+        Ok((
+            parent,
+            file.map(|file| parse_config(path, file)).transpose(),
+        ))
+    })
+    .await
+    .map_err(|failure| read_failure(path, failure))?;
+    Ok((held, parsed?))
+}
+
+fn read_failure(path: &Path, failure: io::Error) -> CodexConfigFileError {
+    CodexConfigFileError::Read {
+        path: path.to_owned(),
+        failure,
+    }
+}
+
+/// Read a personal choice or recheck it at atomic publication. A dangling
+/// link or file lost after selection is unreadable, never an absent choice.
+pub(crate) fn read_config_on_worker(
+    path: &Path,
+) -> Result<Option<CodexConfigFile>, CodexConfigFileError> {
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(read_failure(path, error)),
+        Ok(_) => {}
+    }
+    let resolved = real_path(path).map_err(|error| read_failure(path, error))?;
+    let snapshot = FileSnapshot::read(&resolved, wsl::MAX_FRAME_BYTES, |_| Ok(()))
+        .map_err(|error| read_failure(path, error))?;
+    parse_config(path, snapshot).map(Some)
+}
+
+fn parse_config(
+    path: &Path,
+    snapshot: FileSnapshot,
+) -> Result<CodexConfigFile, CodexConfigFileError> {
+    let text = std::str::from_utf8(&snapshot.bytes)
+        .map_err(|_| read_failure(path, io::ErrorKind::InvalidData.into()))?;
+    // Even a parser's summary can quote a key or value from a credential table.
+    let table = toml::from_str(text).map_err(|failure| CodexConfigFileError::Unparsable {
+        path: path.to_path_buf(),
+        line: failure
+            .span()
+            .and_then(|span| text.get(..span.start))
+            .map(|before| before.matches('\n').count() + 1),
+        message: "invalid TOML".to_owned(),
+    })?;
+    Ok(CodexConfigFile { table, snapshot })
 }
 
 /// The processing region of the Codex service `connection` reaches, read from its settings for

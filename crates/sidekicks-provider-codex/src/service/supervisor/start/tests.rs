@@ -10,14 +10,15 @@ use tokio::io::AsyncReadExt as _;
 
 use super::compose_launch;
 use super::kept_records::retire_former_service;
+use crate::privacy::LaunchSettings;
 use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
 use crate::service::process::{
     CodexProcessLaunch, repin_lasting_codex_service, start_lasting_codex_service,
 };
 use crate::service::record::{LastingServiceRecord, LastingServiceRecordFile};
 use crate::service::supervisor::test_service::{
-    TestCodexProgram, UnheardEvents, bind_test_listener, test_codex_service_dependencies,
-    write_failing_codex,
+    TestCodexProgram, UnheardEvents, bind_test_account, bind_test_listener,
+    test_codex_service_dependencies, write_failing_codex,
 };
 use crate::service::supervisor::{CodexService, CodexServiceSocket};
 
@@ -152,11 +153,9 @@ async fn a_former_service_its_record_no_longer_pins_leaves_no_tree_running() {
     assert_eq!(kept, None);
 }
 
-// Killed by any service's launch left without the person's privacy choices, the capability read's
-// on the daemon's own empty home among them, or carrying them before the switches the daemon sets,
-// where an earlier switch loses.
+// Managed and capability services carry denials last. Terminal services load their own file.
 #[tokio::test]
-async fn every_launch_carries_the_person_s_privacy_choices_last() {
+async fn only_managed_launches_carry_the_person_s_privacy_choices_last() {
     let folder = tempfile::tempdir().expect("a scratch folder is made");
     let dependencies = test_codex_service_dependencies(
         folder.path(),
@@ -211,14 +210,23 @@ async fn every_launch_carries_the_person_s_privacy_choices_last() {
             Arc::clone(&dependencies),
             vec!["service.own=1".to_owned()],
         );
+        if kind == CodexServiceKind::Account {
+            let directory = &service.home().codex_home;
+            std::fs::create_dir(directory).expect("the account folder is made");
+            bind_test_account(&service);
+        }
         let executable = dependencies
             .program
             .resolve(service.home())
             .await
             .expect("the test program resolves");
-        let Ok((launch, _bearer)) = compose_launch(
+        let settings = LaunchSettings::for_launch(&service, &service.launch_personal_home())
+            .await
+            .expect("the settings read");
+        let Ok(launch) = compose_launch(
             &service,
             &executable,
+            &settings,
             service.launch_config_overrides(),
             &socket,
         )
@@ -226,7 +234,7 @@ async fn every_launch_carries_the_person_s_privacy_choices_last() {
         else {
             panic!("the launch was not composed");
         };
-        launched.push((kind, launch.arguments));
+        launched.push((kind, launch.process.arguments));
     }
 
     assert_eq!(launched.len(), 3);
@@ -235,12 +243,14 @@ async fn every_launch_carries_the_person_s_privacy_choices_last() {
         if kind == CodexServiceKind::Account {
             expected.extend(["-c", "features.plugins=true"]);
         }
-        expected.extend([
-            "-c",
-            "analytics.enabled=false",
-            "-c",
-            "feedback.enabled=false",
-        ]);
+        if kind != CodexServiceKind::Terminal {
+            expected.extend([
+                "-c",
+                "analytics.enabled=false",
+                "-c",
+                "feedback.enabled=false",
+            ]);
+        }
         let arguments: Vec<_> = arguments.iter().map(String::as_str).collect();
         assert!(arguments.ends_with(&expected), "{kind:?} {arguments:?}");
     }

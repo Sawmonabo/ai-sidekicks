@@ -22,9 +22,11 @@ use super::{
     CODEX_REQUEST_TIMEOUT, CodexAppServerConnection, ConnectionShared, ServiceMessageWriter,
 };
 use crate::app_server_protocol::{THREAD_DELETE_METHOD, ThreadDeleteParams};
+use crate::privacy::LaunchSettings;
 use crate::service::process::LaunchFolders;
 use crate::service::registry::PurgeSelection;
 use crate::service::registry::account_home_read::HeldServiceOnHome;
+use crate::service::supervisor::CodexService;
 use crate::session::errors::{CodexError, CodexUnansweredCause};
 
 /// Check withdrawal and the selected directories until the socket queues the request.
@@ -42,6 +44,11 @@ pub(super) enum Dispatch<'a> {
 #[derive(Clone, Copy)]
 pub(super) enum Selection<'a> {
     Folders(&'a LaunchFolders),
+    Plugins(
+        &'a CodexService,
+        &'a CodexAppServerConnection,
+        &'a LaunchSettings,
+    ),
     Pass {
         folders: Option<&'a LaunchFolders>,
         deadline: Instant,
@@ -87,6 +94,11 @@ impl<'a> Dispatch<'a> {
 impl Selection<'_> {
     async fn verify(self) -> Result<(), CodexError> {
         let (folders, hook) = match self {
+            Self::Plugins(service, connection, settings) => {
+                settings.verify(service).await?;
+                service.check_login_settings()?;
+                return service.check_personal_connection(connection);
+            }
             Self::Folders(folders) => (Some(folders), None),
             Self::Pass { folders, hook, .. } => (folders, hook),
             Self::Home(held) => return held.verify().await,
@@ -143,6 +155,23 @@ impl<'a> From<&'a Arc<CodexAppServerConnection>> for CodexRequests<'a> {
 }
 
 impl<'a> CodexRequests<'a> {
+    /// Recheck the original source and destination while the writer owns the socket.
+    pub(crate) fn for_plugins(
+        connection: &'a CodexAppServerConnection,
+        service: &'a CodexService,
+        settings: &'a LaunchSettings,
+        guards: &'a [&'a CancellationToken],
+    ) -> Self {
+        Self {
+            connection,
+            dispatch: Some(Dispatch::Guarded {
+                guards,
+                selection: Some(Selection::Plugins(service, connection, settings)),
+                on_queued: None,
+            }),
+        }
+    }
+
     /// Check the original selection and every guard at each write, including paged reads.
     pub(crate) fn selected(
         connection: &'a CodexAppServerConnection,

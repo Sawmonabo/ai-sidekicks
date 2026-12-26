@@ -74,7 +74,7 @@ pub(crate) mod events;
 mod launch;
 mod loaded_threads;
 pub(crate) mod own_record;
-mod personal_home;
+pub(crate) mod personal_home;
 mod rate_limit_readings;
 pub(crate) mod reconnect;
 pub(crate) mod refusals;
@@ -220,7 +220,7 @@ pub(crate) struct CodexService {
     // A path may be reused. A shared service may never adopt a new selection at that path.
     launch_folders: OnceLock<LaunchFolders>,
     // Set under the start lock. A redial keeps the original launch's privacy choices.
-    launch_personal_home: Mutex<Option<PathBuf>>,
+    launch_personal_home: Mutex<personal_home::PersonalSettings>,
     socket: CodexServiceSocket,
     dependencies: Arc<CodexServiceDependencies>,
     // The `-c` switches this service alone starts with, after the driver's.
@@ -579,6 +579,7 @@ impl CodexService {
             });
         }
         self.check_personal_home()
+            .and_then(|()| self.check_login_settings())
     }
 
     /// Services that depend on a login supplied by the daemon.

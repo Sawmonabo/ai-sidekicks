@@ -20,6 +20,7 @@ use super::{
     CodexServiceProcess, StartFailure, StartedService, compose_launch, hand_api_key, start_failed,
     start_stood_down,
 };
+use crate::privacy::LaunchSettings;
 use crate::service::home::{CodexHomeKind, CodexServiceKind};
 use crate::service::process::{
     ChildLaunchFailure, CodexProcessLaunch, ManagedCodexService, UnconfirmedLaunch,
@@ -158,6 +159,7 @@ pub(super) async fn start_own_child_service(
     launch: u64,
     cancel: &CancellationToken,
     executable: &ResolvedProviderExecutable,
+    settings: &LaunchSettings,
     vacancy: Option<GuestVacancy>,
 ) -> Result<StartedService, StartFailure> {
     let dependencies = service.dependencies();
@@ -190,31 +192,35 @@ pub(super) async fn start_own_child_service(
             .path()
             .unwrap_or_else(|| service.socket_path())
             .to_owned();
-        let command = compose_launch(service, executable, overrides, &path).await?;
+        let command = compose_launch(service, executable, settings, overrides, &path).await?;
         Ok((command, hooks, socket, path))
     };
-    let ((mut process_launch, telemetry), hooks, socket, path) =
-        while_starting(cancel, deadline, prepare).await?;
-    process_launch.cancel = Some(cancel.clone());
+    let (mut command, hooks, socket, path) = while_starting(cancel, deadline, prepare).await?;
+    command.process.cancel = Some(cancel.clone());
     if cancel.is_cancelled() {
         return Err(start_stood_down());
     }
-    let (managed, reserved) =
-        launch_child(dependencies, process_launch, telemetry, socket, deadline)
-            .await
-            .map_err(|failure| {
-                let mut failed = if cancel.is_cancelled() {
-                    start_stood_down()
-                } else if Instant::now() >= deadline {
-                    start_failed("The Codex service did not start in time.", failure.error)
-                } else {
-                    start_failed("The Codex service could not be started.", failure.error)
-                };
-                failed.process = failure
-                    .pending
-                    .map(|pending| Box::new(CodexServiceProcess::Unconfirmed(pending)));
-                failed
-            })?;
+    let (managed, reserved) = launch_child(
+        dependencies,
+        command.process,
+        command.telemetry,
+        socket,
+        deadline,
+    )
+    .await
+    .map_err(|failure| {
+        let mut failed = if cancel.is_cancelled() {
+            start_stood_down()
+        } else if Instant::now() >= deadline {
+            start_failed("The Codex service did not start in time.", failure.error)
+        } else {
+            start_failed("The Codex service could not be started.", failure.error)
+        };
+        failed.process = failure
+            .pending
+            .map(|pending| Box::new(CodexServiceProcess::Unconfirmed(pending)));
+        failed
+    })?;
     let opening = connect(
         service,
         &path,

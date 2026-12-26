@@ -64,6 +64,7 @@ pub(super) async fn settle_unreadable_record(
     let record = LastingServiceRecord {
         process,
         personal_home_key: None,
+        restrictions: Default::default(),
         home_socket: remnant
             .home_socket
             .unwrap_or_else(|| home_socket.to_owned()),

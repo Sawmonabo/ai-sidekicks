@@ -157,6 +157,7 @@ impl CodexSwitchingAccount {
     /// Refuses new work after an ambiguous login or on a service that has
     /// yielded this account to a replacement. A fresh confirmed hand restores it.
     pub(crate) fn check_sign_in(&self, service: &CodexService) -> Result<(), CodexError> {
+        service.check_login_settings()?;
         let blocked = lock(&self.key_admission).blocked.clone();
         let payer = service.provider_account_id();
         if self.withdrawing.is_cancelled()
@@ -508,6 +509,7 @@ impl CodexSwitchingAccount {
             login.rejected = false;
         }
         self.confirm_key(account);
+        service.confirm_login_settings(&connection).await;
         Ok(())
     }
 

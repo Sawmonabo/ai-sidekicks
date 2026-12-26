@@ -40,7 +40,7 @@ use crate::lifecycle::CodexDriver;
 use crate::service::registry::account_home_read::HeldServiceOnHome;
 use crate::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::session::errors::CodexError;
-use crate::transport::connection::CodexAppServerConnection;
+use crate::transport::connection::{CodexAppServerConnection, CodexRequests};
 
 pub(crate) mod accounts;
 pub(crate) mod apps;
@@ -293,12 +293,12 @@ impl Detail {
     }
 }
 
-async fn request<T: DeserializeOwned>(
-    connection: &CodexAppServerConnection,
+async fn request<'a, T: DeserializeOwned>(
+    connection: impl Into<CodexRequests<'a>>,
     method: &str,
     params: Value,
 ) -> Result<T, CodexError> {
-    let raw = connection.request(method, &params).await?;
+    let raw = connection.into().request(method, &params).await?;
     serde_json::from_str(raw.get()).map_err(|error| CodexError::Transport {
         detail: format!("Codex returned an unreadable answer to {method}."),
         cause: Some(Box::new(error)),

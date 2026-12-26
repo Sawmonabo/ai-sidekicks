@@ -611,6 +611,9 @@ impl CodexSwitchingAccount {
             }
             let _gone = session.moved.send(result);
         }
+        if serving {
+            service.confirm_login_settings(connection).await;
+        }
         Ok(serial)
     }
 }

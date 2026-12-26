@@ -2,15 +2,20 @@
 //! are confined to the account. Codex installs the selected versions and reconciles remote apps.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use sidekicks_platforms::{ConditionalWrite, HeldFolder};
 use sidekicks_provider::driver::plugin::inventory::{child, metadata};
 use sidekicks_provider::driver::plugin::plugin_failure;
 use sidekicks_provider::driver::session_pack::MARKETPLACE_PREFIX;
-use sidekicks_std::file::atomic_write::write_file_atomically;
+use sidekicks_std::file::atomic_write::write_and_flush_while;
+use sidekicks_std::file::bounded_read::read_within_ceiling;
+use tokio_util::sync::CancellationToken;
 use toml_edit::{DocumentMut, Item, Table, ser::ValueSerializer};
 
 use super::{INSTALL_RECORD, MARKETPLACES, request};
@@ -19,14 +24,18 @@ use crate::app_server_protocol::{
     PLUGIN_RECONCILE_METHOD,
 };
 use crate::config_read::{
-    CODEX_CONFIG_FILE_NAME, CodexConfigLayerSource, read_codex_config, read_codex_config_file,
+    CODEX_CONFIG_FILE_NAME, CodexConfigLayerSource, read_account_config, read_codex_config,
+    read_codex_config_file,
 };
+use crate::privacy::LaunchSettings;
 use crate::service::home::CodexHomeKind;
+use crate::service::process::LaunchFolders;
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
-use crate::transport::connection::CodexAppServerConnection;
+use crate::transport::connection::{CodexAppServerConnection, CodexRequests};
 
-fn managed(service: &CodexService, personal: &Path) -> bool {
+/// Only a local account copy may follow personal plugin choices.
+pub(crate) fn managed(service: &CodexService, personal: &Path) -> bool {
     let home = service.home();
     // The mounted account home belongs to Windows. A guest sign-in or renewal may use its
     // credential store, but must never replace its plugin choices with the Linux terminal's.
@@ -70,7 +79,12 @@ async fn config(home: &Path) -> Result<Value, CodexError> {
     let settings = read_codex_config_file(&home.join(CODEX_CONFIG_FILE_NAME))
         .await
         .map_err(CodexError::ConfigUnreadable)?
+        .map(|file| file.table)
         .unwrap_or_default();
+    plugin_config(settings)
+}
+
+fn plugin_config(settings: toml::Table) -> Result<Value, CodexError> {
     let settings: toml::Table = settings
         .into_iter()
         .filter(|(key, _)| matches!(key.as_str(), "plugins" | "marketplaces" | "hooks"))
@@ -92,39 +106,75 @@ pub(super) async fn has_plugins(home: &Path) -> Result<bool, CodexError> {
             .is_some_and(|values| !values.is_empty()))
 }
 
-async fn pinned_settings(home: &Path) -> Result<Value, CodexError> {
-    let mut settings = config(home).await?;
-    let root = home.join(MARKETPLACES);
-    tokio::task::spawn_blocking(move || {
-        if let Some(markets) = settings
-            .get_mut("marketplaces")
-            .and_then(Value::as_object_mut)
+/// Prepare only the transferable entries on the disk holding the selected home.
+/// A malformed section cannot stand in for an intentional empty listing.
+pub(crate) fn shared_settings(home: &Path, config: toml::Table) -> Result<Value, CodexError> {
+    let settings = plugin_config(config)?;
+    for section in [
+        settings.get("plugins"),
+        settings.get("marketplaces"),
+        settings["hooks"].get("state"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !section
+            .as_object()
+            .is_some_and(|rows| rows.values().all(Value::is_object))
         {
-            for (name, market) in markets {
-                let Some(folder) = child(&root, name) else {
-                    continue;
-                };
-                let installed = metadata(&folder, INSTALL_RECORD);
-                if market["source"].is_string()
-                    && market["source"] == installed["source"]
-                    && let Some(revision) = installed["revision"].as_str()
-                {
-                    market["ref"] = revision.into();
-                }
+            return Err(invalid_plugin_input());
+        }
+    }
+    if settings
+        .get("hooks")
+        .is_some_and(|hooks| !hooks.is_object())
+    {
+        return Err(invalid_plugin_input());
+    }
+    let mut shared = json!({});
+    follow(&mut shared, &settings);
+    Ok(pinned_settings(&home.join(MARKETPLACES), shared))
+}
+
+fn invalid_plugin_input() -> CodexError {
+    CodexError::Transport {
+        detail: "Couldn't read Codex's plugin settings.".to_owned(),
+        cause: None,
+    }
+}
+
+fn pinned_settings(root: &Path, mut settings: Value) -> Value {
+    if let Some(markets) = settings
+        .get_mut("marketplaces")
+        .and_then(Value::as_object_mut)
+    {
+        for (name, market) in markets {
+            let Some(folder) = child(root, name) else {
+                continue;
+            };
+            let installed = metadata(&folder, INSTALL_RECORD);
+            if market["source"].is_string()
+                && market["source"] == installed["source"]
+                && let Some(revision) = installed["revision"].as_str()
+            {
+                market["ref"] = revision.into();
             }
         }
-        settings
+    }
+    settings
+}
+
+/// Marketplace revisions count as changes, even where the original branch name stays the same.
+pub(super) async fn revision(home: &Path) -> Result<Option<u64>, CodexError> {
+    let settings = config(home).await?;
+    let settings = read_within_ceiling(&home.join(MARKETPLACES), move |root| {
+        Ok(pinned_settings(root, settings))
     })
     .await
     .map_err(|error| CodexError::Transport {
         detail: "Couldn't read Codex's installed marketplaces.".to_owned(),
         cause: Some(Box::new(error)),
-    })
-}
-
-/// Marketplace revisions count as changes, even where the original branch name stays the same.
-pub(super) async fn revision(home: &Path) -> Result<Option<u64>, CodexError> {
-    let settings = pinned_settings(home).await?;
+    })?;
     if settings["plugins"].is_null() && settings["marketplaces"].is_null() {
         return Ok(None);
     }
@@ -176,37 +226,118 @@ fn follow(current: &mut Value, personal: &Value) {
     }
 }
 
-/// Pins the account's marketplaces before Codex starts its automatic upgrades.
+/// Codex follows config links when editing a plugin. Even a retained account
+/// must have an absent file or a regular file with only this name.
+pub(crate) fn has_account_config(parent: &HeldFolder, home: &Path) -> io::Result<bool> {
+    Ok(parent
+        .open_isolated_file(home, Path::new(CODEX_CONFIG_FILE_NAME))?
+        .is_some())
+}
+
+fn open_selected(home: &Path, selected: &LaunchFolders) -> io::Result<HeldFolder> {
+    selected.verify_entry()?;
+    let held = HeldFolder::open(home)?;
+    selected.verify_entry()?;
+    Ok(held)
+}
+
+/// Check the selected native parent and its current child on the same worker.
+pub(crate) async fn has_native_config(service: &CodexService) -> Result<bool, CodexError> {
+    let check = service.launch_check().ok_or_else(invalid_plugin_input)?;
+    if service.dependencies().guest.is_some()
+        || service.selected_home_path(&check.folders).is_none()
+    {
+        return Err(invalid_plugin_input());
+    }
+    read_within_ceiling(&service.home().codex_home, move |home| {
+        has_account_config(&open_selected(home, &check.folders)?, home)
+    })
+    .await
+    .map_err(|error| CodexError::Driver(crate::lifecycle::internal(error)))
+}
+
+/// Pins marketplaces on the disk of the original service selection. A guest
+/// publication uses only the running channel that supplied its settings.
 pub(crate) async fn prepare(
-    service: &CodexService,
-    personal_home: &Path,
+    service: &Arc<CodexService>,
+    settings: &LaunchSettings,
 ) -> Result<(), CodexError> {
-    if !managed(service, personal_home) {
+    if settings.plugins.is_none() {
+        return Ok(());
+    }
+    let personal_home = service.launch_personal_home();
+    let check = service.launch_check().ok_or_else(invalid_plugin_input)?;
+    if !managed(service, &personal_home)
+        || check.is_withdrawn()
+        || service.selected_home_path(&check.folders).is_none()
+    {
+        return Err(invalid_plugin_input());
+    }
+    if let Some(guest) = &service.dependencies().guest {
+        service.verify_plugin_home().await?;
+        service.check_personal_home()?;
+        LaunchSettings::in_guest(service, &personal_home, guest, Some(settings)).await?;
         return Ok(());
     }
     let home = &service.home().codex_home;
-    let mut account = config(home).await?;
+    let selected = check.folders.clone();
+    let parent = read_within_ceiling(home, move |folder| open_selected(folder, &selected))
+        .await
+        .map_err(|error| CodexError::Transport {
+            detail: "Couldn't open this account's plugin folder.".to_owned(),
+            cause: Some(Box::new(error)),
+        })?;
+    let owner = Arc::clone(service);
+    prepare_on_disk(
+        home,
+        parent,
+        settings,
+        &service.dependencies().data_folder,
+        &personal_home,
+        move |_, _| {
+            check.folders.verify_entry()?;
+            if check.is_withdrawn() || owner.personal_home_changed() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        },
+    )
+    .await
+}
+
+/// Update the selected entries, preserving private marketplace and hook state.
+/// A malformed file or changed directory never authorizes replacement.
+pub(crate) async fn prepare_on_disk(
+    home: &Path,
+    parent: HeldFolder,
+    input: &LaunchSettings,
+    data: &Path,
+    personal_home: &Path,
+    verify: impl Fn(&HeldFolder, &Path) -> io::Result<()> + Send + 'static,
+) -> Result<(), CodexError> {
+    let path = home.join(CODEX_CONFIG_FILE_NAME);
+    let personal = input.plugins.as_ref().ok_or_else(invalid_plugin_input)?;
+    let (parent, file) = read_account_config(&path, parent)
+        .await
+        .map_err(CodexError::ConfigUnreadable)?;
+    let (settings, original) = match file {
+        Some(file) => (file.table, Some(file.snapshot)),
+        None => (toml::Table::new(), None),
+    };
+    let mut account = plugin_config(settings)?;
     let before = account.clone();
-    let personal = pinned_settings(personal_home).await?;
-    follow(&mut account, &personal);
+    follow(&mut account, personal);
     if before == account {
         return Ok(());
     }
-    let path = home.join(CODEX_CONFIG_FILE_NAME);
-    let text = match tokio::fs::read_to_string(&path).await {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => {
-            return Err(CodexError::Transport {
-                detail: "Couldn't read this account's plugin settings.".to_owned(),
-                cause: Some(Box::new(error)),
-            });
-        }
-    };
     // A parser error can include the person's configuration.
     let invalid = || CodexError::Transport {
         detail: "Couldn't prepare this account's plugin settings.".to_owned(),
         cause: None,
+    };
+    let text = match &original {
+        Some(file) => std::str::from_utf8(&file.bytes).map_err(|_| invalid())?,
+        None => "",
     };
     let mut document = text
         .parse::<DocumentMut>()
@@ -230,20 +361,55 @@ pub(crate) async fn prepare(
             .map_err(|_invalid_toml| invalid())?;
         hooks.insert("state", Item::Value(state));
     }
-    service.check_personal_home()?;
-    write_file_atomically(&path, document.to_string(), 0o600)
+    let current_source = input
+        .publication_check(data, personal_home)
         .await
-        .map_err(|error| CodexError::Transport {
-            detail: "Couldn't save this account's plugin settings.".to_owned(),
-            cause: Some(Box::new(error)),
-        })
+        .map_err(|error| CodexError::Driver(crate::lifecycle::internal(error)))?;
+    let home = home.to_owned();
+    let cancelled = CancellationToken::new();
+    let _withdraw = cancelled.clone().drop_guard();
+    let rendered = document.to_string();
+    tokio::task::spawn_blocking(move || {
+        let publication = match &original {
+            Some(file) => ConditionalWrite::Replace(file.file()),
+            None => ConditionalWrite::Create(0o600),
+        };
+        let current = || match &original {
+            Some(file) => file.matches_isolated(&parent, &path),
+            None => Ok(parent
+                .open_isolated_file(&home, Path::new(CODEX_CONFIG_FILE_NAME))?
+                .is_none()),
+        };
+        let ready = || {
+            !cancelled.is_cancelled()
+                && current_source()
+                && verify(&parent, &home).is_ok()
+                && !cancelled.is_cancelled()
+        };
+        write_and_flush_while(
+            &path,
+            rendered.as_bytes(),
+            &parent,
+            publication,
+            current,
+            ready,
+        )
+        .map_err(io::Error::other)?
+        .map(|_| ())
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
+    })
+    .await
+    .map_err(io::Error::other)
+    .and_then(|written| written)
+    .map_err(|error| CodexError::Transport {
+        detail: "Couldn't save this account's plugin settings.".to_owned(),
+        cause: Some(Box::new(error)),
+    })
 }
 
-async fn update(
-    service: &CodexService,
-    connection: &CodexAppServerConnection,
-    personal: &Value,
-) -> Result<(), CodexError> {
+// Read the account layer and version from this very service, including in a
+// distribution. No host filesystem access is needed to decide whether to edit it.
+async fn update(connection: CodexRequests<'_>, personal: &Value) -> Result<bool, CodexError> {
     let layer = read_codex_config::<Value>(connection, None, true)
         .await?
         .layers
@@ -265,8 +431,21 @@ async fn update(
     .filter(|(_, key)| before.pointer(key) != after.pointer(key))
     .map(|(key, path)| json!({"keyPath":key,"value":after.pointer(path),"mergeStrategy":"replace"}))
     .collect();
+    if edits.is_empty()
+        && [personal, &before].iter().all(|settings| {
+            settings["plugins"].as_object().is_none_or(|plugins| {
+                plugins.keys().all(|name| {
+                    name.rsplit_once('@')
+                        .is_some_and(|(_, market)| market.starts_with(MARKETPLACE_PREFIX))
+                })
+            }) && settings["marketplaces"]
+                .as_object()
+                .is_none_or(Map::is_empty)
+        })
+    {
+        return Ok(false);
+    }
     if !edits.is_empty() {
-        service.check_personal_connection(connection)?;
         connection
             .request(
                 CONFIG_BATCH_WRITE_METHOD,
@@ -276,16 +455,12 @@ async fn update(
             )
             .await?;
     }
-    Ok(())
+    Ok(true)
 }
 
-async fn upgrade(
-    service: &CodexService,
-    connection: &CodexAppServerConnection,
-) -> Result<(), CodexError> {
+async fn upgrade(connection: CodexRequests<'_>) -> Result<(), CodexError> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        service.check_personal_connection(connection)?;
         let result: Result<Value, _> =
             request(connection, MARKETPLACE_UPGRADE_METHOD, json!({})).await;
         let reason = match &result {
@@ -313,31 +488,26 @@ async fn upgrade(
 pub(crate) async fn refresh(
     service: &CodexService,
     connection: &CodexAppServerConnection,
-    personal_home: &Path,
+    settings: &LaunchSettings,
 ) -> Result<(), CodexError> {
-    if !managed(service, personal_home) {
+    let Some(personal) = &settings.plugins else {
+        return Ok(());
+    };
+    // An empty local pair has no layer to update or plugin list to reconcile.
+    // Missing and unreadable are distinct. Never inspect a guest via a host name.
+    if personal.as_object().is_some_and(Map::is_empty)
+        && service.dependencies().guest.is_none()
+        && !has_native_config(service).await?
+    {
+        return service.check_personal_connection(connection);
+    }
+    let guards = [service.plugin_withdrawal()];
+    let connection = CodexRequests::for_plugins(connection, service, settings, &guards);
+    if !update(connection, personal).await? {
         return Ok(());
     }
-    let personal = pinned_settings(personal_home).await?;
-    let account = config(&service.home().codex_home).await?;
-    if [&personal, &account].iter().all(|settings| {
-        settings["plugins"].as_object().is_none_or(|plugins| {
-            plugins.keys().all(|name| {
-                name.rsplit_once('@')
-                    .is_some_and(|(_, market)| market.starts_with(MARKETPLACE_PREFIX))
-            })
-        }) && settings["marketplaces"]
-            .as_object()
-            .is_none_or(Map::is_empty)
-    }) {
-        return Ok(());
-    }
-    service.check_personal_connection(connection)?;
-    update(service, connection, &personal).await?;
-    service.check_personal_connection(connection)?;
     let reconciliation: Value = request(connection, PLUGIN_RECONCILE_METHOD, json!({})).await?;
-    upgrade(service, connection).await?;
-    service.check_personal_connection(connection)?;
+    upgrade(connection).await?;
     let listed: Value = request(
         connection,
         PLUGIN_LIST_METHOD,

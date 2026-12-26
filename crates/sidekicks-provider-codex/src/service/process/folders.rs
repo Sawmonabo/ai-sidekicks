@@ -4,6 +4,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::Spawner;
 use sidekicks_provider::account::read_folder::{ReadFolder, ReadFolderSelection};
@@ -12,13 +13,16 @@ use sidekicks_provider::wsl::{self, GuestHome};
 use sidekicks_std::file::run_on_blocking_thread;
 use tokio_util::sync::CancellationToken;
 
+use crate::privacy::LaunchSettings;
 use crate::service::home::{CodexHomes, PersonalHome};
 use crate::service::registry::CodexHomeResolver;
 use crate::service::registry::account_home_read::RemovedHome;
+use crate::service::supervisor::CodexService;
 
 /// The login that supplied the native service's personal settings before dispatch.
 pub(crate) struct PersonalLaunchCheck {
-    homes: Arc<CodexHomes>,
+    homes: Option<Arc<CodexHomes>>,
+    settings: Option<(Arc<CodexService>, LaunchSettings)>,
     selected: PathBuf,
 }
 
@@ -53,14 +57,41 @@ impl PersonalLaunchCheck {
             return None;
         };
         Some(Self {
-            homes: Arc::clone(homes),
+            homes: Some(Arc::clone(homes)),
+            settings: None,
             selected,
         })
     }
 
+    /// A managed launch rechecks its original choices after any spawner queue wait.
+    pub(in crate::service) fn for_service(
+        service: &Arc<CodexService>,
+        settings: &LaunchSettings,
+        selected: PathBuf,
+    ) -> Self {
+        Self {
+            homes: match &service.dependencies().personal_home {
+                PersonalHome::Native(homes) => Some(Arc::clone(homes)),
+                _ => None,
+            },
+            settings: Some((Arc::clone(service), settings.clone())),
+            selected,
+        }
+    }
+
+    /// A checked job can yield the spawner while the selected disk answers.
+    pub(super) fn take_settings(&mut self) -> Option<BoxFuture<'static, io::Result<()>>> {
+        let (service, settings) = self.settings.take()?;
+        Some(Box::pin(async move {
+            settings.verify(&service).await.map_err(io::Error::other)
+        }))
+    }
+
     /// Refuse a login change while this launch waited on the log or the native spawner.
     pub(super) fn verify(&self) -> io::Result<()> {
-        if self.homes.terminal_reach_home().codex_home.as_os_str() != self.selected.as_os_str() {
+        if let Some(homes) = &self.homes
+            && homes.terminal_reach_home().codex_home.as_os_str() != self.selected.as_os_str()
+        {
             return Err(io::ErrorKind::Interrupted.into());
         }
         Ok(())

@@ -201,6 +201,8 @@ impl Renewal {
                 })),
             )
             .await;
-        owner.settle_login(receipt).map(|()| true)
+        owner.settle_login(receipt)?;
+        service.confirm_login_settings(&self.connection).await;
+        Ok(true)
     }
 }

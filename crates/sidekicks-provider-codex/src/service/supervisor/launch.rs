@@ -87,7 +87,10 @@ impl CodexService {
         Ok((rules, path, folders, payment))
     }
 
-    fn selected_home_path(&self, folders: &LaunchFolders) -> Option<(PathRules, String)> {
+    pub(crate) fn selected_home_path(
+        &self,
+        folders: &LaunchFolders,
+    ) -> Option<(PathRules, String)> {
         let home = &self.home.codex_home;
         if let Some(guest) = &self.dependencies.guest {
             let selected = match folders {
@@ -146,10 +149,6 @@ impl CodexService {
             .iter()
             .chain(&self.config_overrides)
             .cloned()
-            .chain(
-                self.uses_skill_packs()
-                    .then(|| "features.plugins=true".to_owned()),
-            )
             .collect()
     }
 

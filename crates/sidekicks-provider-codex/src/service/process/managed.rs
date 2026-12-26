@@ -26,19 +26,30 @@ use super::{
 pub(in crate::service) async fn start_managed_codex_service(
     spawner: &Spawner,
     child_records: &Arc<dyn DaemonChildRecords>,
-    launch: CodexProcessLaunch,
+    mut launch: CodexProcessLaunch,
     socket: Arc<PrivateSocket>,
 ) -> Result<ManagedCodexService, ChildLaunchFailure> {
+    let settings = launch
+        .personal
+        .as_mut()
+        .and_then(super::PersonalLaunchCheck::take_settings);
     let (mut command, check) = launch.into_command(spawner);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let selected = Arc::clone(&socket);
-    let started = spawn_recorded_child(spawner, child_records, command, None, None, move |_, _| {
-        selected.dispatch()?;
-        check()
-    })
+    let started = spawn_recorded_child(
+        spawner,
+        child_records,
+        command,
+        None,
+        settings,
+        move |_, _| {
+            selected.dispatch()?;
+            check()
+        },
+    )
     .await;
     let RecordedChild { child, record } = match started {
         Ok(child) => child,

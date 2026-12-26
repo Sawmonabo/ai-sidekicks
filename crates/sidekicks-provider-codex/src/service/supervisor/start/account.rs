@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::app_server_protocol::ENVIRONMENT_ADD_METHOD;
 use crate::exec_relay::compose_codex_executor_arguments;
+use crate::privacy::LaunchSettings;
 use crate::service::home::{CodexHomeKind, CodexServiceKind};
 use crate::service::process::{LaunchFolders, PersonalLaunchCheck, ServiceLaunchCheck};
 use crate::service::record::LockedServiceRecord;
@@ -103,7 +104,7 @@ impl CodexService {
     }
 
     /// The same evidence stays bound across starts and shared reads.
-    pub(in crate::service) fn launch_check(&self) -> Option<ServiceLaunchCheck> {
+    pub(crate) fn launch_check(&self) -> Option<ServiceLaunchCheck> {
         Some(self.launch_check_for(self.launch_folders.get()?.clone()))
     }
 
@@ -126,6 +127,7 @@ pub(super) async fn start_relayed_service(
     launch: u64,
     cancel: &CancellationToken,
     executable: &ResolvedProviderExecutable,
+    settings: &LaunchSettings,
     selected: Option<&ProviderAccountId>,
 ) -> Result<StartedService, StartFailure> {
     let relay = service.exec_relay_or_insert_with(|| compose_exec_relay(service));
@@ -159,9 +161,9 @@ pub(super) async fn start_relayed_service(
         return Err(start_stood_down());
     }
     let started = if executable.guest.is_some() {
-        start_own_child_service(service, launch, cancel, executable, None).await?
+        start_own_child_service(service, launch, cancel, executable, settings, None).await?
     } else {
-        start_account_home_service(service, launch, cancel, executable).await?
+        start_account_home_service(service, launch, cancel, executable, settings).await?
     };
     let deadline = tokio::time::Instant::now() + dependencies.startup_timeout;
     let hands_login = service.uses_handed_login();
@@ -237,6 +239,7 @@ async fn start_account_home_service(
     launch: u64,
     cancel: &CancellationToken,
     executable: &ResolvedProviderExecutable,
+    settings: &LaunchSettings,
 ) -> Result<StartedService, StartFailure> {
     let deadline = tokio::time::Instant::now() + service.dependencies().startup_timeout;
     let (locked, settled) = while_starting(cancel, deadline, async {
@@ -246,7 +249,7 @@ async fn start_account_home_service(
                 start_failed("The Codex service's record could not be named.", error)
             })?;
         let locked = lock_record(record_file).await?;
-        let settled = settle_account_records(service, &locked).await?;
+        let settled = settle_account_records(service, &locked, settings).await?;
         Ok((locked, settled))
     })
     .await?;
@@ -279,6 +282,7 @@ async fn start_account_home_service(
         let process_launch = compose_launch(
             service,
             executable,
+            settings,
             service.launch_config_overrides(),
             &socket,
         )
@@ -332,6 +336,7 @@ async fn start_account_home_service(
 async fn settle_account_records(
     service: &CodexService,
     locked: &Arc<LockedServiceRecord>,
+    settings: &LaunchSettings,
 ) -> Result<KeptRecordsOutcome, StartFailure> {
     let kept = if service.socket.is_home_socket() && service.physical_socket().is_none() {
         read_kept_records(locked).await?
@@ -346,16 +351,23 @@ async fn settle_account_records(
     let (running, _ended_services) = sort_kept_records(kept, service.socket_path()).await?;
     // A rejoin cannot replace command-line privacy switches. Let the previous process
     // drain its active turns and launch beside it if it still owns the socket.
-    service.check_personal_home()?;
     let personal = provider_home_key(&service.launch_personal_home());
-    let joined = find_joinable(&running, locked.file())
-        .filter(|(index, _)| running[*index].record.personal_home_key.as_ref() == Some(&personal));
+    let joined = find_joinable(&running, locked.file()).filter(|(index, _)| {
+        let record = &running[*index].record;
+        record.personal_home_key.as_ref() == Some(&personal)
+            && record.restrictions == settings.restrictions
+    });
     let (join, drained) = join_one_drain_others(service, running, joined).await?;
     let holds_own_socket = drained
         .iter()
         .any(|drained| drained.record_file == *locked.file());
     Ok(match join {
-        Some(join) => join,
+        Some(join) => {
+            // A drain can outlast the settings decision. Check the selected
+            // account and its config file before initializing this connection.
+            settings.verify(service).await?;
+            join
+        }
         None if holds_own_socket => KeptRecordsOutcome::LaunchBeside,
         None => KeptRecordsOutcome::LaunchOnHome,
     })

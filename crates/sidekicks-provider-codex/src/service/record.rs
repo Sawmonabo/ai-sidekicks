@@ -29,6 +29,7 @@ use sidekicks_std::missing_entry::MissingEntry as _;
 use tokio_util::sync::CancellationToken;
 
 use crate::lifecycle::CODEX_SERVICE_STARTUP_TIMEOUT;
+use crate::privacy::LaunchRestrictions;
 
 /// The folder in the data folder that holds the lasting services' records.
 pub(crate) const RECORD_FOLDER_NAME: &str = "codex-services";
@@ -54,6 +55,8 @@ pub(crate) struct LastingServiceRecord {
     /// Key of the personal folder selected for this process. An unknown folder cannot
     /// authorize reuse of an account's launch switches.
     pub(crate) personal_home_key: Option<String>,
+    /// Negative switches applied before initialization. Rejoining cannot change them.
+    pub(crate) restrictions: LaunchRestrictions,
     /// Where the service's socket really is, which the home's link names while the service holds
     /// it; `None` from the launch until the service answers on it.
     pub(crate) physical_socket: Option<PathBuf>,
@@ -136,6 +139,7 @@ impl LastingServiceRecord {
             process,
             home_socket,
             personal_home_key: None,
+            restrictions: LaunchRestrictions::default(),
             physical_socket: None,
             is_draining: false,
             is_replaced: false,

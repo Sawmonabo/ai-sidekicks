@@ -266,13 +266,16 @@ impl ScriptedCodexService {
             at: std::time::Instant::now(),
             kind,
         });
-        let SupervisorState::Up { dial, .. } = supervision.state() else {
+        let SupervisorState::Up { dial, launch, .. } = supervision.state() else {
             panic!("the started service is up");
         };
         assert_eq!(
             *dial, SCRIPTED_DIAL,
             "the scripted connection is the one up"
         );
+        let ticket = *launch;
+        drop(supervision);
+        self.service.remember_settings(ticket, &Default::default());
     }
 
     /// Publishes the service up again on `connection`.

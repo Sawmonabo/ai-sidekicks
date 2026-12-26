@@ -1,79 +1,225 @@
-//! The person's analytics and feedback choices for Codex service launches.
+//! Personal input for a managed Codex launch. A positive setting in the user's layer
+//! never authorizes a positive command-line override of a restriction on the target.
 
-use std::error::Error;
+use std::io;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sidekicks_platforms::DirectoryIdentity;
+use sidekicks_provider::installation::UpdateSource;
+use sidekicks_std::file::bounded_read::read_within_ceiling;
 
-use crate::config_read::{CODEX_CONFIG_FILE_NAME, CodexConfigFileError, read_codex_config_file};
+use crate::config_read::{
+    CODEX_CONFIG_FILE_NAME, CodexConfigFileError, read_codex_config, read_config_on_worker,
+    read_feature_switch,
+};
+use crate::plugins::accounts;
+use crate::session::errors::CodexError;
+use crate::transport::connection::CodexAppServerConnection;
 
-const ANALYTICS_TABLE: &str = "analytics";
-const FEEDBACK_TABLE: &str = "feedback";
-const ENABLED_KEY: &str = "enabled";
-
-/// Each privacy switch is absent if missing or mistyped in the person's Codex configuration.
+/// The negative switches fixed for a process's lifetime, including through a rejoin.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct CodexPrivacyReading {
-    analytics_enabled: Option<bool>,
-    feedback_enabled: Option<bool>,
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct LaunchRestrictions {
+    no_analytics: bool,
+    no_feedback: bool,
+    /// Leave the account copy untouched and keep its plugins off until a readable launch.
+    pub(crate) no_plugins: bool,
 }
 
-/// Reads each valid privacy choice from the person's own `config.toml` before launch.
-/// An absent, unreadable or unparsable file supplies no overrides.
-pub(crate) async fn read_codex_privacy(personal_home: &Path) -> CodexPrivacyReading {
-    let path = personal_home.join(CODEX_CONFIG_FILE_NAME);
-    read_privacy_switches(&path).await.unwrap_or_else(|error| {
-        tracing::warn!(
-            error = &error as &(dyn Error + 'static),
-            "the person's Codex privacy choices were not read, so none is passed to the start"
-        );
-        CodexPrivacyReading::default()
-    })
+/// The only personal data that crosses the guest boundary for launch preparation.
+/// Omitted plugin input must not replace any stored choice or authorize old approvals.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct LaunchSettings {
+    /// Restrictions to install before initialize and confirm before admission.
+    pub(crate) restrictions: LaunchRestrictions,
+    /// Only the shared plugin, marketplace and hook approval entries, if available.
+    pub(crate) plugins: Option<Value>,
+    /// A guest writes only on the directory it identified before the first read.
+    pub(crate) destination: Option<DirectoryIdentity>,
 }
 
-impl CodexPrivacyReading {
-    /// Carries explicit choices into the launch and leaves unset switches to Codex.
-    pub(crate) fn config_overrides(self) -> Vec<String> {
-        [
-            (ANALYTICS_TABLE, self.analytics_enabled),
-            (FEEDBACK_TABLE, self.feedback_enabled),
-        ]
-        .into_iter()
-        .filter_map(|(table, value)| {
-            value.map(|is_enabled| format!("{table}.{ENABLED_KEY}={is_enabled}"))
+impl LaunchSettings {
+    /// Read on the selected disk once. A file that cannot establish consent disables
+    /// reporting, but does not turn a configuration error into a permission refusal.
+    pub(crate) async fn on_disk(
+        data: &Path,
+        personal: &Path,
+        with_plugins: bool,
+    ) -> io::Result<Self> {
+        let path = personal.join(CODEX_CONFIG_FILE_NAME);
+        let reading = match UpdateSource::is_managed_native_profile(data, &path).await {
+            Ok(true) => return Err(io::ErrorKind::PermissionDenied.into()),
+            Ok(false) => {
+                read_within_ceiling(personal, move |home| {
+                    Ok(Self::read_on_worker(home, with_plugins))
+                })
+                .await
+            }
+            Err(failure) => Err(failure),
+        };
+        reading
+            .unwrap_or_else(|failure| Err(CodexConfigFileError::Read { path, failure }))
+            .or_else(|error| {
+                tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "the personal Codex settings could not be read, disabling reporting"
+                );
+                Ok(Self {
+                    restrictions: LaunchRestrictions {
+                        no_analytics: true,
+                        no_feedback: true,
+                        no_plugins: with_plugins,
+                    },
+                    plugins: None,
+                    destination: None,
+                })
+            })
+    }
+
+    /// Reuse the same interpretation after staging the atomic file. Recheck
+    /// permission for the resolved source before allowing the worker to read it.
+    pub(crate) async fn publication_check(
+        &self,
+        data: &Path,
+        personal: &Path,
+    ) -> io::Result<impl FnOnce() -> bool + Send + 'static + use<>> {
+        let path = personal.join(CODEX_CONFIG_FILE_NAME);
+        let selected = read_within_ceiling(&path, UpdateSource::profile_location).await?;
+        if UpdateSource::is_managed_native_profile(data, &selected).await? {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let expected = self.clone();
+        let personal = personal.to_owned();
+        Ok(move || {
+            UpdateSource::profile_location(&path).is_ok_and(|actual| actual == selected)
+                && Self::read_on_worker(&personal, true).is_ok_and(|current| {
+                    current.restrictions == expected.restrictions
+                        && current.plugins == expected.plugins
+                })
         })
-        .collect()
+    }
+
+    fn read_on_worker(personal: &Path, with_plugins: bool) -> Result<Self, CodexConfigFileError> {
+        let path = personal.join(CODEX_CONFIG_FILE_NAME);
+        let config = read_config_on_worker(&path)?
+            .map(|file| file.table)
+            .unwrap_or_default();
+        let mut restrictions = LaunchRestrictions {
+            no_analytics: disabled(&config, &path, "analytics"),
+            no_feedback: disabled(&config, &path, "feedback"),
+            no_plugins: false,
+        };
+        let plugins = if with_plugins {
+            match accounts::shared_settings(personal, config) {
+                Ok(settings) => Some(settings),
+                Err(error) => {
+                    tracing::warn!(
+                        error = &error as &dyn std::error::Error,
+                        "the personal Codex plugins could not be selected"
+                    );
+                    restrictions.no_plugins = true;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Ok(Self {
+            restrictions,
+            plugins,
+            destination: None,
+        })
     }
 }
 
-async fn read_privacy_switches(path: &Path) -> Result<CodexPrivacyReading, CodexConfigFileError> {
-    let Some(config) = read_codex_config_file(path).await? else {
-        return Ok(CodexPrivacyReading::default());
+fn disabled(config: &toml::Table, path: &Path, name: &str) -> bool {
+    let Some(section) = config.get(name) else {
+        return false;
     };
-    let mistyped = |key: String| {
-        let error = CodexConfigFileError::Mistyped {
-            path: path.to_path_buf(),
-            key,
+    let key = if let Some(table) = section.as_table() {
+        let Some(value) = table.get("enabled") else {
+            return false;
         };
-        tracing::warn!(
-            error = &error as &(dyn Error + 'static),
-            "skipping a mistyped Codex privacy setting"
-        );
-        None
+        if let Some(enabled) = value.as_bool() {
+            return !enabled;
+        }
+        format!("{name}.enabled")
+    } else {
+        name.to_owned()
     };
-    let switch = |table_name: &str| {
-        let Some(table) = config.get(table_name)?.as_table() else {
-            return mistyped(table_name.to_owned());
-        };
-        table
-            .get(ENABLED_KEY)?
-            .as_bool()
-            .or_else(|| mistyped(format!("{table_name}.{ENABLED_KEY}")))
+    let error = CodexConfigFileError::Mistyped {
+        path: path.to_path_buf(),
+        key,
     };
-    Ok(CodexPrivacyReading {
-        analytics_enabled: switch(ANALYTICS_TABLE),
-        feedback_enabled: switch(FEEDBACK_TABLE),
-    })
+    tracing::warn!(
+        error = &error as &dyn std::error::Error,
+        "disabling a mistyped Codex privacy setting"
+    );
+    true
+}
+
+#[derive(Deserialize)]
+struct EffectivePrivacy {
+    analytics: Option<Switch>,
+    feedback: Option<Switch>,
+}
+
+#[derive(Deserialize)]
+struct Switch {
+    enabled: Option<bool>,
+}
+
+impl LaunchRestrictions {
+    /// A login may add restrictions, but cannot relax the process's original denials.
+    pub(crate) fn including(self, other: Self) -> Self {
+        Self {
+            no_analytics: self.no_analytics || other.no_analytics,
+            no_feedback: self.no_feedback || other.no_feedback,
+            no_plugins: self.no_plugins || other.no_plugins,
+        }
+    }
+
+    /// Apply last, before the server can report its initialization.
+    pub(crate) fn config_overrides(self) -> impl Iterator<Item = String> {
+        [
+            (self.no_analytics, "analytics.enabled=false"),
+            (self.no_feedback, "feedback.enabled=false"),
+        ]
+        .into_iter()
+        .filter(|(disabled, _)| *disabled)
+        .map(|(_, setting)| setting.to_owned())
+    }
+
+    /// Query only the authorized target. Its effective config includes exact
+    /// requirements and exposes feedback alongside analytics as a flattened key.
+    pub(crate) async fn confirm(
+        self,
+        connection: &CodexAppServerConnection,
+    ) -> Result<(), CodexError> {
+        if self.no_analytics || self.no_feedback {
+            let config = read_codex_config::<EffectivePrivacy>(connection, None, false)
+                .await?
+                .config;
+            if (self.no_analytics && config.analytics.and_then(|a| a.enabled) != Some(false))
+                || (self.no_feedback && config.feedback.and_then(|f| f.enabled) != Some(false))
+            {
+                return Err(CodexError::Transport {
+                    detail: "Codex could not confirm the requested privacy settings.".to_owned(),
+                    cause: None,
+                });
+            }
+        }
+        if self.no_plugins && read_feature_switch(connection, None, "plugins").await? != Some(false)
+        {
+            return Err(CodexError::Transport {
+                detail: "Codex could not confirm that plugins are off.".to_owned(),
+                cause: None,
+            });
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

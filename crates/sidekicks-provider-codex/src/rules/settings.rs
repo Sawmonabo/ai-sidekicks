@@ -16,8 +16,9 @@ use sidekicks_contracts::provider::settings::rules::{
     ProviderStandingRuleId, ProviderStandingRuleRevokeOutcome,
 };
 use sidekicks_platforms::wsl::{guest_environment, guest_folders};
-use sidekicks_platforms::{PathRules, distribution_of};
+use sidekicks_platforms::{DirectoryIdentity, HeldFolder, PathRules, distribution_of};
 use sidekicks_policy::ask_rule::ProviderAskRule;
+use sidekicks_provider::account::credential_home::{check_managed_home, home_path};
 use sidekicks_provider::driver::contract::error::{DriverError, read_provider_words};
 use sidekicks_provider::driver::contract::rules::{
     GuestFileServices, ProviderRules, RuleFileRequest, RuleProject, RuleReading, RuleRefusal,
@@ -39,12 +40,13 @@ use crate::config_read::{CodexConfigRead, read_codex_config, read_codex_requirem
 use crate::delivery::asks::{CodexProjectRules, save_project_rule};
 use crate::lifecycle::{CodexDriver, internal};
 use crate::mcp::config::distribution::{ProjectReply, ProjectRequest};
-use crate::privacy::{CodexPrivacyReading, read_codex_privacy};
-use crate::service::home::personal_home;
-use crate::service::registry::personal_folder;
+use crate::plugins::accounts;
+use crate::privacy::LaunchSettings;
+use crate::service::home::{CodexHomeKind, CodexServiceKind, personal_home};
 use crate::service::registry::personal_folder::read::{
     FolderReading, PersonalFolderRead, ReadFolderAction, check_guest_personal_folder,
 };
+use crate::service::registry::{personal_folder, switching_home};
 use crate::service::supervisor::{CodexService, CodexServiceDependencies};
 use crate::session::errors::{CodexError, read_codex_failure_words};
 
@@ -63,7 +65,12 @@ struct Files {
 
 #[derive(Serialize, Deserialize)]
 enum Request {
-    Privacy(PathBuf),
+    LaunchSettings {
+        selected: PathBuf,
+        destination: Option<PluginHome>,
+        prepare: Option<LaunchSettings>,
+    },
+    PersonalSkills(PathBuf),
     Folder(ReadFolderAction),
     Mcp(ProjectRequest),
     List(Files),
@@ -75,29 +82,147 @@ enum Request {
     },
 }
 
-impl CodexPrivacyReading {
-    /// Read the person's settings on the system that owns them. A guest launch
-    /// needs its selected live channel even if the privacy file itself is absent.
+// A guest may edit only its own selected service directory, never a supplied path.
+#[derive(Serialize, Deserialize)]
+enum PluginHome {
+    Account(ProviderAccountId),
+    Switching,
+}
+
+impl PluginHome {
+    fn path(&self, data: &Path) -> PathBuf {
+        match self {
+            Self::Account(id) => home_path(data, id),
+            Self::Switching => switching_home(data),
+        }
+    }
+}
+
+fn changed_settings() -> CodexError {
+    CodexError::Transport {
+        detail: "Codex's selected settings changed.".to_owned(),
+        cause: None,
+    }
+}
+
+async fn running_guest<T: DeserializeOwned>(
+    service: &CodexService,
+    guest: &GuestHome,
+    request: Request,
+) -> Result<T, CodexError> {
+    RuleFileRequest::send_if_running(
+        &service.dependencies().spawner,
+        GuestTarget::Selected(guest),
+        DESCRIPTOR.provider_id(),
+        &request,
+    )
+    .await
+    .map_err(CodexError::Driver)?
+    .ok_or_else(changed_settings)
+}
+
+impl LaunchSettings {
+    /// Only the independent terminal service loads its own file without a daemon
+    /// override. A transient personal read must retain opt-outs through config fallback.
     pub(crate) async fn for_launch(
-        services: &CodexServiceDependencies,
+        service: &CodexService,
         personal: &Path,
     ) -> Result<Self, CodexError> {
+        if service.home().kind == CodexHomeKind::PersonalFolder
+            && service.kind() != CodexServiceKind::Transient
+        {
+            return Ok(Self::default());
+        }
+        service.check_personal_home()?;
+        let services = service.dependencies();
+        let with_plugins = accounts::managed(service, personal);
         let Some(guest) = &services.guest else {
-            return Ok(read_codex_privacy(personal).await);
+            return Self::on_disk(&services.data_folder, personal, with_plugins)
+                .await
+                .map_err(|error| CodexError::Driver(internal(error)));
         };
-        RuleFileRequest::send_if_running(
-            &services.spawner,
-            GuestTarget::Selected(guest),
-            DESCRIPTOR.provider_id(),
-            &Request::Privacy(personal_folder(guest)),
-        )
-        .await
-        .map_err(CodexError::Driver)?
-        .ok_or_else(|| CodexError::Transport {
-            detail: "The distribution disconnected before Codex could read its privacy settings."
-                .to_owned(),
-            cause: None,
-        })
+        Self::in_guest(service, personal, guest, None).await
+    }
+
+    /// Compare the original denials and transferable entries, including removed
+    /// approvals and missing settings. Ignore unrelated personal preferences.
+    pub(crate) async fn verify(&self, service: &CodexService) -> Result<(), CodexError> {
+        let personal = service.launch_personal_home();
+        let current = Self::for_launch(service, &personal).await?;
+        if current != *self {
+            return Err(changed_settings());
+        }
+        if accounts::managed(service, &personal) {
+            service.verify_plugin_home().await?;
+        }
+        service.check_personal_home()
+    }
+
+    /// Dispatch once to the selected running guest. An interrupted write is not replayed.
+    pub(crate) async fn in_guest(
+        service: &CodexService,
+        personal: &Path,
+        guest: &GuestHome,
+        prepare: Option<&Self>,
+    ) -> Result<Self, CodexError> {
+        let selected = personal_folder(guest);
+        if guest.host_path(&selected) != personal {
+            return Err(changed_settings());
+        }
+        let destination = if accounts::managed(service, personal) {
+            let check = service.launch_check().ok_or_else(changed_settings)?;
+            let (_, path) = service
+                .selected_home_path(&check.folders)
+                .ok_or_else(changed_settings)?;
+            let target = service
+                .home()
+                .provider_account_id()
+                .cloned()
+                .map_or(PluginHome::Switching, PluginHome::Account);
+            if check.is_withdrawn()
+                || PathRules::NATIVE.posix_form(&target.path(&guest.data)) != path
+            {
+                return Err(changed_settings());
+            }
+            Some(target)
+        } else {
+            None
+        };
+        let request = running_guest(
+            service,
+            guest,
+            Request::LaunchSettings {
+                selected,
+                destination,
+                prepare: prepare.cloned(),
+            },
+        );
+        if prepare.is_none() {
+            return request.await;
+        }
+        // Dropping the stream cancels guest dispatch and its pending publication.
+        // A write already past that point is never replayed on a lost reply.
+        tokio::select! {
+            biased;
+            () = service.plugin_withdrawal().cancelled() => Err(changed_settings()),
+            result = request => result,
+        }
+    }
+}
+
+impl CodexService {
+    /// Only the live distribution may inspect its personal skill folder.
+    pub(crate) async fn has_personal_skills(&self, personal: &Path) -> Result<bool, CodexError> {
+        if let Some(guest) = &self.dependencies().guest {
+            let selected = personal_folder(guest);
+            if guest.host_path(&selected) != personal {
+                return Err(changed_settings());
+            }
+            return running_guest(self, guest, Request::PersonalSkills(selected)).await;
+        }
+        tokio::fs::try_exists(personal.join("skills"))
+            .await
+            .map_err(|error| CodexError::Driver(internal(error)))
     }
 }
 
@@ -473,11 +598,75 @@ pub fn serve_rule_files(
 ) -> BoxFuture<'static, io::Result<Result<Value, RuleRefusal>>> {
     Box::pin(async move {
         match serde_json::from_value(input)? {
-            Request::Privacy(selected) => {
+            Request::LaunchSettings {
+                selected,
+                destination,
+                prepare,
+            } => {
+                let (personal, _) = guest_personal_home(&services)?;
+                check_guest_personal_folder(&selected, &personal)?;
+                let folders = guest_folders(&services.spawner)?;
+                let mut settings =
+                    LaunchSettings::on_disk(&folders.data, &personal, destination.is_some())
+                        .await?;
+                let target = if let Some(destination) = destination {
+                    let data = folders.data.clone();
+                    let path = destination.path(&data);
+                    Some(
+                        sidekicks_std::file::bounded_read::read_within_ceiling(
+                            &path,
+                            move |folder| {
+                                if let PluginHome::Account(id) = &destination
+                                    && !check_managed_home(&data, id, folder, Some(&DESCRIPTOR))?
+                                {
+                                    return Err(io::ErrorKind::NotFound.into());
+                                }
+                                let held = HeldFolder::open_stored(&data, folder)?;
+                                let identity = DirectoryIdentity::read(folder)?;
+                                held.require_identity(folder, identity)?;
+                                accounts::has_account_config(&held, folder)?;
+                                Ok((folder.to_owned(), held, identity))
+                            },
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                };
+                settings.destination = target.as_ref().map(|(_, _, id)| *id);
+                if let Some(expected) = prepare {
+                    if settings != expected {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    let (home, held, identity) = target.ok_or(io::ErrorKind::InvalidInput)?;
+                    let runtime = folders.clone();
+                    let original = personal.clone();
+                    let data = runtime.data.clone();
+                    accounts::prepare_on_disk(
+                        &home,
+                        held,
+                        &settings,
+                        &data,
+                        &personal,
+                        move |held, home| {
+                            runtime.verify()?;
+                            check_guest_personal_folder(
+                                &original,
+                                &guest_personal_home(&services)?.0,
+                            )?;
+                            held.require_identity(home, identity)
+                        },
+                    )
+                    .await
+                    .map_err(io::Error::other)?;
+                }
+                Ok(Ok(serde_json::to_value(settings)?))
+            }
+            Request::PersonalSkills(selected) => {
                 let (personal, _) = guest_personal_home(&services)?;
                 check_guest_personal_folder(&selected, &personal)?;
                 Ok(Ok(serde_json::to_value(
-                    read_codex_privacy(&personal).await,
+                    tokio::fs::try_exists(personal.join("skills")).await?,
                 )?))
             }
             Request::Mcp(request) => {

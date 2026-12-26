@@ -350,6 +350,7 @@ impl CodexSwitchingAccount {
             .await?;
         // The refused switch moved no bindings. Once the original payer is confirmed,
         // let each conversation replace the tool grant lost at sign-out.
+        service.confirm_login_settings(connection).await;
         drop(change);
         for session in service
             .attached_sessions()
@@ -538,6 +539,7 @@ impl CodexSwitchingAccount {
                 .watch
                 .send(result.map(|_| FirstRequestAfterMove::HandedBack));
         }
+        service.confirm_login_settings(connection).await;
         Ok(())
     }
 }

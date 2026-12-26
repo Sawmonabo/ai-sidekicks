@@ -140,8 +140,15 @@ pub(super) async fn start_terminal_service(
         }
         let vacancy =
             reserved.ok_or_else(|| socket_unreached(io::ErrorKind::NotConnected.into()))?;
-        return super::start_own_child_service(service, launch, cancel, executable, Some(vacancy))
-            .await;
+        return super::start_own_child_service(
+            service,
+            launch,
+            cancel,
+            executable,
+            &Default::default(),
+            Some(vacancy),
+        )
+        .await;
     }
     if let Some(vacancy) = vacancy {
         return launch_terminal_service(
@@ -303,7 +310,14 @@ pub(super) async fn launch_terminal_service(
     let prepare = async {
         let mut overrides = service.launch_config_overrides();
         let hooks = TerminalHooks::prepare(service, &mut overrides).await?;
-        let process_launch = compose_launch(service, executable, overrides, launch_socket).await?;
+        let process_launch = compose_launch(
+            service,
+            executable,
+            &Default::default(),
+            overrides,
+            launch_socket,
+        )
+        .await?;
         let log_file = name_lasting_log_file(service).await?;
         if check_and_clear_socket(launch_socket, &start_lock, None)
             .await

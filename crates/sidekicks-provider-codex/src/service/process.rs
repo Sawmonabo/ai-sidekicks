@@ -238,7 +238,14 @@ impl CodexProcessLaunch {
             progress,
             ..selection
         };
+        let settings = self
+            .personal
+            .as_mut()
+            .and_then(PersonalLaunchCheck::take_settings);
         let before_dispatch = async {
+            if let Some(settings) = settings {
+                settings.await?;
+            }
             if let Some(check) = &check
                 && matches!(
                     check.folders,
@@ -653,8 +660,12 @@ pub(crate) async fn start_lasting_codex_service(
     let cancel = cancel.clone();
     let worker = spawner.clone();
     let selected_log = Arc::clone(&log);
+    let settings = launch
+        .personal
+        .as_mut()
+        .and_then(PersonalLaunchCheck::take_settings);
     let started = spawner
-        .run(move || {
+        .run_checked(settings, move || {
             selected_log.verify()?;
             verify_native_launch(
                 &worker,

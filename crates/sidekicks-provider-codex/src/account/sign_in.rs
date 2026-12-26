@@ -55,6 +55,7 @@ use crate::auth_status::{
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::registry::account_home_read::HeldServiceOnHome;
 use crate::service::supervisor::CodexServiceId;
+use crate::service::supervisor::personal_home::LoginCheck;
 use crate::session::errors::{CodexError, CodexUnansweredCause};
 use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
 use crate::transport::login_notices::{LoginNotice, LoginNotices};
@@ -140,15 +141,22 @@ struct CodexSignInInput {
 // A cancel of a running login, answered on its own channel.
 struct CancelInput(oneshot::Sender<Result<SignInAttemptCancelStatus, CodexError>>);
 
+// The hold and the admission check belong to the same service through
+// rejection, cancellation and any late callback on the private socket.
+struct LoginAttempt {
+    held: HeldServiceOnHome,
+    connection: Arc<CodexAppServerConnection>,
+    check: LoginCheck,
+}
+
 // A started login, run to its end on its own task.
 struct Login {
-    connection: Arc<CodexAppServerConnection>,
+    attempt: LoginAttempt,
     id: String,
     user_code: Option<FreeFormText<PROVIDER_SIGN_IN_USER_CODE_MAX_LEN>>,
     notices: mpsc::Receiver<LoginNotice>,
     inputs: mpsc::Receiver<CancelInput>,
     end: oneshot::Sender<ProviderSignInEnd>,
-    held: HeldServiceOnHome,
     finish: LoginFinish,
     cancel: CancelState,
 }
@@ -216,6 +224,14 @@ pub(super) async fn start_codex_sign_in(
             return Err(error.into());
         }
     };
+    let check = match held.service().begin_login_check() {
+        Ok(check) => check,
+        Err(error) => {
+            close(&connection).await;
+            held.release().await?;
+            return Err(error.into());
+        }
+    };
     let started = match held.verify().await {
         // After sending, retain the request until its reply identifies the login to cancel.
         Ok(()) => {
@@ -228,6 +244,11 @@ pub(super) async fn start_codex_sign_in(
             start_login(&connection, arm, &start.cancellation, &held).await
         }
         Err(error) => Err(error.into()),
+    };
+    let attempt = LoginAttempt {
+        held,
+        connection,
+        check,
     };
     let finish = LoginFinish {
         provider_account_id,
@@ -246,23 +267,30 @@ pub(super) async fn start_codex_sign_in(
         Ok(Opening::Identified { id, shown }) => (id, shown),
         Ok(Opening::Unconfirmed(error)) => {
             start.settle_before_release(
-                settle_callback(held, connection, received, None, expires)
+                settle_callback(attempt, received, None, expires)
                     .map(Ok)
                     .boxed(),
             );
             return Err(error);
         }
         Err(error) => {
-            close(&connection).await;
-            held.release().await?;
+            attempt.check.release();
+            close(&attempt.connection).await;
+            attempt.held.release().await?;
             return Err(error);
         }
     };
-    let shown = match held.verify().await.map_err(DriverError::from).and(shown) {
+    let shown = match attempt
+        .held
+        .verify()
+        .await
+        .map_err(DriverError::from)
+        .and(shown)
+    {
         Ok(shown) => shown,
         Err(error) => {
             finish
-                .reject_opening(start, held, connection, received, login_id, expires)
+                .reject_opening(start, attempt, received, login_id, expires)
                 .await;
             return Err(error);
         }
@@ -270,13 +298,12 @@ pub(super) async fn start_codex_sign_in(
     let (inputs, received_inputs) = mpsc::channel(INPUT_CAPACITY);
     let (end, completion) = oneshot::channel();
     let login = Login {
-        connection,
+        attempt,
         id: login_id,
         user_code: shown.user_code.clone(),
         notices: received,
         inputs: received_inputs,
         end,
-        held,
         finish,
         cancel: CancelState::Open,
     };
@@ -354,37 +381,38 @@ pub(super) async fn read_signed_in_mode(
 }
 
 impl LoginFinish {
-    // Even a rejected challenge may have finished before the targeted cancel.
-    // Only a matching failure leaves the previous credential generation intact.
+    // An unusable challenge can still complete. Keep the admission check until
+    // this callback arrives or its original settlement deadline expires.
     async fn reject_opening(
         &self,
         start: &mut ProviderSignInStart,
-        held: HeldServiceOnHome,
-        connection: Arc<CodexAppServerConnection>,
+        attempt: LoginAttempt,
         mut received: mpsc::Receiver<LoginNotice>,
         id: String,
         expires: Instant,
     ) {
-        let acknowledged = cancel_unfinished_login(&held, &connection, &id, expires).await;
+        let deadline =
+            cancel_unfinished_login(&attempt.held, &attempt.connection, &id, expires).await;
         let completed = tokio::select! {
             biased;
             result = next_completion(&mut received, &id) => result,
             () = start.cancellation.cancelled() => None,
-            () = tokio::time::sleep_until(cancel_deadline(expires)) => None,
+            () = tokio::time::sleep_until(cancel_deadline(deadline)) => None,
         };
-        if completed.as_ref().is_none_or(|reply| reply.success) {
-            if !acknowledged && completed.is_none() {
-                start.settle_before_release(
-                    settle_callback(held, connection, received, Some(id), expires)
-                        .map(Ok)
-                        .boxed(),
-                );
-                return;
-            }
+        let Some(completed) = completed else {
+            start.settle_before_release(
+                settle_callback(attempt, received, Some(id), deadline)
+                    .map(Ok)
+                    .boxed(),
+            );
+            return;
+        };
+        attempt.check.confirm(None).await;
+        if completed.success {
             self.unverified();
             start.finished_before_opening();
         }
-        close(&connection).await;
+        close(&attempt.connection).await;
     }
 
     fn answer(&self, answer: oneshot::Sender<ProviderSignInEnd>, end: ProviderSignInEnd) {
@@ -419,40 +447,40 @@ impl LoginFinish {
 }
 
 impl Login {
-    async fn run(mut self, expires: Instant) {
-        let observed = self.wait_for_end(expires).await;
+    async fn run(mut self, mut expires: Instant) {
+        let observed = self.wait_for_end(&mut expires).await;
         let Self {
-            connection,
+            attempt,
             id,
             notices,
             inputs,
             end: answer,
-            held,
             finish,
             cancel,
             ..
         } = self;
         drop(inputs);
-        let unconfirmed = observed.is_none();
-        let end = observed.unwrap_or(ProviderSignInEnd::Finished);
-        if unconfirmed {
+        let Some(end) = observed else {
             finish.unverified();
-            // The private socket may have disappeared while the primary and
-            // the callback are still alive. Only the original id may be canceled.
-            let unsettled = match cancel {
-                CancelState::Open => {
-                    Instant::now() < expires
-                        && !cancel_unfinished_login(&held, &connection, &id, expires).await
-                }
-                CancelState::Acknowledged => false,
-                CancelState::Unanswered => true,
-            };
-            if unsettled {
-                settle_callback(held, connection, notices, Some(id), expires).await;
-                finish.answer(answer, end);
-                return;
+            // A detached socket can disappear before its callback. Keep any
+            // earlier cancellation deadline and never send a second cancel.
+            if matches!(cancel, CancelState::Open) && Instant::now() < expires {
+                expires =
+                    cancel_unfinished_login(&attempt.held, &attempt.connection, &id, expires).await;
             }
-        } else if end == ProviderSignInEnd::Finished {
+            settle_callback(attempt, notices, Some(id), expires).await;
+            finish.answer(answer, ProviderSignInEnd::Finished);
+            return;
+        };
+        let LoginAttempt {
+            held,
+            connection,
+            check,
+        } = attempt;
+        // Codex can reload its managed policy and then report failure while
+        // reading the account. Preserve its verdict and check the new policy.
+        check.confirm(None).await;
+        if end == ProviderSignInEnd::Finished {
             let status = held.access(|_| read_signed_in_account(&connection)).await;
             let lasting = if held.is_transient() {
                 finish
@@ -480,7 +508,7 @@ impl Login {
     // An acknowledged cancel can race credentials already saved. Only the
     // matching negative completion proves cancellation. Lost evidence goes
     // through the broker's ordinary unavailable observation.
-    async fn wait_for_end(&mut self, mut deadline: Instant) -> Option<ProviderSignInEnd> {
+    async fn wait_for_end(&mut self, deadline: &mut Instant) -> Option<ProviderSignInEnd> {
         let mut is_input_open = true;
         let mut cancel_answer = None;
         let mut end = loop {
@@ -489,10 +517,11 @@ impl Login {
                 notice = next_completion(&mut self.notices, &self.id) => {
                     break notice.map(|completed| self.completion(completed));
                 }
-                () = tokio::time::sleep_until(deadline) => break None,
+                () = tokio::time::sleep_until(*deadline) => break None,
                 input = self.inputs.recv(), if is_input_open => match input {
                     Some(CancelInput(answer)) => {
-                        let result = send_cancel(&self.connection, &self.id, deadline).await;
+                        let result =
+                            send_cancel(&self.attempt.connection, &self.id, *deadline).await;
                         self.cancel = match result {
                             Ok(SignInAttemptCancelStatus::Canceled) => {
                                 cancel_answer = Some(answer);
@@ -514,7 +543,7 @@ impl Login {
                         };
                         // An unanswered cancel can leave the original login running.
                         if matches!(self.cancel, CancelState::Acknowledged) {
-                            deadline = cancel_deadline(deadline);
+                            *deadline = cancel_deadline(*deadline);
                         }
                         is_input_open = false;
                         self.inputs.close();
@@ -574,12 +603,16 @@ async fn next_completion(
 // The broker keeps its reservation during this bounded wait. A lost connection
 // is not proof the callback stopped. A transient can instead confirm retirement.
 async fn settle_callback(
-    held: HeldServiceOnHome,
-    connection: Arc<CodexAppServerConnection>,
+    attempt: LoginAttempt,
     mut notices: mpsc::Receiver<LoginNotice>,
     id: Option<String>,
     expires: Instant,
 ) {
+    let LoginAttempt {
+        held,
+        connection,
+        check,
+    } = attempt;
     let stopped = async move {
         if held.is_transient() {
             held.release().await
@@ -590,24 +623,29 @@ async fn settle_callback(
             std::future::pending().await
         }
     };
+    tokio::pin!(stopped);
+    // Cancellation removes the active login without joining its task. Reading
+    // policy before the callback could confirm the old account instead.
     tokio::select! {
-        Ok(()) = stopped => {}
-        () = tokio::time::sleep_until(expires) => {}
+        biased;
         Some(_) = async {
             next_completion(&mut notices, id.as_deref()?).await
-        } => {}
+        } => check.confirm(None).await,
+        Ok(()) = &mut stopped => check.release(),
+        () = tokio::time::sleep_until(expires) => drop(check),
     }
     close(&connection).await;
 }
 
 // Cancel only the original id on the same supervisor. Use the primary when
-// the detached connection closed, never a service looked up by path.
+// the detached connection closed, never a service looked up by path. Return
+// the deadline for its completion, keeping the provider bound on a lost reply.
 async fn cancel_unfinished_login(
     held: &HeldServiceOnHome,
     connection: &CodexAppServerConnection,
     login_id: &str,
     expires: Instant,
-) -> bool {
+) -> Instant {
     let result = if connection.is_closed() {
         match held.service().connection() {
             Ok(primary) => send_cancel(&primary, login_id, expires).await,
@@ -621,9 +659,9 @@ async fn cancel_unfinished_login(
             error = &error as &(dyn Error + 'static),
             "an unfinished Codex sign-in could not be canceled"
         );
-        return false;
+        return expires;
     }
-    true
+    cancel_deadline(expires)
 }
 
 fn read_login_id(message: &str) -> Option<String> {

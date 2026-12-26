@@ -187,6 +187,7 @@ async fn a_cancel_sends_codex_s_own_cancel_for_this_login(
 async fn legs_holding(
     scripted: &ScriptedCodexService,
 ) -> (Arc<CodexAccountLegs>, (TestDatabase, tempfile::TempDir)) {
+    scripted.mark_started();
     let folder = tempfile::tempdir().expect("a scratch folder is made");
     let database = TestDatabase::new(schema_parts());
     let (registry, _writer) = open_test_registry(

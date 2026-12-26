@@ -19,7 +19,7 @@ use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
-use crate::service::process::{CodexProcessLaunch, repin_lasting_codex_service};
+use crate::service::process::repin_lasting_codex_service;
 use crate::service::record::{LastingServiceRecord, LastingServiceRecordFile, LockedServiceRecord};
 use crate::service::supervisor::own_record::{
     PublishedRecordFile, retire_own_record, socket_record_file,
@@ -31,13 +31,12 @@ use crate::service::supervisor::start::lasting_launch::{
 };
 use crate::service::supervisor::start::take_start_lock;
 use crate::service::supervisor::start::terminal::launch_terminal_service;
-use crate::service::supervisor::start::{StartFailure, compose_launch};
+use crate::service::supervisor::start::{ServiceLaunch, StartFailure, compose_launch};
 use crate::service::supervisor::test_service::{
     APP_SERVER_STAND_IN, CODEX_HOME_NAME, CodexServiceScript, TestCodexProgram, UnheardEvents,
     test_codex_service_dependencies, write_codex_service_script,
 };
 use crate::service::supervisor::{CodexService, CodexServiceSocket};
-use crate::service::telemetry_switches::CodexLaunchTelemetry;
 
 // A terminal service on `home_socket` under `folder`, set to launch beside it on a socket of its
 // own. The launched process owns the listener. The home's record keeps another stand-in
@@ -45,7 +44,7 @@ use crate::service::telemetry_switches::CodexLaunchTelemetry;
 struct BesideLaunch {
     service: Arc<CodexService>,
     // Taken by the one launch the set-up is for.
-    process_launch: Option<(CodexProcessLaunch, Option<CodexLaunchTelemetry>)>,
+    process_launch: Option<ServiceLaunch>,
     executable: ResolvedProviderExecutable,
     log_file: RunningServiceLog,
     own_socket: PathBuf,
@@ -99,6 +98,7 @@ async fn prepare_beside_launch(folder: &Path, home_socket: PathBuf) -> Option<Be
     let Ok(process_launch) = compose_launch(
         &service,
         &executable,
+        &Default::default(),
         service.launch_config_overrides(),
         &own_socket,
     )
