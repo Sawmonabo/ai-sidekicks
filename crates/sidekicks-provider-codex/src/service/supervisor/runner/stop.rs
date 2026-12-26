@@ -39,7 +39,7 @@ pub(super) type StopReceipt = oneshot::Sender<Vec<Ticket>>;
 
 /// An explicit stop that must finish before the service can start again. Keep
 /// the pin, the record and the authority to restore the previous publication.
-pub(super) struct PendingStop {
+pub(in crate::service::supervisor) struct PendingStop {
     ticket: u64,
     process: CodexServiceProcess,
     drain: bool,
@@ -187,9 +187,15 @@ impl ServiceRunner {
 
     /// Takes the ordered snapshot only after applying the stop to the supervisor.
     pub(super) fn acknowledge_stop(&mut self, service: &Arc<CodexService>, receipt: StopReceipt) {
+        // Exclude the log expiry check so only a real start or stop can
+        // prevent this receipt from taking an outstanding teardown.
+        let starting = {
+            let _supervision = service.lock_supervision();
+            Arc::clone(&service.starting).try_lock_owned()
+        };
         // A known failure can be retried by a later stop, even after supervisor
         // shutdown. Do not claim a new start or replace another pending receipt.
-        if let Ok(mut held) = self.starting.clone().try_lock_owned()
+        if let Ok(mut held) = starting
             && let Some(prior) = held.as_ref()
             && !self.unsettled.contains_key(&prior.ticket)
         {
@@ -286,7 +292,7 @@ impl ServiceRunner {
             earlier: None,
             end,
         };
-        let starting = Arc::clone(&self.starting);
+        let starting = Arc::clone(&service.starting);
         let stopping = Arc::clone(service);
         let deadline = self.stop_deadline.subscribe();
         tokio::spawn(async move {

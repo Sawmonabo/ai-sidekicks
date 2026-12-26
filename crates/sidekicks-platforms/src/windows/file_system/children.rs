@@ -20,17 +20,21 @@ use windows_sys::Win32::Foundation::{
     UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
+    DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
+use crate::regular_file_open::LogAccess;
+use crate::windows::process_user::UserOnlyDescriptor;
 use crate::windows::wide_text::wide_text;
 
 enum ChildAccess {
     CreateDirectory,
     CreateFile { temporary: bool },
+    Log(LogAccess),
     Read,
     CheckReserved,
     Remove { list: bool },
@@ -79,6 +83,15 @@ pub(crate) fn create_file(
 /// for a missing or unreadable entry.
 pub(super) fn open_for_read(parent: &File, name: &OsStr) -> io::Result<File> {
     open_child(parent, &mut wide_text(name)?, ChildAccess::Read)
+}
+
+/// Open a log entry without following links. Fail on competing creation or refused access.
+pub(crate) fn open_log_child(parent: &File, name: &Path, access: LogAccess) -> io::Result<File> {
+    open_child(
+        parent,
+        &mut wide_text(name.as_os_str())?,
+        ChildAccess::Log(access),
+    )
 }
 
 // Both enumeration and the child open use the same directory handle.
@@ -223,9 +236,10 @@ fn open_child(folder: &File, name: &mut [u16], mode: ChildAccess) -> io::Result<
         Buffer: name.as_mut_ptr(),
     };
     let sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let mut descriptor = None;
     let (access, share, disposition, options, attributes) = match mode {
         ChildAccess::CreateDirectory => (
-            0,
+            READ_CONTROL,
             sharing,
             FILE_CREATE,
             FILE_DIRECTORY_FILE,
@@ -238,6 +252,24 @@ fn open_child(folder: &File, name: &mut [u16], mode: ChildAccess) -> io::Result<
             FILE_NON_DIRECTORY_FILE | if temporary { FILE_DELETE_ON_CLOSE } else { 0 },
             OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
         ),
+        ChildAccess::Log(access) => {
+            // FILE_WRITE_DATA would let a child's stale offset leave a hole after a cut.
+            let (rights, disposition) = match access {
+                LogAccess::Create => {
+                    descriptor = Some(UserOnlyDescriptor::for_run_file()?);
+                    (FILE_GENERIC_READ | FILE_GENERIC_WRITE, FILE_CREATE)
+                }
+                LogAccess::ReadWrite => (FILE_GENERIC_READ | FILE_GENERIC_WRITE, FILE_OPEN),
+                LogAccess::Append => (FILE_APPEND_DATA, FILE_OPEN),
+            };
+            (
+                rights,
+                sharing,
+                disposition,
+                FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+                OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+            )
+        }
         ChildAccess::Read | ChildAccess::CheckReserved => (
             if matches!(mode, ChildAccess::Read) {
                 FILE_GENERIC_READ
@@ -269,12 +301,15 @@ fn open_child(folder: &File, name: &mut [u16], mode: ChildAccess) -> io::Result<
         RootDirectory: folder.as_raw_handle(),
         ObjectName: &raw const text,
         Attributes: attributes,
+        SecurityDescriptor: descriptor.as_ref().map_or(std::ptr::null(), |security| {
+            security.as_raw().cast_const().cast()
+        }),
         ..OBJECT_ATTRIBUTES::default()
     };
     let mut result = IO_STATUS_BLOCK::default();
     let mut handle = std::ptr::null_mut();
-    // SAFETY: the live directory and single relative component remain valid for
-    // the synchronous call. Creation refuses reparses and opens take the entry itself.
+    // SAFETY: the directory, single relative component and optional security descriptor
+    // remain valid for the synchronous call. Creation refuses reparses.
     let status = unsafe {
         NtCreateFile(
             &raw mut handle,

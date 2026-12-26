@@ -19,6 +19,7 @@ use sidekicks_provider::port::raw_provider_messages::RawProviderMessages;
 use sidekicks_provider::pricing::receiver::TelemetryTarget;
 use sidekicks_provider::process_identity::ProviderProcessIdentity;
 use sidekicks_provider::process_registry::ProviderProcessRegistry;
+use sidekicks_provider::service_log::RunningServiceLog;
 use sidekicks_provider::spawned_version::{
     ResolvedProviderExecutable, SpawnedProviderVersionReading,
 };
@@ -42,7 +43,7 @@ use crate::service::supervisor::events::CodexServiceEvents;
 use crate::service::supervisor::own_record::OwnedServiceRecord;
 use crate::service::supervisor::refusals::{crash_loop_refusal, shut_down_refusal, start_failure};
 use crate::service::supervisor::routing::CodexServiceRouting;
-use crate::service::supervisor::runner::{RunnerInput, ServiceRunner};
+use crate::service::supervisor::runner::{PendingStop, RunnerInput, ServiceRunner};
 use crate::service::supervisor::transition::event::SupervisorEvent;
 use crate::service::supervisor::transition::state::SupervisorState;
 use crate::service::supervisor::transition::{CodexServiceAvailability, Supervision};
@@ -219,6 +220,8 @@ pub(crate) struct CodexService {
     /// A service replacement waits for new lead and agent queues to be published.
     pub(crate) enrollment: Arc<tokio::sync::RwLock<()>>,
     supervision: Mutex<Supervision>,
+    // A retry cannot adopt a failed predecessor's process while teardown still owns it.
+    starting: Arc<tokio::sync::Mutex<Option<PendingStop>>>,
     inputs: mpsc::UnboundedSender<RunnerInput>,
     availability: watch::Sender<CodexServiceAvailability>,
     // How many times it was reported answering nothing, for a service the daemon only joined.
@@ -234,7 +237,7 @@ pub(crate) struct CodexService {
     owned_record: Mutex<Option<Arc<OwnedServiceRecord>>>,
     // The log of the lasting process a start named, which the diagnostic-log expiry leaves alone
     // while the service runs.
-    lasting_log_file: Mutex<Option<PathBuf>>,
+    lasting_log_file: Mutex<Option<RunningServiceLog>>,
     // Codex's native command the last start launched or, for a service only joined, resolved.
     native_command: Mutex<Option<CodexNativeCommand>>,
     /// Provider-reported hook identities, shared only within this service's launch.
@@ -286,6 +289,7 @@ impl CodexService {
             config_overrides,
             enrollment: Arc::default(),
             supervision: Mutex::new(Supervision::new(kind)),
+            starting: Arc::default(),
             inputs,
             availability: watch::Sender::new(CodexServiceAvailability::Stopped),
             unanswered: watch::Sender::new(0),
@@ -865,7 +869,7 @@ impl CodexService {
         lock(&self.physical_socket)
     }
 
-    fn lock_lasting_log_file(&self) -> MutexGuard<'_, Option<PathBuf>> {
+    fn lock_lasting_log_file(&self) -> MutexGuard<'_, Option<RunningServiceLog>> {
         lock(&self.lasting_log_file)
     }
 

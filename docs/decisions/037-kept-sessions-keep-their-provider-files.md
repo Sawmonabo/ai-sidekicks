@@ -50,7 +50,7 @@ The rule that nothing deletes a session automatically, set against a probe showi
 2. **Each account home's `settings.json` holds the same value**, for a process started in that home without the flag, such as a sign-in.
 3. **A managed value below it raises `settingsIgnored`.** A managed policy outranks the flag. After each spawn the daemon reads `effective.cleanupPeriodDays` from `get_settings`, and when it is lower the session shows the `session.notice.posted` kind `settingsIgnored`.
 4. **`Delete old data` removes each purged session's provider files from every account home it ran in.** On Claude Code that is the conversation file with its subagent and tool-result files, its file history, session environment, todo and task lists, plan file and debug log; on Codex it is `thread/delete`. A session typed in a terminal keeps its conversation in the person's own Codex folder, which the purge never touches.
-5. **Providers manage their own logs and caches.** `Keep diagnostic logs for` covers the app's diagnostics, including service output the app captures. The app leaves provider diagnostics alone in personal, shared and app-managed locations.
+5. **Providers manage their own logs and caches.** `Keep diagnostic logs for` covers the app's diagnostics, including service output the app captures. The app leaves provider diagnostics alone in personal, shared and app-managed locations, even if a provider redirects its logs to an app folder.
 
 The daemon never writes these values into the person's own `~/.claude` or `~/.codex`: a home the person uses in a terminal keeps the person's own settings.
 

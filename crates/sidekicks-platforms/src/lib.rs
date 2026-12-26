@@ -6,7 +6,8 @@
 //! Linux processes.
 #![expect(
     unsafe_code,
-    reason = "the terminal's window size, queued-byte counts (`FIONREAD`, on Linux on the \
+    reason = "mapping an exclusive temporary file snapshot, the terminal's window size, \
+              queued-byte counts (`FIONREAD`, on Linux on the \
               program's side `TIOCGPTPEER` opens), signal request (`TIOCSIG`), console, console \
               input count (`GetNumberOfConsoleInputEvents`) and library-search calls, the shell \
               start's signal and console-handler calls, the parent check a Linux `Command` child \
@@ -105,6 +106,7 @@ mod entry_identity;
 mod environment_value_limits;
 mod executable_search;
 mod file_facts;
+mod file_snapshot;
 mod file_watch;
 #[cfg(any(test, feature = "test-support"))]
 mod footprint;
@@ -220,6 +222,7 @@ pub use entry_identity::{DirectoryIdentity, EntryIdentity, IdentifiedEntry, NotA
 pub use environment_value_limits::EnvironmentValueLimits;
 pub use executable_search::{find_executables, is_path_command, user_programs_folder};
 pub use file_facts::{FILE_CHANGE_TIMES_MAY_MISS_WRITES, FileFacts};
+pub use file_snapshot::MappedFileSnapshot;
 pub use file_watch::{
     DOES_WATCH_OUTLIVE_TREE_MOVE, WATCHES_TREES, file_change_clock_now, inotify_watch_ceiling,
 };

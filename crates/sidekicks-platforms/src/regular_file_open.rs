@@ -7,9 +7,30 @@ use std::path::{Component, Path};
 
 #[cfg(unix)]
 use crate::posix::file_system::open_selected_child;
+#[cfg(unix)]
+use crate::posix::private_folder::{
+    log_needs_protection, open_log_child, protect_log, verify_private_file, verify_record_access,
+};
+#[cfg(target_os = "windows")]
+use crate::windows::file_system::children::open_log_child;
 #[cfg(target_os = "windows")]
 use crate::windows::file_system::open_selected_child;
+#[cfg(target_os = "windows")]
+use crate::windows::folder_security::FolderSecurity;
+#[cfg(target_os = "windows")]
+use crate::windows::private_folder::verify_record_access;
 use crate::{DirectoryIdentity, FileFacts, HeldFolder};
+
+/// Access to a single log entry relative to its retained directory.
+#[derive(Clone, Copy)]
+pub(crate) enum LogAccess {
+    /// Create a private file exclusively, open for reading and writing.
+    Create,
+    /// Read and explicitly truncate an existing file without changing it on open.
+    ReadWrite,
+    /// Every write goes to the current end, even after a concurrent cut.
+    Append,
+}
 
 /// How to set permissions on a replacement file before making it visible.
 #[derive(Clone, Copy, Debug)]
@@ -57,6 +78,91 @@ impl DirectoryIdentity {
 }
 
 impl HeldFolder {
+    /// Open a log under a directory held by [`Self::open_stored`] without truncating it.
+    /// A writer may create a private file or tighten an exposed log through its
+    /// selected handle. With creation off, never change permissions. Refuse
+    /// links, unsafe access or a changed entry.
+    /// Only a missing log with creation off returns `None`.
+    pub fn open_log_file(
+        &self,
+        folder: &Path,
+        name: &Path,
+        create: bool,
+    ) -> io::Result<Option<File>> {
+        verify_record_access(&self.folder)?;
+        let selected = self.open_isolated_file(folder, name)?;
+        let access = match &selected {
+            Some((file, _)) => {
+                verify_record_access(file)?;
+                LogAccess::ReadWrite
+            }
+            None if create => LogAccess::Create,
+            None => return Ok(None),
+        };
+        let file = open_log_child(&self.folder, name, access)?;
+        if let Some((_, facts)) = &selected {
+            if crate::open_file_identity(&file)? != facts.identity {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            #[cfg(unix)]
+            if create && log_needs_protection(&self.folder, &file)? {
+                self.verify_record_target(folder, name, Some(&file))?;
+                protect_log(&file)?;
+            }
+        } else {
+            #[cfg(unix)]
+            verify_private_file(&file)?;
+            #[cfg(target_os = "windows")]
+            FolderSecurity::check_private_file(&file)?;
+        }
+        self.verify_log_file(folder, name, &file)?;
+        Ok(Some(file))
+    }
+
+    /// Open an independent append-only writer to the same log as `original`.
+    /// Fail if the directory or file changed or access is unsafe.
+    pub fn open_log_append(&self, folder: &Path, name: &Path, original: &File) -> io::Result<File> {
+        self.verify_log_file(folder, name, original)?;
+        let writer = open_log_child(&self.folder, name, LogAccess::Append)?;
+        if crate::open_file_identity(&writer)? != crate::open_file_identity(original)? {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.verify_log_file(folder, name, &writer)?;
+        Ok(writer)
+    }
+
+    /// Recheck a held log before writing or rolling back. Refuse a displaced
+    /// directory, another link, an unsafe owner or grant, or a changed file.
+    pub fn verify_log_file(&self, folder: &Path, name: &Path, file: &File) -> io::Result<()> {
+        self.verify_record_target(folder, name, Some(file))?;
+        #[cfg(unix)]
+        if log_needs_protection(&self.folder, file)? {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
+    /// Confirm ownership of the destination folder and any selected record.
+    /// Refuse changes of identity, extra links or another account's write access.
+    pub(crate) fn verify_record_target(
+        &self,
+        folder: &Path,
+        name: &Path,
+        file: Option<&File>,
+    ) -> io::Result<()> {
+        if let Some(file) = file {
+            let (current, facts) = self
+                .open_isolated_file(folder, name)?
+                .ok_or(io::ErrorKind::NotFound)?;
+            if crate::open_file_identity(file)? != facts.identity {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            verify_record_access(&current)?;
+        }
+        verify_record_access(&self.folder)?;
+        self.require_named_entry(folder)
+    }
+
     /// Open one regular file through this selected parent. Only an absent child returns
     /// `None`. A displaced parent, link, shared file or special entry fails the read.
     pub fn open_isolated_file(

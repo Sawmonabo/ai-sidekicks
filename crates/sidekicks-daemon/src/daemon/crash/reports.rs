@@ -5,8 +5,9 @@
 //! each credential scrubbed and each id hashed with a key this install keeps, so a forwarded report
 //! names no folder, no secret and no id anyone could confirm. A dump still being written, the
 //! monitor's or Crashpad's in its `new` folder, is passed over, and so is a finished dump its
-//! monitor still holds locked, until the next pass. A dump that does not build is named in the
-//! service log and deleted. Every pass also deletes what a write cut short left: a partial
+//! monitor still holds locked, until the next pass. A dump that cannot be read safely stays
+//! for another pass. A dump read but rejected by the parser is logged and deleted.
+//! Every pass also deletes what a write cut short left: a partial
 //! dump no monitor holds locked while writing it, a panic record with neither its dump nor such a
 //! partial dump in the dumps folder, a panic record's temporary file whose partial dump no monitor
 //! holds, and a temporary file of the key, of a report or of a panic hook's record that no write
@@ -14,9 +15,7 @@
 //! While `Keep crash reports` is off, no report is built and every dump, report and panic record
 //! goes. Each pass is metered against its processor budget.
 
-use std::collections::HashMap;
 use std::error::Error;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -33,6 +32,7 @@ use sidekicks_contracts::daemon::status::{
     CRASH_REPORT_STACK_MAX_FRAMES, CrashModuleFileName, CrashPanic, CrashReport, CrashStackFrame,
     DAEMON_STATUS_TEXT_MAX_LEN,
 };
+use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
@@ -41,37 +41,38 @@ use sidekicks_ipc::redaction::{
     DRIVE_PATH, UNC_PATH, UNIX_PATH, scrub_credentials, strip_url_queries,
 };
 use sidekicks_platforms::{
-    LeftoverSweep, atomic_write_target_of, create_file_atomically, is_held,
-    remove_atomic_write_leftovers, remove_unless_held, replace_file_atomically,
+    ConditionalWrite, LeftoverSweep, create_file_atomically, write_file_atomically_while,
 };
 use sidekicks_std::cleanup_failures::CleanupFailures;
+use sidekicks_std::file::bounded_read::FileSnapshot;
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::scheduler::ScheduledJobOutcome;
 use sidekicks_std::scheduler::budget::{
     BudgetTerm, JobBudget, JobWorkload, MeteredJobOutcome, metered_job, run_blocking,
 };
 use sidekicks_std::text_cut::cut_to_code_points;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use walkdir::WalkDir;
 
-use crate::daemon::crash::monitor::{
-    CRASH_DUMPS_FOLDER_NAME, DUMP_EXTENSION, PANIC_RECORD_SUFFIX, PanicRecord,
-    is_partial_dump_name, panic_record_path, partial_dump_name,
-};
+use crate::daemon::crash::monitor::PanicRecord;
 use crate::daemon::machine_settings::file::MachineSettingsFile;
-use crate::daemon::panic_hook::{PANIC_RECORD_FILE_EXTENSION, PANIC_RECORD_FILE_PREFIX};
 use crate::daemon::service_log::CRASH_REPORTS_FOLDER_NAME;
+use crate::observability::diagnostic_buckets::files::{DiagnosticFile, DiagnosticFolder};
 
-/// A report's file extension in the crash reports folder.
-pub(crate) const REPORT_EXTENSION: &str = "json";
+pub(crate) mod files;
 
 /// The key the ids in reports are hashed with, in the data folder, readable by the person alone.
 pub(crate) const REPORT_KEY_FILE_NAME: &str = "crash-report.key";
 const REPORT_KEY_LENGTH: usize = 32;
-const REPORT_FILE_MODE: u32 = 0o600;
+const REPORT_KEY_MODE: u32 = 0o600;
 
-// The folder Crashpad writes a dump in while it is still being written.
-const CRASHPAD_IN_PROGRESS_FOLDER_NAME: &str = "new";
+// Six bounded text fields plus a module per frame. A JSON escape takes at most
+// six bytes per character. Allow 64 bytes per frame for the keys and offset,
+// and 512 for the timestamp and the rest of the compact JSON structure.
+const REPORT_MAX_BYTES: usize =
+    (CRASH_REPORT_STACK_MAX_FRAMES + 6) * DAEMON_STATUS_TEXT_MAX_LEN * 6
+        + CRASH_REPORT_STACK_MAX_FRAMES * 64
+        + 512;
 
 // The annotation Crashpad records a process's type under, and the type of a dump without it, the
 // service's own.
@@ -89,10 +90,13 @@ enum CrashReportWorkUnit {
     DumpBytes,
 }
 
+// One processor budget unit. Larger inputs use private file-backed storage.
+const DUMP_WORK_UNIT_BYTES: usize = 64 * 1024 * 1024;
+
 // A build's processor time: under 2 s per 64 MiB of dump.
 const CRASH_REPORT_BUDGET: JobBudget<CrashReportWorkUnit> = JobBudget::new(&[BudgetTerm {
     figure: Duration::from_secs(2),
-    per: 64 * 1024 * 1024,
+    per: DUMP_WORK_UNIT_BYTES as u64,
     unit: CrashReportWorkUnit::DumpBytes,
 }]);
 
@@ -122,13 +126,41 @@ pub(crate) struct CrashReportDeps {
 pub(crate) struct CrashReportPass {
     /// The reports built.
     pub(crate) built: usize,
-    /// The dumps that did not build, each deleted.
+    /// The dumps rejected by the parser.
     pub(crate) failed: usize,
-    /// The bytes of the dumps built or failed.
+    /// The bytes submitted to the parser, including reports that could not be published.
     pub(crate) dump_bytes: u64,
-    /// What the pass could not remove, leftovers and dumps alike, the first failure carrying the
-    /// rest; the pass ran on past them. `None` once every file it deletes is gone.
-    pub(crate) removal_failures: Option<CleanupFailures<io::Error>>,
+    /// The first file failure and any others the pass encountered while continuing.
+    pub(crate) file_failures: Option<CleanupFailures<io::Error>>,
+}
+
+// A change of retention mode ends the current work. The child token also
+// interrupts blocking snapshot copies without cancelling the scheduler job.
+#[derive(Clone)]
+struct PassControl {
+    keep: bool,
+    settings: watch::Receiver<MachineSettings>,
+    stop: CancellationToken,
+}
+
+impl PassControl {
+    fn current(&self) -> bool {
+        self.permission().is_some()
+    }
+
+    // Hold this reading only for the final synchronous rename or removal.
+    fn permission(&self) -> Option<watch::Ref<'_, MachineSettings>> {
+        let settings = self.settings.borrow();
+        (settings.keep_crash_reports == self.keep && !self.stop.is_cancelled()).then_some(settings)
+    }
+
+    fn remove(&self, folder: &DiagnosticFolder, file: &DiagnosticFile) -> io::Result<bool> {
+        let mut permission = None;
+        folder.remove_while(file, || {
+            permission = self.permission();
+            Ok(permission.is_some())
+        })
+    }
 }
 
 /// Why a dump did not build.
@@ -143,8 +175,8 @@ enum DumpBuildError {
     /// The dump names no crashing thread, as a cut-short dump does.
     #[error("the crash dump names no crashing thread")]
     NoCrashingThread,
-    /// The panic record beside it could not be read.
-    #[error("the panic record beside the crash dump could not be read")]
+    /// The accompanying record could not be opened or read.
+    #[error("the crash dump's panic record does not read")]
     PanicRead(#[source] io::Error),
     /// The panic record beside it is not a panic record.
     #[error("the panic record beside the crash dump does not parse")]
@@ -153,7 +185,7 @@ enum DumpBuildError {
 
 /// The body of the pass the daemon's start schedules, metered against its processor budget:
 /// builds every finished dump's report, or, while `Keep crash reports` is off, deletes every dump,
-/// report and panic record. Fails when the settings, a folder or the key cannot be read or written.
+/// report and panic record. Fails if the settings or key is unavailable.
 pub(crate) fn crash_report_job(
     deps: Arc<CrashReportDeps>,
 ) -> impl FnMut(CancellationToken) -> BoxFuture<'static, ScheduledJobOutcome> + Send + 'static {
@@ -166,132 +198,240 @@ pub(crate) fn crash_report_job(
     )
 }
 
-/// One pass over the crash dumps folder, as the module's doc says, its blocking work measured on
-/// the meter of the metered run whose task calls, if any; checks `stop` between dumps. Fails when
-/// the settings, a folder or the key cannot be read or written; a leftover that cannot be removed
-/// is answered in the pass instead.
+/// Process independent files even if one publication fails. If the person
+/// turns reporting off mid-pass, use the same cleanup once while still off.
+/// Fails if the saved and live settings disagree about retention, the settings
+/// or key is unavailable, or a blocking task fails.
 pub(crate) async fn build_crash_reports(
     deps: &CrashReportDeps,
     stop: &CancellationToken,
 ) -> Result<CrashReportPass, Box<dyn Error + Send + Sync>> {
-    let is_kept = deps.settings.read().await?.settings.keep_crash_reports;
-    let dumps_folder = deps.data_folder.join(CRASH_DUMPS_FOLDER_NAME);
-    let reports_folder = deps.data_folder.join(CRASH_REPORTS_FOLDER_NAME);
-    let listed_folder = dumps_folder.clone();
-    let swept_reports = reports_folder.clone();
-    let key_folder = deps.data_folder.clone();
-    let (dumps, mut removal_failures) = run_blocking(move || {
-        let mut failures = remove_monitor_leftovers(&listed_folder);
-        failures.extend(remove_atomic_write_leftovers(&key_folder, |target| {
-            target == REPORT_KEY_FILE_NAME
-        }));
-        // Reports' and the panic hook's records' alike; a live write holds its own locked.
-        failures.extend(remove_atomic_write_leftovers(&swept_reports, |_target| {
-            true
-        }));
-        // A listing that fails still answers the removals that failed before it.
-        match list_finished_dumps(&listed_folder) {
-            Ok(dumps) => Ok((dumps, failures)),
-            Err(listing) => Err(CleanupFailures::new(
-                listing,
-                failures,
-                "the crash pass's removals",
-            )),
-        }
-    })
-    .await??;
+    // Subscribe before reading the file. An existing watch only has the last
+    // announced value and cannot establish that the file is still readable.
+    let mut settings = deps.settings.watch().await?;
+    let keep = deps.settings.read().await?.settings.keep_crash_reports;
+    if settings.borrow().keep_crash_reports != keep {
+        return Err("the saved and live settings disagree about keeping crash reports".into());
+    }
+    let control = PassControl {
+        keep,
+        settings: settings.clone(),
+        stop: stop.child_token(),
+    };
+    let _cancel_on_drop = control.stop.drop_guard_ref();
     let mut pass = CrashReportPass::default();
-    if !is_kept {
-        let reports = reports_folder.clone();
-        let failures = run_blocking(move || {
-            let mut failures: Vec<io::Error> = dumps
-                .iter()
-                .filter_map(|(dump, _bytes)| remove_dump(dump).err())
-                .collect();
-            failures.extend(remove_reports(&reports));
-            failures
+    let mut failures = Vec::new();
+    let result = {
+        let work = process_files(deps, &control, &mut pass, &mut failures);
+        tokio::pin!(work);
+        tokio::select! {
+            result = &mut work => result,
+            () = async {
+                drop(settings.wait_for(|s| s.keep_crash_reports != keep).await);
+            } => {
+                control.stop.cancel();
+                // Join the current operation before starting any cleanup.
+                work.await
+            }
+        }
+    };
+    let turned_off = keep && !stop.is_cancelled() && !settings.borrow().keep_crash_reports;
+    if turned_off {
+        let cleanup = PassControl {
+            keep: false,
+            settings,
+            stop: stop.child_token(),
+        };
+        let _cancel_cleanup = cleanup.stop.drop_guard_ref();
+        process_files(deps, &cleanup, &mut pass, &mut failures).await?;
+    }
+    result?;
+    pass.file_failures = file_failures_of(failures);
+    Ok(pass)
+}
+
+async fn process_files(
+    deps: &CrashReportDeps,
+    control: &PassControl,
+    pass: &mut CrashReportPass,
+    failures: &mut Vec<io::Error>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let data = deps.data_folder.clone();
+    let scan = control.clone();
+    let (candidates, listing_failures) = run_blocking(move || {
+        let mut failures = Vec::new();
+        let candidates = files::collect(&data, &scan, &mut failures);
+        (candidates, failures)
+    })
+    .await?;
+    failures.extend(listing_failures);
+    let mut report_key = None;
+    for candidate in candidates {
+        if !control.current() {
+            break;
+        }
+        let dump = match run_blocking(move || candidate.select()).await? {
+            Ok(Some(dump)) => dump,
+            Ok(None) => continue,
+            Err(error) => {
+                failures.push(error);
+                continue;
+            }
+        };
+        if !control.current() {
+            break;
+        }
+        if !control.keep {
+            let cleanup = control.clone();
+            failures.extend(run_blocking(move || dump.remove(&cleanup)).await?.err());
+            continue;
+        }
+        let key = if let Some(key) = report_key {
+            key
+        } else {
+            let data = deps.data_folder.clone();
+            let key = run_blocking(move || read_or_make_key(&data)).await??;
+            report_key = Some(key);
+            key
+        };
+        if !control.current() {
+            break;
+        }
+        let data = deps.data_folder.clone();
+        let cancelled = control.stop.clone();
+        let (dump, contents) = run_blocking(move || {
+            let contents = dump
+                .read(&data, &cancelled)
+                .map(|bytes| (bytes, dump.record()));
+            (dump, contents)
         })
         .await?;
-        removal_failures.extend(failures);
-        pass.removal_failures = removal_failures_of(removal_failures);
-        return Ok(pass);
-    }
-    if !dumps.is_empty() {
-        let key_folder = deps.data_folder.clone();
-        let key = run_blocking(move || read_or_make_key(&key_folder)).await??;
-        for (dump, bytes) in dumps {
-            if stop.is_cancelled() {
-                break;
-            }
-            pass.dump_bytes = pass.dump_bytes.saturating_add(bytes);
-            let removed = match build_report(&dump, &key, deps).await {
-                Ok(report) => {
-                    let name = dump
-                        .with_extension(REPORT_EXTENSION)
-                        .file_name()
-                        .expect("a dump's path names its file")
-                        .to_owned();
-                    let report_path = reports_folder.join(name);
-                    let reports = reports_folder.clone();
-                    let bytes = serde_json::to_vec(&report).expect("a report serializes as JSON");
-                    let removed = run_blocking(move || {
-                        sidekicks_platforms::create_private_folder(&reports)?;
-                        replace_file_atomically(
-                            &report_path,
-                            &bytes,
-                            REPORT_FILE_MODE,
-                            LeftoverSweep::Swept,
-                        )
-                        .map_err(io::Error::other)?;
-                        Ok::<_, io::Error>(remove_dump(&dump))
-                    })
-                    .await??;
-                    pass.built += 1;
-                    removed
-                }
-                Err(failure) => {
-                    tracing::warn!(
-                        dump = %dump.display(),
-                        error = &failure as &(dyn Error + 'static),
-                        "the crash dump did not build into a report and is deleted"
-                    );
-                    pass.failed += 1;
-                    run_blocking(move || remove_dump(&dump)).await?
-                }
-            };
-            removal_failures.extend(removed.err());
+        if !control.current() {
+            break;
         }
+        let (bytes, panic) = match contents {
+            Ok(contents) => contents,
+            Err(error) => {
+                tracing::warn!(
+                    dump = %dump.file.name,
+                    error = &error as &(dyn Error + 'static),
+                    "the crash dump could not be read safely and is kept for a later pass"
+                );
+                continue;
+            }
+        };
+        pass.dump_bytes = pass.dump_bytes.saturating_add(dump.file.facts.size);
+        let report = control
+            .stop
+            .run_until_cancelled(build_report(bytes.as_ref(), panic, &key, deps))
+            .await;
+        drop(bytes);
+        if !control.current() {
+            break;
+        }
+        let dump = match report {
+            Some(Ok(report)) => {
+                let data = deps.data_folder.clone();
+                let publication = control.clone();
+                let (dump, published) = run_blocking(move || {
+                    let published = publish_report(&data, &dump, &report, &publication);
+                    (dump, published)
+                })
+                .await?;
+                match published {
+                    Ok(true) => pass.built += 1,
+                    Ok(false) => break,
+                    Err(error) => {
+                        failures.push(error);
+                        continue;
+                    }
+                }
+                dump
+            }
+            Some(Err(failure)) => {
+                tracing::warn!(
+                    dump = %dump.file.name,
+                    error = &failure as &(dyn Error + 'static),
+                    "the crash dump did not build into a report"
+                );
+                pass.failed += 1;
+                dump
+            }
+            None => break,
+        };
+        let cleanup = control.clone();
+        failures.extend(run_blocking(move || dump.remove(&cleanup)).await?.err());
     }
-    pass.removal_failures = removal_failures_of(removal_failures);
-    Ok(pass)
+    Ok(())
+}
+
+// Never remove the input on a publication conflict. Keep the latest settings
+// reading through the final rename, after the staged file has been flushed.
+fn publish_report(
+    data: &Path,
+    dump: &files::Dump,
+    report: &CrashReport,
+    control: &PassControl,
+) -> io::Result<bool> {
+    if !control.current() {
+        return Ok(false);
+    }
+    let bytes = serde_json::to_vec(report)?;
+    let folder = DiagnosticFolder::create(data, &data.join(CRASH_REPORTS_FOLDER_NAME))?;
+    let name = dump.report_name();
+    let prior = folder.held.open_isolated_file(&folder.path, &name)?;
+    let mut permission = None;
+    let published = write_file_atomically_while(
+        &folder.path.join(name),
+        &bytes,
+        &folder.held,
+        ConditionalWrite::Private(prior.as_ref().map(|(file, _)| file)),
+        || Ok(control.current()),
+        || {
+            permission = control.permission();
+            permission.is_some()
+        },
+    )
+    .map_err(io::Error::other)?;
+    drop(permission);
+    if published.is_some() {
+        Ok(true)
+    } else if control.current() {
+        Err(io::ErrorKind::AlreadyExists.into())
+    } else {
+        Ok(false)
+    }
 }
 
 /// The crash reports in the data folder `data_folder`, newest first; a report that does not read
 /// is named in the service log and passed over. Fails when the folder does not list.
 pub(crate) fn read_crash_reports(data_folder: &Path) -> io::Result<Vec<CrashReport>> {
-    let folder = data_folder.join(CRASH_REPORTS_FOLDER_NAME);
-    let Some(entries) = fs::read_dir(&folder).none_if_missing()? else {
+    let Some(folder) =
+        DiagnosticFolder::open(data_folder, &data_folder.join(CRASH_REPORTS_FOLDER_NAME))
+            .none_if_missing()?
+    else {
         return Ok(Vec::new());
     };
     let mut reports = Vec::new();
-    for entry in entries {
-        let path = entry?.path();
-        if path
-            .extension()
-            .is_none_or(|extension| extension != REPORT_EXTENSION)
-        {
+    for name in folder.names()? {
+        let name = name?;
+        if !files::is_report(&name) {
             continue;
         }
-        let read = fs::read(&path)
-            .map_err(|failure| failure.to_string())
-            .and_then(|bytes| {
-                serde_json::from_slice::<CrashReport>(&bytes).map_err(|failure| failure.to_string())
-            });
+        let read = folder.select(&name).and_then(|selected| {
+            let Some(report) = selected else {
+                return Ok(None);
+            };
+            serde_json::from_slice::<CrashReport>(&report.read(REPORT_MAX_BYTES)?)
+                .map(Some)
+                .map_err(io::Error::other)
+        });
         match read {
-            Ok(report) => reports.push(report),
-            Err(reason) => tracing::warn!(
-                report = %path.display(),
-                reason,
+            Ok(Some(report)) => reports.push(report),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                report = %name,
+                error = &error as &(dyn Error + 'static),
                 "the crash report does not read and is passed over"
             ),
         }
@@ -305,36 +445,36 @@ pub(crate) fn read_crash_reports(data_folder: &Path) -> io::Result<Vec<CrashRepo
     Ok(reports)
 }
 
-// The pass's removal failures as one, the first carrying the rest; `None` for none.
-fn removal_failures_of(failures: Vec<io::Error>) -> Option<CleanupFailures<io::Error>> {
+// The pass's file failures as one, the first carrying the rest; `None` for none.
+fn file_failures_of(failures: Vec<io::Error>) -> Option<CleanupFailures<io::Error>> {
     let mut failures = failures.into_iter();
     let first = failures.next()?;
     Some(CleanupFailures::new(
         first,
         failures.collect(),
-        "the crash pass's removals",
+        "the crash pass's file operations",
     ))
 }
 
-// One metered pass: its workload is the bytes of the dumps it built, none when it built none.
+// Charge the work of parsing a dump even when its destination was unavailable.
 async fn run_crash_report_pass(
     deps: &CrashReportDeps,
     stop: &CancellationToken,
 ) -> MeteredJobOutcome<CrashReportWorkUnit> {
     let pass = build_crash_reports(deps, stop).await?;
-    if let Some(failures) = &pass.removal_failures {
+    if let Some(failures) = &pass.file_failures {
         tracing::warn!(
             error = failures as &(dyn Error + 'static),
-            "the crash pass could not remove every file it deletes"
+            "the crash pass could not process every file"
         );
     }
-    if pass.built == 0 && pass.failed == 0 {
+    if pass.built == 0 && pass.failed == 0 && pass.dump_bytes == 0 {
         return Ok(None);
     }
     tracing::info!(
         built = pass.built,
         failed = pass.failed,
-        "the crash dumps were built into reports"
+        "the crash pass processed the dumps"
     );
     Ok(Some(JobWorkload::of(
         CrashReportWorkUnit::DumpBytes,
@@ -342,177 +482,12 @@ async fn run_crash_report_pass(
     )))
 }
 
-// Every finished dump under `folder`, at any depth, with its size in bytes, Crashpad's `new` folder
-// and a dump a monitor still holds locked passed over, so no pass reads a dump Windows refuses
-// until its monitor unlocks it or removes one its monitor is still finishing.
-fn list_finished_dumps(folder: &Path) -> io::Result<Vec<(PathBuf, u64)>> {
-    if fs::symlink_metadata(folder).none_if_missing()?.is_none() {
-        return Ok(Vec::new());
-    }
-    let mut dumps = Vec::new();
-    let walk = WalkDir::new(folder).into_iter().filter_entry(|entry| {
-        !(entry.depth() > 0
-            && entry.file_type().is_dir()
-            && entry.file_name() == CRASHPAD_IN_PROGRESS_FOLDER_NAME)
-    });
-    for entry in walk {
-        let entry = entry.map_err(io::Error::from)?;
-        if entry.file_type().is_file()
-            && entry
-                .path()
-                .extension()
-                .is_some_and(|extension| extension == DUMP_EXTENSION)
-            && !is_held(entry.path())?
-        {
-            let bytes = entry.metadata().map_err(io::Error::from)?.len();
-            dumps.push((entry.into_path(), bytes));
-        }
-    }
-    Ok(dumps)
-}
-
-// Deletes what a failed write of the monitor left in the dumps folder `folder`: each partial dump
-// no monitor holds, removed under the pass's own lock, each panic record whose dump is not there,
-// and each panic record's temporary file whose partial dump no monitor holds, since a monitor
-// writes the record only while holding it. The folder is listed once, and each partial dump's lock
-// is tried once, by its own entry or by the first file beside it. Runs on past a check or a removal
-// that fails, answering each failure.
-fn remove_monitor_leftovers(folder: &Path) -> Vec<io::Error> {
-    let entries = match fs::read_dir(folder).none_if_missing() {
-        Ok(Some(entries)) => entries,
-        Ok(None) => return Vec::new(),
-        Err(failure) => return vec![failure],
-    };
-    let mut held = HashMap::new();
-    let mut failures = Vec::new();
-    for entry in entries {
-        let path = match entry {
-            Ok(entry) => entry.path(),
-            Err(failure) => {
-                failures.push(failure);
-                break;
-            }
-        };
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if is_partial_dump_name(name) {
-            if let Err(failure) = is_partial_dump_held(folder, name.to_owned(), &mut held) {
-                failures.push(failure);
-            }
-            continue;
-        }
-        let record_temporary_stem = atomic_write_target_of(name)
-            .and_then(|target| target.strip_suffix(PANIC_RECORD_SUFFIX));
-        let is_leftover = if let Some(stem) = name.strip_suffix(PANIC_RECORD_SUFFIX) {
-            is_record_orphaned(folder, stem, &mut held)
-        } else if let Some(stem) = record_temporary_stem {
-            is_partial_dump_held(folder, partial_dump_name(stem), &mut held).map(|is_held| !is_held)
-        } else {
-            Ok(false)
-        };
-        let removed = is_leftover.and_then(|is_leftover| {
-            if is_leftover {
-                fs::remove_file(&path).none_if_missing().map(drop)
-            } else {
-                Ok(())
-            }
-        });
-        if let Err(failure) = removed {
-            failures.push(failure);
-        }
-    }
-    failures
-}
-
-// Whether the panic record of the dump `<stem>.dmp` has lost its dump: no monitor holds the dump
-// while writing it, and it is not finished either. The partial dump is looked at first, since a
-// monitor renames it to the finished name while it holds it.
-fn is_record_orphaned(
-    folder: &Path,
-    stem: &str,
-    held: &mut HashMap<String, bool>,
-) -> io::Result<bool> {
-    Ok(
-        !is_partial_dump_held(folder, partial_dump_name(stem), held)?
-            && !folder
-                .join(format!("{stem}.{DUMP_EXTENSION}"))
-                .try_exists()?,
-    )
-}
-
-// Whether a monitor holds the partial dump named `name` in `folder`, as `held` recorded it earlier
-// in the pass or as its lock answers now, recorded for the rest of the pass; one no monitor holds
-// is removed under the pass's own lock.
-fn is_partial_dump_held(
-    folder: &Path,
-    name: String,
-    held: &mut HashMap<String, bool>,
-) -> io::Result<bool> {
-    if let Some(&is_partial_held) = held.get(&name) {
-        return Ok(is_partial_held);
-    }
-    // A lock that cannot be read is recorded as held, so its siblings are kept and the partial
-    // dump is opened once per pass on the failure path too.
-    let is_partial_held = match remove_unless_held(&folder.join(&name)) {
-        Ok(is_partial_held) => is_partial_held,
-        Err(failure) => {
-            held.insert(name, true);
-            return Err(failure);
-        }
-    };
-    held.insert(name, is_partial_held);
-    Ok(is_partial_held)
-}
-
-// Deletes the dump at `dump` and the panic record beside it.
-fn remove_dump(dump: &Path) -> io::Result<()> {
-    fs::remove_file(dump).none_if_missing()?;
-    fs::remove_file(panic_record_path(dump)).none_if_missing()?;
-    Ok(())
-}
-
-// Deletes every report and every panic record in `folder`. Runs on past a removal that fails,
-// answering each failure, the folder's listing failure included.
-fn remove_reports(folder: &Path) -> Vec<io::Error> {
-    let entries = match fs::read_dir(folder).none_if_missing() {
-        Ok(Some(entries)) => entries,
-        Ok(None) => return Vec::new(),
-        Err(failure) => return vec![failure],
-    };
-    let mut failures = Vec::new();
-    for entry in entries {
-        let path = match entry {
-            Ok(entry) => entry.path(),
-            Err(failure) => {
-                failures.push(failure);
-                break;
-            }
-        };
-        let is_report = path
-            .extension()
-            .is_some_and(|extension| extension == REPORT_EXTENSION);
-        let is_panic_record = path
-            .extension()
-            .is_some_and(|extension| extension == PANIC_RECORD_FILE_EXTENSION)
-            && path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(PANIC_RECORD_FILE_PREFIX));
-        if (is_report || is_panic_record)
-            && let Err(failure) = fs::remove_file(&path).none_if_missing()
-        {
-            failures.push(failure);
-        }
-    }
-    failures
-}
-
 // The install's key, made once with random bytes.
 fn read_or_make_key(data_folder: &Path) -> io::Result<[u8; REPORT_KEY_LENGTH]> {
     let path = data_folder.join(REPORT_KEY_FILE_NAME);
-    if let Some(bytes) = fs::read(&path).none_if_missing()? {
-        return <[u8; REPORT_KEY_LENGTH]>::try_from(bytes.as_slice()).map_err(|_wrong_length| {
+    let folder = DiagnosticFolder::open(data_folder, data_folder)?;
+    if let Some(snapshot) = FileSnapshot::read_isolated(&folder.held, &path, REPORT_KEY_LENGTH)? {
+        return snapshot.bytes.try_into().map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 "the crash report key is damaged",
@@ -521,7 +496,6 @@ fn read_or_make_key(data_folder: &Path) -> io::Result<[u8; REPORT_KEY_LENGTH]> {
     }
     let mut key = [0_u8; REPORT_KEY_LENGTH];
     getrandom::fill(&mut key).map_err(io::Error::other)?;
-    sidekicks_platforms::create_private_folder(data_folder)?;
     make_key(data_folder, key)
 }
 
@@ -534,7 +508,7 @@ fn make_key(
     match create_file_atomically(
         &data_folder.join(REPORT_KEY_FILE_NAME),
         &key,
-        REPORT_FILE_MODE,
+        REPORT_KEY_MODE,
         LeftoverSweep::Swept,
     ) {
         Ok(()) => Ok(key),
@@ -551,11 +525,12 @@ fn make_key(
 
 // The report of the dump at `dump`, with the panic record beside it.
 async fn build_report(
-    dump: &Path,
+    bytes: &[u8],
+    panic_record: io::Result<Option<Vec<u8>>>,
     key: &[u8; REPORT_KEY_LENGTH],
     deps: &CrashReportDeps,
 ) -> Result<CrashReport, DumpBuildError> {
-    let minidump = Minidump::read_path(dump).map_err(DumpBuildError::Read)?;
+    let minidump = Minidump::read(bytes).map_err(DumpBuildError::Read)?;
     let state = minidump_processor::process_minidump(&minidump, &MultiSymbolProvider::new())
         .await
         .map_err(DumpBuildError::Process)?;
@@ -573,13 +548,10 @@ async fn build_report(
         annotation(PROCESS_TYPE_ANNOTATION).unwrap_or_else(|| SERVICE_PROCESS_TYPE.to_owned());
     let app_version =
         annotation(APP_VERSION_ANNOTATION).unwrap_or_else(|| deps.app_version.clone());
-    let panic = match fs::read(panic_record_path(dump))
-        .none_if_missing()
-        .map_err(DumpBuildError::PanicRead)?
-    {
+    let panic = match panic_record.map_err(DumpBuildError::PanicRead)?.as_deref() {
         Some(bytes) => {
             let record: PanicRecord =
-                serde_json::from_slice(&bytes).map_err(DumpBuildError::Panic)?;
+                serde_json::from_slice(bytes).map_err(DumpBuildError::Panic)?;
             Some(CrashPanic {
                 message: status_text(&strip(&record.message, key)),
                 location: status_text(&strip(&cut_to_file_name(&record.location), key)),

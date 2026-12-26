@@ -1,10 +1,9 @@
-//! The diagnostic-log expiry: each pass deletes whole every diagnostic file last written longer ago
-//! than the bound, so a file is kept as long as its newest line is young enough. It covers the
-//! daemon's service log files and each provider service's log and kept tail in `logs/`, every
-//! diagnostic bucket, the crash dumps and crash reports.
+//! Hourly expiry of diagnostics written by the app. Only recognized files are eligible,
+//! even if a provider redirects its own data into one of these folders. Active service
+//! logs keep their writers and the size cap still applies to captured service output.
+//! Each pass is metered against its processor budget.
 
 use std::error::Error;
-use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,26 +11,29 @@ use std::time::{Duration, SystemTime};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use sidekicks_platforms::atomic_write_target_of;
+use jiff::Zoned;
+use sidekicks_platforms::is_regular_write_stage;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::service_log::{
-    SERVICE_LOG_CAP_BYTES, cap_provider_service_log, is_provider_service_log_file_name,
+    RunningServiceLog, SERVICE_LOG_CAP_BYTES, cap_provider_service_log,
+    is_provider_service_log_file_name, with_provider_service_log,
 };
-use sidekicks_std::missing_entry::{MissingEntry, is_gone};
+use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::scheduler::ScheduledJobOutcome;
 use sidekicks_std::scheduler::budget::{
     BudgetTerm, JobBudget, JobWorkload, MeteredJobOutcome, metered_job, run_blocking,
 };
 use sidekicks_store::data_folder::service_log_folder;
 use tokio_util::sync::CancellationToken;
-use walkdir::WalkDir;
 
+use super::daily_file::is_past_day_file;
+use super::files::DiagnosticFolder;
+use super::recorders::diagnostic_bucket_folders;
 use crate::daemon::configuration::ConfigurationStore;
-use crate::daemon::crash::monitor::{CRASH_DUMPS_FOLDER_NAME, is_partial_dump_name};
+use crate::daemon::crash::reports::files::{DumpWriter, is_crash_report_file};
 use crate::daemon::service_log::{
     CRASH_REPORTS_FOLDER_NAME, ServiceLogFiles, is_service_log_file_name,
 };
-use crate::observability::diagnostic_buckets::recorders::diagnostic_bucket_folders;
 
 /// The interval between scheduled checks of the app's diagnostic files.
 pub(crate) const DIAGNOSTIC_LOG_EXPIRY_INTERVAL: Duration = Duration::from_hours(1);
@@ -64,7 +66,8 @@ const DIAGNOSTIC_EXPIRY_BUDGET: JobBudget<DiagnosticExpiryWorkUnit> = JobBudget:
 /// Names, at each pass, the files the expiry leaves alone: the one the service log holds open and
 /// each running provider service's log. Blocking. Fails when a running service's log cannot be
 /// named, which leaves the pass deleting nothing.
-pub(crate) type LiveDiagnosticFiles = Arc<dyn Fn() -> io::Result<Vec<PathBuf>> + Send + Sync>;
+pub(crate) type LiveDiagnosticFiles =
+    Arc<dyn Fn() -> io::Result<Vec<RunningServiceLog>> + Send + Sync>;
 
 /// What the expiry job reads.
 pub(crate) struct DiagnosticExpiryDeps {
@@ -103,49 +106,60 @@ pub(crate) fn live_diagnostic_files(
 ) -> LiveDiagnosticFiles {
     Arc::new(move || {
         let mut files = providers.running_service_log_files()?;
-        files.extend(service_log.live_file());
+        files.extend(service_log.live_file().map(RunningServiceLog::recorded));
         Ok(files)
     })
 }
 
-// One pass: every deletion runs on one blocking thread, metered, and only the cut of a running
-// provider service's log runs after it.
+// One pass on a metered blocking thread, including the size cap for live captures.
 async fn run_expiry(
     deps: Arc<DiagnosticExpiryDeps>,
 ) -> MeteredJobOutcome<DiagnosticExpiryWorkUnit> {
     let Some(cutoff) = cutoff(&deps.configuration) else {
         return Ok(None);
     };
-    let live_files = Arc::clone(&deps.live_files);
-    let logs_folder = service_log_folder(&deps.data_folder);
-    let crash_folders = [
-        deps.data_folder.join(CRASH_DUMPS_FOLDER_NAME),
-        deps.data_folder.join(CRASH_REPORTS_FOLDER_NAME),
-    ];
-    let folders = diagnostic_bucket_folders(&deps.data_folder);
     let expired = run_blocking(move || {
         let mut count = ExpiryCount::default();
-        // A pass that cannot name every live log deletes nothing, so no live log is expired.
-        // Compared by name, so the folder may be spelled differently by the caller and the log.
-        let live_file_names: Vec<OsString> = live_files()?
-            .iter()
-            .filter_map(|file| file.file_name().map(ToOwned::to_owned))
-            .collect();
-        let live_logs = expire_diagnostic_logs(&logs_folder, &live_file_names, cutoff, &mut count);
-        for folder in &folders {
-            expire_folder(folder, cutoff, &mut count, |_name| false);
-        }
-        // A partial dump and a write's temporary file are the crash pass's: it removes one no
-        // writer holds, under its lock.
-        for folder in &crash_folders {
-            expire_folder(folder, cutoff, &mut count, |name| {
-                is_partial_dump_name(name) || atomic_write_target_of(name).is_some()
+        // Require a full inventory before any deletion. Recheck it at each log removal.
+        let live = (deps.live_files)()?;
+        let data = &deps.data_folder;
+        let logs = service_log_folder(data);
+        expire_files(
+            data,
+            &logs,
+            cutoff,
+            &mut count,
+            Some(&deps.live_files),
+            |name| {
+                is_provider_service_log_file_name(name)
+                    || (is_service_log_file_name(name) && !is_live(&live, name))
+            },
+        );
+
+        let today = Zoned::now().date();
+        for path in diagnostic_bucket_folders(data) {
+            expire_files(data, &path, cutoff, &mut count, None, |name| {
+                is_past_day_file(name, today)
             });
         }
-        Ok::<_, io::Error>((count, live_logs))
+        expire_files(
+            data,
+            &data.join(CRASH_REPORTS_FOLDER_NAME),
+            cutoff,
+            &mut count,
+            None,
+            is_crash_report_file,
+        );
+        // The crash pass owns partial writes and cleans up orphaned panic records.
+        for (path, writer) in DumpWriter::locations(data) {
+            expire_files(data, &path, cutoff, &mut count, None, |name| {
+                writer.owns(name)
+            });
+        }
+        Ok::<_, io::Error>(count)
     })
     .await;
-    let (count, live_logs) = match expired {
+    let count = match expired {
         Ok(Ok(expired)) => expired,
         Ok(Err(failure)) => {
             tracing::error!(
@@ -163,15 +177,6 @@ async fn run_expiry(
             return Ok(None);
         }
     };
-    for path in live_logs {
-        if let Err(failure) = cap_provider_service_log(&path, SERVICE_LOG_CAP_BYTES).await {
-            tracing::warn!(
-                file = %path.display(),
-                error = &failure as &(dyn Error + 'static),
-                "a running provider service's log could not be cut"
-            );
-        }
-    }
     Ok(Some(count.workload()))
 }
 
@@ -194,116 +199,116 @@ impl ExpiryCount {
     }
 }
 
-// Deletes each diagnostic log in `logs_folder` last written before `cutoff`, except those named in
-// `live_file_names`, and answers the running provider services' logs among them for their cut. A
-// missing folder or file is skipped, and any other failure is written to the service log.
-fn expire_diagnostic_logs(
-    logs_folder: &Path,
-    live_file_names: &[OsString],
+// Compare direct names so different spellings of the data folder still protect the log.
+fn is_live(files: &[RunningServiceLog], name: &str) -> bool {
+    files.iter().any(|log| log.names(name.as_ref()))
+}
+
+// Pass over entries outside the writer's naming rule or whose identity cannot be verified.
+fn expire_files(
+    data: &Path,
+    path: &Path,
     cutoff: SystemTime,
     count: &mut ExpiryCount,
-) -> Vec<PathBuf> {
-    let names = match list_service_log_names(logs_folder).none_if_missing() {
-        Ok(Some(names)) => names,
-        Ok(None) => return Vec::new(),
+    live_files: Option<&LiveDiagnosticFiles>,
+    is_owned: impl Fn(&str) -> bool,
+) {
+    let entries =
+        DiagnosticFolder::open(data, path).and_then(|folder| Ok((folder.names()?, folder)));
+    let (names, folder) = match entries.none_if_missing() {
+        Ok(Some(entries)) => entries,
+        Ok(None) => return,
         Err(failure) => {
             tracing::warn!(
-                folder = %logs_folder.display(),
+                path = %path.display(),
                 error = &failure as &(dyn Error + 'static),
-                "the diagnostic logs could not be listed"
+                "a diagnostic folder could not be listed"
             );
-            return Vec::new();
+            return;
         }
     };
-    let mut live_logs = Vec::new();
     for name in names {
         count.examined += 1;
-        let path = logs_folder.join(&name);
-        if live_file_names.iter().any(|live| *live == *name) {
-            if is_provider_service_log_file_name(&name) {
-                live_logs.push(path);
-            }
-            continue;
-        }
-        // A file deleted since the listing is already gone.
-        match delete_if_written_before(&path, cutoff).none_if_missing() {
-            Ok(Some(true)) => count.deleted += 1,
-            Ok(Some(false) | None) => {}
-            Err(failure) => tracing::warn!(
-                file = %path.display(),
-                error = &failure as &(dyn Error + 'static),
-                "a diagnostic log could not be expired"
-            ),
-        }
-    }
-    live_logs
-}
-
-fn list_service_log_names(logs_folder: &Path) -> io::Result<Vec<String>> {
-    let mut names = Vec::new();
-    for entry in std::fs::read_dir(logs_folder)? {
-        // A name that is not UTF-8 is no diagnostic log's.
-        if let Ok(name) = entry?.file_name().into_string()
-            && (is_service_log_file_name(&name) || is_provider_service_log_file_name(&name))
-        {
-            names.push(name);
-        }
-    }
-    Ok(names)
-}
-
-// Deletes the file at `path` when it is a plain file last written before `cutoff`; answers whether
-// it did.
-fn delete_if_written_before(path: &Path, cutoff: SystemTime) -> io::Result<bool> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    if metadata.is_file() && metadata.modified()? < cutoff {
-        std::fs::remove_file(path)?;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-// Deletes every plain file anywhere under `folder` last written before `cutoff`, except one whose
-// name `is_owned_elsewhere` takes, following no link and removing no folder. A missing folder or
-// file is skipped, and any other failure is written to the service log.
-fn expire_folder(
-    folder: &Path,
-    cutoff: SystemTime,
-    count: &mut ExpiryCount,
-    is_owned_elsewhere: impl Fn(&str) -> bool,
-) {
-    for entry in WalkDir::new(folder).follow_root_links(false) {
-        let entry = match entry {
-            Ok(entry) => entry,
+        let name = match name {
+            Ok(name) => name,
             Err(failure) => {
-                // A folder that is not there, or an entry deleted since the listing, holds nothing.
-                if !failure.io_error().is_some_and(is_gone) {
-                    tracing::warn!(
-                        folder = %folder.display(),
-                        error = &failure as &(dyn Error + 'static),
-                        "a diagnostic folder could not be listed"
-                    );
-                }
+                tracing::warn!(
+                    path = %path.display(),
+                    error = &failure as &(dyn Error + 'static),
+                    "a diagnostic entry could not be listed"
+                );
                 continue;
             }
         };
-        count.examined += 1;
-        if !entry.file_type().is_file()
-            || entry.file_name().to_str().is_some_and(&is_owned_elsewhere)
-        {
+        // Only the service log folder reserves these stages for saving a
+        // provider's previous tail. Serialize with the writer before sweeping.
+        let result = if live_files.is_some() && is_regular_write_stage(&name) {
+            with_provider_service_log(|| {
+                folder.held.remove_idle_write_stage(path, Path::new(&name))
+            })
+        } else if is_owned(&name) {
+            expire_file(&folder, &name, cutoff, live_files)
+        } else {
             continue;
-        }
-        let path = entry.path();
-        match delete_if_written_before(path, cutoff).none_if_missing() {
+        };
+        match result.none_if_missing() {
             Ok(Some(true)) => count.deleted += 1,
             Ok(Some(false) | None) => {}
             Err(failure) => tracing::warn!(
-                file = %path.display(),
+                file = %path.join(name).display(),
                 error = &failure as &(dyn Error + 'static),
-                "a diagnostic file could not be expired"
+                "a diagnostic file could not be expired or trimmed"
             ),
         }
     }
+}
+
+fn expire_file(
+    folder: &DiagnosticFolder,
+    name: &str,
+    cutoff: SystemTime,
+    live_files: Option<&LiveDiagnosticFiles>,
+) -> io::Result<bool> {
+    let Some(selected) = folder.select(name)? else {
+        return Ok(false);
+    };
+    let expired = selected.file.metadata()?.modified()? < cutoff;
+    let Some(read_live) = live_files else {
+        if !expired || !selected.lock_if_idle()? {
+            return Ok(false);
+        }
+        return folder.remove_while(&selected, || Ok(true));
+    };
+    // Provider writers reuse names. Hold the same guard as open, cut and tail
+    // save from the live registry read through mutation of the original entry.
+    if is_provider_service_log_file_name(name) {
+        if !expired && selected.facts.size <= SERVICE_LOG_CAP_BYTES {
+            return Ok(false);
+        }
+        return with_provider_service_log(|| {
+            let live = read_live()?;
+            if is_live(&live, name) {
+                cap_provider_service_log(
+                    &folder.held,
+                    &folder.path.join(name),
+                    &selected.file,
+                    &live,
+                    SERVICE_LOG_CAP_BYTES,
+                )?;
+                return Ok(false);
+            }
+            if !expired {
+                return Ok(false);
+            }
+            folder.remove_while(&selected, || Ok(true))
+        });
+    }
+    if !expired {
+        return Ok(false);
+    }
+    // The daemon rotates to a fresh file. Check the name under its writer
+    // lock at the point of removal.
+    folder.remove_while(&selected, || Ok(!is_live(&read_live()?, name)))
 }
 
 #[cfg(test)]
@@ -368,14 +373,17 @@ mod tests {
         let logs = data.join("logs");
         let mut expired = vec![
             logs.join("service-2026-10-01T00-00-00-000.log"),
-            data.join(CRASH_DUMPS_FOLDER_NAME).join("crash.dmp"),
-            data.join(CRASH_REPORTS_FOLDER_NAME).join("crash.json"),
+            data.join(CRASH_DUMPS_FOLDER_NAME)
+                .join("0199f3a1-7c2e-7b44-9a51-3f0e6d2c8b01.dmp"),
+            data.join(CRASH_REPORTS_FOLDER_NAME)
+                .join("0199f3a1-7c2e-7b44-9a51-3f0e6d2c8b01.json"),
         ];
         let mut kept_old = vec![
             logs.join("notes.txt"),
-            data.join(CRASH_DUMPS_FOLDER_NAME).join("crash.dmp.partial"),
+            data.join(CRASH_DUMPS_FOLDER_NAME)
+                .join("0199f3a1-7c2e-7b44-9a51-3f0e6d2c8b01.dmp.partial"),
             data.join(CRASH_REPORTS_FOLDER_NAME)
-                .join("x.json.a1b2c3.tmp"),
+                .join("0199f3a1-7c2e-7b44-9a51-3f0e6d2c8b01.json.a1b2c3.tmp"),
         ];
         let mut kept_new = vec![logs.join("service-2026-10-20T00-00-00-000.log")];
         for bucket in diagnostic_bucket_folders(data) {
@@ -503,7 +511,8 @@ mod tests {
             data.join("logs").join("codex-service-home.log"),
             data.join("logs")
                 .join("service-2026-10-01T00-00-00-000.log"),
-            data.join(CRASH_DUMPS_FOLDER_NAME).join("crash.dmp"),
+            data.join(CRASH_DUMPS_FOLDER_NAME)
+                .join("0199f3a1-7c2e-7b44-9a51-3f0e6d2c8b01.dmp"),
         ];
         for path in &old {
             write_aged(path, OLD);

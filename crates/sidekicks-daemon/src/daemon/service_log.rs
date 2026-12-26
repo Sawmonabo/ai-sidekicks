@@ -47,13 +47,6 @@ const SERVICE_LOG_FILE_BYTE_CEILING: u64 = 16 * 1024 * 1024;
 // `service-2026-10-12T21-05-48-642`, the local time a file was begun; the suffix `.log` follows.
 const SERVICE_LOG_FILE_NAME_FORMAT: &str = "service-%Y-%m-%dT%H-%M-%S-%3f";
 
-// The names a service log file takes, `0` standing for any ASCII digit: one begun alone in its
-// millisecond, and one begun in the same millisecond as the file before it.
-const SERVICE_LOG_FILE_NAME_TEMPLATES: [&[u8]; 2] = [
-    b"service-0000-00-00T00-00-00-000.log",
-    b"service-0000-00-00T00-00-00-000.restart-0000.log",
-];
-
 // The target prefix of the daemon's own crates, whose info lines the log keeps.
 const OWN_CRATES_TARGET_PREFIX: &str = "sidekicks_";
 
@@ -236,24 +229,23 @@ where
     }
 }
 
-/// Whether `file_name` names a service log file, `service-<time begun>.log` with or without its
-/// `.restart-NNNN`: the only files in `logs/` the diagnostic-log expiry deletes.
+/// Whether `file_name` names a daemon log file, `service-<time begun>.log` with or without
+/// its `.restart-NNNN`. Provider service logs have their own naming rule.
 pub(crate) fn is_service_log_file_name(file_name: &str) -> bool {
-    SERVICE_LOG_FILE_NAME_TEMPLATES
-        .iter()
-        .any(|template| fits_template(file_name.as_bytes(), template))
-}
-
-// A `0` in the template stands for any ASCII digit; every other byte stands for itself.
-fn fits_template(name: &[u8], template: &[u8]) -> bool {
-    name.len() == template.len()
-        && name.iter().zip(template).all(|(byte, expected)| {
-            if *expected == b'0' {
-                byte.is_ascii_digit()
-            } else {
-                byte == expected
-            }
-        })
+    let Some(stem) = file_name.strip_suffix(".log") else {
+        return false;
+    };
+    let stamp = match stem.split_once(".restart-") {
+        Some((stamp, count))
+            if count.len() == 4 && count.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            stamp
+        }
+        Some(_) => return false,
+        None => stem,
+    };
+    jiff::civil::DateTime::strptime(SERVICE_LOG_FILE_NAME_FORMAT, stamp)
+        .is_ok_and(|time| time.strftime(SERVICE_LOG_FILE_NAME_FORMAT).to_string() == stamp)
 }
 
 // Makes the folder, builds the file writer and opens the first file, so a file that cannot be

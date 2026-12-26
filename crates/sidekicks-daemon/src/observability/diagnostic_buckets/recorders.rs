@@ -74,7 +74,7 @@ pub(crate) fn provider_messages_folder(data_folder: &Path) -> PathBuf {
 
 /// The workflow engine's event record, written whatever the switches say.
 pub(crate) fn workflow_engine_events_bucket(data_folder: &Path) -> DailyFileBucket {
-    DailyFileBucket::new(workflow_engine_events_folder(data_folder))
+    DailyFileBucket::new(data_folder, workflow_engine_events_folder(data_folder))
 }
 
 /// The tool-trace recorder each driver is given, writing under `data_folder`.
@@ -83,7 +83,7 @@ pub(crate) fn tool_trace_recorder(
     configuration: &ConfigurationStore,
 ) -> ToolTraceRecorder {
     SwitchedRecorder {
-        bucket: DailyFileBucket::new(tool_traces_folder(data_folder)),
+        bucket: DailyFileBucket::new(data_folder, tool_traces_folder(data_folder)),
         configuration: configuration.follow(),
         is_on: |configuration| configuration.record_traces,
         record: PhantomData,
@@ -97,7 +97,7 @@ pub(crate) fn raw_message_recorder(
     configuration: &ConfigurationStore,
 ) -> RawMessageRecorder {
     SwitchedRecorder {
-        bucket: DailyFileBucket::new(provider_messages_folder(data_folder)),
+        bucket: DailyFileBucket::new(data_folder, provider_messages_folder(data_folder)),
         configuration: configuration.follow(),
         is_on: |configuration| configuration.record_provider_messages,
         record: PhantomData,

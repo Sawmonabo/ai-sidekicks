@@ -102,7 +102,9 @@ async fn a_former_service_its_record_no_longer_pins_leaves_no_tree_running() {
         &spawner,
         launch,
         None,
-        &folder.path().join("codex.log"),
+        &sidekicks_provider::service_log::RunningServiceLog::starting(
+            folder.path().join("codex.log"),
+        ),
         &tokio_util::sync::CancellationToken::new(),
     )
     .await

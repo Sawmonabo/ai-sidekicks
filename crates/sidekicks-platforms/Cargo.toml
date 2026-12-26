@@ -26,6 +26,7 @@ icu_locale_core.workspace = true
 interprocess.workspace = true
 keepawake.workspace = true
 keyring-core.workspace = true
+memmap2.workspace = true
 # Interface events after wake, with no poll or network probe.
 netwatcher.workspace = true
 notify.workspace = true

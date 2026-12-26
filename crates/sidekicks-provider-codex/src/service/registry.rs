@@ -25,7 +25,7 @@ use sidekicks_platforms::wsl::LaunchPolicy;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
-use sidekicks_provider::service_log::provider_service_log_file_of_key;
+use sidekicks_provider::service_log::{RunningServiceLog, provider_service_log_file_of_key};
 use sidekicks_std::mutex_lock::lock;
 use tokio::time::Instant;
 
@@ -594,36 +594,36 @@ impl CodexServiceRegistry {
         }
     }
 
-    /// The logs of the lasting services that may run now: each one the registry holds, a replaced
-    /// one included, that is serving, and the one on each Codex folder whose records' folder holds
-    /// a record, which a former daemon's service this daemon has not joined writes. Blocking: it
-    /// lists the records' folder. Fails when that listing fails, since a service it would name may
-    /// still write its log.
-    pub(crate) fn running_service_log_files(&self) -> io::Result<Vec<PathBuf>> {
-        let mut files: Vec<PathBuf> = {
+    /// Lists logs still in use, including replacements, stopping services and former launches
+    /// with records. Blocks and fails if shutdown or a listing error prevents a complete list.
+    pub(crate) fn running_service_log_files(&self) -> io::Result<Vec<RunningServiceLog>> {
+        let mut files: Vec<RunningServiceLog> = {
             let services = self.lock();
+            // Shutdown takes the replacements out of the registry before they stop.
+            if services.is_shutting_down {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             services
                 .by_home
                 .values()
                 .chain(services.replacing.values())
                 .chain(&services.replaced)
-                .filter(|service| service.is_serving())
-                .filter_map(|service| service.lasting_log_file())
+                .filter_map(|service| service.active_log_file())
                 .collect()
         };
         files.extend(
             recorded_home_keys(&self.dependencies.data_folder)?
                 .iter()
                 .map(|home_key| {
-                    provider_service_log_file_of_key(
+                    RunningServiceLog::recorded(provider_service_log_file_of_key(
                         &self.dependencies.logs_folder,
                         &DESCRIPTOR.provider_id(),
                         home_key,
-                    )
+                    ))
                 }),
         );
-        files.sort();
-        files.dedup();
+        // Multiple launches may still hold the same name. Keep each one's
+        // selection so a different file cannot inherit its right to be cut.
         Ok(files)
     }
 

@@ -11,6 +11,7 @@ use sidekicks_platforms::{
     pin_child_process, shell_line_command, short_socket_folder,
 };
 use sidekicks_provider::driver::child_records::UnrecordedChildren;
+use sidekicks_provider::service_log::RunningServiceLog;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use tokio::io::AsyncReadExt as _;
 use tokio::task::JoinHandle;
@@ -46,7 +47,7 @@ struct BesideLaunch {
     // Taken by the one launch the set-up is for.
     process_launch: Option<(CodexProcessLaunch, Option<CodexLaunchTelemetry>)>,
     executable: ResolvedProviderExecutable,
-    log_file: PathBuf,
+    log_file: RunningServiceLog,
     own_socket: PathBuf,
     _script: CodexServiceScript,
     data_folder: PathBuf,

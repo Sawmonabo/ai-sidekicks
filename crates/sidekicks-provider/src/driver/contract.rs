@@ -91,6 +91,7 @@ use crate::port::running_command_publisher::{
 };
 use crate::pricing::receiver::TelemetryExportReader;
 use crate::pricing::rule::RequestPricer;
+use crate::service_log::RunningServiceLog;
 
 pub mod account;
 pub mod error;
@@ -800,7 +801,7 @@ pub trait ProviderDriver:
 
     /// Lists active service logs to preserve during expiry. This blocking read fails when
     /// a service may be running and its log cannot be identified.
-    fn running_service_log_files(&self) -> io::Result<Vec<PathBuf>> {
+    fn running_service_log_files(&self) -> io::Result<Vec<RunningServiceLog>> {
         Ok(Vec::new())
     }
 

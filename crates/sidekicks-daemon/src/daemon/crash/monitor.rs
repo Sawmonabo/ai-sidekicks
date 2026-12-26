@@ -62,9 +62,8 @@ const SERVICE_CONNECTED_MESSAGE_KIND: u32 = 2;
 // How long a panic waits for the monitor to take its record before it aborts without it.
 const PANIC_RECORD_SEND_BOUND: Duration = Duration::from_secs(2);
 
-// The most bytes a panic's record takes as JSON: under the 64 KiB a message may hold on every
-// system the channel runs on.
-const PANIC_RECORD_MAX_BYTES: usize = 60 * 1024;
+/// The largest JSON panic record, under the channel's 64 KiB limit on every system.
+pub(crate) const PANIC_RECORD_MAX_BYTES: usize = 60 * 1024;
 
 // The suffix of a dump being written.
 const DUMP_IN_PROGRESS_SUFFIX: &str = ".partial";

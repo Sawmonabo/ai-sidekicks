@@ -41,6 +41,9 @@ pub enum ConditionalWrite<'file> {
     /// Add a missing file with the given mode less the umask. On Windows, an owner-only
     /// mode requests a protected file. Shared files inherit directory permissions.
     Create(u32),
+    /// Publish a private app record, replacing only the selected personal file
+    /// or creating only if absent. Check owner-only access before writing.
+    Private(Option<&'file File>),
     /// Replace this exact file, preserving its mode and, on Windows, its owner and DACL.
     Replace(&'file File),
     /// Also require the staged owner and access to match. On Unix refuse a changed
@@ -297,14 +300,23 @@ pub fn write_file_atomically_while(
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?,
     );
     parent.require_named_entry(folder)?;
-    let original = match publication {
+    let selected = match publication {
         ConditionalWrite::Create(_) => None,
-        ConditionalWrite::Replace(file) | ConditionalWrite::ReplacePreservingAccess(file) => {
-            let Some(hold) = Publishing::take(file)? else {
-                return Ok(None);
-            };
-            Some(hold)
+        ConditionalWrite::Private(file) => {
+            parent.verify_record_target(folder, name, file)?;
+            file
         }
+        ConditionalWrite::Replace(file) | ConditionalWrite::ReplacePreservingAccess(file) => {
+            Some(file)
+        }
+    };
+    let original = if let Some(file) = selected {
+        let Some(hold) = Publishing::take(file)? else {
+            return Ok(None);
+        };
+        Some(hold)
+    } else {
+        None
     };
     let mut staged = None;
     let written = write_regular_file(
@@ -320,17 +332,22 @@ pub fn write_file_atomically_while(
             if !is_current()? {
                 return Ok(RegularFileChange::Skip);
             }
-            Ok(match publication {
-                ConditionalWrite::Create(_) => RegularFileChange::Create,
-                ConditionalWrite::Replace(_) | ConditionalWrite::ReplacePreservingAccess(_) => {
-                    RegularFileChange::Replace
-                }
+            Ok(if selected.is_some() {
+                RegularFileChange::Replace
+            } else {
+                RegularFileChange::Create
             })
         },
         |mode| {
+            if let ConditionalWrite::Private(file) = publication {
+                parent.verify_record_target(folder, name, file)?;
+            } else if let Some(original) = &original
+                && !matches!(mode, ReplacementMode::Exact(bits) if bits == original.mode)
+            {
+                return Ok(false);
+            }
             if let Some(original) = &original
-                && (!matches!(mode, ReplacementMode::Exact(bits) if bits == original.mode)
-                    || !original.permits(target)?)
+                && !original.permits(target)?
             {
                 return Ok(false);
             }

@@ -255,7 +255,7 @@ Erasing a person's data spans three independent storage paths, each carried out 
 
 **Mechanism.** Each diagnostic bucket listed in the [§PII Data Map](#pii-data-map) bounded-retention tier (`driver_raw_events`, `command_output`, `tool_traces`, `workflow_engine_events` and the service log, `logs/service-<time begun>.log`, which begins its next file each day so the file being written never holds a line past the bound by more than a day) deletes a log file whole once it is past `Keep diagnostic logs for`, 7 days by default, on the service's one scheduler; main's log, outside the data folder, keeps the same bound by its own rotation. `Erase all data` deletes every file with the data folder. There is no per-person flush: the tier belongs to the one person whose machine it is, and it never outlives its bound.
 
-**Scope.** The app's diagnostic files include service output captured by the app. The service leaves provider logs and databases to the provider.
+**Scope.** The app's diagnostic files include service output captured by the app. The expiry pass leaves the provider’s own logs and databases alone even when the provider redirects them into an app log folder. This includes database journals, write-ahead logs and shared-memory files.
 
 **Audit artifact.** None; a deleted diagnostic file is not a session fact.
 

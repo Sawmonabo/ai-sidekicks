@@ -168,13 +168,21 @@ async fn crashes_become_stripped_reports_and_none_while_off() {
         .update(MachineSettingsChange::KeepCrashReports(false))
         .await
         .expect("the switch is turned off");
-    fs::write(dumps.join("late.dmp"), b"a dump").expect("written");
+    fs::write(
+        dumps.join("0199f3a1-7c2e-7b44-9a51-3f0e6d2c8b00.dmp"),
+        b"a dump",
+    )
+    .expect("written");
     let pass = build_crash_reports(&deps, &stop)
         .await
         .expect("the pass runs");
 
     assert_eq!((pass.built, pass.failed), (0, 0));
-    assert!(!dumps.join("late.dmp").exists());
+    assert!(
+        !dumps
+            .join("0199f3a1-7c2e-7b44-9a51-3f0e6d2c8b00.dmp")
+            .exists()
+    );
     assert_eq!(panic_records(&data_folder), Vec::<PathBuf>::new());
     assert_eq!(
         read_crash_reports(&data_folder).expect("the reports read"),
@@ -203,38 +211,58 @@ async fn a_pass_deletes_what_a_failed_dump_left(#[case] is_kept: bool) {
     let data_folder = scratch.path().to_path_buf();
     let dumps = data_folder.join(CRASH_DUMPS_FOLDER_NAME);
     let reports = data_folder.join(CRASH_REPORTS_FOLDER_NAME);
-    fs::create_dir_all(dumps.join("sub")).expect("the dumps folder is made");
+    let completed = dumps.join("completed");
+    fs::create_dir_all(&completed).expect("the dumps folder is made");
     fs::create_dir_all(&reports).expect("the reports folder is made");
+    let left = "0199f3a1-7c2e-7b44-9a51-3f0e6d2c8b01";
+    let orphan = "0199f3a1-7c2e-7b44-9a51-3f0e6d2c8b02";
+    let held_stem = "0199f3a1-7c2e-7b44-9a51-3f0e6d2c8b03";
+    let stuck = "0199f3a1-7c2e-7b44-9a51-3f0e6d2c8b04";
+    let stuck_record = "0199f3a1-7c2e-7b44-9a51-3f0e6d2c8b05";
     let partial = |stem: &str| dumps.join(partial_dump_name(stem));
     let record = |stem: &str| dumps.join(format!("{stem}{PANIC_RECORD_SUFFIX}"));
     let record_temporary =
         |stem: &str| dumps.join(format!("{stem}{PANIC_RECORD_SUFFIX}.a1b2c3.tmp"));
-    fs::write(partial("left"), b"part of a dump").expect("written");
-    fs::write(record_temporary("left"), b"{").expect("written");
-    fs::write(record("orphan"), b"{}").expect("written");
-    let held = fs::File::create(partial("held")).expect("the held dump is made");
+    fs::write(partial(left), b"part of a dump").expect("written");
+    fs::write(record_temporary(left), b"{").expect("written");
+    fs::write(record(orphan), b"{}").expect("written");
+    let held = fs::File::create(partial(held_stem)).expect("the held dump is made");
     held.lock()
         .expect("the test holds the dump as a writing monitor does");
-    fs::write(record("held"), b"{}").expect("written");
-    fs::write(record_temporary("held"), b"{").expect("written");
-    fs::create_dir_all(partial("stuck").join("inside")).expect("the stuck folder is made");
-    fs::write(record("stuck"), b"{}").expect("written");
-    fs::write(dumps.join(format!("sub/stuck.{DUMP_EXTENSION}")), b"a dump").expect("written");
-    fs::create_dir_all(dumps.join(format!("sub/stuck{PANIC_RECORD_SUFFIX}/inside")))
+    fs::write(record(held_stem), b"{}").expect("written");
+    fs::write(record_temporary(held_stem), b"{").expect("written");
+    fs::create_dir_all(partial(stuck).join("inside")).expect("the stuck folder is made");
+    fs::write(record(stuck), b"{}").expect("written");
+    fs::write(
+        dumps.join(format!("{stuck_record}.{DUMP_EXTENSION}")),
+        b"a dump",
+    )
+    .expect("written");
+    fs::create_dir_all(record(stuck_record).join("inside"))
         .expect("the stuck record folder is made");
-    fs::write(dumps.join(format!("late.{DUMP_EXTENSION}")), b"a dump").expect("written");
-    let finished_held = dumps.join(format!("finished-held.{DUMP_EXTENSION}"));
+    fs::write(
+        completed.join("0199f3a1-7c2e-4b44-9a51-3f0e6d2c8b06.dmp"),
+        b"a dump",
+    )
+    .expect("written");
+    let finished_held = completed.join("0199f3a1-7c2e-4b44-9a51-3f0e6d2c8b07.dmp");
     let finishing = fs::File::create(&finished_held).expect("the finished dump is made");
     finishing
         .lock()
         .expect("the test holds the dump as a monitor does until it unlocks it");
     let key_leftover = data_folder.join(format!("{REPORT_KEY_FILE_NAME}.a1b2c3.tmp"));
     fs::write(&key_leftover, b"part of a key").expect("written");
-    let report_leftover = reports.join("old.json.a1b2c3.tmp");
+    let old = "0199f3a1-7c2e-7b44-9a51-3f0e6d2c8b08.json";
+    let stuck_report = reports.join("0199f3a1-7c2e-7b44-9a51-3f0e6d2c8b09.json");
+    let report_leftover = reports.join(format!("{old}.a1b2c3.tmp"));
     fs::write(&report_leftover, b"part of a report").expect("written");
-    fs::write(reports.join("panic-1.txt.a1b2c3.tmp"), b"part of a record").expect("written");
-    fs::write(reports.join("old.json"), b"{}").expect("written");
-    fs::create_dir_all(reports.join("stuck.json/inside")).expect("the stuck report folder is made");
+    fs::write(
+        reports.join("panic-2026-10-01T00-00-00-000Z-1.txt.a1b2c3.tmp"),
+        b"part of a record",
+    )
+    .expect("written");
+    fs::write(reports.join(old), b"{}").expect("written");
+    fs::create_dir_all(stuck_report.join("inside")).expect("the stuck report folder is made");
     let settings = Arc::new(MachineSettingsFile::new(
         data_folder.join("machine-settings.json"),
     ));
@@ -262,29 +290,26 @@ async fn a_pass_deletes_what_a_failed_dump_left(#[case] is_kept: bool) {
         left
     };
     let mut kept = [
-        partial("held"),
-        record("held"),
-        record_temporary("held"),
-        finished_held,
-        partial("stuck"),
-        record("stuck"),
-        dumps.join("sub"),
+        partial(held_stem),
+        record(held_stem),
+        record_temporary(held_stem),
+        record(stuck_record),
+        partial(stuck),
+        record(stuck),
+        completed.clone(),
     ];
     kept.sort();
     assert_eq!(listed(&dumps), kept);
-    assert_eq!(
-        listed(&dumps.join("sub")),
-        [dumps.join(format!("sub/stuck{PANIC_RECORD_SUFFIX}"))]
-    );
+    assert_eq!(listed(&completed), [finished_held]);
     assert!(!key_leftover.exists());
-    let mut kept_reports = vec![reports.join("stuck.json")];
+    let mut kept_reports = vec![stuck_report];
     if is_kept {
-        kept_reports.push(reports.join("old.json"));
+        kept_reports.push(reports.join(old));
     }
     kept_reports.sort();
     assert_eq!(listed(&reports), kept_reports);
     let failures = pass
-        .removal_failures
+        .file_failures
         .expect("the stuck folders' removals are answered");
     let failure_count = 1 + failures.cleanup_failures().len();
     assert_eq!(

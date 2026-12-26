@@ -8,6 +8,8 @@ use std::path::Path;
 use crate::atomic_write::{Publishing, TEMPORARY_SUFFIX};
 use crate::held_folder::check_child_name;
 #[cfg(unix)]
+use crate::posix::file_system::private_stage::remove_idle_stage;
+#[cfg(unix)]
 use crate::posix::file_system::remove_selected_file;
 #[cfg(unix)]
 pub(crate) use crate::posix::file_system::write_regular_file;
@@ -15,6 +17,8 @@ pub(crate) use crate::posix::file_system::write_regular_file;
 use crate::windows::file_system::remove_selected_file;
 #[cfg(target_os = "windows")]
 pub(crate) use crate::windows::file_system::write_regular_file;
+#[cfg(target_os = "windows")]
+use crate::windows::private_folder::remove_idle_stage;
 use crate::{
     AtomicWriteError, ConditionalWrite, HeldFolder, RegularFileOpen, ReplacementMode, RunFile,
 };
@@ -28,7 +32,7 @@ pub(crate) enum WritePermissions<'a> {
     RunFile(RunFile),
     /// Ordinary publication uses the requested mode.
     Regular(ReplacementMode),
-    /// Keep the selected file's access list, even when restoring a saved mode.
+    /// Keep the selected file's access list unless private publication was requested.
     Conditional(ConditionalWrite<'a>, Option<u32>),
 }
 
@@ -54,6 +58,9 @@ impl WritePermissions<'_> {
         match self {
             Self::RunFile(_) => Ok(ReplacementMode::Create(crate::RUN_FOLDER_FILE_MODE)),
             Self::Regular(mode) => Ok(mode),
+            Self::Conditional(ConditionalWrite::Private(_), _) => {
+                Ok(ReplacementMode::Create(0o600))
+            }
             Self::Conditional(_, Some(bits)) => Ok(ReplacementMode::Exact(bits)),
             Self::Conditional(ConditionalWrite::Create(bits), None) => {
                 Ok(ReplacementMode::Create(bits))
@@ -162,6 +169,27 @@ pub fn replace_regular_file_while(
 }
 
 impl HeldFolder {
+    /// Sweep only in a dedicated app directory where every writer uses
+    /// [`ConditionalWrite::Private`] and the stage namespace is reserved.
+    /// Skip live, missing or unrecognized stages. Fail on an unsafe parent,
+    /// a displaced entry or a filesystem error.
+    pub fn remove_idle_write_stage(&self, parent: &Path, name: &Path) -> io::Result<bool> {
+        check_child_name(name.as_os_str())?;
+        if !name.to_str().is_some_and(|name| {
+            is_regular_write_stage(name) && !name.bytes().any(|byte| byte.is_ascii_uppercase())
+        }) {
+            return Ok(false);
+        }
+        self.verify_record_target(parent, name, None)?;
+        match remove_idle_stage(self, parent, name) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.require_named_entry(parent)?;
+                Ok(false)
+            }
+            result => result,
+        }
+    }
+
     /// Stage a file in this selected parent and check after flushing. A skip or a
     /// competing creation returns false. A displaced parent or failed operation errs.
     pub fn write_regular_file_while(

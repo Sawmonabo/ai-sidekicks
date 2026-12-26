@@ -223,7 +223,7 @@ impl HeldFolder {
         remove_held_folder(self, path, FolderRemoval::Tree(reserved_child))
     }
 
-    /// Open a disposable file on this directory's filesystem. Where a name is
+    /// Open a disposable read/write file on this directory's filesystem. Where a name is
     /// needed, the caller supplies one recoverable by its usual orphan cleanup.
     /// Never reuse an occupied entry or return a file that needs caller cleanup.
     pub fn temporary_file(&self, parent: &Path, name: &Path) -> io::Result<File> {
@@ -240,8 +240,9 @@ impl HeldFolder {
                 use nix::fcntl::{OFlag, openat};
                 use nix::sys::stat::Mode;
 
-                let flags = OFlag::O_TMPFILE | OFlag::O_WRONLY | OFlag::O_CLOEXEC;
-                match openat(&self.folder, ".", flags, Mode::S_IRUSR | Mode::S_IWUSR) {
+                // O_EXCL forbids linking this anonymous file into the namespace.
+                let flags = OFlag::O_TMPFILE | OFlag::O_EXCL | OFlag::O_RDWR | OFlag::O_CLOEXEC;
+                match openat(&self.folder, ".", flags, Mode::empty()) {
                     Ok(descriptor) => return Ok(File::from(descriptor)),
                     Err(
                         nix::errno::Errno::EOPNOTSUPP
@@ -251,7 +252,12 @@ impl HeldFolder {
                     Err(error) => return Err(error.into()),
                 }
             }
-            let file = self.create_file(name)?;
+            // No access through the temporary name, even before unlink.
+            let file = self.create_file(
+                name,
+                nix::fcntl::OFlag::O_RDWR,
+                nix::sys::stat::Mode::empty(),
+            )?;
             if !self.remove_regular_file_while(parent, name, &file, || Ok(true))? {
                 return Err(ErrorKind::InvalidData.into());
             }
@@ -260,18 +266,16 @@ impl HeldFolder {
     }
 
     #[cfg(unix)]
-    fn create_file(&self, name: &Path) -> io::Result<File> {
+    fn create_file(
+        &self,
+        name: &Path,
+        access: nix::fcntl::OFlag,
+        mode: nix::sys::stat::Mode,
+    ) -> io::Result<File> {
         use nix::fcntl::{OFlag, openat};
-        use nix::sys::stat::Mode;
 
-        let flags =
-            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
-        Ok(File::from(openat(
-            &self.folder,
-            name,
-            flags,
-            Mode::S_IRUSR | Mode::S_IWUSR,
-        )?))
+        let flags = access | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
+        Ok(File::from(openat(&self.folder, name, flags, mode)?))
     }
 
     /// Clone an open source into one exclusively created child in this directory.
@@ -311,7 +315,11 @@ impl HeldFolder {
                 }
                 return Err(io::Error::from_raw_os_error(libc::EXDEV).into());
             }
-            let file = self.create_file(name)?;
+            let file = self.create_file(
+                name,
+                nix::fcntl::OFlag::O_WRONLY,
+                nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+            )?;
             if let Err(failure) = write(source, &file) {
                 let removal_failure = self
                     .remove_regular_file_while(parent, name, &file, || Ok(true))

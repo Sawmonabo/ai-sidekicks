@@ -20,10 +20,12 @@ use nix::unistd::{UnlinkatFlags, unlinkat};
 use crate::ConditionalWrite::ReplacePreservingAccess;
 use crate::held_folder::{FolderRemoval, check_child_name};
 use crate::posix::c_string::c_string;
-use crate::posix::private_folder::{verify_private_file, verify_private_parent};
+use crate::posix::private_folder::verify_private_parent;
 use crate::regular_file_open::{RegularFileOpen, ReplacementMode, check_stays_beneath};
 use crate::regular_write::{WritePermissions, finish_regular_write, staging_name, verify_parent};
 use crate::{AtomicWriteError, HeldFolder, RegularFileChange};
+
+pub(crate) mod private_stage;
 
 /// Whether a path inside a folder [`make_unreadable`] made unreadable still opens, to name what is
 /// or is not there: a mode-000 folder lets no path through it.
@@ -460,8 +462,8 @@ pub(crate) fn write_regular_file(
         }
         preserve = Some((parent, original));
     }
-    let staging = StagingFolder::create(&folder)?;
-    let temporary = "contents";
+    let staging = StagingFolder::for_write(&folder, permissions)?;
+    let temporary = private_stage::CONTENTS;
     let flags = OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC | OFlag::O_WRONLY;
     let initial_mode = match mode {
         ReplacementMode::Exact(_) => Mode::S_IRUSR | Mode::S_IWUSR,
@@ -471,9 +473,7 @@ pub(crate) fn write_regular_file(
         openat(&staging.folder, temporary, flags, initial_mode).map_err(io::Error::from)?;
     let mut file = File::from(descriptor);
     let written = (|| -> io::Result<bool> {
-        if matches!(permissions, WritePermissions::RunFile(_)) {
-            verify_private_file(&file)?;
-        }
+        permissions.verify_payload_access(&file)?;
         write(&mut file)?;
         if let ReplacementMode::Exact(bits) = mode {
             file.set_permissions(fs::Permissions::from_mode(bits))?;
@@ -495,9 +495,7 @@ pub(crate) fn write_regular_file(
             return Err(io::ErrorKind::InvalidData.into());
         }
         verify_private_parent(&staging.folder)?;
-        if matches!(permissions, WritePermissions::RunFile(_)) {
-            verify_private_file(&file)?;
-        }
+        permissions.verify_payload_access(&file)?;
         require_entry(&staging.folder, temporary, &file)?;
         if let Some((parent, original)) = preserve
             && !parent.matches_replacement_access(original, &file)?

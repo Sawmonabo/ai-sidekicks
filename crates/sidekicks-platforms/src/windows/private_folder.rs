@@ -14,6 +14,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_WRITE, READ_CONTROL,
 };
 
+use crate::HeldFolder;
 use crate::windows::file_facts::file_facts_of;
 use crate::windows::folder_security::{FolderSecurity, is_admitted};
 use crate::windows::process_user::{ProcessUser, UserOnlyDescriptor, read_user_sid_text};
@@ -69,6 +70,37 @@ pub(crate) fn verify_private_file(file: &File) -> io::Result<()> {
     verify_file_access(file, ProcessUser::has_sid)
 }
 
+/// Check access to a selected app record or its directory. As for run folders, a
+/// directory made by an elevated process may belong to Administrators or SYSTEM.
+/// Refuse reparse points, other owners, unexpected grants and unreadable entries.
+pub(crate) fn verify_record_access(entry: &File) -> io::Result<()> {
+    let metadata = entry.metadata()?;
+    if !metadata.is_dir() {
+        return verify_private_file(entry);
+    }
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    verify_owner_and_grants(entry, is_admitted)
+}
+
+/// A private writer holds DELETE without sharing it until the rename.
+/// Skip a sharing refusal and fail on unsafe permissions or a removal error.
+pub(crate) fn remove_idle_stage(parent: &HeldFolder, root: &Path, name: &Path) -> io::Result<bool> {
+    let Some((file, facts)) = parent.open_isolated_file(root, name)? else {
+        return Ok(false);
+    };
+    let removed = parent.remove_regular_file_while(root, name, &file, || {
+        FolderSecurity::check_private_file(&file)?;
+        parent.verify_record_target(root, name, Some(&file))?;
+        Ok(file_facts_of(&file)? == facts)
+    });
+    match removed {
+        Err(error) if crate::is_resource_busy(&error) => Ok(false),
+        result => result,
+    }
+}
+
 /// A service run file can also belong to SYSTEM or the elevated Administrators group.
 /// Keep the same checks on links and grants as for a personal file.
 pub(crate) fn verify_run_file(file: &File) -> io::Result<()> {
@@ -77,12 +109,22 @@ pub(crate) fn verify_run_file(file: &File) -> io::Result<()> {
 
 fn verify_file_access(file: &File, may_own: fn(&ProcessUser, PSID) -> bool) -> io::Result<()> {
     let metadata = file.metadata()?;
-    let security = FolderSecurity::read(file)?;
-    let user = ProcessUser::of_this_process()?;
     if !metadata.is_file()
         || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
         || file_facts_of(file)?.link_count != 1
-        || security.owner.is_null()
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    verify_owner_and_grants(file, may_own)
+}
+
+fn verify_owner_and_grants(
+    entry: &File,
+    may_own: fn(&ProcessUser, PSID) -> bool,
+) -> io::Result<()> {
+    let security = FolderSecurity::read(entry)?;
+    let user = ProcessUser::of_this_process()?;
+    if security.owner.is_null()
         || !may_own(&user, security.owner)
         || security.first_other_account(&user)?.is_some()
     {

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use sidekicks_platforms::read_socket_link;
 use sidekicks_provider::driver::contract::params_and_results::DriverCliVersionReport;
-use sidekicks_provider::service_log::provider_service_log_file;
+use sidekicks_provider::service_log::{RunningServiceLog, provider_service_log_file};
 use tokio_util::sync::CancellationToken;
 
 use crate::DESCRIPTOR;
@@ -41,7 +41,9 @@ pub(super) struct LaunchedLastingService {
 
 /// Names the log every lasting service on `service`'s home writes and records it as the service's.
 /// Fails when the log cannot be named.
-pub(super) async fn name_lasting_log_file(service: &CodexService) -> Result<PathBuf, StartFailure> {
+pub(super) async fn name_lasting_log_file(
+    service: &CodexService,
+) -> Result<RunningServiceLog, StartFailure> {
     let folder = service.dependencies().logs_folder.clone();
     let home = service.home().codex_home.clone();
     let log_file = tokio::task::spawn_blocking(move || {
@@ -51,6 +53,7 @@ pub(super) async fn name_lasting_log_file(service: &CodexService) -> Result<Path
     .map_err(io::Error::other)
     .and_then(|file| file)
     .map_err(|error| start_failed("The Codex service's log could not be named.", error))?;
+    let log_file = RunningServiceLog::starting(log_file);
     service.set_lasting_log_file(log_file.clone());
     Ok(log_file)
 }
@@ -68,7 +71,7 @@ pub(super) async fn launch_lasting_service(
     launch: u64,
     cancel: &CancellationToken,
     process_launch: (CodexProcessLaunch, Option<CodexLaunchTelemetry>),
-    log_file: &Path,
+    log_file: &RunningServiceLog,
     locked: &Arc<LockedServiceRecord>,
     launch_socket: &Path,
 ) -> Result<LaunchedLastingService, StartFailure> {

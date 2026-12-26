@@ -26,7 +26,9 @@ use sidekicks_provider::account::read_folder::{PrivateSocket, ReadFolderSelectio
 use sidekicks_provider::child_ending::ChildEnds;
 use sidekicks_provider::driver::child_records::UnconfirmedChild;
 use sidekicks_provider::process_exit::compose_process_exit;
-use sidekicks_provider::service_log::{open_provider_service_log, read_provider_service_log_tail};
+use sidekicks_provider::service_log::{
+    RunningServiceLog, ServiceLog, open_provider_service_log, read_provider_service_log_tail,
+};
 use sidekicks_provider::wsl::{self, GuestChild, GuestHome};
 use sidekicks_std::output_tail::{OUTPUT_CHUNK_BYTES, OutputTail};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -616,14 +618,14 @@ pub(crate) async fn start_lasting_codex_service(
     spawner: &Spawner,
     mut launch: CodexProcessLaunch,
     telemetry: Option<CodexLaunchTelemetry>,
-    log_file: &Path,
+    log_file: &RunningServiceLog,
     cancel: &CancellationToken,
 ) -> io::Result<LastingCodexService> {
-    let error_output = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
-        opened = open_provider_service_log(log_file) => opened?,
-    };
+    // Finish the cut before releasing this start's record lock. A canceled
+    // blocking write must not outlive the start and empty its successor's log.
+    check_admission(launch.check.as_ref(), Some(cancel))?;
+    let (log, error_output) = open_provider_service_log(log_file).await?;
+    check_admission(launch.check.as_ref(), Some(cancel))?;
     launch.environment.push((
         CODEX_DAEMON_SHUTDOWN_SOCKET_ENVIRONMENT_NAME.to_owned(),
         CODEX_DAEMON_SHUTDOWN_SOCKET_ENVIRONMENT_VALUE.to_owned(),
@@ -643,6 +645,7 @@ pub(crate) async fn start_lasting_codex_service(
     // during the OS spawn. A queued job can still stand down without launching.
     let cancel = cancel.clone();
     let worker = spawner.clone();
+    let selected_log = Arc::clone(&log);
     let started = spawner
         .run(move || {
             verify_native_launch(
@@ -652,6 +655,8 @@ pub(crate) async fn start_lasting_codex_service(
                 launch.check.as_ref(),
                 Some(&cancel),
             )?;
+            selected_log.verify()?;
+            check_admission(launch.check.as_ref(), Some(&cancel))?;
             spawn_lasting_child(command)
         })
         .await
@@ -663,12 +668,12 @@ pub(crate) async fn start_lasting_codex_service(
     } = match started {
         Ok(started) => started,
         Err(cause) => {
-            let output_tail = match read_provider_service_log_tail(log_file).await {
+            let output_tail = match read_provider_service_log_tail(log).await {
                 Ok(output_tail) => output_tail.into_text(),
                 Err(error) => {
                     tracing::warn!(
                         error = &error as &(dyn Error + 'static),
-                        log_file = %log_file.display(),
+                        log_file = %log_file.path().display(),
                         "the unrecorded Codex service's log could not be read"
                     );
                     "(the log could not be read)".to_owned()
@@ -688,11 +693,7 @@ pub(crate) async fn start_lasting_codex_service(
         );
     }
     let (exit_sender, exit_received) = oneshot::channel();
-    tokio::spawn(wait_for_lasting_child(
-        exit,
-        log_file.to_owned(),
-        exit_sender,
-    ));
+    tokio::spawn(wait_for_lasting_child(exit, log, exit_sender));
     Ok(LastingCodexService {
         process,
         record,
@@ -809,12 +810,12 @@ async fn read_output_tail(
 // tail; a kill by this daemon reads from the exit itself.
 async fn wait_for_lasting_child(
     exit: impl Future<Output = io::Result<ExitStatus>>,
-    log_file: PathBuf,
+    log: Arc<ServiceLog>,
     exit_sender: oneshot::Sender<io::Result<ProcessExit>>,
 ) {
     let composed = async {
         let status = exit.await?;
-        let tail = read_provider_service_log_tail(&log_file)
+        let tail = read_provider_service_log_tail(log)
             .await
             .unwrap_or_else(|error| {
                 report_unread_output(&error);

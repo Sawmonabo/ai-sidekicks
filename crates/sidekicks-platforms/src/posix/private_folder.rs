@@ -15,6 +15,7 @@ use crate::entry_identity::require_named_entry;
 #[cfg(target_os = "macos")]
 use crate::macos::access_control_list::{FolderRights, grants_others};
 use crate::posix::file_system::open_directory;
+use crate::regular_file_open::LogAccess;
 
 /// Read, write and enter for the owner alone.
 pub(crate) const PRIVATE_FOLDER_MODE: u32 = 0o700;
@@ -90,22 +91,65 @@ pub(crate) fn verify_private_lock_file(file: &File, parent: &File) -> io::Result
     verify_owned_file(file)
 }
 
+/// Open a direct child without following a link or waiting on a pipe.
+/// Creation is exclusive and no open truncates. Fail on an open error.
+pub(crate) fn open_log_child(parent: &File, name: &Path, access: LogAccess) -> io::Result<File> {
+    let flags = match access {
+        LogAccess::Create => OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL,
+        LogAccess::ReadWrite => OFlag::O_RDWR,
+        LogAccess::Append => OFlag::O_WRONLY | OFlag::O_APPEND,
+    };
+    Ok(File::from(openat(
+        parent,
+        name,
+        flags | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK | OFlag::O_NOCTTY,
+        Mode::S_IRUSR | Mode::S_IWUSR,
+    )?))
+}
+
+/// Check one entry for ownership and unsafe writes. Log privacy also depends
+/// on the other entry. Fail on a different owner, unsafe access or a read error.
+pub(crate) fn verify_record_access(entry: &File) -> io::Result<()> {
+    if access_refusal(entry, 0o022)?.is_some() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+/// A log readable by others is safe only behind a private parent.
+/// Fail on a metadata error. The caller checks owners and ACLs separately.
+pub(crate) fn log_needs_protection(parent: &File, file: &File) -> io::Result<bool> {
+    Ok(parent.metadata()?.mode() & 0o077 != 0 && file.metadata()?.mode() & 0o077 != 0)
+}
+
+/// Tighten only a selected writer's own single-link file. Refuse unsafe
+/// access or a failed mode change before any new payload reaches the log.
+pub(crate) fn protect_log(file: &File) -> io::Result<()> {
+    verify_owned_file(file)?;
+    verify_record_access(file)?;
+    file.set_permissions(Permissions::from_mode(file.metadata()?.mode() & 0o600))?;
+    verify_private_file(file)
+}
+
 /// Check owner, mode and grants on the same directory handle. Fail on a metadata or ACL error.
 pub(super) fn read_folder_access(parent: &File) -> io::Result<FolderAccess> {
-    const OTHER_ACCESS: u32 = 0o077;
+    Ok(access_refusal(parent, 0o077)?.unwrap_or(FolderAccess::OwnerOnly))
+}
+
+fn access_refusal(entry: &File, forbidden: u32) -> io::Result<Option<FolderAccess>> {
     let user = getuid().as_raw();
-    let directory = parent.metadata()?;
-    if directory.uid() != user {
-        return Ok(FolderAccess::OtherOwner);
+    let metadata = entry.metadata()?;
+    if metadata.uid() != user {
+        return Ok(Some(FolderAccess::OtherOwner));
     }
-    if directory.mode() & OTHER_ACCESS != 0 {
-        return Ok(FolderAccess::SharedMode(directory.mode() & 0o777));
+    if metadata.mode() & forbidden != 0 {
+        return Ok(Some(FolderAccess::SharedMode(metadata.mode() & 0o777)));
     }
     #[cfg(target_os = "macos")]
-    if grants_others(parent, user, FolderRights::Any)? {
-        return Ok(FolderAccess::SharedAccessList);
+    if grants_others(entry, user, FolderRights::Any)? {
+        return Ok(Some(FolderAccess::SharedAccessList));
     }
-    Ok(FolderAccess::OwnerOnly)
+    Ok(None)
 }
 
 /// Refuse a parent owned by another account, open to others or unreadable.

@@ -1,9 +1,10 @@
 //! What a service's launch carries and leaves behind: its `-c` switches, the native command it
 //! runs and the log its lasting process writes.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
+use sidekicks_provider::service_log::RunningServiceLog;
 use sidekicks_std::mutex_lock::lock;
 use tokio_util::sync::CancellationToken;
 
@@ -11,6 +12,7 @@ use crate::native_program::CodexNativeCommand;
 use crate::service::command_line::CodexHookCommands;
 use crate::service::home::{CodexHomeKind, CodexServiceKind};
 use crate::service::supervisor::transition::event::SupervisorEvent;
+use crate::service::supervisor::transition::state::SupervisorState;
 use crate::service::supervisor::{CodexService, LiveService};
 use crate::service::trust::{TerminalVerification, inherited_commands, verify_retained_terminal};
 use crate::session::errors::CodexError;
@@ -255,13 +257,27 @@ impl CodexService {
         Ok(())
     }
 
-    /// The log of the lasting process a start named; `None` before any such start.
-    pub(crate) fn lasting_log_file(&self) -> Option<PathBuf> {
+    /// Keep the log while a start or stop can still have an unrecorded process.
+    pub(crate) fn active_log_file(&self) -> Option<RunningServiceLog> {
+        // A launch precedes its availability notice. A failed launch can
+        // still own a child after leaving Starting, even without a record.
+        let supervision = self.lock_supervision();
+        if matches!(
+            supervision.state(),
+            SupervisorState::Stopped | SupervisorState::CrashLoop | SupervisorState::ShutDown
+        ) && self
+            .starting
+            .try_lock()
+            .is_ok_and(|pending| pending.is_none())
+        {
+            return None;
+        }
+        drop(supervision);
         self.lock_lasting_log_file().clone()
     }
 
     /// Records `log_file` as the log the lasting process a start launches writes.
-    pub(crate) fn set_lasting_log_file(&self, log_file: PathBuf) {
+    pub(crate) fn set_lasting_log_file(&self, log_file: RunningServiceLog) {
         *self.lock_lasting_log_file() = Some(log_file);
     }
 }

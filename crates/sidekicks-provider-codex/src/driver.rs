@@ -94,6 +94,7 @@ use sidekicks_provider::port::running_command_publisher::{
 use sidekicks_provider::port::session_inbox_address::SessionInboxProvider;
 use sidekicks_provider::pricing::receiver::TelemetryExportReader;
 use sidekicks_provider::pricing::rule::RequestPricer;
+use sidekicks_provider::service_log::RunningServiceLog;
 
 use crate::lifecycle::CodexDriver;
 use crate::mcp::compose_codex_mcp_entry;
@@ -792,7 +793,7 @@ impl ProviderDriver for CodexDriver {
             .release_account(provider_account_id, owner)
     }
 
-    fn running_service_log_files(&self) -> io::Result<Vec<PathBuf>> {
+    fn running_service_log_files(&self) -> io::Result<Vec<RunningServiceLog>> {
         self.registry.running_service_log_files()
     }
 

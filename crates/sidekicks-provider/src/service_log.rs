@@ -6,13 +6,19 @@
 //! own.
 
 use std::error::Error;
-use std::io::{self, SeekFrom};
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::provider::id::{ProviderId, is_provider_id};
+use sidekicks_platforms::{
+    ConditionalWrite, HeldFolder, open_file_identity, write_file_atomically_while,
+};
+use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::output_tail::OutputTail;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 /// How much of the log is kept beside it when a start or the cap begins it again.
 const PREVIOUS_LOG_TAIL_BYTES: u64 = 256 * 1024;
@@ -26,8 +32,52 @@ const HOME_KEY_HEX_DIGITS: usize = 16;
 /// Between the provider id and the home key in a log's name.
 const SERVICE_LOG_NAME_INFIX: &str = "-service-";
 
-/// The endings of a log, of the tail kept beside it, and of that tail while it is written.
-const SERVICE_LOG_ENDINGS: [&str; 3] = [".previous.log.tmp", ".previous.log", ".log"];
+/// The endings of a log and the tail kept beside it.
+const SERVICE_LOG_ENDINGS: [&str; 2] = [".previous.log", ".log"];
+
+static SERVICE_LOG_ACCESS: Mutex<()> = Mutex::new(());
+
+/// A name protected by the registry. Only the current launch can bind its open log.
+#[derive(Clone)]
+pub struct RunningServiceLog {
+    path: PathBuf,
+    // A previous daemon's records contain only names. A local launch shares the
+    // selection with expiry without pinning the file after the exit reader ends.
+    launch: Option<Arc<OnceLock<Weak<ServiceLog>>>>,
+}
+
+/// The selected directory and original file held through the service's exit.
+pub struct ServiceLog {
+    parent: HeldFolder,
+    folder: PathBuf,
+    name: PathBuf,
+    file: File,
+}
+
+impl RunningServiceLog {
+    /// Reserve a new launch's name before opening the file.
+    pub fn starting(path: PathBuf) -> Self {
+        Self {
+            path,
+            launch: Some(Arc::default()),
+        }
+    }
+
+    /// Preserve a log known only by its name, including a former daemon's launch.
+    pub fn recorded(path: PathBuf) -> Self {
+        Self { path, launch: None }
+    }
+
+    /// The log name to protect from expiry.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Match a direct log name even when callers spell the data folder differently.
+    pub fn names(&self, name: &OsStr) -> bool {
+        self.path.file_name() == Some(name)
+    }
+}
 
 /// The key a provider's home is known by in the daemon's files: the first 16 hex digits of the
 /// `blake3` hash of `home`, its path with every link resolved, so two spellings of one home share
@@ -66,8 +116,7 @@ pub fn provider_service_log_file_of_key(
     ))
 }
 
-/// Whether `file_name` names a provider service's log, the tail kept beside it, or that tail
-/// while it is written: `<provider id>-service-<16 hex digits>` and one of their endings.
+/// Whether `file_name` names a provider service's log or the tail kept beside it.
 pub fn is_provider_service_log_file_name(file_name: &str) -> bool {
     let Some(stem) = SERVICE_LOG_ENDINGS
         .iter()
@@ -76,69 +125,112 @@ pub fn is_provider_service_log_file_name(file_name: &str) -> bool {
         return false;
     };
     stem.rsplit_once(SERVICE_LOG_NAME_INFIX)
-        .is_some_and(|(provider_id, key)| {
-            is_provider_id(provider_id)
-                && key.len() == HOME_KEY_HEX_DIGITS
-                && key
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        })
+        .is_some_and(|(provider_id, key)| is_provider_id(provider_id) && is_provider_home_key(key))
 }
 
-/// Opens `log_file` for a new start of its service: the former start's tail kept beside it, then
-/// the log begun empty, opened in append mode so every writer, a former service still finishing
-/// among them, writes at its end and an in-place cut leaves no gap. A tail that cannot be kept is
-/// logged and the start goes on. Fails with the open's or the cut's error.
-pub async fn open_provider_service_log(log_file: &Path) -> io::Result<std::fs::File> {
-    if let Err(error) = keep_previous_log_tail(log_file).await {
+/// Whether a record directory has the exact spelling produced by [`provider_home_key`].
+pub fn is_provider_home_key(key: &str) -> bool {
+    key.len() == HOME_KEY_HEX_DIGITS
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Serialize the expiry pass's final live check and cap or removal with starts and rotation.
+/// Blocks. Do not reacquire this guard from the operation.
+pub fn with_provider_service_log<T>(operation: impl FnOnce() -> T) -> T {
+    let _access = lock(&SERVICE_LOG_ACCESS);
+    operation()
+}
+
+/// Save the former start's tail and open an append-only writer on the emptied log.
+/// A failed save warns, but a failed open or cut prevents startup.
+pub async fn open_provider_service_log(
+    running: &RunningServiceLog,
+) -> io::Result<(Arc<ServiceLog>, File)> {
+    let start = running.clone();
+    let (opened, failure) = run_log_operation(move || {
+        let launch = start.launch.ok_or(io::ErrorKind::InvalidInput)?;
+        if launch.get().is_some() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let log = Arc::new(ServiceLog::open(&start.path, true)?);
+        // Open the same entry for append before cutting. On Windows the
+        // append-only writer itself does not have the right to cut.
+        let writer = log
+            .parent
+            .open_log_append(&log.folder, &log.name, &log.file)?;
+        let failure = log.keep_tail().err();
+        let opened = log.cut().and_then(|()| {
+            log.parent
+                .verify_log_file(&log.folder, &log.name, &writer)?;
+            launch
+                .set(Arc::downgrade(&log))
+                .expect("service log starts are serialized");
+            Ok((log, writer))
+        });
+        Ok((opened, failure))
+    })
+    .await?;
+    if let Some(error) = failure {
         tracing::warn!(
             error = &error as &(dyn Error + 'static),
-            log_file = %log_file.display(),
+            log_file = %running.path().display(),
             "the provider service's previous log tail could not be kept"
         );
     }
-    // Emptied through a write open, since an append-only open on Windows lacks the right to cut.
-    tokio::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(log_file)
-        .await?;
-    let log = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_file)
-        .await?;
-    Ok(log.into_std().await)
+    opened
 }
 
-/// Cuts a running service's `log_file` once it passes `cap_bytes`, [`SERVICE_LOG_CAP_BYTES`]
-/// outside a test: its last 256 KiB kept beside it, then the log emptied in place. The cut is
-/// safe only because every writer appends: each write lands at the file's end as it is then, so
-/// after the cut the service writes from the start, where a writer holding its own offset would
-/// leave a hole of NUL bytes as long as the log was. It is logrotate's copy and truncate, with
-/// its gap: what the service appends between the tail's read and the cut lands in neither file.
-/// A missing log is left alone. Fails with the read's, the keep's or the cut's error.
-pub async fn cap_provider_service_log(log_file: &Path, cap_bytes: u64) -> io::Result<()> {
-    match tokio::fs::symlink_metadata(log_file).await {
-        Ok(metadata) if metadata.is_file() && metadata.len() > cap_bytes => {}
-        Ok(_) => return Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
+/// Cap a selected file under [`with_provider_service_log`] with a fresh live list.
+/// Skip inactive or pending names and fail if any local writer uses another file.
+pub fn cap_provider_service_log(
+    parent: &HeldFolder,
+    path: &Path,
+    selected: &File,
+    live: &[RunningServiceLog],
+    cap_bytes: u64,
+) -> io::Result<()> {
+    let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let name = Path::new(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+    let identity = open_file_identity(selected)?;
+    let mut recorded = false;
+    let mut current = None;
+    for running in live.iter().filter(|log| log.names(name.as_os_str())) {
+        let Some(launch) = &running.launch else {
+            recorded = true;
+            continue;
+        };
+        let Some(log) = launch.get().and_then(Weak::upgrade) else {
+            return Ok(());
+        };
+        log.verify()?;
+        if open_file_identity(&log.file)? != identity {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        current = Some(log);
     }
-    keep_previous_log_tail(log_file).await?;
-    tokio::fs::OpenOptions::new()
-        .write(true)
-        .open(log_file)
-        .await?
-        .set_len(0)
-        .await
+    let log = match current {
+        Some(log) => log,
+        None if recorded => {
+            // A former daemon left no handle. Keep the original expiry selection
+            // open while obtaining write access to that same file.
+            let log = ServiceLog::open(path, false)?;
+            if open_file_identity(&log.file)? != identity {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Arc::new(log)
+        }
+        None => return Ok(()),
+    };
+    parent.verify_log_file(folder, name, selected)?;
+    log.cap(cap_bytes)
 }
 
-/// The tail of what the service wrote to `log_file` since its current start, as a failure reports
-/// it; the log is then cut if it has passed its cap. Fails when the log cannot be read or cut.
+/// Read the original launch's tail for a failure report, then cut it if over its cap.
+/// Fail if the file was displaced or the read or cut fails.
 pub async fn read_provider_service_log_tail(
-    log_file: &Path,
+    log: Arc<ServiceLog>,
 ) -> io::Result<OutputTail<PROVIDER_FAILURE_DETAIL_MAX_LEN>> {
     // At most four bytes a code point, and three more for a character the start cuts into: the
     // bytes read hold the cap's code points where the log's last lines print text, and fewer where
@@ -148,7 +240,12 @@ pub async fn read_provider_service_log_tail(
     // any string sequence the start cut into, else at the first byte read.
     let count = u64::try_from(4 * PROVIDER_FAILURE_DETAIL_MAX_LEN + 3)
         .expect("the tail's byte count fits 64 bits");
-    let (start, bytes) = read_last_bytes(log_file, count).await?;
+    let (start, bytes) = run_log_operation(move || {
+        let tail = log.read_last_bytes(count)?;
+        log.cap(SERVICE_LOG_CAP_BYTES)?;
+        Ok(tail)
+    })
+    .await?;
     let from = if start > 0 {
         bytes
             .iter()
@@ -170,7 +267,6 @@ pub async fn read_provider_service_log_tail(
     };
     let mut tail = OutputTail::new();
     tail.push(&bytes[from..]);
-    cap_provider_service_log(log_file, SERVICE_LOG_CAP_BYTES).await?;
     Ok(tail)
 }
 
@@ -179,45 +275,86 @@ fn previous_log_file(log_file: &Path) -> PathBuf {
     log_file.with_extension("previous.log")
 }
 
-// Keeps the last stretch of the log beside it, written to a temporary file and renamed into
-// place; a missing or empty log leaves the last kept tail as it was.
-async fn keep_previous_log_tail(log_file: &Path) -> io::Result<()> {
-    match tokio::fs::symlink_metadata(log_file).await {
-        Ok(metadata) if metadata.is_file() && metadata.len() > 0 => {}
-        Ok(_) => return Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    }
-    let (_, bytes) = read_last_bytes(log_file, PREVIOUS_LOG_TAIL_BYTES).await?;
-    let previous = previous_log_file(log_file);
-    let temporary = previous.with_extension("log.tmp");
-    let kept = async {
-        tokio::fs::write(&temporary, &bytes).await?;
-        tokio::fs::rename(&temporary, &previous).await
-    }
-    .await;
-    if kept.is_err()
-        && let Err(error) = tokio::fs::remove_file(&temporary).await
-        && error.kind() != io::ErrorKind::NotFound
-    {
-        tracing::warn!(
-            error = &error as &(dyn Error + 'static),
-            temporary_file = %temporary.display(),
-            "the previous log tail's temporary file could not be removed"
-        );
-    }
-    kept
+async fn run_log_operation<T: Send + 'static>(
+    operation: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    tokio::task::spawn_blocking(move || with_provider_service_log(operation))
+        .await
+        .map_err(io::Error::other)?
 }
 
-// The last `count` bytes of `file`, or all of it when it is shorter, beside the offset they start
-// at.
-async fn read_last_bytes(file: &Path, count: u64) -> io::Result<(u64, Vec<u8>)> {
-    let mut opened = tokio::fs::File::open(file).await?;
-    let start = opened.metadata().await?.len().saturating_sub(count);
-    opened.seek(SeekFrom::Start(start)).await?;
-    let mut bytes = Vec::new();
-    opened.take(count).read_to_end(&mut bytes).await?;
-    Ok((start, bytes))
+impl ServiceLog {
+    fn open(path: &Path, create: bool) -> io::Result<Self> {
+        let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let data = folder.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let name = Path::new(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+        let parent = HeldFolder::open_stored(data, folder)?;
+        let file = parent
+            .open_log_file(folder, name, create)?
+            .ok_or(io::ErrorKind::NotFound)?;
+        Ok(Self {
+            parent,
+            folder: folder.to_owned(),
+            name: name.to_owned(),
+            file,
+        })
+    }
+
+    /// Require the original launch directory and log before handing the writer
+    /// to the child. Fail if the file was displaced or access is unsafe.
+    pub fn verify(&self) -> io::Result<()> {
+        self.parent
+            .verify_log_file(&self.folder, &self.name, &self.file)
+    }
+
+    fn cap(&self, cap_bytes: u64) -> io::Result<()> {
+        if self.file.metadata()?.len() > cap_bytes {
+            self.keep_tail()?;
+            self.cut()?;
+        }
+        Ok(())
+    }
+
+    // All services, including one still finishing, append at the current end.
+    // A write between the tail read and the cut can be lost, but no gap is left.
+    fn cut(&self) -> io::Result<()> {
+        self.verify()?;
+        self.file.set_len(0)
+    }
+
+    fn keep_tail(&self) -> io::Result<()> {
+        let (_, bytes) = self.read_last_bytes(PREVIOUS_LOG_TAIL_BYTES)?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let name = previous_log_file(&self.name);
+        let previous = self.parent.open_isolated_file(&self.folder, &name)?;
+        write_file_atomically_while(
+            &self.folder.join(&name),
+            &bytes,
+            &self.parent,
+            ConditionalWrite::Private(previous.as_ref().map(|(file, _)| file)),
+            || {
+                self.verify()?;
+                Ok(true)
+            },
+            || true,
+        )
+        .map_err(io::Error::other)?
+        .ok_or_else(|| io::Error::other("the provider service's previous log changed"))?;
+        Ok(())
+    }
+
+    fn read_last_bytes(&self, count: u64) -> io::Result<(u64, Vec<u8>)> {
+        self.verify()?;
+        let mut file = &self.file;
+        let start = file.metadata()?.len().saturating_sub(count);
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::new();
+        file.take(count).read_to_end(&mut bytes)?;
+        self.verify()?;
+        Ok((start, bytes))
+    }
 }
 
 #[cfg(test)]
@@ -226,8 +363,9 @@ mod tests {
     use std::io::Write as _;
 
     use super::{
-        PREVIOUS_LOG_TAIL_BYTES, cap_provider_service_log, is_provider_service_log_file_name,
-        open_provider_service_log, previous_log_file,
+        PREVIOUS_LOG_TAIL_BYTES, RunningServiceLog, cap_provider_service_log,
+        is_provider_service_log_file_name, open_provider_service_log, previous_log_file,
+        with_provider_service_log,
     };
 
     // Fails when the keep copies the whole log or its first 256 KiB, when the start leaves the
@@ -250,7 +388,8 @@ mod tests {
             .open(&log_file)
             .expect("the former service's log opens");
 
-        let mut new_writer = open_provider_service_log(&log_file)
+        let running = RunningServiceLog::starting(log_file.clone());
+        let (opened, mut new_writer) = open_provider_service_log(&running)
             .await
             .expect("the log opens for the new start");
         former_writer
@@ -270,13 +409,20 @@ mod tests {
 
         let bytes = b"former\nnew\n";
         let size = u64::try_from(bytes.len()).expect("the log size fits u64");
-        cap_provider_service_log(&log_file, size)
-            .await
-            .expect("a log at its cap is left");
+        let cap = |limit| {
+            with_provider_service_log(|| {
+                cap_provider_service_log(
+                    &opened.parent,
+                    &log_file,
+                    &opened.file,
+                    std::slice::from_ref(&running),
+                    limit,
+                )
+            })
+        };
+        cap(size).expect("a log at its cap is left");
         assert_eq!(std::fs::read(&log_file).expect("the log is read"), bytes);
-        cap_provider_service_log(&log_file, size - 1)
-            .await
-            .expect("a log past its cap is cut");
+        cap(size - 1).expect("a log past its cap is cut");
         new_writer
             .write_all(b"next\n")
             .expect("the service writes on");
@@ -295,7 +441,6 @@ mod tests {
         for file in [
             "first-service-0123456789abcdef.log",
             "second-provider-service-0123456789abcdef.previous.log",
-            "first-service-0123456789abcdef.previous.log.tmp",
         ] {
             assert!(is_provider_service_log_file_name(file), "{file}");
         }

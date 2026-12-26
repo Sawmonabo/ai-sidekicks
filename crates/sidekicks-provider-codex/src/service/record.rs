@@ -24,7 +24,7 @@ use serde_json::error::Category;
 use sidekicks_platforms::{
     LeftoverSweep, PrivateFileLock, ProcessRecord, real_path, replace_file_atomically,
 };
-use sidekicks_provider::service_log::provider_home_key;
+use sidekicks_provider::service_log::{is_provider_home_key, provider_home_key};
 use sidekicks_std::missing_entry::MissingEntry as _;
 use tokio_util::sync::CancellationToken;
 
@@ -253,7 +253,9 @@ pub(crate) fn service_record_folder(data_folder: &Path) -> PathBuf {
 pub(crate) fn recorded_home_keys(data_folder: &Path) -> io::Result<Vec<String>> {
     let mut keys: Vec<String> = recorded_files(data_folder)?
         .iter()
-        .filter_map(|file| Some(file.record.parent()?.file_name()?.to_str()?.to_owned()))
+        .filter_map(|file| file.record.parent()?.file_name()?.to_str())
+        .filter(|key| is_provider_home_key(key))
+        .map(str::to_owned)
         .collect();
     // A folder's records are listed together.
     keys.dedup();

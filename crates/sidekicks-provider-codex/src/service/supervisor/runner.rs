@@ -20,7 +20,7 @@ use sidekicks_provider::driver::diagnostics::{
 use sidekicks_provider::process_identity::ProviderProcessIdentity;
 use sidekicks_provider::spawned_version::SpawnedProviderVersionReading;
 use sidekicks_std::output_tail::OutputTail;
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc, watch};
+use tokio::sync::{OwnedMutexGuard, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::DESCRIPTOR;
@@ -43,8 +43,8 @@ use crate::transport::diagnostics::{CodexTeardownStep, CodexTransportDiagnostic}
 mod dial;
 mod stop;
 
-pub(super) use stop::report_stop_failed;
-use stop::{PendingStop, StopReceipt, StopResult, clear_home_socket_link, close_connection};
+pub(super) use stop::{PendingStop, report_stop_failed};
+use stop::{StopReceipt, StopResult, clear_home_socket_link, close_connection};
 
 /// How long the daemon's own service has to stop before it is killed, as long as the daemon
 /// gives every child at its own stop.
@@ -95,8 +95,6 @@ pub(super) struct ServiceRunner {
     // When the oldest frame the service's thread index holds falls due.
     held_frame_expiry: watch::Receiver<Option<tokio::time::Instant>>,
     parked: HashMap<u64, Parked>,
-    // A retry cannot adopt a failed predecessor's process while its teardown still owns it.
-    starting: Arc<AsyncMutex<Option<PendingStop>>>,
     // A launch remains here until adopted or torn down. A stop on an adopted service
     // also keeps its ticket here until cleanup completes, independent of later starts.
     unsettled: HashMap<u64, watch::Sender<Option<StopResult>>>,
@@ -178,7 +176,6 @@ impl ServiceRunner {
             inputs,
             held_frame_expiry,
             parked: HashMap::new(),
-            starting: Arc::default(),
             unsettled: HashMap::new(),
             process: None,
             pending: CancellationToken::new(),
@@ -454,7 +451,7 @@ impl ServiceRunner {
         let starting = Arc::clone(service);
         let cancel = self.pending.child_token();
         let vacancy = self.vacancy.take();
-        let pending = Arc::clone(&self.starting);
+        let pending = Arc::clone(&service.starting);
         let deadline = self.stop_deadline.subscribe();
         tokio::spawn(async move {
             let mut held = pending.lock_owned().await;
@@ -545,6 +542,15 @@ impl ServiceRunner {
         *service.lock_physical_socket() = Some(started.physical_socket);
         if !matches!(&started.process, Some(CodexServiceProcess::Lasting { .. })) {
             service.forget_owned_record();
+        }
+        if started
+            .earlier_record_file
+            .as_ref()
+            .is_none_or(|prior| prior.is_joining())
+        {
+            // A rejoined process has only its record. A transient child uses
+            // pipes. Neither writes through a previous launch's log handle.
+            *service.lock_lasting_log_file() = None;
         }
         *service.lock_live() = super::LiveService {
             connection: Some(started.connection),

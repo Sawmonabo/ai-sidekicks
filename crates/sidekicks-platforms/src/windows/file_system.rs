@@ -216,7 +216,8 @@ pub(crate) fn hold_parents(root: &Path, relative: &Path, create: bool) -> io::Re
 impl<'a> StageAccess<'a> {
     fn select(permissions: WritePermissions<'a>) -> io::Result<Self> {
         match permissions {
-            WritePermissions::RunFile(_) => Ok(Self::RunFile),
+            WritePermissions::RunFile(_)
+            | WritePermissions::Conditional(ConditionalWrite::Private(_), _) => Ok(Self::RunFile),
             WritePermissions::Conditional(
                 ConditionalWrite::Replace(file) | ConditionalWrite::ReplacePreservingAccess(file),
                 _,

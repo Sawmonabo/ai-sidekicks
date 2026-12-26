@@ -6,7 +6,6 @@
 //! unavailable. A steer is not gated here, since it is how the run queue delivers a held message.
 
 use std::io;
-use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use serde_json::json;
@@ -24,6 +23,7 @@ use crate::driver::contract::ProviderDriver;
 use crate::driver::contract::error::PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE;
 use crate::driver::daemon_stop::RecordedServicesStop;
 use crate::driver::{DriverServices, ProviderDescriptor, ProviderRegistration};
+use crate::service_log::RunningServiceLog;
 
 /// A driver, its provider's fixed facts and the capability snapshot recorded for it.
 struct RegisteredDriver {
@@ -173,7 +173,7 @@ impl ProviderRegistry {
 
     /// The logs the registered providers' running services write, which the diagnostic-log expiry
     /// never deletes; blocking. Fails with the first driver's failure to name its services' logs.
-    pub fn running_service_log_files(&self) -> io::Result<Vec<PathBuf>> {
+    pub fn running_service_log_files(&self) -> io::Result<Vec<RunningServiceLog>> {
         let mut files = Vec::new();
         for registered in &self.drivers {
             files.extend(registered.driver.running_service_log_files()?);

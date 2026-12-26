@@ -801,7 +801,7 @@ pub(crate) async fn keep_former_service(
             working_folder: folder.to_owned(),
         },
         None,
-        &folder.join("kept.log"),
+        &sidekicks_provider::service_log::RunningServiceLog::starting(folder.join("kept.log")),
         &tokio_util::sync::CancellationToken::new(),
     )
     .await

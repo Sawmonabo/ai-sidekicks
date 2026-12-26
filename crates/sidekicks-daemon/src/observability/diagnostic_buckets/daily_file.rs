@@ -7,19 +7,20 @@
 //! part of its line it wrote is cut off again, so the next record starts a line of its own.
 
 use std::error::Error;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use jiff::Zoned;
 use jiff::civil::Date;
 use serde::Serialize;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_platforms::create_private_folder;
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::failure_episode::FailureEpisode;
 use sidekicks_std::mutex_lock::lock;
+
+use super::files::DiagnosticFolder;
 
 /// A bucket's day files: `<YYYY-MM-DD>.ndjson`, the local day its lines were recorded on.
 pub(crate) struct DailyFileBucket {
@@ -29,6 +30,7 @@ pub(crate) struct DailyFileBucket {
 // The bucket's folder and the file of the day the last line was recorded on, held open for the
 // next; shared with the blocking thread each write runs on.
 struct DayFiles {
+    data: PathBuf,
     folder: PathBuf,
     open_day: Mutex<Option<OpenDay>>,
     // Whether a write failed since the last one succeeded, so only the first loss logs at warn.
@@ -37,9 +39,12 @@ struct DayFiles {
 
 struct OpenDay {
     day: Date,
-    file: File,
-    // The file's length in bytes: read at its open, and grown by each line written whole.
-    length: u64,
+    folder: DiagnosticFolder,
+    name: PathBuf,
+    // Append with the kernel's end-of-file guarantee. Windows requires a separate
+    // writable handle on the same file to roll back a partial append.
+    original: File,
+    writer: File,
 }
 
 // One line: the record's own members beside the instant it was recorded, in the stored form.
@@ -53,9 +58,10 @@ struct StampedRecord<'record, Record> {
 
 impl DailyFileBucket {
     /// A bucket writing its day files into `folder`, made private at the first record.
-    pub(crate) fn new(folder: PathBuf) -> Self {
+    pub(crate) fn new(data: &Path, folder: PathBuf) -> Self {
         Self {
             files: Arc::new(DayFiles {
+                data: data.to_owned(),
                 folder,
                 open_day: Mutex::new(None),
                 write_failure_episode: FailureEpisode::default(),
@@ -121,26 +127,17 @@ impl DayFiles {
         write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut open_day = lock(&self.open_day);
-        let open = match open_day.take() {
-            Some(open) if open.day == day => open_day.insert(open),
-            _ => {
-                create_private_folder(&self.folder)?;
-                let file = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(self.folder.join(format!("{day}.ndjson")))?;
-                let length = file.metadata()?.len();
-                open_day.insert(OpenDay { day, file, length })
-            }
+        let mut open = match open_day.take() {
+            Some(open) if open.day == day => open,
+            _ => OpenDay::start(&self.data, &self.folder, day)?,
         };
-        let Err(failure) = write(&mut open.file, line) else {
-            open.length += line.len() as u64;
+        open.verify()?;
+        let length = open.original.metadata()?.len();
+        let Err(failure) = write(&mut open.writer, line) else {
+            *open_day = Some(open);
             return Ok(());
         };
-        let cut = open_day
-            .take()
-            .map(|open| open.file.set_len(open.length))
-            .transpose();
+        let cut = open.verify().and_then(|()| open.original.set_len(length));
         match cut {
             Ok(_cut) => Err(failure),
             Err(cut_failure) => Err(io::Error::new(
@@ -149,6 +146,42 @@ impl DayFiles {
             )),
         }
     }
+}
+
+impl OpenDay {
+    fn start(data: &Path, path: &Path, day: Date) -> io::Result<Self> {
+        let folder = DiagnosticFolder::create(data, path)?;
+        let name = PathBuf::from(day_file_name(day));
+        let original = folder
+            .held
+            .open_log_file(path, &name, true)?
+            .ok_or(io::ErrorKind::NotFound)?;
+        let writer = folder.held.open_log_append(path, &name, &original)?;
+        Ok(Self {
+            day,
+            folder,
+            name,
+            original,
+            writer,
+        })
+    }
+
+    fn verify(&self) -> io::Result<()> {
+        self.folder
+            .held
+            .verify_log_file(&self.folder.path, &self.name, &self.original)
+    }
+}
+
+fn day_file_name(day: Date) -> String {
+    format!("{day}.ndjson")
+}
+
+/// Only a file named by the bucket for an earlier local day can expire.
+pub(super) fn is_past_day_file(name: &str, today: Date) -> bool {
+    name.strip_suffix(".ndjson")
+        .and_then(|day| day.parse::<Date>().ok())
+        .is_some_and(|day| day < today && name == day_file_name(day))
 }
 
 #[cfg(test)]
@@ -171,7 +204,7 @@ mod tests {
     #[test]
     fn a_line_whose_write_fails_halfway_leaves_none_of_itself() {
         let scratch = tempfile::tempdir().expect("a scratch folder");
-        let bucket = DailyFileBucket::new(scratch.path().join("bucket"));
+        let bucket = DailyFileBucket::new(scratch.path(), scratch.path().join("bucket"));
         let day = date(2026, 10, 23);
         bucket
             .files
