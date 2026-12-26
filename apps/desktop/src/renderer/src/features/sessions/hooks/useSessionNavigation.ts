@@ -3,6 +3,7 @@ import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
 import { useProjectList } from "#renderer/store/projects/hooks/useProjectList.js";
+import { lastProjectListing } from "#renderer/store/projects/list.js";
 import { canOpenSession } from "#renderer/store/session/directory/state.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { sessionNavigation } from "../contributions/navigation.js";
@@ -55,7 +56,7 @@ export function useSessionNavigation({
         if (directory.status !== "served") return;
         const groups = sessionDirectoryRows(
           directory.sessions,
-          projects.status === "served" ? projects.projects : [],
+          lastProjectListing(projects) ?? [],
           "",
         );
         const rows = sessionListOrder(groups).numbered;

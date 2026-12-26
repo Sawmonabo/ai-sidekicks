@@ -191,10 +191,10 @@ class ReopeningSubscription<Payload> {
   }
 
   #reopen(): void {
-    this.#stopWaitingForReopen();
     if (this.#isReleased) {
       return;
     }
+    this.#stopWaitingForReopen();
     try {
       this.#openOnce();
     } catch (openFailure: unknown) {

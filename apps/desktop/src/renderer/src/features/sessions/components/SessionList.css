@@ -11,7 +11,6 @@
   border-inline-end: 1px solid var(--meridian-edge);
 }
 
-.meridian-session-list__tools,
 .meridian-session-list__search,
 .meridian-session-list__fold,
 .meridian-session-list__tally {
@@ -21,13 +20,24 @@
 }
 
 .meridian-session-list__tools {
-  gap: var(--meridian-space-2);
-  padding: var(--meridian-space-3);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: var(--meridian-space-2);
+  align-items: center;
+  align-content: center;
+  /* Use the header's vertical padding for a failed refresh so the rows keep their space. */
+  min-block-size: calc(var(--meridian-space-6) + 2 * var(--meridian-space-3));
+  padding-inline: var(--meridian-space-3);
   color: var(--meridian-text-muted);
 }
 
+.meridian-session-list__refresh {
+  grid-column: 1 / -1;
+  --meridian-refusal-quiet-color: var(--meridian-amber-text);
+  --meridian-refusal-inline-margin-block-start: 0;
+}
+
 .meridian-session-list__search {
-  flex: 1;
   min-width: 0;
   min-block-size: var(--meridian-space-6);
   gap: var(--meridian-space-2);
@@ -211,6 +221,11 @@
   color: var(--meridian-text-muted);
   font-size: var(--meridian-text-xs);
   font-variant-numeric: tabular-nums;
+}
+
+/* Reserve the same width so the prefix and project name keep their line breaks. */
+.meridian-session-list__tally[aria-hidden="true"] {
+  visibility: hidden;
 }
 
 .meridian-session-list__activity {

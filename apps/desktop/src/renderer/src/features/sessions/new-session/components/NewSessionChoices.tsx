@@ -64,7 +64,7 @@ export function NewSessionChoices(
   const [cursor, setCursor] = useState("chat");
   const active =
     cursor.startsWith("project:") &&
-    !recentProjects?.some((project) => cursor === `project:${project.projectId}`)
+    !recentProjects?.entries.some((project) => cursor === `project:${project.projectId}`)
       ? "chat"
       : cursor;
   function choice(key: string): React.ButtonHTMLAttributes<HTMLButtonElement> {
@@ -126,10 +126,10 @@ export function NewSessionChoices(
         Just chat
         {isStart ? null : <span className="meridian-new-session__row-detail">no repo</span>}
       </button>
-      {recentProjects !== undefined && recentProjects.length > 0 ? (
+      {recentProjects !== undefined && recentProjects.entries.length > 0 ? (
         <>
           <p className="meridian-new-session__heading">Recent repos</p>
-          {recentProjects.map((project) => (
+          {recentProjects.entries.map((project) => (
             <button
               key={project.projectId}
               {...choice(`project:${project.projectId}`)}
@@ -137,6 +137,7 @@ export function NewSessionChoices(
               className="meridian-new-session__row"
               disabled={isHeld}
               onClick={() => {
+                if (!recentProjects.isCurrent()) return;
                 destinations.openDraft(projectDestinationOf(project));
               }}
             >
