@@ -524,12 +524,13 @@ impl ClaudeSessionSlots {
 }
 
 impl ClaudeSlotClaim {
-    /// Installs the process the bring-up started as the session's live slot and answers the
-    /// rewind's predecessor it replaces, which the caller then disposes of. `None` when the slot
-    /// is no longer this claim's (a close took it), so the new process is the caller's to end.
+    /// Installs the live process and returns any predecessor for the caller to dispose of.
+    /// Only a rewind runs `publish_replacement`, under the slot lock before another transition
+    /// can replace this process. A lost claim returns the uninstalled process to end.
     pub(crate) fn install(
         mut self,
         live: Arc<LiveClaudeSession>,
+        publish_replacement: impl FnOnce(),
     ) -> Result<Option<Arc<LiveClaudeSession>>, Arc<LiveClaudeSession>> {
         let mut table = lock(&self.slots.table);
         let predecessor = match table.by_session.get(&self.session_id) {
@@ -545,6 +546,9 @@ impl ClaudeSlotClaim {
         table
             .by_session
             .insert(self.session_id, ClaudeSessionSlot::Live { session: live });
+        if predecessor.is_some() {
+            publish_replacement();
+        }
         drop(table);
         self.is_installed = true;
         Ok(predecessor)
@@ -736,7 +740,7 @@ mod tests {
         let installed = slots
             .claim_create(live.session_id)
             .expect("the slot is free")
-            .install(Arc::clone(live));
+            .install(Arc::clone(live), || {});
         assert!(installed.is_ok(), "a fresh claim installs");
     }
 

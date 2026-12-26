@@ -2,6 +2,7 @@
 //! onto a fork and stops its predecessor once the fork is adopted.
 
 use std::error::Error;
+use std::io;
 use std::sync::Arc;
 
 use jiff::Timestamp;
@@ -20,6 +21,7 @@ use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
 use sidekicks_provider::runtime_binding::store::{RuntimeBindingRebind, mint_runtime_binding_id};
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::mutex_lock::lock;
+use tokio_util::sync::CancellationToken;
 
 use super::callback_binding::ClaudeCallbackBinding;
 use super::errors::ClaudeEstablishmentError;
@@ -131,10 +133,10 @@ impl ClaudeSessionEstablishment {
     /// Forks `predecessor`'s conversation at the turn `params` names and moves the session onto
     /// the fork, pointing its binding there; the predecessor runs on until the fork is adopted,
     /// then is stopped. A fork Claude Code refuses, or one that cannot be adopted, answers
-    /// `Degraded` with the predecessor still the session's; fails `NoLiveSession` when the
-    /// predecessor is no longer the session's live process.
+    /// `Degraded` with the predecessor still the session's. Fails with `NoLiveSession` if the
+    /// predecessor is no longer live or an internal error if the adoption task fails.
     pub(crate) async fn fork(
-        &self,
+        self: &Arc<Self>,
         params: MoveSessionToForkParams,
         predecessor: Arc<LiveClaudeSession>,
     ) -> Result<MoveSessionToForkResult, DriverError> {
@@ -176,6 +178,21 @@ impl ClaudeSessionEstablishment {
         if let Err(error) = self.prepare_agent_memory(&mut legs).await {
             return Ok(degraded("rewind-adoption-failed", &describe_error(&error)));
         }
+        if legs.command_channel.is_some()
+            && let Some(guest) = legs.guest.as_deref()
+        {
+            legs.command_channel = match self
+                .sources
+                .command_channels
+                .open_guest_fork(session_id, &self.sources.spawner, guest)
+                .await
+            {
+                Ok(channel) => Some(channel),
+                Err(error) => {
+                    return Ok(degraded("rewind-adoption-failed", &describe_error(&error)));
+                }
+            };
+        }
         // The fork reports its tool servers on a leg of its own, under a binding minted for it,
         // never on the predecessor's, which ends with the predecessor.
         let fork_legs = match self.open_fork_legs(session_id).await {
@@ -195,7 +212,7 @@ impl ClaudeSessionEstablishment {
             provider_session_id: forked_provider_session_id.clone(),
             conversation: ClaudeConversationStart::Fork {
                 resume_handle: predecessor.provider_session_id.clone(),
-                forked_provider_session_id: forked_provider_session_id.clone(),
+                forked_provider_session_id,
                 resume_at_message_uuid,
                 dropped_turn_prompt_uuid,
             },
@@ -221,6 +238,26 @@ impl ClaudeSessionEstablishment {
             continued_turn: None,
             began_at: Timestamp::now(),
         };
+        // Keep preparation with the caller. Once a candidate starts,
+        // its owner must either end it or complete the move and stop the predecessor.
+        let withdrawn = CancellationToken::new();
+        let _withdraw = withdrawn.clone().drop_guard();
+        tokio::spawn(Arc::clone(self).adopt_fork(params, predecessor, start, withdrawn))
+            .await
+            .map_err(internal)
+    }
+
+    // A dropped caller can withdraw the move up to the binding write. The writer still
+    // commits a queued change even if its waiter disappears, so this task owns the rest.
+    async fn adopt_fork(
+        self: Arc<Self>,
+        params: MoveSessionToForkParams,
+        predecessor: Arc<LiveClaudeSession>,
+        start: ClaudeSessionStart,
+        withdrawn: CancellationToken,
+    ) -> MoveSessionToForkResult {
+        let session_id = params.session_id;
+        let forked_provider_session_id = start.provider_session_id.clone();
         let rebind = |resume_handle: &str, left: Vec<LeftConversation>| RuntimeBindingRebind {
             live_route: Default::default(),
             binding_id: params.binding_id.clone(),
@@ -231,9 +268,22 @@ impl ClaudeSessionEstablishment {
         let conversation_home = predecessor.spawn_bound_legs.conversation_home_record();
         let mut superseded_lead = None;
         let adopted = self
-            .bring_up_and(start, async |_live| {
-                // Durable before the predecessor goes, so a restart of the daemon resumes the fork.
-                self.rebind(rebind(
+            .bring_up_and(start, async |live| {
+                // Only the guest handoff needs a round trip. Finish it before moving history
+                // or releasing any of the predecessor's routes, even for a missing launch pin.
+                if live.spawn_bound_legs.guest.is_some()
+                    && let Some(channel) = &live.spawn_bound_legs.command_channel
+                {
+                    let key = live.channel.guest_key().ok_or_else(|| {
+                        ClaudeEstablishmentError::CommandChannel(io::ErrorKind::NotConnected.into())
+                    })?;
+                    tokio::select! {
+                        () = withdrawn.cancelled() => Err(io::ErrorKind::Interrupted.into()),
+                        bound = channel.bind_guest(key) => bound,
+                    }
+                    .map_err(ClaudeEstablishmentError::CommandChannel)?;
+                }
+                let change = rebind(
                     &forked_provider_session_id,
                     vec![LeftConversation {
                         session_id,
@@ -241,8 +291,14 @@ impl ClaudeSessionEstablishment {
                         conversation_id: predecessor.provider_session_id.clone(),
                         runtime_metadata: conversation_home.clone(),
                     }],
-                ))
-                .await?;
+                );
+                if withdrawn.is_cancelled() {
+                    return Err(ClaudeEstablishmentError::Rebind(
+                        io::Error::from(io::ErrorKind::Interrupted).into(),
+                    ));
+                }
+                // Durable before the predecessor goes, so a restart of the daemon resumes the fork.
+                self.rebind(change).await?;
                 superseded_lead = self.release_superseded_turn(&predecessor).await;
                 Ok(())
             })
@@ -250,9 +306,9 @@ impl ClaudeSessionEstablishment {
         match adopted {
             Ok(_) => {
                 self.stop_superseded(&predecessor, superseded_lead).await;
-                Ok(MoveSessionToForkResult::Applied {
+                MoveSessionToForkResult::Applied {
                     session_position: params.position,
-                })
+                }
             }
             // A close took the slot after the binding moved: it goes back to the conversation the
             // session keeps, so a later resume opens that one.
@@ -272,9 +328,9 @@ impl ClaudeSessionEstablishment {
                     Ok(()) => ClaudeEstablishmentError::Closed.to_string(),
                     Err(error) => format!("{}; {error}", ClaudeEstablishmentError::Closed),
                 };
-                Ok(degraded("rewind-adoption-failed", &reason))
+                degraded("rewind-adoption-failed", &reason)
             }
-            Err(error) => Ok(degraded("rewind-adoption-failed", &error.to_string())),
+            Err(error) => degraded("rewind-adoption-failed", &error.to_string()),
         }
     }
 
@@ -325,6 +381,7 @@ impl ClaudeSessionEstablishment {
                 .fail_superseded_run(predecessor, lead.run_id, lead.binding_id);
             self.routes.forget_run(lead.run_id);
         }
+        // The process's task retains its guest watch through the exit's command settlement.
         predecessor.channel.terminate().await;
         predecessor.release_served_presses(&self.sources.ports.reviewer_denials);
         if let Some(fork) = self.slots.live_session(session_id) {

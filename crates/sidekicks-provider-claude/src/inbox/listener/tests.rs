@@ -261,15 +261,16 @@ impl SessionWaker for ProcessWaker {
         self.wakes.fetch_add(1, Ordering::SeqCst);
         let mut live = scripted_live_session(session_id, Arc::new(MockClaudeProcessChannel::new()));
         live.messaging_socket = Some(ProcessSocket::native(self.process_socket.clone()));
-        let installed =
-            self.slots
-                .claim_create(session_id)
-                .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
-                .and_then(|claim| {
-                    claim.install(Arc::new(live)).map(drop).map_err(|live| {
-                        format!("session {} was taken first", live.session_id).into()
-                    })
-                });
+        let installed = self
+            .slots
+            .claim_create(session_id)
+            .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+            .and_then(|claim| {
+                claim
+                    .install(Arc::new(live), || {})
+                    .map(drop)
+                    .map_err(|live| format!("session {} was taken first", live.session_id).into())
+            });
         async move { installed }.boxed()
     }
 }

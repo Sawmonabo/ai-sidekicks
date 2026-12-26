@@ -1,34 +1,35 @@
 //! Command wrapper and askpass channels opened for a session or one of its reviews.
 
-use super::{ClaudeApartCommand, ClaudeHeldCommand};
-use crate::command_shape::CLAUDE_SHELL_PREFIX_COMMAND;
-use crate::run::routes::ClaudeBoundRun;
-use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_provider::command::channel::endpoint::{CommandEndpoint, CommandWatch};
-use sidekicks_provider::wsl::GuestHome;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_ipc::caller_process::contract::CallerProcessReader;
-use sidekicks_platforms::PinnedProcess;
+use sidekicks_platforms::{PinnedProcess, Spawner};
 use sidekicks_provider::command::askpass::command_prompt_environment;
+use sidekicks_provider::command::channel::endpoint::{CommandEndpoint, CommandWatch};
 use sidekicks_provider::command::channel::follower::CommandChannelFollower;
 use sidekicks_provider::command::channel::records::{LineCapture, follow_channel_records};
 use sidekicks_provider::command::channel::{CommandChannel, command_channel_root};
 use sidekicks_provider::command::running_set::RunningCommandSets;
 use sidekicks_provider::command::waiting_checks::InputWaitReader;
 use sidekicks_provider::command::wrapper::COMMAND_PROVIDER_VARIABLE;
+use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 
 use super::apart_run::ClaudeApartRunCommands;
+use super::{ClaudeApartCommand, ClaudeHeldCommand};
 use crate::DESCRIPTOR;
+use crate::command_shape::CLAUDE_SHELL_PREFIX_COMMAND;
 use crate::hooks::command_capture::ClaudeCommandWindows;
-type Distribution<'a> = Option<(&'a sidekicks_platforms::Spawner, &'a GuestHome)>;
+use crate::run::routes::ClaudeBoundRun;
+
+type Distribution<'a> = Option<(&'a Spawner, &'a GuestHome)>;
 
 /// The command wrapper's and the command askpass's links, absolute, which every session process's
 /// commands run under.
@@ -40,7 +41,7 @@ pub(crate) struct ClaudeCommandPrograms {
     pub(crate) askpass_program: PathBuf,
 }
 
-/// Every session's command channel, one per session from its first spawn to its close: where
+/// Each session's current channel and its separate review channels, including where
 /// each opens, the programs its commands run under, how a party's place under the provider's
 /// process is read, how a command's wait for input is read, the running commands each channel's
 /// records reach and how each line's command is paired and captured.
@@ -112,10 +113,10 @@ impl ClaudeCommandChannels {
         }
     }
 
-    /// The channel of the session `session_id`'s processes: the one it holds, else one opened now,
-    /// its watch made before the first process starts; `None` while the running commands are
-    /// not registered, since no record could reach a row. Fails with the system's error when the folder cannot be made or watched, or a path is
-    /// no text a process environment can carry.
+    /// Reuse the session's channel or open one before the first process starts. Returns
+    /// `None` while running commands are unregistered because no record could reach a row.
+    /// Fails if the folder cannot be created or watched, or a path cannot be passed in the
+    /// process environment.
     pub(crate) async fn open(
         &self,
         session_id: SessionId,
@@ -129,6 +130,38 @@ impl ClaudeCommandChannels {
         };
         lock(&self.sessions).insert(session_id, Arc::clone(&opened));
         Ok(Some(ClaudeSessionChannel::Opened(opened)))
+    }
+
+    /// Opens a private channel for the guest fork. Fails on an open error or missing
+    /// command registration. The guest can switch the pinned child before its reply is lost,
+    /// so binding a candidate must leave the old channel alone. Dropping the unpublished
+    /// watch disconnects the guest owner, which removes its folder.
+    pub(crate) async fn open_guest_fork(
+        &self,
+        session_id: SessionId,
+        spawner: &Spawner,
+        guest: &GuestHome,
+    ) -> io::Result<Arc<ClaudeCommandChannel>> {
+        self.open_channel(session_id, None, Some((spawner, guest)))
+            .await?
+            .ok_or_else(|| io::ErrorKind::NotConnected.into())
+    }
+
+    /// Publishes the fork's commands on slot installation and propagates a rejected install.
+    /// Installing wakes a waiting close, so hold the registry through both changes and never
+    /// recreate a removed entry.
+    pub(crate) fn install_guest_fork<T, E>(
+        &self,
+        channel: &Arc<ClaudeCommandChannel>,
+        install: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut sessions = lock(&self.sessions);
+        let installed = install()?;
+        if let Some(current) = sessions.get_mut(&channel.session_id) {
+            *current = Arc::clone(channel);
+            channel.start_following();
+        }
+        Ok(installed)
     }
 
     /// A channel of its own for one process of the session `session_id` apart from its own that
@@ -339,15 +372,22 @@ impl ClaudeCommandChannel {
         self.start_following();
     }
 
-    /// Follows only the guest process pinned at launch.
+    /// Follows only the guest process pinned at launch. Returns any guest binding error.
     pub(crate) async fn follow_guest(&self, key: uuid::Uuid) -> io::Result<()> {
+        self.bind_guest(key).await?;
+        self.start_following();
+        Ok(())
+    }
+
+    /// Binds the guest process without publishing records. Fails if the guest cannot
+    /// confirm the binding before adoption.
+    pub(crate) async fn bind_guest(&self, key: uuid::Uuid) -> io::Result<()> {
         let mut bound = self.bound_guest.lock().await;
         if *bound == Some(key) {
             return Ok(());
         }
         self.channel.bind_guest(key).await?;
         *bound = Some(key);
-        self.start_following();
         Ok(())
     }
 

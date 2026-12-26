@@ -261,6 +261,7 @@ impl ClaudeSessionEstablishment {
             )
             .await;
         let is_new_conversation = matches!(&conversation, ClaudeConversationStart::New { .. });
+        let is_fork = matches!(&conversation, ClaudeConversationStart::Fork { .. });
         let started = self
             .starts
             .start_session(ClaudeBringUpRequest {
@@ -306,7 +307,12 @@ impl ClaudeSessionEstablishment {
                 return Err(error.into());
             }
         };
-        sources.processes.record(session_id, started.identity);
+        // A failed fork leaves the predecessor running. Its registry entry and the holds
+        // attached to that process must survive until installation accepts a replacement.
+        let publish_process = || sources.processes.record(session_id, started.identity);
+        if !is_fork {
+            publish_process();
+        }
         self.figures.for_build(
             legs.guest.as_deref(),
             Some(&started.spawned_version.cli_version),
@@ -427,8 +433,14 @@ impl ClaudeSessionEstablishment {
             self.end_unadopted_live(&started, &live).await;
             return Err(error);
         }
-        if live.spawn_bound_legs.guest.is_some()
-            && let Some(channel) = &live.spawn_bound_legs.command_channel
+        // Guest forks already bound their private channel before moving the conversation.
+        let guest_channel = live
+            .spawn_bound_legs
+            .command_channel
+            .as_ref()
+            .filter(|_| live.spawn_bound_legs.guest.is_some());
+        if !is_fork
+            && let Some(channel) = guest_channel
             && let Some(key) = live.channel.guest_key()
             && let Err(error) = channel.follow_guest(key).await
         {
@@ -438,7 +450,15 @@ impl ClaudeSessionEstablishment {
         // Taken before the session goes live and kept through the start's report, so a
         // permissions send made once it is live reports its newer reading after this one.
         let turn = hold_claude_permission_sends(session_id).await;
-        if let Err(live) = claim.install(Arc::clone(&live)) {
+        let install = || claim.install(Arc::clone(&live), publish_process);
+        let installed = if is_fork && let Some(channel) = guest_channel {
+            sources
+                .command_channels
+                .install_guest_fork(channel, install)
+        } else {
+            install()
+        };
+        if let Err(live) = installed {
             self.end_unadopted_live(&started, &live).await;
             return Err(ClaudeEstablishmentError::Closed);
         }
@@ -483,7 +503,7 @@ impl ClaudeSessionEstablishment {
         started: &ClaudeStartedSession,
     ) {
         let session_id = live.session_id;
-        // A fork's bring-up left the channel on its predecessor's process until now.
+        // A native fork's bring-up left the channel on its predecessor's process until now.
         if let Some(channel) = &live.spawn_bound_legs.command_channel
             && let Some(pinned) = live.channel.pinned_process()
         {
