@@ -6,10 +6,13 @@ use std::iter;
 use std::slice;
 
 use serde_json::{Map, Value, json};
+use sidekicks_contracts::canonical_json::digest_canonical_json;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::question::{
     QuestionAnswer, QuestionClose, QuestionDefault, QuestionKind, QuestionOption, QuestionPrompt,
     read_typed_flag, read_typed_number,
 };
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::wire::number::Number;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use url::Url;
@@ -41,6 +44,40 @@ struct ElicitationField<'params> {
 pub fn read_elicitation_questions(
     params: &Value,
     header: Option<NonEmptyText>,
+) -> Vec<QuestionPrompt> {
+    read_pages(params, header, |_, _| {})
+}
+
+/// Read a provider's form and bind the displayed pages to the wire fields in
+/// order. A titled choice sends its underlying value, which the card omits.
+pub fn read_provider_elicitation(
+    provider: &ProviderId,
+    params: &Value,
+    server: Option<NonEmptyText>,
+) -> (Vec<QuestionPrompt>, Sha256Hex) {
+    let mut fields = Vec::new();
+    let pages = read_pages(params, server.clone(), |name, choices| {
+        let options: Vec<_> = match choices {
+            ElicitationOptionSetReading::Read { options } => options
+                .iter()
+                .map(|option| json!([option.label, option.value]))
+                .collect(),
+            ElicitationOptionSetReading::Absent | ElicitationOptionSetReading::Dropped { .. } => {
+                Vec::new()
+            }
+        };
+        // The page itself already binds the answer type and multiplicity.
+        fields.push(json!([name, options]));
+    });
+    let digest = digest_canonical_json(&json!([provider, server, fields]))
+        .expect("a flat list of field and option keys has bounded JSON depth");
+    (pages, digest)
+}
+
+fn read_pages(
+    params: &Value,
+    header: Option<NonEmptyText>,
+    mut observe: impl FnMut(&str, &ElicitationOptionSetReading),
 ) -> Vec<QuestionPrompt> {
     let no_members = Map::new();
     let payload = params.as_object().unwrap_or(&no_members);
@@ -81,6 +118,7 @@ pub fn read_elicitation_questions(
         .map(|field| {
             let option_set =
                 read_elicitation_field_option_set(field.property, field.takes_several_answers);
+            observe(field.name, &option_set);
             let default = read_starting_answer(&field, &option_set);
             let kind = read_field_kind(field.members, &option_set);
             let (minimum, maximum) = if kind.is_numeric() {

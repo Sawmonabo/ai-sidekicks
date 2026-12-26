@@ -3,14 +3,16 @@
 
 use std::sync::Arc;
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
+use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::question::{QuestionKind, QuestionOption, QuestionPrompt};
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::driver::question_answers::QUESTION_UNSHOWN_REASON;
-use sidekicks_provider::mcp::elicitation_form::read_elicitation_questions;
+use sidekicks_provider::mcp::elicitation_form::read_provider_elicitation;
 use sidekicks_provider::port::question::{
     ProviderQuestion, ProviderQuestionWithdrawal, QuestionLinePlace, QuestionTurnError,
     take_question_in_turn,
@@ -39,20 +41,24 @@ pub(crate) struct CodexUserInputQuestion<'params> {
 /// The questions the ask of `method` asks, from its untrusted `params`, in their order; a
 /// user-input question with no id or no question text is skipped, a secret question has no
 /// option rows, and one that lists options is a choice where one with none takes typed text.
-pub(crate) fn read_codex_question_prompts(
+fn read_codex_question_prompts(
     method: CodexRoutedMethod,
     params: &Value,
-) -> Vec<QuestionPrompt> {
+) -> (Vec<QuestionPrompt>, Sha256Hex) {
+    let provider = crate::DESCRIPTOR.provider_id();
     if method == CodexRoutedMethod::ElicitationRequest {
         let server_name = params
             .as_object()
             .and_then(|payload| read_non_empty_string(payload, "serverName"))
             .and_then(|name| NonEmptyText::new(name.to_owned()));
-        return read_elicitation_questions(params, server_name);
+        return read_provider_elicitation(&provider, params, server_name);
     }
-    read_codex_user_input_questions(params)
-        .map(|question| question.prompt)
-        .collect()
+    let (ids, pages): (Vec<_>, Vec<_>) = read_codex_user_input_questions(params)
+        .map(|question| (question.id, question.prompt))
+        .unzip();
+    let digest = digest_canonical_json(&json!([provider, ids]))
+        .expect("a list of provider answer keys has bounded JSON depth");
+    (pages, digest)
 }
 
 /// The questions of a user-input request's untrusted `params` the card shows, in their order:
@@ -217,11 +223,18 @@ impl CodexAskHandOff {
                 on_sent,
             };
         };
+        let (questions, answer_mapping_digest) =
+            read_codex_question_prompts(request.method, &Value::Object(params.clone()));
         let question = ProviderQuestion {
             session_id,
             run_id,
             request_id: request.request_id.clone(),
-            questions: read_codex_question_prompts(request.method, &Value::Object(params.clone())),
+            // JSON preserves the distinction between a numeric id and the same digits as text.
+            recovery_request_id: Some(
+                serde_json::to_string(&request.wire_id).expect("a JSON-RPC id writes as JSON"),
+            ),
+            answer_mapping_digest: Some(answer_mapping_digest),
+            questions,
             is_agent_waiting: true,
             is_tool_server_form: request.method == CodexRoutedMethod::ElicitationRequest,
         };

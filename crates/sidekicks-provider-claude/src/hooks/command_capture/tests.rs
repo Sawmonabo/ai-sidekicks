@@ -15,6 +15,7 @@ use tokio::sync::{mpsc, watch};
 use super::{ClaudeCommandClosing, ClaudeCommandLeg, ClaudeCommandTarget, ClaudeCommandWindows};
 use crate::hooks::edit_checkpoint::tests::is_answered;
 use crate::session::scripted::channel::ScriptedChannel;
+use crate::session::transport::inbound::ClaudeInboundRequestId;
 
 // The account every test answers as.
 fn account() -> ProviderAccountId {
@@ -42,7 +43,12 @@ async fn open_target(
     let opening = windows.begin_open(fixed_session_id(), process, target);
     let channel = ScriptedChannel::default();
     windows
-        .open_then_answer(opening, &channel, &account(), "r-open".to_owned())
+        .open_then_answer(
+            opening,
+            &channel,
+            &account(),
+            ClaudeInboundRequestId::new("r-open".to_owned()),
+        )
         .await;
     assert!(matches!(next_call(called).await, CaptureCall::Open(_)));
     assert!(matches!(
@@ -87,7 +93,12 @@ async fn a_result_closes_its_window_once_the_window_opens() {
         let channel = Arc::clone(&channel);
         async move {
             windows
-                .open_then_answer(opening, &*channel, &account(), "r1".to_owned())
+                .open_then_answer(
+                    opening,
+                    &*channel,
+                    &account(),
+                    ClaudeInboundRequestId::new("r1".to_owned()),
+                )
                 .await;
         }
     });
@@ -131,7 +142,12 @@ async fn take_pre_tool_hook(
     let opening = windows.begin_open(session_id, TEST_PROVIDER_PROCESS, target);
     let channel = ScriptedChannel::default();
     windows
-        .open_then_answer(opening, &channel, &account(), "r-hook".to_owned())
+        .open_then_answer(
+            opening,
+            &channel,
+            &account(),
+            ClaudeInboundRequestId::new("r-hook".to_owned()),
+        )
         .await;
     assert_eq!(channel.answer_to("r-hook").await, json!({}));
 }

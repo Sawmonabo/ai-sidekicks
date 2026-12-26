@@ -66,15 +66,13 @@ use crate::mcp::variables::{
     ClaudePluginPlaceholders, expand_remote_address, fill_entry_plugin_placeholders,
 };
 use crate::session::account_servers::{ClaudeAccountReadAsk, ClaudeAccountServerReads};
-use crate::session::errors::ClaudeSessionError;
 use crate::session::process::ClaudeStreamFrame;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::ClaudeControlRequest;
 use crate::session::transport::inbound::ClaudeInboundRequestEvent;
-use crate::session::transport::user_message::ClaudeWriteAttempt;
-use crate::spawn::launch::control_only::ClaudeShortProcessArrival;
+use crate::spawn::launch::control_only::{ClaudeShortProcessArrival, ClaudeShortProcessMessage};
 use crate::spawn::launch::installed_build::ClaudeProcessStarts;
-use crate::spawn::launch::one_turn::compose_unwatched_answer;
+use crate::spawn::launch::one_turn::answer_short_request;
 
 pub(crate) mod address;
 pub(crate) mod owner_client_secret;
@@ -380,12 +378,14 @@ pub(crate) async fn sign_in_with_claude_client(
         };
         channel.close().await;
         // What the process wrote after the exchange ended, read so none of it is dropped unread.
-        while let Ok(arrival) = arrivals.try_recv() {
-            if let ClaudeShortProcessArrival::Frame(frame) = arrival {
-                tracing::debug!(
+        while let Ok((arrival, _)) = arrivals.try_recv() {
+            match arrival {
+                ClaudeShortProcessArrival::Frame(frame) => tracing::debug!(
                     frame_kind = %frame.observation.frame_kind,
                     "Claude Code's MCP sign-in process wrote a frame as it closed"
-                );
+                ),
+                ClaudeShortProcessArrival::Overflow(error) => return Err(error.into()),
+                ClaudeShortProcessArrival::Request(_) | ClaudeShortProcessArrival::Exit => {}
             }
         }
         exchanged?;
@@ -722,10 +722,10 @@ fn reply_unreadable(cause: Box<dyn Error + Send + Sync>) -> ClaudeSignInError {
 // arrive, the sign-in's own waits then deciding its end; fails as an answer cannot be written.
 async fn read_sign_in_arrivals(
     channel: &dyn ClaudeProcessChannel,
-    arrivals: &mut mpsc::UnboundedReceiver<ClaudeShortProcessArrival>,
+    arrivals: &mut mpsc::Receiver<ClaudeShortProcessMessage>,
 ) -> DriverError {
     loop {
-        match arrivals.recv().await {
+        match arrivals.recv().await.map(|(arrival, _)| arrival) {
             Some(ClaudeShortProcessArrival::Frame(frame)) => {
                 if let Some(text) = read_reported_error(&frame) {
                     return ClaudeSignInError::ProcessReported(ClaudeReportedError(text)).into();
@@ -736,19 +736,14 @@ async fn read_sign_in_arrivals(
                 );
             }
             Some(ClaudeShortProcessArrival::Request(ClaudeInboundRequestEvent::Request(asked))) => {
-                let answer =
-                    serde_json::value::to_raw_value(&compose_unwatched_answer(&asked.body))
-                        .expect("an answer the daemon composes always serializes");
-                if let ClaudeWriteAttempt::Failed { cause, .. } = channel
-                    .answer_inbound_request(asked.request_id, answer)
-                    .await
-                {
-                    return ClaudeSessionError::InputUnwritable(cause).into();
+                if let Err(error) = answer_short_request(channel, asked).await {
+                    return error.into();
                 }
             }
             Some(ClaudeShortProcessArrival::Request(ClaudeInboundRequestEvent::Cancel {
                 ..
             })) => {}
+            Some(ClaudeShortProcessArrival::Overflow(error)) => return error.into(),
             Some(ClaudeShortProcessArrival::Exit) => return ClaudeSignInError::ProcessEnded.into(),
             None => return future::pending().await,
         }

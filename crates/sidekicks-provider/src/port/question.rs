@@ -12,6 +12,7 @@ use futures::future::BoxFuture;
 use sidekicks_contracts::question::{
     QuestionAnswer, QuestionAskedState, QuestionClose, QuestionPrompt,
 };
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::{UuidTextForm, mint_uuid_v7};
@@ -28,16 +29,21 @@ static RUN_QUESTION_LINE: LazyLock<KeyedLock<RunId>> = LazyLock::new(KeyedLock::
 // What begins every request id the tool-server client asks a question under.
 const TOOL_SERVER_REQUEST_ID_PREFIX: &str = "mcp:";
 
-/// The questions one provider request asks, in its order, with the provider's own request id the
-/// answer goes back under, and whether the agent waits for the answer.
+/// The questions one provider request asks, in order, and where to send the answer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProviderQuestion {
     /// The session.
     pub session_id: SessionId,
     /// The run that asks.
     pub run_id: RunId,
-    /// The provider's own request id.
+    /// The live delivery used for replies, waiting and withdrawal.
     pub request_id: String,
+    /// The provider's stable request id for restart recovery when it differs
+    /// from the live delivery. With `None`, the record uses `request_id`.
+    pub recovery_request_id: Option<String>,
+    /// Binds the displayed pages to their ordered provider answer keys and values.
+    /// Absent for questions without a recoverable provider mapping.
+    pub answer_mapping_digest: Option<Sha256Hex>,
     /// The questions, in the request's order.
     pub questions: Vec<QuestionPrompt>,
     /// False only on a question the agent does not wait for: its run keeps running and the
@@ -62,7 +68,7 @@ pub enum QuestionReply {
 pub struct ProviderQuestionWithdrawal {
     /// The session.
     pub session_id: SessionId,
-    /// The provider's own request id.
+    /// The live delivery that was withdrawn.
     pub request_id: String,
 }
 
@@ -272,7 +278,7 @@ pub async fn take_question_in_turn(
 // the withdrawal its asker's leaving asks for.
 async fn take_in_turn(
     port: &dyn QuestionPort,
-    question: ProviderQuestion,
+    mut question: ProviderQuestion,
     answer: Option<Arc<dyn ToolServerQuestionAnswer>>,
     QuestionLinePlace(place): QuestionLinePlace,
     mut asker_left: Pin<&mut impl Future<Output = ()>>,
@@ -281,6 +287,10 @@ async fn take_in_turn(
     let request_id = question.request_id.clone();
     // Read once: a finished asker future is never polled again.
     let has_asker_left = asker_left.as_mut().now_or_never().is_some();
+    if has_asker_left {
+        // Record and cancel this delivery without taking another card or its reply.
+        question.answer_mapping_digest = None;
+    }
     let recorded = port
         .record_question_in_turn(question, answer, place.is_ok() && !has_asker_left)
         .await?;

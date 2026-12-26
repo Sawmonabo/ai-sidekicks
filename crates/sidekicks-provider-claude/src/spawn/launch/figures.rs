@@ -15,7 +15,7 @@ use tokio::time::Instant;
 
 use crate::event_normalizer::is_claude_result_frame_kind;
 use crate::session::errors::ClaudeSessionError;
-use crate::session::process::ClaudeCodeProcess;
+use crate::session::process::{ClaudeCodeProcess, ClaudeProcessOutput};
 use crate::session::reply_reserve::{
     CLAUDE_AUTO_COMPACT_WINDOW_KEY, CLAUDE_MAX_OUTPUT_TOKENS_KEY,
     CLAUDE_RESERVE_READ_MAXIMUM_OUTPUT_TOKENS, CLAUDE_SMALLEST_COMPACT_WINDOW_TOKENS,
@@ -33,12 +33,12 @@ use crate::session::transport::readings::{
 };
 use crate::session::transport::user_message::{ClaudeWriteAttempt, compose_claude_user_frame};
 use crate::spawn::launch::control_only::{
-    ClaudeShortProcess, ClaudeShortProcessArrival, compose_claude_catalog_arguments,
-    read_claude_context_usage,
+    ClaudeShortProcess, ClaudeShortProcessArrival, ClaudeShortProcessMessage,
+    compose_claude_catalog_arguments, read_claude_context_usage,
 };
 use crate::spawn::launch::initialize_reply::read_claude_initialize_declaration;
 use crate::spawn::launch::installed_build::read_version_text;
-use crate::spawn::launch::one_turn::compose_unwatched_answer;
+use crate::spawn::launch::one_turn::answer_short_request;
 use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher};
 use crate::turn_evidence::classify_claude_turn_evidence;
 
@@ -63,14 +63,31 @@ pub(crate) async fn read_claude_settings_choices(
     executable: &ResolvedProviderExecutable,
     place: &ClaudeSessionFolderReadRequest,
 ) -> Result<ClaudeCommandChoicesReading, ClaudeLaunchError> {
-    let short = start_figure_read(launcher, executable, place).await?;
+    let short = start_figure_read(
+        launcher,
+        executable,
+        place,
+        ClaudeProcessOutput::OrderedStream,
+    )
+    .await?;
+    let read = read_choices(&short).await;
+    short.close().await;
+    read.map(|(choices, _)| choices)
+}
+
+async fn read_choices(
+    short: &ClaudeShortProcess,
+) -> Result<(ClaudeCommandChoicesReading, Vec<ClaudeOfferedModel>), ClaudeLaunchError> {
     let read = async {
         let initialize = short.initialize().await?;
         let declaration = read_claude_initialize_declaration(initialize.as_deref());
-        read_commands(&short, &declaration.commands, declaration.output_styles).await
+        let choices =
+            read_commands(short, &declaration.commands, declaration.output_styles).await?;
+        Ok((choices, declaration.models))
     }
     .await;
-    short.close().await;
+    // Remaining model and reserve reads wait only for control replies.
+    short.finish_arrivals().await?;
     read
 }
 
@@ -99,17 +116,17 @@ async fn start_figure_read(
     launcher: &ClaudeProcessLauncher,
     executable: &ResolvedProviderExecutable,
     place: &ClaudeSessionFolderReadRequest,
+    output: ClaudeProcessOutput,
 ) -> Result<ClaudeShortProcess, ClaudeLaunchError> {
-    ClaudeShortProcess::start(
-        launcher,
+    let launch = ClaudeShortProcess::compose_launch(
         executable,
         compose_claude_catalog_arguments(Some(&place.model)),
         place.working_directory.clone(),
         Some(place.provider_account_id.clone()),
         None,
         None,
-    )
-    .await
+    );
+    ClaudeShortProcess::open(launcher, launch, output).await
 }
 
 /// Reads a session's creation figures from one process that keeps nothing, in `place`'s folder on
@@ -121,25 +138,22 @@ pub(crate) async fn read_claude_creation_figures(
     place: &ClaudeSessionFolderReadRequest,
     read_models: HashSet<String>,
 ) -> Result<ClaudeCreationFiguresReading, ClaudeLaunchError> {
-    let short = start_figure_read(launcher, executable, place).await?;
+    let short = start_figure_read(
+        launcher,
+        executable,
+        place,
+        ClaudeProcessOutput::OrderedStream,
+    )
+    .await?;
     let read = async {
-        let initialize = short.initialize().await?;
-        let declaration = read_claude_initialize_declaration(initialize.as_deref());
-        let commands =
-            read_commands(&short, &declaration.commands, declaration.output_styles).await?;
+        let (commands, models) = read_choices(&short).await?;
         let reply_reserve_reads = read_reply_reserve(&short).await?;
         Ok::<_, ClaudeLaunchError>(ClaudeCreationFiguresReading {
             commands,
             reply_reserve_reads,
             // Last, once both reserve keys are removed, so each read reports the model's own
             // window.
-            context_reads: read_context_windows(
-                &short,
-                &place.model,
-                read_models,
-                &declaration.models,
-            )
-            .await?,
+            context_reads: read_context_windows(&short, &place.model, read_models, &models).await?,
         })
     }
     .await;
@@ -154,7 +168,13 @@ pub(crate) async fn read_claude_reply_reserve(
     executable: &ResolvedProviderExecutable,
     place: &ClaudeSessionFolderReadRequest,
 ) -> Result<ClaudeReplyReserveReads, ClaudeLaunchError> {
-    let short = start_figure_read(launcher, executable, place).await?;
+    let short = start_figure_read(
+        launcher,
+        executable,
+        place,
+        ClaudeProcessOutput::ControlReplies,
+    )
+    .await?;
     let read = async {
         short.initialize().await?;
         read_reply_reserve(&short).await
@@ -343,7 +363,7 @@ async fn print_local_command(
 // watches answers it. Fails as an answer cannot be written.
 async fn read_command_reply(
     process: &ClaudeCodeProcess,
-    arrivals: &mut tokio::sync::mpsc::UnboundedReceiver<ClaudeShortProcessArrival>,
+    arrivals: &mut tokio::sync::mpsc::Receiver<ClaudeShortProcessMessage>,
     command: &'static str,
 ) -> Result<(Value, Option<String>), ClaudeLaunchError> {
     let unanswered = || ClaudeLaunchError::Unanswered {
@@ -355,23 +375,16 @@ async fn read_command_reply(
         let arrival = tokio::time::timeout_at(deadline, arrivals.recv())
             .await
             .map_err(|_elapsed| unanswered())?;
-        let frame = match arrival {
+        let frame = match arrival.map(|(arrival, _)| arrival) {
             Some(ClaudeShortProcessArrival::Frame(frame)) => frame,
             Some(ClaudeShortProcessArrival::Request(ClaudeInboundRequestEvent::Request(asked))) => {
-                let answer =
-                    serde_json::value::to_raw_value(&compose_unwatched_answer(&asked.body))
-                        .expect("an answer the daemon composes always serializes");
-                if let ClaudeWriteAttempt::Failed { cause, .. } = process
-                    .answer_inbound_request(asked.request_id, answer)
-                    .await
-                {
-                    return Err(ClaudeSessionError::InputUnwritable(cause).into());
-                }
+                answer_short_request(process, asked).await?;
                 continue;
             }
             Some(ClaudeShortProcessArrival::Request(ClaudeInboundRequestEvent::Cancel {
                 ..
             })) => continue,
+            Some(ClaudeShortProcessArrival::Overflow(error)) => return Err(error),
             Some(ClaudeShortProcessArrival::Exit) | None => return Err(unanswered()),
         };
         let stamped = serde_json::from_str::<CommandReplyFrame>(&frame.text)

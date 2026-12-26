@@ -394,11 +394,15 @@ impl ClaudeSessionTask {
     async fn take_request(&mut self, event: ClaudeInboundRequestEvent) {
         let services = Arc::clone(&self.services);
         let session_id = self.live.session_id;
-        let level = self.level();
+        if let ClaudeInboundRequestEvent::Request(request) = &event
+            && !services.requests.start_request(session_id, request)
+        {
+            return;
+        }
         let (route, helper_effort) = route_claude_request(
             event,
             &session_id,
-            level,
+            self.level(),
             Some(&self.live.spawn_bound_legs),
             &mut lock(&services.pauses),
             &mut lock(&services.helper_steers),

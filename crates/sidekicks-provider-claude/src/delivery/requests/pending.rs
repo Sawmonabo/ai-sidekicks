@@ -1,18 +1,29 @@
 //! The requests each session holds pending: recorded before they are attributed, so a withdrawal
 //! that comes first finds them, marked once handed on to their service, and closed by an answer or
-//! a withdrawal, the last close telling every waiter on the session's open asks. Each one closed or
-//! recorded over is let go, which a question's take reads as its asker leaving. A held plan's take
-//! is marked while it runs, so a withdrawal meanwhile is reported once by the take itself.
+//! a withdrawal. The last close tells all waiters. Withdrawal and supersession cancel a card
+//! still opening. A plan's take reports withdrawal once it has recorded the plan.
 
 use std::collections::HashMap;
+use std::io;
+use std::sync::{Arc, Mutex};
 
+use serde_json::Value;
 use sidekicks_contracts::plan::PlanId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_provider::driver::diagnostics::bound_diagnostic_token;
+use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use super::tool_server_form::ClaudeHeldForm;
-use super::{ClaudeHeldAsk, ClaudeHeldQuestion};
+use super::{ClaudeHeldAsk, ClaudeHeldQuestion, ClaudeRequestAnswerError};
+use crate::session::errors::ClaudeSessionError;
+use crate::session::transport::channel::ClaudeProcessChannel;
+use crate::session::transport::inbound::ClaudeInboundRequestId;
+use crate::session::transport::user_message::{ClaudeWriteAttempt, ClaudeWriteDelivery};
 
 /// What a pending request holds the person's answer for.
 #[derive(Clone, Debug)]
@@ -35,14 +46,33 @@ pub(super) enum HeldRequest {
 pub(super) struct PendingRequest {
     /// What it holds the answer for.
     pub(super) held: HeldRequest,
-    /// Its recording's number, so a close finds this recording and not a later one under the id.
-    pub(super) admission: u64,
+    /// The run that admitted the request.
+    run_id: RunId,
+    /// Unique service key, independent of the id Claude Code can reuse.
+    pub(super) admission: Uuid,
     /// Whether its service has it: an ask, a question or a form once admitted, a plan once its take
     /// recorded it.
     pub(super) is_handed_on: bool,
-    /// Canceled once it is closed or recorded over, so a question's take still writing its record
-    /// withdraws it once the record lands.
+    /// Withdraw a card still opening when Claude Code withdraws or replaces this request.
     let_go: CancellationToken,
+    // A service refusal must wait for any answer already on its way to the same request.
+    answer: Arc<tokio::sync::Mutex<AnswerState>>,
+}
+
+#[derive(Default)]
+enum AnswerState {
+    #[default]
+    Ready,
+    // If the writer's future was dropped, the next caller cannot assume the write was unsent.
+    Unconfirmed,
+}
+
+/// What to do when no part of the answer reached Claude Code.
+pub(super) enum UnsentAnswer {
+    /// The caller can retry the same answer.
+    KeepPending,
+    /// A failed hand-off left nobody to retry the refusal.
+    StopProcess,
 }
 
 // Where a held plan's take stands while it runs.
@@ -59,14 +89,22 @@ enum PlanTake {
 struct SessionRequests {
     pending: HashMap<String, PendingRequest>,
     on_closed: Vec<oneshot::Sender<()>>,
-    plan_takes: HashMap<u64, PlanTake>,
+    plan_takes: HashMap<Uuid, PlanTake>,
+}
+
+impl SessionRequests {
+    fn cancel(&mut self, request: &PendingRequest) {
+        request.let_go.cancel();
+        if let Some(take) = self.plan_takes.get_mut(&request.admission) {
+            *take = PlanTake::Withdrawn;
+        }
+    }
 }
 
 /// Every session's pending requests.
 #[derive(Default)]
 pub(super) struct RequestTables {
     by_session: HashMap<SessionId, SessionRequests>,
-    next_admission: u64,
 }
 
 impl HeldRequest {
@@ -81,36 +119,61 @@ impl HeldRequest {
 }
 
 impl RequestTables {
-    /// Records `held` pending under `request_id`, replacing any earlier recording under that id,
-    /// and answers this recording's admission.
+    /// A repeated wire id replaces a request. The old service must only withdraw its own card.
     pub(super) fn record(
         &mut self,
         session_id: SessionId,
-        request_id: &str,
+        run_id: RunId,
+        request_id: &ClaudeInboundRequestId,
         held: HeldRequest,
-    ) -> u64 {
-        self.next_admission += 1;
-        let admission = self.next_admission;
-        let recorded_over = self
-            .by_session
-            .entry(session_id)
-            .or_default()
-            .pending
-            .insert(
-                request_id.to_owned(),
-                PendingRequest {
-                    held,
-                    admission,
-                    is_handed_on: false,
-                    let_go: CancellationToken::new(),
-                },
-            );
-        // A request recorded again is a new request under the same id; a question's take, let go,
-        // withdraws whichever question the card holds under that id, the new one perhaps.
-        if let Some(recorded_over) = recorded_over {
-            recorded_over.let_go.cancel();
+    ) -> (Uuid, Option<PendingRequest>) {
+        let admission = mint_uuid_v7();
+        let requests = self.by_session.entry(session_id).or_default();
+        let prior = requests.pending.insert(
+            request_id.wire.clone(),
+            PendingRequest {
+                held,
+                run_id,
+                admission,
+                is_handed_on: false,
+                let_go: request_id.withdrawn.clone(),
+                answer: Arc::default(),
+            },
+        );
+        if let Some(prior) = &prior {
+            requests.cancel(prior);
         }
-        admission
+        (admission, prior)
+    }
+
+    /// Resolve a card's service key to its original wire request on the admitting run.
+    pub(super) fn delivery(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        key: &str,
+    ) -> Option<(ClaudeInboundRequestId, HeldRequest, Uuid)> {
+        let admission = Uuid::parse_str(key).ok()?;
+        self.by_session
+            .get(&session_id)?
+            .pending
+            .iter()
+            .find(|(_, request)| {
+                request.is_handed_on
+                    && !request.let_go.is_cancelled()
+                    && request.run_id == run_id
+                    && request.admission == admission
+            })
+            .map(|(id, request)| {
+                (
+                    ClaudeInboundRequestId {
+                        wire: id.clone(),
+                        withdrawn: request.let_go.clone(),
+                    },
+                    request.held.clone(),
+                    admission,
+                )
+            })
     }
 
     /// Marks the recording `admission` handed on and answers its letting go, which a question's
@@ -120,7 +183,7 @@ impl RequestTables {
         &mut self,
         session_id: SessionId,
         request_id: &str,
-        admission: u64,
+        admission: Uuid,
     ) -> Option<CancellationToken> {
         let requests = self.by_session.get_mut(&session_id)?;
         let pending = requests
@@ -144,7 +207,7 @@ impl RequestTables {
         &mut self,
         session_id: SessionId,
         request_id: &str,
-        admission: u64,
+        admission: Uuid,
         is_recorded: bool,
     ) -> bool {
         let Some(requests) = self.by_session.get_mut(&session_id) else {
@@ -163,7 +226,7 @@ impl RequestTables {
     }
 
     /// The id and the recording of the request held for the plan `plan_id`.
-    pub(super) fn held_plan(&self, session_id: SessionId, plan_id: PlanId) -> Option<(&str, u64)> {
+    pub(super) fn held_plan(&self, session_id: SessionId, plan_id: PlanId) -> Option<(&str, Uuid)> {
         self.by_session
             .get(&session_id)?
             .pending
@@ -179,21 +242,15 @@ impl RequestTables {
         &self,
         session_id: SessionId,
         request_id: &str,
-        admission: u64,
+        admission: Uuid,
     ) -> bool {
-        self.held(session_id, request_id)
-            .is_some_and(|pending| pending.admission == admission)
-    }
-
-    /// The pending request under `request_id`.
-    pub(super) fn held(&self, session_id: SessionId, request_id: &str) -> Option<&PendingRequest> {
         self.by_session
             .get(&session_id)
             .and_then(|requests| requests.pending.get(request_id))
+            .is_some_and(|pending| pending.admission == admission)
     }
 
-    /// Takes a request out of the session's open asks and lets it go, telling every waiter once
-    /// the last closes.
+    /// Remove the pending entry. The last close tells every waiter.
     pub(super) fn close(
         &mut self,
         session_id: SessionId,
@@ -201,7 +258,12 @@ impl RequestTables {
     ) -> Option<PendingRequest> {
         let requests = self.by_session.get_mut(&session_id)?;
         let closed = requests.pending.remove(request_id)?;
-        closed.let_go.cancel();
+        // An automatic answer can close an ask while the approval service still takes it.
+        // It must not be withdrawn as a side effect of its own answer.
+        // A refused admission still needs the wire id for a direct denial.
+        if closed.is_handed_on && !matches!(closed.held, HeldRequest::Ask(_)) {
+            closed.let_go.cancel();
+        }
         if requests.pending.is_empty() {
             for waiter in requests.on_closed.drain(..) {
                 // A waiter that stopped waiting needs no word.
@@ -219,14 +281,7 @@ impl RequestTables {
         request_id: &str,
     ) -> Option<PendingRequest> {
         let withdrawn = self.close(session_id, request_id)?;
-        if let HeldRequest::Plan { .. } = withdrawn.held
-            && let Some(take) = self
-                .by_session
-                .get_mut(&session_id)
-                .and_then(|requests| requests.plan_takes.get_mut(&withdrawn.admission))
-        {
-            *take = PlanTake::Withdrawn;
-        }
+        self.by_session.get_mut(&session_id)?.cancel(&withdrawn);
         Some(withdrawn)
     }
 
@@ -263,4 +318,107 @@ impl RequestTables {
         }
         pending
     }
+}
+
+/// Write at most one answer for this admission. An uncertain write closes the request and
+/// stops the process. Only a confirmed write can authorize keeping a rule.
+pub(super) async fn write_answer(
+    tables: &Mutex<RequestTables>,
+    channel: &dyn ClaudeProcessChannel,
+    session_id: SessionId,
+    request_id: &str,
+    admission: Uuid,
+    answer: &Value,
+    unsent: UnsentAnswer,
+) -> Result<(), ClaudeRequestAnswerError> {
+    let not_held = |sent| ClaudeRequestAnswerError::NotHeld {
+        request_id: bound_diagnostic_token(request_id).to_owned(),
+        sent,
+    };
+    let (withdrawn, writing) = lock(tables)
+        .by_session
+        .get(&session_id)
+        .and_then(|requests| requests.pending.get(request_id))
+        .filter(|pending| pending.admission == admission)
+        .map(|pending| (pending.let_go.clone(), Arc::clone(&pending.answer)))
+        .ok_or_else(|| not_held(false))?;
+    let mut state = writing.lock().await;
+    if withdrawn.is_cancelled() || !lock(tables).is_pending(session_id, request_id, admission) {
+        return Err(not_held(false));
+    }
+    let attempt = match *state {
+        AnswerState::Ready => {
+            let answer = serde_json::value::to_raw_value(answer)
+                .expect("an answer the daemon composes always serializes");
+            *state = AnswerState::Unconfirmed;
+            channel
+                .answer_inbound_request(
+                    ClaudeInboundRequestId {
+                        wire: request_id.to_owned(),
+                        withdrawn: withdrawn.clone(),
+                    },
+                    answer,
+                )
+                .await
+        }
+        AnswerState::Unconfirmed => ClaudeWriteAttempt::Failed {
+            delivery: ClaudeWriteDelivery::Indeterminate,
+            cause: io::Error::new(
+                io::ErrorKind::Interrupted,
+                "the previous answer was interrupted before delivery was confirmed",
+            ),
+        },
+    };
+    match attempt {
+        ClaudeWriteAttempt::Written => {}
+        ClaudeWriteAttempt::Failed {
+            delivery: ClaudeWriteDelivery::Unsent,
+            cause,
+        } => {
+            if withdrawn.is_cancelled() {
+                return Err(not_held(false));
+            }
+            match unsent {
+                UnsentAnswer::KeepPending => *state = AnswerState::Ready,
+                UnsentAnswer::StopProcess => {
+                    if close_recording(tables, session_id, request_id, admission) {
+                        channel.terminate().await;
+                    }
+                }
+            }
+            return Err(ClaudeSessionError::InputUnwritable(cause).into());
+        }
+        ClaudeWriteAttempt::Failed {
+            delivery: ClaudeWriteDelivery::Indeterminate,
+            cause,
+        } => {
+            close_recording(tables, session_id, request_id, admission);
+            channel.terminate().await;
+            return Err(ClaudeRequestAnswerError::WriteCut(cause));
+        }
+    }
+    if !close_recording(tables, session_id, request_id, admission) {
+        return Err(not_held(true));
+    }
+    Ok(())
+}
+
+// Closes the recording `admission` of `request_id`, if it is the one still pending.
+fn close_recording(
+    tables: &Mutex<RequestTables>,
+    session_id: SessionId,
+    request_id: &str,
+    admission: Uuid,
+) -> bool {
+    let mut tables = lock(tables);
+    // An ordered withdrawal can still be queued. Leave its service key for the listener.
+    let pending = tables
+        .by_session
+        .get(&session_id)
+        .and_then(|requests| requests.pending.get(request_id))
+        .is_some_and(|pending| pending.admission == admission && !pending.let_go.is_cancelled());
+    if pending {
+        tables.close(session_id, request_id);
+    }
+    pending
 }

@@ -13,6 +13,7 @@ use crate::hooks::pause::{ClaudeHookAnswer, ClaudeRunPauses};
 use crate::hooks::registration::ClaudeHookCallback as RegisteredHook;
 use crate::session::transport::inbound::{
     ClaudeHookCallback, ClaudeInboundRequest, ClaudeInboundRequestBody, ClaudeInboundRequestEvent,
+    ClaudeInboundRequestId,
 };
 mod edit_copies;
 
@@ -39,7 +40,7 @@ fn route_hook_input(
 // One callback of `hook` whose whole input is `input`, naming no tool call of its own.
 fn hook_event(hook: RegisteredHook, input: &Value, request_id: &str) -> ClaudeInboundRequestEvent {
     ClaudeInboundRequestEvent::Request(ClaudeInboundRequest {
-        request_id: request_id.to_owned(),
+        request_id: ClaudeInboundRequestId::new(request_id.to_owned()),
         body: ClaudeInboundRequestBody::HookCallback(ClaudeHookCallback {
             callback_id: Some(hook.id().to_owned()),
             tool_use_id: None,

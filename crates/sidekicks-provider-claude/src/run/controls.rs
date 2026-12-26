@@ -502,7 +502,7 @@ impl ClaudeRunControls {
         Ok(WithdrawQueuedMessageResult::Withdrawn {})
     }
 
-    /// Answers one request Claude Code holds a run on, the lead's or a helper's, under its own id.
+    /// Answer the lead's or helper's held request using its service admission key.
     /// Fails `NoLiveRun` and as the requests' answer fails.
     pub(crate) async fn respond_to_request(
         &self,
@@ -513,6 +513,7 @@ impl ClaudeRunControls {
             .respond(
                 &live,
                 &self.start.slots,
+                params.run_id,
                 &params.request_id,
                 params.response,
             )

@@ -16,6 +16,7 @@ use crate::delivery::file_tool_writes::ClaudeFileTool;
 use crate::hooks::callbacks::answer_claude_request;
 use crate::hooks::pause::ClaudeHookAnswer;
 use crate::session::transport::channel::ClaudeProcessChannel;
+use crate::session::transport::inbound::ClaudeInboundRequestId;
 
 /// The edit a pre-tool hook's call of `tool_name` makes, by the call `tool_use_id`: `None` for a
 /// tool that changes no file. The file is a notebook's own `notebook_path`, any other tool's
@@ -80,7 +81,7 @@ pub(crate) async fn keep_copy_then_answer(
     edit_checkpoint: Option<&Arc<dyn EditCheckpoint>>,
     channel: &dyn ClaudeProcessChannel,
     provider_account_id: &ProviderAccountId,
-    request_id: String,
+    request_id: ClaudeInboundRequestId,
     edit: EditCheckpointRequest,
 ) {
     let session_id = edit.session_id;

@@ -273,6 +273,7 @@ mod tests {
             question_id: QuestionId::try_from(mint_uuid_v7()).expect("a minted UUID"),
             session_id: SessionId::try_from(mint_uuid_v7()).expect("a minted UUID"),
             run_id: None,
+            answer_mapping_digest: None,
             wait_id: UuidTextForm::from(mint_uuid_v7()),
             state: None,
             form_step: None,

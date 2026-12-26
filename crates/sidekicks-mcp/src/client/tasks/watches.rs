@@ -683,6 +683,8 @@ pub(in crate::client) fn compose_question(
         session_id: scope.session_id,
         run_id,
         request_id,
+        recovery_request_id: None,
+        answer_mapping_digest: None,
         questions: read_elicitation_questions(params, header),
         is_agent_waiting: true,
         is_tool_server_form: true,

@@ -27,7 +27,7 @@ use self::precedence::{ClaudeMcpAccountServers, rank_claude_mcp_servers};
 use crate::lifecycle::ClaudeDriver;
 use crate::session::account_servers::ClaudeAccountReadAsk;
 use crate::session::transport::channel::ClaudeProcessChannel;
-use crate::spawn::launch::control_only::{ClaudeShortProcess, ClaudeShortProcessArrival};
+use crate::spawn::launch::control_only::{ClaudeShortProcess, ClaudeShortProcessMessage};
 
 pub(crate) mod config;
 pub(crate) mod connectors;
@@ -47,7 +47,7 @@ pub(crate) struct ClaudeMcpProcess {
     /// The process.
     pub(crate) channel: Arc<dyn ClaudeProcessChannel>,
     /// What the process writes: its frames, the requests it waits on, and its end.
-    pub(crate) arrivals: mpsc::UnboundedReceiver<ClaudeShortProcessArrival>,
+    pub(crate) arrivals: mpsc::Receiver<ClaudeShortProcessMessage>,
 }
 
 /// Reads declarations in their own home, then applies Claude Code's reports for each folder

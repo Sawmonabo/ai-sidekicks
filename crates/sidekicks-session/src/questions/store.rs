@@ -12,6 +12,7 @@ use rusqlite::{Connection, OptionalExtension as _, named_params};
 use serde_json::{Map, Value};
 use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
 use sidekicks_contracts::question::{
     QuestionAskedPayload, QuestionAskedState, QuestionId, QuestionPrompt, QuestionWaitOutcome,
 };
@@ -20,6 +21,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::{UuidText, UuidTextForm};
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::port::question::is_tool_server_request_id;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, json_list_binding, named_bindings, nullable_text_binding,
     text_binding,
@@ -114,7 +116,7 @@ const ASKED_SQL: &str = "SELECT payload FROM session_events
 // The questions a run holds open, or waiting for it, and its agent waits on.
 static UNSETTLED_HELD_OF_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT id, session_id FROM questions
+        "SELECT id, session_id, state FROM questions
   WHERE run_id = @runId AND state IN ('{waiting}', '{open}') AND is_agent_waiting = 1
   ORDER BY rowid",
         waiting = <&'static str>::from(QuestionState::WaitingForRun),
@@ -135,14 +137,15 @@ static UNSETTLED_OF_REQUESTS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// The run's open questions its agent waits on that came on the provider's request, then those
-// asking the same pages, oldest first; a NULL digest matches nothing.
-static OPEN_ASKED_AGAIN_SQL: LazyLock<String> = LazyLock::new(|| {
+// The run's unsettled questions with the same pages, oldest first. A reused id
+// never allows a different set of pages to take the card.
+static ASKED_AGAIN_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT id FROM questions
-  WHERE run_id = @runId AND state = '{open}' AND is_agent_waiting = 1
-    AND (provider_request_id = @providerRequestId OR input_digest = @inputDigest)
-  ORDER BY CASE WHEN provider_request_id = @providerRequestId THEN 0 ELSE 1 END, rowid",
+  WHERE session_id = @sessionId AND run_id = @runId AND state IN ('{waiting}', '{open}')
+    AND is_agent_waiting = 1 AND input_digest = @inputDigest
+  ORDER BY rowid",
+        waiting = <&'static str>::from(QuestionState::WaitingForRun),
         open = <&'static str>::from(QuestionState::Open)
     )
 });
@@ -193,6 +196,8 @@ pub(crate) struct HeldQuestion {
     pub(crate) question_id: QuestionId,
     /// Its session.
     pub(crate) session_id: SessionId,
+    /// Whether the person can answer it now or it still waits for the run.
+    pub(crate) state: QuestionState,
 }
 
 /// The SHA-256 of `questions` as canonical JSON, by which the same pages asked again under another
@@ -483,26 +488,101 @@ pub(crate) fn read_open_wait_question(
         .optional()
 }
 
-/// The open questions `run_id` holds, their agent waiting on them, that came on the provider's
-/// request `provider_request_id`, then those whose pages have `input_digest`, oldest first. Fails
-/// as SQLite does, or when a stored id does not read.
-pub(crate) fn read_open_questions_asked_again(
-    connection: &Connection,
-    run_id: &RunId,
-    provider_request_id: &str,
-    input_digest: Option<&Sha256Hex>,
-) -> rusqlite::Result<Vec<QuestionId>> {
-    connection
-        .prepare_cached(&OPEN_ASKED_AGAIN_SQL)?
-        .query_map(
+/// The stored identity of a driver question, independent of the live reply route.
+#[derive(Clone)]
+pub(super) struct QuestionRecovery {
+    /// The session whose recorded questions supply the original recipient.
+    pub(super) session_id: SessionId,
+    /// The run that must have asked the same pages.
+    pub(super) run_id: RunId,
+    /// A preference among equivalent candidates, never sufficient on its own.
+    pub(super) provider_request_id: Option<FreeFormText<PROVIDER_WIRE_HANDLE_MAX_LEN>>,
+    /// The digest of every page, in order.
+    pub(super) input_digest: Sha256Hex,
+    /// The provider's ordered answer keys and option mappings.
+    pub(super) answer_mapping_digest: Sha256Hex,
+    /// A provider's tool-server form and an agent question have different recipients.
+    pub(super) is_tool_server_form: bool,
+}
+
+/// Reattaching an unanswered card still lets the person review the form.
+/// Delivering an orphaned reply would send it immediately.
+pub(super) enum RecoveryTarget {
+    UnsettledCard,
+    OrphanedReply,
+}
+
+/// The original request takes priority across both cards and replies.
+#[derive(Default)]
+pub(super) struct RecoveryMatches {
+    pub(super) original: Vec<QuestionId>,
+    pub(super) other: Vec<QuestionId>,
+}
+
+impl QuestionRecovery {
+    /// Read the run's open and waiting cards, preferring the original request.
+    pub(super) fn read_unsettled(&self, reader: &Connection) -> rusqlite::Result<RecoveryMatches> {
+        let mut statement = reader.prepare_cached(&ASKED_AGAIN_SQL)?;
+        let ids = statement.query_map(
             named_params! {
-                "@runId": run_id.text().as_str(),
-                "@providerRequestId": provider_request_id,
-                "@inputDigest": input_digest.map(Sha256Hex::as_str),
+                "@sessionId": self.session_id.text().as_str(),
+                "@runId": self.run_id.text().as_str(),
+                "@inputDigest": self.input_digest.as_str(),
             },
             |row| text_column(row, 0, |text| QuestionId::new(&text)),
-        )?
-        .collect()
+        )?;
+        self.matching_requests(reader, ids, RecoveryTarget::UnsettledCard)
+    }
+
+    /// Filter digest matches by the original recipient and form. Preserve oldest-first
+    /// order within each group, including when the provider supplied no usable id.
+    pub(super) fn matching_requests(
+        &self,
+        reader: &Connection,
+        candidates: impl IntoIterator<Item = rusqlite::Result<QuestionId>>,
+        target: RecoveryTarget,
+    ) -> rusqlite::Result<RecoveryMatches> {
+        let mut matching = RecoveryMatches::default();
+        for candidate in candidates {
+            let id = candidate?;
+            let Some(QuestionAskedPayload::Run(asked)) = read_asked(reader, self.session_id, &id)?
+            else {
+                continue;
+            };
+            if asked.run_id != self.run_id
+                || !asked.is_agent_waiting
+                || asked.is_tool_server_form != self.is_tool_server_form
+                || asked.answer_mapping_digest.as_ref() != Some(&self.answer_mapping_digest)
+                || asked
+                    .provider_request_id
+                    .as_ref()
+                    .is_some_and(|id| is_tool_server_request_id(id.as_str()))
+            {
+                continue;
+            }
+            let exact = self.provider_request_id.is_some()
+                && asked.provider_request_id == self.provider_request_id;
+            // A form's pages include the server name when supplied. Neither
+            // matching words alone nor a reused id identifies the recipient.
+            if self.is_tool_server_form
+                && matches!(target, RecoveryTarget::OrphanedReply)
+                && (!exact
+                    || asked
+                        .questions
+                        .as_slice()
+                        .iter()
+                        .any(|page| page.header.is_none()))
+            {
+                continue;
+            }
+            if exact {
+                matching.original.push(id);
+            } else {
+                matching.other.push(id);
+            }
+        }
+        Ok(matching)
+    }
 }
 
 /// Which of `question_ids` are not settled: open, or waiting for their run. Fails as SQLite does,
@@ -532,6 +612,7 @@ pub(crate) fn read_unsettled_held_questions(
             Ok(HeldQuestion {
                 question_id: text_column(row, 0, |text| QuestionId::new(&text))?,
                 session_id: text_column(row, 1, |text| SessionId::new(&text))?,
+                state: text_column(row, 2, closed_word)?,
             })
         })?
         .collect()

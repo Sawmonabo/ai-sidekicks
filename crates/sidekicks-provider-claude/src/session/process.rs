@@ -4,9 +4,10 @@
 //! control table and the input, then reaches the session's listener last, after every frame.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::io;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -43,7 +44,7 @@ use tokio::sync::watch;
 use tokio::time::{Instant, timeout, timeout_at};
 
 use self::account::ClaudeProcessAccount;
-use self::stdin::ClaudeInputWriter;
+use self::stdin::{ClaudeInputWriter, LineGuard};
 use crate::DESCRIPTOR;
 use crate::event_normalizer::is_claude_result_frame_kind;
 use crate::mcp::config::ClaudeProjectToolServers;
@@ -54,7 +55,9 @@ use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{ClaudeControlRequest, ClaudeControlSubtype};
 use crate::session::transport::declarations;
-use crate::session::transport::inbound::{ClaudeControlAnswer, ClaudeInboundRequestEvent};
+use crate::session::transport::inbound::{
+    ClaudeControlAnswer, ClaudeInboundRequestEvent, ClaudeInboundRequestId,
+};
 use crate::session::transport::user_message::{ClaudeUserFrame, ClaudeWriteAttempt};
 use crate::spawn::arguments::{CLAUDE_MCP_CONFIG_FLAG, CLAUDE_SETTINGS_FLAG};
 use crate::spawn::command::compose_claude_command;
@@ -123,9 +126,36 @@ pub(crate) struct ClaudeStreamFrame {
     pub(crate) observation: declarations::ClaudeInboundFrameObservation,
 }
 
+/// Which arrivals a listener consumes. The reader always settles control replies directly.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaudeProcessOutput {
+    /// No stream reader or provider callbacks.
+    ControlReplies,
+    /// A command-line turn reports its frames without a control dialog or startup hooks.
+    Frames,
+    /// A session or short command consumes frames and inbound requests in order.
+    OrderedStream,
+}
+
 /// Takes what one process writes, on its reader and in the order read; every call returns at
 /// once, never waiting on the session's task, so control answers keep settling.
 pub(crate) trait ClaudeProcessListener: Send + Sync {
+    /// Sessions always receive every frame and request, including permission checks.
+    fn output(&self) -> ClaudeProcessOutput {
+        ClaudeProcessOutput::OrderedStream
+    }
+
+    /// Accounts for the next frame or request and the IDs the reader still holds. A short
+    /// reader with no room reports the overflow and stops the process instead of waiting.
+    fn admit_arrival(
+        &self,
+        _bytes: usize,
+        _requests: &mut dyn ExactSizeIterator<Item = &String>,
+        _hooks: &HashSet<String>,
+    ) -> ControlFlow<()> {
+        ControlFlow::Continue(())
+    }
+
     /// Takes one stream frame.
     fn take_frame(&self, frame: ClaudeStreamFrame);
 
@@ -611,7 +641,7 @@ impl ClaudeCodeProcess {
             request_id: &pending.request_id(),
             request: &request,
         });
-        let written = self.input.write_line(line, deadline).await;
+        let written = self.input.write_line(line, deadline, None).await;
         pending.answer_within(written, deadline).await
     }
 }
@@ -635,23 +665,31 @@ impl ClaudeProcessChannel for ClaudeCodeProcess {
 
     fn answer_inbound_request(
         &self,
-        request_id: String,
+        request_id: ClaudeInboundRequestId,
         answer: Box<RawValue>,
     ) -> BoxFuture<'_, ClaudeWriteAttempt> {
         let line = compose_line(&ControlResponseLine {
             frame_type: "control_response",
             response: ControlSuccess {
                 subtype: "success",
-                request_id: &request_id,
+                request_id: &request_id.wire,
                 response: &answer,
             },
         });
-        self.input.write_line(line, CLAUDE_REQUEST_DEADLINE).boxed()
+        self.input
+            .write_line(
+                line,
+                CLAUDE_REQUEST_DEADLINE,
+                Some(LineGuard::Inbound(request_id.withdrawn)),
+            )
+            .boxed()
     }
 
     fn write_user_frame(&self, frame: ClaudeUserFrame) -> BoxFuture<'_, ClaudeWriteAttempt> {
         let line = compose_line(&frame);
-        self.input.write_line(line, CLAUDE_REQUEST_DEADLINE).boxed()
+        self.input
+            .write_line(line, CLAUDE_REQUEST_DEADLINE, None)
+            .boxed()
     }
 
     fn terminate(&self) -> BoxFuture<'_, ()> {

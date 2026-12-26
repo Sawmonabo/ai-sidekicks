@@ -70,7 +70,7 @@ fn a_paused_or_stopped_callers_edit_is_denied_with_no_copy() {
                 ClaudeRequestRoute::Answer {
                     request_id: answered,
                     answer: ClaudeHookAnswer::Deny { .. },
-                } if answered == request_id
+                } if answered.wire == request_id
             ),
             "expected {request_id} denied, routed {route:?}"
         );

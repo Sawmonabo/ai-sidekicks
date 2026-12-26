@@ -18,7 +18,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_shell_command};
 use sidekicks_provider::driver::diagnostics::{
-    DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
+    DriverDiagnosticKind, DriverDiagnosticRecord, bound_diagnostic_token, emit_driver_diagnostic,
 };
 use sidekicks_provider::driver::native_helpers::HelperMessages;
 use sidekicks_provider::lenient_json::{LenientElement, read_is_non_empty_text, read_lenient};
@@ -42,9 +42,9 @@ use crate::hooks::registration::{
 };
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::inbound::{
-    ClaudeHookCallback, ClaudeInboundRequestBody, ClaudeInboundRequestEvent,
+    ClaudeHookCallback, ClaudeInboundRequestBody, ClaudeInboundRequestEvent, ClaudeInboundRequestId,
 };
-use crate::session::transport::user_message::ClaudeWriteAttempt;
+use crate::session::transport::user_message::{ClaudeWriteAttempt, ClaudeWriteDelivery};
 use crate::tools::ClaudeAgentTools;
 
 mod copy;
@@ -62,21 +62,21 @@ pub(crate) enum ClaudeRequestRoute {
     /// Answer it now.
     Answer {
         /// The request's id.
-        request_id: String,
+        request_id: ClaudeInboundRequestId,
         /// The answer.
         answer: ClaudeHookAnswer,
     },
     /// The lead can read outstanding delivery notes as additional context.
     DeliveryNotes {
         /// The waiting hook's request.
-        request_id: String,
+        request_id: ClaudeInboundRequestId,
         /// The hook name Claude Code expects in the answer.
         hook_event_name: &'static str,
     },
     /// Answer a helper with the waiting words, keeping their ids until the write succeeds.
     HelperMessages {
         /// The waiting hook's request.
-        request_id: String,
+        request_id: ClaudeInboundRequestId,
         /// The words to deliver at the tool boundary or the helper's stop.
         answer: ClaudeHookAnswer,
         /// The queued messages to mark as taken once the write succeeds.
@@ -92,7 +92,7 @@ pub(crate) enum ClaudeRequestRoute {
     /// [`ClaudeCommandWindows::open_then_answer`].
     CaptureBeforeTool {
         /// The request's id.
-        request_id: String,
+        request_id: ClaudeInboundRequestId,
         /// The capture the call takes.
         capture: ClaudeToolCapture,
     },
@@ -101,7 +101,7 @@ pub(crate) enum ClaudeRequestRoute {
     /// with no wrapper.
     CaptureAfterTool {
         /// The request's id.
-        request_id: String,
+        request_id: ClaudeInboundRequestId,
         /// The call the hook ran after.
         tool_use_id: String,
         /// How the call ended.
@@ -111,7 +111,7 @@ pub(crate) enum ClaudeRequestRoute {
     /// [`answer_background_work_check`].
     CheckBackgroundWork {
         /// The request's id.
-        request_id: String,
+        request_id: ClaudeInboundRequestId,
         /// The shell call to check.
         call: ClaudeShellCall,
         /// The call's tool-use id, `None` where the hook names none.
@@ -124,7 +124,7 @@ pub(crate) enum ClaudeRequestRoute {
     /// lead or a helper.
     CheckHelperStart {
         /// The request's id.
-        request_id: String,
+        request_id: ClaudeInboundRequestId,
         /// The calling helper's id, `None` on the lead.
         agent_id: Option<String>,
         /// What the call asked for, where it names an ask, a model or an effort its helper starts
@@ -136,7 +136,7 @@ pub(crate) enum ClaudeRequestRoute {
     /// message tool that names a recipient.
     CheckMessageTarget {
         /// The request's id.
-        request_id: String,
+        request_id: ClaudeInboundRequestId,
         /// The calling helper's id, `None` on the lead.
         agent_id: Option<String>,
         /// The recipient the call names.
@@ -148,7 +148,7 @@ pub(crate) enum ClaudeRequestRoute {
     /// [`answer_peer_send`]: crate::hooks::peer_send::answer_peer_send
     CheckPeerSend {
         /// The request's id.
-        request_id: String,
+        request_id: ClaudeInboundRequestId,
         /// The recipient the call names.
         to: String,
     },
@@ -156,7 +156,7 @@ pub(crate) enum ClaudeRequestRoute {
     /// helper tool, which starts no helper.
     ForgetHelperCall {
         /// The request's id.
-        request_id: String,
+        request_id: ClaudeInboundRequestId,
         /// The failed call's id, `None` where the hook names none.
         call_id: Option<String>,
     },
@@ -164,7 +164,7 @@ pub(crate) enum ClaudeRequestRoute {
     /// file's change.
     ReadSettingsAgain {
         /// The request's id.
-        request_id: String,
+        request_id: ClaudeInboundRequestId,
     },
     /// Forget what the withdrawn request's helper call asked for, then hand the withdrawal on to
     /// the event side.
@@ -411,7 +411,7 @@ pub(crate) fn route_claude_request(
                 helper_call: read_helper_call(
                     call_id,
                     input.as_ref(),
-                    &request.request_id,
+                    &request.request_id.wire,
                     agent_id.as_deref(),
                 ),
                 request_id: request.request_id,
@@ -592,7 +592,7 @@ pub(crate) async fn answer_background_work_check(
 fn route_before_tool(
     pauses: &mut ClaudeRunPauses,
     session_id: &SessionId,
-    request_id: String,
+    request_id: ClaudeInboundRequestId,
     agent_id: Option<String>,
     mut capture: Option<ClaudeToolCapture>,
 ) -> ClaudeRequestRoute {
@@ -613,7 +613,7 @@ fn route_before_tool(
 // passes now.
 fn capture_after_tool_route(
     call_id: Option<String>,
-    request_id: String,
+    request_id: ClaudeInboundRequestId,
     end: ClaudeCommandEnd,
 ) -> ClaudeRequestRoute {
     match call_id {
@@ -636,7 +636,7 @@ pub(crate) async fn answer_claude_request(
     channel: &dyn ClaudeProcessChannel,
     session_id: &SessionId,
     provider_account_id: &ProviderAccountId,
-    request_id: String,
+    request_id: ClaudeInboundRequestId,
     answer: &impl Serialize,
 ) -> bool {
     let answer = serde_json::value::to_raw_value(answer)
@@ -645,7 +645,11 @@ pub(crate) async fn answer_claude_request(
         .answer_inbound_request(request_id.clone(), answer)
         .await
     {
-        ClaudeWriteAttempt::Written => return true,
+        ClaudeWriteAttempt::Written => return !request_id.withdrawn.is_cancelled(),
+        ClaudeWriteAttempt::Failed {
+            delivery: ClaudeWriteDelivery::Unsent,
+            ..
+        } if request_id.withdrawn.is_cancelled() => return false,
         ClaudeWriteAttempt::Failed { cause, .. } => cause,
     };
     emit_driver_diagnostic(&DriverDiagnosticRecord {
@@ -659,7 +663,10 @@ pub(crate) async fn answer_claude_request(
                 "sessionId".to_owned(),
                 serde_json::Value::from(session_id.to_string()),
             ),
-            ("requestId".to_owned(), serde_json::Value::from(request_id)),
+            (
+                "requestId".to_owned(),
+                serde_json::Value::from(bound_diagnostic_token(&request_id.wire)),
+            ),
         ]),
     });
     channel.terminate().await;
@@ -680,6 +687,9 @@ pub(crate) async fn answer_released_callbacks(
     released: Vec<ClaudeReleasedCallback>,
 ) {
     for callback in released {
+        if callback.request_id.withdrawn.is_cancelled() {
+            continue;
+        }
         match callback.capture {
             Some(ClaudeToolCapture::Command(target)) => {
                 let opening = command_windows.begin_open(*session_id, process, target);
@@ -770,7 +780,7 @@ fn read_helper_effort(
 // A pause's route: an answer now, or a hold, which names the helper it holds.
 fn pause_route(
     answer: ClaudePauseAnswer,
-    request_id: String,
+    request_id: ClaudeInboundRequestId,
     agent_id: Option<String>,
 ) -> ClaudeRequestRoute {
     match answer {

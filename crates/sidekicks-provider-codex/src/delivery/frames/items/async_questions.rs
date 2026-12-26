@@ -48,6 +48,8 @@ impl CodexFrameDelivery {
             session_id: run.session_id,
             run_id: run.run_id,
             request_id: item_id.to_owned(),
+            recovery_request_id: None,
+            answer_mapping_digest: None,
             questions,
             is_agent_waiting: false,
             is_tool_server_form: false,

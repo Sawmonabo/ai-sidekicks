@@ -23,7 +23,9 @@ use tokio::task::AbortHandle;
 use crate::hooks::callbacks::answer_claude_request;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::ClaudeControlRequest;
-use crate::session::transport::inbound::{ClaudeMcpMessage, ClaudeMcpMessageAnswer};
+use crate::session::transport::inbound::{
+    ClaudeInboundRequestId, ClaudeMcpMessage, ClaudeMcpMessageAnswer,
+};
 
 /// One process's in-process tool-server calls still running, by the request id each answers.
 #[derive(Clone, Default)]
@@ -55,30 +57,47 @@ impl ClaudeToolServerCalls {
     pub(crate) fn start(
         &self,
         context: ClaudeToolServerCallContext,
-        request_id: String,
+        request_id: ClaudeInboundRequestId,
         message: ClaudeMcpMessage,
     ) {
         let calls = self.clone();
-        let answered_id = request_id.clone();
+        let wire = request_id.wire.clone();
         // The entry is written under the same lock the task's removal takes, so a call that ends
         // at once never leaves its handle behind.
         let mut running = self.lock();
         let task = tokio::spawn(async move {
-            let reply = call_server(&context, message).await;
+            let reply = tokio::select! {
+                biased;
+                () = request_id.withdrawn.cancelled() => None,
+                reply = call_server(&context, message) => Some(reply),
+            };
+            {
+                let mut running = calls.lock();
+                if running
+                    .get(&request_id.wire)
+                    .is_some_and(|task| task.id() == tokio::task::id())
+                {
+                    running.remove(&request_id.wire);
+                }
+            }
+            let Some(reply) = reply else {
+                return;
+            };
             let answer = ClaudeMcpMessageAnswer {
                 mcp_response: reply,
             };
-            calls.lock().remove(&answered_id);
             answer_claude_request(
                 &*context.channel,
                 &context.session_id,
                 &context.provider_account_id,
-                answered_id,
+                request_id,
                 &answer,
             )
             .await;
         });
-        running.insert(request_id, task.abort_handle());
+        if let Some(previous) = running.insert(wire, task.abort_handle()) {
+            previous.abort();
+        }
     }
 
     /// Cancels the running call `request_id`, which Claude Code withdrew, and writes no answer
@@ -167,7 +186,7 @@ mod tests {
 
     use super::{ClaudeToolServerCallContext, ClaudeToolServerCalls};
     use crate::session::transport::channel::MockClaudeProcessChannel;
-    use crate::session::transport::inbound::ClaudeMcpMessage;
+    use crate::session::transport::inbound::{ClaudeInboundRequestId, ClaudeMcpMessage};
     use crate::session::transport::user_message::ClaudeWriteAttempt;
 
     type Answers = Arc<Mutex<Vec<(String, String)>>>;
@@ -261,7 +280,7 @@ mod tests {
             .returning(move |request_id, answer| {
                 sink.lock()
                     .expect("the test's lock is never held across a panic")
-                    .push((request_id, answer.get().to_owned()));
+                    .push((request_id.wire, answer.get().to_owned()));
                 async { ClaudeWriteAttempt::Written }.boxed()
             });
         ClaudeToolServerCallContext {
@@ -297,7 +316,7 @@ mod tests {
                 &answers,
                 Some(Arc::clone(&server) as Arc<dyn SpawnInProcessToolServers>),
             ),
-            "4".to_owned(),
+            ClaudeInboundRequestId::new("4".to_owned()),
             message(
                 "sidekicks",
                 r#"{"jsonrpc":"2.0","id":2,"method":"tools/call"}"#,

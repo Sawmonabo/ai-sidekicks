@@ -5,7 +5,7 @@
 //! plan that cannot be recorded is refused at once, and once a newer plan is recorded the held
 //! requests of the older plans its record set aside are answered to wait for the person.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use serde_json::{Map, Value};
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -13,24 +13,28 @@ use sidekicks_contracts::plan::{PlanHoldEndedReason, PlanId};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::diagnostics::{
-    DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
+    DriverDiagnosticKind, DriverDiagnosticRecord, bound_diagnostic_token, emit_driver_diagnostic,
 };
 use sidekicks_provider::port::plan::{ProviderPlan, ProviderPlanHoldEnd, mint_plan_id};
 use sidekicks_provider::record_readers::read_non_empty_string;
 use sidekicks_std::error_description::describe_error;
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
+use uuid::Uuid;
 
 use super::answers::{UNADMITTED_ASK_REASON, compose_claude_ask_deny};
-use super::pending::{HeldRequest, RequestTables};
-use super::{
-    AdmitRefusal, ClaudeInboundRequests, ClaudeRequestSession, close_recording,
-    record_hand_off_failure, write_answer,
-};
+use super::pending::{HeldRequest, RequestTables, UnsentAnswer, write_answer};
+use super::{AdmitRefusal, ClaudeInboundRequests, ClaudeRequestSession, record_hand_off_failure};
 use crate::DESCRIPTOR;
 use crate::run::routes::ClaudeBoundRun;
 use crate::session::transport::channel::ClaudeProcessChannel;
+use crate::session::transport::inbound::ClaudeInboundRequestId;
 
 mod verdict;
+
+// A replacement under the same wire id must follow any earlier take through its commit.
+// Unrelated plans still supersede one another in the order their records land.
+static PLAN_WRITES: LazyLock<KeyedLock<(SessionId, String)>> = LazyLock::new(KeyedLock::new);
 
 // The wire a plan request arrives on.
 const PLAN_REQUEST_WIRE: &str = "control_request/can_use_tool";
@@ -51,7 +55,7 @@ impl ClaudeInboundRequests {
         &self,
         session_id: SessionId,
         plan_id: PlanId,
-    ) -> Option<(String, u64)> {
+    ) -> Option<(String, Uuid)> {
         self.lock()
             .held_plan(session_id, plan_id)
             .map(|(request_id, admission)| (request_id.to_owned(), admission))
@@ -66,7 +70,7 @@ impl ClaudeInboundRequests {
     pub(super) async fn hold_plan(
         &self,
         session: &ClaudeRequestSession<'_>,
-        request_id: String,
+        request_id: ClaudeInboundRequestId,
         run: &ClaudeBoundRun,
         tool_call_id: Option<&str>,
         input: Map<String, Value>,
@@ -99,6 +103,7 @@ impl ClaudeInboundRequests {
             }
             Err(AdmitRefusal::LetGo) => return,
         };
+        let request_id = request_id.wire;
         let text = input
             .get("plan")
             .and_then(Value::as_str)
@@ -134,14 +139,19 @@ impl ClaudeInboundRequests {
             holds_request: true,
         };
         let (tables, channel) = (Arc::clone(&self.tables), Arc::clone(&session.channel));
+        let line = PLAN_WRITES.try_acquire((session_id, request_id.clone()));
         tokio::spawn(async move {
+            let _held = match line {
+                Ok(hold) => hold,
+                Err(wait) => wait.await,
+            };
             let taken = port.take_plan(plan).await;
             let (is_withdrawn, is_held, set_aside) = {
                 let mut tables = lock(&tables);
                 let is_withdrawn =
                     tables.end_plan_take(session_id, &request_id, admission, taken.is_ok());
                 let is_held = tables.is_pending(session_id, &request_id, admission);
-                let set_aside: Vec<(String, u64)> = match &taken {
+                let set_aside: Vec<(String, Uuid)> = match &taken {
                     Ok(superseded) => superseded
                         .iter()
                         .filter_map(|&older| tables.held_plan(session_id, older))
@@ -217,15 +227,22 @@ async fn deny_plan_request(
     channel: &dyn ClaudeProcessChannel,
     session_id: SessionId,
     request_id: &str,
-    admission: u64,
+    admission: Uuid,
     message: &str,
 ) {
     let denial = compose_claude_ask_deny(message);
-    if let Err(error) =
-        write_answer(tables, channel, session_id, request_id, admission, &denial).await
+    if let Err(error) = write_answer(
+        tables,
+        channel,
+        session_id,
+        request_id,
+        admission,
+        &denial,
+        UnsentAnswer::StopProcess,
+    )
+    .await
     {
         record_hand_off_failure(session_id, "plan", &error);
-        close_recording(tables, session_id, request_id, admission);
     }
 }
 
@@ -244,7 +261,10 @@ fn record_plan_not_recorded(
         disposition_reason: cause,
         details: Map::from_iter([
             ("sessionId".to_owned(), Value::from(session_id.to_string())),
-            ("requestId".to_owned(), Value::from(request_id)),
+            (
+                "requestId".to_owned(),
+                Value::from(bound_diagnostic_token(request_id)),
+            ),
         ]),
     });
 }

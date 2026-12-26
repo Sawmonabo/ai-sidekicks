@@ -6,13 +6,14 @@ use super::ClaudeDeliveryStream;
 use crate::hooks::callbacks::answer_claude_request;
 use crate::hooks::pause::ClaudeHookAnswer;
 use crate::session::state::LiveClaudeSession;
+use crate::session::transport::inbound::ClaudeInboundRequestId;
 
 impl ClaudeDeliveryStream {
     /// Answer even if the store failed. Only a written answer consumes its notes.
     pub(crate) async fn answer_delivery_notes(
         &self,
         live: &LiveClaudeSession,
-        request_id: String,
+        request_id: ClaudeInboundRequestId,
         hook_event_name: &'static str,
     ) {
         let session_id = live.session_id;

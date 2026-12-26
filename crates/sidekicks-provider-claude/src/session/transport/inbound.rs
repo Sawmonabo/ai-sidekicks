@@ -13,6 +13,7 @@ use sidekicks_provider::driver::diagnostics::{
 };
 use sidekicks_provider::lenient_json::{Lenient, LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
+use tokio_util::sync::CancellationToken;
 
 use crate::DESCRIPTOR;
 use crate::session::process::account::ClaudeProcessAccount;
@@ -30,11 +31,30 @@ pub(crate) enum ClaudeInboundRequestEvent {
     },
 }
 
+/// One occurrence of a wire id. Clones share the reader's withdrawal signal through delivery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClaudeInboundRequestId {
+    /// The unchanged id the process expects back.
+    pub(crate) wire: String,
+    /// Set as soon as the reader observes withdrawal, replacement or process exit.
+    pub(crate) withdrawn: CancellationToken,
+}
+
+impl ClaudeInboundRequestId {
+    /// Starts tracking one request at the point it is read.
+    pub(crate) fn new(wire: String) -> Self {
+        Self {
+            wire,
+            withdrawn: CancellationToken::new(),
+        }
+    }
+}
+
 /// One request Claude Code sent, under the id its answer goes back with; untrusted.
 #[derive(Debug)]
 pub(crate) struct ClaudeInboundRequest {
     /// The id the answer goes back under.
-    pub(crate) request_id: String,
+    pub(crate) request_id: ClaudeInboundRequestId,
     /// What it asks.
     pub(crate) body: ClaudeInboundRequestBody,
 }
@@ -322,7 +342,7 @@ impl ClaudeControlFrameReader {
             subtype: diagnostic_subtype.to_owned(),
         });
         Some(ClaudeInboundRequestEvent::Request(ClaudeInboundRequest {
-            request_id,
+            request_id: ClaudeInboundRequestId::new(request_id),
             body,
         }))
     }

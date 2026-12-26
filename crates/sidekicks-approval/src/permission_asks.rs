@@ -33,10 +33,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use futures::future::BoxFuture;
 use sidekicks_contracts::approval::{
     ApprovalDecision, ApprovalRequestId, ApprovalResolveRequest, ApprovalResolveResponse,
-    ApprovalRuleSaveFailure, RememberedScope, RememberedScopeKind,
+    ApprovalRuleSaveFailure, RememberedScopeKind,
 };
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
-use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
@@ -53,27 +52,30 @@ use sidekicks_provider::driver::contract::params_and_results::{
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::port::permission_ask::{
-    CommandRuleOffer, McpToolAsk, PermissionAskPort, ProviderAnswerCorrection, ProviderAnswerRule,
-    ProviderAskAction, ProviderPermissionAnswer, ProviderPermissionAsk,
-    ProviderPermissionAskWithdrawal,
+    CommandRuleOffer, McpToolAsk, PermissionAskPort, ProviderAnswerCorrection, ProviderAskAction,
+    ProviderPermissionAnswer, ProviderPermissionAsk, ProviderPermissionAskWithdrawal,
 };
-use sidekicks_session::run::read::read_run_provider;
+use sidekicks_session::run::read::{RunProvider, read_run_provider};
 use sidekicks_std::cleanup_failures::CleanupFailures;
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
+use sidekicks_store::database::statement::run_statement;
 use tokio_util::sync::CancellationToken;
 
-use self::replay::can_replay;
-use crate::ask_description::{rule_action, set_tool_target};
+use crate::ask_description::set_tool_target;
 use crate::permission_check::{
-    PermissionCheck, PermissionCheckError, ProviderAskVerdict, card_input_digest,
+    BLOCKED_BY_RULE_REFUSAL, PermissionCheck, PermissionCheckError, ProviderAskVerdict,
+    card_input_digest,
 };
 use crate::refusals::approval_rule_not_kept;
 use crate::rules::{ApprovalRuleError, ApprovalRules, RuleWriteHold};
 use crate::service::{ApprovalService, ApprovalServiceError, ResolveAnswer, ResolvedAnswer};
-use crate::store::{StoredApprovalRequest, StoredApprovalResolution};
+use crate::store::{
+    StoredApprovalRequest, StoredApprovalResolution, run_live_statement, session_open_statement,
+};
 
 mod replay;
 
@@ -102,8 +104,8 @@ pub enum PermissionAskError {
     /// The driver could not answer its provider.
     #[error(transparent)]
     Driver(#[from] DriverError),
-    /// SQLite refused the read of the run's provider.
-    #[error("the run's provider could not be read")]
+    /// SQLite refused the read of the run or its provider.
+    #[error("the run or its provider could not be read")]
     Read(#[from] rusqlite::Error),
     /// The read pool did not run the read.
     #[error(transparent)]
@@ -119,6 +121,34 @@ pub enum PermissionAskError {
     Unrefused(Box<CleanupFailures<PermissionAskError>>),
 }
 
+#[derive(Clone, Copy)]
+enum AnswerDelivery {
+    // No write occurred, so the same card can be retried.
+    Unsent,
+    // Covers preparation and recording the rule after provider acceptance.
+    Sending,
+    // The decision reached the provider or the write is indeterminate.
+    Sent,
+}
+
+struct AnswerClaim<'a> {
+    asks: &'a PermissionAsks,
+    key: &'a (RunId, String),
+    ask_id: &'a NonEmptyText,
+    outcome: AnswerDelivery,
+}
+
+impl Drop for AnswerClaim<'_> {
+    fn drop(&mut self) {
+        if let Some(ask) = self.asks.lock_held().get_mut(self.key)
+            && ask.ask_id == *self.ask_id
+            && let HeldAskState::Answered { delivery, .. } = &mut ask.state
+        {
+            *delivery = self.outcome;
+        }
+    }
+}
+
 /// Where a held ask stands.
 enum HeldAskState {
     /// Its check runs or its card waits for the person.
@@ -126,10 +156,11 @@ enum HeldAskState {
     /// Its card or the daemon answered it: the answer, the rule it made, and whether a hand of it
     /// is under way or reached the provider, so no second hand goes out blind.
     Answered {
-        answer: ProviderPermissionAnswer,
-        // Boxed, since a project rule carries its folders and sessions.
-        made_rule: Option<Box<ProviderAnswerRule>>,
-        is_handed: bool,
+        // Automatic policy decisions must be checked afresh on redelivery.
+        answer: Option<ProviderPermissionAnswer>,
+        // Replaying the decision must never recreate the grant.
+        grant: Option<ApprovalRequestId>,
+        delivery: AnswerDelivery,
     },
 }
 
@@ -140,17 +171,22 @@ struct HeldAsk {
     /// The daemon's own id for the ask, which its card carries; minted per delivery, or its
     /// pending card's for a delivery held again under that card.
     ask_id: NonEmptyText,
+    /// The previous card remains owned until its cancellation commits.
+    retiring: Option<NonEmptyText>,
     /// What the held call would do.
     action: ProviderAskAction,
     /// The action names the tool, while its input distinguishes calls to different targets.
     input_digest: Option<Sha256Hex>,
     /// Keep the binding and settings off the common path for calls without a server.
     mcp_tool: Option<Box<McpToolAsk>>,
-    /// Whether the provider permits a standing answer on this delivery.
-    can_remember: bool,
+    /// The runtime binding at admission, checked again immediately before dispatch.
+    provider: Option<RunProvider>,
+    tool_call_id: Option<String>,
+    correction_of: Option<ApprovalRequestId>,
+    rule_scopes: Vec<RememberedScopeKind>,
+    is_provider_flagged: bool,
+    is_asked_by_rule: bool,
     command_rule: Option<CommandRuleOffer>,
-    /// The project offer can disappear independently of the session offer.
-    can_remember_project: bool,
     /// Canceled once the provider takes the ask back.
     withdrawal: CancellationToken,
     /// Where it stands.
@@ -190,6 +226,7 @@ pub struct PermissionAsks {
     /// The approval and rule stores shared with server removal.
     pub(crate) deps: PermissionAsksDeps,
     held: Mutex<HeldAsks>,
+    settlements: KeyedLock<ApprovalRequestId>,
 }
 
 impl PermissionAsks {
@@ -198,6 +235,7 @@ impl PermissionAsks {
         Self {
             deps,
             held: Mutex::new(HashMap::new()),
+            settlements: KeyedLock::new(),
         }
     }
 
@@ -208,92 +246,90 @@ impl PermissionAsks {
         mut ask: ProviderPermissionAsk,
     ) -> Result<(), PermissionAskError> {
         set_tool_target(&mut ask);
-        // A delete sees the whole delivery, including any reattachment and cached reply.
-        let hold = if let Some(tool) = &ask.mcp_tool {
-            let hold = self.deps.rules.hold_write().await;
-            if !tool.is_current() {
-                return self
-                    .hand(
-                        ask.run_id,
-                        ask.request_id,
-                        ProviderPermissionAnswer::Refuse {
-                            reason: Some(REMOVED_SERVER_REFUSAL.to_owned()),
-                            made_rule: None,
-                        },
-                    )
-                    .await;
-            }
-            Some(hold)
-        } else {
-            None
-        };
         let key = (ask.run_id, ask.request_id.clone());
         let input_digest = card_input_digest(&ask);
-        let is_held = self.lock_held().contains_key(&key);
-        if !is_held {
-            match self
-                .hold_pending_card(&ask, &key, input_digest.clone())
-                .await
-            {
-                Ok(true) => return Ok(()),
-                Ok(false) => {}
-                Err(failure) => return Err(self.refuse_unchecked(&ask, failure).await),
-            }
-            match self
-                .claim_orphaned_card(&ask, &key, input_digest.clone())
-                .await
-            {
-                Ok(Some((card, ask_id))) => {
-                    return self
-                        .hand_card_answer(&card, ask.run_id, &ask_id, hold)
-                        .await;
-                }
-                Ok(None) => {}
-                Err(failure) => return Err(self.refuse_unchecked(&ask, failure).await),
-            }
-        }
         let ask_id =
             NonEmptyText::new(mint_uuid_v7().to_string()).expect("a minted UUID is not empty");
         let incoming = HeldAsk::waiting(&ask, ask_id.clone(), input_digest.clone());
         let withdrawal = incoming.withdrawal.clone();
-        let (redelivered, replaced) = {
-            let mut held = self.lock_held();
-            match held.get_mut(&key) {
-                Some(previous) if previous.is_same_call(&incoming) => match &mut previous.state {
-                    HeldAskState::Waiting => return Ok(()),
-                    HeldAskState::Answered {
-                        answer, is_handed, ..
-                    } if can_replay(&ask, answer) => {
-                        *is_handed = true;
-                        (Some(answer.clone()), None)
-                    }
-                    HeldAskState::Answered { .. } => {
-                        // A rule may have been revoked since its first delivery.
-                        *previous = incoming;
-                        (None, None)
-                    }
-                },
-                Some(_) | None => (None, held.insert(key.clone(), incoming)),
-            }
+        let Some(replay::Admission {
+            previous,
+            same_call,
+        }) = self.admit(&ask, &key, incoming).await?
+        else {
+            return Ok(());
         };
-        // It was answered: the provider asks again for the answer it may have lost.
-        if let Some(answer) = redelivered {
-            return self.hand_answer(&key, answer).await;
+        // A server removal or revoke must see the entire check and rule-based delivery.
+        let hold = if ask.mcp_tool.is_some()
+            || !ask.rule_scopes.is_empty()
+            || matches!(ask.action, ProviderAskAction::Network { .. })
+        {
+            Some(self.deps.rules.hold_write().await)
+        } else {
+            None
+        };
+        if withdrawal.is_cancelled() {
+            return Ok(());
         }
-        // One request id names one ask while it is held, so another action under it is another
-        // ask, and an answer kept for the one held never goes to it.
-        if let Some(replaced) = replaced {
-            tracing::warn!(
-                run_id = %ask.run_id,
-                request_id = %ask.request_id,
-                "permission_ask_redelivered_with_another_action"
-            );
-            if matches!(replaced.state, HeldAskState::Waiting)
-                && let Err(failure) = self.cancel_held(ask.run_id, replaced).await
-            {
-                self.let_go(&key, &ask_id);
-                return Err(self.refuse_unchecked(&ask, failure).await);
+        if ask.mcp_tool.as_ref().is_some_and(|tool| !tool.is_current()) {
+            let result = self
+                .hand_answer(&key, &ask_id, refusal(REMOVED_SERVER_REFUSAL))
+                .await;
+            self.let_go(&key, &ask_id);
+            return result;
+        }
+        if same_call {
+            let previous = previous.expect("the previous delivery matched");
+            if matches!(
+                previous.state,
+                HeldAskState::Answered {
+                    delivery: AnswerDelivery::Unsent,
+                    ..
+                }
+            ) {
+                match self
+                    .deps
+                    .approvals
+                    .read_ask_request(ask.run_id, previous.ask_id.clone())
+                    .await
+                {
+                    Ok(Some(card)) if self.attach(&key, &ask_id, &previous.ask_id) => {
+                        return self
+                            .hand_card_answer(&card, ask.run_id, &previous.ask_id, hold)
+                            .await;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        return Err(self.refuse_unchecked(&ask, &ask_id, error.into()).await);
+                    }
+                }
             }
+            match previous.replay(&ask, hold.as_ref()).await {
+                Ok(Some((answer, grant))) => {
+                    self.keep_answer(&key, &ask_id, Some(&answer), grant);
+                    return self.hand_answer(&key, &ask_id, answer).await;
+                }
+                Ok(None) => {}
+                Err(failure) => return Err(self.refuse_unchecked(&ask, &ask_id, failure).await),
+            }
+        } else if previous.is_none() {
+            match self
+                .recover_card(&ask, &key, &ask_id, input_digest.clone())
+                .await
+            {
+                Ok(Some(card)) => {
+                    if card.resolution.is_none() {
+                        return Ok(());
+                    }
+                    let id = card.ask_id.as_ref().expect("only provider asks match");
+                    return self.hand_card_answer(&card, ask.run_id, id, hold).await;
+                }
+                Ok(None) => {}
+                Err(failure) => return Err(self.refuse_unchecked(&ask, &ask_id, failure).await),
+            }
+        }
+        if withdrawal.is_cancelled() {
+            return Ok(());
         }
         let verdict = match self
             .deps
@@ -303,13 +339,14 @@ impl PermissionAsks {
         {
             Ok(verdict) => verdict,
             Err(failure) => {
-                self.let_go(&key, &ask_id);
-                if matches!(failure, PermissionCheckError::Withdrawn) {
+                if withdrawal.is_cancelled() || matches!(failure, PermissionCheckError::Withdrawn) {
                     return Ok(());
                 }
-                return Err(self.refuse_unchecked(&ask, failure.into()).await);
+                return Err(self.refuse_unchecked(&ask, &ask_id, failure.into()).await);
             }
         };
+        let spent_correction =
+            ask.correction_of.is_some() && matches!(verdict, ProviderAskVerdict::Allowed);
         let answer = match verdict {
             ProviderAskVerdict::CardRaised(card) => {
                 // Withdrawn while the card was raised: the card is canceled once it stands.
@@ -323,17 +360,16 @@ impl PermissionAsks {
             }
             ProviderAskVerdict::Allowed => allow(None),
             ProviderAskVerdict::AnsweredByRule(rule) => allow(Some(rule)),
-            ProviderAskVerdict::Denied { refusal } => ProviderPermissionAnswer::Refuse {
-                reason: Some(refusal.to_owned()),
-                made_rule: None,
-            },
+            ProviderAskVerdict::Denied { refusal: reason } => refusal(reason),
         };
-        self.keep_answer(&key, &ask_id, &answer);
+        // The correction's one use was spent by this call. Rechecking the same
+        // delivery would spend it twice.
+        self.keep_answer(&key, &ask_id, spent_correction.then_some(&answer), None);
         if withdrawal.is_cancelled() {
             return Ok(());
         }
         let is_allowed = matches!(answer, ProviderPermissionAnswer::Allow { .. });
-        self.hand_answer(&key, answer).await?;
+        self.hand_answer(&key, &ask_id, answer).await?;
         if is_allowed {
             self.deps
                 .approvals
@@ -350,19 +386,22 @@ impl PermissionAsks {
         withdrawal: ProviderPermissionAskWithdrawal,
     ) -> Result<(), PermissionAskError> {
         let taken_back = {
-            let mut held = self.lock_held();
-            let key = held
-                .iter()
-                .find(|((_, request_id), ask)| {
-                    *request_id == withdrawal.request_id && ask.session_id == withdrawal.session_id
-                })
-                .map(|(key, _)| key.clone());
-            key.and_then(|key| held.remove(&key).map(|ask| (key.0, ask)))
+            let held = self.lock_held();
+            held.iter().find_map(|(key, ask)| {
+                (key.1 == withdrawal.request_id && ask.session_id == withdrawal.session_id).then(
+                    || {
+                        ask.withdrawal.cancel();
+                        (key.clone(), ask.ask_id.clone(), ask.pending_id().clone())
+                    },
+                )
+            })
         };
-        let Some((run_id, ask)) = taken_back else {
+        let Some((key, ask_id, pending_id)) = taken_back else {
             return Ok(());
         };
-        self.cancel_held(run_id, ask).await
+        self.cancel_card(key.0, pending_id).await?;
+        self.let_go(&key, &ask_id);
+        Ok(())
     }
 
     /// Records an answer for a live or orphaned call, handing it again only if no previous
@@ -374,11 +413,15 @@ impl PermissionAsks {
     ) -> Result<ResolvedCard, PermissionAskError> {
         // Hold the writer before the answer can be claimed or published. A daemon rule commits
         // with its answer, so a late retry cannot recreate it after a server removal.
-        let hold = if ResolveAnswer::of(request).remembered_scope.is_some() {
+        let answer = ResolveAnswer::of(request);
+        let hold = if answer.remembered_scope.is_some() {
             Some(self.deps.rules.hold_write().await)
         } else {
             None
         };
+        // Reattachment must observe either a pending card or its committed orphaned
+        // answer. Never let a stale pending read bypass the durable call claim.
+        let settlement = self.settlements.acquire(answer.approval_request_id).await;
         let ResolvedAnswer {
             response,
             request: stored,
@@ -387,7 +430,9 @@ impl PermissionAsks {
             .deps
             .approvals
             .resolve(request, device_id, hold.as_ref(), |run_id, ask_id| {
-                self.find_held(run_id, ask_id).is_some()
+                self.lock_held()
+                    .iter()
+                    .any(|((run, _), ask)| *run == run_id && ask.pending_id() == ask_id)
             })
             .await?;
         let resolved = ResolvedCard {
@@ -405,18 +450,8 @@ impl PermissionAsks {
             .holder
             .run_id()
             .expect("only a provider's run holds a provider ask");
-        // An orphaned answer goes only to an ask held under its card since, the call made again,
-        // once its call hand is claimed, so a call made again that claims it first is not handed
-        // twice.
-        if is_orphaned
-            && (self.find_held(run_id, &ask_id).is_none()
-                || !self
-                    .deps
-                    .approvals
-                    .orphaned_answers()
-                    .claim_call(stored.approval_request_id)
-                    .await?)
-        {
+        drop(settlement);
+        if is_orphaned {
             return Ok(resolved);
         }
         self.hand_card_answer(&stored, run_id, &ask_id, hold)
@@ -424,10 +459,7 @@ impl PermissionAsks {
         Ok(resolved)
     }
 
-    // Hands the stored answer of `card`, which `run_id` holds, to the ask held under its `ask_id`
-    // where one is and no hand of it is under way or reached its provider, then records the rule
-    // it made once the provider kept it. Fails with `approval.rule.notKept` when the provider could
-    // not keep the rule, and as reaching the provider or recording the rule fails.
+    // Claim one delivery. Record the rule only after the driver confirms it.
     async fn hand_card_answer(
         &self,
         card: &StoredApprovalRequest,
@@ -437,21 +469,64 @@ impl PermissionAsks {
     ) -> Result<(), PermissionAskError> {
         let hold = match hold {
             None if card.resource_descriptor.tool_server.is_some()
+                || matches!(
+                    card.resource_descriptor.action,
+                    Some(ProviderAskAction::Network { .. })
+                )
                 || card.asked_scope().is_some() =>
             {
                 Some(self.deps.rules.hold_write().await)
             }
             other => other,
         };
-        let Some((request_id, answer, made_rule)) = self.claim_hand(card, run_id, ask_id).await?
-        else {
+        let Some((request_id, mut answer)) = self.claim_hand(card, run_id, ask_id) else {
             return Ok(());
         };
-        match self.hand_answer(&(run_id, request_id), answer).await {
+        let key = (run_id, request_id);
+        let mut claim = AnswerClaim {
+            asks: self,
+            key: &key,
+            ask_id,
+            outcome: AnswerDelivery::Unsent,
+        };
+        // A later block takes precedence even over an already recorded allow.
+        if matches!(answer, ProviderPermissionAnswer::Allow { .. })
+            && let (Some(hold), Some(action)) = (&hold, &card.resource_descriptor.action)
+            && hold.blocks_network(card.session_id, action).await?
+        {
+            self.keep_answer(&key, ask_id, None, None);
+            return self
+                .hand(&mut claim, refusal(BLOCKED_BY_RULE_REFUSAL))
+                .await;
+        }
+        let made_rule = self.deps.rules.answer_rule(card).await?;
+        // The provider receives only the decision for a withheld grant.
+        if let Some(native) = made_rule
+            .as_ref()
+            .filter(|made| !covers_destructive_git(&made.rule))
+        {
+            match &mut answer {
+                ProviderPermissionAnswer::Allow { made_rule, .. }
+                | ProviderPermissionAnswer::Refuse { made_rule, .. } => {
+                    *made_rule = Some(native.clone());
+                }
+            }
+        }
+        match self.hand(&mut claim, answer).await {
             Ok(()) => {
-                if let Some(made_rule) = made_rule {
+                if let Some(made) = made_rule {
                     let hold = hold.expect("a rule answer holds the writer before its claim");
-                    self.deps.rules.record(hold, card, &made_rule).await?;
+                    self.deps
+                        .rules
+                        .record(hold, card, &made)
+                        .await
+                        .map_err(|error| {
+                            approval_rule_not_kept(
+                                card.approval_request_id,
+                                error.record_failure(&made),
+                                error,
+                            )
+                        })?;
                 }
                 Ok(())
             }
@@ -463,7 +538,7 @@ impl PermissionAsks {
                 )
                 .into())
             }
-            Err(failure) => Err(failure),
+            Err(error) => Err(error),
         }
     }
 
@@ -478,93 +553,37 @@ impl PermissionAsks {
         });
     }
 
-    // Keeps the stored answer with the held ask and claims its hand: the answer to hand, its
-    // request id and the rule the stored answer asked for, or `None` where no ask is held for it,
-    // or a hand of it is under way or reached its provider. This in-memory state serves the hands
-    // to a live call; the orphaned answer's row serves the call made again after its ask was let
-    // go.
-    async fn claim_hand(
+    // Claim before preparing the answer. A retry reads fresh project targets.
+    fn claim_hand(
         &self,
         stored: &StoredApprovalRequest,
         run_id: RunId,
         ask_id: &NonEmptyText,
-    ) -> Result<
-        Option<(String, ProviderPermissionAnswer, Option<ProviderAnswerRule>)>,
-        PermissionAskError,
-    > {
-        let Some((request_id, action)) = self.find_held(run_id, ask_id) else {
-            return Ok(None);
-        };
-        let made_rule = match stored.asked_scope() {
-            Some(scope) => {
-                let mut rule = rule_of(scope, rule_action(&action));
-                if let Some(offer) = &stored.resource_descriptor.command_rule {
-                    rule.command_patterns = offer.patterns().to_vec();
-                }
-                if stored.resource_descriptor.tool_server.is_some()
-                    && let Some(delivered) = &stored.resource_descriptor.tool_name
-                {
-                    rule.subject = delivered.as_str().to_owned();
-                }
-                let (project_folders, project_sessions) =
-                    if scope.kind == RememberedScopeKind::Project && !covers_destructive_git(&rule)
-                    {
-                        let rules = &self.deps.rules;
-                        tokio::try_join!(
-                            rules.read_project_folders(stored.session_id, false),
-                            rules.read_project_sessions(stored.session_id),
-                        )?
-                    } else {
-                        (Vec::new(), Vec::new())
-                    };
-                Some(ProviderAnswerRule {
-                    rule,
-                    project_folders,
-                    project_sessions,
-                })
+    ) -> Option<(String, ProviderPermissionAnswer)> {
+        let mut held = self.lock_held();
+        let ((_, request_id), ask) = held.iter_mut().find(|((run, _), ask)| {
+            *run == run_id && ask.ask_id == *ask_id && !ask.withdrawal.is_cancelled()
+        })?;
+        if matches!(
+            ask.state,
+            HeldAskState::Answered {
+                delivery: AnswerDelivery::Sending | AnswerDelivery::Sent,
+                ..
             }
-            None => None,
-        };
+        ) {
+            return None;
+        }
         let resolution = stored
             .resolution
             .as_ref()
-            .expect("an ask the service settled holds its answer");
-        // Keep a broad grant for the record but hand the provider only this answer.
-        let native = made_rule
-            .as_ref()
-            .filter(|made| !covers_destructive_git(&made.rule))
-            .cloned();
-        let composed = compose_answer(stored.approval_request_id, resolution, native);
-        let mut held = self.lock_held();
-        let Some(ask) = held.get_mut(&(run_id, request_id.clone())) else {
-            return Ok(None);
+            .expect("a settled ask holds its answer");
+        let answer = compose_answer(stored.approval_request_id, resolution);
+        ask.state = HeldAskState::Answered {
+            answer: Some(answer.clone()),
+            grant: stored.asked_scope().map(|_| stored.approval_request_id),
+            delivery: AnswerDelivery::Sending,
         };
-        // A provider can reuse its id while a project rule's folders are being read.
-        if ask.ask_id != *ask_id {
-            return Ok(None);
-        }
-        let claimed = match &mut ask.state {
-            HeldAskState::Answered {
-                is_handed: true, ..
-            } => None,
-            HeldAskState::Answered {
-                answer,
-                made_rule,
-                is_handed,
-            } => {
-                *is_handed = true;
-                Some((answer.clone(), made_rule.as_deref().cloned()))
-            }
-            HeldAskState::Waiting => {
-                ask.state = HeldAskState::Answered {
-                    answer: composed.clone(),
-                    made_rule: made_rule.clone().map(Box::new),
-                    is_handed: true,
-                };
-                Some((composed, made_rule))
-            }
-        };
-        Ok(claimed.map(|(answer, made_rule)| (request_id, answer, made_rule)))
+        Some((request_id.clone(), answer))
     }
 
     /// Discards live and replayable decisions for the removed binding and returns only the
@@ -575,11 +594,14 @@ impl PermissionAsks {
             if ask.mcp_tool.as_ref().and_then(|tool| tool.binding.as_ref()) != Some(binding) {
                 return true;
             }
+            if ask.withdrawal.is_cancelled() {
+                return false;
+            }
             ask.withdrawal.cancel();
             if !matches!(
                 ask.state,
                 HeldAskState::Answered {
-                    is_handed: true,
+                    delivery: AnswerDelivery::Sending | AnswerDelivery::Sent,
                     ..
                 }
             ) {
@@ -590,70 +612,127 @@ impl PermissionAsks {
         waiting
     }
 
-    // Hands a held ask's kept answer, its hand already claimed. A failure before the provider took
-    // it lets the hand be claimed again; one after which the provider may have taken it, or kept
-    // it without its rule, never does, so no second hand goes out blind.
+    // A failed automatic response never reopens a previously accepted card.
     async fn hand_answer(
         &self,
         key: &(RunId, String),
+        ask_id: &NonEmptyText,
         answer: ProviderPermissionAnswer,
     ) -> Result<(), PermissionAskError> {
-        let handed = self.hand(key.0, key.1.clone(), answer).await;
-        if let Err(failure) = &handed
-            && !matches!(
-                failure,
-                PermissionAskError::Driver(
-                    DriverError::RuleNotKept(_) | DriverError::Unanswered(_)
-                )
-            )
-            && let Some(HeldAsk {
-                state: HeldAskState::Answered { is_handed, .. },
-                ..
-            }) = self.lock_held().get_mut(key)
-        {
-            *is_handed = false;
-        }
-        handed
+        let mut claim = AnswerClaim {
+            asks: self,
+            key,
+            ask_id,
+            outcome: AnswerDelivery::Sent,
+        };
+        self.hand(&mut claim, answer).await
     }
 
-    // Hands `answer` to the driver of the run's provider.
-    async fn hand(
+    async fn read_provider(
         &self,
         run_id: RunId,
-        request_id: String,
-        answer: ProviderPermissionAnswer,
-    ) -> Result<(), PermissionAskError> {
-        let provider = self
-            .deps
+        session_id: SessionId,
+        requires_open_session: bool,
+    ) -> Result<RunProvider, PermissionAskError> {
+        self.deps
             .reads
             .read(ReadLength::Short, move |connection| {
-                Ok::<_, PermissionAskError>(read_run_provider(connection, &run_id)?)
+                let snapshot = connection.unchecked_transaction()?;
+                if run_statement(&snapshot, &run_live_statement(&session_id, &run_id))?.row_count
+                    == 0
+                    || (requires_open_session
+                        && run_statement(&snapshot, &session_open_statement(&session_id))?
+                            .row_count
+                            == 0)
+                {
+                    return Err(PermissionCheckError::Withdrawn.into());
+                }
+                let provider = read_run_provider(&snapshot, &run_id)?
+                    .ok_or(PermissionAskError::NoProvider { run_id })?;
+                snapshot.commit()?;
+                Ok(provider)
             })
-            .await?
-            .ok_or(PermissionAskError::NoProvider { run_id })?;
+            .await
+    }
+
+    // A run can change bindings while a card waits. Never route the old answer to
+    // a different driver or a replacement request.
+    async fn hand(
+        &self,
+        claim: &mut AnswerClaim<'_>,
+        answer: ProviderPermissionAnswer,
+    ) -> Result<(), PermissionAskError> {
+        let run_id = claim.key.0;
+        let session_id = self
+            .lock_held()
+            .get(claim.key)
+            .filter(|ask| ask.ask_id == *claim.ask_id)
+            .map(|ask| ask.session_id)
+            .ok_or(PermissionCheckError::Withdrawn)?;
+        // A plain refusal can still release the driver after its session closed.
+        let requires_live = !matches!(
+            answer,
+            ProviderPermissionAnswer::Refuse {
+                made_rule: None,
+                ..
+            }
+        );
+        let provider = self
+            .read_provider(run_id, session_id, requires_live)
+            .await?;
         let driver = self.deps.providers.lookup(&provider.provider)?;
-        driver
+        if !self.lock_held().get(claim.key).is_some_and(|ask| {
+            ask.ask_id == *claim.ask_id
+                && !ask.withdrawal.is_cancelled()
+                && (ask.provider.as_ref() == Some(&provider)
+                    || (!requires_live && ask.provider.is_none()))
+                && (!requires_live || ask.mcp_tool.as_ref().is_none_or(|tool| tool.is_current()))
+        }) {
+            return Err(PermissionCheckError::Withdrawn.into());
+        }
+        // From the first poll of the driver a canceled future may have written.
+        let before = claim.outcome;
+        claim.outcome = AnswerDelivery::Sent;
+        let result = driver
             .respond_to_request(RespondToRequestParams {
                 run_id,
-                request_id,
+                request_id: claim.key.1.clone(),
                 response: ProviderRequestAnswer::Permission(answer),
             })
-            .await?;
+            .await;
+        if let Err(failure) = result {
+            // Both drivers distinguish a failed write from a partial or substituted answer.
+            if !matches!(
+                failure,
+                DriverError::RuleNotKept(_) | DriverError::Unanswered(_)
+            ) {
+                claim.outcome = before;
+            }
+            return Err(failure.into());
+        }
         Ok(())
     }
 
-    // Refuses the call the check could not decide, then answers the check's failure, with the
-    // refusal's beside it when that failed too.
     async fn refuse_unchecked(
         &self,
         ask: &ProviderPermissionAsk,
+        ask_id: &NonEmptyText,
         check_failure: PermissionAskError,
     ) -> PermissionAskError {
-        let refusal = ProviderPermissionAnswer::Refuse {
-            reason: Some(CHECK_FAILED_REFUSAL.to_owned()),
-            made_rule: None,
-        };
-        match self.hand(ask.run_id, ask.request_id.clone(), refusal).await {
+        let key = (ask.run_id, ask.request_id.clone());
+        let refused = self
+            .hand_answer(&key, ask_id, refusal(CHECK_FAILED_REFUSAL))
+            .await;
+        // A failed cancellation must not expose an unowned card to recovery.
+        // A later withdrawal or replacement can finish canceling it.
+        let mut held = self.lock_held();
+        if let Some(current) = held.get(&key).filter(|ask| ask.ask_id == *ask_id) {
+            current.withdrawal.cancel();
+            if current.retiring.is_none() {
+                held.remove(&key);
+            }
+        }
+        match refused {
             Ok(()) => check_failure,
             Err(refusal_failure) => PermissionAskError::Unrefused(Box::new(CleanupFailures::new(
                 check_failure,
@@ -663,16 +742,12 @@ impl PermissionAsks {
         }
     }
 
-    // Cancels a held ask its provider took back or another ask replaced, and its card while that
-    // waits; an answered card keeps its answer.
-    async fn cancel_held(&self, run_id: RunId, ask: HeldAsk) -> Result<(), PermissionAskError> {
-        ask.withdrawal.cancel();
-        if let Some(stored) = self
-            .deps
-            .approvals
-            .read_ask_request(run_id, ask.ask_id)
-            .await?
-        {
+    async fn cancel_card(
+        &self,
+        run_id: RunId,
+        ask_id: NonEmptyText,
+    ) -> Result<(), PermissionAskError> {
+        if let Some(stored) = self.deps.approvals.read_ask_request(run_id, ask_id).await? {
             self.deps
                 .approvals
                 .withdraw(stored.approval_request_id)
@@ -681,21 +756,21 @@ impl PermissionAsks {
         Ok(())
     }
 
-    // Keeps the daemon's answer with the delivery `ask_id` held under `key`, its hand claimed, as a
-    // card's answer is kept, so a redelivery gets it again and no second check runs.
+    // Keep a replayable answer only for this admission.
     fn keep_answer(
         &self,
         key: &(RunId, String),
         ask_id: &NonEmptyText,
-        answer: &ProviderPermissionAnswer,
+        answer: Option<&ProviderPermissionAnswer>,
+        grant: Option<ApprovalRequestId>,
     ) {
         if let Some(ask) = self.lock_held().get_mut(key)
             && ask.ask_id == *ask_id
         {
             ask.state = HeldAskState::Answered {
-                answer: answer.clone(),
-                made_rule: None,
-                is_handed: true,
+                answer: answer.cloned(),
+                grant,
+                delivery: AnswerDelivery::Sending,
             };
         }
     }
@@ -703,21 +778,10 @@ impl PermissionAsks {
     // Lets go of the delivery `ask_id` held under `key`, unless another delivery holds it now.
     fn let_go(&self, key: &(RunId, String), ask_id: &NonEmptyText) {
         let mut held = self.lock_held();
-        if held.get(key).is_some_and(|ask| ask.ask_id == *ask_id) {
+        if let Some(current) = held.get(key).filter(|ask| ask.ask_id == *ask_id) {
+            current.withdrawal.cancel();
             held.remove(key);
         }
-    }
-
-    // The request id and action of the ask held on the run under `ask_id`.
-    fn find_held(
-        &self,
-        run_id: RunId,
-        ask_id: &NonEmptyText,
-    ) -> Option<(String, ProviderAskAction)> {
-        self.lock_held()
-            .iter()
-            .find(|((held_run_id, _), ask)| *held_run_id == run_id && ask.ask_id == *ask_id)
-            .map(|((_, request_id), ask)| (request_id.clone(), ask.action.clone()))
     }
 
     fn lock_held(&self) -> MutexGuard<'_, HeldAsks> {
@@ -768,23 +832,18 @@ fn allow(answered_by_rule: Option<ProviderAskRule>) -> ProviderPermissionAnswer 
     }
 }
 
-// The rule `scope` names over an action of kind `action`.
-fn rule_of(scope: &RememberedScope, action: ToolCallActionKind) -> ProviderAskRule {
-    ProviderAskRule {
-        command_patterns: Vec::new(),
-        kind: scope.kind,
-        sense: scope.sense,
-        action,
-        subject: scope.pattern.as_str().to_owned(),
+fn refusal(reason: &str) -> ProviderPermissionAnswer {
+    ProviderPermissionAnswer::Refuse {
+        reason: Some(reason.to_owned()),
+        made_rule: None,
     }
 }
 
 // The provider's answer to card `approval_request_id`'s stored answer: an allow with the
-// correction it carries, or a refusal with the decline's words, each with the rule it made.
+// correction it carries, or a refusal with the decline's words.
 fn compose_answer(
     approval_request_id: ApprovalRequestId,
     resolution: &StoredApprovalResolution,
-    made_rule: Option<ProviderAnswerRule>,
 ) -> ProviderPermissionAnswer {
     match resolution.decision {
         ApprovalDecision::Approved => ProviderPermissionAnswer::Allow {
@@ -794,7 +853,7 @@ fn compose_answer(
                     approval_request_id,
                 }
             }),
-            made_rule,
+            made_rule: None,
             answered_by_rule: None,
         },
         ApprovalDecision::Rejected => ProviderPermissionAnswer::Refuse {
@@ -802,7 +861,7 @@ fn compose_answer(
                 .decline_reason
                 .as_ref()
                 .map(|reason| reason.as_str().to_owned()),
-            made_rule,
+            made_rule: None,
         },
     }
 }

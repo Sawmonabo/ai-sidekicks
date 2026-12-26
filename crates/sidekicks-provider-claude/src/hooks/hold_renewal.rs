@@ -52,7 +52,7 @@ pub(crate) fn arm_hold_renewal(
             let calls =
                 lock(&job_pauses).take_renewed_calls(&session_id, &job_agent_id, renewal_id);
             for call in &calls {
-                job_stream.forget_helper_call_of_request(&call.request_id);
+                job_stream.forget_helper_call_of_request(&call.request_id.wire);
             }
             // The answers are written off the scheduler's task, which never waits on a
             // process's write.

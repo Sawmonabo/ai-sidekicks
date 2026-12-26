@@ -21,10 +21,17 @@ const QUEUED: u8 = 0;
 const WRITING: u8 = 1;
 const ABANDONED: u8 = 2;
 
+/// A queued request may be withdrawn before the writer reaches it.
+pub(super) enum LineGuard {
+    /// The provider withdrew its control request. Even a partial reply must stop.
+    Inbound(CancellationToken),
+}
+
 // One line waiting for the writer. A line enqueued without an answer has no state and no sender.
 struct PendingLine {
     bytes: Vec<u8>,
     state: Option<Arc<AtomicU8>>,
+    guard: Option<LineGuard>,
     done: Option<oneshot::Sender<ClaudeWriteAttempt>>,
 }
 
@@ -57,6 +64,7 @@ impl ClaudeInputWriter {
         let line = PendingLine {
             bytes,
             state: None,
+            guard: None,
             done: None,
         };
         if self.lines.send(line).is_err() {
@@ -71,6 +79,7 @@ impl ClaudeInputWriter {
         &self,
         bytes: Vec<u8>,
         deadline: Duration,
+        guard: Option<LineGuard>,
     ) -> ClaudeWriteAttempt {
         let state = Arc::new(AtomicU8::new(QUEUED));
         let _taken_back_on_drop = TakeBackOnDrop(Arc::clone(&state));
@@ -78,6 +87,7 @@ impl ClaudeInputWriter {
         let line = PendingLine {
             bytes,
             state: Some(Arc::clone(&state)),
+            guard,
             done: Some(done),
         };
         if self.lines.send(line).is_err() {
@@ -147,6 +157,20 @@ async fn write_lines<Input>(
                 None => break,
             },
         };
+        let withdrawn = match line.guard.take() {
+            Some(LineGuard::Inbound(token)) => Some(token),
+            None => None,
+        };
+        if withdrawn
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            answer(
+                &mut line,
+                failed(ClaudeWriteDelivery::Unsent, input_closed()),
+            );
+            continue;
+        }
         if let Some(state) = &line.state
             && state
                 .compare_exchange(QUEUED, WRITING, Ordering::AcqRel, Ordering::Acquire)
@@ -154,10 +178,26 @@ async fn write_lines<Input>(
         {
             continue;
         }
+        // A withdrawn write can still be waiting for room for its first byte. Only
+        // a partial answer requires ending input to protect the following request.
+        let mut accepted = 0;
+        let lost = async {
+            match withdrawn {
+                Some(token) => token.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
         let written = tokio::select! {
             biased;
             () = closed.cancelled() => Err((ClaudeWriteDelivery::Indeterminate, input_closed())),
-            written = write_whole_line(&mut input, &line.bytes) => written,
+            () = lost => {
+                if accepted == 0 {
+                    answer(&mut line, failed(ClaudeWriteDelivery::Unsent, input_closed()));
+                    continue;
+                }
+                Err((ClaudeWriteDelivery::Indeterminate, input_closed()))
+            },
+            written = write_whole_line(&mut input, &line.bytes, &mut accepted) => written,
         };
         match written {
             Ok(()) => answer(&mut line, ClaudeWriteAttempt::Written),
@@ -181,22 +221,22 @@ async fn write_lines<Input>(
 async fn write_whole_line<Input>(
     input: &mut Input,
     bytes: &[u8],
+    written: &mut usize,
 ) -> Result<(), (ClaudeWriteDelivery, io::Error)>
 where
     Input: AsyncWrite + Unpin,
 {
-    let mut written = 0;
-    while written < bytes.len() {
-        match input.write(&bytes[written..]).await {
+    while *written < bytes.len() {
+        match input.write(&bytes[*written..]).await {
             Ok(0) => {
                 return Err((
-                    delivery_after(written),
+                    delivery_after(*written),
                     io::Error::from(io::ErrorKind::WriteZero),
                 ));
             }
-            Ok(taken) => written += taken,
+            Ok(taken) => *written += taken,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err((delivery_after(written), error)),
+            Err(error) => return Err((delivery_after(*written), error)),
         }
     }
     input
@@ -292,8 +332,8 @@ mod tests {
         let queued = b"second line\n".to_vec();
 
         let (first, second) = tokio::join!(
-            writer.write_line(blocked.clone(), DEADLINE),
-            writer.write_line(queued, DEADLINE)
+            writer.write_line(blocked.clone(), DEADLINE, None),
+            writer.write_line(queued, DEADLINE, None)
         );
 
         assert_eq!(
@@ -333,8 +373,8 @@ mod tests {
         });
 
         let (first, second) = tokio::join!(
-            writer.write_line(large.clone(), DEADLINE),
-            writer.write_line(short.clone(), DEADLINE)
+            writer.write_line(large.clone(), DEADLINE, None),
+            writer.write_line(short.clone(), DEADLINE, None)
         );
         writer.close();
 
@@ -352,10 +392,12 @@ mod tests {
         let refused = ClaudeInputWriter::start(FailingInput { accepted: 0 });
         let cut = ClaudeInputWriter::start(FailingInput { accepted: 5 });
 
-        let nothing_written = refused.write_line(b"0123456789\n".to_vec(), DEADLINE).await;
+        let nothing_written = refused
+            .write_line(b"0123456789\n".to_vec(), DEADLINE, None)
+            .await;
         let (cut_short, behind) = tokio::join!(
-            cut.write_line(b"0123456789\n".to_vec(), DEADLINE),
-            cut.write_line(b"next\n".to_vec(), DEADLINE)
+            cut.write_line(b"0123456789\n".to_vec(), DEADLINE, None),
+            cut.write_line(b"next\n".to_vec(), DEADLINE, None)
         );
 
         assert_eq!(

@@ -21,6 +21,7 @@ use crate::workflow::run::step::record::WorkflowStepKey;
 
 mod list;
 use crate::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
+use crate::release_manifest::Sha256Hex;
 use crate::run::id::RunId;
 use crate::session::id::SessionId;
 use crate::trust_statement::DeviceId;
@@ -441,6 +442,15 @@ question_asked! {
         )]
         #[schemars(with = "FreeFormText<PROVIDER_WIRE_HANDLE_MAX_LEN>")]
         pub provider_request_id: Option<FreeFormText<PROVIDER_WIRE_HANDLE_MAX_LEN>>,
+        /// The digest of the provider's ordered answer keys and choice mappings.
+        /// Recovery compares it alongside the displayed questions.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Sha256Hex")]
+        pub answer_mapping_digest: Option<Sha256Hex>,
         /// Only a workflow step's question names a wait.
         #[serde(
             default,
@@ -475,6 +485,14 @@ question_asked! {
         )]
         #[schemars(with = "Never")]
         pub run_id: Option<Never>,
+        /// A workflow wait has no provider answer mapping.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        pub answer_mapping_digest: Option<Never>,
         /// The workflow wait.
         pub wait_id: UuidTextForm,
         /// Only a run's question can wait for its run; a workflow wait's is open at once.

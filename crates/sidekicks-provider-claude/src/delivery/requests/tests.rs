@@ -51,13 +51,11 @@ async fn a_withdrawal_reaches_the_approval_pipeline_only_once_the_ask_did() {
     settle().await;
     session.cancel("late");
     settle().await;
-    assert_eq!(
-        session.ports.calls(),
-        [
-            PortCall::Ask("late".to_owned()),
-            PortCall::AskWithdrawn("late".to_owned())
-        ]
-    );
+    let calls = session.ports.calls();
+    let [PortCall::Ask(key), PortCall::AskWithdrawn(withdrawn)] = calls.as_slice() else {
+        panic!("the approval service sees one request and one withdrawal");
+    };
+    assert_eq!(withdrawn, key);
 }
 
 // Claude Code withdraws a question while its record's write is still queued: the withdrawal finds
@@ -95,8 +93,10 @@ async fn a_question_withdrawn_before_its_record_landed_is_withdrawn_once_it_land
     card.land_records();
     card.wait_until_withdrawals(2).await;
 
-    assert_eq!(card.withdrawals(), ["question", "question"]);
-    assert_eq!(card.taken().len(), 1, "the record landed");
+    let taken = card.taken();
+    assert_eq!(taken.len(), 1, "the record landed");
+    let key = taken[0].request_id.as_str();
+    assert_eq!(card.withdrawals(), [key, key]);
     card.wait_until_none_open().await;
 }
 
@@ -109,6 +109,7 @@ async fn a_question_whose_take_failed_is_withdrawn_and_refused() {
     session.hold_lead_turn("lead");
     let card = Arc::new(QuestionCard::default());
     card.fail_waiting_opens();
+    let _withdrawal = card.hold_withdrawals();
     let port: Arc<dyn QuestionPort> = card.clone();
     assert!(
         session
@@ -127,10 +128,13 @@ async fn a_question_whose_take_failed_is_withdrawn_and_refused() {
             "input": {"questions": [{"question": "Which name?", "header": "Name", "options": []}]},
         }),
     );
+    card.wait_until_waiting(1).await;
+    let key = card.waiting()[0].request_id.clone();
+    card.release_withdrawals();
     card.wait_until_withdrawals(1).await;
     settle().await;
 
-    assert_eq!(card.withdrawals(), ["question"]);
+    assert_eq!(card.withdrawals(), [key]);
     assert!(card.taken().is_empty(), "it never opened");
     card.wait_until_none_waiting().await;
     let answers = session.channel.answers();
@@ -203,14 +207,16 @@ async fn a_closed_tool_server_form_goes_back_as_its_bare_action(
         }),
     );
     card.wait_until_taken(1).await;
-    assert!(card.taken()[0].is_tool_server_form);
+    let taken = card.taken();
+    assert!(taken[0].is_tool_server_form);
 
     session
         .requests
         .respond(
             &session.live,
             &session.start.slots,
-            "form",
+            taken[0].run_id,
+            &taken[0].request_id,
             ProviderRequestAnswer::Question(QuestionReply::Close(close)),
         )
         .await

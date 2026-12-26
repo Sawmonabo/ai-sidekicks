@@ -41,8 +41,9 @@ use sidekicks_provider::port::permission_ask::{
 use sidekicks_provider::port::question::{QuestionPort, QuestionReply};
 use sidekicks_provider::project_rule_folders::write_into_project_folders;
 use sidekicks_provider::record_readers::read_non_empty_string;
-use sidekicks_provider::run::delivery::DeliveryOperation;
-use sidekicks_provider::run::delivery::{DeliveryBinding, InboundDelivery, InboundOutcome};
+use sidekicks_provider::run::delivery::{
+    DeliveryBinding, DeliveryOperation, InboundDelivery, InboundOutcome,
+};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio_util::task::TaskTracker;
@@ -275,12 +276,9 @@ impl CodexAskHandOff {
         }
     }
 
-    /// Answers a held ask of `session_id` on `service`: a question with its answers, an approval
-    /// with the approval pipeline's answer carried by Codex's own means, the decision first, then
-    /// the steer after a decline or a correction through the session's `inbound` queue, then the
-    /// project rule the answer made. Fails as the answer or the steer fails, and with
-    /// [`ProviderRuleNotKeptError`] once the call is answered but its project rule could not be
-    /// written; a steer whose turn has ended is reported, since its decline already landed.
+    /// Delivers the answer before any follow-up text or project rule. Reports
+    /// steering errors separately. Returns a delivery error or
+    /// [`ProviderRuleNotKeptError`] when the answer landed but saving the rule failed.
     pub(crate) async fn answer(
         &self,
         service: &CodexService,
@@ -330,8 +328,28 @@ impl CodexAskHandOff {
         if let Some(held) = self.take_held(session_id, &params.request_id)
             && let Some(turn_id) = held.details.turn_id.clone()
             && let Some(steer) = self.compose_steer_after(session_id, &held.details, &answer)
+            && let Err(error) =
+                steer_after_answer(inbound, held.details.run_id, turn_id.clone(), steer).await
         {
-            steer_after_answer(inbound, session_id, held.details.run_id, turn_id, steer).await?;
+            // The decision already reached Codex. A missing follow-up cannot
+            // reopen the decision or leave a correction for a later command.
+            if let ProviderPermissionAnswer::Allow {
+                correction: Some(correction),
+                ..
+            } = &answer
+                && let Some(corrections) = lock(&self.state)
+                    .corrections
+                    .get_mut(&session_id)
+                    .and_then(|turns| turns.get_mut(&turn_id))
+            {
+                corrections.retain(|_, id| *id != correction.approval_request_id);
+            }
+            report_owner_failure(
+                Some(held.account.clone()),
+                CodexDeliveryPort::PermissionAsk,
+                session_id,
+                Box::new(error),
+            );
         }
         let made_rule = match &answer {
             ProviderPermissionAnswer::Allow { made_rule, .. }
@@ -745,10 +763,9 @@ impl CodexAskHandOff {
 }
 
 // Steers `text` into the turn `turn_id` of `run_id` after its ask was answered, registered on the
-// session's task first. A turn that ended first is reported, since the decline already landed.
+// session's task first. A failed steer leaves the original answer in force.
 async fn steer_after_answer(
     inbound: &CodexSessionInboundSender,
-    session_id: SessionId,
     run_id: RunId,
     turn_id: String,
     text: String,
@@ -756,7 +773,7 @@ async fn steer_after_answer(
     let message_id =
         QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is a queue item id");
     let input = async { Ok(vec![compose_codex_text_input(text)]) };
-    let sent = steer_codex_run(
+    steer_codex_run(
         inbound,
         run_id,
         Some(turn_id),
@@ -765,19 +782,7 @@ async fn steer_after_answer(
         input,
     )
     .await
-    .map(drop);
-    match sent {
-        Err(DriverError::SteerTurnEnded(ended)) => {
-            report_owner_failure(
-                None,
-                CodexDeliveryPort::PermissionAsk,
-                session_id,
-                Box::new(ended),
-            );
-            Ok(())
-        }
-        sent => sent,
-    }
+    .map(drop)
 }
 
 fn report_owner_failure(

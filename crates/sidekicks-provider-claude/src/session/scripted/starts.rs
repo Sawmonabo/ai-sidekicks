@@ -568,7 +568,7 @@ impl ClaudeProcessStarts for ScriptedStarts {
             let channel: Arc<dyn ClaudeProcessChannel> = channel;
             Ok(ClaudeMcpProcess {
                 channel,
-                arrivals: mpsc::unbounded_channel().1,
+                arrivals: mpsc::channel(1).1,
             })
         }
         .boxed()
@@ -584,7 +584,7 @@ impl ClaudeProcessStarts for ScriptedStarts {
             let channel: Arc<dyn ClaudeProcessChannel> = channel;
             Ok(ClaudeMcpProcess {
                 channel,
-                arrivals: mpsc::unbounded_channel().1,
+                arrivals: mpsc::channel(1).1,
             })
         }
         .boxed()

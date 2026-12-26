@@ -72,6 +72,12 @@ pub trait OrphanedAnswerSource<Id>: Send + Sync {
     /// Whether `run_id` holds an ask of this kind the person has not answered yet. Fails as the
     /// read fails.
     fn has_open_ask(&self, run_id: RunId) -> OrphanedAnswerFuture<'_, bool>;
+
+    /// Whether the person can answer an ask before the held run resumes.
+    /// Sources without queued asks expose every open ask immediately.
+    fn has_answerable_ask(&self, run_id: RunId) -> OrphanedAnswerFuture<'_, bool> {
+        self.has_open_ask(run_id)
+    }
 }
 
 /// The messages a paused run's continue kept for its held lead's continue, and the words they
@@ -202,9 +208,9 @@ impl ProviderSessions {
 
     // The continue `live_runs`' lead is owed, every answer's mark claimed for this relaunch: none
     // where no lead starts, runs or waits, the lead is still held on the person, or nothing is owed
-    // it. A run waiting on the person whose every ask is answered, an answer of its owed, counts as
-    // running: the continue carries it on, and `live_runs` names it running where a continue was
-    // claimed. An answer of a run outside the lead and its helpers is left out, as is one another
+    // it. A run owed an answer with no more asks the person can answer counts as running.
+    // A queued question can open only after that run resumes. A claimed continue marks it
+    // running in `live_runs`. An answer outside the lead and its helpers is left out, as is one another
     // relaunch claimed first; a failed claim gives back the marks claimed before it. Given
     // `continued_words`, each paused run the person continued while the lead was held, each helper
     // beneath it and then the lead itself (running, no turn open, its newest turn end the cut or
@@ -257,7 +263,18 @@ impl ProviderSessions {
                     RunState::WaitingForApproval | RunState::WaitingForInput
                 )
                 && owed_run_ids.contains(&run.run_id)
-                && !self.has_open_ask(session_id, run.run_id).await?
+                && !self
+                    .deps
+                    .orphaned_approvals
+                    .has_answerable_ask(run.run_id)
+                    .await
+                    .map_err(orphaned_answers)?
+                && !self
+                    .deps
+                    .orphaned_questions
+                    .has_answerable_ask(run.run_id)
+                    .await
+                    .map_err(orphaned_answers)?
             {
                 answered_runs.push((run.run_id, run.run_state));
                 run.run_state = RunState::Running;
@@ -616,6 +633,10 @@ impl OrphanedAnswerSource<QuestionId> for QuestionsService {
 
     fn has_open_ask(&self, run_id: RunId) -> OrphanedAnswerFuture<'_, bool> {
         async move { Ok(self.has_open_question(run_id).await?) }.boxed()
+    }
+
+    fn has_answerable_ask(&self, run_id: RunId) -> OrphanedAnswerFuture<'_, bool> {
+        async move { Ok(self.has_answerable_question(run_id).await?) }.boxed()
     }
 }
 

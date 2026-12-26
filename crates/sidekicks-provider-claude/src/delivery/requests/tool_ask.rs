@@ -1,24 +1,28 @@
 //! A tool call Claude Code holds on a `can_use_tool` ask: the question tool's ask goes to the
 //! questions card and the plan tool's is held for its verdict; any other is read for what the call
-//! would do and handed to the approval pipeline once its run admits it. An ask its run does not
-//! admit is denied, so Claude Code never waits on an ask no card will answer.
+//! would do and handed to the approval pipeline once its run admits it. If the run refuses it or
+//! the pipeline fails to take it, deny the call while Claude Code still holds it.
 
-use crate::spawn::settings::CLAUDE_SHELL_TOOL_NAME;
+use std::sync::Arc;
+
 use serde_json::Value;
 use sidekicks_policy::ask_rule::CommandPattern;
-use sidekicks_provider::port::permission_ask::{CommandRuleOffer, ProviderPermissionAsk};
+use sidekicks_provider::port::permission_ask::{
+    CommandRuleOffer, ProviderPermissionAsk, ProviderPermissionAskWithdrawal,
+};
 
 use super::answers::{
     ClaudeHeldAsk, ClaudeQuestionRoute, UNADMITTED_ASK_REASON, compose_claude_ask_deny,
 };
-use super::pending::HeldRequest;
+use super::pending::{HeldRequest, UnsentAnswer, write_answer};
 use super::{
-    AdmitRefusal, ClaudeInboundRequests, ClaudeRequestSession, attribute_claude_request,
-    read_input, record_hand_off_failure, record_unattributed,
+    AdmitRefusal, ClaudeInboundRequests, ClaudeRequestAnswerError, ClaudeRequestSession,
+    attribute_claude_request, read_input, record_hand_off_failure, record_unattributed,
 };
 use crate::delivery::ask_action::read_claude_ask_action;
 use crate::event_normalizer::{CLAUDE_PLAN_EXIT_TOOL_NAME, CLAUDE_QUESTION_TOOL_NAME};
-use crate::session::transport::inbound::ClaudeToolUseAsk;
+use crate::session::transport::inbound::{ClaudeInboundRequestId, ClaudeToolUseAsk};
+use crate::spawn::settings::CLAUDE_SHELL_TOOL_NAME;
 
 impl ClaudeInboundRequests {
     /// Takes Claude Code's `can_use_tool` ask `request_id`, attributed to its run: the question
@@ -28,7 +32,7 @@ impl ClaudeInboundRequests {
     pub(super) async fn take_tool_ask(
         &self,
         session: &ClaudeRequestSession<'_>,
-        request_id: String,
+        request_id: ClaudeInboundRequestId,
         ask: ClaudeToolUseAsk,
     ) {
         let session_id = session.stream.session_id();
@@ -39,7 +43,7 @@ impl ClaudeInboundRequests {
         );
         let (Some(tool_name), Some(run)) = (ask.tool_name.filter(|name| !name.is_empty()), run)
         else {
-            record_unattributed(session, "can_use_tool", &request_id);
+            record_unattributed(session, "can_use_tool", &request_id.wire);
             return;
         };
         let input = read_input(ask.input.as_deref());
@@ -80,7 +84,7 @@ impl ClaudeInboundRequests {
             action: reading.action.clone(),
             tool_use_id: tool_call_id.clone(),
         });
-        let admitted = match self
+        let (admitted, admission, let_go) = match self
             .admit(
                 session,
                 &request_id,
@@ -91,7 +95,7 @@ impl ClaudeInboundRequests {
             )
             .await
         {
-            Ok((admitted, _admission, _let_go)) => admitted,
+            Ok(held) => held,
             // Its run did not take it, yet Claude Code still waits on it, so the call is denied.
             Err(AdmitRefusal::Refused) => {
                 let refusal = self.dependencies.command_windows.begin_refusal(
@@ -113,9 +117,7 @@ impl ClaudeInboundRequests {
             }
             Err(AdmitRefusal::LetGo) => return,
         };
-        let Some(port) = self.dependencies.permission_asks.port().cloned() else {
-            return;
-        };
+        let port = self.dependencies.permission_asks.require_port().cloned();
         let mcp_tool = session.live.mcp_tool_ask(
             ask.mcp_server
                 .as_ref()
@@ -132,7 +134,7 @@ impl ClaudeInboundRequests {
         let permission_ask = ProviderPermissionAsk {
             session_id,
             run_id: run.run_id,
-            request_id,
+            request_id: admission.to_string(),
             tool_name,
             input: Value::Object(input),
             action: reading.action,
@@ -145,12 +147,66 @@ impl ClaudeInboundRequests {
             },
             is_provider_flagged: reading.is_provider_flagged,
             is_asked_by_rule: reading.is_asked_by_rule,
-            tool_call_id,
+            tool_call_id: tool_call_id.clone(),
             prompt,
             correction_of: None,
         };
+        let tables = Arc::clone(&self.tables);
+        let channel = Arc::clone(&session.channel);
+        let windows = Arc::clone(&self.dependencies.command_windows);
+        let process = session.live.process_identity;
         tokio::spawn(async move {
-            if let Err(error) = port.take_ask(permission_ask).await {
+            if let_go.is_cancelled() {
+                return;
+            }
+            match &port {
+                Ok(port) => match port.take_ask(permission_ask).await {
+                    Ok(()) if !let_go.is_cancelled() => return,
+                    Ok(()) => {}
+                    Err(error) => record_hand_off_failure(session_id, admitted, error.as_ref()),
+                },
+                Err(error) => record_hand_off_failure(session_id, admitted, error),
+            }
+
+            // Intake can fail after an automatic answer or while a person answers a recovered
+            // card. Only the original admission can still need a refusal.
+            if !let_go.is_cancelled() {
+                let refusal = windows.begin_refusal(session_id, process, tool_call_id.as_deref());
+                let denial =
+                    compose_claude_ask_deny("The approval service could not answer this call.");
+                match write_answer(
+                    &tables,
+                    &*channel,
+                    session_id,
+                    &request_id.wire,
+                    admission,
+                    &denial,
+                    UnsentAnswer::StopProcess,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        if let Some(refusal) = refusal {
+                            refusal.written();
+                        }
+                    }
+                    Err(ClaudeRequestAnswerError::NotHeld { sent: false, .. }) => {
+                        if !let_go.is_cancelled() {
+                            return;
+                        }
+                    }
+                    Err(error) => record_hand_off_failure(session_id, admitted, &error),
+                }
+            }
+            // A withdrawal may have raced the card opening, or intake failed with a card held.
+            if let Ok(port) = port
+                && let Err(error) = port
+                    .withdraw_ask(ProviderPermissionAskWithdrawal {
+                        session_id,
+                        request_id: admission.to_string(),
+                    })
+                    .await
+            {
                 record_hand_off_failure(session_id, admitted, error.as_ref());
             }
         });

@@ -17,7 +17,9 @@ use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 use super::{ClaudeDialogSession, ClaudeProviderDialogs, MockClaudeDialogPorts};
 use crate::run::routes::ClaudeBoundRun;
 use crate::session::transport::channel::MockClaudeProcessChannel;
-use crate::session::transport::inbound::{ClaudeControlAnswer, ClaudeUserDialog};
+use crate::session::transport::inbound::{
+    ClaudeControlAnswer, ClaudeInboundRequestId, ClaudeUserDialog,
+};
 use crate::session::transport::user_message::{ClaudeWriteAttempt, ClaudeWriteDelivery};
 
 const REFUSAL: (&str, &str) = (
@@ -55,7 +57,12 @@ async fn a_dialog_sent_again_shows_once_and_its_answer_goes_in_claude_codes_word
 
     for _ in 0..2 {
         dialogs
-            .take_dialog(&session, "dialog-1".to_owned(), &asked, run.clone())
+            .take_dialog(
+                &session,
+                ClaudeInboundRequestId::new("dialog-1".to_owned()),
+                &asked,
+                run.clone(),
+            )
             .await;
     }
     let answered = dialogs
@@ -64,7 +71,12 @@ async fn a_dialog_sent_again_shows_once_and_its_answer_goes_in_claude_codes_word
         .expect("the answer is written");
     // Replayed after the answer let the choice go, as a re-sent `initialize` replays it.
     dialogs
-        .take_dialog(&session, "dialog-1".to_owned(), &asked, run.clone())
+        .take_dialog(
+            &session,
+            ClaudeInboundRequestId::new("dialog-1".to_owned()),
+            &asked,
+            run.clone(),
+        )
         .await;
 
     assert_eq!(taken(&delivered), [requested, "WaitingForInput"]);
@@ -130,7 +142,7 @@ async fn an_answer_cut_mid_write_is_written_again_only_while_its_id_is_pending(
     dialogs
         .take_dialog(
             &session,
-            "dialog-1".to_owned(),
+            ClaudeInboundRequestId::new("dialog-1".to_owned()),
             &dialog(kind, payload),
             run.clone(),
         )
@@ -173,7 +185,7 @@ async fn a_persons_interrupt_cancels_the_refusal_and_delivers_none_of_its_end(
     channel
         .expect_answer_inbound_request()
         .withf(|request_id, answer| {
-            request_id == "dialog-1" && answer.get() == r#"{"behavior":"cancelled"}"#
+            request_id.wire == "dialog-1" && answer.get() == r#"{"behavior":"cancelled"}"#
         })
         .times(if is_written { 1 } else { 2 })
         .returning(move |_, _| {
@@ -195,7 +207,7 @@ async fn a_persons_interrupt_cancels_the_refusal_and_delivers_none_of_its_end(
     dialogs
         .take_dialog(
             &session,
-            "dialog-1".to_owned(),
+            ClaudeInboundRequestId::new("dialog-1".to_owned()),
             &dialog(kind, payload),
             run.clone(),
         )
@@ -339,7 +351,7 @@ fn writing_channel(written: &Arc<Mutex<Vec<(String, String)>>>) -> MockClaudePro
         .returning(move |request_id, answer| {
             sink.lock()
                 .expect("the sink is never poisoned")
-                .push((request_id, answer.get().to_owned()));
+                .push((request_id.wire, answer.get().to_owned()));
             async { ClaudeWriteAttempt::Written }.boxed()
         });
     channel

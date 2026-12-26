@@ -552,13 +552,15 @@ impl From<CodexError> for DriverError {
                 None,
                 error,
             )),
-            CodexError::AnswerSubstituted => Self::from(provider_failure_refusal(
-                &DESCRIPTOR.provider_id(),
-                "The answer was too large, so Codex received a refusal",
-                RefusalCode::ProviderUnavailable,
-                None,
-                error,
-            )),
+            CodexError::AnswerSubstituted => Self::from(RequestUnanswered {
+                refusal: provider_failure_refusal(
+                    &DESCRIPTOR.provider_id(),
+                    "The answer was too large, so Codex received a refusal",
+                    RefusalCode::ProviderUnavailable,
+                    None,
+                    error,
+                ),
+            }),
             CodexError::RequestTooLarge { .. } => Self::from(provider_failure_refusal(
                 &DESCRIPTOR.provider_id(),
                 "The request is larger than the Codex service takes in one message",

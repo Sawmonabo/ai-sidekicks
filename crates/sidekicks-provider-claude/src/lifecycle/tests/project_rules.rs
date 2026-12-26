@@ -70,7 +70,10 @@ async fn a_project_rule_kept_in_one_session_reaches_another_live_session_of_the_
     .expect("the ask reads");
     asking_start.listener.take_request(event);
     settle().await;
-    assert_eq!(fixture.ports.calls(), [PortCall::Ask("ask".to_owned())]);
+    let calls = fixture.ports.calls();
+    let [PortCall::Ask(delivery)] = calls.as_slice() else {
+        panic!("the approval service receives the one request");
+    };
     let rule = ProviderAskRule {
         command_patterns: vec![CommandPattern {
             native: "npm test:*".to_owned(),
@@ -88,7 +91,7 @@ async fn a_project_rule_kept_in_one_session_reaches_another_live_session_of_the_
         .driver
         .respond_to_request(RespondToRequestParams {
             run_id,
-            request_id: "ask".to_owned(),
+            request_id: delivery.clone(),
             response: ProviderRequestAnswer::Permission(ProviderPermissionAnswer::Allow {
                 correction: None,
                 made_rule: Some(ProviderAnswerRule {

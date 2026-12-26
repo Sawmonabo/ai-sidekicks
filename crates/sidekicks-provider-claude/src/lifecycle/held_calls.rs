@@ -40,7 +40,9 @@ use crate::spawn::arguments::ClaudeConversationStart;
 use crate::spawn::launch::bring_up::{
     ClaudeBringUpRequest, ClaudeRunVisibility, ClaudeSessionSpawn, open_claude_tool_servers,
 };
-use crate::spawn::launch::control_only::{ClaudeShortProcessArrival, ForwardedArrivals};
+use crate::spawn::launch::control_only::{
+    ClaudeShortProcessArrival, ClaudeShortProcessMessage, ForwardedArrivals,
+};
 use crate::spawn::launch::one_turn::answer_unwatched;
 use crate::spawn::legs::{ClaudeCallbackToolRegistry, bind_claude_callback_tools};
 use crate::spawn::settings::ClaudePreApprovals;
@@ -513,14 +515,14 @@ impl ClaudeDriver {
 async fn stop_restored_tasks(
     tool_calls: &ClaudeToolServerCalls,
     context: &ClaudeToolServerCallContext,
-    arrivals: &mut mpsc::UnboundedReceiver<ClaudeShortProcessArrival>,
+    arrivals: &mut mpsc::Receiver<ClaudeShortProcessMessage>,
     mut waiting: Vec<String>,
 ) {
     let mut stops = FuturesUnordered::new();
     while !waiting.is_empty() || !stops.is_empty() {
         tokio::select! {
             Some(()) = stops.next(), if !stops.is_empty() => {}
-            arrival = arrivals.recv() => match arrival {
+            arrival = arrivals.recv() => match arrival.map(|(arrival, _)| arrival) {
                 Some(ClaudeShortProcessArrival::Frame(frame)) => {
                     let restored = take_restored_tasks(&frame, &mut waiting);
                     if !restored.is_empty() {
@@ -530,7 +532,8 @@ async fn stop_restored_tasks(
                 Some(ClaudeShortProcessArrival::Request(event)) => {
                     answer_request_event(tool_calls, context, event).await;
                 }
-                Some(ClaudeShortProcessArrival::Exit) | None => return,
+                Some(ClaudeShortProcessArrival::Overflow(_) | ClaudeShortProcessArrival::Exit)
+                | None => return,
             },
         }
     }
@@ -541,18 +544,19 @@ async fn stop_restored_tasks(
 async fn close_answering(
     tool_calls: &ClaudeToolServerCalls,
     context: &ClaudeToolServerCallContext,
-    arrivals: &mut mpsc::UnboundedReceiver<ClaudeShortProcessArrival>,
+    arrivals: &mut mpsc::Receiver<ClaudeShortProcessMessage>,
 ) {
     let mut closing = std::pin::pin!(context.channel.close());
     loop {
         tokio::select! {
             () = &mut closing => return,
-            arrival = arrivals.recv() => match arrival {
+            arrival = arrivals.recv() => match arrival.map(|(arrival, _)| arrival) {
                 Some(ClaudeShortProcessArrival::Request(event)) => {
                     answer_request_event(tool_calls, context, event).await;
                 }
                 Some(ClaudeShortProcessArrival::Frame(_)) => {}
-                Some(ClaudeShortProcessArrival::Exit) | None => {
+                Some(ClaudeShortProcessArrival::Overflow(_) | ClaudeShortProcessArrival::Exit)
+                | None => {
                     closing.await;
                     return;
                 }

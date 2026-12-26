@@ -1,19 +1,68 @@
 //! Commit a daemon rule with its answer and a provider rule once the driver has kept it.
 
+use std::slice;
+
 use sidekicks_contracts::approval::events::ApprovalRuleRememberedPayload;
-use sidekicks_contracts::approval::{InvalidationTrigger, RememberedScope};
+use sidekicks_contracts::approval::{
+    ApprovalRequestId, ApprovalRuleSaveFailure, InvalidationTrigger, RememberedRuleSense,
+    RememberedScope, RememberedScopeKind,
+};
 use sidekicks_contracts::event::session::SessionEvent;
-use sidekicks_provider::port::permission_ask::ProviderAnswerRule;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_policy::destructive_git::covers_destructive_git;
+use sidekicks_provider::port::permission_ask::{ProviderAnswerRule, ProviderAskAction};
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 
 use super::{
     ApprovalRuleError, ApprovalRules, KeptRule, RuleRow, RuleWriteHold, SELECT_RULES_IN_FORCE_SQL,
-    kept_rule_of, read_rule, revoked_payload, rule_id_of,
+    kept_rule_of, provider_rule, read_rule, revoked_payload, rule_id_of, rule_over,
 };
 use crate::ask_description::rule_action;
 use crate::store::{StoredApprovalRequest, remembered_scope_statement};
 
 impl RuleWriteHold<'_> {
+    /// A network block can be made in another session while a card waits.
+    /// Reuse the provider check's lookup under the same hold as delivery.
+    pub(crate) async fn blocks_network(
+        &self,
+        session_id: SessionId,
+        action: &ProviderAskAction,
+    ) -> Result<bool, ApprovalRuleError> {
+        let ProviderAskAction::Network { host, .. } = action else {
+            return Ok(false);
+        };
+        Ok(self
+            .rules
+            .find_rule(session_id, rule_action(action), host, None, false)
+            .await?
+            .is_some_and(|rule| rule.sense == RememberedRuleSense::Block))
+    }
+
+    /// Check the original grant and any overriding block in the same snapshot.
+    /// The caller keeps this hold through delivery.
+    pub(crate) async fn permits_replay(
+        &self,
+        session_id: SessionId,
+        request_id: ApprovalRequestId,
+    ) -> Result<bool, ApprovalRuleError> {
+        let mut rows = self
+            .rules
+            .read_rule_rows(&SELECT_RULES_IN_FORCE_SQL, session_id)
+            .await?;
+        rows.retain(|row| !row.is_daemon_kept);
+        let rule_id = rule_id_of(request_id);
+        let Some(original) = rows.iter().find(|row| row.rule_id == rule_id) else {
+            return Ok(false);
+        };
+        Ok(rule_over(
+            &rows,
+            original.action,
+            original.remembered_scope.pattern.as_str(),
+            original.tool_server.as_ref(),
+        )
+        .is_some_and(|effective| effective.rule_id == original.rule_id))
+    }
+
     /// Drafts the daemon's rule and any replacements in the answer's own write. Fails as a read
     /// or draft fails, leaving the card pending for a retry or server removal.
     pub(crate) async fn daemon_rule_appends(
@@ -31,9 +80,66 @@ impl RuleWriteHold<'_> {
     }
 }
 
+impl ApprovalRuleError {
+    /// Distinguish a failed append from cleanup after the new rule was committed.
+    pub(crate) fn record_failure(&self, made: &ProviderAnswerRule) -> ApprovalRuleSaveFailure {
+        let Self::NotRecorded(failures) = self else {
+            return ApprovalRuleSaveFailure::UpdateFailed;
+        };
+        // A refresh can succeed without evicting a native session grant. Only
+        // permissions withheld from the provider are known not to persist.
+        if !covers_destructive_git(&made.rule) || !failures.cleanup_failures().is_empty() {
+            ApprovalRuleSaveFailure::RollbackFailed
+        } else {
+            ApprovalRuleSaveFailure::RecordingFailed
+        }
+    }
+}
+
 impl ApprovalRules {
-    /// Records a rule its provider kept, then revokes any rules it replaces. A failed record
-    /// takes the rule back out of the provider.
+    /// Prepare the provider grant from the accepted card and current project membership.
+    /// Fails if the project cannot be read.
+    pub(crate) async fn answer_rule(
+        &self,
+        stored: &StoredApprovalRequest,
+    ) -> Result<Option<ProviderAnswerRule>, ApprovalRuleError> {
+        let Some(scope) = stored.asked_scope() else {
+            return Ok(None);
+        };
+        let descriptor = &stored.resource_descriptor;
+        let action = descriptor
+            .action
+            .as_ref()
+            .ok_or(ApprovalRuleError::MissingAction)?;
+        let subject = descriptor
+            .tool_name
+            .as_ref()
+            .filter(|_| descriptor.tool_server.is_some())
+            .map_or_else(|| scope.pattern.as_str(), |name| name.as_str());
+        let rule = provider_rule(
+            scope,
+            rule_action(action),
+            subject,
+            descriptor.command_rule.as_ref(),
+        );
+        let (project_folders, project_sessions) =
+            if scope.kind == RememberedScopeKind::Project && !covers_destructive_git(&rule) {
+                tokio::try_join!(
+                    self.read_project_folders(stored.session_id, false),
+                    self.read_project_sessions(stored.session_id),
+                )?
+            } else {
+                (Vec::new(), Vec::new())
+            };
+        Ok(Some(ProviderAnswerRule {
+            rule,
+            project_folders,
+            project_sessions,
+        }))
+    }
+
+    /// Records a rule its provider kept, then revokes any rules it replaces. If the
+    /// record fails, restore live permissions and report any remaining uncertainty.
     pub(crate) async fn record(
         &self,
         hold: RuleWriteHold<'_>,
@@ -63,7 +169,10 @@ impl ApprovalRules {
                 return Err(self
                     .take_back_unrecorded(
                         &hold,
-                        request.session_id,
+                        match made.rule.kind {
+                            RememberedScopeKind::Project => &made.project_sessions,
+                            RememberedScopeKind::Session => slice::from_ref(&request.session_id),
+                        },
                         &KeptRule {
                             rule: made.rule.clone(),
                             category: request.category,

@@ -22,7 +22,7 @@ use super::{
 use crate::DESCRIPTOR;
 use crate::hooks::pause::{ClaudeHookAnswer, ClaudeRunPauses};
 use crate::hooks::registration::ClaudeHookCallback;
-use crate::session::transport::inbound::ClaudeInboundRequestBody;
+use crate::session::transport::inbound::{ClaudeInboundRequestBody, ClaudeInboundRequestId};
 
 /// A side question's copy checks messages against the same stops and pauses as the session.
 #[derive(Clone)]
@@ -69,7 +69,7 @@ pub(crate) async fn route_helper_start(
     posture: Option<&ExecutionPosture>,
     pauses: &Mutex<ClaudeRunPauses>,
     session_id: &SessionId,
-    request_id: String,
+    request_id: ClaudeInboundRequestId,
     agent_id: Option<String>,
 ) -> ClaudeRequestRoute {
     if let Some(posture) = posture
@@ -130,7 +130,7 @@ pub(crate) async fn route_message_target(
     lookup: Option<Arc<dyn AgentTreeLookup>>,
     pauses: &Mutex<ClaudeRunPauses>,
     session_id: &SessionId,
-    request_id: String,
+    request_id: ClaudeInboundRequestId,
     agent_id: Option<String>,
     to: String,
 ) -> ClaudeRequestRoute {

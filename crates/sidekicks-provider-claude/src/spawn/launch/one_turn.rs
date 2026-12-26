@@ -33,6 +33,7 @@ use crate::event_normalizer::is_claude_result_frame_kind;
 use crate::hooks::callbacks::helper_calls::ClaudeMessageChecks;
 use crate::hooks::callbacks::{answer_claude_request, answer_copy_hook};
 use crate::hooks::command_capture::ClaudeCommandOwner;
+use crate::session::errors::ClaudeSessionError;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{ClaudeCodeProcess, ClaudeStreamFrame};
 use crate::session::tool_server_calls::{ClaudeToolServerCallContext, ClaudeToolServerCalls};
@@ -44,7 +45,9 @@ use crate::session::transport::declarations::{
 use crate::session::transport::inbound::{
     ClaudeInboundRequest, ClaudeInboundRequestBody, ClaudeInboundRequestEvent,
 };
-use crate::session::transport::user_message::{ClaudeWriteAttempt, compose_claude_user_frame};
+use crate::session::transport::user_message::{
+    ClaudeWriteAttempt, ClaudeWriteDelivery, compose_claude_user_frame,
+};
 use crate::spawn::arguments::ClaudeConversationStart;
 use crate::spawn::launch::bring_up::{
     ClaudeBringUpRequest, ClaudeRunVisibility, ClaudeSessionSpawn, bring_up_claude_process,
@@ -215,7 +218,7 @@ pub(crate) async fn run_claude_one_turn(
             return Err(ClaudeLaunchError::MessageUnwritten(cause));
         }
         let mut reading = OneTurnReading::default();
-        while let Some(arrival) = arrivals.recv().await {
+        while let Some((arrival, _)) = arrivals.recv().await {
             match arrival {
                 ClaudeShortProcessArrival::Frame(frame) => {
                     spend.read_frame(&frame.observation);
@@ -232,6 +235,9 @@ pub(crate) async fn run_claude_one_turn(
                     read_lead_frame(&frame, &mut reading);
                 }
                 ClaudeShortProcessArrival::Request(ClaudeInboundRequestEvent::Request(asked)) => {
+                    if asked.request_id.withdrawn.is_cancelled() {
+                        continue;
+                    }
                     if let Some(answer) = answer_copy_hook(
                         &asked.body,
                         &session_id,
@@ -279,6 +285,7 @@ pub(crate) async fn run_claude_one_turn(
                 }) => {
                     calls.cancel(&request_id);
                 }
+                ClaudeShortProcessArrival::Overflow(error) => return Err(error),
                 ClaudeShortProcessArrival::Exit => break,
             }
         }
@@ -330,8 +337,30 @@ pub(crate) async fn answer_unwatched(
     .await
 }
 
-/// Declines an unattended process's asks and forms. Other requests pass.
-pub(crate) fn compose_unwatched_answer(body: &ClaudeInboundRequestBody) -> Value {
+/// A short command with no tool server answers every request here. A withdrawn
+/// request that took no bytes leaves the command free to read its next frame.
+pub(crate) async fn answer_short_request(
+    channel: &dyn ClaudeProcessChannel,
+    asked: ClaudeInboundRequest,
+) -> Result<(), ClaudeSessionError> {
+    let answer = serde_json::value::to_raw_value(&compose_unwatched_answer(&asked.body))
+        .expect("an answer the daemon composes always serializes");
+    let withdrawn = asked.request_id.withdrawn.clone();
+    match channel
+        .answer_inbound_request(asked.request_id, answer)
+        .await
+    {
+        ClaudeWriteAttempt::Written => Ok(()),
+        ClaudeWriteAttempt::Failed {
+            delivery: ClaudeWriteDelivery::Unsent,
+            ..
+        } if withdrawn.is_cancelled() => Ok(()),
+        ClaudeWriteAttempt::Failed { cause, .. } => Err(ClaudeSessionError::InputUnwritable(cause)),
+    }
+}
+
+// Declines an unattended process's asks and forms. Other requests pass.
+fn compose_unwatched_answer(body: &ClaudeInboundRequestBody) -> Value {
     match body {
         ClaudeInboundRequestBody::CanUseTool(_) => {
             json!({"behavior": "deny", "message": CLAUDE_UNWATCHED_ASK_DENIAL})

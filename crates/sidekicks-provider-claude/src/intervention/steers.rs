@@ -198,7 +198,7 @@ impl ClaudeInterventions {
             let mut reached = false;
             for callback in resumed.released {
                 if let Some(stream) = &stream {
-                    stream.forget_helper_call_of_request(&callback.request_id);
+                    stream.forget_helper_call_of_request(&callback.request_id.wire);
                 }
                 reached |= answer_claude_request(
                     &*live.channel,

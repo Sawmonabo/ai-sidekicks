@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use futures::future::BoxFuture;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::ProviderRequestAnswer;
@@ -16,6 +18,7 @@ use sidekicks_provider::driver::delivery_dispatch::dispatch_delivery;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
+use sidekicks_provider::driver::error_causes::{RequestUnanswered, provider_failure_refusal};
 use sidekicks_provider::mcp::elicitation_form::compose_elicitation_result;
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::permission_ask::{
@@ -37,13 +40,14 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use self::answers::{
     ClaudeAnswerRuleError, ClaudeAnswerRules, ClaudeAskAnswerError, ClaudeHeldAsk,
     ClaudeHeldQuestion, ClaudeQuestionRoute, compose_claude_ask_answer,
     compose_claude_question_answer, compose_claude_question_refusal, compose_pre_tool_use_allow,
 };
-use self::pending::{HeldRequest, PendingRequest, RequestTables};
+use self::pending::{HeldRequest, PendingRequest, RequestTables, UnsentAnswer, write_answer};
 use self::plan_hold::withdrawn_hold_end;
 use self::question_prompts::read_question_prompts;
 use crate::DESCRIPTOR;
@@ -65,8 +69,8 @@ use crate::session::tool_server_calls::{ClaudeToolServerCallContext, ClaudeToolS
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::inbound::{
     ClaudeHookCallback, ClaudeInboundRequest, ClaudeInboundRequestBody, ClaudeInboundRequestEvent,
+    ClaudeInboundRequestId,
 };
-use crate::session::transport::user_message::{ClaudeWriteAttempt, ClaudeWriteDelivery};
 
 pub(crate) mod answers;
 mod pending;
@@ -167,6 +171,22 @@ impl ClaudeInboundRequests {
         }
     }
 
+    /// A new request retires any previous card with the same wire id, including when
+    /// this request has no attributable run or the daemon answers it directly.
+    /// Returns whether the incoming request is still live after waiting in the listener.
+    pub(crate) fn start_request(
+        &self,
+        session_id: SessionId,
+        request: &ClaudeInboundRequest,
+    ) -> bool {
+        let request_id = &request.request_id;
+        let previous = self.lock().withdraw(session_id, &request_id.wire);
+        if let Some(previous) = previous {
+            self.hand_on_withdrawal(session_id, &previous);
+        }
+        !request_id.withdrawn.is_cancelled()
+    }
+
     /// Takes one request event the daemon's own hooks did not answer, on the session's task. A
     /// withdrawal settles what it withdrew: a tool server's call is canceled, a pending ask's card
     /// settles canceled, and a choice is recorded by the dialogs.
@@ -177,9 +197,9 @@ impl ClaudeInboundRequests {
     ) {
         let request = match event {
             ClaudeInboundRequestEvent::Cancel { request_id } => {
-                if !session.tool_server_calls.cancel(&request_id) {
-                    self.withdraw(session, &request_id).await;
-                }
+                // A canceled server call can still be winding down under a reused id.
+                session.tool_server_calls.cancel(&request_id);
+                self.withdraw(session, &request_id).await;
                 return;
             }
             ClaudeInboundRequestEvent::Request(request) => request,
@@ -202,7 +222,7 @@ impl ClaudeInboundRequests {
                             .take_dialog(&session.dialog, request_id, &dialog, run)
                             .await;
                     }
-                    None => record_unattributed(session, "request_user_dialog", &request_id),
+                    None => record_unattributed(session, "request_user_dialog", &request_id.wire),
                 }
             }
             ClaudeInboundRequestBody::McpMessage(message) => {
@@ -226,34 +246,28 @@ impl ClaudeInboundRequests {
                 self.ask_tool_server_form(session, request_id, form).await;
             }
             ClaudeInboundRequestBody::Unrouted { subtype } => {
-                record_unattributed(session, &subtype, &request_id);
+                record_unattributed(session, &subtype, &request_id.wire);
             }
         }
     }
 
-    /// Answers one request a run is held on under its own id: a question with its answers, one per
-    /// question in order, composed into the question tool's own answer; a tool server's form with
-    /// the person's answers or close, composed into the server's own result, the turn left running;
-    /// an ask with the approval pipeline's answer, then the rule it made kept, a project rule in
-    /// every live process among `slots` of the project's sessions too; a refusal once written
-    /// closes the call's command window, since the call never ran. The request stays held when
-    /// nothing was written; the session's open asks close once its answer went. Fails for a
-    /// request the session no longer holds or an answer of the other kind, as the answer's write
-    /// fails, and with [`ProviderRuleNotKeptError`] once the call is answered but its rule was not
-    /// kept.
+    /// Answers the admitted request in its original form. An unsent answer stays
+    /// pending. An uncertain write ends the process. Only a confirmed answer can
+    /// close a command as refused or install permissions in the live sessions.
+    /// Returns a delivery error or [`ProviderRuleNotKeptError`] after a failed save.
     pub(crate) async fn respond(
         &self,
         live: &LiveClaudeSession,
         slots: &ClaudeSessionSlots,
-        request_id: &str,
+        run_id: RunId,
+        key: &str,
         response: ProviderRequestAnswer,
     ) -> Result<(), ClaudeRequestAnswerError> {
-        let (held, admission) = self
+        let (request_id, held, admission) = self
             .lock()
-            .held(live.session_id, request_id)
-            .map(|pending| (pending.held.clone(), pending.admission))
+            .delivery(live.session_id, run_id, key)
             .ok_or_else(|| ClaudeRequestAnswerError::NotHeld {
-                request_id: request_id.to_owned(),
+                request_id: key.to_owned(),
                 sent: false,
             })?;
         let windows = &self.dependencies.command_windows;
@@ -303,9 +317,10 @@ impl ClaudeInboundRequests {
             &self.tables,
             &*live.channel,
             live.session_id,
-            request_id,
+            &request_id.wire,
             admission,
             &answer,
+            UnsentAnswer::KeepPending,
         )
         .await;
         if let Some(edit) = edit
@@ -323,6 +338,12 @@ impl ClaudeInboundRequests {
         let Some(made_rule) = made_rule else {
             return Ok(());
         };
+        if request_id.withdrawn.is_cancelled() {
+            return Err(ClaudeRequestAnswerError::NotHeld {
+                request_id: key.to_owned(),
+                sent: true,
+            });
+        }
         self.dependencies
             .answer_rules
             .keep(live, &made_rule, slots)
@@ -351,10 +372,10 @@ impl ClaudeInboundRequests {
     /// open asks is let go unanswered. A held plan is dropped unreported: its run's end settles it.
     pub(crate) fn forget_session(&self, session_id: SessionId) {
         let requests = self.lock().take_session(session_id);
-        for (request_id, pending) in requests {
+        for pending in requests.into_values() {
             match pending.held {
                 HeldRequest::Ask(_) | HeldRequest::Question(_) | HeldRequest::Form(_) => {
-                    self.hand_on_withdrawal(session_id, request_id, &pending);
+                    self.hand_on_withdrawal(session_id, &pending);
                 }
                 HeldRequest::Plan { .. } => {}
             }
@@ -369,7 +390,7 @@ impl ClaudeInboundRequests {
         let session_id = session.stream.session_id();
         let closed = self.lock().withdraw(session_id, request_id);
         match closed {
-            Some(pending) => self.hand_on_withdrawal(session_id, request_id.to_owned(), &pending),
+            Some(pending) => self.hand_on_withdrawal(session_id, &pending),
             None => {
                 self.dependencies
                     .dialogs
@@ -379,15 +400,11 @@ impl ClaudeInboundRequests {
         }
     }
 
-    fn hand_on_withdrawal(
-        &self,
-        session_id: SessionId,
-        request_id: String,
-        pending: &PendingRequest,
-    ) {
+    fn hand_on_withdrawal(&self, session_id: SessionId, pending: &PendingRequest) {
         if !pending.is_handed_on {
             return;
         }
+        let request_id = pending.admission.to_string();
         let kind = pending.held.kind();
         let handed_on: Option<BoxFuture<'static, Result<(), Box<dyn Error + Send + Sync>>>> =
             match pending.held {
@@ -440,7 +457,7 @@ impl ClaudeInboundRequests {
     async fn take_hook_callback(
         &self,
         session: &ClaudeRequestSession<'_>,
-        request_id: String,
+        request_id: ClaudeInboundRequestId,
         callback: &ClaudeHookCallback,
     ) {
         let session_id = session.stream.session_id();
@@ -518,7 +535,7 @@ impl ClaudeInboundRequests {
                     return;
                 }
                 let Some(run) = run else {
-                    record_unattributed(session, "hook_callback", &request_id);
+                    record_unattributed(session, "hook_callback", &request_id.wire);
                     return;
                 };
                 let tool_input = input
@@ -567,14 +584,14 @@ impl ClaudeInboundRequests {
                 | RegisteredHook::SettingsChanged
                 | RegisteredHook::PeerSend,
             )
-            | None => record_unattributed(session, "hook_callback", &request_id),
+            | None => record_unattributed(session, "hook_callback", &request_id.wire),
         }
     }
 
     async fn ask_question(
         &self,
         session: &ClaudeRequestSession<'_>,
-        request_id: String,
+        request_id: ClaudeInboundRequestId,
         run: &ClaudeBoundRun,
         route: ClaudeQuestionRoute,
         input: Map<String, Value>,
@@ -606,7 +623,16 @@ impl ClaudeInboundRequests {
         let question = ProviderQuestion {
             session_id,
             run_id: run.run_id,
-            request_id,
+            request_id: request_id.wire,
+            recovery_request_id: None,
+            // The pages themselves contain Claude Code's answer keys (the question texts).
+            answer_mapping_digest: Some(
+                sidekicks_contracts::canonical_json::digest_canonical_json(&serde_json::json!([
+                    DESCRIPTOR.provider_id(),
+                    wire
+                ]))
+                .expect("a provider id and route are canonical JSON strings"),
+            ),
             questions,
             is_agent_waiting: true,
             is_tool_server_form: false,
@@ -626,8 +652,8 @@ impl ClaudeInboundRequests {
     async fn put_on_card(
         &self,
         session: &ClaudeRequestSession<'_>,
-        question: ProviderQuestion,
-        (admitted, admission, let_go): (&'static str, u64, CancellationToken),
+        mut question: ProviderQuestion,
+        (admitted, admission, let_go): (&'static str, Uuid, CancellationToken),
         refusal: Value,
     ) {
         let session_id = question.session_id;
@@ -639,6 +665,7 @@ impl ClaudeInboundRequests {
                 &question.request_id,
                 admission,
                 &refusal,
+                UnsentAnswer::StopProcess,
             )
             .await;
             if let Err(error) = refused {
@@ -651,7 +678,8 @@ impl ClaudeInboundRequests {
         // ended with its run meanwhile, it is never taken, and once Claude Code let it go its take
         // withdraws it after its record's write.
         let place = QuestionLinePlace::line_up(question.run_id);
-        let request_id = question.request_id.clone();
+        let request_id = std::mem::replace(&mut question.request_id, admission.to_string());
+        question.recovery_request_id = Some(request_id.clone());
         let (tables, channel) = (Arc::clone(&self.tables), Arc::clone(&session.channel));
         tokio::spawn(async move {
             let taken = take_question_in_turn(
@@ -679,6 +707,7 @@ impl ClaudeInboundRequests {
                     &request_id,
                     admission,
                     &refusal,
+                    UnsentAnswer::StopProcess,
                 )
                 .await;
                 if let Err(refused_error) = refused {
@@ -688,22 +717,23 @@ impl ClaudeInboundRequests {
         });
     }
 
-    // Records the request pending and admits it on its run's execution; `Ok` with its kind, its
-    // recording's number and its letting go once admitted and still pending, so it is handed on.
-    // An ask from before an undo's cut is absorbed and never shown, and one withdrawn before it was
-    // admitted never reaches its service; the refusal says which.
+    // The service receives a new key only after this run admits
+    // the request and only if that admission still owns the pending entry.
     async fn admit(
         &self,
         session: &ClaudeRequestSession<'_>,
-        request_id: &str,
+        request_id: &ClaudeInboundRequestId,
         run: &ClaudeBoundRun,
         tool_call_id: Option<&str>,
         held: HeldRequest,
         wire: &str,
-    ) -> Result<(&'static str, u64, CancellationToken), AdmitRefusal> {
+    ) -> Result<(&'static str, Uuid, CancellationToken), AdmitRefusal> {
         let session_id = session.stream.session_id();
         let kind = held.kind();
-        let admission = self.lock().record(session_id, request_id, held);
+        let (admission, prior) = self.lock().record(session_id, run.run_id, request_id, held);
+        if let Some(prior) = prior {
+            self.hand_on_withdrawal(session_id, &prior);
+        }
         let delivery = InboundDelivery::PermissionAsk {
             binding: DeliveryBinding {
                 binding_id: run.binding_id.clone(),
@@ -717,7 +747,9 @@ impl ClaudeInboundRequests {
         let outcome = dispatch_delivery(&*self.dependencies.dispatch, origin, delivery).await;
         let is_admitted = outcome == Some(InboundOutcome::AskAdmitted);
         let mut tables = self.lock();
-        if is_admitted {
+        let withdrawn = request_id.withdrawn.is_cancelled();
+        let request_id = &request_id.wire;
+        if is_admitted && !withdrawn {
             return tables
                 .mark_handed_on(session_id, request_id, admission)
                 .map(|let_go| (kind, admission, let_go))
@@ -725,7 +757,9 @@ impl ClaudeInboundRequests {
         }
         if tables.is_pending(session_id, request_id, admission) {
             tables.close(session_id, request_id);
-            return Err(AdmitRefusal::Refused);
+            if !withdrawn {
+                return Err(AdmitRefusal::Refused);
+            }
         }
         Err(AdmitRefusal::LetGo)
     }
@@ -734,7 +768,7 @@ impl ClaudeInboundRequests {
     async fn answer(
         &self,
         session: &ClaudeRequestSession<'_>,
-        request_id: String,
+        request_id: ClaudeInboundRequestId,
         answer: &Value,
     ) -> bool {
         answer_claude_request(
@@ -759,71 +793,21 @@ impl From<ClaudeRequestAnswerError> for DriverError {
         match error {
             ClaudeRequestAnswerError::Session(error) => error.into(),
             ClaudeRequestAnswerError::RuleNotKept(error) => Self::RuleNotKept(error),
-            error @ (ClaudeRequestAnswerError::NotHeld { .. }
+            error @ (ClaudeRequestAnswerError::NotHeld { sent: true, .. }
+            | ClaudeRequestAnswerError::WriteCut(_)) => Self::from(RequestUnanswered {
+                refusal: provider_failure_refusal(
+                    &crate::DESCRIPTOR.provider_id(),
+                    "Claude Code did not confirm the answer",
+                    RefusalCode::ProviderUnavailable,
+                    None,
+                    error,
+                ),
+            }),
+            error @ (ClaudeRequestAnswerError::NotHeld { sent: false, .. }
             | ClaudeRequestAnswerError::KindMismatch
-            | ClaudeRequestAnswerError::Compose(_)
-            | ClaudeRequestAnswerError::WriteCut(_)) => Self::Internal(Box::new(error)),
+            | ClaudeRequestAnswerError::Compose(_)) => Self::Internal(Box::new(error)),
         }
     }
-}
-
-// Writes `answer` to the request Claude Code holds under `request_id`, recorded as `admission`,
-// and closes that recording once it went, never a later one under the same id; a write cut short
-// closes it too and ends the process. A withdrawal or replacement before or during the write
-// cannot confirm a denial or authorize keeping a rule.
-async fn write_answer(
-    tables: &Mutex<RequestTables>,
-    channel: &dyn ClaudeProcessChannel,
-    session_id: SessionId,
-    request_id: &str,
-    admission: u64,
-    answer: &Value,
-) -> Result<(), ClaudeRequestAnswerError> {
-    let answer = serde_json::value::to_raw_value(answer)
-        .expect("an answer the daemon composes always serializes");
-    let not_held = |sent| ClaudeRequestAnswerError::NotHeld {
-        request_id: request_id.to_owned(),
-        sent,
-    };
-    if !lock(tables).is_pending(session_id, request_id, admission) {
-        return Err(not_held(false));
-    }
-    match channel
-        .answer_inbound_request(request_id.to_owned(), answer)
-        .await
-    {
-        ClaudeWriteAttempt::Written => {}
-        ClaudeWriteAttempt::Failed {
-            delivery: ClaudeWriteDelivery::Unsent,
-            cause,
-        } => return Err(ClaudeSessionError::InputUnwritable(cause).into()),
-        ClaudeWriteAttempt::Failed {
-            delivery: ClaudeWriteDelivery::Indeterminate,
-            cause,
-        } => {
-            close_recording(tables, session_id, request_id, admission);
-            channel.terminate().await;
-            return Err(ClaudeRequestAnswerError::WriteCut(cause));
-        }
-    }
-    close_recording(tables, session_id, request_id, admission)
-        .then_some(())
-        .ok_or_else(|| not_held(true))
-}
-
-// Closes the recording `admission` of `request_id`, if it is the one still pending.
-fn close_recording(
-    tables: &Mutex<RequestTables>,
-    session_id: SessionId,
-    request_id: &str,
-    admission: u64,
-) -> bool {
-    let mut tables = lock(tables);
-    let pending = tables.is_pending(session_id, request_id, admission);
-    if pending {
-        tables.close(session_id, request_id);
-    }
-    pending
 }
 
 /// The run a request or a block belongs to: the helper's child run by its `agent_id`, else the

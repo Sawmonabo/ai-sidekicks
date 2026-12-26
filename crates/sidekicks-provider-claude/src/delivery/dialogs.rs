@@ -50,7 +50,7 @@ use crate::session::errors::ClaudeSessionError;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::ClaudeControlRequest;
 use crate::session::transport::declarations::ClaudeOfferedModel;
-use crate::session::transport::inbound::ClaudeUserDialog;
+use crate::session::transport::inbound::{ClaudeInboundRequestId, ClaudeUserDialog};
 use crate::session::transport::user_message::{ClaudeWriteAttempt, ClaudeWriteDelivery};
 
 // The models a switch off Fable moves to, in the order Claude Code tries them.
@@ -82,7 +82,7 @@ pub(crate) struct ClaudeDialogSession<'a> {
 #[derive(Clone)]
 struct HeldDialog {
     kind: ClaudeDialogKind,
-    request_id: String,
+    request_id: ClaudeInboundRequestId,
     session_id: SessionId,
     run: ClaudeBoundRun,
     // The refused model, which a refusal's failure names.
@@ -184,7 +184,7 @@ impl<P: ClaudeDialogPorts> ClaudeProviderDialogs<P> {
     pub(crate) async fn take_dialog(
         &self,
         session: &ClaudeDialogSession<'_>,
-        request_id: String,
+        request_id: ClaudeInboundRequestId,
         dialog: &ClaudeUserDialog,
         run: ClaudeBoundRun,
     ) {
@@ -198,7 +198,7 @@ impl<P: ClaudeDialogPorts> ClaudeProviderDialogs<P> {
             .seen()
             .entry(session.session_id)
             .or_default()
-            .insert(request_id.clone())
+            .insert(request_id.wire.clone())
         {
             return;
         }
@@ -350,7 +350,11 @@ impl<P: ClaudeDialogPorts> ClaudeProviderDialogs<P> {
         let held = {
             let mut held_by_run = self.lock();
             match held_by_run.get(&params.run_id) {
-                Some(held) if held.kind == kind && held.session_id == session.session_id => {
+                Some(held)
+                    if held.kind == kind
+                        && held.session_id == session.session_id
+                        && !held.request_id.withdrawn.is_cancelled() =>
+                {
                     held_by_run.remove(&params.run_id)
                 }
                 Some(_) | None => None,
@@ -366,7 +370,7 @@ impl<P: ClaudeDialogPorts> ClaudeProviderDialogs<P> {
             match self.write_answer(session, &held, answer.clone()).await {
                 Ok(()) => return Ok(self.answered(params, &held)),
                 Err(DialogWriteFailure::Unsent(cause)) => {
-                    self.restore(held);
+                    self.restore(held).await;
                     return Err(ClaudeSessionError::InputUnwritable(cause).into());
                 }
                 Err(DialogWriteFailure::Indeterminate(_)) => {}
@@ -378,11 +382,16 @@ impl<P: ClaudeDialogPorts> ClaudeProviderDialogs<P> {
                 self.restore(HeldDialog {
                     is_unsettled: true,
                     ..held
-                });
+                })
+                .await;
                 return Err(failure);
             }
         };
-        if !pending.contains(&held.request_id) {
+        if held.request_id.withdrawn.is_cancelled() {
+            self.record_settled_by_provider(&held).await;
+            return Ok(AnswerProviderChoiceResult::NotPending {});
+        }
+        if !pending.contains(&held.request_id.wire) {
             // Claude Code took an answer: this one, or an earlier one that got no reply back.
             return Ok(if held.is_unsettled {
                 AnswerProviderChoiceResult::NotPending {}
@@ -393,14 +402,15 @@ impl<P: ClaudeDialogPorts> ClaudeProviderDialogs<P> {
         match self.write_answer(session, &held, answer).await {
             Ok(()) => Ok(self.answered(params, &held)),
             Err(DialogWriteFailure::Unsent(cause)) => {
-                self.restore(held);
+                self.restore(held).await;
                 Err(ClaudeSessionError::InputUnwritable(cause).into())
             }
             Err(DialogWriteFailure::Indeterminate(cause)) => {
                 self.restore(HeldDialog {
                     is_unsettled: true,
                     ..held
-                });
+                })
+                .await;
                 Err(unanswered_write(cause))
             }
         }
@@ -470,7 +480,8 @@ impl<P: ClaudeDialogPorts> ClaudeProviderDialogs<P> {
         let held = {
             let mut held_by_run = self.lock();
             let run_id = held_by_run.iter().find_map(|(run_id, held)| {
-                (held.session_id == session_id && held.request_id == request_id).then_some(*run_id)
+                (held.session_id == session_id && held.request_id.wire == request_id)
+                    .then_some(*run_id)
             });
             run_id.and_then(|run_id| held_by_run.remove(&run_id))
         };
@@ -540,8 +551,16 @@ impl<P: ClaudeDialogPorts> ClaudeProviderDialogs<P> {
     }
 
     // Holds a choice again after a failed write, unless a newer dialog took the run since.
-    fn restore(&self, held: HeldDialog) {
-        self.lock().entry(held.run.run_id).or_insert(held);
+    async fn restore(&self, held: HeldDialog) {
+        {
+            let mut held_by_run = self.lock();
+            if !held.request_id.withdrawn.is_cancelled() {
+                held_by_run.entry(held.run.run_id).or_insert(held);
+                return;
+            }
+        }
+        // A withdrawal while the writer held the choice found no entry to settle.
+        self.record_settled_by_provider(&held).await;
     }
 
     // The answer was taken: an edit of a refusal ends the run refused, which the engine writes, so
@@ -603,11 +622,11 @@ impl<P: ClaudeDialogPorts> ClaudeProviderDialogs<P> {
                 Ok(())
             }
             Err(DialogWriteFailure::Unsent(cause)) => {
-                self.restore(held);
+                self.restore(held).await;
                 Err(ClaudeSessionError::InputUnwritable(cause).into())
             }
             Err(DialogWriteFailure::Indeterminate(cause)) => {
-                self.restore(held);
+                self.restore(held).await;
                 Err(unanswered_write(cause))
             }
         }

@@ -18,6 +18,7 @@ use sidekicks_std::scheduler::ScheduledJobHandle;
 
 use crate::hooks::callbacks::ClaudeToolCapture;
 use crate::hooks::stopped_helpers::ClaudeStoppedHelpers;
+use crate::session::transport::inbound::ClaudeInboundRequestId;
 
 /// The reason a held helper's call is denied with before Claude Code's own bound would end the
 /// hold, which the helper reads; the call it makes again is held anew.
@@ -87,7 +88,7 @@ pub(crate) enum ClaudePauseAnswer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ClaudeReleasedCallback {
     /// The callback's request id.
-    pub(crate) request_id: String,
+    pub(crate) request_id: ClaudeInboundRequestId,
     /// Its answer.
     pub(crate) answer: ClaudeHookAnswer,
     /// The capture its call takes before the answer, an edit's copy or a command's window; set
@@ -97,7 +98,7 @@ pub(crate) struct ClaudeReleasedCallback {
 
 // One callback a paused helper's pause holds, with the capture its call takes.
 struct ClaudeHeldCallback {
-    request_id: String,
+    request_id: ClaudeInboundRequestId,
     capture: Option<ClaudeToolCapture>,
 }
 
@@ -245,7 +246,7 @@ impl ClaudeRunPauses {
         &mut self,
         session_id: &SessionId,
         agent_id: Option<&str>,
-        request_id: &str,
+        request_id: &ClaudeInboundRequestId,
         capture: &mut Option<ClaudeToolCapture>,
     ) -> ClaudePauseAnswer {
         if let Some(denial) = self
@@ -266,7 +267,7 @@ impl ClaudeRunPauses {
             return ClaudePauseAnswer::Answer(ClaudeHookAnswer::Pass);
         }
         let held = ClaudeHeldCallback {
-            request_id: request_id.to_owned(),
+            request_id: request_id.clone(),
             capture: capture.take(),
         };
         let has_taken_effect = self
@@ -429,7 +430,7 @@ impl ClaudeRunPauses {
     /// captured.
     pub(crate) fn withdraw_callback(&mut self, session_id: &SessionId, request_id: &str) {
         self.helper_pauses
-            .withdraw_held(session_id, |held| held.request_id == request_id);
+            .withdraw_held(session_id, |held| held.request_id.wire == request_id);
     }
 
     /// Forgets a session whose process is gone; its holds went with it.
@@ -503,6 +504,7 @@ mod tests {
 
     use super::{ClaudeHookAnswer, ClaudeReleasedCallback, ClaudeResumedHelper, ClaudeRunPauses};
     use crate::hooks::callbacks::ClaudeToolCapture;
+    use crate::session::transport::inbound::ClaudeInboundRequestId;
 
     // An edit to `path` by the call `tool_call_id` in the fixed session.
     fn edit_of(path: &str, tool_call_id: &str) -> EditCheckpointRequest {
@@ -524,8 +526,10 @@ mod tests {
         pauses.pause_helper(&session_id, "helper");
         let mut first = Some(ClaudeToolCapture::Edit(edit_of("/work/a.rs", "toolu_1")));
         let mut second = Some(ClaudeToolCapture::Edit(edit_of("/work/b.rs", "toolu_2")));
-        pauses.answer_before_tool(&session_id, Some("helper"), "r1", &mut first);
-        pauses.answer_before_tool(&session_id, Some("helper"), "r2", &mut second);
+        let r1 = ClaudeInboundRequestId::new("r1".to_owned());
+        let r2 = ClaudeInboundRequestId::new("r2".to_owned());
+        pauses.answer_before_tool(&session_id, Some("helper"), &r1, &mut first);
+        pauses.answer_before_tool(&session_id, Some("helper"), &r2, &mut second);
         assert_eq!((first, second), (None, None));
 
         pauses.withdraw_callback(&session_id, "r1");
@@ -534,7 +538,7 @@ mod tests {
             pauses.resume_helper(&session_id, "helper", None),
             ClaudeResumedHelper {
                 released: vec![ClaudeReleasedCallback {
-                    request_id: "r2".to_owned(),
+                    request_id: r2,
                     answer: ClaudeHookAnswer::Pass,
                     capture: Some(ClaudeToolCapture::Edit(edit_of("/work/b.rs", "toolu_2"))),
                 }],

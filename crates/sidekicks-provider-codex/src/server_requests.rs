@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
+use sidekicks_contracts::jsonrpc::message::JsonRpcId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -143,8 +144,10 @@ pub(crate) enum CodexServerRequestDecision {
 /// One routed ask as the daemon's responder sees it.
 #[derive(Debug)]
 pub(crate) struct CodexInboundServerRequest {
-    /// An opaque key for this delivery. Only the original connection maps it to a wire id.
+    /// The delivery key accepted by the original connection for an answer.
     pub(crate) request_id: String,
+    /// The service's id, used only to recognize a question after reconnecting.
+    pub(crate) wire_id: JsonRpcId,
     /// The routed method.
     pub(crate) method: CodexRoutedMethod,
     /// Who answers it.

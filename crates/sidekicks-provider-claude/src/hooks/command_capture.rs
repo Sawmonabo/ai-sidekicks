@@ -30,6 +30,7 @@ use crate::command_shape::bash_line_text;
 use crate::hooks::callbacks::answer_claude_request;
 use crate::hooks::pause::ClaudeHookAnswer;
 use crate::session::transport::channel::ClaudeProcessChannel;
+use crate::session::transport::inbound::ClaudeInboundRequestId;
 use crate::spawn::settings::CLAUDE_SHELL_TOOL_NAME;
 
 mod permission;
@@ -302,7 +303,7 @@ impl ClaudeCommandWindows {
         opening: ClaudeCommandOpening,
         channel: &dyn ClaudeProcessChannel,
         provider_account_id: &ProviderAccountId,
-        request_id: String,
+        request_id: ClaudeInboundRequestId,
     ) {
         let ClaudeCommandOpening { session_id, target } = opening;
         if let Some((target, unrun)) = target {

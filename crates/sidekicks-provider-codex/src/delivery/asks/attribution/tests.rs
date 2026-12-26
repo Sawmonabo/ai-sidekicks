@@ -1,6 +1,7 @@
 use rstest::rstest;
 use serde_json::json;
 use serde_json::value::RawValue;
+use sidekicks_contracts::jsonrpc::message::JsonRpcId;
 use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_provider::driver::test_registry::new_run_id;
 
@@ -93,6 +94,7 @@ async fn a_helpers_ask_is_attributed_to_its_own_run(
     };
     let request = CodexInboundServerRequest {
         request_id: "1".to_owned(),
+        wire_id: JsonRpcId::Number(1.into()),
         method: CodexRoutedMethod::CommandExecutionApproval,
         ask_kind: CodexAskKind::Approval,
         params: RawValue::from_string(params.to_string()).expect("the params are JSON"),

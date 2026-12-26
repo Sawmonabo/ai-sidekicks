@@ -4,9 +4,10 @@
 //! folder unless a read needs another. Each is closed once its reads are done, as a session closes.
 //! A stopped conversation's rename starts the same short process, resuming that conversation.
 
+use std::collections::HashSet;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use secrecy::SecretString;
 use serde::Deserialize;
@@ -23,14 +24,15 @@ use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::session_control::{SubagentDefinition, SubagentPolicy};
 use sidekicks_provider::lenient_json::{read_is_non_empty_text, read_lenient};
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
-use tokio::sync::{Mutex, mpsc};
+use sidekicks_std::mutex_lock::lock;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::hooks::registration::compose_claude_initialize_request;
 use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{
-    ClaudeCodeProcess, ClaudeProcessEnd, ClaudeProcessLaunch, ClaudeProcessListener,
-    ClaudeStreamFrame,
+    CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeCodeProcess, ClaudeProcessEnd, ClaudeProcessLaunch,
+    ClaudeProcessListener, ClaudeProcessOutput, ClaudeStreamFrame,
 };
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::channel::ClaudeProcessChannel;
@@ -74,20 +76,33 @@ const CLAUDE_NO_SIGN_IN_SOURCE: &str = "none";
 /// Claude Code's own word for a claude.ai subscription's sign-in, as its `auth status` names it.
 pub(crate) const CLAUDE_SUBSCRIPTION_SOURCE: &str = "claude.ai";
 
+// Short reads can wait on control replies before draining their stream. Bound small arrivals
+// and outstanding IDs separately by count, and their combined bytes by one maximum line.
+const SHORT_PROCESS_PENDING_LIMIT: usize = 256;
+
+/// Each queued arrival holds its share of the byte budget until it is read.
+pub(crate) type ClaudeShortProcessMessage =
+    (ClaudeShortProcessArrival, Option<OwnedSemaphorePermit>);
+
 /// What one short process wrote, in the order read.
 pub(crate) enum ClaudeShortProcessArrival {
     /// A stream frame.
     Frame(Box<ClaudeStreamFrame>),
     /// A request it waits on, or its withdrawal of one.
     Request(ClaudeInboundRequestEvent),
+    /// The stream exceeded its pending output limit. No further arrivals follow.
+    Overflow(ClaudeLaunchError),
     /// Its end.
     Exit,
 }
 
 /// Hands each arrival of a short process to the one reading it, until that reader is gone.
 pub(crate) struct ForwardedArrivals {
-    sender: mpsc::UnboundedSender<ClaudeShortProcessArrival>,
-    is_reader_gone: AtomicBool,
+    sender: mpsc::Sender<ClaudeShortProcessMessage>,
+    output: ClaudeProcessOutput,
+    bytes: Arc<Semaphore>,
+    // The sole stdout reader admits and hands off one arrival at a time.
+    admitted: std::sync::Mutex<Option<OwnedSemaphorePermit>>,
 }
 
 /// A short process and what it writes.
@@ -95,7 +110,7 @@ pub(crate) struct ClaudeShortProcess {
     /// The process.
     pub(crate) process: Arc<ClaudeCodeProcess>,
     /// What it writes, in order; one reader at a time.
-    pub(crate) arrivals: Mutex<mpsc::UnboundedReceiver<ClaudeShortProcessArrival>>,
+    pub(crate) arrivals: Mutex<mpsc::Receiver<ClaudeShortProcessMessage>>,
 }
 
 // The members of an `initialize` reply's `account` the sign-in probe reads.
@@ -136,25 +151,31 @@ pub(crate) struct ClaudeSignInSources {
 
 impl ForwardedArrivals {
     /// A listener forwarding to the receiver it comes with.
-    pub(crate) fn open() -> (
-        Arc<Self>,
-        mpsc::UnboundedReceiver<ClaudeShortProcessArrival>,
-    ) {
-        let (sender, arrivals) = mpsc::unbounded_channel();
+    pub(crate) fn open() -> (Arc<Self>, mpsc::Receiver<ClaudeShortProcessMessage>) {
+        Self::for_output(ClaudeProcessOutput::OrderedStream)
+    }
+
+    fn for_output(
+        output: ClaudeProcessOutput,
+    ) -> (Arc<Self>, mpsc::Receiver<ClaudeShortProcessMessage>) {
+        // One extra slot for the terminal overflow or exit, even when the stream is full.
+        let (sender, mut arrivals) = mpsc::channel(SHORT_PROCESS_PENDING_LIMIT + 1);
+        if output == ClaudeProcessOutput::ControlReplies {
+            arrivals.close();
+        }
         let forwarded = Self {
             sender,
-            is_reader_gone: AtomicBool::new(false),
+            output,
+            bytes: Arc::new(Semaphore::new(CLAUDE_OUTPUT_LINE_MAX_BYTES)),
+            admitted: std::sync::Mutex::default(),
         };
         (Arc::new(forwarded), arrivals)
     }
 
-    // Hands `arrival` on; once the reader is gone, says so once and drops every later arrival.
+    // A reader can finish between selecting the output and handing it the next arrival.
     fn forward(&self, arrival: ClaudeShortProcessArrival) {
-        if self.is_reader_gone.load(Ordering::Relaxed) {
-            return;
-        }
-        if self.sender.send(arrival).is_err() && !self.is_reader_gone.swap(true, Ordering::Relaxed)
-        {
+        let bytes = lock(&self.admitted).take();
+        if self.sender.try_send((arrival, bytes)).is_err() {
             tracing::debug!(
                 "a short Claude Code process wrote after its reads ended; its later output is \
                  dropped"
@@ -164,6 +185,45 @@ impl ForwardedArrivals {
 }
 
 impl ClaudeProcessListener for ForwardedArrivals {
+    fn output(&self) -> ClaudeProcessOutput {
+        if self.sender.is_closed() {
+            ClaudeProcessOutput::ControlReplies
+        } else {
+            self.output
+        }
+    }
+
+    fn admit_arrival(
+        &self,
+        bytes: usize,
+        requests: &mut dyn ExactSizeIterator<Item = &String>,
+        hooks: &HashSet<String>,
+    ) -> ControlFlow<()> {
+        if self.sender.capacity() > 1
+            && requests.len() + hooks.len() <= SHORT_PROCESS_PENDING_LIMIT
+            && let Ok(count) = u32::try_from(bytes)
+            && let Ok(permit) = Arc::clone(&self.bytes).try_acquire_many_owned(count)
+            && requests
+                .map(String::len)
+                .chain(hooks.iter().map(String::len))
+                .fold(0, usize::saturating_add)
+                <= self.bytes.available_permits()
+        {
+            *lock(&self.admitted) = Some(permit);
+            return ControlFlow::Continue(());
+        }
+        if self.sender.is_closed() {
+            return ControlFlow::Continue(());
+        }
+        self.bytes.close();
+        self.forward(ClaudeShortProcessArrival::Overflow(
+            ClaudeLaunchError::Unanswered {
+                what: "the short read before its pending output limit was reached".to_owned(),
+            },
+        ));
+        ControlFlow::Break(())
+    }
+
     fn take_frame(&self, frame: ClaudeStreamFrame) {
         self.forward(ClaudeShortProcessArrival::Frame(Box::new(frame)));
     }
@@ -173,7 +233,9 @@ impl ClaudeProcessListener for ForwardedArrivals {
     }
 
     fn take_exit(&self, _end: ClaudeProcessEnd) {
-        self.forward(ClaudeShortProcessArrival::Exit);
+        if !self.bytes.is_closed() && !self.sender.is_closed() {
+            self.forward(ClaudeShortProcessArrival::Exit);
+        }
     }
 
     fn is_turn_ending(&self, _frame: &ClaudeStreamFrame) -> bool {
@@ -215,23 +277,43 @@ impl ClaudeProcessLauncher {
 
 impl ClaudeShortProcess {
     /// Starts `executable` with `arguments` in `working_folder`, under `provider_account_id`'s
-    /// account where given, handed `token` where given and else the account's sealed one, with a
-    /// short process's settings and every hook of the person's off. Fails as the launcher's start
-    /// does.
+    /// account where given. The supplied token takes precedence over the account's sealed one.
+    /// Only control replies are read. The person's hooks are off.
+    /// Fails as the launcher's start does.
     pub(crate) async fn start(
         launcher: &ClaudeProcessLauncher,
+        executable: &ResolvedProviderExecutable,
+        arguments: Vec<String>,
+        working_folder: PathBuf,
+        provider_account_id: Option<ProviderAccountId>,
+        token: Option<SecretString>,
+        pack: Option<&sidekicks_provider::driver::session_pack::SkillPack>,
+    ) -> Result<Self, ClaudeLaunchError> {
+        let launch = Self::compose_launch(
+            executable,
+            arguments,
+            working_folder,
+            provider_account_id,
+            token,
+            pack,
+        );
+        Self::open(launcher, launch, ClaudeProcessOutput::ControlReplies).await
+    }
+
+    /// Prepare a short process in default mode before choosing how to read its output.
+    pub(crate) fn compose_launch(
         executable: &ResolvedProviderExecutable,
         mut arguments: Vec<String>,
         working_folder: PathBuf,
         provider_account_id: Option<ProviderAccountId>,
         token: Option<SecretString>,
         pack: Option<&sidekicks_provider::driver::session_pack::SkillPack>,
-    ) -> Result<Self, ClaudeLaunchError> {
+    ) -> ClaudeProcessLaunch {
         let mut settings = ClaudeSpawnSettings::short_process();
         if let Some(pack) = pack {
             crate::session_pack::apply_pack(pack, &mut arguments, &mut settings);
         }
-        let launch = ClaudeProcessLaunch {
+        Self::in_default_mode(ClaudeProcessLaunch {
             guest: executable.guest.clone(),
             start: executable.start.clone(),
             arguments,
@@ -243,8 +325,7 @@ impl ClaudeShortProcess {
             account: ClaudeProcessAccount::new(provider_account_id),
             token,
             telemetry_target: None,
-        };
-        Self::launch(launcher, launch).await
+        })
     }
 
     /// Starts `executable` with `arguments` in `working_folder`, resuming the conversation
@@ -276,25 +357,35 @@ impl ClaudeShortProcess {
         Self::launch(launcher, launch).await
     }
 
-    /// Starts `launch` in Claude Code's default mode, which no `defaultMode` in a settings file of
-    /// the home it runs on moves, its stream's frames kept for the reads that wait on them. Fails
-    /// as the launcher's start does.
+    /// Start a control read in Claude Code's default permission mode, regardless of the
+    /// home's settings. Fails as the launcher's start does.
     pub(crate) async fn launch(
         launcher: &ClaudeProcessLauncher,
-        mut launch: ClaudeProcessLaunch,
+        launch: ClaudeProcessLaunch,
     ) -> Result<Self, ClaudeLaunchError> {
+        Self::open(
+            launcher,
+            Self::in_default_mode(launch),
+            ClaudeProcessOutput::ControlReplies,
+        )
+        .await
+    }
+
+    fn in_default_mode(mut launch: ClaudeProcessLaunch) -> ClaudeProcessLaunch {
         launch.arguments.extend([
             "--permission-mode".to_owned(),
             <&str>::from(ClaudePermissionMode::Default).to_owned(),
         ]);
-        Self::open(launcher, launch).await
+        launch
     }
 
-    async fn open(
+    /// Start the prepared launch with the output its caller consumes. Propagate launch failures.
+    pub(crate) async fn open(
         launcher: &ClaudeProcessLauncher,
         launch: ClaudeProcessLaunch,
+        output: ClaudeProcessOutput,
     ) -> Result<Self, ClaudeLaunchError> {
-        let (listener, arrivals) = ForwardedArrivals::open();
+        let (listener, arrivals) = ForwardedArrivals::for_output(output);
         let process = launcher.start(launch, listener, None).await?;
         Ok(Self {
             process,
@@ -351,9 +442,23 @@ impl ClaudeShortProcess {
             .response)
     }
 
+    /// Ends ordered reads, including after a control request failed. Report a queued overflow
+    /// in preference to the process exit it caused.
+    pub(super) async fn finish_arrivals(&self) -> Result<(), ClaudeLaunchError> {
+        let mut arrivals = self.arrivals.lock().await;
+        arrivals.close();
+        while let Ok((arrival, _)) = arrivals.try_recv() {
+            if let ClaudeShortProcessArrival::Overflow(error) = arrival {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     /// Closes the process as a session closes: its input closed, then stopped past the request
     /// deadline.
     pub(crate) async fn close(self) {
+        drop(self.arrivals);
         self.process.close().await;
     }
 }
@@ -572,6 +677,7 @@ pub(crate) async fn read_claude_model_catalog(
             token: None,
             telemetry_target: None,
         },
+        ClaudeProcessOutput::ControlReplies,
     )
     .await?;
     let read = async {

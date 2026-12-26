@@ -428,15 +428,10 @@ impl ConnectionShared {
         params: Box<RawValue>,
     ) -> BoxFuture<'static, ()> {
         let key = mint_uuid_v7().to_string();
-        let request = CodexInboundServerRequest {
-            request_id: key.clone(),
-            method,
-            ask_kind: method.classify_ask(&params),
-            params: params.clone(),
-        };
+        let routed_params = params.clone();
         let id: Arc<RawValue> = Arc::from(id);
         let withdrawn = CancellationToken::new();
-        let (replaced, reservation) = {
+        let (replaced, reservation, wire_id) = {
             let mut state = self.lock_state();
             if state.close_reason.is_some() || self.retired.is_cancelled() {
                 return Box::pin(std::future::ready(()));
@@ -490,11 +485,18 @@ impl ConnectionShared {
                     on_sent: None,
                 },
             );
-            (replaced, reservation)
+            (replaced, reservation, wire_id)
         };
         if let Some(replaced) = replaced {
             self.events.held_requests_dropped(vec![replaced]);
         }
+        let request = CodexInboundServerRequest {
+            request_id: key.clone(),
+            wire_id,
+            method,
+            ask_kind: method.classify_ask(&routed_params),
+            params: routed_params,
+        };
         let decision = self
             .responder
             .as_ref()

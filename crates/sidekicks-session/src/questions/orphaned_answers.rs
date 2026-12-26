@@ -36,8 +36,11 @@ use sidekicks_store::database::stored_column::{optional_text_column, text_column
 
 use crate::questions::answer_text::{compose_answer_text, compose_close_text};
 use crate::questions::resolve::asked_pages;
+use crate::questions::schema::QuestionState;
 use crate::questions::service::{HeldRequestAnswerer, QuestionError, QuestionsService};
-use crate::questions::store::{read_asked, read_unsettled_held_questions};
+use crate::questions::store::{
+    QuestionRecovery, RecoveryMatches, RecoveryTarget, read_asked, read_unsettled_held_questions,
+};
 
 const INSERT_ORPHANED_ANSWER_SQL: &str = "INSERT INTO question_orphaned_answers
     (question_id, session_id, run_id, answer, close, recorded_at)
@@ -243,13 +246,30 @@ impl QuestionsService {
     /// Whether `run_id` holds a question its agent waits on that the person has not answered yet,
     /// open or waiting for the run. Fails as the read fails.
     pub async fn has_open_question(&self, run_id: RunId) -> Result<bool, QuestionError> {
-        let unsettled = self
-            .reads
+        self.has_held_question(run_id, |_| true).await
+    }
+
+    /// Only an open question can be answered before continuing a held run. A queued
+    /// question needs the run to resume before it can open.
+    pub async fn has_answerable_question(&self, run_id: RunId) -> Result<bool, QuestionError> {
+        self.has_held_question(run_id, |state| state == QuestionState::Open)
+            .await
+    }
+
+    async fn has_held_question(
+        &self,
+        run_id: RunId,
+        matches: fn(QuestionState) -> bool,
+    ) -> Result<bool, QuestionError> {
+        self.reads
             .read(ReadLength::Short, move |reader| {
-                Ok::<_, QuestionError>(read_unsettled_held_questions(reader, &run_id)?)
+                Ok::<_, QuestionError>(
+                    read_unsettled_held_questions(reader, &run_id)?
+                        .iter()
+                        .any(|question| matches(question.state)),
+                )
             })
-            .await?;
-        Ok(!unsettled.is_empty())
+            .await
     }
 
     /// Every orphaned answer or close the session's runs' continues still owe, oldest first: one
@@ -346,60 +366,66 @@ impl QuestionsService {
             .await?)
     }
 
-    /// Hands the oldest orphaned reply of `run_id` to a question of `input_digest`'s pages, that
-    /// no question asked again took yet, to `request_id` through `answered_by`, its mark claimed
-    /// first: the answers, or a tool server's form closed as `decline` or `cancel` that no
-    /// continue told the agent. Answers the
-    /// question it replied to, or `None` where no such reply is kept. Fails as the read, the claim
-    /// or the hand fails; a hand that fails after its claim is not repeated.
+    /// Rank plain and secret replies together, leaving secret values in memory
+    /// until the live request claims one.
+    pub(super) async fn read_orphaned_replies(
+        &self,
+        recovery: QuestionRecovery,
+    ) -> Result<(RecoveryMatches, HashMap<QuestionId, QuestionReply>), QuestionError> {
+        let run_id = recovery.run_id;
+        let mut candidates = self
+            .orphaned_secrets
+            .call_candidates(run_id, &recovery.input_digest);
+        self.reads
+            .read(ReadLength::Short, move |reader| {
+                let rows = reader
+                    .prepare_cached(ORPHANED_CALL_ANSWERS_SQL)?
+                    .query_map(
+                        named_params! {
+                            "@runId": run_id.text().as_str(),
+                            "@inputDigest": recovery.input_digest.as_str(),
+                        },
+                        |row| {
+                            let question_id = text_column(row, 0, |text| QuestionId::new(&text))?;
+                            let close: Option<QuestionClose> =
+                                optional_text_column(row, 2, |text| {
+                                    serde_json::from_value(Value::String(text))
+                                })?;
+                            let reply = match close {
+                                Some(close) => QuestionReply::Close(close),
+                                None => QuestionReply::Answers(text_column(row, 1, |text| {
+                                    serde_json::from_str(&text)
+                                })?),
+                            };
+                            let recorded_at: String = row.get(3)?;
+                            candidates.push((recorded_at, question_id));
+                            Ok((question_id, reply))
+                        },
+                    )?
+                    .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+                candidates.sort();
+                let matching = recovery.matching_requests(
+                    reader,
+                    candidates.into_iter().map(|(_, id)| Ok(id)),
+                    RecoveryTarget::OrphanedReply,
+                )?;
+                Ok::<_, QuestionError>((matching, rows))
+            })
+            .await
+    }
+
+    /// Send one matching orphaned reply to the driver's current delivery.
+    /// Fails on claim or delivery. A failed delivery after the claim is never repeated.
     pub(super) async fn hand_orphaned_answer(
         &self,
-        run_id: RunId,
         request_id: &str,
-        input_digest: Sha256Hex,
-        answered_by: &HeldRequestAnswerer,
+        run_id: RunId,
+        matching: Vec<QuestionId>,
+        rows: &mut HashMap<QuestionId, QuestionReply>,
     ) -> Result<Option<QuestionId>, QuestionError> {
-        let mut candidates = self.orphaned_secrets.call_candidates(run_id, &input_digest);
-        let mut rows = self
-            .reads
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, QuestionError>(
-                    reader
-                        .prepare_cached(ORPHANED_CALL_ANSWERS_SQL)?
-                        .query_map(
-                            named_params! {
-                                "@runId": run_id.text().as_str(),
-                                "@inputDigest": input_digest.as_str(),
-                            },
-                            |row| {
-                                let question_id =
-                                    text_column(row, 0, |text| QuestionId::new(&text))?;
-                                let close: Option<QuestionClose> =
-                                    optional_text_column(row, 2, |text| {
-                                        serde_json::from_value(Value::String(text))
-                                    })?;
-                                let reply = match close {
-                                    Some(close) => QuestionReply::Close(close),
-                                    None => QuestionReply::Answers(text_column(row, 1, |text| {
-                                        serde_json::from_str(&text)
-                                    })?),
-                                };
-                                let recorded_at: String = row.get(3)?;
-                                Ok((question_id, (recorded_at, reply)))
-                            },
-                        )?
-                        .collect::<rusqlite::Result<HashMap<_, _>>>()?,
-                )
-            })
-            .await?;
-        candidates.extend(
-            rows.iter()
-                .map(|(question_id, (recorded_at, _))| (recorded_at.clone(), *question_id)),
-        );
-        candidates.sort_by(|(left, _), (right, _)| left.cmp(right));
-        for (_, question_id) in candidates {
+        for question_id in matching {
             let reply = match rows.remove(&question_id) {
-                Some((_, reply)) => {
+                Some(reply) => {
                     if !CALL_HAND
                         .claim_while(
                             &self.writer,
@@ -417,10 +443,13 @@ impl QuestionsService {
                     None => continue,
                 },
             };
-            // The question is settled already, so a tool server that keeps the reply for its next
-            // ask leaves nothing to settle when that ask takes it.
-            self.send_reply(run_id, request_id.to_owned(), answered_by, reply)
-                .await?;
+            self.send_reply(
+                run_id,
+                request_id.to_owned(),
+                &HeldRequestAnswerer::Driver,
+                reply,
+            )
+            .await?;
             return Ok(Some(question_id));
         }
         Ok(None)

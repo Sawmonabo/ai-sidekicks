@@ -1,12 +1,9 @@
 //! The question record's intake from the drivers: a question a provider asks is recorded open in
 //! one write, which moves its run to `waitingForInput` when its agent waits, and a question the
 //! provider withdraws is canceled in one write that moves its run back to `running`; one waiting
-//! for its run is canceled with the run unmoved. The provider's request id is held in memory for
-//! the reply and kept on the record with the digest of its pages, so a request its provider sends
-//! again after the daemon's restart, under the same id or a new one, is held again for its open
-//! question, with no second record and the run unmoved; one whose question was answered or closed
-//! meanwhile is handed the orphaned reply once. A workflow wait's question is recorded open once
-//! per wait.
+//! for its run is canceled with the run unmoved. Replies and withdrawals use the live delivery.
+//! A driver's stable request id prioritizes matching pages after restart, so the new delivery
+//! can take an unsettled card or an orphaned reply once. A workflow question opens once per wait.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -23,7 +20,6 @@ use sidekicks_contracts::question::{
     QuestionClose, QuestionId, QuestionPrompt, QuestionResolveResponse, RunQuestionAskedPayload,
     WaitQuestionAskedPayload,
 };
-use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::{InterventionState, InterventionType};
 use sidekicks_contracts::run::state::RunState;
@@ -39,7 +35,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::port::question::{
     ProviderQuestion, ProviderQuestionWithdrawal, QuestionPort, ToolServerQuestionAnswer,
-    WaitingQuestionOpening,
+    WaitingQuestionOpening, is_tool_server_request_id,
 };
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_std::keyed_lock::KeyedLock;
@@ -61,8 +57,8 @@ use crate::driver_resolution::LiveRunDriverError;
 use crate::questions::orphaned_answers::OrphanedSecretAnswers;
 use crate::questions::schema::QuestionState;
 use crate::questions::store::{
-    insert_question_statement, question_input_digest, read_open_questions_asked_again,
-    read_open_wait_question, read_question, read_unsettled_among,
+    QuestionRecovery, insert_question_statement, question_input_digest, read_open_wait_question,
+    read_question, read_unsettled_among,
 };
 use crate::questions::waits::QuestionWaits;
 use crate::run::engine::RunEngine;
@@ -73,7 +69,7 @@ use crate::run::state_change::{RunStateChange, RunWriteCompanions};
 pub mod test_fixture;
 
 /// The statements [`QuestionsService`] prepares on a read connection: a record, its pages,
-/// whether its run has an interrupt recorded, which held questions are still open, the open
+/// whether its run has an interrupt recorded, which held questions are still open, the unsettled
 /// questions a request sent again returns to, the orphaned answers a question asked again takes,
 /// the orphaned answers a session's continues owe, a session's open questions that came on a
 /// request, a workflow wait's question and the session's current cards.
@@ -100,7 +96,7 @@ pub(super) struct HeldRequest {
     pub(super) session_id: SessionId,
     /// The run that holds it.
     pub(super) run_id: RunId,
-    /// The provider's own request id.
+    /// The current delivery for the answer and withdrawal.
     pub(super) request_id: String,
     /// Who sends the answer on.
     pub(super) answered_by: HeldRequestAnswerer,
@@ -312,6 +308,7 @@ impl QuestionsService {
             question_id,
             session_id,
             run_id: None,
+            answer_mapping_digest: None,
             wait_id,
             state: None,
             form_schema,
@@ -368,11 +365,9 @@ impl QuestionsService {
     /// agent waits or it waits for its run, from before its record's write: a withdrawal that
     /// lands meanwhile finds the hold, waits on this question's lock for the record, and settles
     /// it. A refused open falls back to the waiting record under the same id and lock, its hold
-    /// kept. An open one its agent waits on, whose request no held question has, that the run's
-    /// open question came on or asks that question's pages, is that question asked again: its
-    /// request is held for it, with no second record and the run unmoved; where the run's question
-    /// of those pages was answered while no request held it, the orphaned answer goes to this
-    /// request once, with nothing recorded. Answers the id and the state recorded; fails as the
+    /// kept. The same pages and answer mapping can reattach an unheld open or waiting card.
+    /// An orphaned answer needs no new card, even while another question waits in line.
+    /// Returns the id and the state recorded. Fails as the
     /// read, the draft, the move, the write or the orphaned answer's hand fails, the hold let go.
     pub(super) async fn record(
         &self,
@@ -384,6 +379,8 @@ impl QuestionsService {
             session_id,
             run_id,
             request_id,
+            recovery_request_id,
+            answer_mapping_digest,
             questions,
             is_agent_waiting,
             is_tool_server_form,
@@ -397,34 +394,36 @@ impl QuestionsService {
             }
             QuestionRecording::WaitingForRun => QuestionAskedState::WaitingForRun,
         };
-        if state == QuestionAskedState::Open && is_agent_waiting {
-            let input_digest = question_input_digest(questions.as_slice());
-            let asked_again = match self
-                .hold_open_question(
-                    session_id,
-                    run_id,
-                    &request_id,
-                    input_digest.as_ref(),
-                    &answered_by,
-                )
-                .await?
-            {
-                Some(question_id) => Some(question_id),
-                None => match input_digest {
-                    Some(input_digest) => {
-                        self.hand_orphaned_answer(run_id, &request_id, input_digest, &answered_by)
-                            .await?
-                    }
-                    None => None,
-                },
+        // Only the tool-server client can mint ids that restart cleanup withdraws.
+        let provider_request_id = match &answered_by {
+            HeldRequestAnswerer::Driver => {
+                let id = recovery_request_id.unwrap_or_else(|| request_id.clone());
+                FreeFormText::new(id)
+                    .ok()
+                    .filter(|id| !is_tool_server_request_id(id.as_str()))
+            }
+            HeldRequestAnswerer::ToolServerTask(_) => FreeFormText::new(request_id.clone()).ok(),
+        };
+        if is_agent_waiting
+            && matches!(answered_by, HeldRequestAnswerer::Driver)
+            && self.held_question_of(session_id, &request_id).is_none()
+            && let Some(mapping) = &answer_mapping_digest
+            && let Some(input_digest) = question_input_digest(questions.as_slice())
+        {
+            let recovery = QuestionRecovery {
+                session_id,
+                run_id,
+                provider_request_id: provider_request_id.clone(),
+                input_digest,
+                answer_mapping_digest: mapping.clone(),
+                is_tool_server_form,
             };
-            if let Some(question_id) = asked_again {
-                return Ok((question_id, state));
+            if let Some(held) = self.recover_question(&request_id, recovery).await? {
+                return Ok(held);
             }
         }
         let question_id =
             QuestionId::try_from(mint_uuid_v7()).expect("a minted UUID is in a question id's form");
-        let provider_request_id = FreeFormText::new(request_id.clone()).ok();
         let asked = |state| {
             QuestionAskedPayload::Run(RunQuestionAskedPayload {
                 question_id,
@@ -432,6 +431,7 @@ impl QuestionsService {
                 run_id,
                 state,
                 provider_request_id: provider_request_id.clone(),
+                answer_mapping_digest: answer_mapping_digest.clone(),
                 wait_id: None,
                 form_schema: None,
                 is_tool_server_form,
@@ -526,53 +526,75 @@ impl QuestionsService {
         }
     }
 
-    // Holds `request_id` again for the run's open question that came on it, else for its oldest
-    // open question of `input_digest` held under no request here, as its provider sends a waiting
-    // request again after the daemon's restart, under the same id or a new one; answers that
-    // question, or `None` where a held question has the request or no such question is free.
-    async fn hold_open_question(
+    // Try the original card or answer before a different request with identical
+    // pages and mapping. A delivered answer ends its turn without opening a card.
+    async fn recover_question(
         &self,
-        session_id: SessionId,
-        run_id: RunId,
         request_id: &str,
-        input_digest: Option<&Sha256Hex>,
-        answered_by: &HeldRequestAnswerer,
-    ) -> Result<Option<QuestionId>, QuestionError> {
-        if self.held_question_of(session_id, request_id).is_some() {
-            return Ok(None);
-        }
-        let read_request_id = request_id.to_owned();
-        let read_digest = input_digest.cloned();
-        let candidates = self
+        recovery: QuestionRecovery,
+    ) -> Result<Option<(QuestionId, QuestionAskedState)>, QuestionError> {
+        let lookup = recovery.clone();
+        let cards = self
             .reads
             .read(ReadLength::Short, move |reader| {
-                Ok::<_, QuestionError>(read_open_questions_asked_again(
-                    reader,
-                    &run_id,
-                    &read_request_id,
-                    read_digest.as_ref(),
-                )?)
+                Ok::<_, QuestionError>(lookup.read_unsettled(reader)?)
             })
             .await?;
+        if let Some(held) = self
+            .reattach_question(request_id, &recovery, cards.original)
+            .await?
+        {
+            return Ok(Some(held));
+        }
+        let (replies, mut rows) = self.read_orphaned_replies(recovery.clone()).await?;
+        if let Some(id) = self
+            .hand_orphaned_answer(request_id, recovery.run_id, replies.original, &mut rows)
+            .await?
+        {
+            return Ok(Some((id, QuestionAskedState::Open)));
+        }
+        if let Some(held) = self
+            .reattach_question(request_id, &recovery, cards.other)
+            .await?
+        {
+            return Ok(Some(held));
+        }
+        let sent = self
+            .hand_orphaned_answer(request_id, recovery.run_id, replies.other, &mut rows)
+            .await?;
+        Ok(sent.map(|id| (id, QuestionAskedState::Open)))
+    }
+
+    // A reissued question keeps its card and state. A waiting card still takes its
+    // turn through the run's question line under the new live delivery.
+    async fn reattach_question(
+        &self,
+        request_id: &str,
+        recovery: &QuestionRecovery,
+        candidates: Vec<QuestionId>,
+    ) -> Result<Option<(QuestionId, QuestionAskedState)>, QuestionError> {
         for question_id in candidates {
             let _question_hold = self.question_lock.acquire(question_id).await;
-            if self.held_request(&question_id).is_some()
-                || self.read_state(question_id).await? != Some(QuestionState::Open)
-            {
+            if self.held_request(&question_id).is_some() {
                 continue;
             }
+            let state = match self.read_state(question_id).await? {
+                Some(QuestionState::Open) => QuestionAskedState::Open,
+                Some(QuestionState::WaitingForRun) => QuestionAskedState::WaitingForRun,
+                Some(QuestionState::Answered | QuestionState::Canceled) | None => continue,
+            };
             self.hold_request(
                 question_id,
                 HeldRequest {
-                    session_id,
-                    run_id,
+                    session_id: recovery.session_id,
+                    run_id: recovery.run_id,
                     request_id: request_id.to_owned(),
-                    answered_by: answered_by.clone(),
+                    answered_by: HeldRequestAnswerer::Driver,
                     is_recorded: true,
                     kept_answer: None,
                 },
             );
-            return Ok(Some(question_id));
+            return Ok(Some((question_id, state)));
         }
         Ok(None)
     }

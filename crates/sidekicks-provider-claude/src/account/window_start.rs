@@ -25,10 +25,13 @@ use crate::account::ClaudeAccountLegs;
 use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::mcp::organization::has_readable_managed_mcp_file;
 use crate::rate_limit_windows::{ClaudeUsageProbeModels, read_claude_quota_windows};
+use crate::session::process::ClaudeProcessOutput;
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::spawn::arguments::CLAUDE_NO_MCP_SERVERS;
 use crate::spawn::launch::ClaudeLaunchError;
-use crate::spawn::launch::control_only::{ClaudeShortProcess, ClaudeShortProcessArrival};
+use crate::spawn::launch::control_only::{
+    ClaudeShortProcess, ClaudeShortProcessArrival, ClaudeShortProcessMessage,
+};
 
 /// The smallest turn's command line before its MCP flag and its line: the stream written as frames
 /// so its `rate_limit_event` and `result` can be read, the model's lowest effort, no conversation
@@ -209,16 +212,17 @@ async fn run_claude_smallest_turn(
                 arguments.push(CLAUDE_NO_MCP_SERVERS.to_owned());
             }
             arguments.push(CLAUDE_WINDOW_TURN_LINE.to_owned());
-            let ClaudeShortProcess { process, arrivals } = ClaudeShortProcess::start(
-                &legs.launcher,
+            let launch = ClaudeShortProcess::compose_launch(
                 executable,
                 arguments,
                 working_folder,
                 Some(provider_account_id.clone()),
                 token,
                 None,
-            )
-            .await?;
+            );
+            let ClaudeShortProcess { process, arrivals } =
+                ClaudeShortProcess::open(&legs.launcher, launch, ClaudeProcessOutput::Frames)
+                    .await?;
             let mut arrivals = arrivals.into_inner();
             // Its input is closed at once, since a line given on the command line beside a piped
             // input waits for the input's end; it then exits after its `result`.
@@ -235,16 +239,17 @@ async fn run_claude_smallest_turn(
 // Reads the lead's frames until the process exits. Fails with `Unanswered` when it wrote no
 // `result`.
 async fn read_smallest_turn(
-    arrivals: &mut mpsc::UnboundedReceiver<ClaudeShortProcessArrival>,
+    arrivals: &mut mpsc::Receiver<ClaudeShortProcessMessage>,
 ) -> Result<SmallestTurn, DriverError> {
     let mut model_id = None;
     let mut rate_limit_events = Vec::new();
     let mut result = None;
-    while let Some(arrival) = arrivals.recv().await {
+    while let Some((arrival, _)) = arrivals.recv().await {
         let frame = match arrival {
             ClaudeShortProcessArrival::Frame(frame) => frame,
             // A process given its line on the command line asks nothing on its input.
             ClaudeShortProcessArrival::Request(_) => continue,
+            ClaudeShortProcessArrival::Overflow(error) => return Err(error.into()),
             ClaudeShortProcessArrival::Exit => break,
         };
         if frame.observation.subagent_id.is_some() {

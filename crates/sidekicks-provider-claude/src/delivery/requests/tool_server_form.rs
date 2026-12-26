@@ -11,14 +11,14 @@ use sidekicks_contracts::question::QuestionClose;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::driver::written_name::WrittenNameKind;
 use sidekicks_provider::mcp::elicitation_form::{
-    compose_elicitation_result, is_supported_elicitation, read_elicitation_questions,
+    compose_elicitation_result, is_supported_elicitation, read_provider_elicitation,
 };
 use sidekicks_provider::port::question::{ProviderQuestion, QuestionReply};
 
 use super::pending::HeldRequest;
 use super::{AdmitRefusal, ClaudeInboundRequests, ClaudeRequestSession, attribute_claude_request};
 use crate::run::routes::ClaudeBoundRun;
-use crate::session::transport::inbound::ClaudeElicitation;
+use crate::session::transport::inbound::{ClaudeElicitation, ClaudeInboundRequestId};
 use crate::written_names::CLAUDE_WRITTEN_NAME_FORMS;
 
 /// A tool server's form the person is asked, as the server's own `elicitation/create` params, which
@@ -36,7 +36,7 @@ impl ClaudeInboundRequests {
     pub(super) async fn ask_tool_server_form(
         &self,
         session: &ClaudeRequestSession<'_>,
-        request_id: String,
+        request_id: ClaudeInboundRequestId,
         form: ClaudeElicitation,
     ) {
         let server_name = form.mcp_server_name.clone().filter(|name| !name.is_empty());
@@ -51,8 +51,11 @@ impl ClaudeInboundRequests {
             self.answer(session, request_id, &declined).await;
             return;
         };
-        let questions =
-            read_elicitation_questions(&params, server_name.and_then(NonEmptyText::new));
+        let (questions, answer_mapping_digest) = read_provider_elicitation(
+            &crate::DESCRIPTOR.provider_id(),
+            &params,
+            server_name.and_then(NonEmptyText::new),
+        );
         let held = HeldRequest::Form(ClaudeHeldForm { params });
         let admitted = match self
             .admit(
@@ -78,7 +81,9 @@ impl ClaudeInboundRequests {
         let question = ProviderQuestion {
             session_id: session.stream.session_id(),
             run_id: run.run_id,
-            request_id,
+            request_id: request_id.wire,
+            recovery_request_id: None,
+            answer_mapping_digest: Some(answer_mapping_digest),
             questions,
             is_agent_waiting: true,
             is_tool_server_form: true,

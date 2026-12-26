@@ -19,7 +19,7 @@ use crate::session::errors::{ClaudeSessionError, ClaudeUnansweredCause};
 use crate::session::process::ClaudeProcessListener;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::ClaudeControlRequest;
-use crate::session::transport::inbound::ClaudeControlAnswer;
+use crate::session::transport::inbound::{ClaudeControlAnswer, ClaudeInboundRequestId};
 use crate::session::transport::user_message::{
     ClaudeUserFrame, ClaudeWriteAttempt, ClaudeWriteDelivery,
 };
@@ -254,11 +254,23 @@ impl ClaudeProcessChannel for ScriptedChannel {
 
     fn answer_inbound_request(
         &self,
-        request_id: String,
+        request_id: ClaudeInboundRequestId,
         answer: Box<RawValue>,
     ) -> BoxFuture<'_, ClaudeWriteAttempt> {
+        if request_id.withdrawn.is_cancelled() {
+            return async {
+                ClaudeWriteAttempt::Failed {
+                    delivery: ClaudeWriteDelivery::Unsent,
+                    cause: io::ErrorKind::NotConnected.into(),
+                }
+            }
+            .boxed();
+        }
         let answer = serde_json::from_str(answer.get()).expect("an answer is JSON");
-        self.record(ScriptedWrite::Answer { request_id, answer });
+        self.record(ScriptedWrite::Answer {
+            request_id: request_id.wire,
+            answer,
+        });
         let attempt = match lock(&self.answer_failures).pop_front() {
             None => ClaudeWriteAttempt::Written,
             Some(delivery) => ClaudeWriteAttempt::Failed {

@@ -602,10 +602,22 @@ interface QuestionAskedPayload {
   // `Waiting for the run`, and opens in the order the run's questions came once the run reads
   // running. A workflow step's question is open at once and carries none.
   state?: "open" | "waitingForRun";
-  // On a run's question only: the provider's own id of the request the question came on, by which
-  // a request the provider sends again after the daemon's restart finds this open record, with no
-  // second record; absent where the id is longer than a provider handle.
+  // Only a run's question can carry the original request id. Codex preserves the JSON type
+  // of the id. The daemon omits ids longer than a provider handle and reserves its tool-server
+  // task ids for that client. Replies and withdrawals always use the current delivery.
   providerRequestId?: string;
+  // Only a run's question can carry this digest of the provider and its answer mapping.
+  // It binds Claude Code's route, Codex's ordered question ids, or a form's server name
+  // when supplied, ordered field names and choice labels with their underlying values.
+  answerMappingDigest?: Sha256Hex;
+  // After restart, a live provider request the agent waits on can recover a question in the
+  // same session and run only with identical pages, form status and a matching mapping digest.
+  // The daemon tries the original request id first across both cards and replies, then other
+  // eligible matches. Within each group it tries unheld cards before orphaned replies, oldest
+  // first in each case. Reattaching keeps the card open or queued in `waitingForRun`.
+  // A saved reply can go to the provider once, even while another question waits in line.
+  // Replaying a tool-server form reply also requires the original id and the same named
+  // server on every page. A form without a server name can still be answered live.
   // On a run's question only: true on a tool server's form, the one record a close settles and
   // whose card offers `Accept`, `Decline` and `Cancel`; absent reads false.
   isToolServerForm?: boolean;

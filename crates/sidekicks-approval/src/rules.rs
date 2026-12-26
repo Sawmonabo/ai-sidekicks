@@ -7,7 +7,7 @@
 //!   of the same project reaches every one of them, through each provider's own rules, written into
 //!   every working folder of the project, and the daemon's answers to asks.
 //! - A rule is recorded once its provider kept it, so the record never names a rule the provider
-//!   lacks; a record that fails takes it back out of the provider.
+//!   lacks. A failed record triggers a live refresh and reports any unverified grant.
 //! - One rule stands per kind, binding, subject and action. A provider rule is recorded first,
 //!   then the one it replaces is revoked, so a failure between them leaves both standing, never
 //!   neither, and a block outranks an allow over the same subject.
@@ -24,7 +24,6 @@ use std::path::PathBuf;
 use std::slice;
 use std::sync::{Arc, LazyLock};
 
-use crate::ask_description::rule_action;
 use futures::future::BoxFuture;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use sidekicks_contracts::approval::events::ApprovalRuleRevokedPayload;
@@ -68,6 +67,7 @@ use sidekicks_workspace::project::records::session_project_sql;
 use sidekicks_workspace::schema::MountOrigin;
 use tokio::task::JoinError;
 
+use crate::ask_description::rule_action;
 use crate::refusals::{
     approval_rule_already_revoked, approval_rule_not_found, approval_rule_revoke_not_kept,
 };
@@ -237,7 +237,7 @@ pub enum ApprovalRuleError {
     /// The reading of the ask's command line did not finish.
     #[error("the ask's command line was not read")]
     LineReading(#[from] JoinError),
-    /// The rule's record failed, beside the failure of taking it back out of its provider.
+    /// Recording failed, with any failures while restoring the live permissions.
     #[error(transparent)]
     NotRecorded(Box<CleanupFailures<ApprovalRuleError>>),
 }
@@ -582,25 +582,23 @@ impl ApprovalRules {
         }
     }
 
-    // Takes a rule its record failed to keep back out of the providers that kept it, and answers
-    // the record's failure, with the take-back's beside it when that failed too.
+    // Restore live permissions from the recorded rules. A value alone cannot prove a
+    // matching line in a project file came from this answer.
     async fn take_back_unrecorded(
         &self,
-        hold: &RuleWriteHold<'_>,
-        session_id: SessionId,
+        _hold: &RuleWriteHold<'_>,
+        reached: &[SessionId],
         rule: &KeptRule,
         record_failure: ApprovalRuleError,
     ) -> ApprovalRuleError {
-        let take_back = async {
-            self.remove_from_project_files(hold, session_id, rule)
-                .await?;
-            self.hand_out_rules(hold, session_id, slice::from_ref(rule))
-                .await
-        };
-        let take_back_failures = match take_back.await {
-            Ok(()) => Vec::new(),
-            Err(take_back_failure) => vec![take_back_failure],
-        };
+        let mut take_back_failures = Vec::new();
+        if !covers_destructive_git(&rule.rule) {
+            for &session in reached {
+                if let Err(failure) = self.revoke_at(session, rule, None).await {
+                    take_back_failures.push(failure);
+                }
+            }
+        }
         ApprovalRuleError::NotRecorded(Box::new(CleanupFailures::new(
             record_failure,
             take_back_failures,
@@ -754,14 +752,26 @@ fn provider_subject(row: &RuleRow) -> &str {
 }
 
 fn provider_rule_of(row: &RuleRow) -> ProviderAskRule {
+    provider_rule(
+        &row.remembered_scope,
+        row.action,
+        provider_subject(row),
+        row.command_rule.as_ref(),
+    )
+}
+
+fn provider_rule(
+    scope: &RememberedScope,
+    action: ToolCallActionKind,
+    subject: &str,
+    offer: Option<&CommandRuleOffer>,
+) -> ProviderAskRule {
     ProviderAskRule {
-        kind: row.remembered_scope.kind,
-        sense: row.remembered_scope.sense,
-        action: row.action,
-        subject: provider_subject(row).to_owned(),
-        command_patterns: row
-            .command_rule
-            .as_ref()
+        kind: scope.kind,
+        sense: scope.sense,
+        action,
+        subject: subject.to_owned(),
+        command_patterns: offer
             .map(|offer| offer.patterns().to_vec())
             .unwrap_or_default(),
     }

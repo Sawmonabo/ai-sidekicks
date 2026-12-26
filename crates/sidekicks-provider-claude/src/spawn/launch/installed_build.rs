@@ -39,6 +39,7 @@ use crate::mcp::machine_probe::ClaudeMcpProbeProcessRequest;
 use crate::mcp::organization::has_readable_managed_mcp_file;
 use crate::mcp::sign_in::ClaudeMcpSignInStart;
 use crate::session::errors::ClaudeSessionError;
+use crate::session::process::ClaudeProcessOutput;
 use crate::session::restart::ended_process::ClaudeEndedConversation;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::ClaudeControlRequest;
@@ -256,18 +257,21 @@ impl ClaudeInstalledBuild {
         working_folder: PathBuf,
         provider_account_id: Option<ProviderAccountId>,
     ) -> Result<ClaudeShortProcess, ClaudeLaunchError> {
-        let short = ClaudeShortProcess::start(
-            &self.launcher,
+        let launch = ClaudeShortProcess::compose_launch(
             executable,
             arguments,
             working_folder,
             provider_account_id,
             None,
             None,
-        )
-        .await?;
+        );
+        let short =
+            ClaudeShortProcess::open(&self.launcher, launch, ClaudeProcessOutput::OrderedStream)
+                .await?;
         if let Err(error) = short.initialize().await {
+            let arrivals = short.finish_arrivals().await;
             short.close().await;
+            arrivals?;
             return Err(error.into());
         }
         Ok(short)

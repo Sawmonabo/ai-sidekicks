@@ -10,7 +10,7 @@ use sidekicks_platforms::PinnedProcess;
 
 use crate::session::errors::ClaudeSessionError;
 use crate::session::transport::control::{ClaudeControlRequest, ClaudeControlSubtype};
-use crate::session::transport::inbound::ClaudeControlAnswer;
+use crate::session::transport::inbound::{ClaudeControlAnswer, ClaudeInboundRequestId};
 use crate::session::transport::user_message::{ClaudeUserFrame, ClaudeWriteAttempt};
 
 /// One live Claude Code process, past its `initialize` exchange, as a session writes to it.
@@ -38,10 +38,11 @@ pub(crate) trait ClaudeProcessChannel: Send + Sync {
     ) -> BoxFuture<'_, Result<ClaudeControlAnswer, ClaudeSessionError>>;
 
     /// Answers one request the process sent, under its own id, with `answer` as the response's
-    /// payload, reporting how far the write got.
+    /// payload. Skip an answer withdrawn while queued and report an uncertain delivery
+    /// if the request was withdrawn during a write.
     fn answer_inbound_request(
         &self,
-        request_id: String,
+        request_id: ClaudeInboundRequestId,
         answer: Box<RawValue>,
     ) -> BoxFuture<'_, ClaudeWriteAttempt>;
 

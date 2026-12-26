@@ -7,7 +7,8 @@
 //! own `result`, before the frame is handed on, so a run start waiting for the turn never waits on
 //! the session's task.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::{Arc, Weak};
 
 use futures::StreamExt;
@@ -25,19 +26,29 @@ use sidekicks_std::port_registration::PortRegistration;
 use tokio::io::AsyncRead;
 use tokio::sync::watch;
 use tokio_util::codec::{AnyDelimiterCodec, AnyDelimiterCodecError, FramedRead};
+use tokio_util::sync::CancellationToken;
 
 use crate::DESCRIPTOR;
 use crate::session::control_requests::{ClaudeControlRequests, ClaudeControlSettlement};
 use crate::session::frame_observation::{ClaudeStartupHookChange, ClaudeStreamFrameRead};
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{
-    ClaudeProcessListener, ClaudeStreamFrame, ClaudeTurnHolds, release_ended_turn,
+    ClaudeProcessListener, ClaudeProcessOutput, ClaudeStreamFrame, ClaudeTurnHolds,
+    release_ended_turn,
 };
-use crate::session::transport::inbound::{ClaudeControlFrameReader, ClaudeInboundRequestEvent};
+use crate::session::transport::inbound::{
+    ClaudeControlFrameReader, ClaudeInboundRequestBody, ClaudeInboundRequestEvent,
+};
 
 /// The ceiling on one output line, in bytes; Claude Code publishes no limit. It stops a process
 /// from growing one line until the daemon runs out of memory.
 pub(crate) const CLAUDE_OUTPUT_LINE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+// A repeated initialize can replay an open dialog under the same wire id.
+struct OpenRequest {
+    withdrawn: CancellationToken,
+    is_dialog: bool,
+}
 
 /// What one process's output reader holds while it reads.
 pub(crate) struct ClaudeOutputReader {
@@ -47,7 +58,7 @@ pub(crate) struct ClaudeOutputReader {
     control_frames: ClaudeControlFrameReader,
     // The ids of the process's own control requests not withdrawn, whose answers the daemon
     // writes and the process replays on its output, as it replays every input line it reads.
-    asked_ids: HashSet<String>,
+    asked_ids: HashMap<String, OpenRequest>,
     // Takes each frame and request in order.
     listener: Arc<dyn ClaudeProcessListener>,
     // The session turn a lead `result` releases, for a session's process.
@@ -64,6 +75,14 @@ pub(crate) struct ClaudeOutputReader {
     // The account the process runs on, read at each diagnostic, so one after a switch names the
     // account it moved onto.
     account: ClaudeProcessAccount,
+}
+
+impl Drop for ClaudeOutputReader {
+    fn drop(&mut self) {
+        for request in self.asked_ids.values() {
+            request.withdrawn.cancel();
+        }
+    }
 }
 
 impl ClaudeOutputReader {
@@ -86,7 +105,7 @@ impl ClaudeOutputReader {
                 account.clone(),
                 provider_session_id.clone(),
             ),
-            asked_ids: HashSet::new(),
+            asked_ids: HashMap::new(),
             listener,
             turn_holds,
             startup_hooks,
@@ -115,8 +134,24 @@ impl ClaudeOutputReader {
         while let Some(line) = lines.next().await {
             match line {
                 Ok(line) => {
-                    self.read_line(&line, &mut running_hooks, &raw_messages)
-                        .await;
+                    if self
+                        .read_line(&line, &mut running_hooks, &raw_messages)
+                        .await
+                        .is_break()
+                    {
+                        let reason =
+                            "the short Claude Code process exceeded its pending output limit";
+                        emit_driver_diagnostic(&self.compose_record(
+                            DriverDiagnosticKind::ControlOnlyReadFailed,
+                            reason,
+                            None,
+                        ));
+                        self.requests.close_on_exit(reason.to_owned());
+                        if let Some(ends) = self.ends.upgrade() {
+                            ends.ask(ChildEnd::Stop);
+                        }
+                        return;
+                    }
                 }
                 // The codec reads nothing more after its error, which is no clean end of output.
                 Err(AnyDelimiterCodecError::MaxChunkLengthExceeded) => {
@@ -153,16 +188,33 @@ impl ClaudeOutputReader {
         line: &[u8],
         running_hooks: &mut HashSet<String>,
         raw_messages: &PortRegistration<Arc<dyn RawProviderMessages>>,
-    ) {
+    ) -> ControlFlow<()> {
         let stripped = line.strip_suffix(b"\r").unwrap_or(line);
         if stripped.iter().all(u8::is_ascii_whitespace) {
-            return;
+            return ControlFlow::Continue(());
+        }
+        let text = decode_inbound_json(stripped);
+        let frame = ClaudeStreamFrameRead::read(&text);
+        let output = self.listener.output();
+        // Invalidate old answers before either raw recording or ordered delivery can wait.
+        let mut request = match (
+            frame.as_ref().map(ClaudeStreamFrameRead::frame_type),
+            output,
+        ) {
+            (Some("control_request"), ClaudeProcessOutput::OrderedStream) => {
+                self.control_frames.read_request(&text)
+            }
+            (Some("control_cancel_request"), ClaudeProcessOutput::OrderedStream) => {
+                self.control_frames.read_cancel(&text)
+            }
+            _ => None,
+        };
+        if let Some(event) = &mut request {
+            self.track_request(event);
         }
         // Kept as read, a line's carriage return with it.
         record_raw_provider_message(raw_messages, || DESCRIPTOR.provider_id(), line).await;
-        let line = stripped;
-        let text = decode_inbound_json(line);
-        let Some(frame) = ClaudeStreamFrameRead::read(&text) else {
+        let Some(frame) = frame else {
             // Fails closed: a line that is no frame is never routed as one.
             let record = self.compose_record(
                 DriverDiagnosticKind::UnmappedWireKind,
@@ -170,30 +222,35 @@ impl ClaudeOutputReader {
                 None,
             );
             self.unmapped_lines.report(&record);
-            return;
+            return ControlFlow::Continue(());
         };
-        match frame.frame_type() {
-            "control_response" => self.settle_answer(&text),
-            "control_request" => {
-                if let Some(event) = self.control_frames.read_request(&text) {
-                    if let ClaudeInboundRequestEvent::Request(request) = &event {
-                        self.asked_ids.insert(request.request_id.clone());
-                    }
-                    self.listener.take_request(event);
-                }
-            }
-            "control_cancel_request" => {
-                if let Some(event) = self.control_frames.read_cancel(&text) {
-                    if let ClaudeInboundRequestEvent::Cancel { request_id } = &event {
-                        self.asked_ids.remove(request_id);
-                    }
+        match (frame.frame_type(), output) {
+            ("control_response", _) => self.settle_answer(&text),
+            // A listener that never answers requests cannot produce echoes. Do not
+            // retain provider-supplied request or hook IDs for discarded arrivals.
+            (_, ClaudeProcessOutput::ControlReplies)
+            | ("control_request" | "control_cancel_request", ClaudeProcessOutput::Frames) => {}
+            ("control_request" | "control_cancel_request", ClaudeProcessOutput::OrderedStream) => {
+                if let Some(event) = request {
+                    self.listener.admit_arrival(
+                        text.len(),
+                        &mut self.asked_ids.keys(),
+                        running_hooks,
+                    )?;
                     self.listener.take_request(event);
                 }
             }
             _ => {
-                if let Some(change) = frame.startup_hook_change() {
+                if output == ClaudeProcessOutput::OrderedStream
+                    && let Some(change) = frame.startup_hook_change()
+                {
                     self.count_startup_hook(change, running_hooks);
                 }
+                self.listener.admit_arrival(
+                    text.len(),
+                    &mut self.asked_ids.keys(),
+                    running_hooks,
+                )?;
                 let frame = ClaudeStreamFrame {
                     observation: frame.into_observation(),
                     text: text.into_owned(),
@@ -209,6 +266,35 @@ impl ClaudeOutputReader {
                 self.listener.take_frame(frame);
             }
         }
+        ControlFlow::Continue(())
+    }
+
+    fn track_request(&mut self, event: &mut ClaudeInboundRequestEvent) {
+        let previous = match event {
+            ClaudeInboundRequestEvent::Request(request) => {
+                let wire = &request.request_id.wire;
+                let is_dialog =
+                    matches!(request.body, ClaudeInboundRequestBody::RequestUserDialog(_));
+                // Dialogs are deduplicated by wire id. Keep the original choice answerable.
+                if is_dialog
+                    && let Some(active) = self.asked_ids.get(wire).filter(|active| active.is_dialog)
+                {
+                    request.request_id.withdrawn = active.withdrawn.clone();
+                    return;
+                }
+                self.asked_ids.insert(
+                    wire.clone(),
+                    OpenRequest {
+                        withdrawn: request.request_id.withdrawn.clone(),
+                        is_dialog,
+                    },
+                )
+            }
+            ClaudeInboundRequestEvent::Cancel { request_id } => self.asked_ids.remove(request_id),
+        };
+        if let Some(previous) = previous {
+            previous.withdrawn.cancel();
+        }
     }
 
     fn settle_answer(&mut self, text: &str) {
@@ -216,7 +302,7 @@ impl ClaudeOutputReader {
             return;
         };
         // The replay of the daemon's own answer to one of the process's requests settles nothing.
-        if self.asked_ids.remove(&answer.request_id) {
+        if self.asked_ids.remove(&answer.request_id).is_some() {
             return;
         }
         match self.requests.settle(&answer.request_id, answer.outcome) {

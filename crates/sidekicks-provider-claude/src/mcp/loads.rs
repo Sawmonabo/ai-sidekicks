@@ -47,7 +47,9 @@ use crate::session::transport::mcp_status::{
 };
 use crate::spawn::arguments::CLAUDE_MCP_CONFIG_FLAG;
 use crate::spawn::environment::compose_claude_person_config_environment;
-use crate::spawn::launch::control_only::compose_claude_control_only_arguments;
+use crate::spawn::launch::control_only::{
+    ClaudeShortProcessArrival, compose_claude_control_only_arguments,
+};
 
 /// The account read owns connectors. A folder probe never requests them.
 pub(super) const CONNECTORS_SWITCH_VARIABLE: &str = "ENABLE_CLAUDEAI_MCP_SERVERS";
@@ -539,18 +541,22 @@ async fn run_probe(
         .push((CONNECTORS_SWITCH_VARIABLE.to_owned(), "false".to_owned()));
     let account = request.provider_account_id.clone();
     let mut probe = driver.starts.start_mcp_probe(request).await?;
-    let report = read_load(&*probe.channel, root, scope, account).await;
+    let mut report = read_load(&*probe.channel, root, scope, account).await;
     probe.channel.close().await;
-    let (mut load, statuses) = report?;
-    while let Ok(arrival) = probe.arrivals.try_recv() {
-        if let crate::spawn::launch::control_only::ClaudeShortProcessArrival::Frame(frame) = arrival
-        {
-            load.restrictions
-                .invalid
-                .extend(frame.observation.invalid_mcp_servers);
+    while let Ok((arrival, _)) = probe.arrivals.try_recv() {
+        match arrival {
+            ClaudeShortProcessArrival::Frame(frame) => {
+                if let Ok((load, _)) = &mut report {
+                    load.restrictions
+                        .invalid
+                        .extend(frame.observation.invalid_mcp_servers);
+                }
+            }
+            ClaudeShortProcessArrival::Overflow(error) => return Err(error.into()),
+            ClaudeShortProcessArrival::Request(_) | ClaudeShortProcessArrival::Exit => {}
         }
     }
-    Ok((load, statuses))
+    report
 }
 
 async fn read_load(

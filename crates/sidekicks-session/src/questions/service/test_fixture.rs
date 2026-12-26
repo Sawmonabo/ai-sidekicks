@@ -213,6 +213,11 @@ impl Fixture {
             session_id: self.session_id,
             run_id: self.run_id,
             request_id: request_id.to_owned(),
+            recovery_request_id: None,
+            answer_mapping_digest: Some(
+                sidekicks_contracts::canonical_json::digest_canonical_json(&pages)
+                    .expect("the fixture's answer keys are its pages"),
+            ),
             questions: serde_json::from_value::<Vec<QuestionPrompt>>(pages)
                 .expect("the test's pages read"),
             is_agent_waiting,
