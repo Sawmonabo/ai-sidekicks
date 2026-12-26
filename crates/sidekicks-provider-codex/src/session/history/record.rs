@@ -14,6 +14,7 @@ use sidekicks_provider::driver::record_reading::{
     ProviderStep, ReadRecordParams, RecordAnchor, RecordComparison, RecordReading, StepEffect,
     recorded_row,
 };
+use sidekicks_provider::record_readers::{read_count, read_non_empty_string, read_present_member};
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventDraftError};
 
 use super::{
@@ -21,14 +22,15 @@ use super::{
     ListedItemEntry, read_items_page, read_turns_page,
 };
 use crate::app_server_protocol::{
-    AGENT_MESSAGE_ITEM_TYPE, COMMAND_EXECUTION_ITEM_TYPE, IMAGE_VIEW_ITEM_TYPE,
-    ITEM_COMPLETED_METHOD, ITEM_STARTED_METHOD, PLAN_ITEM_TYPE, REASONING_ITEM_TYPE,
-    THREAD_ITEMS_LIST_METHOD, THREAD_TURNS_LIST_METHOD, TurnItemsView, USER_MESSAGE_ITEM_TYPE,
-    WEB_SEARCH_ITEM_TYPE,
+    AGENT_MESSAGE_ITEM_TYPE, COMMAND_EXECUTION_ITEM_TYPE, DYNAMIC_TOOL_CALL_ITEM_TYPE,
+    IMAGE_GENERATION_ITEM_TYPE, IMAGE_VIEW_ITEM_TYPE, ITEM_COMPLETED_METHOD, ITEM_STARTED_METHOD,
+    MCP_TOOL_CALL_ITEM_TYPE, PLAN_ITEM_TYPE, REASONING_ITEM_TYPE, THREAD_ITEMS_LIST_METHOD,
+    THREAD_TURNS_LIST_METHOD, TurnItemsView, USER_MESSAGE_ITEM_TYPE, WEB_SEARCH_ITEM_TYPE,
 };
 use crate::delivery::rows::{
-    CodexItemRow, CodexRow, CodexRowRun, compose_codex_prose_piece, item_type,
-    read_codex_item_completed_row, read_codex_item_prose, read_codex_tool_start_row,
+    CODEX_FAILED_ITEM_STATUSES, CodexItemRow, CodexRow, CodexRowRun, compose_codex_prose_piece,
+    item_type, read_codex_item_completed_row, read_codex_item_prose, read_codex_tool_start_row,
+    read_duration_ms, read_tool_failure_status,
 };
 use crate::transport::connection::{CodexAppServerConnection, CodexPageCursors};
 
@@ -196,12 +198,12 @@ pub(crate) fn recorded_codex_item(
     } else if let Some(start) = read_codex_tool_start_row(item, run, shells, ITEM_STARTED_METHOD) {
         let unnamed = start.event.is_invoked_act_unnamed();
         rows.push(draft(start).map_err(internal)?);
-        if item.get("status").and_then(Value::as_str) != Some(CODEX_ITEM_IN_PROGRESS_STATUS)
+        if recorded_tool_completed(item)
             && let Some(end) = read_codex_item_completed_row(
                 item,
                 run,
                 ITEM_COMPLETED_METHOD,
-                (None, None),
+                read_duration_ms(item, None, None),
                 unnamed,
                 shells,
             )
@@ -210,6 +212,36 @@ pub(crate) fn recorded_codex_item(
         }
     }
     Ok(rows)
+}
+
+// A recorded item can still be the opening. A statusless sleep in particular has the same
+// requested delay at both ends, so only its completion timestamp can close it.
+fn recorded_tool_completed(item: &Map<String, Value>) -> bool {
+    let status = read_non_empty_string(item, "status");
+    if matches!(status, Some(CODEX_ITEM_IN_PROGRESS_STATUS | "in_progress")) {
+        return false;
+    }
+    if status == Some("completed")
+        || read_tool_failure_status(item).is_some()
+        || read_count(item, "completedAtMs").is_some_and(|time| time != 0)
+    {
+        return true;
+    }
+    // Older turns can have results without lifecycle times. A search starts with an empty
+    // query and no action or results. An image generation starts with an empty inline result.
+    let present = |key| read_present_member(item, key).is_some();
+    let named = |key| read_non_empty_string(item, key).is_some();
+    match item_type(item) {
+        Some(WEB_SEARCH_ITEM_TYPE) => present("results") || present("action") || named("query"),
+        Some(IMAGE_GENERATION_ITEM_TYPE) => {
+            present("failure") || named("savedPath") || named("fileId") || named("result")
+        }
+        Some(IMAGE_VIEW_ITEM_TYPE) => !present("startedAtMs") && named("path"),
+        Some(COMMAND_EXECUTION_ITEM_TYPE) => present("exitCode"),
+        Some(MCP_TOOL_CALL_ITEM_TYPE) => present("result") || present("error"),
+        Some(DYNAMIC_TOOL_CALL_ITEM_TYPE) => present("success"),
+        _ => false,
+    }
 }
 
 fn draft(row: CodexItemRow) -> Result<SessionEventDraft, SessionEventDraftError> {
@@ -243,8 +275,7 @@ async fn step_effect(
             // already closed its window, the provider has yet to record the result.
             let status = item.get("status").and_then(Value::as_str);
             if !status.is_some_and(|status| {
-                status == "completed"
-                    || crate::delivery::rows::CODEX_FAILED_ITEM_STATUSES.contains(&status)
+                status == "completed" || CODEX_FAILED_ITEM_STATUSES.contains(&status)
             }) {
                 return Ok(StepEffect::Unreadable);
             }

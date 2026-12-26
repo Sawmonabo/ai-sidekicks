@@ -2,11 +2,6 @@
 //! patches with their counts, and the pieces of the reasoning, the reply and the plan. The
 //! daemon's tools keep their server names on the transcript as they do on the approval card.
 
-use sidekicks_provider::mcp::tool_name::compose_tool_server_tool_name;
-use sidekicks_provider::tool_call_action::{argument_part, tool_argument_summary, tool_word};
-use sidekicks_provider::tool_server_name::{
-    DAEMON_DEFERRED_TOOL_SERVER_NAME, DAEMON_TOOL_SERVER_NAME,
-};
 use std::borrow::Cow;
 use std::path::PathBuf;
 
@@ -18,20 +13,25 @@ use sidekicks_contracts::event::declared_variants::{
     ProviderBlock, RunAgentOutputPayload, ToolActivityPayload,
 };
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
-use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
-use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_contracts::wire::text::{FreeFormText, is_blank};
 use sidekicks_provider::driver::reorder_buffer::{ReorderBufferedEvent, ReorderPairingRole};
+use sidekicks_provider::mcp::tool_name::{TOOL_SERVER_TOOL_PREFIX, compose_tool_server_tool_name};
+use sidekicks_provider::port::running_command_publisher::ProviderCommandOutcome;
 use sidekicks_provider::port::tool_traces::ToolTrace;
-use sidekicks_provider::record_readers::{read_count, read_non_empty_string};
-use sidekicks_provider::run::delivery::DeliveryOperation;
-use sidekicks_provider::run::delivery::LateAppendableRow;
-use sidekicks_provider::run::delivery::{DeliveryBinding, InboundDelivery};
+use sidekicks_provider::record_readers::{read_count, read_non_empty_string, read_present_member};
+use sidekicks_provider::run::delivery::{
+    DeliveryBinding, DeliveryOperation, InboundDelivery, LateAppendableRow,
+};
+use sidekicks_provider::tool_call_action::{argument_part, tool_argument_summary, tool_word};
+use sidekicks_provider::tool_server_name::{
+    DAEMON_DEFERRED_TOOL_SERVER_NAME, DAEMON_TOOL_SERVER_NAME,
+};
 use sidekicks_std::text_cut::cut_to_code_points;
 use sidekicks_store::transcript::whole_patch::{omitted_patches_of, stored_patch_files_body};
 
@@ -42,9 +42,10 @@ use crate::app_server_protocol::{
     IMAGE_GENERATION_ITEM_TYPE, IMAGE_VIEW_ITEM_TYPE, MCP_TOOL_CALL_ITEM_TYPE, PLAN_ITEM_TYPE,
     REASONING_ITEM_TYPE, SLEEP_ITEM_TYPE, WEB_SEARCH_ITEM_TYPE,
 };
+use crate::delivery::commands::read_command_result;
 use crate::delivery::patches::read_codex_patch_files;
 use crate::delivery::tool_call_action::{
-    codex_tool_word, read_codex_named_tool_call_action, read_codex_tool_call_action,
+    ToolRowPhase, read_codex_action_arguments, read_codex_tool_call_action,
 };
 
 /// The `subAgentActivity` kind that announces a spawned helper; `interacted`, `interrupted` and
@@ -147,6 +148,14 @@ pub(crate) struct CodexItemProse {
     pub(crate) text: String,
 }
 
+// The provider's internal identity and the separate display facts available on this item.
+struct CodexToolName<'item> {
+    raw: Cow<'item, str>,
+    own: Option<&'item str>,
+    server_label: Option<&'item str>,
+    is_daemon: bool,
+}
+
 impl CodexRowDelivery {
     /// The tool call a `tool.invoked` row opens, whose event a reviewer flag points at.
     pub(crate) fn invoked_tool_call_id(&self) -> Option<&str> {
@@ -216,22 +225,16 @@ pub(crate) fn read_codex_frame_item(params: &Map<String, Value>) -> Option<&Map<
     params.get("item").and_then(Value::as_object)
 }
 
-/// The row a tool item's start becomes, opening the call's operation and recording what the call
-/// does, a command read without the `-lc` wrapper of any of `line_shells`; `None` for an item with
-/// no id the transcript can hold.
+/// Opens a tool call and records what it does. Non-tools and invalid call IDs open nothing,
+/// including when reading a saved turn without the live frame router.
 pub(crate) fn read_codex_tool_start_row(
     item: &Map<String, Value>,
     run: &CodexRowRun,
     line_shells: &[PathBuf],
     method: &'static str,
 ) -> Option<CodexItemRow> {
-    let tool_call_id = read_non_empty_string(item, "id")?;
-    let mut payload = tool_activity(item, run, tool_call_id, None)?;
-    payload.action = Some(read_codex_tool_call_action(
-        item,
-        &payload.tool_name,
-        line_shells,
-    ));
+    let payload = tool_activity(item, run, line_shells, ToolRowPhase::Opening)?;
+    let tool_call_id = payload.tool_call_id.as_ref()?.as_str();
     Some(ReorderBufferedEvent {
         tool_call_id: Some(tool_call_id.to_owned()),
         pairing_role: ReorderPairingRole::Initiation,
@@ -242,39 +245,47 @@ pub(crate) fn read_codex_tool_start_row(
                 is_opening: true,
             }),
             row: CodexRow::Late(LateAppendableRow::AgentToolCallInvoked(payload)),
-            body: read_invocation_body(item),
+            body: stringify(read_invocation_member(item)),
             method,
         },
     })
 }
 
+/// A terminal failure, including a helper call interrupted by its caller.
+pub(crate) fn read_tool_failure_status(item: &Map<String, Value>) -> Option<&str> {
+    read_non_empty_string(item, "status").filter(|status| {
+        CODEX_FAILED_ITEM_STATUSES.contains(status)
+            || (item_type(item) == Some(COLLAB_AGENT_TOOL_CALL_ITEM_TYPE)
+                && *status == "interrupted")
+    })
+}
+
 /// The row a completed tool item becomes, its result or its failure; any other item adds none.
-/// The duration is Codex's own, else the span between `started_at_ms` and `completed_at_ms`. Where
-/// `is_act_unnamed`, its start's act named no subject, and a result records the act the item now
-/// names, its command lines read without the `-lc` wrapper of any of `line_shells`.
+/// The end can name a missing subject or report that a search opened a page.
 pub(crate) fn read_codex_item_completed_row(
     item: &Map<String, Value>,
     run: &CodexRowRun,
     method: &'static str,
-    (started_at_ms, completed_at_ms): (Option<u64>, Option<u64>),
+    duration_ms: Option<SafeInt<0>>,
     is_act_unnamed: bool,
     line_shells: &[PathBuf],
 ) -> Option<CodexItemRow> {
-    let item_id = read_non_empty_string(item, "id")?;
-    if !is_codex_tool_item(item) {
-        return None;
-    }
-    let status = item.get("status").and_then(Value::as_str);
-    let is_failed = status.is_some_and(|status| CODEX_FAILED_ITEM_STATUSES.contains(&status));
-    let duration_ms = read_count(item, "durationMs").or_else(|| {
-        started_at_ms
-            .zip(completed_at_ms)
-            .map(|(started, completed)| completed.saturating_sub(started))
-    });
-    let mut payload = tool_activity(item, run, item_id, duration_ms)?;
-    if is_act_unnamed {
-        payload.action = read_codex_named_tool_call_action(item, line_shells);
-    }
+    let phase = ToolRowPhase::Ending { is_act_unnamed };
+    let mut payload = tool_activity(item, run, line_shells, phase)?;
+    let item_id = payload.tool_call_id.as_ref()?.as_str().to_owned();
+    let failure_status = read_tool_failure_status(item);
+    let is_failed = failure_status.is_some()
+        || match item_type(item)? {
+            COMMAND_EXECUTION_ITEM_TYPE => matches!(
+                read_command_result(item),
+                (_, Some(ProviderCommandOutcome::Failed))
+            ),
+            MCP_TOOL_CALL_ITEM_TYPE => read_present_member(item, "error").is_some(),
+            DYNAMIC_TOOL_CALL_ITEM_TYPE => item.get("success") == Some(&Value::Bool(false)),
+            IMAGE_GENERATION_ITEM_TYPE => read_present_member(item, "failure").is_some(),
+            _ => false,
+        };
+    payload.duration_ms = duration_ms;
     // A fileChange reports files and status. Its structured changes are never printed output.
     let result = if item_type(item) == Some(FILE_CHANGE_ITEM_TYPE) {
         if is_failed {
@@ -292,18 +303,20 @@ pub(crate) fn read_codex_item_completed_row(
     let (row, body) = if is_failed {
         (
             LateAppendableRow::AgentToolCallFailed(payload.into_failed(None)),
-            result.or_else(|| status.map(str::to_owned)),
+            result
+                .filter(|text| !text.is_empty())
+                .or_else(|| failure_status.map(str::to_owned)),
         )
     } else {
         (LateAppendableRow::AgentToolCallCompleted(payload), result)
     };
     Some(ReorderBufferedEvent {
-        tool_call_id: Some(item_id.to_owned()),
+        tool_call_id: Some(item_id.clone()),
         pairing_role: ReorderPairingRole::Completion,
         event: CodexRowDelivery {
             binding_id: run.binding_id.clone(),
             operation: Some(CodexRowOperation {
-                correlation_key: item_id.to_owned(),
+                correlation_key: item_id,
                 is_opening: false,
             }),
             row: CodexRow::Late(row),
@@ -311,6 +324,25 @@ pub(crate) fn read_codex_item_completed_row(
             method,
         },
     })
+}
+
+/// Elapsed milliseconds, as reported or measured across the item. A sleep's `durationMs` is
+/// its requested delay, which can be interrupted.
+pub(crate) fn read_duration_ms(
+    item: &Map<String, Value>,
+    started_at_ms: Option<u64>,
+    completed_at_ms: Option<u64>,
+) -> Option<SafeInt<0>> {
+    if item_type(item) != Some(SLEEP_ITEM_TYPE)
+        && let Some(duration) = read_count(item, "durationMs")
+    {
+        return SafeInt::new(duration);
+    }
+    read_count(item, "startedAtMs")
+        .or(started_at_ms)
+        .zip(read_count(item, "completedAtMs").or(completed_at_ms))
+        .and_then(|(start, end)| end.checked_sub(start))
+        .and_then(SafeInt::new)
 }
 
 /// The prose a finished item carries and the row it is written as: a reply, a review's report or
@@ -394,7 +426,7 @@ pub(crate) fn read_codex_tool_trace(
         session_id,
         provider: DESCRIPTOR.provider_id(),
         tool_call_id: tool_call_id.to_owned(),
-        tool_name: read_tool_name(item).into_owned(),
+        tool_name: read_tool_name(item).raw.into_owned(),
         arguments: to_raw_value(read_invocation_member(item).unwrap_or(&Value::Null))
             .expect("a JSON value writes as JSON"),
         result: to_raw_value(item).expect("a JSON object writes as JSON"),
@@ -404,29 +436,25 @@ pub(crate) fn read_codex_tool_trace(
 fn tool_activity(
     item: &Map<String, Value>,
     run: &CodexRowRun,
-    tool_call_id: &str,
-    duration_ms: Option<u64>,
+    line_shells: &[PathBuf],
+    phase: ToolRowPhase,
 ) -> Option<ToolActivityPayload> {
-    let tool_name = event_text(&read_tool_name(item))?;
-    let mcp_server_label = (item_type(item) == Some(MCP_TOOL_CALL_ITEM_TYPE))
-        .then(|| read_non_empty_string(item, "server"))
-        .flatten()
-        .filter(|server| {
-            !matches!(
-                *server,
-                DAEMON_TOOL_SERVER_NAME | DAEMON_DEFERRED_TOOL_SERVER_NAME
-            )
-        })
-        .and_then(argument_part);
+    if !is_codex_tool_item(item) {
+        return None;
+    }
+    // A truncated ID could close another call with the same prefix.
+    let tool_call_id = ToolCallId::new(read_non_empty_string(item, "id")?.to_owned()).ok()?;
+    let name = read_tool_name(item);
+    let tool_name = event_text(&name.raw).or_else(|| event_text(item_type(item)?))?;
+    let (word, action) = read_codex_tool_call_action(item, name.own, line_shells, phase);
+    let mcp_server_label = name.server_label.and_then(argument_part);
     let tool_argument_summary = match item_type(item)? {
-        DYNAMIC_TOOL_CALL_ITEM_TYPE | MCP_TOOL_CALL_ITEM_TYPE
-            if mcp_server_label.is_none()
-                && read_non_empty_string(item, "tool") == Some(BROWSER_CALL_PAGE_TOOL) =>
-        {
+        MCP_TOOL_CALL_ITEM_TYPE if name.is_daemon && name.own == Some(BROWSER_CALL_PAGE_TOOL) => {
             let input = read_invocation_member(item);
             let name = input
                 .and_then(|value| value.get("name"))
                 .and_then(Value::as_str)
+                .filter(|name| is_own_name(name))
                 .and_then(tool_word);
             let arguments = input
                 .and_then(|value| value.get("arguments"))
@@ -442,25 +470,20 @@ fn tool_activity(
         | DYNAMIC_TOOL_CALL_ITEM_TYPE
         | COLLAB_AGENT_TOOL_CALL_ITEM_TYPE
         | SLEEP_ITEM_TYPE => read_invocation_member(item).and_then(tool_argument_summary),
-        _ => None,
+        _ => read_codex_action_arguments(item),
     };
     Some(ToolActivityPayload {
         session_id: run.session_id,
         run_id: run.run_id,
-        tool_word: codex_tool_word(item, tool_name.as_str()),
+        tool_word: word,
         mcp_server_label,
         tool_argument_summary,
         tool_name,
-        tool_call_id: Some(
-            ToolCallId::new(
-                cut_to_code_points(tool_call_id, PROVIDER_WIRE_HANDLE_MAX_LEN).to_owned(),
-            )
-            .ok()?,
-        ),
-        duration_ms: duration_ms.and_then(SafeInt::new),
+        tool_call_id: Some(tool_call_id),
+        duration_ms: None,
         omitted_patches: None,
         patch_output: None,
-        action: None,
+        action,
         content_length: None,
         content_encoding: None,
         source_epoch: None,
@@ -468,25 +491,40 @@ fn tool_activity(
     })
 }
 
-// A tool server's, a daemon tool's or a helper tool's own name, else the item's type.
-fn read_tool_name(item: &Map<String, Value>) -> Cow<'_, str> {
-    let item_type = item_type(item).unwrap_or_default();
-    let name = match item_type {
+// Only a daemon call needs qualification. Never form another qualified ID from an existing
+// one or from a wire kind standing in for a missing tool name.
+fn read_tool_name(item: &Map<String, Value>) -> CodexToolName<'_> {
+    let kind = item_type(item).unwrap_or_default();
+    let supplied = match kind {
         MCP_TOOL_CALL_ITEM_TYPE
         | DYNAMIC_TOOL_CALL_ITEM_TYPE
-        | COLLAB_AGENT_TOOL_CALL_ITEM_TYPE => {
-            read_non_empty_string(item, "tool").unwrap_or(item_type)
-        }
-        _ => item_type,
+        | COLLAB_AGENT_TOOL_CALL_ITEM_TYPE => read_non_empty_string(item, "tool"),
+        _ => Some(kind),
     };
-    if item_type == MCP_TOOL_CALL_ITEM_TYPE
-        && let Some(server @ (DAEMON_TOOL_SERVER_NAME | DAEMON_DEFERRED_TOOL_SERVER_NAME)) =
-            read_non_empty_string(item, "server")
-    {
-        Cow::Owned(compose_tool_server_tool_name(server, name))
+    let own = supplied.filter(|name| is_own_name(name));
+    let server = if kind == MCP_TOOL_CALL_ITEM_TYPE {
+        read_non_empty_string(item, "server")
     } else {
-        Cow::Borrowed(name)
+        None
+    };
+    let mut raw = Cow::Borrowed(supplied.unwrap_or(kind));
+    let is_daemon = matches!(
+        server,
+        Some(DAEMON_TOOL_SERVER_NAME | DAEMON_DEFERRED_TOOL_SERVER_NAME)
+    );
+    if is_daemon && let Some((server, tool)) = server.zip(own) {
+        raw = Cow::Owned(compose_tool_server_tool_name(server, tool));
     }
+    CodexToolName {
+        raw,
+        own,
+        server_label: server.filter(|_| !is_daemon),
+        is_daemon,
+    }
+}
+
+fn is_own_name(name: &str) -> bool {
+    !name.starts_with(TOOL_SERVER_TOOL_PREFIX) && !name.contains('\0') && !is_blank(name)
 }
 
 // A member as the row's prose: text as it is, any other value as its JSON, none when absent.
@@ -500,25 +538,24 @@ fn stringify(value: Option<&Value>) -> Option<String> {
     }
 }
 
-// What a tool call's start shows: the command, the files, or the arguments it was called with.
-fn read_invocation_body(item: &Map<String, Value>) -> Option<String> {
-    if item_type(item)? == FILE_CHANGE_ITEM_TYPE {
-        let paths: Vec<String> = read_codex_patch_files(item)
-            .iter()
-            .map(|file| file.path().as_str().to_owned())
-            .collect();
-        return Some(Value::from(paths).to_string());
-    }
-    stringify(read_invocation_member(item))
-}
-
 // The member a tool item carries its call's arguments in.
 fn read_invocation_member(item: &Map<String, Value>) -> Option<&Value> {
     item.get(match item_type(item)? {
         COMMAND_EXECUTION_ITEM_TYPE => "command",
         FILE_CHANGE_ITEM_TYPE => "changes",
-        WEB_SEARCH_ITEM_TYPE => "query",
+        WEB_SEARCH_ITEM_TYPE => {
+            // Keep page URLs, find patterns and multiple queries when present.
+            return item
+                .get("action")
+                .filter(|action| {
+                    ["url", "pattern", "queries", "query"]
+                        .into_iter()
+                        .any(|key| action.get(key).is_some_and(|value| !value.is_null()))
+                })
+                .or_else(|| item.get("query"));
+        }
         IMAGE_VIEW_ITEM_TYPE => "path",
+        IMAGE_GENERATION_ITEM_TYPE => "inputImages",
         COLLAB_AGENT_TOOL_CALL_ITEM_TYPE => "prompt",
         SLEEP_ITEM_TYPE => "durationMs",
         _ => "arguments",
@@ -529,12 +566,21 @@ fn read_invocation_member(item: &Map<String, Value>) -> Option<&Value> {
 fn read_result_body(item: &Map<String, Value>) -> Option<String> {
     match item_type(item)? {
         COMMAND_EXECUTION_ITEM_TYPE => stringify(item.get("aggregatedOutput")),
-        MCP_TOOL_CALL_ITEM_TYPE => stringify(
-            item.get("error")
-                .filter(|error| !error.is_null())
+        MCP_TOOL_CALL_ITEM_TYPE => {
+            stringify(read_present_member(item, "error").or_else(|| item.get("result")))
+        }
+        DYNAMIC_TOOL_CALL_ITEM_TYPE => stringify(item.get("contentItems")),
+        WEB_SEARCH_ITEM_TYPE => stringify(item.get("results")),
+        IMAGE_GENERATION_ITEM_TYPE => stringify(
+            read_present_member(item, "failure")
+                .or_else(|| read_present_member(item, "savedPath"))
+                .or_else(|| read_present_member(item, "fileId"))
                 .or_else(|| item.get("result")),
         ),
-        DYNAMIC_TOOL_CALL_ITEM_TYPE => stringify(item.get("contentItems")),
+        COLLAB_AGENT_TOOL_CALL_ITEM_TYPE => stringify(
+            item.get("agentsStates")
+                .filter(|value| value.as_object().is_some_and(|states| !states.is_empty())),
+        ),
         _ => None,
     }
 }

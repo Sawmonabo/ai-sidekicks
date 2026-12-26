@@ -1,26 +1,23 @@
-//! What a Codex tool item does, read from the item: a command's whole line past its shell's `-lc`
-//! wrapper, as Codex's own screen shows it, a change's first file, a viewed image's path, a web
-//! search's query or the host of the page it opens, a tool server's tool, else the open kind over
-//! the tool's name. Codex starts a web search with no query and names it only when the item
-//! completes, so that start records a search with no subject and the completed item records the
-//! act whole.
+//! A Codex tool's word and action, read together from the provider's item. A search can start
+//! before Codex names the query or reports that it opened a page.
 
 use std::path::PathBuf;
 
 use serde_json::{Map, Value};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::tool_call::{ToolCallAction, ToolCallActionKind};
+use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_ipc::redaction::{scrub_credentials, strip_url_queries};
 use sidekicks_policy::shell_commands::unwrap_shell_command_line;
+use sidekicks_provider::driver::mcp_server::address::read_server_address;
 use sidekicks_provider::record_readers::{read_non_empty_string, read_url_host};
-use sidekicks_provider::tool_call_action::tool_word;
-use sidekicks_provider::tool_call_action::{
-    compose_open_tool_call_action, compose_tool_call_action,
-};
+use sidekicks_provider::tool_call_action::{argument_part, compose_tool_call_action, tool_word};
 
 use crate::app_server_protocol::{
-    COMMAND_EXECUTION_ITEM_TYPE, FILE_CHANGE_ITEM_TYPE, IMAGE_GENERATION_ITEM_TYPE,
-    IMAGE_VIEW_ITEM_TYPE, MCP_TOOL_CALL_ITEM_TYPE, WEB_SEARCH_ITEM_TYPE,
+    COLLAB_AGENT_TOOL_CALL_ITEM_TYPE, COMMAND_EXECUTION_ITEM_TYPE, DYNAMIC_TOOL_CALL_ITEM_TYPE,
+    FILE_CHANGE_ITEM_TYPE, IMAGE_GENERATION_ITEM_TYPE, IMAGE_VIEW_ITEM_TYPE,
+    MCP_TOOL_CALL_ITEM_TYPE, SLEEP_ITEM_TYPE, WEB_SEARCH_ITEM_TYPE,
 };
 use crate::delivery::patches::{CodexFileMove, CodexPatchChangeKind, read_change_kind};
 use crate::delivery::rows::item_type;
@@ -28,87 +25,121 @@ use crate::tools::{
     CODEX_BUILT_IN_TOOLS, CODEX_COMMAND_TOOL, CODEX_PATCH_TOOL, CODEX_WEB_SEARCH_TOOL,
 };
 
-/// The web search action that opens a page, whose `url` names the host it reaches.
-const CODEX_OPEN_PAGE_ACTION_TYPE: &str = "openPage";
+/// What an item can add to the heading at this point in the call.
+#[derive(Clone, Copy)]
+pub(super) enum ToolRowPhase {
+    /// Record all available facts.
+    Opening,
+    /// Fill a missing subject or report a more specific operation.
+    Ending {
+        /// Whether the opening lacked a subject.
+        is_act_unnamed: bool,
+    },
+}
 
-/// What the tool item `item`, named `tool_name` on its row, does as its start records it; a
-/// command's line is read without the `-lc` wrapper of any of `line_shells`, the shells Codex
-/// starts a line with, or of a system shell.
+/// The display word and typed action. Only an item's own tool name can supply an unmapped word.
 pub(super) fn read_codex_tool_call_action(
     item: &Map<String, Value>,
-    tool_name: &FreeFormText<EVENT_FIELD_MAX_LEN>,
+    name: Option<&str>,
     line_shells: &[PathBuf],
-) -> ToolCallAction {
-    read_codex_item_action(item, line_shells)
-        .unwrap_or_else(|| compose_open_tool_call_action(tool_name))
+    phase: ToolRowPhase,
+) -> (
+    Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+    Option<ToolCallAction>,
+) {
+    let opening = matches!(phase, ToolRowPhase::Opening);
+    let (word, action) = match item_type(item) {
+        Some(COMMAND_EXECUTION_ITEM_TYPE) => read_command(item, line_shells, phase),
+        Some(FILE_CHANGE_ITEM_TYPE) => read_file_change(item, opening),
+        Some(IMAGE_VIEW_ITEM_TYPE) => (
+            Some("ViewImage"),
+            named_action(
+                ToolCallActionKind::FileRead,
+                read_non_empty_string(item, "path"),
+            ),
+        ),
+        Some(WEB_SEARCH_ITEM_TYPE) => read_web_search(item, opening),
+        Some(IMAGE_GENERATION_ITEM_TYPE) => (
+            Some("GenerateImage"),
+            named_action(ToolCallActionKind::Tool, name),
+        ),
+        Some(
+            MCP_TOOL_CALL_ITEM_TYPE
+            | DYNAMIC_TOOL_CALL_ITEM_TYPE
+            | COLLAB_AGENT_TOOL_CALL_ITEM_TYPE
+            | SLEEP_ITEM_TYPE,
+        ) => (name, named_action(ToolCallActionKind::Tool, name)),
+        _ => return (None, None),
+    };
+    let action = match phase {
+        ToolRowPhase::Opening => Some(action),
+        ToolRowPhase::Ending { is_act_unnamed } => {
+            // Opening a page can supersede a search even if its query was already known.
+            (action.subject.is_some()
+                && (is_act_unnamed || action.kind == ToolCallActionKind::Network))
+                .then_some(action)
+        }
+    };
+    (word.and_then(tool_word), action)
 }
 
-/// What the completed tool item `item` does, for a call whose start's act named no subject: its
-/// act once it names one, read as [`read_codex_tool_call_action`] reads a start; `None` while it
-/// still names none.
-pub(super) fn read_codex_named_tool_call_action(
+/// Inputs Codex can first disclose with the result. The action already carries a single query
+/// or host. Keep a batch in order, the page and pattern, or the paths of the input images.
+pub(super) fn read_codex_action_arguments(
     item: &Map<String, Value>,
-    line_shells: &[PathBuf],
-) -> Option<ToolCallAction> {
-    read_codex_item_action(item, line_shells).filter(|action| action.subject.is_some())
-}
-
-// A search or file edit can start before the item names its query or path.
-fn read_codex_item_action(
-    item: &Map<String, Value>,
-    line_shells: &[PathBuf],
-) -> Option<ToolCallAction> {
-    let read = |member: &str| read_non_empty_string(item, member);
-    match item_type(item) {
-        Some(COMMAND_EXECUTION_ITEM_TYPE) => {
-            if let Some((operation, first)) = command_operation(item) {
-                let target = match operation {
-                    "read" => read_non_empty_string(first, "path").and_then(|path| {
-                        compose_tool_call_action(ToolCallActionKind::FileRead, path)
-                    }),
-                    "search" => read_non_empty_string(first, "query").and_then(|query| {
-                        compose_tool_call_action(ToolCallActionKind::Search, query)
-                    }),
-                    _ => None,
-                };
-                if target.is_some() {
-                    return target;
+) -> Option<BoundedVec<FreeFormText<EVENT_FIELD_MAX_LEN>, 1, EVENT_FIELD_MAX_LEN>> {
+    let parts = match item_type(item)? {
+        WEB_SEARCH_ITEM_TYPE => {
+            let action = item.get("action")?.as_object()?;
+            match read_non_empty_string(action, "type")? {
+                "search" => action
+                    .get("queries")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(|query| argument_part(&scrub_input(query)))
+                    .take(EVENT_FIELD_MAX_LEN)
+                    .collect(),
+                "openPage" | "findInPage" => {
+                    let page = read_non_empty_string(action, "url").and_then(|url| {
+                        let address = read_server_address(&strip_url_queries(url));
+                        address.identity?;
+                        argument_part(&address.stripped_url)
+                    });
+                    let pattern = read_non_empty_string(action, "pattern")
+                        .and_then(|pattern| argument_part(&scrub_input(pattern)));
+                    [page, pattern].into_iter().flatten().collect()
                 }
+                _ => return None,
             }
-            read("command").and_then(|command| {
-                compose_tool_call_action(
-                    ToolCallActionKind::Command,
-                    &unwrap_shell_command_line(command, line_shells),
-                )
-            })
         }
-        Some(FILE_CHANGE_ITEM_TYPE) => Some(read_file_action(item)),
-        Some(IMAGE_VIEW_ITEM_TYPE) => read("path")
-            .and_then(|path| compose_tool_call_action(ToolCallActionKind::FileRead, path)),
-        Some(WEB_SEARCH_ITEM_TYPE) => Some(read_codex_web_search_action(item)),
-        Some(MCP_TOOL_CALL_ITEM_TYPE) => {
-            read("tool").and_then(|name| compose_tool_call_action(ToolCallActionKind::Tool, name))
-        }
-        Some(_) | None => None,
-    }
+        IMAGE_GENERATION_ITEM_TYPE => item
+            .get("inputImages")?
+            .as_array()?
+            .iter()
+            .filter_map(|image| image.get("path")?.as_str())
+            .filter_map(|path| argument_part(&scrub_input(path)))
+            .take(EVENT_FIELD_MAX_LEN)
+            .collect(),
+        _ => return None,
+    };
+    BoundedVec::new(parts)
 }
 
-// The first changed file by its new name, or an edit waiting for its first path.
-fn read_file_action(item: &Map<String, Value>) -> ToolCallAction {
-    let kind = ToolCallActionKind::FileChange;
-    item.get("changes")
-        .and_then(Value::as_array)
-        .and_then(|changes| {
-            changes.iter().find_map(|change| {
-                let change = change.as_object()?;
-                match read_change_kind(change) {
-                    Some(CodexPatchChangeKind::Update(CodexFileMove::To(path))) => {
-                        compose_tool_call_action(kind, path.as_str())
-                    }
-                    _ => compose_tool_call_action(kind, read_non_empty_string(change, "path")?),
-                }
-            })
-        })
+fn scrub_input(text: &str) -> String {
+    strip_url_queries(&scrub_credentials(text))
+}
+
+fn builtin_word(name: &str) -> &'static str {
+    CODEX_BUILT_IN_TOOLS
+        .into_iter()
+        .find_map(|(tool, word)| (name == tool).then_some(word))
+        .expect("the command, patch and search tools are built-ins")
+}
+
+fn named_action(kind: ToolCallActionKind, subject: Option<&str>) -> ToolCallAction {
+    subject
+        .and_then(|text| compose_tool_call_action(kind, text))
         .unwrap_or(ToolCallAction {
             kind,
             subject: None,
@@ -117,41 +148,108 @@ fn read_file_action(item: &Map<String, Value>) -> ToolCallAction {
         })
 }
 
-// A web search item's act: a page it opens reaches that page's host; any other is a search for
-// the `query` Codex words its action as, with no subject while that is empty.
-fn read_codex_web_search_action(item: &Map<String, Value>) -> ToolCallAction {
-    let action = item.get("action").and_then(Value::as_object);
-    if let Some(action) = action
-        && read_non_empty_string(action, "type")
-            .is_some_and(|kind| matches!(kind, CODEX_OPEN_PAGE_ACTION_TYPE | "findInPage"))
-        && let Some(network) = read_url_host(action.get("url"))
-            .and_then(|host| compose_tool_call_action(ToolCallActionKind::Network, &host))
+// A single operation can name a path or query. A chain needs the whole command, even when all
+// its operations have the same kind. An end without parsed actions keeps the opening's word.
+fn read_command(
+    item: &Map<String, Value>,
+    line_shells: &[PathBuf],
+    phase: ToolRowPhase,
+) -> (Option<&'static str>, ToolCallAction) {
+    let actions = item
+        .get("commandActions")
+        .and_then(Value::as_array)
+        .map_or_default(Vec::as_slice);
+    let kind = actions
+        .first()
+        .and_then(|action| action.get("type")?.as_str())
+        .filter(|kind| {
+            actions
+                .iter()
+                .all(|action| action.get("type").and_then(Value::as_str) == Some(*kind))
+        });
+    let (word, target) = match kind {
+        Some("read") => (Some("Read"), Some((ToolCallActionKind::FileRead, "path"))),
+        Some("listFiles") => (
+            Some("ListFiles"),
+            Some((ToolCallActionKind::FileRead, "path")),
+        ),
+        Some("search") => (Some("Search"), Some((ToolCallActionKind::Search, "query"))),
+        _ => (
+            (matches!(phase, ToolRowPhase::Opening) || !actions.is_empty())
+                .then(|| builtin_word(CODEX_COMMAND_TOOL)),
+            None,
+        ),
+    };
+    if let ([action], Some((kind, key))) = (actions, target)
+        && let Some(subject) = action.get(key).and_then(Value::as_str)
+        && let Some(action) = compose_tool_call_action(kind, subject)
     {
-        return network;
+        return (word, action);
     }
-    read_non_empty_string(item, "query")
-        .and_then(|query| compose_tool_call_action(ToolCallActionKind::Search, query))
-        .unwrap_or(ToolCallAction {
-            kind: ToolCallActionKind::Search,
-            subject: None,
-            line: None,
-            column: None,
-        })
+    // The command's end repeats the line. Only unwrap it when the row needs a subject.
+    let line = match phase {
+        ToolRowPhase::Ending {
+            is_act_unnamed: false,
+        } => None,
+        ToolRowPhase::Opening
+        | ToolRowPhase::Ending {
+            is_act_unnamed: true,
+        } => read_non_empty_string(item, "command")
+            .map(|command| unwrap_shell_command_line(command, line_shells)),
+    };
+    (
+        word,
+        named_action(ToolCallActionKind::Command, line.as_deref()),
+    )
 }
 
-// A mixed command remains one command. Only the provider can identify the operations in it.
-fn command_operation(item: &Map<String, Value>) -> Option<(&str, &Map<String, Value>)> {
-    let actions = item.get("commandActions")?.as_array()?;
-    let first = actions.first()?.as_object()?;
-    let kind = read_non_empty_string(first, "type")?;
-    actions
-        .iter()
-        .all(|action| action.get("type").and_then(Value::as_str) == Some(kind))
-        .then_some((kind, first))
+// The first changed file by its new name, or an edit waiting for its first path.
+fn read_file_change(
+    item: &Map<String, Value>,
+    opening: bool,
+) -> (Option<&'static str>, ToolCallAction) {
+    let kind = ToolCallActionKind::FileChange;
+    let changes = item
+        .get("changes")
+        .and_then(Value::as_array)
+        .map_or_default(Vec::as_slice);
+    let word = (opening || !changes.is_empty()).then(|| patch_word(changes));
+    let first = changes.iter().find_map(|change| {
+        let change = change.as_object()?;
+        match read_change_kind(change) {
+            Some(CodexPatchChangeKind::Update(CodexFileMove::To(path))) => {
+                compose_tool_call_action(kind, path.as_str())
+            }
+            _ => compose_tool_call_action(kind, read_non_empty_string(change, "path")?),
+        }
+    });
+    (word, first.unwrap_or_else(|| named_action(kind, None)))
 }
 
-fn patch_word(item: &Map<String, Value>) -> Option<&'static str> {
-    let changes = item.get("changes")?.as_array()?;
+fn read_web_search(
+    item: &Map<String, Value>,
+    opening: bool,
+) -> (Option<&'static str>, ToolCallAction) {
+    let action = item.get("action").and_then(Value::as_object);
+    let kind = action.and_then(|action| read_non_empty_string(action, "type"));
+    if matches!(kind, Some("openPage" | "findInPage")) {
+        let host = read_url_host(action.and_then(|action| action.get("url")));
+        return (
+            Some("WebFetch"),
+            named_action(ToolCallActionKind::Network, host.as_deref()),
+        );
+    }
+    let query = read_non_empty_string(item, "query")
+        .or_else(|| read_non_empty_string(action?, "query"))
+        .map(scrub_input);
+    let word = (opening || kind == Some("search")).then(|| builtin_word(CODEX_WEB_SEARCH_TOOL));
+    (
+        word,
+        named_action(ToolCallActionKind::Search, query.as_deref()),
+    )
+}
+
+fn patch_word(changes: &[Value]) -> &'static str {
     let mut kinds = changes
         .iter()
         .map(|change| match read_change_kind(change.as_object()?)? {
@@ -159,40 +257,10 @@ fn patch_word(item: &Map<String, Value>) -> Option<&'static str> {
             CodexPatchChangeKind::Delete => Some("Delete"),
             CodexPatchChangeKind::Update(_) => None,
         });
-    let first = kinds.next()??;
-    kinds.all(|kind| kind == Some(first)).then_some(first)
-}
-
-/// Use the same words as the picker, specializing only where the item reports more detail.
-pub(super) fn codex_tool_word(
-    item: &Map<String, Value>,
-    name: &str,
-) -> Option<FreeFormText<EVENT_FIELD_MAX_LEN>> {
-    let builtin = |name| {
-        CODEX_BUILT_IN_TOOLS
-            .into_iter()
-            .find_map(|(tool, word)| (name == tool).then_some(word))
-    };
-    let word = match item_type(item) {
-        Some(COMMAND_EXECUTION_ITEM_TYPE) => match command_operation(item) {
-            Some(("read", _)) => Some("Read"),
-            Some(("listFiles", _)) => Some("ListFiles"),
-            Some(("search", _)) => Some("Search"),
-            _ => builtin(CODEX_COMMAND_TOOL),
-        },
-        Some(FILE_CHANGE_ITEM_TYPE) => patch_word(item).or_else(|| builtin(CODEX_PATCH_TOOL)),
-        Some(WEB_SEARCH_ITEM_TYPE) => match item
-            .get("action")
-            .and_then(|value| value.get("type"))
-            .and_then(Value::as_str)
-        {
-            Some(CODEX_OPEN_PAGE_ACTION_TYPE | "findInPage") => Some("WebFetch"),
-            _ => builtin(CODEX_WEB_SEARCH_TOOL),
-        },
-        Some(IMAGE_VIEW_ITEM_TYPE) => Some("ViewImage"),
-        Some(IMAGE_GENERATION_ITEM_TYPE) => Some("GenerateImage"),
-        Some(MCP_TOOL_CALL_ITEM_TYPE) => read_non_empty_string(item, "tool"),
-        _ => None,
-    };
-    tool_word(word.unwrap_or(name))
+    if let Some(Some(first)) = kinds.next()
+        && kinds.all(|kind| kind == Some(first))
+    {
+        return first;
+    }
+    builtin_word(CODEX_PATCH_TOOL)
 }

@@ -11,14 +11,15 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::command::{CommandId, ExitCode};
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::port::running_command_publisher::{
-    CommandStart, ProviderCommandEnd, RunningCommandPublisher,
+    CommandStart, ProviderCommandEnd, ProviderCommandOutcome, RunningCommandPublisher,
 };
 use sidekicks_provider::record_readers::read_non_empty_string;
 
 use crate::delivery::frames::CodexFrameDelivery;
-use crate::delivery::rows::CodexRowRun;
+use crate::delivery::rows::{CODEX_FAILED_ITEM_STATUSES, CodexRowRun};
 use crate::session::state::CodexSessionRecord;
 
 impl CodexFrameDelivery {
@@ -133,12 +134,13 @@ impl CodexFrameDelivery {
         }
     }
 
-    /// Ends the command item `item_id` finished, with the exit code its item reports.
+    /// Ends the running command with the same duration as its tool row.
     pub(super) fn publish_command_ended(
         &self,
         record: &CodexSessionRecord,
         item: &Map<String, Value>,
         item_id: &str,
+        duration_ms: Option<SafeInt<0>>,
     ) {
         let Some(command_id) = CommandId::new(item_id.to_owned()) else {
             return;
@@ -149,17 +151,14 @@ impl CodexFrameDelivery {
         let Some(publisher) = self.dependencies.command_output.port() else {
             return;
         };
-        let exit_code = item
-            .get("exitCode")
-            .and_then(Value::as_i64)
-            .and_then(ExitCode::new);
+        let (exit_code, outcome) = read_command_result(item);
         publisher.command_ended(
             record.session_id,
             command_id,
             ProviderCommandEnd {
                 exit_code,
-                outcome: None,
-                duration_ms: None,
+                outcome,
+                duration_ms,
                 summary: None,
             },
         );
@@ -183,6 +182,26 @@ impl CodexFrameDelivery {
             publisher.publish_output(record.session_id, command_id, data.to_owned());
         }
     }
+}
+
+/// The running command and the transcript use the same exit code and provider status. Codex
+/// can report a completed command without an exit code, including in a saved turn.
+pub(super) fn read_command_result(
+    item: &Map<String, Value>,
+) -> (Option<ExitCode>, Option<ProviderCommandOutcome>) {
+    let exit_code = item
+        .get("exitCode")
+        .and_then(Value::as_i64)
+        .and_then(ExitCode::new);
+    let status = read_non_empty_string(item, "status");
+    let outcome = if status.is_some_and(|status| CODEX_FAILED_ITEM_STATUSES.contains(&status))
+        || exit_code.is_some_and(|code| code.get() != 0)
+    {
+        Some(ProviderCommandOutcome::Failed)
+    } else {
+        (status == Some("completed")).then_some(ProviderCommandOutcome::Finished)
+    };
+    (exit_code, outcome)
 }
 
 // The instant `milliseconds` after the Unix epoch names, the clock's own for one past jiff's range.

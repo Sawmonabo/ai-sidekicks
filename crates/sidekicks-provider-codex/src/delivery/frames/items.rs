@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::run::events::CutGroupStart;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
@@ -42,7 +43,7 @@ use crate::delivery::rows::{
     CODEX_SPAWN_AGENT_TOOL, CODEX_SPAWNED_ACTIVITY_KIND, CodexItemRow, CodexProseRowType,
     CodexRowRun, compose_codex_prose_piece, is_codex_tool_item, item_type, read_codex_frame_item,
     read_codex_item_completed_row, read_codex_item_prose, read_codex_tool_start_row,
-    read_codex_tool_trace,
+    read_codex_tool_trace, read_duration_ms,
 };
 use crate::run::helper_move::is_codex_helper_move_note;
 use crate::run::steer::take_echoed_codex_steer;
@@ -57,7 +58,7 @@ struct FinishedItem<'frame> {
     item_id: &'frame str,
     thread_id: &'frame str,
     turn_id: Option<&'frame str>,
-    completed_at_ms: u64,
+    duration_ms: Option<SafeInt<0>>,
 }
 
 impl CodexFrameDelivery {
@@ -145,24 +146,20 @@ impl CodexFrameDelivery {
             self.note_helper_message(record, &item, &item_id, &thread_id, &run.row)
                 .await;
         }
-        if is_codex_tool_item(&item) {
+        if let Some(row) = read_codex_tool_start_row(
+            &item,
+            &run.row,
+            &self.dependencies.line_shells,
+            ITEM_STARTED_METHOD,
+        ) {
             record
                 .delivery
                 .tool_row_run_by_item_id
-                .insert(item_id.clone(), run.row.clone());
-            let row = read_codex_tool_start_row(
-                &item,
-                &run.row,
-                &self.dependencies.line_shells,
-                ITEM_STARTED_METHOD,
-            );
-            if row
-                .as_ref()
-                .is_some_and(|row| row.event.is_invoked_act_unnamed())
-            {
-                record.delivery.unnamed_act_item_ids.insert(item_id.clone());
+                .insert(item_id.clone(), run.row);
+            if row.event.is_invoked_act_unnamed() {
+                record.delivery.unnamed_act_item_ids.insert(item_id);
             }
-            self.admit_row(record, row).await;
+            self.admit_row(record, Some(row)).await;
         }
     }
 
@@ -261,12 +258,14 @@ impl CodexFrameDelivery {
                 ) => {}
             }
         }
-        let command = take_running_command(record, &thread_id, &item_id);
+        let command = if item_type(&item) == Some(COMMAND_EXECUTION_ITEM_TYPE) {
+            take_running_command(record, &thread_id, &item_id)
+        } else {
+            None
+        };
+        let was_running = command.is_some();
         let completed = match command {
-            Some(command) => {
-                self.publish_command_ended(record, &item, &item_id);
-                Some((command.row, Some(command.started_at_ms)))
-            }
+            Some(command) => Some((command.row, Some(command.started_at_ms))),
             None => self
                 .item_run(record, members, ITEM_COMPLETED_METHOD)
                 .map(|run| {
@@ -279,15 +278,19 @@ impl CodexFrameDelivery {
                 }),
         };
         if let Some((row, started_at_ms)) = completed {
+            let completed_at_ms = read_count(members, "completedAtMs").unwrap_or_else(now_ms);
+            let duration_ms = read_duration_ms(&item, started_at_ms, Some(completed_at_ms));
+            if was_running {
+                self.publish_command_ended(record, &item, &item_id, duration_ms);
+            }
             let finished = FinishedItem {
                 item: &item,
                 item_id: &item_id,
                 thread_id: &thread_id,
                 turn_id: turn_id.as_deref(),
-                completed_at_ms: read_count(members, "completedAtMs").unwrap_or_else(now_ms),
+                duration_ms,
             };
-            self.complete_item(record, finished, &row, started_at_ms)
-                .await;
+            self.complete_item(record, finished, &row).await;
         }
         // A tool call of the session's own thread that ended inside its live turn is a step
         // boundary. A helper takes no direct input, a command ending after its turn has no turn to
@@ -391,14 +394,13 @@ impl CodexFrameDelivery {
         record: &mut CodexSessionRecord,
         finished: FinishedItem<'_>,
         run: &CodexRowRun,
-        started_at_ms: Option<u64>,
     ) {
         let FinishedItem {
             item,
             item_id,
             thread_id,
             turn_id,
-            completed_at_ms,
+            duration_ms,
         } = finished;
         let prose = read_codex_item_prose(item);
         if let Some(prose) = &prose {
@@ -457,7 +459,7 @@ impl CodexFrameDelivery {
             item,
             run,
             ITEM_COMPLETED_METHOD,
-            (started_at_ms, Some(completed_at_ms)),
+            duration_ms,
             is_act_unnamed,
             &self.dependencies.line_shells,
         );
