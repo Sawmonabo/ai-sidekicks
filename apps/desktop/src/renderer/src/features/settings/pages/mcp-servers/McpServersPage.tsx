@@ -357,8 +357,6 @@ export function McpServersPage(props: {
   // Where the app's own re-reads of a reply that named a failed part stand; `Try again` waits on
   // them being spent.
   const retryStanding = state.kind === "loaded" ? state.retryStanding : undefined;
-  const observedStamps = observedStampsOf(servers);
-  const nowMilliseconds = useRelativeTimesNow(clock, observedStamps);
   // How the removal of the server last selected settled, which stands where that server stood.
   const removalOutcome =
     selectedKey === undefined
@@ -390,6 +388,7 @@ export function McpServersPage(props: {
     setSelectedKey(mcpBindingKeyOf(firstServer));
   }
   const selected = servers.find((entry) => mcpBindingKeyOf(entry) === selectedKey);
+  const nowMilliseconds = useRelativeTimesNow(clock, observedStampsOf(servers, selected));
   const editKey = structuralKey([selectedKey ?? "", "edit"]);
   const inventoryTarget = {
     ...settingsControlAnchor(MCP_CONTROLS.inventory, "self"),
@@ -665,12 +664,16 @@ const NO_FAILURES: readonly McpProviderReadFailure[] = [];
 /** The project roots a provider could not read, before the inventory is served. */
 const NO_ROOT_FAILURES: readonly McpRootReadFailure[] = [];
 
-/** Every reading time the page draws an age for: each server's own and each of its sessions'. */
-function observedStampsOf(servers: readonly McpServerInventoryEntry[]): readonly string[] {
-  return servers.flatMap((entry) => [
-    ...(entry.observedAt === undefined ? [] : [entry.observedAt]),
-    ...(entry.legs ?? []).flatMap((leg) => (leg.observedAt === undefined ? [] : [leg.observedAt])),
-  ]);
+/** The list draws every server's reading. Only the selected server shows its sessions. */
+function observedStampsOf(
+  servers: readonly McpServerInventoryEntry[],
+  selected: McpServerInventoryEntry | undefined,
+): readonly string[] {
+  const stamps = servers.flatMap((entry) => (entry.observedAt ? [entry.observedAt] : []));
+  for (const leg of selected?.legs ?? []) {
+    if (leg.observedAt !== undefined) stamps.push(leg.observedAt);
+  }
+  return stamps;
 }
 
 /**

@@ -3,15 +3,13 @@ import type { ReactNode } from "react";
 import { Chip } from "#renderer/components/Chip/Chip.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
-import { useDeadlineWake } from "#renderer/hooks/useDeadlineWake.js";
-import { MILLISECONDS_PER_DAY, parseInstant } from "#renderer/lib/instant.js";
+import { MILLISECONDS_PER_DAY, parseInstant, wholeSecondAtOrAfter } from "#renderer/lib/instant.js";
 import {
   formatDate,
   formatRelativeTime,
   formatWholeDuration,
   formatZonedDateTime,
 } from "#renderer/lib/wire/figures.js";
-import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import {
   BILLING_MODE_WORDS,
@@ -39,6 +37,7 @@ export function AccountRow(props: {
   const { account, selected, nowMilliseconds, onSelect } = props;
   const clockLocale = useClockLocale();
   const providerName = useProviderName(account.provider);
+  const { refreshedAt, expectedAt } = signInTimes(account);
   const ageInDays =
     account.healthObservedAt === null
       ? undefined
@@ -81,43 +80,74 @@ export function AccountRow(props: {
             />
           </>
         )}
-        {!hasPastedCredential(account) && (
+        {refreshedAt !== null && (
           <>
-            {account.lastRefreshObservedAt !== null && (
-              <>
-                {" · Last refreshed "}
-                <WireFigure
-                  value={formatRelativeTime(account.lastRefreshObservedAt, nowMilliseconds)}
-                  hoverLabel={formatZonedDateTime(account.lastRefreshObservedAt, clockLocale)}
-                />
-              </>
-            )}
-            {account.healthState === "authenticated" && account.signInNeededAtEstimate !== null && (
-              <LoginEstimate
-                key={account.signInNeededAtEstimate}
-                expectedAt={account.signInNeededAtEstimate}
-              />
-            )}
+            {" · Last refreshed "}
+            <WireFigure
+              value={formatRelativeTime(refreshedAt, nowMilliseconds)}
+              hoverLabel={formatZonedDateTime(refreshedAt, clockLocale)}
+            />
           </>
         )}
+        {expectedAt !== null && <LoginEstimate expectedAt={expectedAt} now={nowMilliseconds} />}
       </span>
     </button>
   );
 }
 
+/** Visible ages and threshold changes across all rows, independent of the usage read. */
+export function accountRowTimes(accounts: readonly ListedProviderAccount[]): {
+  readonly stamps: readonly string[];
+  readonly deadlines: readonly number[];
+} {
+  const stamps: string[] = [];
+  const deadlines: number[] = [];
+  for (const account of accounts) {
+    if (account.healthObservedAt !== null) {
+      stamps.push(account.healthObservedAt);
+      const observed = parseInstant(account.healthObservedAt);
+      if (account.healthState === "authenticated" && observed.kind === "instant") {
+        deadlines.push(
+          wholeSecondAtOrAfter(
+            observed.epochMilliseconds + STALE_OBSERVATION_DAYS * MILLISECONDS_PER_DAY,
+          ),
+        );
+      }
+    }
+    const { refreshedAt, expectedAt } = signInTimes(account);
+    if (refreshedAt !== null) stamps.push(refreshedAt);
+    if (expectedAt === null) continue;
+    const expected = parseInstant(expectedAt);
+    if (expected.kind === "instant") {
+      for (let days = 0; days <= LOGIN_NOTICE_DAYS; days += 1) {
+        deadlines.push(expected.epochMilliseconds - days * MILLISECONDS_PER_DAY);
+      }
+    }
+  }
+  return { stamps, deadlines };
+}
+
+function signInTimes(account: ListedProviderAccount): {
+  readonly refreshedAt: string | null;
+  readonly expectedAt: string | null;
+} {
+  if (hasPastedCredential(account)) return { refreshedAt: null, expectedAt: null };
+  return {
+    refreshedAt: account.lastRefreshObservedAt,
+    expectedAt: account.healthState === "authenticated" ? account.signInNeededAtEstimate : null,
+  };
+}
+
 // Only the provider can report an expired login. Crossing the estimate ends the countdown.
-function LoginEstimate({ expectedAt }: { readonly expectedAt: string }): ReactNode {
-  const clock = useClock();
+function LoginEstimate({
+  expectedAt,
+  now,
+}: {
+  readonly expectedAt: string;
+  readonly now: number;
+}): ReactNode {
   const clockLocale = useClockLocale();
   const expected = parseInstant(expectedAt);
-  const deadlines =
-    expected.kind === "malformed"
-      ? []
-      : Array.from(
-          { length: LOGIN_NOTICE_DAYS + 1 },
-          (_, days) => expected.epochMilliseconds - days * MILLISECONDS_PER_DAY,
-        );
-  const now = useDeadlineWake(clock, deadlines);
   if (expected.kind === "malformed") return null;
   const days = Math.ceil((expected.epochMilliseconds - now) / MILLISECONDS_PER_DAY);
   return (

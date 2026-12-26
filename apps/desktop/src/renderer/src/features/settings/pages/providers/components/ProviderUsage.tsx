@@ -1,8 +1,9 @@
 import { showsUsageControls } from "../targets.js";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
-import type { ReactNode } from "react";
+import { useMemo, type ReactNode } from "react";
 import { WirePercentFigure } from "#renderer/components/WireFigure/WirePercentFigure.js";
 import { useDeadlineWake } from "#renderer/hooks/useDeadlineWake.js";
+import { useRelativeTimesNow } from "#renderer/hooks/useRelativeTimesNow.js";
 import { MILLISECONDS_PER_MINUTE, parseInstant } from "#renderer/lib/instant.js";
 import type { ListedProviderAccount } from "#renderer/lib/provider-accounts/listing.js";
 import { PROVIDER_READINESS_STATE_WORDS } from "#renderer/lib/provider-accounts/sentences.js";
@@ -17,7 +18,7 @@ import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useAccountUsage } from "../hooks/useAccountUsage.js";
 import type { ReadAccountList } from "../account-readout.js";
 import { accountQuotaRowsFrom } from "../quota-rows.js";
-import { AccountRow } from "./Account/AccountRow.js";
+import { AccountRow, accountRowTimes } from "./Account/AccountRow.js";
 import {
   AccountSpendLine,
   SPEND_MODE_WORDS,
@@ -90,6 +91,10 @@ function AccountList({
     }),
   );
   const now = useDeadlineWake(clock, [...deadlines, dayClockChangesAt(clock.now())]);
+  // A changing age or login estimate must never trigger a new usage read.
+  const observations = useMemo(() => accountRowTimes(accounts), [accounts]);
+  const relativeNow = useRelativeTimesNow(clock, observations.stamps);
+  const thresholdNow = useDeadlineWake(clock, observations.deadlines);
   const revision = structuralKey([
     ...rows.map(({ account, quotas }) =>
       structuralKey([
@@ -123,7 +128,7 @@ function AccountList({
               account={account}
               controlId={arrival?.accountId === account.accountId ? arrival.id : account.accountId}
               selected={selected?.accountId === account.accountId}
-              nowMilliseconds={clock.now()}
+              nowMilliseconds={Math.max(relativeNow, thresholdNow)}
               onSelect={onSelect}
             />
             {canReadLimits && (

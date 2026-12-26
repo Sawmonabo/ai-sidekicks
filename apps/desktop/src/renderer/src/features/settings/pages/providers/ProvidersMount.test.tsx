@@ -228,10 +228,11 @@ describe("ProvidersMount", () => {
       fixture.scenarioEngine.advance(200);
     });
     expect(signInAddressOf(container)).toContain("provider.example.test/device");
-    // The code's time left counts down on the window's clock, a second at a time.
+    // The code arrived 200 ms into the second. The first clock tick after a full second
+    // has elapsed comes 1,800 ms later. Subsequent ticks each advance one second.
     expect(container.textContent).toContain("Code expires in 15:00");
     await settle(() => {
-      fixture.scenarioEngine.advance(1000);
+      fixture.scenarioEngine.advance(1800);
     });
     expect(container.textContent).toContain("Code expires in 14:59");
     await settle(() => {

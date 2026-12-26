@@ -14,6 +14,7 @@ import {
   formatCompactCount,
   formatCount,
   formatDuration,
+  formatElapsedClock,
   formatUsdMicros,
   quantity,
 } from "#renderer/lib/wire/figures.js";
@@ -44,7 +45,10 @@ export function ChildRunList(props: {
     [rows, folded],
   );
   const visible = useMemo(() => visibleRows(rows, folded), [rows, folded]);
-  const hasLive = visible.some(({ row }) => !isRunSettled(row.link.state));
+  const hasLive = visible.some(
+    ({ row }) =>
+      isLiveDuration(row.link) && parseInstant(row.link.head.startedAt).kind === "instant",
+  );
   const now = useDrawnInstant(useClock(), visible, (instant) =>
     hasLive ? nextSecondMark(instant) : Number.POSITIVE_INFINITY,
   );
@@ -264,7 +268,7 @@ function ChildRunRow(props: {
             `${formatCompactCount(head.toolCount, clockLocale)} ${head.toolCount === 1 ? "tool" : "tools"}`,
             `${formatCompactCount(head.tokens, clockLocale)} ${head.tokens === 1 ? "token" : "tokens"}`,
             formatUsdMicros(head.spendUsdMicros),
-            formatDuration(durationOf(link, props.nowEpochMilliseconds), clockLocale),
+            durationOf(link, props.nowEpochMilliseconds, clockLocale),
           ].join(" · ")}
         </span>
       </Row>
@@ -299,12 +303,20 @@ function isDispatcherMissing(row: ChildRunTreeRow, memberKeys: ReadonlySet<strin
   );
 }
 
-/** The time from its start to its end, or to now while it runs. */
-function durationOf(link: ChildRunLink, nowEpochMilliseconds: number): number {
+function isLiveDuration(link: ChildRunLink): boolean {
+  return link.head.endedAt === null && !isRunSettled(link.state);
+}
+
+/** A settled row never borrows a running sibling's clock for a missing end. */
+function durationOf(link: ChildRunLink, nowEpochMilliseconds: number, locale: string): string {
   const startedAt = parseInstant(link.head.startedAt).epochMilliseconds;
+  if (startedAt !== undefined && isLiveDuration(link)) {
+    return formatElapsedClock(Math.max(0, nowEpochMilliseconds - startedAt), locale, "live");
+  }
   const endedAt =
-    link.head.endedAt === null
-      ? nowEpochMilliseconds
-      : parseInstant(link.head.endedAt).epochMilliseconds;
-  return startedAt === undefined || endedAt === undefined ? Number.NaN : endedAt - startedAt;
+    link.head.endedAt === null ? undefined : parseInstant(link.head.endedAt).epochMilliseconds;
+  return formatDuration(
+    startedAt === undefined || endedAt === undefined ? Number.NaN : endedAt - startedAt,
+    locale,
+  );
 }

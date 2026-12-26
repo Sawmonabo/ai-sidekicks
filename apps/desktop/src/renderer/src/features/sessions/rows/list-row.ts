@@ -7,6 +7,7 @@ import {
   MILLISECONDS_PER_HOUR,
   MILLISECONDS_PER_MINUTE,
   parseInstant,
+  wholeSecondAtOrAfter,
 } from "#renderer/lib/instant.js";
 import { ageChangesAt, formatAge, formatCount } from "#renderer/lib/wire/figures.js";
 import { sessionNotesLabel } from "#renderer/store/session/directory/display-title.js";
@@ -63,7 +64,7 @@ export function sessionRowsChangeAt(
       elapsed === undefined
         ? ageChangesAt(row.lastActivityAt, nowMilliseconds)
         : nowMilliseconds + MILLISECONDS_PER_MINUTE - (elapsed % MILLISECONDS_PER_MINUTE);
-    earliest = Math.min(earliest, ageChange);
+    earliest = Math.min(earliest, wholeSecondAtOrAfter(ageChange));
   }
   return earliest;
 }

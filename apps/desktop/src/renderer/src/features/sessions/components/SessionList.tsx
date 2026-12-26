@@ -167,7 +167,7 @@ export function SessionList(
   const rows = useSessionListWindow(order, search, query, () => setQuery(""), isOpen, cancelOpen);
   const positions = useSessionPositions(isOpen, order.numbered, pickerOpen);
   const drawn: (SessionListEntry | readonly SessionListEntry[])[] = [];
-  for (const { index } of rows.placements) {
+  for (const { index } of isOpen ? rows.placements : []) {
     const item = order.items[index]!;
     if (item.kind === "session") drawn.push(item.row);
     if (item.kind === "section" && item.section.activityRows) drawn.push(item.section.activityRows);

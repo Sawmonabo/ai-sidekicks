@@ -86,12 +86,20 @@ export function RunsTab(props: RunsTabProps): React.JSX.Element {
   const attentionEntries =
     attentionState.kind === "loaded" ? attentionState.value.entries : NO_ATTENTION_ENTRIES;
   const runs = listState.kind === "loaded" ? listState.value.response.runs : NO_RUNS;
+  const isPartOfDayShown =
+    haveBothSettled &&
+    attentionState.kind === "loaded" &&
+    attentionEntries.length === 0 &&
+    props.answeredCount > 0;
   const nowMs = useRunTimesNow({
-    drawn: [runs, attentionEntries],
-    isTicking: runs.some((run) => isGoing(run.status)),
-    namesDays: runs.length > 0 || attentionEntries.length > 0,
-    isPartOfDayShown:
-      attentionState.kind === "loaded" && attentionEntries.length === 0 && props.answeredCount > 0,
+    drawn: haveBothSettled ? [runs, attentionEntries, isPartOfDayShown] : [],
+    isTicking:
+      haveBothSettled && runs.some((run) => run.durationMs === undefined && isGoing(run.status)),
+    namesDays:
+      haveBothSettled &&
+      (runs.length > 0 ||
+        attentionEntries.some((entry) => entry.kind !== "account" || entry.resumeAt !== undefined)),
+    isPartOfDayShown,
   });
   return (
     <div className="meridian-workflows-runs">

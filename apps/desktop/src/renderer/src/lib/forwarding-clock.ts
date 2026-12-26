@@ -8,6 +8,7 @@
 // re-armed on the replacement, which would fire twice on the real clock.
 
 import type { Clock, FrameScheduling, ScheduledHandle } from "./clock.js";
+import { Emitter } from "./emitter.js";
 
 /**
  * A stable `Clock` over a clock the caller may replace.
@@ -18,6 +19,7 @@ import type { Clock, FrameScheduling, ScheduledHandle } from "./clock.js";
  */
 export class ForwardingClock implements Clock {
   #clock: Clock;
+  #replacements: Emitter<void> | undefined;
   readonly #armed = new Map<ScheduledHandle, ArmedElsewhere>();
   #nextHandle: ScheduledHandle = 1;
 
@@ -27,7 +29,20 @@ export class ForwardingClock implements Clock {
 
   /** Take the window's clock as it is now; work already armed keeps its own clock. */
   public holdClock(clock: Clock): void {
+    if (this.#clock === clock) return;
     this.#clock = clock;
+    this.#replacements?.emit();
+  }
+
+  /** Display deadlines sharing a time base must also move together when it changes. */
+  public get currentClock(): Clock {
+    return this.#clock;
+  }
+
+  /** Only a new time base wakes these subscribers, never a tick. */
+  public onReplacement(listener: () => void): () => void {
+    this.#replacements ??= new Emitter<void>("clock replacement");
+    return this.#replacements.subscribe(listener);
   }
 
   /** The current clock's reading; it can go backwards across a replacement (two time bases). */

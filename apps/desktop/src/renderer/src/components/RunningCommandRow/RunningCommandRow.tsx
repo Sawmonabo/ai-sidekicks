@@ -8,7 +8,7 @@ import { nextSecondMark, parseInstant } from "#renderer/lib/instant.js";
 import type { CommandTail, LiveCommand } from "#renderer/lib/running-command.js";
 import { writeScrollOffset } from "#renderer/lib/scroll/chokepoint.js";
 import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
-import { formatToolDuration } from "#renderer/lib/wire/figures.js";
+import { formatElapsedClock } from "#renderer/lib/wire/figures.js";
 import "./RunningCommandRow.css";
 
 /** One running command, with the working list's link or the transcript's input and move control. */
@@ -24,7 +24,9 @@ export function RunningCommandRow(props: {
   const { command } = row;
   const [opened, setOpened] = useState(true);
   const started = parseInstant(command.startedAt).epochMilliseconds;
-  const now = useDrawnInstant(clock, [started], nextSecondMark);
+  const now = useDrawnInstant(clock, [started], (instant) =>
+    started === undefined ? Infinity : nextSecondMark(instant),
+  );
   const name = command.waitingInForeground ? (
     command.name
   ) : (
@@ -47,7 +49,7 @@ export function RunningCommandRow(props: {
         </HoverLabel>
         {started === undefined ? null : (
           <span className="meridian-running-command__elapsed">
-            {formatToolDuration(Math.max(0, now - started), locale)}
+            {formatElapsedClock(Math.max(0, now - started), locale, "live")}
           </span>
         )}
         <button type="button" onClick={row.stop}>

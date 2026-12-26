@@ -233,7 +233,9 @@ function LastBackup({
       }
     : backups?.[0];
   const now = useDrawnInstant(useClock(), [response], (instant) =>
-    backup === undefined ? Number.POSITIVE_INFINITY : dayClockChangesAt(instant),
+    backup === undefined || lastRun?.outcome === "failed"
+      ? Number.POSITIVE_INFINITY
+      : dayClockChangesAt(instant),
   );
   if (lastRun?.outcome === "failed") {
     return (

@@ -104,7 +104,7 @@ export function RunPage(props: RunPageProps): React.JSX.Element {
   const dayNowMs = useRunTimesNow({
     drawn: [runState],
     isTicking: false,
-    namesDays: true,
+    namesDays: runState.kind === "loaded",
     isPartOfDayShown: false,
   });
   if (runState.kind === "not-loaded") {

@@ -105,6 +105,13 @@ function WorkflowQuestion(
     [bridge, runId],
   );
   const { reply, retry } = useDaemonRead(load);
+  const chain = reply?.status === "served" ? reply.value : undefined;
+  const nowMs = useRunTimesNow({
+    drawn: [chain],
+    isTicking: false,
+    namesDays: chain?.chainQuestion?.state === "open" && chain.chainRoot !== undefined,
+    isPartOfDayShown: false,
+  });
   if (question.kind === "form")
     return <StepForm bridge={bridge} stepKey={question.step} onAnswered={question.onAnswered} />;
   if (reply === undefined)
@@ -127,7 +134,7 @@ function WorkflowQuestion(
       question={chainQuestion}
       chainRoot={chainRoot}
       bridge={bridge}
-      nowMs={clock.now()}
+      nowMs={nowMs}
       onAnswered={question.onAnswered}
     />
   );
@@ -153,9 +160,16 @@ function RunProgress({
     start.definitionId,
     run?.workflowVersionId ?? start.workflowVersionId,
   );
+  const end = run?.finishedAt === undefined ? undefined : parseInstant(run.finishedAt);
+  const isTicking =
+    document.read.kind === "read" &&
+    run !== undefined &&
+    end?.kind !== "instant" &&
+    isGoing(run.status) &&
+    parseInstant(run.startedAt).kind === "instant";
   const nowMs = useRunTimesNow({
-    drawn: [read],
-    isTicking: run !== undefined && isGoing(run.status),
+    drawn: [run, isTicking],
+    isTicking,
     namesDays: false,
     isPartOfDayShown: false,
   });
@@ -181,9 +195,7 @@ function RunProgress({
     );
   if (run === undefined || document.read.kind === "reading")
     return <LoadingNotice clock={clock} placement="block" title="Loading…" />;
-  const end = run.finishedAt === undefined ? undefined : parseInstant(run.finishedAt);
-  const time =
-    end?.kind === "instant" ? end.epochMilliseconds : isGoing(run.status) ? nowMs : undefined;
+  const time = end?.kind === "instant" ? end.epochMilliseconds : isTicking ? nowMs : undefined;
   return (
     <>
       <strong>{document.read.document.name}</strong>
@@ -225,10 +237,11 @@ function SessionRuns({
   );
   const compact = activity.kind === "inspector";
   const answer = state.kind === "loaded" ? state.value : undefined;
+  const history = compact ? undefined : answer?.response.runs;
   const nowMs = useRunTimesNow({
-    drawn: [state],
-    isTicking: !compact && (answer?.response.runs.some((run) => isGoing(run.status)) ?? false),
-    namesDays: !compact,
+    drawn: [history],
+    isTicking: history?.some((run) => run.durationMs === undefined && isGoing(run.status)) ?? false,
+    namesDays: history !== undefined && history.length > 0,
     isPartOfDayShown: false,
   });
   const refresh = (): void => {

@@ -7,7 +7,7 @@ import { DerivedFigure } from "#renderer/components/DerivedFigure/DerivedFigure.
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
-import { formatDuration, formatWireString } from "#renderer/lib/wire/figures.js";
+import { formatElapsedClock, formatWireString } from "#renderer/lib/wire/figures.js";
 import { useOpenSignInPage } from "#renderer/features/settings/hooks/useOpenSignInPage.js";
 import { useSignInTimeLeft } from "../hooks/useSignInTimeLeft.js";
 import type { ProviderSignInCodeRequest } from "#renderer/services/provider-accounts/deliveries.js";
@@ -67,7 +67,9 @@ function SignInInProgress(
   const { flow, prompt, onCancel, onSignInAgain } = props;
   const { attempt, recovery } = flow;
   const isCanceling = flow.kind === "canceling";
-  const timeLeftMilliseconds = useSignInTimeLeft(attempt.expiresAt);
+  const timeLeftMilliseconds = useSignInTimeLeft(
+    attempt.userCode === undefined ? undefined : attempt.expiresAt,
+  );
   const { refusal, openSignInPage, isOpening } = useOpenSignInPage({
     attemptId: attempt.attemptId,
     address: attempt.verificationUri,
@@ -137,7 +139,8 @@ function renderTimeLeft(timeLeftMilliseconds: number, onSignInAgain?: () => void
   if (timeLeftMilliseconds > 0) {
     return (
       <p className="meridian-settings-page__aside">
-        Code expires in <DerivedFigure text={formatDuration(timeLeftMilliseconds)} />
+        Code expires in{" "}
+        <DerivedFigure text={formatElapsedClock(timeLeftMilliseconds, undefined, "live")} />
       </p>
     );
   }

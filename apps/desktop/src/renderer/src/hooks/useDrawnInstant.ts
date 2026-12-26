@@ -1,51 +1,124 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 
-import type { Clock } from "#renderer/lib/clock.js";
+import type { Clock, ScheduledHandle } from "#renderer/lib/clock.js";
+import { Emitter } from "#renderer/lib/emitter.js";
+import { ForwardingClock } from "#renderer/lib/forwarding-clock.js";
+import { useLatestRef } from "./useLatestRef.js";
 
 /**
- * The instant a view draws its times against, in epoch milliseconds: read again when the drawn
- * records change, by identity, and woken once at `nextChangeAt(instant)`, the earliest moment a
- * drawn figure would read differently. A wake-up lands on the later of that moment and the clock's
- * reading, which `roundReading` may round down. One timer at most; with no change ahead
- * (`Infinity`), none.
+ * The epoch milliseconds a view draws against, read again when the drawn records change.
+ * Each view names its next visible change, or Infinity to stop, on the window's shared timer.
  */
 export function useDrawnInstant(
-  clock: Clock,
+  source: Clock,
   drawn: readonly unknown[],
   nextChangeAt: (instant: number) => number,
   roundReading: (now: number) => number = (now) => now,
 ): number {
-  const [reading, setReading] = useState(() => ({ drawn, instant: clock.now() }));
-  // New records read the clock again, so one that arrived while no timer was armed is not drawn
-  // against an instant that went stale meanwhile. React's state adjusted in render: this pass is
-  // thrown away and rendered again with the new reading.
-  if (
+  // Each mount has its own forwarding clock. Share the clock behind those pins, while
+  // still honoring a caller's directly supplied clock and a replacement's new epoch.
+  const subscribe = useCallback(
+    (changed: () => void) =>
+      source instanceof ForwardingClock ? source.onReplacement(changed) : () => undefined,
+    [source],
+  );
+  const readClock = (): Clock => (source instanceof ForwardingClock ? source.currentClock : source);
+  const clock = useSyncExternalStore(subscribe, readClock, readClock);
+  const [reading, setReading] = useState(() => ({ clock, drawn, instant: clock.now() }));
+  if (reading.clock !== clock) {
+    setReading({ clock, drawn, instant: clock.now() });
+  } else if (
     reading.drawn.length !== drawn.length ||
     reading.drawn.some((record, index) => record !== drawn[index])
   ) {
-    setReading({ drawn, instant: Math.max(reading.instant, clock.now()) });
+    // A new record may arrive after a long interval with no visible clock.
+    setReading({ clock, drawn, instant: Math.max(reading.instant, clock.now()) });
   }
   const { instant } = reading;
   const wakeAt = nextChangeAt(instant);
-  // The caller's rounding, reachable from the effect without re-arming it on every render.
-  const roundReadingRef = useRef(roundReading);
-  roundReadingRef.current = roundReading;
+  const round = useLatestRef(roundReading);
   useEffect(() => {
-    if (wakeAt === Number.POSITIVE_INFINITY) {
+    if (!Number.isFinite(wakeAt)) return undefined;
+    return DisplayTimer.forClock(clock).wakeAt(wakeAt, (now) => {
+      const landedAt = Math.max(wakeAt, round.current(now));
+      setReading((current) =>
+        current.clock === clock && landedAt > current.instant
+          ? { ...current, instant: landedAt }
+          : current,
+      );
+    });
+  }, [clock, wakeAt, round]);
+  return instant;
+}
+
+// Whole-second figures share a bucket. A sparse list wakes only at its own next
+// deadline, so a running command need not redraw thousands of unchanged ages.
+class DisplayTimer {
+  static readonly #byClock = new WeakMap<Clock, DisplayTimer>();
+  readonly #clock: Clock;
+  readonly #pending = new Map<number, Emitter<number>>();
+  #armed: { readonly deadline: number; readonly handle: ScheduledHandle } | undefined;
+
+  private constructor(clock: Clock) {
+    this.#clock = clock;
+  }
+
+  public static forClock(clock: Clock): DisplayTimer {
+    let timer = DisplayTimer.#byClock.get(clock);
+    if (!timer) {
+      timer = new DisplayTimer(clock);
+      DisplayTimer.#byClock.set(clock, timer);
+    }
+    return timer;
+  }
+
+  public wakeAt(deadline: number, wake: (now: number) => void): (() => void) | undefined {
+    const now = this.#clock.now();
+    if (deadline <= now) {
+      wake(now);
       return undefined;
     }
-    const handle = clock.scheduleTimeout(
-      () => {
-        // Never before the deadline, so a wake-up that arrives late, after the host slept,
-        // catches up in one step.
-        const landedAt = Math.max(wakeAt, roundReadingRef.current(clock.now()));
-        setReading((current) => ({ ...current, instant: Math.max(current.instant, landedAt) }));
-      },
-      Math.max(0, wakeAt - clock.now()),
-    );
+    let listeners = this.#pending.get(deadline);
+    if (!listeners) {
+      listeners = new Emitter<number>("display deadline");
+      this.#pending.set(deadline, listeners);
+      if (!this.#armed || deadline < this.#armed.deadline) this.#arm(deadline);
+    }
+    const unsubscribe = listeners.subscribe(wake);
     return () => {
-      clock.cancel(handle);
+      unsubscribe();
+      if (listeners.hasSinks || this.#pending.get(deadline) !== listeners) return;
+      this.#pending.delete(deadline);
+      if (this.#armed?.deadline === deadline) this.#armNext();
     };
-  }, [clock, wakeAt]);
-  return instant;
+  }
+
+  #armNext(): void {
+    let earliest = Infinity;
+    for (const deadline of this.#pending.keys()) earliest = Math.min(earliest, deadline);
+    this.#arm(earliest);
+  }
+
+  #arm(deadline: number): void {
+    if (this.#armed) this.#clock.cancel(this.#armed.handle);
+    this.#armed = undefined;
+    if (!Number.isFinite(deadline)) return;
+    const handle = this.#clock.scheduleTimeout(
+      () => {
+        this.#armed = undefined;
+        // After sleep the same reading catches up every deadline that passed.
+        const now = this.#clock.now();
+        const due: Emitter<number>[] = [];
+        for (const [at, listeners] of this.#pending) {
+          if (at > now) continue;
+          this.#pending.delete(at);
+          due.push(listeners);
+        }
+        this.#armNext();
+        for (const listeners of due) listeners.emit(now);
+      },
+      Math.max(0, deadline - this.#clock.now()),
+    );
+    this.#armed = { deadline, handle };
+  }
 }

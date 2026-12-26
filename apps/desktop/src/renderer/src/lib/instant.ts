@@ -177,6 +177,11 @@ export function wholeSecondAtOrBefore(epochMilliseconds: number): number {
   return Math.floor(epochMilliseconds / MILLISECONDS_PER_SECOND) * MILLISECONDS_PER_SECOND;
 }
 
+/** The first whole second at or after a deadline or remaining duration, in milliseconds. */
+export function wholeSecondAtOrAfter(milliseconds: number): number {
+  return Math.ceil(milliseconds / MILLISECONDS_PER_SECOND) * MILLISECONDS_PER_SECOND;
+}
+
 /** Days in `month` of `year`, by the Gregorian leap rule. */
 function daysInMonth(year: number, month: number): number {
   if (month === 2) {

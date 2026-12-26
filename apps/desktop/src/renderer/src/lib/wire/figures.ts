@@ -205,13 +205,19 @@ export function formatDuration(milliseconds: number, locale?: string): string {
   return formatElapsedClock(milliseconds, locale);
 }
 
-/** A working line's digital clock, counting whole seconds even below a minute. */
-export function formatElapsedClock(milliseconds: number, locale?: string): string {
-  const wholeSeconds = Math.floor(milliseconds / 1000);
-  const hours = Math.floor(wholeSeconds / 3600);
-  const minutes = Math.floor((wholeSeconds % 3600) / 60);
+/** Digital clocks read 0:07 and 1:00:10. Live duration figures read 7s and 60:10. */
+export function formatElapsedClock(
+  milliseconds: number,
+  locale?: string,
+  style: "digital" | "live" = "digital",
+): string {
+  if (!Number.isFinite(milliseconds) || milliseconds < 0) return UNREADABLE_FIGURE;
+  const wholeSeconds = Math.floor(milliseconds / MILLISECONDS_PER_SECOND);
+  const hours = style === "digital" ? Math.floor(wholeSeconds / 3600) : 0;
+  const minutes = Math.floor(wholeSeconds / 60) - hours * 60;
   const seconds = wholeSeconds % 60;
   const bare = numberFormatFor("bareDigits", locale);
+  if (style === "live" && minutes === 0) return bare.format(seconds) + "s";
   const padded = numberFormatFor("twoDigits", locale);
   return hours > 0
     ? `${bare.format(hours)}:${padded.format(minutes)}:${padded.format(seconds)}`

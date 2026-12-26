@@ -65,13 +65,7 @@ function ActiveWebhook({ saved, feed }: WebhookProps): React.JSX.Element {
   const created = activity?.dates?.createdAt;
   const generation = activity?.dates?.generationId;
   const used = activity?.dates?.lastUsedAt;
-  const fire = activity?.lastFire;
-  const now = useRunTimesNow({
-    drawn: [created, used, fire?.at],
-    isTicking: false,
-    isPartOfDayShown: false,
-    namesDays: created !== undefined || fire !== undefined,
-  });
+  const fire = current ? activity?.lastFire : undefined;
   const [confirm, setConfirm] = useState<typeof generation>();
   const warning = useId();
   const rotate = useWorkflowCall(async (request: WorkflowWebhookTokenRotateRequest) => {
@@ -88,6 +82,13 @@ function ActiveWebhook({ saved, feed }: WebhookProps): React.JSX.Element {
     rotate.state.result.generationId === generation
       ? rotate.state.result.token
       : undefined;
+  const datesShown = current && revealed === undefined && created !== undefined;
+  const now = useRunTimesNow({
+    drawn: datesShown ? [created, used, fire?.at] : [fire?.at],
+    isTicking: false,
+    isPartOfDayShown: false,
+    namesDays: datesShown || fire !== undefined,
+  });
   const confirming = generation !== undefined && confirm === generation;
   // Drop the one-time reply from memory after a later save or rotation.
   const expired =
@@ -135,7 +136,7 @@ function ActiveWebhook({ saved, feed }: WebhookProps): React.JSX.Element {
         <NewToken token={revealed} done={closeToken} />
       ) : (
         <>
-          {created !== undefined && (
+          {datesShown && (
             <small>
               Created{" "}
               <WireFigure
@@ -208,7 +209,7 @@ function ActiveWebhook({ saved, feed }: WebhookProps): React.JSX.Element {
           )}
         </>
       )}
-      {current && fire !== undefined && (
+      {fire !== undefined && (
         <small
           className={
             FIRE_WORDS[fire.outcome].refused ? "meridian-workflow-webhook__failure" : undefined

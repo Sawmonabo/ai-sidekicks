@@ -78,9 +78,9 @@ export function RestoreBackups(props: {
     : offline.state.kind === "loaded"
       ? offline.state.value
       : undefined;
-  const entries = listing?.backups ?? [];
+  const entries = expanded && !isRestoring ? (listing?.backups ?? []) : [];
   const now = useDrawnInstant(clock, entries, (instant) =>
-    expanded && entries.length > 0 ? dayClockChangesAt(instant) : Number.POSITIVE_INFINITY,
+    entries.length > 0 ? dayClockChangesAt(instant) : Number.POSITIVE_INFINITY,
   );
   const confirm = (backup: BackupListEntry): void => {
     const claim = latch.claim(bridge, "restore");
