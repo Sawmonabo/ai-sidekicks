@@ -24,6 +24,7 @@ use sidekicks_provider::driver::mcp_server::read::{McpLegRequest, McpLiveLeg};
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusSink;
 use sidekicks_provider::driver::ports::BindingReports;
 use sidekicks_provider::driver::session_control::RequestedEffort;
+use sidekicks_provider::driver::session_pack::SkillPack;
 use sidekicks_provider::port::tool_server_route::ToolServerOwner;
 use sidekicks_std::mutex_lock::lock;
 
@@ -42,6 +43,7 @@ struct CodexSessionView {
     thread_id: String,
     provider_account_id: ProviderAccountId,
     working_directory: PathBuf,
+    skill_pack: Arc<SkillPack>,
     cwd: Option<String>,
     daybreak_enabled: bool,
     memory_restriction: Option<ComposedText>,
@@ -53,6 +55,18 @@ struct CodexSessionView {
     declared_output_speed: Option<ProviderOutputSpeedState>,
     open_turn_ids: Vec<String>,
     reported_level: Option<ProviderReportedLevel>,
+}
+
+/// The command source and tool reports of one conversation. Replacing it closes the watch.
+pub(super) struct WriterView {
+    /// The live command source.
+    pub(super) source: CodexCommandSource,
+    /// The pack already applied to this conversation.
+    pub(super) skill_pack: Arc<SkillPack>,
+    /// The conversation's tool identities, when available.
+    pub(super) proxy: Option<Weak<CodexProxy>>,
+    /// Closed when the conversation, its proxy or its payer changes.
+    registration: tokio::sync::watch::Receiver<()>,
 }
 
 /// A live session's conversation as its name is drawn and told and its hooks are listed: the
@@ -91,6 +105,17 @@ pub(crate) struct CodexSessionViews {
 }
 
 impl CodexSessionView {
+    fn command_source(&self, session_id: SessionId) -> CodexCommandSource {
+        CodexCommandSource {
+            session_id,
+            service: Arc::clone(&self.service),
+            provider_account_id: self.provider_account_id.clone(),
+            working_directory: Some(self.working_directory.to_string_lossy().into_owned()),
+            daybreak: Some((self.model.clone(), self.daybreak_enabled)),
+            run_id: self.run_id,
+        }
+    }
+
     fn of(record: &CodexSessionRecord) -> Self {
         Self {
             agent_id: record.lead_agent_id,
@@ -100,6 +125,7 @@ impl CodexSessionView {
             thread_id: record.thread_id.clone(),
             provider_account_id: record.provider_account_id.clone(),
             working_directory: record.thread_settings.working_directory.clone(),
+            skill_pack: Arc::clone(&record.thread_settings.skill_pack),
             cwd: record.thread_paths.cwd.clone(),
             daybreak_enabled: record.daybreak_enabled,
             memory_restriction: record.thread_settings.memory_restriction.clone(),
@@ -134,6 +160,7 @@ impl CodexSessionView {
 
     fn shows(&self, record: &CodexSessionRecord) -> bool {
         self.same_caller(record)
+            && Arc::ptr_eq(&self.skill_pack, &record.thread_settings.skill_pack)
             && self.cwd == record.thread_paths.cwd
             && self.model == record.thread_settings.model
             && self.daybreak_enabled == record.daybreak_enabled
@@ -222,16 +249,29 @@ impl CodexSessionViews {
 
     /// What `session_id`'s command list is read from, `None` with no live record.
     pub(crate) fn command_source(&self, session_id: SessionId) -> Option<CodexCommandSource> {
+        Some(self.lock().get(&session_id)?.command_source(session_id))
+    }
+
+    /// Match a planning session's live command source and tool identities in one read.
+    pub(super) fn writer(&self, session_id: SessionId) -> Option<WriterView> {
         let views = self.lock();
         let view = views.get(&session_id)?;
-        Some(CodexCommandSource {
-            session_id,
-            service: Arc::clone(&view.service),
-            provider_account_id: view.provider_account_id.clone(),
-            working_directory: Some(view.working_directory.to_string_lossy().into_owned()),
-            daybreak: Some((view.model.clone(), view.daybreak_enabled)),
-            run_id: view.run_id,
+        Some(WriterView {
+            source: view.command_source(session_id),
+            skill_pack: Arc::clone(&view.skill_pack),
+            proxy: view.proxy.clone(),
+            registration: view.tools.subscribe(),
         })
+    }
+
+    /// A pack change invalidates a listing even on an unchanged tool registration.
+    pub(super) fn still_writing(&self, writer: &WriterView) -> bool {
+        self.lock()
+            .get(&writer.source.session_id)
+            .is_some_and(|view| {
+                writer.registration.same_channel(&view.tools.subscribe())
+                    && Arc::ptr_eq(&writer.skill_pack, &view.skill_pack)
+            })
     }
 
     /// Resolve the producing registration without assuming its id belongs to a run.

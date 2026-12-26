@@ -4,14 +4,20 @@
 use std::collections::HashMap;
 
 use serde_json::{Map, Value};
-use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpToolName};
-use sidekicks_provider::driver::mcp_server::status::McpServerStatusEmission;
+use sidekicks_contracts::mcp::server::{
+    McpServerBindingRef, McpServerName, McpToolDescription, McpToolName,
+};
+use sidekicks_provider::driver::contract::known_names::DeliveredTool;
+use sidekicks_provider::driver::mcp_server::status::{
+    McpListedTool, McpServerStatusEmission, McpToolAnnotations,
+};
 use sidekicks_provider::port::permission_ask::McpToolAsk;
 use sidekicks_provider::port::session_rules::RecordedTool;
 use sidekicks_std::mutex_lock::lock;
 
 use super::proxy::CodexProxy;
 use super::server_name::APPS_SERVER;
+use super::status_list::{ServerScope, ServerStatuses};
 use crate::app_server_protocol::{
     ITEM_COMPLETED_METHOD, ITEM_STARTED_METHOD, TURN_COMPLETED_METHOD,
 };
@@ -22,14 +28,33 @@ pub(super) struct ToolIdentities {
     calls: HashMap<String, CallingTool>,
     spellings: HashMap<String, (String, String)>,
     // Keep ambiguous spellings ambiguous for the whole configuration.
-    joined: HashMap<String, Option<RecordedTool>>,
+    joined: HashMap<String, Option<JoinedTool>>,
+}
+
+struct JoinedTool {
+    tool: RecordedTool,
+    scope: ServerScope,
 }
 
 struct CallingTool {
+    scope: ServerScope,
     server: McpServerName,
     name: McpToolName,
     turn: String,
     app: Option<McpServerName>,
+}
+
+/// The last status report for one server. A repeated registration supplies no hints.
+#[derive(Default)]
+pub(super) struct ListedTools {
+    registrations: HashMap<ServerScope, Option<ToolList>>,
+}
+
+type ToolList = HashMap<McpToolName, ToolDetails>;
+
+struct ToolDetails {
+    annotations: McpToolAnnotations,
+    description: Option<McpToolDescription>,
 }
 
 impl ToolIdentities {
@@ -49,12 +74,23 @@ impl ToolIdentities {
                 name: call.name.clone(),
             });
         if let Some(previous) = self.joined.get_mut(spelling) {
-            if *previous != identity {
+            if previous.as_ref().map(|joined| &joined.tool) != identity.as_ref() {
                 *previous = None;
+            } else if let Some(joined) = previous
+                && joined.scope != call.scope
+            {
+                // The same spelling still identifies this tool, but no one registration.
+                joined.scope = ServerScope::Unknown;
             }
         } else if self.joined.len() < 4096 {
             // At capacity later unknown spellings require the provider's own report again.
-            self.joined.insert(spelling.clone(), identity);
+            self.joined.insert(
+                spelling.clone(),
+                identity.map(|tool| JoinedTool {
+                    tool,
+                    scope: call.scope.clone(),
+                }),
+            );
         }
     }
 }
@@ -73,18 +109,105 @@ fn tool_binding<'a>(
     })
 }
 
-impl CodexProxy {
-    /// Keep the latest name and hint pairs. Descriptions and schemas stay in the inventory.
-    pub(crate) fn remember_tools(&self, emission: &McpServerStatusEmission) {
-        if let Some(tools) = &emission.tools {
-            lock(&self.listed).insert(
-                emission.server_name.clone(),
-                tools
-                    .iter()
-                    .map(|tool| (tool.name.clone(), tool.annotations))
-                    .collect(),
-            );
+fn tool_list(tools: &[McpListedTool]) -> ToolList {
+    let mut listed = ToolList::new();
+    for tool in tools {
+        let entry = listed
+            .entry(tool.name.clone())
+            .or_insert_with(|| ToolDetails {
+                annotations: tool.annotations,
+                description: tool.description.clone(),
+            });
+        if entry.description != tool.description {
+            entry.description = None;
         }
+        if entry.annotations != tool.annotations {
+            entry.annotations = McpToolAnnotations::default();
+        }
+    }
+    listed
+}
+
+impl ListedTools {
+    // An unscoped approval can only use hints shared by every registration.
+    fn annotations(&self, name: &McpToolName) -> Option<McpToolAnnotations> {
+        let mut hints = self
+            .registrations
+            .values()
+            .map(|tools| Some(tools.as_ref()?.get(name)?.annotations));
+        let first = hints.next()??;
+        hints.all(|hint| hint == Some(first)).then_some(first)
+    }
+}
+
+impl CodexProxy {
+    /// Fronted servers report directly on their thread route and supply no environment id.
+    pub(crate) fn remember_tools(&self, emission: &McpServerStatusEmission) {
+        if let Some(tools) = emission.tools.as_deref() {
+            let tools = tool_list(tools);
+            let mut listed = lock(&self.listed);
+            let registrations = &mut listed
+                .entry(emission.server_name.clone())
+                .or_default()
+                .registrations;
+            if !matches!(registrations.get(&ServerScope::Thread), Some(None)) {
+                registrations.insert(ServerScope::Thread, Some(tools));
+            }
+        }
+    }
+
+    /// Replace the snapshot only after alias restoration and the final page. Never let
+    /// a later row decide between two listings of the same registration.
+    pub(crate) fn remember_statuses(&self, statuses: &ServerStatuses) {
+        let mut listed = HashMap::<McpServerName, ListedTools>::new();
+        if statuses.complete {
+            for (scope, emission) in &statuses.rows {
+                listed
+                    .entry(emission.server_name.clone())
+                    .or_default()
+                    .registrations
+                    .entry(scope.clone())
+                    .and_modify(|tools| *tools = None)
+                    .or_insert_with(|| {
+                        Some(tool_list(emission.tools.as_deref().unwrap_or_default()))
+                    });
+            }
+        }
+        *lock(&self.listed) = listed;
+    }
+
+    /// A listing alone says nothing about the spelling on a call. Only a matching hook and
+    /// item can supply it, and an ambiguous or replaced binding gives no match.
+    pub(crate) fn delivered_tools(&self) -> Vec<DeliveredTool> {
+        let bindings = lock(&self.bindings);
+        let identities = lock(&self.identities);
+        let listed = lock(&self.listed);
+        identities
+            .joined
+            .iter()
+            .filter_map(|(spelling, joined)| {
+                let joined = joined.as_ref()?;
+                let tool = &joined.tool;
+                let server = tool.binding.server_name();
+                if bindings.get(server) != Some(&tool.binding) {
+                    return None;
+                }
+                let description = listed
+                    .get(server)
+                    .and_then(|tools| {
+                        tools
+                            .registrations
+                            .get(&joined.scope)?
+                            .as_ref()?
+                            .get(&tool.name)
+                    })
+                    .and_then(|row| row.description.clone());
+                Some(DeliveredTool {
+                    name: spelling.clone(),
+                    description,
+                })
+            })
+            .collect()
     }
 
     /// Track just the in-flight items Codex may ask about. Interrupted turns also release them.
@@ -136,6 +259,7 @@ impl CodexProxy {
             identities.calls.insert(
                 id.to_owned(),
                 CallingTool {
+                    scope: ServerScope::read(item),
                     server,
                     app,
                     name,
@@ -234,7 +358,7 @@ impl CodexProxy {
             ));
         }
         let joined = identities.joined.get(name)?.as_ref()?;
-        self.current_tool(&bindings, joined)
+        self.current_tool(&bindings, &joined.tool)
     }
 
     /// A persisted rule can supply the observed pair on a restart only for the same binding.
@@ -243,7 +367,7 @@ impl CodexProxy {
         if lock(&self.identities)
             .joined
             .get(spelling)
-            .is_some_and(|current| current.as_ref() != Some(tool))
+            .is_some_and(|current| current.as_ref().map(|joined| &joined.tool) != Some(tool))
         {
             return None;
         }
@@ -293,13 +417,7 @@ impl CodexProxy {
             });
         let annotations = tool_name
             .as_ref()
-            .and_then(|tool| {
-                lock(&self.listed)
-                    .get(&server_name)?
-                    .iter()
-                    .find(|(name, _)| name == tool)
-                    .map(|(_, hints)| *hints)
-            })
+            .and_then(|tool| lock(&self.listed).get(&server_name)?.annotations(tool))
             .unwrap_or_default();
         McpToolAsk {
             lifetime: binding

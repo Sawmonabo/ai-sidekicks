@@ -632,10 +632,9 @@ pub trait ProviderDriver:
         params: ListProviderCommandsParams,
     ) -> BoxFuture<'_, Result<ProviderCommandBindingGroup, DriverError>>;
 
-    /// Every name the bound session knows on its provider, which a seed crossing to another
-    /// provider is cleaned of (gated on `providerCommands`): the entries `list_provider_commands`
-    /// would list, live or at rest, the agents the session offers, and the names its tool-server
-    /// tools are delivered under, where the provider reports them. It holds nothing.
+    /// Reads a crossing plan's commands, skills, agents and delivered tools from the writer's
+    /// conversation. At rest use only retained reports and local definitions. Never launch a
+    /// provider or tool server for this read. A failed live request can fail the handoff.
     fn list_known_names(
         &self,
         params: KnownNamesParams,

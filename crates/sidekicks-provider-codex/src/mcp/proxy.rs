@@ -16,11 +16,10 @@ use sidekicks_provider::driver::mcp_server::read::{McpConfiguredServer, McpPlugi
 use sidekicks_provider::driver::mcp_server::resources::McpServerReach;
 use sidekicks_provider::driver::mcp_server::status::{
     McpBindingLifetime, McpServerRoute, McpServerStatusEmission, McpServerStatusProducer,
-    McpServerStatusSink, McpToolAnnotations, McpToolOverrides, McpToolSettings,
+    McpServerStatusSink, McpToolOverrides, McpToolSettings,
 };
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 use sidekicks_provider::driver::session_control::SessionToolServer;
-use sidekicks_provider::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX;
 use sidekicks_provider::port::tool_server_route::FrontedServer;
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAMES;
 use sidekicks_std::mutex_lock::lock;
@@ -49,8 +48,6 @@ mod names;
 
 pub(super) use declarations::current_route;
 use names::{alias_for, wire_name};
-
-type ToolHintsByServer = HashMap<McpServerName, Vec<(McpToolName, McpToolAnnotations)>>;
 
 // The exact installation and working directory under which this route was granted.
 #[derive(Clone)]
@@ -133,8 +130,8 @@ pub(crate) struct CodexProxy {
     status: Mutex<Option<McpServerStatusProducer>>,
     source: OnceLock<RouteSource>,
     generation: Arc<()>,
-    /// Tool annotations for approval requests on this conversation.
-    pub(super) listed: Mutex<ToolHintsByServer>,
+    /// The latest bounded listings used for approvals and plan descriptions.
+    pub(super) listed: Mutex<HashMap<McpServerName, super::identity::ListedTools>>,
     /// Enabled declarations keyed by their original name.
     pub(crate) bindings: Mutex<HashMap<McpServerName, McpServerBindingRef>>,
     /// The current leg’s settings and the lifetime of each enabled binding.
@@ -351,32 +348,6 @@ impl CodexProxy {
         {
             *name = original.as_str().to_owned();
         }
-    }
-
-    /// Restores only the structured tool name of a hook. The hook's arguments stay untouched.
-    pub(crate) fn restore_hook(&self, arguments: &mut Map<String, Value>) {
-        if let Some(Value::String(tool)) = arguments.get_mut("tool_name") {
-            let names = lock(&self.names);
-            for (alias, original) in names.iter() {
-                // The normal prefixed alias already reads as the declared namespace.
-                if alias.strip_prefix(TOOL_SERVER_TOOL_PREFIX) == Some(original.as_str()) {
-                    continue;
-                }
-                if let Some(suffix) = tool
-                    .strip_prefix(alias)
-                    .and_then(|tail| tail.strip_prefix("__"))
-                {
-                    *tool = crate::written_names::qualify_codex_tool_names(&[(
-                        original.as_str(),
-                        suffix,
-                    )])
-                    .pop()
-                    .expect("one tool has one qualified name");
-                    break;
-                }
-            }
-        }
-        self.restore_server(arguments, "mcp_server_name");
     }
 
     /// Drops the disabled original's row and puts the proxy's row under the original name.

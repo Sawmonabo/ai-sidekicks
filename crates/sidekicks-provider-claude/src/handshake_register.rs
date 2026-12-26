@@ -1,9 +1,8 @@
 //! What each live Claude session declared, and what is read from it: the provider's command and
 //! skill surface from `system/init`, and its output-speed state from the `initialize` reply,
 //! replaced by each later `system/init` that reports one and settled once per run when the run's
-//! own handshake arrives. A session at rest has its commands and agents read afresh, concurrent
-//! reads of one session on one account offering the same helpers sharing one process and nothing
-//! kept once it settles.
+//! own handshake arrives. Concurrent palette reads share one process per session, account
+//! and working directory until the read settles.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -19,7 +18,6 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::declared_output_speed::{DeclaredOutputSpeed, read_declared_output_speed};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::ports::BindingReports;
-use sidekicks_provider::driver::session_control::SubagentDefinition;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::DESCRIPTOR;
@@ -27,30 +25,21 @@ use crate::session::state::ClaudeHeldHandshake;
 use crate::session::transport::declarations::{
     ClaudeFastModeDeclaration, ClaudeHandshakeDeclaration,
 };
-use crate::spawn::launch::session_listing::ClaudeSessionListing;
+use crate::spawn::launch::initialize_reply::ClaudeListedCommand;
 
 pub(crate) mod commands;
 
 // One resting listing read as it starts, before it is shared: the folder and environment it
 // reads, then the process.
-type ClaudeRestingListingStart = BoxFuture<'static, Result<ClaudeSessionListing, DriverError>>;
+type ClaudeRestingListingStart = BoxFuture<'static, Result<Vec<ClaudeListedCommand>, DriverError>>;
 
-// One read of a resting session's listing, which every concurrent read of the session offering the
-// same helpers awaits; its failure, answered as a start's, is shared, so it is held behind an
-// `Arc`.
+// All current readers share the commands or the same failure.
 type ClaudeRestingListingRead =
-    Shared<BoxFuture<'static, Result<ClaudeSessionListing, Arc<DriverError>>>>;
+    Shared<BoxFuture<'static, Result<Vec<ClaudeListedCommand>, Arc<DriverError>>>>;
 
 // User commands depend on the payer, while project commands follow the session's
 // current working folder (which can change between worktrees).
 type ClaudeRestingReadKey = (SessionId, ProviderAccountId, PathBuf);
-
-// One resting listing read in flight and the helpers its process was offered, which its agents
-// answer, so only a read offering the same helpers joins it.
-struct ClaudeRestingListingFlight {
-    offered_helpers: Vec<SubagentDefinition>,
-    read: ClaudeRestingListingRead,
-}
 
 /// A run whose output speed settled on its process's handshake, with the state the process declared
 /// it runs at; the run engine compares it with the level the run carried.
@@ -90,7 +79,7 @@ pub(crate) struct ClaudeHandshakeRegister {
     binding_reports: BindingReports,
     sessions: Mutex<HashMap<SessionId, ClaudeSessionDeclarations>>,
     // Each resting session's listing reads in flight on each account, each gone once it settles.
-    resting_reads: Arc<Mutex<HashMap<ClaudeRestingReadKey, Vec<ClaudeRestingListingFlight>>>>,
+    resting_reads: Arc<Mutex<HashMap<ClaudeRestingReadKey, ClaudeRestingListingRead>>>,
 }
 
 impl ClaudeHandshakeRegister {
@@ -262,51 +251,32 @@ impl ClaudeHandshakeRegister {
         self.binding_changed(session_id);
     }
 
-    /// The listing read of resting `session_id` on `provider_account_id`'s account offering
-    /// `offered` in flight, else the one `start` begins. The read runs to its end whoever still
-    /// waits on it, so a dropped caller leaves no process behind, and it is forgotten as it
-    /// settles, so the next read starts afresh. Fails, for every waiter, as `start` fails.
+    /// Shares a resting palette read until it settles, even if every waiter drops.
+    /// Propagates the same start or read error to every waiter.
     pub(crate) fn join_resting_listing_read(
         &self,
         session_id: SessionId,
         provider_account_id: ProviderAccountId,
         run_folder: PathBuf,
-        offered: &[SubagentDefinition],
         start: impl FnOnce() -> ClaudeRestingListingStart,
-    ) -> impl Future<Output = Result<ClaudeSessionListing, DriverError>> {
+    ) -> impl Future<Output = Result<Vec<ClaudeListedCommand>, DriverError>> {
         let key = (session_id, provider_account_id, run_folder);
         let mut reads = lock(&self.resting_reads);
-        let flights = reads.entry(key.clone()).or_default();
-        let read = if let Some(flight) = flights
-            .iter()
-            .find(|flight| flight.offered_helpers == offered)
-        {
-            flight.read.clone()
-        } else {
-            let held = Arc::clone(&self.resting_reads);
-            let held_offered = offered.to_vec();
-            let read = start()
-                .map(move |listing| {
-                    // The only flight offering these helpers until this removes it: a read is
-                    // begun only where none is held.
-                    let mut reads = lock(&held);
-                    if let Some(flights) = reads.get_mut(&key) {
-                        flights.retain(|flight| flight.offered_helpers != held_offered);
-                        if flights.is_empty() {
-                            reads.remove(&key);
-                        }
-                    }
-                    listing.map_err(Arc::new)
-                })
-                .boxed()
-                .shared();
-            flights.push(ClaudeRestingListingFlight {
-                offered_helpers: offered.to_vec(),
-                read: read.clone(),
-            });
-            drop(tokio::spawn(read.clone()));
-            read
-        };
+        let read = reads
+            .entry(key.clone())
+            .or_insert_with(|| {
+                let held = Arc::clone(&self.resting_reads);
+                let read = start()
+                    .map(move |listing| {
+                        lock(&held).remove(&key);
+                        listing.map_err(Arc::new)
+                    })
+                    .boxed()
+                    .shared();
+                drop(tokio::spawn(read.clone()));
+                read
+            })
+            .clone();
         read.map(|listing| listing.map_err(|failure| DriverError::shared(&failure)))
     }
 }

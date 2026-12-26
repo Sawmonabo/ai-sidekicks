@@ -1,10 +1,8 @@
 //! Every process start answered by a script instead of a Claude Code program: a session's process
 //! is the next scripted channel, declaring the next scripted `initialize` reply; a one-turn process
-//! answers the next scripted reply; a catalog or figures read answers the next scripted reading,
-//! and a resting session's listing read the next scripted listing, recording the helpers it was
-//! offered;
-//! an account read's process and the MCP server probe's process are the next scripted channels;
-//! an MCP sign-in's process is the next scripted channel, the next scripted saved sign-ins kept
+//! answers the next scripted reply. Catalog and figures reads use their scripted readings.
+//! Account reads and MCP probes use the next scripted channels.
+//! An MCP sign-in's process is the next scripted channel, the next scripted saved sign-ins kept
 //! where it was scripted to keep them: its credential folder's file, or the keychain item named
 //! for that folder.
 //! Each start is recorded with what it asked for. The stop of every process records its deadline
@@ -24,7 +22,6 @@ use sidekicks_platforms::{
 use sidekicks_provider::account::read_folder::ReadFolderSelection;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::GetCapabilitiesResult;
-use sidekicks_provider::driver::session_control::SubagentDefinition;
 use sidekicks_provider::process_identity::ProviderProcessIdentity;
 use sidekicks_provider::runtime_binding::test_store::spawned_build;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
@@ -58,9 +55,9 @@ use crate::session::transport::readings::{
 use crate::spawn::arguments::ClaudeConversationStart;
 use crate::spawn::launch::ClaudeLaunchError;
 use crate::spawn::launch::bring_up::{ClaudeBringUpRequest, ClaudeSettingsReadback};
+use crate::spawn::launch::initialize_reply::ClaudeListedCommand;
 use crate::spawn::launch::installed_build::{ClaudeProcessStarts, ClaudeStartedSession};
 use crate::spawn::launch::one_turn::{ClaudeOneTurnOutcome, ClaudeOneTurnRequest};
-use crate::spawn::launch::session_listing::ClaudeSessionListing;
 use crate::spawn::settings::launch_held::ClaudeLaunchHeldRules;
 use crate::spawn::settings::{ClaudePreApprovals, ClaudeSessionAdvisor};
 
@@ -485,9 +482,8 @@ impl ClaudeProcessStarts for ScriptedStarts {
         _environment: Vec<(String, String)>,
         _working_directory: PathBuf,
         _provider_account_id: ProviderAccountId,
-        _definitions: Vec<SubagentDefinition>,
         _pack: Arc<sidekicks_provider::driver::session_pack::SkillPack>,
-    ) -> BoxFuture<'static, Result<ClaudeSessionListing, ClaudeLaunchError>> {
+    ) -> BoxFuture<'static, Result<Vec<ClaudeListedCommand>, ClaudeLaunchError>> {
         async { Err(spawn_failure("no session listing scripted")) }.boxed()
     }
 

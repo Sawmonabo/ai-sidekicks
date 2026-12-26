@@ -1,12 +1,11 @@
-//! What a Claude Code session's processes showed the inspector, kept from each spawn until the
-//! session closes: the memory files its last context read named, the memory store folders its
-//! last `system/init` named, Claude Code's own `Auto memory` answer from its last process, and the
-//! hooks that process listed.
+//! Keep the session's memory files, store folders, tool names, auto-memory answer and hooks
+//! from Claude Code's own reports until the session closes.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::inspector::{SessionAutoMemoryReading, SessionHookListResponse};
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
@@ -149,6 +148,9 @@ pub(crate) enum ClaudeKeptHookListing {
 struct ClaudeKeptInspection {
     process: ProviderProcessIdentity,
     admission: Weak<()>,
+    payer: ProviderAccountId,
+    moved: watch::Receiver<()>,
+    tool_names: Vec<String>,
     files: Vec<FilesystemPath>,
     stores: Vec<FilesystemPath>,
     applied_switch: Option<bool>,
@@ -205,16 +207,23 @@ impl ClaudeInspectorReads {
             let (files, stores) = sessions
                 .get(&live.session_id)
                 .map_or_default(|kept| (kept.files.clone(), kept.stores.clone()));
+            let moved = live
+                .account
+                .watch_admission()
+                .expect("a live session has a payer");
+            let (payer, admission) = live
+                .account
+                .admission()
+                .expect("a live session has a payer");
             // The replaced entry's senders drop here, which ends a read waiting on its answers.
             sessions.insert(
                 live.session_id,
                 ClaudeKeptInspection {
                     process: live.process_identity,
-                    admission: live
-                        .account
-                        .admission()
-                        .expect("a live session has a payer")
-                        .1,
+                    admission,
+                    payer,
+                    moved,
+                    tool_names: Vec::new(),
                     files,
                     stores,
                     applied_switch: live.spawn_bound_legs.auto_memory,
@@ -461,12 +470,44 @@ impl ClaudeInspectorReads {
         }
     }
 
-    /// Keeps the memory files a context read of `session_id` named; with no entry, the session
-    /// closed or no process was adopted, it keeps nothing.
-    pub(crate) fn keep_memory_files(&self, session_id: SessionId, files: Vec<FilesystemPath>) {
-        if let Some(kept) = lock(&self.sessions).get_mut(&session_id) {
-            kept.files = files;
+    /// A missing list leaves the last reported names intact. An explicit empty list clears it.
+    pub(crate) fn keep_context(
+        &self,
+        live: &LiveClaudeSession,
+        files: Option<Vec<FilesystemPath>>,
+        tool_names: Option<Vec<String>>,
+    ) {
+        if let Some(kept) = lock(&self.sessions)
+            .get_mut(&live.session_id)
+            .filter(|kept| kept.process == live.process_identity)
+        {
+            if let Some(files) = files {
+                kept.files = files;
+            }
+            if let Some(names) = tool_names
+                && kept.belongs_to(live)
+            {
+                kept.tool_names = names;
+            }
         }
+    }
+
+    /// A stopped process drops its admission. A move also changes the watch version, so its
+    /// names cannot follow the process to another payer, even after a move back.
+    pub(crate) fn kept_tool_names(
+        &self,
+        session_id: SessionId,
+        payer: &ProviderAccountId,
+        process: Option<ProviderProcessIdentity>,
+    ) -> Vec<String> {
+        lock(&self.sessions)
+            .get(&session_id)
+            .filter(|kept| {
+                kept.payer == *payer
+                    && process.is_none_or(|expected| expected == kept.process)
+                    && !kept.moved.borrow().has_changed()
+            })
+            .map_or_default(|kept| kept.tool_names.clone())
     }
 
     /// Keeps the memory store folders a `system/init` of `session_id` named; with no entry, the

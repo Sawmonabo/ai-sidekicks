@@ -24,7 +24,6 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
     GetCapabilitiesResult, SpawnedVersionBindingCarriers,
 };
-use sidekicks_provider::driver::session_control::SubagentDefinition;
 use sidekicks_provider::process_identity::ProviderProcessIdentity;
 use sidekicks_provider::spawned_version::{
     ResolvedProviderExecutable, SpawnedProviderVersionReading, resolve_provider_executable,
@@ -65,10 +64,11 @@ use crate::spawn::launch::conversation_rename::rename_claude_conversation;
 use crate::spawn::launch::figures::{
     read_claude_creation_figures, read_claude_reply_reserve, read_claude_settings_choices,
 };
+use crate::spawn::launch::initialize_reply::ClaudeListedCommand;
 use crate::spawn::launch::one_turn::{
     ClaudeOneTurnOutcome, ClaudeOneTurnRequest, run_claude_one_turn,
 };
-use crate::spawn::launch::session_listing::{ClaudeSessionListing, read_claude_session_listing};
+use crate::spawn::launch::session_listing::read_claude_session_listing;
 use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher};
 use crate::spawn::settings::launch_held::ClaudeLaunchHeldRules;
 use crate::version::read_reported_version;
@@ -143,19 +143,16 @@ pub(crate) trait ClaudeProcessStarts: Send + Sync {
         request: ClaudeOneTurnRequest<'a>,
     ) -> BoxFuture<'a, ClaudeOneTurnOutcome>;
 
-    /// Reads the commands and agents a session at rest lists from a process that keeps nothing,
-    /// started in `environment` in `working_directory` on `provider_account_id`'s account and
-    /// offered `definitions` as its agents, in the reply's order. Fails as the command's
-    /// resolution, the start or `initialize` fails.
+    /// Reads a resting session's commands in its own folder and environment.
+    /// Fails on resolution, launch or initialization.
     fn read_session_listing(
         &self,
         guest: Option<Arc<sidekicks_provider::wsl::GuestHome>>,
         environment: Vec<(String, String)>,
         working_directory: PathBuf,
         provider_account_id: ProviderAccountId,
-        definitions: Vec<SubagentDefinition>,
         pack: Arc<sidekicks_provider::driver::session_pack::SkillPack>,
-    ) -> BoxFuture<'static, Result<ClaudeSessionListing, ClaudeLaunchError>>;
+    ) -> BoxFuture<'static, Result<Vec<ClaudeListedCommand>, ClaudeLaunchError>>;
 
     /// Renames the stopped `conversation` to `title` through Claude Code's own rename, on one
     /// process that resumes it in its environment and folder. Fails as the command's resolution or
@@ -530,9 +527,8 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
         environment: Vec<(String, String)>,
         working_directory: PathBuf,
         provider_account_id: ProviderAccountId,
-        definitions: Vec<SubagentDefinition>,
         pack: Arc<sidekicks_provider::driver::session_pack::SkillPack>,
-    ) -> BoxFuture<'static, Result<ClaudeSessionListing, ClaudeLaunchError>> {
+    ) -> BoxFuture<'static, Result<Vec<ClaudeListedCommand>, ClaudeLaunchError>> {
         let (launcher, command_search) =
             (Arc::clone(&self.launcher), Arc::clone(&self.command_search));
         let home_folder = self.home_folder.clone();
@@ -545,7 +541,6 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                 &executable,
                 working_directory,
                 provider_account_id,
-                &definitions,
                 &pack,
             )
             .await

@@ -217,7 +217,7 @@ impl<'a> NameIndex<'a> {
             if line[..index]
                 .chars()
                 .next_back()
-                .is_some_and(is_name_character)
+                .is_some_and(|previous| previous == '.' || is_name_character(previous))
             {
                 continue;
             }
@@ -246,8 +246,7 @@ impl<'a> NameIndex<'a> {
     }
 
     /// The span a known name starting at `index` replaces and what replaces it: a whole name
-    /// wherever it stands; a bare name only as a whole inline code span, where its description
-    /// keeps the backticks and with none the span goes, or directly beside its kind word.
+    /// wherever it stands, or a bare name inside backticks or beside its kind word.
     fn match_at(
         &self,
         line: &str,
@@ -276,8 +275,8 @@ impl<'a> NameIndex<'a> {
                 let is_code_span = line[..index].ends_with('`') && line[end..].starts_with('`');
                 if is_code_span {
                     return Some(match candidate.replacement.as_deref() {
-                        Some(description) => (index, end, Some(description)),
-                        None => (index - 1, end + 1, None),
+                        Some(description) if !is_whole => (index, end, Some(description)),
+                        replacement => (index - 1, end + 1, replacement),
                     });
                 }
                 (is_whole || stands_beside_kind_word(line, index, end, candidate.kind_words))
@@ -295,12 +294,15 @@ fn index_names<'a>(
     // Equal names can belong to several kinds. Keep their order stable across seed retries.
     let mut by_name: BTreeMap<(&'a str, &'static [&'static str]), Option<String>> = BTreeMap::new();
     for (name, kind_words) in names {
+        if name.name.trim() != name.name || name.name.contains('\0') {
+            continue;
+        }
         let description = name
             .description
             .as_deref()
             .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
             .filter(|text| !text.is_empty());
-        let entry = by_name.entry((name.name.trim(), kind_words)).or_default();
+        let entry = by_name.entry((&name.name, kind_words)).or_default();
         if entry.is_none() {
             *entry = description;
         }
@@ -387,8 +389,7 @@ fn ends_a_name(rest: &str) -> bool {
     let mut characters = rest.chars();
     match characters.next() {
         None => true,
-        Some('.') => !characters.next().is_some_and(char::is_alphanumeric),
-        Some(':') => !characters.next().is_some_and(is_name_character),
+        Some('.' | ':') => !characters.next().is_some_and(is_name_character),
         Some(next) => !is_name_character(next),
     }
 }

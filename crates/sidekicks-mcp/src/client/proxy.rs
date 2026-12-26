@@ -23,7 +23,7 @@ use sidekicks_platforms::Spawner;
 use sidekicks_provider::driver::mcp_server::resources::McpServerReach;
 use sidekicks_provider::driver::mcp_server::status::{
     McpBindingLifetime, McpListedTool, McpServerReading, McpServerStatusEmission,
-    McpServerStatusSink, McpToolAnnotations,
+    McpServerStatusProducer, McpServerStatusSink, McpToolAnnotations,
 };
 use sidekicks_provider::port::agent_hook::HookDispatch;
 use sidekicks_provider::port::tool_call_status_publisher::ToolCallStatusPublisher;
@@ -82,6 +82,13 @@ pub(super) struct RouteLifetime {
 }
 
 impl RouteLifetime {
+    /// A replacement can retain the same registration but own different routes.
+    pub(super) fn belongs_to(&self, producer: &McpServerStatusProducer) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|status| status.ptr_eq(&Arc::downgrade(producer)))
+    }
+
     /// A remove and re-add invalidates the old route even before the provider refreshes.
     pub(super) fn is_current(&self) -> bool {
         !self.retired.load(Ordering::Acquire)

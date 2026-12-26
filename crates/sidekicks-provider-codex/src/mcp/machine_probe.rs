@@ -539,7 +539,8 @@ async fn wait_for_startups(
         }
     }
     if !settled.is_empty() {
-        for mut row in list_codex_mcp_server_statuses(connection, thread_id, &[]).await? {
+        let listed = list_codex_mcp_server_statuses(connection, thread_id, &[]).await?;
+        for (_, mut row) in listed.rows {
             let name = row.server_name.as_str();
             if let Some(notice) = settled.remove(name) {
                 row.failure_text = notice.failure_text;

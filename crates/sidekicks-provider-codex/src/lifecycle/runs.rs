@@ -5,7 +5,6 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 
-use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
 use sidekicks_contracts::session::id::SessionId;
@@ -93,33 +92,15 @@ impl CodexDriver {
         &self,
         session_id: SessionId,
         provider_account_id: ProviderAccountId,
-        independent: Option<AgentId>,
         read: impl FnOnce(CodexCommandSource, Arc<CodexProviderCommandCache>, bool) -> Reading,
     ) -> Result<Answer, DriverError>
     where
         Reading: Future<Output = Result<Answer, DriverError>>,
     {
-        let live = match independent {
-            Some(agent) => self
-                .agents
-                .live(agent)
-                .filter(|(id, _)| *id == session_id)
-                .and_then(|(_, parts)| {
-                    Some((
-                        parts.views.command_source(session_id)?,
-                        Arc::clone(&parts.provider_commands),
-                    ))
-                }),
-            None => self
-                .sessions
-                .views
-                .command_source(session_id)
-                .map(|source| (source, Arc::clone(&self.sessions.provider_commands))),
-        };
-        if let Some((source, cache)) =
-            live.filter(|(source, _)| source.provider_account_id == provider_account_id)
+        if let Some(source) = self.sessions.views.command_source(session_id)
+            && source.provider_account_id == provider_account_id
         {
-            return read(source, cache, true).await;
+            return read(source, Arc::clone(&self.sessions.provider_commands), true).await;
         }
         let run_folder = resolve_run_folder(&self.spawn_contexts, session_id).await?;
         let guest = self
@@ -159,7 +140,6 @@ impl CodexDriver {
             .read_with_command_source(
                 session_id,
                 provider_account_id,
-                None,
                 |source, cache, _| async move {
                     let pack = source.service.load_skill_pack(session_id).await?;
                     let listing = cache.read_listing(&source, &pack, true).await?;

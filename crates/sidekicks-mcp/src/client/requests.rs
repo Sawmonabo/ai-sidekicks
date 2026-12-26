@@ -312,11 +312,18 @@ impl ServerRequests {
 impl McpServerConnection {
     /// Every prompt the server lists, page by page, as [`PageCursors`] bounds the pages. Fails as a
     /// page's request fails.
-    pub(super) async fn list_all_prompts(&self) -> Result<Vec<Prompt>, ServiceError> {
+    pub(super) async fn list_all_prompts(
+        &self,
+        writer: Option<&RuntimeBindingId>,
+    ) -> Result<Vec<Prompt>, ServiceError> {
+        let registration = self.registration()?;
+        if writer.is_some() && registration.as_ref() != writer {
+            return Err(ServiceError::TransportClosed);
+        }
         let (prompts, _is_complete) = self
             .list_every_page(
                 "prompts/list",
-                self.registration()?.as_ref(),
+                registration.as_ref(),
                 |params| ClientRequest::ListPromptsRequest(ListPromptsRequest::with_param(params)),
                 |result| {
                     let ServerResult::ListPromptsResult(page) = result else {
@@ -504,7 +511,7 @@ mod tests {
         )
         .await;
 
-        let prompts = timeout(Duration::from_secs(60), connection.list_all_prompts())
+        let prompts = timeout(Duration::from_secs(60), connection.list_all_prompts(None))
             .await
             .expect("the prompts list ends")
             .expect("the prompts read");

@@ -1,14 +1,6 @@
-//! A Claude Code session's context reading: `get_context_usage` read after the process's
-//! `system/init`, after each turn-ending `result`, after each `system/compact_boundary`, after each
-//! of Claude Code's model fallback frames and after each cut of the conversation that landed, never
-//! on a timer. Each read is published for the ring and the `Context` section and, where it follows
-//! a run's turn, filed on that run as its context-window row; a read after `system/init`, after a
-//! cut, or after a compaction no run holds follows no run and is only published. Between reads,
-//! each lead assistant message's usage gives a mid-turn reading on the last read's window, which
-//! the next read replaces, and a turn too long for the window files a row marked exceeded with no
-//! counts. A helper gets no row. Whether the session compacts, which the stream reads off Claude
-//! Code's `status` frames, goes to the same intake. A memory file the account folder stands in for
-//! is named as the person's own.
+//! Claude Code reports context after initialization, turns, compaction, model changes and cuts.
+//! A reading updates the inspector and the next mid-turn estimate. A turn-ending read also
+//! supplies the run's context-window row. Only the lead gets a row.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -428,7 +420,7 @@ impl ClaudeContextReadings {
             config_folder: &config_folder,
             person_settings_file: &person_settings_file,
         };
-        let Some(read) = compose_claude_context_read(
+        let Some((read, tools)) = compose_claude_context_read(
             live.session_id,
             reply.as_deref(),
             person_files,
@@ -447,9 +439,9 @@ impl ClaudeContextReadings {
                 .and_then(|bound| bound.bottom_stop_percent)
                 .map(Percent::get);
         }
-        drop(turn);
         self.inspector_reads
-            .keep_memory_files(live.session_id, read.memory_files.clone());
+            .keep_context(live, Some(read.memory_files.clone()), tools);
+        drop(turn);
         for run in runs {
             let delivery = InboundDelivery::SessionRow {
                 binding: DeliveryBinding {
@@ -677,7 +669,7 @@ fn compose_claude_context_read(
     reply: Option<&RawValue>,
     person_files: ClaudePersonFiles<'_>,
     applied: ClaudeCompaction,
-) -> Option<ClaudeContextRead> {
+) -> Option<(ClaudeContextRead, Option<Vec<String>>)> {
     let mut reply = ClaudeContextReply::read_usage(reply)?;
     if let Some(memory_files) = reply.memory_files.as_mut() {
         name_memory_files_as_person(&mut memory_files.0, person_files);
@@ -716,7 +708,7 @@ fn compose_claude_context_read(
             .filter_map(|file| FilesystemPath::new(file.path.clone()?).ok())
             .collect()
     });
-    Some(ClaudeContextRead {
+    let read = ClaudeContextRead {
         reading: SessionContextReading {
             session_id,
             provider: DESCRIPTOR.provider_id(),
@@ -728,22 +720,26 @@ fn compose_claude_context_read(
         },
         model: reply.model.filter(|model| !model.is_empty()),
         memory_files,
-    })
+    };
+    Some((read, delivered_tool_names(reply.mcp_tools)))
 }
 
-/// The names a `get_context_usage` `reply` lists the session's tool-server tools under
-/// (`mcpTools[].name`), the names Claude Code delivers them to its model under, in the reply's
-/// order; none for a reply that lists none or does not read.
-pub(crate) fn read_claude_delivered_tool_names(reply: Option<&RawValue>) -> Vec<String> {
-    ClaudeContextReply::read_usage(reply)
-        .and_then(|reply| reply.mcp_tools)
-        .map_or_else(Vec::new, |tools| {
-            tools
-                .0
-                .into_iter()
-                .filter_map(|tool| tool.name.filter(|name| !name.is_empty()))
-                .collect()
-        })
+/// Only the names in Claude Code's own tool list identify delivered tool spellings.
+pub(crate) fn read_claude_delivered_tool_names(reply: Option<&RawValue>) -> Option<Vec<String>> {
+    delivered_tool_names(ClaudeContextReply::read_usage(reply)?.mcp_tools)
+}
+
+fn delivered_tool_names(tools: Option<LenientList<ClaudeNamedPart>>) -> Option<Vec<String>> {
+    Some(
+        tools?
+            .0
+            .into_iter()
+            .filter_map(|tool| {
+                tool.name
+                    .filter(|name| !name.trim().is_empty() && !name.contains('\0'))
+            })
+            .collect(),
+    )
 }
 
 /// A `get_context_usage` reply that names no window, so no compaction bound can be mapped on it.

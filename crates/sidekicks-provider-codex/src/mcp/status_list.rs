@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use serde_json::Value;
 use sidekicks_contracts::mcp::server::McpServerName;
+use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusEmission;
 
 use super::server_name::APPS_SERVER;
@@ -33,55 +34,98 @@ struct StatusListPage {
     next_cursor: Option<String>,
 }
 
+/// Codex registers servers either on the whole thread or in a named environment.
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub(crate) enum ServerScope {
+    /// The provider supplied no environment.
+    Thread,
+    /// The environment named on a status row or call.
+    Environment(NonEmptyText),
+    /// Malformed or conflicting evidence cannot identify a registration.
+    Unknown,
+}
+
+impl ServerScope {
+    /// Read the same scope on a server listing and on its tool call.
+    pub(super) fn read(row: &Value) -> Self {
+        match row.get("environmentId") {
+            None | Some(Value::Null) => Self::Thread,
+            Some(Value::String(id)) => {
+                NonEmptyText::new(id.clone()).map_or(Self::Unknown, Self::Environment)
+            }
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Preserve distinct registrations through alias restoration and across page boundaries.
+#[derive(Default)]
+pub(crate) struct ServerStatuses {
+    /// Status rows in provider order.
+    pub(crate) rows: Vec<(ServerScope, McpServerStatusEmission)>,
+    /// An unread page could contain another registration with the same name.
+    pub(crate) complete: bool,
+}
+
 /// Reads the conversation's status and tools. Each selected app gets just its own tools
 /// under its connector id. Fails as the list request fails.
 pub(crate) async fn list_codex_mcp_server_statuses(
     connection: &CodexAppServerConnection,
     thread_id: &str,
     apps: &[McpServerName],
-) -> Result<Vec<McpServerStatusEmission>, CodexError> {
-    let mut emissions = Vec::new();
-    list_codex_mcp_server_status_pages(
+) -> Result<ServerStatuses, CodexError> {
+    let mut statuses = Vec::new();
+    let mut readable = true;
+    let complete = list_codex_mcp_server_status_pages(
         connection,
         Some(thread_id),
         None,
         McpServerStatusDetail::ToolsAndAuthOnly,
         |rows| {
             let listed = normalize_codex_mcp_server_status_list(rows);
+            readable &= listed.rejections.is_empty();
             for rejection in &listed.rejections {
                 tracing::warn!(reason = %rejection.reason, "a codex mcp server status was refused");
             }
+            // The normalizer skips rejected rows but preserves provider order. Consume
+            // each matching row once, including repeated names in different environments.
+            let mut raw = rows.as_array().into_iter().flatten();
             for emission in listed.emissions {
+                let row = raw.find(|row| {
+                    row.get("name").and_then(Value::as_str) == Some(emission.server_name.as_str())
+                });
+                let scope = row.map_or(ServerScope::Unknown, ServerScope::read);
+                readable &= scope != ServerScope::Unknown;
                 if emission.server_name.as_str() != APPS_SERVER {
-                    emissions.push(emission);
+                    statuses.push((scope, emission));
                 } else if !apps.is_empty() {
                     let mut tools = HashMap::new();
-                    if let Some(row) = rows
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_object)
-                        .find(|row| row.get("name").and_then(Value::as_str) == Some(APPS_SERVER))
-                    {
+                    if let Some(row) = row.and_then(Value::as_object) {
                         super::apps::collect_app_tools(row, &mut tools);
                     }
                     for name in apps {
-                        emissions.push(McpServerStatusEmission {
-                            server_name: name.clone(),
-                            tools: emission
-                                .tools
-                                .as_ref()
-                                .map(|_| tools.remove(name.as_str()).unwrap_or_default()),
-                            reading: emission.reading,
-                            failure_text: emission.failure_text.clone(),
-                        });
+                        statuses.push((
+                            scope.clone(),
+                            McpServerStatusEmission {
+                                server_name: name.clone(),
+                                tools: emission
+                                    .tools
+                                    .as_ref()
+                                    .map(|_| tools.remove(name.as_str()).unwrap_or_default()),
+                                reading: emission.reading,
+                                failure_text: emission.failure_text.clone(),
+                            },
+                        ));
                     }
                 }
             }
         },
     )
     .await?;
-    Ok(emissions)
+    Ok(ServerStatuses {
+        rows: statuses,
+        complete: complete && readable,
+    })
 }
 
 /// Reads each page for a conversation or for the whole service with no conversation, or

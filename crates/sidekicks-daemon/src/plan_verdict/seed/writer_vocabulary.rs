@@ -96,10 +96,7 @@ impl WriterVocabularyReader {
     }
 }
 
-/// The vocabulary of `known`, the names a driver reported, under `descriptor`'s provider: each
-/// command, skill, prompt and agent a bare name with the description reported beside it, each
-/// delivered tool name matched whole with none, since no answer pairs it with its server's tool,
-/// and the descriptor's permission identifiers. No name is changed from what the driver reported.
+/// Keep the driver's exact spellings and descriptions. Only delivered tools match in prose.
 fn compose_writer_vocabulary(
     descriptor: &ProviderDescriptor,
     known: ProviderKnownNames,
@@ -133,11 +130,11 @@ fn compose_writer_vocabulary(
     });
     WriterVocabulary {
         names: known
-            .tool_names
+            .tools
             .into_iter()
-            .map(|name| WriterName {
-                name,
-                description: None,
+            .map(|tool| WriterName {
+                name: tool.name,
+                description: tool.description.map(|text| text.into_string()),
             })
             .collect(),
         bare_names: entries.chain(agents).collect(),
@@ -157,7 +154,9 @@ mod tests {
         ProviderCommandBinding, ProviderCommandEntry,
     };
     use sidekicks_contracts::wire::text::FreeFormText;
-    use sidekicks_provider::driver::contract::known_names::{ProviderAgent, ProviderKnownNames};
+    use sidekicks_provider::driver::contract::known_names::{
+        DeliveredTool, ProviderAgent, ProviderKnownNames,
+    };
 
     use super::compose_writer_vocabulary;
     use crate::plan_verdict::seed::{WriterBareName, WriterName, WriterNameKind, WriterVocabulary};
@@ -225,7 +224,10 @@ mod tests {
                 },
             ],
             agents: vec![reviewer_agent()],
-            tool_names: vec!["mcp__my_server__create-issue".to_owned()],
+            tools: vec![DeliveredTool {
+                name: "mcp__my_server__create-issue".to_owned(),
+                description: None,
+            }],
         }
     }
 
@@ -243,7 +245,7 @@ mod tests {
                 title: None,
             }],
             agents: Vec::new(),
-            tool_names: Vec::new(),
+            tools: Vec::new(),
         }
     }
 

@@ -73,7 +73,7 @@ pub(crate) async fn refresh_session(
     }
     if changed || force_reload {
         request_skills(
-            &record.service,
+            record.service.connection()?.as_ref(),
             Some(
                 record
                     .thread_settings
@@ -148,7 +148,7 @@ impl CodexDriver {
             return Ok(Vec::new());
         };
         let reply = request_skills(
-            &service,
+            service.connection()?.as_ref(),
             Some(folder.to_string_lossy().into_owned()),
             force_reload,
         )

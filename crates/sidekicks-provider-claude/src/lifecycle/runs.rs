@@ -1,24 +1,19 @@
-//! A run on Claude Code: its start, the answer to a plan's verdict, the session goal's send, the
-//! context compaction, and the command list and the agents the session offers, a live session's as
-//! its process declared them and a resting one's read afresh, and the names its tools are delivered
-//! under.
+//! Claude Code's runs, plan verdicts, goals, compaction and command lists.
+//! A crossing plan reads only the writer's own declarations.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use sidekicks_contracts::agent::definition::AgentId;
-use sidekicks_contracts::provider::driver::commands::{
-    ProviderCommandBinding, ProviderCommandBindingGroup,
-};
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::commands::ProviderCommandBindingGroup;
 use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::agent_run::report_initial_goal;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::known_names::{
-    KnownNamesParams, ProviderAgent, ProviderKnownNames,
+    DeliveredTool, KnownNamesParams, ProviderKnownNames,
 };
 use sidekicks_provider::driver::contract::params_and_results::{
     CompactContextParams, ListProviderCommandsParams, RunOpeningItem, StartRunParams,
@@ -29,11 +24,11 @@ use sidekicks_provider::driver::contract::plan_verdict::{
 };
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::session_control::{
-    DriverGoalResult, SessionGoalAction, SessionGoalParams, SessionGoalTarget, SubagentDefinition,
+    DriverGoalResult, SessionGoalAction, SessionGoalParams, SessionGoalTarget,
 };
 use sidekicks_provider::outbound_text::OutboundText;
 
-use super::ClaudeDriver;
+use super::{ClaudeDriver, ClaudeSessionParts};
 use crate::compaction::compact_claude_context;
 use crate::session::context_reading::read_claude_delivered_tool_names;
 use crate::session::state::LiveClaudeSession;
@@ -199,99 +194,93 @@ impl ClaudeDriver {
         &self,
         params: ListProviderCommandsParams,
     ) -> Result<ProviderCommandBindingGroup, DriverError> {
-        let (group, _agents, _live) = self
-            .read_listing(params.session_id, params.binding, params.run_id, None, &[])
-            .await?;
-        Ok(group)
-    }
-
-    /// Every name the session knows on Claude Code: the entries `list_provider_commands` lists,
-    /// the agents the process offers and the names its tool-server tools are delivered under. A
-    /// live session's agents are as its `initialize` reply declared them, and its tool names are
-    /// read from its process with one `get_context_usage` (`mcpTools`); a resting session's come
-    /// from the one process its command list starts, offered the params' helpers, which loads no
-    /// tool server, so it reports no tool names. Fails as `list_provider_commands` fails and as the
-    /// live context read fails; a build that refuses that read reports no tool names.
-    pub(crate) async fn list_known_names(
-        &self,
-        params: KnownNamesParams,
-    ) -> Result<ProviderKnownNames, DriverError> {
-        let (group, agents, live) = self
-            .read_listing(
-                params.session_id,
-                params.binding,
-                None,
-                params.independent_agent,
-                &params.subagent_definitions,
-            )
-            .await?;
-        let tool_names = match live {
-            Some(live) => {
-                let usage = read_claude_context_usage(&*live.channel).await?;
-                read_claude_delivered_tool_names(usage.as_deref())
-            }
-            None => Vec::new(),
-        };
-        Ok(ProviderKnownNames {
-            entries: group.entries,
-            agents,
-            tool_names,
-        })
-    }
-
-    // The session's command group with `run_id` and `binding`, the agents it offers, and its live
-    // process where one runs: a live session's as its process declared them, once any restart in
-    // flight settles; a resting session's from one process that keeps nothing, offered `offered`
-    // as its agents, which concurrent reads offering the same helpers share and none keeps.
-    async fn read_listing(
-        &self,
-        session_id: SessionId,
-        binding: ProviderCommandBinding,
-        run_id: Option<RunId>,
-        independent: Option<AgentId>,
-        offered: &[SubagentDefinition],
-    ) -> Result<
-        (
-            ProviderCommandBindingGroup,
-            Vec<ProviderAgent>,
-            Option<Arc<LiveClaudeSession>>,
-        ),
-        DriverError,
-    > {
         let parts = self.parts()?;
         let mut resting = None;
         loop {
-            let source = match independent {
-                Some(agent) => self
-                    .agents
-                    .live(agent)
-                    .filter(|(id, _)| *id == session_id)
-                    .map(|(_, parts)| parts),
-                None => Some(Arc::clone(parts)),
-            };
-            if let Some(source) = source
-                && let Some(live) = source.slots().live_after_transitions(session_id).await
-                && let Some((payer, admission)) = live.account.admission()
-                && payer == binding.provider_account_id
+            if let Some((live, admission)) = listing_process(
+                parts,
+                params.session_id,
+                &params.binding.provider_account_id,
+            )
+            .await
             {
-                let group = live.command_group(run_id, Some(&payer))?;
-                if source.run_start.is_live(&live) && admission.strong_count() > 0 {
-                    let agents = live.initialize.agents.clone();
-                    return Ok((group, agents, Some(live)));
+                let group =
+                    live.command_group(params.run_id, Some(&params.binding.provider_account_id))?;
+                if parts.run_start.is_live(&live) && admission.strong_count() > 0 {
+                    return Ok(group);
                 }
             }
             // Recheck the live slot after the short read, even when that read failed.
             if let Some(read) = resting {
-                let (group, agents) = read?;
-                return Ok((group, agents, None));
+                return read;
             }
             resting = Some(
                 parts
                     .resting_listings
-                    .read(session_id, binding.clone(), run_id, offered)
+                    .read(params.session_id, params.binding.clone(), params.run_id)
                     .await,
             );
         }
+    }
+
+    /// Uses the writer's declarations and its latest tool list. At rest only retained names
+    /// and native definitions are available. Propagates a failed read on the same live process.
+    pub(crate) async fn list_known_names(
+        &self,
+        params: KnownNamesParams,
+    ) -> Result<ProviderKnownNames, DriverError> {
+        let mut known = ProviderKnownNames::from_definitions(params.subagent_definitions);
+        let session_id = params.session_id;
+        let account = &params.binding.provider_account_id;
+        let parts = match params.independent_agent {
+            Some(agent) => self
+                .agents
+                .live(agent)
+                .filter(|(id, _)| *id == session_id)
+                .map(|(_, parts)| parts),
+            None => self.composed_parts().cloned(),
+        };
+        let Some(parts) = parts else {
+            return Ok(known);
+        };
+        let reads = &parts.establishment.inspector_reads;
+        let process = listing_process(&parts, session_id, account).await;
+        if let Some((live, admission)) = &process {
+            if params
+                .independent_agent
+                .is_some_and(|agent| agent != live.agent_id)
+                || !live.account.is_launched_on(account)
+            {
+                return Ok(known);
+            }
+            let _turn = live.compaction_changes.lock().await;
+            let current = || parts.run_start.is_live(live) && admission.strong_count() > 0;
+            if !current() {
+                return Ok(known);
+            }
+            let usage = read_claude_context_usage(&*live.channel).await;
+            let group = live.command_group(None, Some(account));
+            if !current() {
+                return Ok(known);
+            }
+            let names = read_claude_delivered_tool_names(usage?.as_deref());
+            reads.keep_context(live, None, names);
+            known.entries = group?.entries;
+            known.agents.clone_from(&live.initialize.agents);
+        }
+        known.tools = reads
+            .kept_tool_names(
+                session_id,
+                account,
+                process.map(|(live, _)| live.process_identity),
+            )
+            .into_iter()
+            .map(|name| DeliveredTool {
+                name,
+                description: None,
+            })
+            .collect();
+        Ok(known)
     }
 
     /// Sends a goal command to the selected conversation. Only the lead can open a
@@ -316,4 +305,14 @@ impl ClaudeDriver {
             .send(target, live.as_deref(), &parts.run_controls, action)
             .await
     }
+}
+
+async fn listing_process(
+    parts: &ClaudeSessionParts,
+    session_id: SessionId,
+    account: &ProviderAccountId,
+) -> Option<(Arc<LiveClaudeSession>, Weak<()>)> {
+    let live = parts.slots().live_after_transitions(session_id).await?;
+    let (payer, admission) = live.account.admission()?;
+    (payer == *account).then_some((live, admission))
 }

@@ -42,6 +42,7 @@ use crate::app_server_protocol::{SKILLS_LIST_METHOD, SkillsListParams};
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
+use crate::transport::connection::CodexAppServerConnection;
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 
 /// What one session's list is read from: its service, the account it runs on, its folder and the
@@ -261,7 +262,10 @@ impl CodexProviderCommandCache {
         .entries;
         entries.extend(crate::daybreak::command(source, &binding).await?);
         if let Some(port) = self.server_prompts.port() {
-            entries.extend(port.read_prompts(source.session_id, binding.clone()).await);
+            entries.extend(
+                port.read_prompts(source.session_id, binding.clone(), None)
+                    .await,
+            );
         }
         let group = ProviderCommandBindingGroup {
             run_id: source.run_id,
@@ -281,7 +285,7 @@ impl CodexProviderCommandCache {
         force_reload: bool,
     ) -> Result<CodexSkillListing, CodexError> {
         let reply = request_skills(
-            &source.service,
+            source.service.connection()?.as_ref(),
             source.working_directory.clone(),
             force_reload,
         )
@@ -454,7 +458,8 @@ impl CodexProviderCommandCache {
         Ok(listing)
     }
 
-    fn read_reply(
+    /// Filter a provider reply against the pack already authorized for the read.
+    pub(crate) fn read_reply(
         &self,
         session_id: SessionId,
         reply: &Value,
@@ -800,7 +805,7 @@ impl CodexSkillRejection {
 
 /// Reads the working folder's skills, forcing a rescan after a pack change.
 pub(crate) async fn request_skills(
-    service: &CodexService,
+    connection: &CodexAppServerConnection,
     working_directory: Option<String>,
     force_reload: bool,
 ) -> Result<Value, CodexError> {
@@ -808,10 +813,7 @@ pub(crate) async fn request_skills(
         cwds: working_directory.into_iter().collect(),
         force_reload: force_reload.then_some(true),
     };
-    let reply = service
-        .connection()?
-        .request(SKILLS_LIST_METHOD, &params)
-        .await?;
+    let reply = connection.request(SKILLS_LIST_METHOD, &params).await?;
     serde_json::from_str(reply.get()).map_err(|error| CodexError::Transport {
         detail: format!("The Codex service's \"{SKILLS_LIST_METHOD}\" reply is no JSON."),
         cause: Some(Box::new(error)),

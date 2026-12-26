@@ -273,7 +273,8 @@ impl HookToolServer for CodexSessionHookTools {
                     {
                         return HookToolAnswer::NoSuchTool;
                     }
-                    self.proxy.restore_hook(&mut call.arguments);
+                    self.proxy
+                        .restore_server(&mut call.arguments, "mcp_server_name");
                 }
                 return agent_hooks
                     .answer(
@@ -408,7 +409,8 @@ impl HookToolServer for CodexSessionHookTools {
                     let answer = failure_answer(event, HOOK_INPUT_UNREADABLE_REASON.to_owned());
                     return HookToolAnswer::Answered(answer.to_hook_output(event));
                 }
-                self.proxy.restore_hook(&mut call.arguments);
+                self.proxy
+                    .restore_server(&mut call.arguments, "mcp_server_name");
             }
             let call = CodexHookCall {
                 owner,

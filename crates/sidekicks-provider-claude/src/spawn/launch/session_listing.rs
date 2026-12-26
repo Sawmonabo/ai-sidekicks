@@ -1,45 +1,25 @@
-//! The commands and agents of a session at rest, read from a process that keeps nothing, started in
-//! the session's folder on its account and offered the session's helpers: its `initialize` reply
-//! lists the commands, skills and agents, with no model turn run. The person's hooks and all tools
-//! are off. Mandatory MCP configuration still applies.
+//! The palette reads a resting session's commands in its folder on its account.
+//! The person's hooks and tools are off. Mandatory MCP configuration still applies.
 
 use std::path::PathBuf;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_provider::driver::contract::known_names::ProviderAgent;
-use sidekicks_provider::driver::session_control::SubagentDefinition;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 
-use crate::hooks::registration::compose_claude_agents;
-use crate::session::transport::control::ClaudeControlRequest;
 use crate::spawn::launch::control_only::ClaudeShortProcess;
 use crate::spawn::launch::initialize_reply::{
     ClaudeListedCommand, read_claude_initialize_declaration,
 };
 use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher};
 
-/// What one resting session's `initialize` reply lists: its commands and the agents it offers, each
-/// in the reply's order.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ClaudeSessionListing {
-    /// The commands and skills.
-    pub(crate) commands: Option<Vec<ClaudeListedCommand>>,
-    /// The agents, the session's helpers among them.
-    pub(crate) agents: Vec<ProviderAgent>,
-}
-
-/// Reads the commands and agents a session in `working_directory` on `provider_account_id`'s
-/// account lists, from a process that keeps nothing sent `initialize` alone, offering
-/// `definitions` as its agents, and then closed. Every hook of the person's is off, so a
-/// `SessionStart` hook never runs on a palette read. Fails as the start or `initialize` does.
+/// Reads commands and skills in declaration order. Fails at startup or initialization.
 pub(crate) async fn read_claude_session_listing(
     launcher: &ClaudeProcessLauncher,
     executable: &ResolvedProviderExecutable,
     working_directory: PathBuf,
     provider_account_id: ProviderAccountId,
-    definitions: &[SubagentDefinition],
     pack: &sidekicks_provider::driver::session_pack::SkillPack,
-) -> Result<ClaudeSessionListing, ClaudeLaunchError> {
+) -> Result<Vec<ClaudeListedCommand>, ClaudeLaunchError> {
     let short = ClaudeShortProcess::start(
         launcher,
         executable,
@@ -53,17 +33,9 @@ pub(crate) async fn read_claude_session_listing(
     )
     .await?;
     // Sent first and alone, so its wait for the command load is cut short by no other request.
-    let mut request = ClaudeControlRequest::bare_initialize();
-    if !definitions.is_empty()
-        && let ClaudeControlRequest::Initialize { agents, .. } = &mut request
-    {
-        *agents = Some(compose_claude_agents(definitions));
-    }
-    let reply = short.process.send_initialize(request).await;
+    let reply = short.initialize().await;
     short.close().await;
-    let reply = read_claude_initialize_declaration(reply?.response.as_deref());
-    Ok(ClaudeSessionListing {
-        commands: reply.commands.map(|rows| rows.entries),
-        agents: reply.agents,
-    })
+    Ok(read_claude_initialize_declaration(reply?.as_deref())
+        .commands
+        .map_or_default(|rows| rows.entries))
 }

@@ -206,7 +206,7 @@ impl ClaudeSessionControls {
             provider_name: DESCRIPTOR.provider_id(),
             provider_account_id,
         };
-        let (group, _agents) = reads.read(session_id, binding, None, &[]).await?;
+        let group = reads.read(session_id, binding, None).await?;
         Ok(ProviderCommandListResponse {
             bindings: BoundedVec::new(vec![group]).expect("one group is within the bounds"),
         })

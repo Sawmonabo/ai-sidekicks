@@ -10,18 +10,14 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::machine::settings::{ProviderRowValue, ProviderRowValues};
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::declaration::{
     ProviderDeclarationId, ProviderDeclarationText, ProviderPlaceSwitch, ProviderPlaceSwitches,
     ProviderRow, ProviderSettingControl, ProviderValue,
 };
 use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, ProviderModel};
-use sidekicks_contracts::provider::driver::commands::{
-    ProviderCommandBindingGroup, ProviderCommandEntry,
-};
+use sidekicks_contracts::provider::driver::commands::ProviderCommandBindingGroup;
 use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
 use sidekicks_contracts::provider::settings::ProviderPlaceReading;
 use sidekicks_contracts::session::controls::methods::SessionCommandAnswer;
@@ -39,6 +35,7 @@ use sidekicks_provider::driver::contract::settings::{ProviderSettings, auto_memo
 use sidekicks_provider::driver::mcp_server::read::{
     McpServersReadRequest, ProviderMcpServersReading,
 };
+use sidekicks_provider::driver::mcp_server::status::McpServerStatusSink;
 use sidekicks_provider::driver::ports::require_run_folder;
 use sidekicks_provider::driver::read_current_account;
 use sidekicks_provider::driver::session_control::{
@@ -46,6 +43,7 @@ use sidekicks_provider::driver::session_control::{
     StartingLevel, StartingLevelParams, UpdatePermissionLevelParams, UpdateSessionModeParams,
 };
 use sidekicks_provider::installation::same_place;
+use sidekicks_provider::port::server_prompts::PromptRegistration;
 use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
@@ -54,6 +52,7 @@ use super::CodexDriver;
 use crate::DESCRIPTOR;
 use crate::capabilities::read_codex_model_choices;
 use crate::capability_probe::probe_codex_service_capabilities;
+use crate::commands::request_skills;
 use crate::compaction::{CodexCompactionMark, CodexCompactionTarget, dispatch_codex_compaction};
 use crate::mcp::read_codex_mcp_servers;
 use crate::model_windows::join_codex_model_windows;
@@ -618,10 +617,18 @@ impl CodexDriver {
         params: ListProviderCommandsParams,
     ) -> Result<ProviderCommandBindingGroup, DriverError> {
         let entries = self
-            .read_command_entries(
+            .read_with_command_source(
                 params.session_id,
                 params.binding.provider_account_id.clone(),
-                None,
+                |source, cache, live| async move {
+                    let listed = cache.compose_provider_command_list(&source, live).await?;
+                    Ok(listed
+                        .bindings
+                        .into_vec()
+                        .into_iter()
+                        .flat_map(|group| group.entries)
+                        .collect())
+                },
             )
             .await?;
         Ok(ProviderCommandBindingGroup {
@@ -631,51 +638,100 @@ impl CodexDriver {
         })
     }
 
-    /// Every name the session knows on Codex: the entries `list_provider_commands` lists, no
-    /// agents, since Codex's app server lists no agent roles, and no tool names, since Codex
-    /// reports no tool's model-visible name before a call. Fails as `list_provider_commands` fails.
+    /// Collects reported commands and observed tool spellings from the writer's live thread.
+    /// At rest only native definitions remain. Propagates a failed read on the same thread.
     pub(crate) async fn list_known_names(
         &self,
         params: KnownNamesParams,
     ) -> Result<ProviderKnownNames, DriverError> {
-        let entries = self
-            .read_command_entries(
+        let mut known = ProviderKnownNames::from_definitions(params.subagent_definitions);
+        if params.binding.provider_name != DESCRIPTOR.provider_id() {
+            return Ok(known);
+        }
+        let account = &params.binding.provider_account_id;
+        let parts = match params.independent_agent {
+            Some(agent) => self
+                .agents
+                .live(agent)
+                .filter(|(id, parts)| {
+                    *id == params.session_id && parts.independent_agent == Some(agent)
+                })
+                .map(|(_, parts)| parts),
+            None => self.parts.get().cloned(),
+        };
+        let Some(parts) = parts else {
+            return Ok(known);
+        };
+        let Some(writer) = parts
+            .views
+            .writer(params.session_id)
+            .filter(|writer| writer.source.provider_account_id == *account)
+        else {
+            return Ok(known);
+        };
+        let service = &writer.source.service;
+        let Ok(connection) = service.connection() else {
+            return Ok(known);
+        };
+        let Some(payment) = service.current_payment(account, &connection) else {
+            return Ok(known);
+        };
+        let Ok(_payer) = service.hold_payer(account, &connection) else {
+            return Ok(known);
+        };
+        let proxy = writer.proxy.as_ref().and_then(|proxy| proxy.upgrade());
+        let registration = proxy.as_ref().and_then(|proxy| proxy.binding_id());
+        let current = || {
+            parts.views.still_writing(&writer)
+                && !payment.is_cancelled()
+                && service.serves_account_on(account, &connection)
+                && (writer.proxy.is_none()
+                    || proxy.as_ref().is_some_and(|proxy| {
+                        proxy.is_live()
+                            && proxy.origin().is_some_and(|(payer, _)| payer == account)
+                            && proxy.binding_id() == registration
+                    }))
+        };
+        if !current() {
+            return Ok(known);
+        }
+        // The picker may load a new pack. This read uses only the writer's applied pack
+        // and the connection held above, even if the service reconnects mid-read.
+        let reply =
+            request_skills(&connection, writer.source.working_directory.clone(), false).await;
+        if !current() {
+            return Ok(known);
+        }
+        let mut entries = parts
+            .provider_commands
+            .read_reply(
                 params.session_id,
-                params.binding.provider_account_id,
-                params.independent_agent,
-            )
-            .await?;
-        Ok(ProviderKnownNames {
-            entries,
-            agents: Vec::new(),
-            tool_names: Vec::new(),
-        })
-    }
-
-    // Every entry of the session's command list, from the live session's list or a fresh read on
-    // a service on its account's home over the folder its runs work in.
-    async fn read_command_entries(
-        &self,
-        session_id: SessionId,
-        provider_account_id: ProviderAccountId,
-        independent: Option<AgentId>,
-    ) -> Result<Vec<ProviderCommandEntry>, DriverError> {
-        let listed = self
-            .read_with_command_source(
-                session_id,
-                provider_account_id,
-                independent,
-                |source, cache, live| async move {
-                    Ok::<_, DriverError>(cache.compose_provider_command_list(&source, live).await?)
-                },
-            )
-            .await?;
-        Ok(listed
-            .bindings
-            .into_vec()
-            .into_iter()
-            .flat_map(|group| group.entries)
-            .collect())
+                &reply?,
+                account.clone(),
+                &writer.skill_pack,
+            )?
+            .entries;
+        if let (Some(proxy), Some(id), Some(port)) = (
+            proxy.as_ref(),
+            registration.clone(),
+            parts.ports.server_prompts.port(),
+        ) {
+            let writer = PromptRegistration {
+                id,
+                producer: proxy.clone(),
+            };
+            entries.extend(
+                port.read_prompts(params.session_id, params.binding.clone(), Some(writer))
+                    .await,
+            );
+        }
+        if current() {
+            known.entries = entries;
+            known.tools = proxy
+                .as_ref()
+                .map_or_default(|proxy| proxy.delivered_tools());
+        }
+        Ok(known)
     }
 }
 

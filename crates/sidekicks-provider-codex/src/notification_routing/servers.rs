@@ -96,34 +96,30 @@ async fn list_settled_mcp_servers(record: &CodexSessionRecord, producer: &McpSer
         }
         Err(error) => Err(error),
     };
-    match listed {
-        Ok(emissions) => {
-            for mut emission in emissions {
-                if record
-                    .mcp_proxy()
-                    .is_some_and(|proxy| !proxy.restore_status(&mut emission))
-                {
-                    continue;
-                }
-                if let Some((reading, failure_text)) = record
-                    .mcp_server_startups
-                    .readings
-                    .get(&emission.server_name)
-                {
-                    emission.reading = *reading;
-                    emission.failure_text.clone_from(failure_text);
-                }
-                if let Some(proxy) = record.mcp_proxy() {
-                    proxy.remember_tools(&emission);
-                }
-                producer.report_status(emission);
-            }
-        }
-        Err(error) => tracing::warn!(
+    let mut listed = listed.unwrap_or_else(|error| {
+        tracing::warn!(
             session_id = %record.session_id,
             error = &error as &(dyn std::error::Error + 'static),
             "codex's mcp server list failed; the session's servers keep their startups, no tools"
-        ),
+        );
+        Default::default()
+    });
+    if let Some(proxy) = record.mcp_proxy() {
+        listed
+            .rows
+            .retain_mut(|(_, emission)| proxy.restore_status(emission));
+        proxy.remember_statuses(&listed);
+    }
+    for (_, mut emission) in listed.rows {
+        if let Some((reading, failure_text)) = record
+            .mcp_server_startups
+            .readings
+            .get(&emission.server_name)
+        {
+            emission.reading = *reading;
+            emission.failure_text.clone_from(failure_text);
+        }
+        producer.report_status(emission);
     }
 }
 

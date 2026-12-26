@@ -18,10 +18,11 @@ use sidekicks_contracts::provider::driver::commands::{
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::{ComposedText, FreeFormText};
-use sidekicks_provider::port::server_prompts::ServerPromptPort;
+use sidekicks_provider::port::server_prompts::{PromptRegistration, ServerPromptPort};
 use sidekicks_std::mutex_lock::lock;
 
 use crate::client::McpClient;
+use crate::client::connection::McpServerConnection;
 
 /// A listener of one session's prompts.
 type PromptListener = Arc<dyn Fn() + Send + Sync>;
@@ -120,17 +121,33 @@ impl ServerPromptPort for McpClient {
         &self,
         session_id: SessionId,
         binding: ProviderCommandBinding,
+        writer: Option<PromptRegistration>,
     ) -> BoxFuture<'_, Vec<ProviderCommandEntry>> {
         async move {
-            let connections = self.session_connections(session_id);
+            let mut connections = self.session_connections(session_id);
+            let belongs = |connection: &Arc<McpServerConnection>| {
+                writer.as_ref().is_none_or(|writer| {
+                    connection
+                        .scope
+                        .route
+                        .as_ref()
+                        .is_some_and(|route| route.belongs_to(&writer.producer))
+                        && connection.require_registration(Some(&writer.id)).is_ok()
+                })
+            };
+            connections.retain(belongs);
+            let expected = writer.as_ref().map(|writer| &writer.id);
             let read = futures::future::join_all(
                 connections
                     .iter()
-                    .map(|connection| connection.list_all_prompts()),
+                    .map(|connection| connection.list_all_prompts(expected)),
             )
             .await;
             let mut entries = Vec::new();
             for (connection, prompts) in connections.iter().zip(read) {
+                if !belongs(connection) {
+                    continue;
+                }
                 let server = &connection.scope.server_name;
                 match prompts {
                     Ok(prompts) => entries.extend(

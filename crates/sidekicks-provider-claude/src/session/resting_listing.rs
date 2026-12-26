@@ -1,6 +1,4 @@
-//! The commands and agents a Claude Code session lists at rest, read from one process that keeps
-//! nothing, in the folder the session's runs work in on an account's home, concurrent reads of one
-//! session on one account offering the same helpers sharing that process.
+//! The resting session's command palette, shared while the account-bound read is in flight.
 
 use std::sync::Arc;
 
@@ -11,9 +9,7 @@ use sidekicks_contracts::provider::driver::commands::{
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::contract::known_names::ProviderAgent;
 use sidekicks_provider::driver::ports::require_run_folder;
-use sidekicks_provider::driver::session_control::SubagentDefinition;
 
 use crate::handshake_register::ClaudeHandshakeRegister;
 use crate::handshake_register::commands::command_entries;
@@ -24,7 +20,7 @@ use crate::spawn::launch::installed_build::ClaudeProcessStarts;
 /// services the process starts from, and the starts of every process.
 #[derive(Clone)]
 pub(crate) struct ClaudeRestingListingReads {
-    /// Shares each read in flight among the reads of one session, account and helpers.
+    /// Shares each read in flight among the reads of one session, account and folder.
     pub(crate) handshakes: Arc<ClaudeHandshakeRegister>,
     /// The daemon's services the process starts from, the accounts port among them.
     pub(crate) sources: Arc<ClaudeSpawnSources>,
@@ -33,23 +29,17 @@ pub(crate) struct ClaudeRestingListingReads {
 }
 
 impl ClaudeRestingListingReads {
-    /// Resting `session_id`'s command group, stamped with `binding` and carrying `run_id`, and the
-    /// agents it offers, read on `binding`'s account with `offered` offered as its agents: the
-    /// read in flight for the same session, account and helpers, else one process that keeps
-    /// nothing, started in the folder the session's runs work in with the account's environment,
-    /// which runs to its end whoever still waits. Fails, for every waiter, as the folder or the
-    /// environment cannot be read and as the process's start or `initialize` fails.
+    /// Lists commands in the session's run folder with its account and skill pack.
+    /// Fails if the folder, pack, environment or provider listing cannot be read.
     pub(crate) async fn read(
         &self,
         session_id: SessionId,
         binding: ProviderCommandBinding,
         run_id: Option<RunId>,
-        offered: &[SubagentDefinition],
-    ) -> Result<(ProviderCommandBindingGroup, Vec<ProviderAgent>), DriverError> {
+    ) -> Result<ProviderCommandBindingGroup, DriverError> {
         let sources = Arc::clone(&self.sources);
         let starts = Arc::clone(&self.starts);
         let account = binding.provider_account_id.clone();
-        let helpers = offered.to_vec();
         let folder = require_run_folder(&sources.ports.spawn_contexts, session_id).await?;
         let run_folder = folder.clone();
         let start = move || {
@@ -62,14 +52,7 @@ impl ClaudeRestingListingReads {
                     .await?;
                 Ok::<_, DriverError>(
                     starts
-                        .read_session_listing(
-                            guest,
-                            environment,
-                            run_folder,
-                            account,
-                            helpers,
-                            pack,
-                        )
+                        .read_session_listing(guest, environment, run_folder, account, pack)
                         .await?,
                 )
             }
@@ -81,20 +64,13 @@ impl ClaudeRestingListingReads {
                 session_id,
                 binding.provider_account_id.clone(),
                 folder,
-                offered,
                 start,
             )
             .await?;
-        let group = ProviderCommandBindingGroup {
+        Ok(ProviderCommandBindingGroup {
             run_id,
-            entries: command_entries(
-                session_id,
-                &binding,
-                listing.commands.as_deref().unwrap_or_default(),
-                |_| None,
-            ),
+            entries: command_entries(session_id, &binding, &listing, |_| None),
             binding,
-        };
-        Ok((group, listing.agents))
+        })
     }
 }

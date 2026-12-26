@@ -3,6 +3,7 @@
 //! its tool-server tools are delivered under.
 
 use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::mcp::server::McpToolDescription;
 use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandBinding, ProviderCommandEntry,
 };
@@ -10,9 +11,7 @@ use sidekicks_contracts::session::id::SessionId;
 
 use crate::driver::session_control::SubagentDefinition;
 
-/// Params of `list_known_names` (gated on `providerCommands`): the session, the driver and account
-/// it runs on, and the helpers its spawn hands its provider, so a resting read offers the agents a
-/// live session would.
+/// The proposing conversation, its payer and the local definitions offered to its provider.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KnownNamesParams {
     /// The session.
@@ -34,15 +33,40 @@ pub struct ProviderAgent {
     pub description: Option<String>,
 }
 
-/// Every name a session knows on its provider: the entries its command list holds, the agents it
-/// offers and the names its tool-server tools are delivered under, each in the provider's order.
+/// A tool spelling observed on the writer's own conversation. It grants no access to the tool.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveredTool {
+    /// The exact name in the provider's report.
+    pub name: String,
+    /// The server's description only when the provider identified the tool behind this name.
+    pub description: Option<McpToolDescription>,
+}
+
+/// The names available for a crossing plan without launching a provider for discovery.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderKnownNames {
     /// The commands, skills and prompts.
     pub entries: Vec<ProviderCommandEntry>,
     /// The agents.
     pub agents: Vec<ProviderAgent>,
-    /// The names the session's tool-server tools are delivered under, as the provider reports
-    /// them; none where the provider reports no tool's name before a call.
-    pub tool_names: Vec<String>,
+    /// Delivered names from a listing or a verified call.
+    pub tools: Vec<DeliveredTool>,
+}
+
+impl ProviderKnownNames {
+    /// Starts with the native definitions offered to the writer. A live provider that lists
+    /// the agents it actually loaded can replace these with its own answer.
+    pub fn from_definitions(definitions: Vec<SubagentDefinition>) -> Self {
+        Self {
+            entries: Vec::new(),
+            agents: definitions
+                .into_iter()
+                .map(|agent| ProviderAgent {
+                    name: agent.name,
+                    description: Some(agent.description),
+                })
+                .collect(),
+            tools: Vec::new(),
+        }
+    }
 }
