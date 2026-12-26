@@ -93,6 +93,8 @@ pub struct ConnectOutcome {
     pub initialize_response: Option<Value>,
     /// The error, when it failed.
     pub error: Option<Value>,
+    /// Only the local client's socket lookup can establish that no listener exists.
+    pub is_not_listening: bool,
     /// The `DaemonCannotStart` the failure means, when it means one: no token file to present.
     pub cannot_start: Option<Value>,
 }
@@ -626,6 +628,7 @@ fn connected(
         }),
         initialize_response: Some(initialize_response),
         error: None,
+        is_not_listening: false,
         cannot_start: None,
     }
 }
@@ -636,6 +639,7 @@ fn connect_refused(error: Value) -> ConnectOutcome {
         client: None,
         initialize_response: None,
         error: Some(error),
+        is_not_listening: false,
         cannot_start: None,
     }
 }
@@ -648,6 +652,7 @@ fn connect_failed(error: &ClientError) -> ConnectOutcome {
         ClientError::Token { source, .. } if source.kind() == io::ErrorKind::NotFound
     );
     ConnectOutcome {
+        is_not_listening: error.is_not_listening(),
         cannot_start: is_token_missing.then(|| {
             serde_json::to_value(DaemonCannotStart::TokenFileMissing {})
                 .expect("a reason the service cannot start writes as JSON")

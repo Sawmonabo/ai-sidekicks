@@ -6,7 +6,7 @@ import { CURRENT_PROTOCOL_VERSION } from "@ai-sidekicks/contracts/jsonrpc/negoti
 import type { DeviceId } from "@ai-sidekicks/contracts/trust-statement";
 import { describe, expect, it, vi } from "vitest";
 
-import type { ClientHelperDaemonClient } from "./addon.js";
+import type { ClientHelperConnectAnswer, ClientHelperDaemonClient } from "./addon.js";
 import {
   serveClientHelper,
   type ClientHelperParentPort,
@@ -58,6 +58,7 @@ function fakeDaemonClient() {
 function servedHelper() {
   const daemon = fakeDaemonClient();
   const connected = {
+    isNotListening: false,
     client: daemon.client,
     initializeResponse: {
       compatible: true,
@@ -373,7 +374,7 @@ describe("the client helper", () => {
   it("drops a wait main closed before it settled, closing its client and telling main nothing", async () => {
     const daemon = fakeDaemonClient();
     const toMain: ClientHelperToMainMessage[] = [];
-    const waited = Promise.withResolvers<{ client: ClientHelperDaemonClient }>();
+    const waited = Promise.withResolvers<ClientHelperConnectAnswer>();
     let fromMain: Parameters<ClientHelperParentPort["on"]>[1] | undefined;
     serveClientHelper(
       {
@@ -395,7 +396,7 @@ describe("the client helper", () => {
     });
     fromMain!({ data: { kind: "link.close" }, ports: [] });
 
-    waited.resolve({ client: daemon.client });
+    waited.resolve({ isNotListening: false, client: daemon.client });
     await vi.waitFor(() => {
       expect(daemon.client.close).toHaveBeenCalledOnce();
     });

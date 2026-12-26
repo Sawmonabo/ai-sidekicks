@@ -164,6 +164,8 @@ export type ClientHelperToMainMessage =
   | { readonly kind: "link.connected"; readonly initializeResponse: ConnectionInitializeResponse }
   | {
       readonly kind: "link.connectFailed";
+      /** Set only by the local client. A remote refusal cannot authorize a launch. */
+      readonly isNotListening: boolean;
       readonly error: JsonRpcError;
       /** Why the service cannot start, when the connect's failure says. */
       readonly cannotStart?: DaemonCannotStart;

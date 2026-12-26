@@ -1,7 +1,7 @@
 //! `sidekicks daemon stop`: asks first, naming for each provider how many of its sessions typed in
 //! a terminal the stop disconnects, then ends the background service through the one ending.
-//! Nothing answering is a service already stopped, and a service repairing its database file is
-//! stopped on the link it refused. Once the ending answers, the status file says whether the stop
+//! An absent listener counts as stopped unless a scheduled process still needs to be stopped.
+//! A repairing service accepts the stop on its refused link. The status file says whether it
 //! happened: a stop that could not keep the person's Stop, or a step still running, is a stop that
 //! did not.
 
@@ -13,7 +13,6 @@ use std::time::Duration;
 use anyhow::Context as _;
 use clap::Args;
 use futures::FutureExt as _;
-use sidekicks_client::daemon_connection::handshake_wait::is_not_ready_yet;
 use sidekicks_client::daemon_connection::{DaemonConnection, DaemonEndpoint, OpenedConnection};
 use sidekicks_client::daemon_ending::{DaemonEnd, DaemonEndingVerb};
 use sidekicks_client::error::ClientError;
@@ -94,9 +93,8 @@ enum StopReport {
 /// Stops the background service once the person confirms: the outcome's line on stdout and 0,
 /// nothing for a no, and `Couldn't stop · ` with its reason on stderr and 75 where the status file
 /// says the stop did not happen. Fails with `CommandFailure::ConfirmationUnavailable` with no
-/// terminal and no `--yes`, `ClientError::Canceled` after a Ctrl-C, as the connect fails other than
-/// as a stopped or starting service's does, and as the ending, the status file's read or a write
-/// fails.
+/// terminal and no `--yes`, `ClientError::Canceled` after a Ctrl-C, on a failed connection
+/// unless the listener is absent, and as the ending, the status file's read or a write fails.
 pub(crate) fn stop<Output: Write, ErrorOutput: Write>(
     args: &StopArgs,
     context: &mut CommandContext<Output, ErrorOutput>,
@@ -187,8 +185,8 @@ fn report_stop(
 
 /// Opens one connection to see whether the service answers, reads its sessions typed in a
 /// terminal unless `--yes` skips the question, closes it, then asks. Fails with
-/// `ClientError::Canceled` once `cancel` is canceled, as the connect fails other than as a stopped
-/// or starting service's does, and as [`confirm`] does.
+/// `ClientError::Canceled` once `cancel` is canceled, on a failed connection unless the
+/// listener is absent, and as [`confirm`] does.
 async fn ask_to_stop(
     endpoint: DaemonEndpoint,
     args: &ConfirmationArgs,
@@ -202,7 +200,7 @@ async fn ask_to_stop(
         opened = DaemonConnection::connect_or_repairing(endpoint) => opened,
     };
     let count = match opened {
-        Err(failure) if is_not_ready_yet(&failure) => {
+        Err(failure) if failure.is_not_listening() => {
             if !scheduled {
                 return Ok(StopAnswer::NotRunning);
             }

@@ -26,9 +26,7 @@ use crate::commands::daemon::start::{
 use crate::commands::daemon::status::{StatusArgs, show_status};
 use crate::commands::daemon::stop::{StopArgs, stop};
 use crate::commands::daemon::uninstall::uninstall;
-use crate::connected_command::{
-    MissingGateway, not_listening, run_connected, start_terminal_bridge,
-};
+use crate::connected_command::{MissingGateway, run_connected, start_terminal_bridge};
 use crate::exit_codes::ExitCode;
 
 mod ending;
@@ -181,7 +179,7 @@ pub(crate) fn run_daemon_command<Output: Write, ErrorOutput: Write>(
                     Err(error)
                         if error
                             .downcast_ref::<ClientError>()
-                            .is_some_and(not_listening) =>
+                            .is_some_and(ClientError::is_not_listening) =>
                     {
                         // Only this result lets a guest ask Windows to start the service.
                         serde_json::to_writer(

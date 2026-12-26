@@ -23,8 +23,8 @@ import {
 } from "../client/process.js";
 import { describeExit, type StartedService } from "../service/start.js";
 
-/** Whether no socket was available for this call. */
-export function isNoService(refusal: JsonRpcError): boolean {
+/** A call failed to connect or lost the link before receiving its reply. */
+export function isConnectionUnavailable(refusal: JsonRpcError): boolean {
   return refusal.data?.type === CONNECTION_UNAVAILABLE_CODE;
 }
 
@@ -87,7 +87,8 @@ export async function readLinkedIdentity(
     }
     return linked.value.processIdentity;
   } catch (failure) {
-    if (!(failure instanceof DaemonRefusal) || isNoService(failure.refusal)) throw failure;
+    if (!(failure instanceof DaemonRefusal) || isConnectionUnavailable(failure.refusal))
+      throw failure;
     logWarning("The background service did not name its process: " + describeFailure(failure));
     if (started === undefined || started.hasExited()) return;
     const identity = await helper.readProcessIdentity(started.processId);

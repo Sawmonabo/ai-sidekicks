@@ -136,6 +136,7 @@ function inProcessHelper(client: ClientHelperDaemonClient): {
     | undefined;
   let hasExited = false;
   const connected = {
+    isNotListening: false,
     client,
     initializeResponse: {
       compatible: true,

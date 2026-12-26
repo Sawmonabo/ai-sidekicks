@@ -610,9 +610,15 @@ async fn open_link_answering_repair<C: DaemonConnector>(
             if is_unchanged {
                 return Err(ClientError::Remote(refusal));
             }
-            open_link_with_token(client, connector, Some(current_token))
+            // A refusal proves a listener answered. Losing it during token rotation
+            // cannot authorize a second service or an offline operation.
+            match open_link_with_token(client, connector, Some(current_token))
                 .await
                 .1
+            {
+                Err(error) if error.is_not_listening() => Err(ClientError::Remote(refusal)),
+                other => other,
+            }
         }
         outcome => outcome,
     }

@@ -238,7 +238,7 @@ class ClientHelper {
       this.#isConnecting = false;
       this.#pageRequests.close();
       const error = { code: JsonRpcErrorCode.InternalError, message: describeFailure(failure) };
-      this.#parentPort.postMessage({ kind: "link.connectFailed", error });
+      this.#parentPort.postMessage({ kind: "link.connectFailed", error, isNotListening: false });
       this.#settleLink({ error });
       await connected?.client?.close();
       return;
@@ -253,6 +253,7 @@ class ClientHelper {
       const error = wireErrorOf(connected.error);
       this.#parentPort.postMessage({
         kind: "link.connectFailed",
+        isNotListening: connected.isNotListening,
         error,
         ...(connected.cannotStart === undefined ? {} : { cannotStart: connected.cannotStart }),
       });

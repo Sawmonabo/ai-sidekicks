@@ -105,10 +105,9 @@ pub(crate) async fn run_offline_mode<T: DeserializeOwned>(
     }
 }
 
-/// Refuses the `data` command named `command` when one handshake finds a service: any answer,
-/// a repairing one or a refusal among them. Fails with [`CommandFailure::ServiceRunning`] then,
-/// with `ClientError::Canceled` once `cancel` is canceled, and as the handshake fails other than
-/// as a stopped or starting service's does.
+/// Allow the offline command only for an absent listener. Any answer, including a
+/// refusal or a repair notice, fails with [`CommandFailure::ServiceRunning`]. Propagate
+/// cancellation and all other connection failures.
 async fn refuse_while_running(
     endpoint: &DaemonEndpoint,
     command: &'static str,

@@ -489,8 +489,9 @@ pub(super) async fn wait_for_registered_daemon(
         }
         Ok(HandshakeWaitEnd::Ended(never)) => match never {},
         Err(failure) if is_not_ready_yet(&failure) => {
+            let read_status = failure.is_not_listening() && scheduled_service().is_some();
             let timeout = timeout(failure);
-            if scheduled_service().is_some() {
+            if read_status {
                 match startup_status(&DaemonInstance::Account).await {
                     Ok(Some(reason)) => {
                         return Err(CommandFailure::RegisteredCannotStart { reason }.into());
@@ -588,8 +589,8 @@ async fn start_and_wait(
 }
 
 /// Whether a daemon answers one handshake at `endpoint`, a daemon repairing its database file
-/// among them, whose details go to `on_repairing`. Fails as the handshake does other than as a
-/// starting daemon's does.
+/// among them, whose details go to `on_repairing`. Returns false only when no listener
+/// exists and propagates all other connection or handshake failures.
 pub(crate) async fn is_daemon_answering(
     endpoint: &DaemonEndpoint,
     on_repairing: &mut impl FnMut(DaemonRepairingDetails),
@@ -603,7 +604,7 @@ pub(crate) async fn is_daemon_answering(
             on_repairing(repairing.details());
             Ok(true)
         }
-        Err(failure) if is_not_ready_yet(&failure) => Ok(false),
+        Err(failure) if failure.is_not_listening() => Ok(false),
         Err(failure) => Err(failure),
     }
 }

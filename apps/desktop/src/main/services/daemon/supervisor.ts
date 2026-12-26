@@ -34,6 +34,7 @@ import { describeFailure } from "#shared/failure-message.js";
 import {
   ClientAddonLoadError,
   DaemonRefusal,
+  ScheduledStartUnknown,
   ServiceAskFailed,
   type ClientHelperConnectOutcome,
   type ClientHelperListener,
@@ -41,8 +42,8 @@ import {
 } from "./client/process.js";
 import type { ClientHelperLinkState } from "./client/messages.js";
 import {
+  isConnectionUnavailable,
   isLinkedProcessRunning,
-  isNoService,
   negotiationOf,
   readLinkedIdentity,
   repairProgressOf,
@@ -135,8 +136,6 @@ export class DaemonSupervisor implements ClientHelperListener {
   #whileSignedOut: MainProcessState["whileSignedOut"];
   /** Why the service cannot start, as its status file or the last connect's failure said. */
   #cannotStart: MainProcessState["cannotStart"];
-  /** Why the service cannot start, as the last failed connect of a start said. */
-  #connectCannotStart: DaemonCannotStart | undefined;
   /** Why the person's last `Stop` did not happen. */
   #cannotStop: ServiceCannotStop | undefined;
   #retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -152,7 +151,7 @@ export class DaemonSupervisor implements ClientHelperListener {
     this.#log = options.log;
   }
 
-  /** Look for the service, starting it when allowed and none answers. Called once at startup. */
+  /** Look for the service at startup. Launch only when allowed and its listener is absent. */
   public start(): void {
     if (this.#phase !== "idle") {
       return;
@@ -423,6 +422,7 @@ export class DaemonSupervisor implements ClientHelperListener {
 
   async #attemptStart(): Promise<void> {
     this.#phase = "starting";
+    this.#cannotStart = undefined;
     this.#reopenedDuringStart = undefined;
     if (!this.#isBringingBack) {
       this.#reportUnlinked({ kind: "connecting" });
@@ -432,18 +432,17 @@ export class DaemonSupervisor implements ClientHelperListener {
     if (this.#isLettingGo()) {
       return;
     }
-    let initializeResponse: ConnectionInitializeResponse;
+    let outcome: ClientHelperConnectOutcome;
     try {
-      initializeResponse = await this.#connectOrStart();
-    } catch (failure) {
-      // Both reads need the native client too. A broken installation needs one clear error.
-      if (!(failure instanceof ClientAddonLoadError)) {
-        const [cannotStart] = await Promise.all([
-          this.#readCannotStart(),
-          this.#readWhileSignedOut(),
-        ]);
-        this.#cannotStart = cannotStart;
+      outcome = await this.#connectOrStart();
+      if ("error" in outcome) {
+        this.#cannotStart =
+          outcome.cannotStart ??
+          (outcome.isNotListening ? await this.#readCannotStart() : undefined);
+        throw new DaemonRefusal(outcome.error);
       }
+    } catch (failure) {
+      if (!(failure instanceof ClientAddonLoadError)) await this.#readWhileSignedOut();
       this.#startFailed(failure);
       return;
     }
@@ -470,7 +469,7 @@ export class DaemonSupervisor implements ClientHelperListener {
     this.#phase = "linked";
     this.#isBringingBack = false;
     this.#cannotStop = undefined;
-    this.#publishLink(this.#reopenedDuringStart ?? initializeResponse, identity);
+    this.#publishLink(this.#reopenedDuringStart ?? outcome.initializeResponse, identity);
     this.#reopenedDuringStart = undefined;
   }
 
@@ -500,17 +499,16 @@ export class DaemonSupervisor implements ClientHelperListener {
   }
 
   /** Wait for a repairing or starting service. Only a missing socket warrants a launch. */
-  async #connectOrStart(): Promise<ConnectionInitializeResponse> {
-    this.#connectCannotStart = undefined;
+  async #connectOrStart(): Promise<ClientHelperConnectOutcome> {
     const probe = await this.#helper.connect(false);
     if (!("error" in probe)) {
-      return probe.initializeResponse;
+      return probe;
     }
-    if (!isNoService(probe.error)) {
+    if (!probe.isNotListening) {
       if (probe.error.data?.type === DAEMON_REPAIRING_CODE && !this.#isBringingBack) {
         this.#reportUnlinked({ kind: "repairing", progress: repairProgressOf(probe.error) });
       }
-      return this.#linkedOrThrow(await this.#helper.connect(true));
+      return this.#helper.connect(true);
     }
     // A quit that began while the probe ran starts nothing.
     if (this.#isLettingGo()) {
@@ -518,7 +516,7 @@ export class DaemonSupervisor implements ClientHelperListener {
     }
     const { startService } = this.#options;
     if (startService === undefined) {
-      return this.#linkedOrThrow(probe);
+      return probe;
     }
     if (!this.#isBringingBack) {
       this.#reportUnlinked({ kind: "starting" });
@@ -526,37 +524,33 @@ export class DaemonSupervisor implements ClientHelperListener {
     // A replacement may still be starting when its client helper exits.
     let started = this.#liveStartedService();
     if (started === undefined) {
-      started = await startService(() => !this.#isLettingGo());
+      try {
+        started = await startService(() => !this.#isLettingGo());
+      } catch (failure) {
+        this.#cannotStart = await this.#readCannotStart(failure);
+        throw failure;
+      }
       if (this.#isLettingGo()) throw new Error("The app is quitting.");
       if (started !== undefined) this.#watchService(started);
     }
-    const waited = await waitForStartedService(this.#helper, started);
-    // A scheduled launch has no child to watch. Give the accepted task one more handshake
-    // while its pipe is being created, without asking the scheduler to start it again.
-    if (
-      started === undefined &&
-      "error" in waited &&
-      isNoService(waited.error) &&
-      waited.cannotStart === undefined &&
-      (await this.#readCannotStart()) === undefined &&
-      !this.#isLettingGo()
-    ) {
-      return this.#linkedOrThrow(await this.#helper.connect(true));
+    let waited: ClientHelperConnectOutcome;
+    try {
+      waited = await waitForStartedService(this.#helper, started);
+    } catch (failure) {
+      if (started?.hasExited()) this.#cannotStart = await this.#readCannotStart(failure);
+      throw failure;
     }
-    if ("error" in waited && started !== undefined) this.#endStartedService();
-    return this.#linkedOrThrow(waited);
-  }
-
-  /**
-   * The handshake answer of a connect that linked; rejects with the refusal of one that did not,
-   * keeping why the service cannot start when the failure says.
-   */
-  #linkedOrThrow(outcome: ClientHelperConnectOutcome): ConnectionInitializeResponse {
-    if ("error" in outcome) {
-      this.#connectCannotStart = outcome.cannotStart;
-      throw new DaemonRefusal(outcome.error);
+    if (!("error" in waited)) return waited;
+    if (started !== undefined) {
+      this.#endStartedService();
+    } else if (waited.isNotListening && waited.cannotStart === undefined) {
+      // Give the accepted task one more handshake while its pipe is being created,
+      // unless this start has already recorded a failure.
+      const cannotStart = await this.#readCannotStart();
+      if (cannotStart !== undefined) return { ...waited, cannotStart };
+      if (!this.#isLettingGo()) return this.#helper.connect(true);
     }
-    return outcome.initializeResponse;
+    return waited;
   }
 
   #connectedIdentity(): ProcessIdentity | undefined {
@@ -649,7 +643,7 @@ export class DaemonSupervisor implements ClientHelperListener {
 
   async #replacementFailed(replacing: CurrentLink, failure: unknown): Promise<void> {
     if (!this.#canReplace(replacing)) return;
-    const cannotStart = await this.#readCannotStart();
+    const cannotStart = await this.#readCannotStart(failure);
     if (!this.#canReplace(replacing)) return;
     this.#cannotStart = cannotStart;
     this.#startFailed(failure, replacing);
@@ -775,15 +769,15 @@ export class DaemonSupervisor implements ClientHelperListener {
     }
   }
 
-  /**
-   * Why the service cannot start, kept for every state reported: as its status file says, or else
-   * as the start's failed connect said.
-   */
-  async #readCannotStart(): Promise<DaemonCannotStart | undefined> {
+  /** Consult saved status only for an absent listener, a failed launch or a child exit. */
+  async #readCannotStart(launchFailure?: unknown): Promise<DaemonCannotStart | undefined> {
+    if (
+      launchFailure instanceof ClientAddonLoadError ||
+      launchFailure instanceof ScheduledStartUnknown
+    )
+      return;
     const status = await this.#readStatusFile();
-    return status !== undefined && "cannotStart" in status
-      ? status.cannotStart
-      : this.#connectCannotStart;
+    return status !== undefined && "cannotStart" in status ? status.cannotStart : undefined;
   }
 
   /** The status file's fact; a file that cannot be read counts as none, and is logged. */
@@ -895,5 +889,5 @@ export class DaemonSupervisor implements ClientHelperListener {
 // Only an explicit failure before sending is proof that a lost connection prevented the erase.
 function mayHaveLostReply(refusal: JsonRpcError): boolean {
   const reason = refusal.data?.fields?.["reason"];
-  return isNoService(refusal) && (reason === undefined || reason === "unreachable");
+  return isConnectionUnavailable(refusal) && (reason === undefined || reason === "unreachable");
 }

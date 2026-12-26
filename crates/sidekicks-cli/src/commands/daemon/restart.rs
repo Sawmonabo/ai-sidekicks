@@ -1,6 +1,6 @@
 //! `sidekicks daemon restart`: asks first, ends the background service with `daemon.restart`
-//! through the one ending, then starts it through the one start. Nothing answering is a start
-//! with no question; a service repairing its database file is stopped on the link it refused, and
+//! through the one ending, then starts it through the one start. Only an absent listener skips
+//! the question. A service repairing its database file is stopped on the link it refused, and
 //! the start then waits on the repair. Where this account's system service runs the service while
 //! the person is logged out, only root can start it again, so a run without root's rights refuses
 //! before it asks or stops anything; under `sudo` it asks, stops the service as the account, which
@@ -61,8 +61,8 @@ enum RestartEnding {
 /// prints nothing. Fails with [`CommandFailure::SystemServiceRestartNeedsRoot`] where this
 /// account's system service runs the service, as [`has_system_service_to_start`] fails, both with
 /// nothing asked or stopped, with `CommandFailure::ConfirmationUnavailable` with no terminal and no
-/// `--yes`, `ClientError::Canceled` after a Ctrl-C, as the handshake fails other than as a stopped
-/// or starting service's does, and as the ending or [`start_and_report`] fails.
+/// `--yes`, `ClientError::Canceled` after a Ctrl-C, on connection errors except an absent
+/// listener, and as the ending or [`start_and_report`] fails.
 pub(crate) fn restart<Output: Write, ErrorOutput: Write>(
     args: &RestartArgs,
     context: &mut CommandContext<Output, ErrorOutput>,
@@ -149,9 +149,8 @@ pub(crate) fn restart_system_service<Output: Write, ErrorOutput: Write>(
 }
 
 /// Asks the restart's question where a service answers one handshake, a repairing one among
-/// them, and answers the person's yes or no; `None` where nothing answers. Fails with
-/// `ClientError::Canceled` once `cancel` is canceled, as the handshake fails other than as a
-/// stopped or starting service's does, and as [`confirm`] does.
+/// them. Returns `None` only for an absent listener. Fails with `ClientError::Canceled`
+/// once `cancel` is canceled, on other handshake errors and as [`confirm`] does.
 async fn ask_to_restart(
     endpoint: &DaemonEndpoint,
     args: &ConfirmationArgs,

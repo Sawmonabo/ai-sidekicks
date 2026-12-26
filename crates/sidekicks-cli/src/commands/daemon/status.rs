@@ -2,10 +2,9 @@
 //! with `--json` as the service sent them, the exit saying whether it serves (0) or serves with a
 //! fault (1). A service on a protocol this command does not speak gets one line naming both
 //! protocols. The text closes with whether the service starts at login or runs while the person is
-//! logged out, where the system registers it. A service that is not answering gets that line
-//! first; where the person turned it off in Login Items, or it wrote down why its start failed or
-//! a stop that did not happen, that reason stands in place of the client's line; it exits 69 either
-//! way.
+//! logged out, where the system registers it. Only an absent listener triggers a lookup of
+//! local startup and stop records. A disabled login item or a recorded failure then explains
+//! the missing service and the command exits 69.
 
 use std::io::{self, Write};
 
@@ -67,10 +66,9 @@ enum StatusReply {
     },
 }
 
-/// Shows the background service's status and answers the exit its state names. Fails as the
-/// connection, the call, a reply that does not read, or the write to stdout does; a service not
-/// answering whose login agent is turned off, or whose status file names why, writes that reason
-/// to stderr and answers 69.
+/// Show the background service's status. When no listener exists, report a disabled
+/// login agent or a recorded failure on stderr and exit 69. Propagate other connection,
+/// call, reply and output failures.
 pub(crate) fn show_status<Output: Write, ErrorOutput: Write>(
     args: &StatusArgs,
     guest: Option<GuestCli>,
@@ -89,7 +87,7 @@ pub(crate) fn show_status<Output: Write, ErrorOutput: Write>(
     ) {
         Ok(reply) => reply,
         Err(failure) if guest.is_some() => return Err(failure),
-        Err(failure) => return report_not_answering(failure, clock.is_some(), context),
+        Err(failure) => return report_missing_listener(failure, clock.is_some(), context),
     };
     let login = if clock.is_some() && guest.is_none() {
         read_status_login_start(&context.instance, &mut context.stderr)?
@@ -306,23 +304,18 @@ fn exit_code_for_state(state: Option<DaemonProcessState>) -> ExitCode {
     }
 }
 
-/// Where `failure` is the service not answering: in the text form (`is_text`), a registration the
-/// person turned off writes that line to stderr and answers 69, and any other registration's line
-/// goes to stdout first; then, where its status file names why its start failed or a stop that
-/// did not happen, writes that reason to stderr and answers 69. Otherwise answers `failure` itself,
-/// with why the status file did not read where it is there but does not.
-fn report_not_answering<Output: Write, ErrorOutput: Write>(
+/// Only consult local startup and stop records for an absent listener. Preserve
+/// every other connection failure, including a lost reply to the status request.
+fn report_missing_listener<Output: Write, ErrorOutput: Write>(
     failure: anyhow::Error,
     is_text: bool,
     context: &mut CommandContext<Output, ErrorOutput>,
 ) -> anyhow::Result<ExitCode> {
-    let is_not_answering = matches!(
-        failure
-            .chain()
-            .find_map(|cause| cause.downcast_ref::<ClientError>()),
-        Some(ClientError::Unavailable { .. })
-    );
-    if !is_not_answering {
+    if !failure
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ClientError>())
+        .is_some_and(ClientError::is_not_listening)
+    {
         return Err(failure);
     }
     if is_text && let Some(login) = read_status_login_start(&context.instance, &mut context.stderr)?

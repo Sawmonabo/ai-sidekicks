@@ -80,7 +80,11 @@ export interface ScriptedConnect {
 const NO_SOCKET: JsonRpcError = {
   code: JsonRpcErrorCode.DomainRefusal,
   message: "the service is not listening",
-  data: { type: CONNECTION_UNAVAILABLE_CODE, category: "unavailable" },
+  data: {
+    type: CONNECTION_UNAVAILABLE_CODE,
+    category: "unavailable",
+    fields: { reason: "notListening" },
+  },
 };
 
 /** A background service played by the test: what each connect meets, and the starts asked for. */
@@ -225,9 +229,10 @@ export class ScriptedService {
     const answer = (waitsForStart ? this.waitAnswer : undefined) ?? this.connectAnswer;
     switch (answer.kind) {
       case "absent":
-        return Promise.resolve({ error: NO_SOCKET });
+        return Promise.resolve({ error: NO_SOCKET, isNotListening: true });
       case "noToken":
         return Promise.resolve({
+          isNotListening: false,
           error: {
             code: JsonRpcErrorCode.InternalError,
             message: "The background service's token file could not be read",
@@ -235,6 +240,7 @@ export class ScriptedService {
         });
       case "repairing":
         return Promise.resolve({
+          isNotListening: false,
           error: {
             code: JsonRpcErrorCode.DomainRefusal,
             message: "repairing the database file",

@@ -33,10 +33,9 @@ pub enum HandshakeWaitEnd<T> {
 /// Connects through `connector` again and again until the daemon answers the handshake, while
 /// `deadline` has not passed since the wait began or since the daemon's latest `daemon.repairing`
 /// answer (`HANDSHAKE_DEADLINE` where the caller sets none); hands each such answer's details to
-/// `on_repairing` once, and ends as soon as `ended_early` finishes. Fails at the deadline with the
-/// last attempt's failure, or with `ClientError::Unavailable` when no attempt finished; fails at
-/// once on a failure no starting daemon gives, such as a run folder that is not this account's
-/// alone.
+/// `on_repairing` once, and ends as soon as `ended_early` finishes. If the deadline interrupts
+/// a handshake, return `notConnected`. During backoff, return the last completed attempt's
+/// failure. Other errors such as an unsafe run folder end the wait immediately.
 pub async fn wait_for_handshake<C, F>(
     connector: C,
     deadline: Duration,
@@ -50,7 +49,6 @@ where
     let mut ended_early = pin!(ended_early);
     let mut gives_up = pin!(sleep(deadline));
     let mut pause = FIRST_PAUSE;
-    let mut last_failure = None;
     loop {
         let failure = tokio::select! {
             outcome = DaemonConnection::connect(connector.clone()) => match outcome {
@@ -58,11 +56,7 @@ where
                 Err(failure) => failure,
             },
             output = &mut ended_early => return Ok(HandshakeWaitEnd::Ended(output)),
-            // A deadline that passed before any attempt finished: no link stood.
-            () = &mut gives_up => {
-                return Err(last_failure
-                    .unwrap_or_else(|| ClientError::not_connected(LinkFault::Silent)));
-            }
+            () = &mut gives_up => return Err(ClientError::not_connected(LinkFault::Silent)),
         };
         if let ClientError::Remote(refusal) = &failure
             && let Some(details) = refusal.repairing_details()
@@ -73,18 +67,18 @@ where
             return Err(failure);
         }
         tokio::select! {
-            () = sleep(pause) => {}
+            biased;
             output = &mut ended_early => return Ok(HandshakeWaitEnd::Ended(output)),
             () = &mut gives_up => return Err(failure),
+            () = sleep(pause) => {}
         }
-        last_failure = Some(failure);
         pause = (pause * 2).min(LONGEST_PAUSE);
     }
 }
 
-/// Whether `failure` is one a daemon still starting gives: no socket yet, a handshake unanswered,
-/// a token not yet written, or a token refused while the daemon writes its new one. A wait that
-/// fails with such a failure ran to its deadline; any other failure ended it at once.
+/// Whether to keep retrying during a bounded startup wait, including when the daemon
+/// is replacing its token. For evidence that no listener exists before starting or
+/// stopping a service, use [`ClientError::is_not_listening`].
 pub fn is_not_ready_yet(failure: &ClientError) -> bool {
     match failure {
         ClientError::Unavailable { .. } => true,

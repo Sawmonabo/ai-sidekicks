@@ -5,9 +5,9 @@
 //! after that is ended by the system, and one that never answered the request, or speaks a
 //! protocol this client cannot, is ended at once with a grace that still covers the drain. A daemon
 //! repairing its database file is stopped on the link it refused and waited for, within the drain
-//! bound, until it closes that link and its socket stops answering; nothing answering is a daemon
-//! not running. Once the daemon has ended, a `stopping` record its process did not outlive is
-//! removed from the status file, so no reader takes it for a stop still under way.
+//! bound, until it closes that link and its listener disappears. Only an absent listener counts
+//! as already stopped. Once the daemon ends, remove its stale `stopping` record from the
+//! status file so a later reader cannot mistake it for a stop still under way.
 
 use std::io;
 use std::pin::pin;
@@ -66,7 +66,7 @@ pub struct DaemonEndingTerms {
 /// Which end took effect, so the caller can say what happened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DaemonEnd {
-    /// Nothing answered at the daemon's socket: no daemon was running.
+    /// The initial connection found no listener at the daemon's socket.
     NotRunning,
     /// A daemon repairing its database file took the stop or restart on the link it refused.
     StoppedWhileRepairing,
@@ -120,8 +120,7 @@ pub enum DaemonEndingError {
 
 /// Ends the daemon at `endpoint` with `verb`, within `terms`, then removes its run folder's
 /// `stopping` record where that record's process has ended; answers which end took effect. Fails
-/// as [`DaemonEndingError`] names, a connect that fails other than with nothing answering among
-/// them.
+/// as [`DaemonEndingError`] names, including a failed connection unless the listener is absent.
 pub async fn end_daemon(
     endpoint: DaemonEndpoint,
     verb: DaemonEndingVerb,
@@ -186,7 +185,7 @@ async fn end_reached_daemon<C: DaemonConnector + Clone>(
                 }),
             };
         }
-        Err(ClientError::Unavailable { .. }) => return Ok(DaemonEnd::NotRunning),
+        Err(error) if error.is_not_listening() => return Ok(DaemonEnd::NotRunning),
         Err(error) => return Err(error.into()),
     };
     let client = connection.client().clone();
@@ -303,8 +302,8 @@ async fn read_process_identity(
 }
 
 /// Asks the daemon `connector` reaches to make every pending write durable, waiting at most
-/// `flush_wait`, for a caller about to end it some other way than [`end_daemon`]: nothing
-/// answering, or a daemon repairing its database file, has nothing to flush, and a flush that
+/// `flush_wait`, for a caller about to end it some other way than [`end_daemon`]. An absent
+/// listener or a daemon repairing its database file has nothing to flush. A flush that
 /// fails or takes longer is logged as the ending's is. Fails as the connect fails otherwise.
 pub async fn flush_daemon<C: DaemonConnector>(
     connector: C,
@@ -316,7 +315,8 @@ pub async fn flush_daemon<C: DaemonConnector>(
             connection.close().await;
             Ok(())
         }
-        Ok(OpenedConnection::Repairing(_)) | Err(ClientError::Unavailable { .. }) => Ok(()),
+        Ok(OpenedConnection::Repairing(_)) => Ok(()),
+        Err(error) if error.is_not_listening() => Ok(()),
         Err(error) => Err(error),
     }
 }
@@ -336,14 +336,14 @@ async fn flush(client: &JsonRpcClient, flush_wait: Duration) {
     }
 }
 
-/// Waits until nothing answers at `connector`'s socket, trying again after each wait of the
-/// reconnect schedule, its last repeated. Fails as an open fails other than with nothing answering.
+/// Wait for the listener to disappear using the reconnect schedule, repeating
+/// its last interval. Any other connection failure ends the wait with that error.
 async fn wait_until_not_answering<C: DaemonConnector>(connector: &C) -> Result<(), ClientError> {
     let last_wait = LINK_REOPEN_BACKOFF_MS[LINK_REOPEN_BACKOFF_MS.len() - 1];
     let mut waits = LINK_REOPEN_BACKOFF_MS.iter().copied();
     loop {
         match connector.open_stream().await {
-            Err(ClientError::Unavailable { .. }) => return Ok(()),
+            Err(error) if error.is_not_listening() => return Ok(()),
             Err(error) => return Err(error),
             Ok(_answering) => {}
         }

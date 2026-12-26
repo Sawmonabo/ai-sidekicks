@@ -30,6 +30,8 @@ export type ClientHelperDaemonClient = Pick<
  * and, when the failure says, why the service cannot start.
  */
 export interface ClientHelperConnectAnswer {
+  /** The native client found no listener on the local socket. */
+  readonly isNotListening: boolean;
   readonly client?: ClientHelperDaemonClient;
   readonly initializeResponse?: ConnectionInitializeResponse;
   readonly error?: JsonRpcError;

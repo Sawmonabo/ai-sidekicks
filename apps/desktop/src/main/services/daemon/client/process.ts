@@ -9,10 +9,7 @@
 
 import type { DaemonEndingOutcome, DaemonEndingRequest } from "@ai-sidekicks/client-sdk";
 import type { DaemonRepairingDetails } from "@ai-sidekicks/contracts/daemon/recovery";
-import type {
-  DaemonCannotStart,
-  ServiceStatusFile,
-} from "@ai-sidekicks/contracts/daemon/service-status";
+import type { ServiceStatusFile } from "@ai-sidekicks/contracts/daemon/service-status";
 import { JsonRpcErrorCode } from "@ai-sidekicks/contracts/jsonrpc/error-code";
 import { describeFailure } from "#shared/failure-message.js";
 import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
@@ -106,6 +103,14 @@ export class ServiceAskFailed extends Error {
   }
 }
 
+/** The helper failed before it could report whether the scheduler started the service. */
+export class ScheduledStartUnknown extends Error {
+  public constructor(cause: unknown) {
+    super(describeFailure(cause), { cause });
+    this.name = "ScheduledStartUnknown";
+  }
+}
+
 /** The part of Electron's `UtilityProcess` main drives the helper through. */
 export interface ClientHelperUtilityProcess {
   postMessage(message: MainToClientHelperMessage, transfer?: ClientHelperPortTransfer[]): void;
@@ -147,7 +152,7 @@ export interface ClientHelperListener {
  */
 export type ClientHelperConnectOutcome =
   | { readonly initializeResponse: ConnectionInitializeResponse }
-  | { readonly error: JsonRpcError; readonly cannotStart?: DaemonCannotStart };
+  | Omit<Extract<ClientHelperToMainMessage, { readonly kind: "link.connectFailed" }>, "kind">;
 
 /** What the helper's side in main is built over. */
 export interface ClientHelperProcessOptions {
@@ -246,12 +251,18 @@ export class ClientHelperProcess implements MainDaemonClient {
   }
 
   /** Starts a scheduled account service, returning false when main should start it detached. */
-  public startScheduledService(program: string): Promise<boolean> {
-    return this.#askService(this.#scheduledStarts, (askId) => ({
-      kind: "daemon.startScheduled",
-      askId,
-      program,
-    }));
+  public async startScheduledService(program: string): Promise<boolean> {
+    try {
+      return await this.#askService(this.#scheduledStarts, (askId) => ({
+        kind: "daemon.startScheduled",
+        askId,
+        program,
+      }));
+    } catch (failure) {
+      if (failure instanceof ServiceAskFailed || failure instanceof ClientAddonLoadError)
+        throw failure;
+      throw new ScheduledStartUnknown(failure);
+    }
   }
 
   /** Resolve the instance again before each read, including after a failed start or stop. */
@@ -530,11 +541,7 @@ export class ClientHelperProcess implements MainDaemonClient {
         this.#settleConnect({ initializeResponse: message.initializeResponse });
         return;
       case "link.connectFailed":
-        this.#settleConnect(
-          message.cannotStart === undefined
-            ? { error: message.error }
-            : { error: message.error, cannotStart: message.cannotStart },
-        );
+        this.#settleConnect(message);
         return;
       case "helper.loadFailed":
         this.#options.logWarning(`Could not load the native client. ${message.detail}`);

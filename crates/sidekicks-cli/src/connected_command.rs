@@ -116,7 +116,7 @@ async fn connect(
     let Some(guest) = guest else {
         return Ok(Destination::Service(first?));
     };
-    if !matches!(&first, Err(error) if not_listening(error)) {
+    if !matches!(&first, Err(error) if error.is_not_listening()) {
         return Ok(Destination::Service(first?));
     }
     if let MissingGateway::Status { json } = missing {
@@ -132,7 +132,7 @@ async fn connect(
     let (host, wake) = guest.start_gateway().await?;
     match DaemonConnection::connect(endpoint).await {
         Ok(connection) => Ok(Destination::Service(connection)),
-        Err(error) if not_listening(&error) && !wake.status.success() => {
+        Err(error) if error.is_not_listening() && !wake.status.success() => {
             // A refusal or a dropped link must never start the account service.
             if wake.status.code() == Some(i32::from(ExitCode::Unavailable.code()))
                 && matches!(
@@ -165,17 +165,6 @@ async fn connect(
         }
         Err(error) => Err(error.into()),
     }
-}
-
-/// Whether the connection ended before a listener received any bytes.
-pub(crate) fn not_listening(error: &ClientError) -> bool {
-    matches!(
-        error,
-        ClientError::Unavailable {
-            reason: ConnectionUnavailableReason::NotListening,
-            ..
-        }
-    )
 }
 
 /// Resolve the instance's run folder off the command thread. Fails on Ctrl-C or

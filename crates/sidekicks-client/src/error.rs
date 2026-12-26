@@ -156,6 +156,18 @@ pub enum ClientError {
 }
 
 impl ClientError {
+    /// Whether the socket had no listener. Losing a connection or failing a
+    /// handshake cannot establish that the service is stopped.
+    pub fn is_not_listening(&self) -> bool {
+        matches!(
+            self,
+            Self::Unavailable {
+                reason: ConnectionUnavailableReason::NotListening,
+                ..
+            }
+        )
+    }
+
     /// The failure a call sent on a link settles with when that link goes down before its answer.
     pub fn link_down(cause: LinkFault) -> Self {
         Self::Unavailable {
