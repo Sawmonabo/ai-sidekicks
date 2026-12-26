@@ -1,5 +1,5 @@
-//! The daemon owns one lazily started channel per distribution. The launch lock covers only the
-//! transition to ready. Concurrent requests use separate streams and never hold that lock.
+//! The daemon owns one lazily started channel per distribution. The launch lock covers startup
+//! and its outcome. Concurrent requests use separate streams and never hold that lock.
 
 use std::collections::HashMap;
 use std::io;
@@ -7,16 +7,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use futures_util::future::join_all;
+use futures_util::FutureExt as _;
+use futures_util::future::{OptionFuture, join_all};
 use serde::de::DeserializeOwned;
 use sidekicks_contracts::daemon::status::{
     DaemonWslDistributionStatus as Status, DaemonWslRollback,
 };
-use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::text::{FreeFormText, is_blank};
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
@@ -26,7 +25,9 @@ use super::{
 };
 use crate::Spawner;
 
+mod restart;
 mod writes;
+use restart::{Launch, Restarts};
 pub(super) use writes::has_pending;
 pub use writes::{
     WritePolicy, WriteStep, check_writes, confirm_relocations, confirm_writes, write_request,
@@ -35,7 +36,6 @@ pub use writes::{
 
 pub(super) const LIST_DEADLINE: Duration = Duration::from_secs(5);
 const RETRY_AFTER: Duration = Duration::from_hours(1);
-const BACKOFF_MS: [u64; 5] = [100, 300, 1000, 3000, 10_000];
 static WAKES: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::Sender::new(()));
 
 /// Retries a blocked WSL inventory immediately after the machine wakes.
@@ -86,7 +86,7 @@ pub(super) struct Host {
     shutdown: CancellationToken,
     stopping: AsyncMutex<()>,
     health: Mutex<Health>,
-    inventory: AsyncMutex<Option<(Instant, Vec<Distribution>)>>,
+    inventory: Arc<AsyncMutex<Inventory>>,
     sessions: Mutex<HashMap<WslPlace, Arc<Session>>>,
     // A lost reply leaves only the exact server's retirement as evidence.
     unfinished: Mutex<HashMap<PathBuf, Vec<GuestWrites>>>,
@@ -105,10 +105,18 @@ struct Health {
 }
 
 #[derive(Default)]
+struct Inventory {
+    snapshot: Option<(Instant, Vec<Distribution>)>,
+    unreported: bool,
+}
+
+// One observed WSL 2 registration. Reusing a distribution name never reuses
+// its channel, an outstanding restart attempt or the previous runtime's rollback.
+#[derive(Default)]
 struct Session {
-    launching: AsyncMutex<()>,
+    launching: Arc<AsyncMutex<Restarts>>,
     channel: Mutex<Option<Arc<Channel>>>,
-    restart_failure: Mutex<Option<String>>,
+    removed: CancellationToken,
     rollback: Mutex<Option<DaemonWslRollback>>,
 }
 
@@ -138,7 +146,7 @@ pub fn configure(spawner: &Spawner, storage: RuntimeConfig) -> io::Result<()> {
             shutdown: CancellationToken::new(),
             stopping: AsyncMutex::default(),
             health: Mutex::default(),
-            inventory: AsyncMutex::default(),
+            inventory: Arc::default(),
             sessions: Mutex::default(),
             unfinished: Mutex::default(),
         })
@@ -187,11 +195,20 @@ fn stopping() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "the WSL host is stopping")
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("WSL stopped")]
+pub(super) struct DistributionStopped;
+
+fn distribution_changed() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "The WSL distribution changed.")
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("WSL is not answering. Restarting Windows brings it back.")]
+struct NotAnswering;
+
 fn unavailable() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::TimedOut,
-        "WSL is not answering. Restarting Windows brings it back.",
-    )
+    io::Error::new(io::ErrorKind::TimedOut, NotAnswering)
 }
 
 impl Host {
@@ -216,17 +233,23 @@ impl Host {
             () = self.shutdown.cancelled() => return Err(stopping()),
             result = work => result,
         };
-        {
+        let (wakes, since) = {
             let mut health = lock(&self.health);
-            if health.blocked.is_some() {
+            let Err(error) = &result else {
+                if health.blocked.is_none() {
+                    health.has_timed_out = false;
+                }
                 return result;
+            };
+            // Keep the host classification even if recovery succeeds before
+            // the failed launch reaches the distribution's restart counter.
+            if health.blocked.is_some() {
+                return Err(unavailable());
             }
-            if result.is_ok() {
-                health.has_timed_out = false;
-            }
-            if !result
-                .as_ref()
-                .is_err_and(|error| error.kind() == io::ErrorKind::TimedOut)
+            if error.kind() != io::ErrorKind::TimedOut
+                || error
+                    .get_ref()
+                    .is_some_and(|cause| cause.is::<NotAnswering>())
             {
                 return result;
             }
@@ -234,103 +257,232 @@ impl Host {
                 health.has_timed_out = true;
                 return result;
             }
-            health.blocked = Some(WireInstant::now());
-        }
-        tokio::spawn(recover(spawner.clone(), WAKES.subscribe()));
-        self.storage
-            .store
-            .report(Availability::NotAnswering)
-            .await?;
+            let wakes = WAKES.subscribe();
+            let since = WireInstant::now();
+            health.blocked = Some(since.clone());
+            (wakes, since)
+        };
+        tokio::spawn(recover(spawner.clone(), wakes, since));
         Err(unavailable())
+    }
+
+    async fn lock_inventory(&self) -> io::Result<OwnedMutexGuard<Inventory>> {
+        let cache = Arc::clone(&self.inventory).lock_owned().await;
+        // Retry a failed commit before a new observation can obscure a removal.
+        self.commit_inventory(cache, Vec::new()).await
     }
 
     async fn update_inventory(
         &self,
-        cache: &mut Option<(Instant, Vec<Distribution>)>,
+        mut cache: OwnedMutexGuard<Inventory>,
         started: Instant,
         rows: Vec<Distribution>,
-    ) -> io::Result<Vec<Distribution>> {
-        let places = rows.iter().map(|row| row.place.clone()).collect::<Vec<_>>();
-        if !cache
-            .as_ref()
-            .is_some_and(|(_, previous)| previous.iter().map(|row| &row.place).eq(places.iter()))
-        {
-            self.storage
-                .store
-                .report(Availability::Inventory(places))
-                .await?;
+    ) -> io::Result<OwnedMutexGuard<Inventory>> {
+        // Only a complete inventory can retire a registration. Conversion to WSL 1
+        // ends the WSL 2 processes but keeps the distribution's stored runtime.
+        let mut retired = Vec::new();
+        lock(&self.sessions).retain(|place, session| {
+            if rows
+                .iter()
+                .any(|row| row.place == *place && row.version == 2)
+            {
+                return true;
+            }
+            session.removed.cancel();
+            retired.push(Arc::clone(session));
+            false
+        });
+        for session in &retired {
+            let channel = lock(&session.channel).take();
+            if let Some(channel) = channel {
+                channel.distribution_removed();
+            }
         }
-        *cache = Some((started, rows.clone()));
-        Ok(rows)
+        cache.unreported = !cache.snapshot.as_ref().is_some_and(|(_, previous)| {
+            previous
+                .iter()
+                .map(|row| &row.place)
+                .eq(rows.iter().map(|row| &row.place))
+        });
+        cache.snapshot = Some((started, rows));
+        self.commit_inventory(cache, retired).await
+    }
+
+    // Transfer the inventory lock with the observed change. A caller timing out
+    // cannot admit a replacement while an old launch can still queue an install.
+    async fn commit_inventory(
+        &self,
+        mut cache: OwnedMutexGuard<Inventory>,
+        retired: Vec<Arc<Session>>,
+    ) -> io::Result<OwnedMutexGuard<Inventory>> {
+        if retired.is_empty() && !cache.unreported {
+            return Ok(cache);
+        }
+        let store = Arc::clone(&self.storage.store);
+        tokio::spawn(async move {
+            for session in retired {
+                drop(session.launching.lock().await);
+            }
+            if cache.unreported {
+                let (_, rows) = cache.snapshot.as_ref().expect("an observed inventory");
+                let places = rows.iter().map(|row| row.place.clone()).collect();
+                store.report(Availability::Inventory(places)).await?;
+                cache.unreported = false;
+            }
+            Ok(cache)
+        })
+        .await?
     }
 }
 
-// Only the recovery task may launch a new inventory read while WSL is blocked. Existing
-// healthy channels remain usable and no stopped distribution is booted for a retry.
-async fn recover(spawner: Spawner, mut wakes: watch::Receiver<()>) {
+// One outage owns its notice and wake/hour retries, independent of the caller
+// that missed the deadline. A slow append must not hold up the recovery probe.
+async fn recover(spawner: Spawner, mut wakes: watch::Receiver<()>, since: WireInstant) {
     let Ok(host) = host(&spawner) else { return };
-    loop {
-        tokio::select! {
-            () = host.shutdown.cancelled() => return,
-            () = sleep(RETRY_AFTER) => {}
-            changed = wakes.changed() => changed.expect("the process owns the wake sender"),
+    let mut delivered = false;
+    let mut recovered = false;
+    let mut notice = None;
+    while !recovered || !delivered {
+        if !delivered && notice.is_none() {
+            notice = Some(host.storage.store.report(Availability::NotAnswering {
+                since: since.clone(),
+            }));
         }
-        let mut cache = host.inventory.lock().await;
-        let result = tokio::select! {
-            () = host.shutdown.cancelled() => return,
-            result = read_distributions(&spawner, Purpose::Recovery) => result,
-        };
-        match result {
-            Ok(rows) => {
-                *lock(&host.health) = Health::default();
-                if let Err(error) = host
-                    .update_inventory(&mut cache, Instant::now(), rows)
-                    .await
-                {
-                    tracing::warn!(
-                        error = &error as &dyn std::error::Error,
-                        "could not update the WSL inventory after recovery"
-                    );
+        let next = retry_after_wake(host, &spawner, &mut wakes, recovered);
+        tokio::pin!(next);
+        recovered = loop {
+            tokio::select! {
+                () = host.shutdown.cancelled() => return,
+                Some(result) = OptionFuture::from(notice.as_mut()) => {
+                    notice = None;
+                    match result {
+                        Ok(()) if recovered => return,
+                        Ok(()) => delivered = true,
+                        Err(error) => tracing::warn!(
+                            error = &error as &dyn std::error::Error,
+                            "could not report the WSL outage"
+                        ),
+                    }
                 }
-                return;
+                success = &mut next => break success,
             }
-            Err(error) => tracing::warn!(
+        };
+    }
+}
+
+// Only this owner may probe a blocked host. A pending notice after recovery
+// uses the same retry schedule without starting another WSL command.
+async fn retry_after_wake(
+    host: &Host,
+    spawner: &Spawner,
+    wakes: &mut watch::Receiver<()>,
+    recovered: bool,
+) -> bool {
+    tokio::select! {
+        () = sleep(RETRY_AFTER) => {}
+        changed = wakes.changed() => changed.expect("the process owns the wake sender"),
+    }
+    if recovered {
+        return true;
+    }
+    let cache = match host.lock_inventory().await {
+        Ok(cache) => cache,
+        Err(error) => {
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "could not save the WSL inventory"
+            );
+            return false;
+        }
+    };
+    match read_distributions(spawner, Purpose::Recovery).await {
+        Ok(None) => false,
+        Ok(Some(rows)) => {
+            *lock(&host.health) = Health::default();
+            if let Err(error) = host.update_inventory(cache, Instant::now(), rows).await {
+                tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "could not update the WSL inventory after recovery"
+                );
+            }
+            true
+        }
+        Err(error) => {
+            tracing::warn!(
                 error = &error as &dyn std::error::Error,
                 "WSL is still unavailable"
-            ),
+            );
+            false
         }
     }
 }
 
-async fn read_distributions(spawner: &Spawner, purpose: Purpose) -> io::Result<Vec<Distribution>> {
+async fn read_distributions(
+    spawner: &Spawner,
+    purpose: Purpose,
+) -> io::Result<Option<Vec<Distribution>>> {
     #[cfg(windows)]
     let read = super::windows::discover(spawner, purpose);
     #[cfg(not(windows))]
     let read = {
         let _ = (spawner, purpose);
-        std::future::ready(Ok(Vec::new()))
+        std::future::ready(Ok(None))
     };
     timeout(LIST_DEADLINE, read).await?
 }
 
 /// Lists distributions in the system's order with the default first. Does not boot a distribution.
 pub async fn distributions(spawner: &Spawner) -> io::Result<Vec<Distribution>> {
+    with_inventory(spawner, Ok).await
+}
+
+// Select a launch while the inventory is still current. A competing refresh
+// cannot remove and re-add the name between discovery and selecting its lifetime.
+async fn with_inventory<T>(
+    spawner: &Spawner,
+    select: impl FnOnce(Vec<Distribution>) -> io::Result<T>,
+) -> io::Result<T> {
     let Some(host) = spawner.distributions.host.get().filter(|_| super::CAN_HOST) else {
-        return read_distributions(spawner, Purpose::Work).await;
+        return select(
+            read_distributions(spawner, Purpose::Work)
+                .await?
+                .unwrap_or_default(),
+        );
     };
     host.admit(Purpose::Work)?;
     let started = Instant::now();
-    let mut cache = host.inventory.lock().await;
-    if let Some((when, rows)) = cache.as_ref()
+    let cache = host.lock_inventory().await?;
+    if let Some((when, rows)) = cache.snapshot.as_ref()
         && *when >= started
     {
-        return Ok(rows.clone());
+        return select(rows.clone());
     }
-    let rows = host
-        .attempt(spawner, read_distributions(spawner, Purpose::Work))
-        .await?;
-    host.update_inventory(&mut cache, Instant::now(), rows)
-        .await
+    let Some(rows) = host
+        .attempt(spawner, async {
+            let rows = read_distributions(spawner, Purpose::Work).await?;
+            if rows.is_none()
+                && cache
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|(_, previous)| !previous.is_empty())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "WSL is unavailable.",
+                ));
+            }
+            Ok(rows)
+        })
+        .await?
+    else {
+        return select(Vec::new());
+    };
+    let cache = host.update_inventory(cache, started, rows).await?;
+    let (_, rows) = cache
+        .snapshot
+        .as_ref()
+        .expect("the inventory just observed");
+    select(rows.clone())
 }
 
 /// When new launches were suspended, including for sessions with no previous connection.
@@ -388,6 +540,30 @@ fn live_channel(spawner: &Spawner, place: &WslPlace) -> Option<Arc<Channel>> {
         return None;
     }
     lock(&host.sessions).get(place)?.live()
+}
+
+// Authorize the last, synchronous resume against the same registry as removal.
+// The distribution name alone cannot identify the server after a new install.
+#[cfg(windows)]
+pub(super) fn resume_stop(
+    spawner: &Spawner,
+    place: &WslPlace,
+    retired: &Arc<CancellationToken>,
+    pending: crate::windows::pipe_child::SuspendedWsl,
+) -> io::Result<Option<crate::PipeChild>> {
+    let sessions = lock(&host(spawner)?.sessions);
+    let Some(session) = sessions.get(place) else {
+        return Ok(None);
+    };
+    let channel = lock(&session.channel);
+    if retired.is_cancelled()
+        || !channel
+            .as_ref()
+            .is_some_and(|live| Arc::ptr_eq(&live.retired, retired))
+    {
+        return Ok(None);
+    }
+    pending.resume().map(Some)
 }
 
 /// Opens an independent duplex stream. A failed operation is never replayed on reconnect.
@@ -499,11 +675,18 @@ pub async fn stop(spawner: &Spawner, remaining: Duration) -> io::Result<()> {
         Ok::<_, io::Error>(())
     }))
     .await;
-    results.into_iter().collect()
+    results.into_iter().collect::<io::Result<()>>()?;
+    // A removed registration can still own the last installation write.
+    // Finish its inventory commit before handing storage to offline cleanup.
+    drop(timeout_at(deadline, host.lock_inventory()).await??);
+    Ok(())
 }
 
 impl Session {
     fn live(&self) -> Option<Arc<Channel>> {
+        if self.removed.is_cancelled() {
+            return None;
+        }
         lock(&self.channel)
             .as_ref()
             .filter(|channel| channel.is_live())
@@ -534,42 +717,69 @@ async fn connect(
         return Ok(channel);
     }
     let host = host(spawner)?;
-    let distribution = within_budget(deadline, distributions(spawner))
-        .await?
-        .into_iter()
-        .find(|item| item.place == *place)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "No WSL distribution named {} is on this computer.",
-                    place.distro.as_str()
-                ),
-            )
-        })?;
-    if distribution.version != 2 {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, "Needs WSL 2"));
-    }
-    let session = {
+    let selection = with_inventory(spawner, |rows| {
+        let distribution = rows
+            .into_iter()
+            .find(|item| item.place == *place)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "No WSL distribution named {} is on this computer.",
+                        place.distro.as_str()
+                    ),
+                )
+            })?;
+        if distribution.version != 2 {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "Needs WSL 2"));
+        }
         let mut sessions = lock(&host.sessions);
         if host.shutdown.is_cancelled() {
             return Err(stopping());
         }
-        sessions.entry(place.clone()).or_default().clone()
-    };
-    let _launch = within_budget(deadline, async {
+        let session = sessions.entry(place.clone()).or_default().clone();
+        Ok((distribution, session))
+    });
+    let (distribution, session) = within_budget(deadline, selection).await?;
+    let connecting = connect_selected(spawner, host, &distribution, &session, policy, deadline);
+    tokio::select! {
+        biased;
+        () = session.removed.cancelled() => Err(distribution_changed()),
+        result = connecting => result,
+    }
+}
+
+async fn connect_selected(
+    spawner: &Spawner,
+    host: &Host,
+    distribution: &Distribution,
+    session: &Arc<Session>,
+    policy: LaunchPolicy,
+    deadline: Option<Instant>,
+) -> io::Result<Arc<Channel>> {
+    let place = &distribution.place;
+    let mut restarts = within_budget(deadline, async {
         tokio::select! {
             () = host.shutdown.cancelled() => Err(stopping()),
-            guard = session.launching.lock() => Ok(guard),
+            guard = Arc::clone(&session.launching).lock_owned() => Ok(guard),
         }
     })
     .await?;
     host.admit(Purpose::Work)?;
+    if session.removed.is_cancelled() {
+        return Err(distribution_changed());
+    }
     if let Some(channel) = session.live() {
         return Ok(channel);
     }
-    if let Some(failure) = lock(&session.restart_failure).as_ref() {
-        return Err(io::Error::other(failure.clone()));
+    if restarts.exhausted() {
+        return Err(Restarts::report(restarts, host, place, deadline).await);
+    }
+    if policy == LaunchPolicy::RunningOnly && !distribution.is_running {
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            DistributionStopped,
+        ));
     }
     let previous = lock(&session.channel).clone();
     let restarting = if let Some(channel) = previous {
@@ -583,85 +793,42 @@ async fn connect(
     } else {
         false
     };
-    let restarting = restarting && policy == LaunchPolicy::AllowBoot;
-    let mut delays = BACKOFF_MS.into_iter();
     loop {
         host.admit(Purpose::Work)?;
-        if restarting && let Some(delay) = delays.next() {
+        if restarting {
             tokio::select! {
                 () = host.shutdown.cancelled() => return Err(stopping()),
-                result = within_budget(deadline, async {
-                    sleep(Duration::from_millis(delay)).await;
-                    Ok(())
-                }) => result?,
+                result = within_budget(deadline, restarts.wait()) => result?,
             }
         }
-        if deadline.is_some_and(|end| end <= Instant::now()) {
-            return Err(io::ErrorKind::TimedOut.into());
+        if session.removed.is_cancelled() {
+            return Err(distribution_changed());
         }
-        let start = launch(spawner, &distribution, &host.storage, policy);
-        let result = host.attempt(spawner, within_budget(deadline, start)).await;
-        match result {
-            Ok((channel, rollback)) => {
-                let channel = Arc::new(channel);
-                let mut slot = lock(&session.channel);
-                if host.shutdown.is_cancelled() {
-                    return Err(stopping());
-                }
-                *slot = Some(Arc::clone(&channel));
-                drop(slot);
-                channel.publish(place, running(spawner))?;
-                if host.shutdown.is_cancelled() {
-                    return Err(stopping());
-                }
-                *lock(&session.rollback) = rollback;
-                return Ok(channel);
+        // Poll once under the caller's admission and deadline. Only an in-flight
+        // launch continues after cancellation. Further retries need this caller.
+        let attempt = restart::attempt(
+            spawner.clone(),
+            distribution.clone(),
+            Arc::clone(session),
+            policy,
+            restarting,
+            restarts,
+        );
+        let outcome = within_budget(deadline, async move {
+            let mut attempt = Box::pin(attempt);
+            if let Some(outcome) = attempt.as_mut().now_or_never() {
+                return outcome;
             }
-            Err(error)
-                if restarting
-                    && deadline.is_none_or(|end| end > Instant::now())
-                    && !host.shutdown.is_cancelled()
-                    && unavailable_since(spawner).is_none() =>
-            {
-                if delays.len() == 0 {
-                    let mut message = format!(
-                        "{} stopped and could not start again. \
-                         Restarting Windows usually brings it back.",
-                        place.distro.as_str()
-                    );
-                    let detail = (error.kind() != io::ErrorKind::TimedOut)
-                        .then(|| {
-                            error
-                                .to_string()
-                                .replace('\0', "�")
-                                .chars()
-                                .take(ERROR_MESSAGE_MAX_LEN)
-                                .collect::<String>()
-                        })
-                        .filter(|text| !is_blank(text))
-                        .map(FreeFormText::new)
-                        .transpose()
-                        .map_err(io::Error::other)?;
-                    if let Some(text) = &detail {
-                        message.push('\n');
-                        message.push_str(text.as_str());
-                    }
-                    host.storage
-                        .store
-                        .report(Availability::RestartFailed {
-                            place: place.clone(),
-                            error: detail,
-                        })
-                        .await?;
-                    *lock(&session.restart_failure) = Some(message.clone());
-                    return Err(io::Error::other(message));
-                }
-                tracing::warn!(
-                    error = &error as &dyn std::error::Error,
-                    "the WSL server could not restart"
-                );
+            tokio::spawn(attempt).await?
+        })
+        .await?;
+        match outcome {
+            Launch::Ready(_) if host.shutdown.is_cancelled() => return Err(stopping()),
+            Launch::Ready(_) if session.removed.is_cancelled() => {
+                return Err(distribution_changed());
             }
-            Err(error) => return Err(error),
+            Launch::Ready(channel) => return Ok(channel),
+            Launch::Retry(guard) => restarts = guard,
         }
     }
 }

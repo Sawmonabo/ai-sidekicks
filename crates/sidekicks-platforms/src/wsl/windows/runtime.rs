@@ -23,7 +23,7 @@ use super::{capture_input, command, completed, decode, prepare_command, valid_na
 use crate::windows::file_system::hold_parents;
 use crate::windows::process_user::read_user_sid_text;
 use crate::windows::run_folder::check_isolated_path;
-use crate::wsl::client::{LaunchPolicy, Purpose};
+use crate::wsl::client::{DistributionStopped, LaunchPolicy, Purpose};
 use crate::wsl::{
     Distribution, DistributionPath, GUEST_HOME_SUFFIX, ISOLATED_HOME_PREFIX, ISOLATED_ID_LENGTH,
     InstalledRuntime, MARKER_PREFIX, MOUNT_FOLDER, MountChallenge, READY_DEADLINE, RuntimeConfig,
@@ -644,7 +644,10 @@ impl Target<'_> {
         if self.policy == LaunchPolicy::RunningOnly
             && !super::is_running(self.spawner, self.distro, self.purpose).await?
         {
-            return Err(io::Error::new(io::ErrorKind::NotConnected, "WSL stopped"));
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                DistributionStopped,
+            ));
         }
         self.purpose.admit(self.spawner)
     }

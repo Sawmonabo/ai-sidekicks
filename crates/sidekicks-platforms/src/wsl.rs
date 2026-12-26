@@ -25,6 +25,7 @@ use sidekicks_contracts::daemon::lifecycle::{DAEMON_KILL_GRACE_MS, DAEMON_STOP_D
 use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::release_manifest::{ReleaseVersion, Sha256Hex};
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 use typed_path::{WindowsComponent, WindowsPath, WindowsPrefix};
 
@@ -188,7 +189,10 @@ pub enum Availability {
     /// The complete inventory, including stopped distributions.
     Inventory(Vec<WslPlace>),
     /// Two consecutive attempts to reach WSL expired.
-    NotAnswering,
+    NotAnswering {
+        /// When the host suspended launches, even if the notice is delivered later.
+        since: WireInstant,
+    },
     /// The server exhausted its restart attempts.
     RestartFailed {
         /// The affected distribution.

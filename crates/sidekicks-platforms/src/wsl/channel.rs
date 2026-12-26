@@ -53,8 +53,12 @@ struct Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.changes
-            .send_modify(|places| places.retain(|item| item != &self.place));
+        // A new registration may already have published the same name.
+        self.changes.send_modify(|places| {
+            if let Some(index) = places.iter().position(|item| item == &self.place) {
+                places.remove(index);
+            }
+        });
     }
 }
 
@@ -217,12 +221,16 @@ impl Channel {
         &self,
         place: &WslPlace,
         changes: &watch::Sender<Vec<WslPlace>>,
+        install: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         let active = self.running.upgrade().ok_or(io::ErrorKind::BrokenPipe)?;
         let mut running = active.lock().unwrap_or_else(PoisonError::into_inner);
         if !self.is_live() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
+        // An early exit must not displace the previous launch. Install only
+        // once ready, releasing the caller's slot lock before waking readers.
+        install()?;
         *running = Some(Running {
             place: place.clone(),
             changes: changes.clone(),
@@ -243,12 +251,36 @@ impl Channel {
         self.clean_exit.load(Ordering::Acquire)
     }
 
+    fn withdraw(&self) {
+        self.disconnected.cancel();
+        if let Some(active) = self.running.upgrade() {
+            let publication = active.lock().unwrap_or_else(PoisonError::into_inner).take();
+            drop(publication);
+        }
+    }
+
+    // Unregistration and conversion end the previous Linux processes. This
+    // proves retirement, never the outcome of a request with a lost reply.
+    pub(super) fn distribution_removed(&self) {
+        self.withdraw();
+        self.retired.cancel();
+        self.driver.abort();
+    }
+
     pub(super) async fn retire(
         &self,
         spawner: &Spawner,
         place: &WslPlace,
         deadline: Instant,
     ) -> io::Result<()> {
+        tokio::select! {
+            biased;
+            () = self.retired.cancelled() => Ok(()),
+            result = self.stop(spawner, place, deadline) => result,
+        }
+    }
+
+    async fn stop(&self, spawner: &Spawner, place: &WslPlace, deadline: Instant) -> io::Result<()> {
         if self.is_live() {
             let drain = async {
                 let mut control = self.control.lock().await;
@@ -269,14 +301,16 @@ impl Channel {
         {
             return Ok(());
         }
-        self.disconnected.cancel();
-        if let Some(active) = self.running.upgrade() {
-            let publication = active.lock().unwrap_or_else(PoisonError::into_inner).take();
-            drop(publication);
-        }
+        self.withdraw();
         #[cfg(windows)]
-        let result =
-            super::windows::stop_server(spawner, place, &self.executable, &self.process).await;
+        let result = super::windows::stop_server(
+            spawner,
+            place,
+            &self.executable,
+            &self.process,
+            &self.retired,
+        )
+        .await;
         #[cfg(not(windows))]
         let result = {
             let _ = (spawner, place);

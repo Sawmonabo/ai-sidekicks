@@ -6,12 +6,13 @@ use std::fs::OpenOptions;
 use std::io;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use alacritty_terminal::vte::{Params, Parser, Perform};
 use regex::Regex;
 use sidekicks_contracts::place::{DistroName, WslPlace};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
 use super::client::Purpose;
@@ -129,6 +130,7 @@ pub(super) async fn stop_server(
     place: &WslPlace,
     executable: &str,
     process: &ProcessRecord,
+    retired: &Arc<CancellationToken>,
 ) -> io::Result<()> {
     let record = serde_json::to_string(process).map_err(invalid_data)?;
     let arguments = [
@@ -147,7 +149,10 @@ pub(super) async fn stop_server(
         let pending = prepare_command(spawner, command(&arguments)).await?;
         if is_running(spawner, place.distro.as_str(), Purpose::Cleanup).await? {
             Purpose::Cleanup.admit(spawner)?;
-            let (status, output) = capture_input(pending.resume()?, &[]).await?;
+            let Some(stop) = super::client::resume_stop(spawner, place, retired, pending)? else {
+                return Ok(());
+            };
+            let (status, output) = capture_input(stop, &[]).await?;
             completed(status, decode(&output))?;
         }
         Ok(())
@@ -186,8 +191,11 @@ async fn read_list(spawner: &Spawner, arguments: &[&str], purpose: Purpose) -> i
     let message = decode(&bytes);
     // Only an explicit empty inventory may retire installation records. A failed list is
     // never evidence that a distribution was unregistered.
-    if message.contains("has no installed distributions")
-        || message.contains("https://aka.ms/wslstore")
+    if message.lines().next().is_some_and(|line| {
+        line.trim() == "Windows Subsystem for Linux has no installed distributions."
+    }) || message
+        .lines()
+        .any(|line| line.trim() == "https://aka.ms/wslstore")
     {
         return Ok(String::new());
     }
@@ -250,13 +258,20 @@ impl Perform for ConsoleLines {
     }
 }
 
-pub(super) async fn discover(spawner: &Spawner, purpose: Purpose) -> io::Result<Vec<Distribution>> {
+pub(super) async fn discover(
+    spawner: &Spawner,
+    purpose: Purpose,
+) -> io::Result<Option<Vec<Distribution>>> {
     let result = read_inventory(spawner, purpose).await;
     if super::is_host(spawner)
         && !super::is_isolated_host(spawner)
+        && !matches!(result, Ok(None))
         && let Err(failure) = crate::windows::service::update_wsl_status(result.is_err())
     {
-        tracing::warn!(%failure, "could not publish the signed-out WSL status");
+        tracing::warn!(
+            error = &failure as &dyn std::error::Error,
+            "could not publish the signed-out WSL status"
+        );
     }
     result
 }
@@ -271,16 +286,20 @@ async fn is_running(spawner: &Spawner, distro: &str, purpose: Purpose) -> io::Re
     Ok(list.lines().any(|line| line.trim() == distro))
 }
 
-async fn read_inventory(spawner: &Spawner, purpose: Purpose) -> io::Result<Vec<Distribution>> {
+async fn read_inventory(
+    spawner: &Spawner,
+    purpose: Purpose,
+) -> io::Result<Option<Vec<Distribution>>> {
     static COLUMNS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r" {2,}").expect("a repeated space is a valid pattern"));
 
     if !tokio::fs::try_exists(wsl_program()).await? {
-        return Ok(Vec::new());
+        // A missing WSL executable says nothing about previously installed guests.
+        return Ok(None);
     }
     let verbose = read_list(spawner, VERBOSE_LIST, purpose).await?;
     if verbose.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
     let running = read_list(spawner, RUNNING_LIST, purpose).await?;
     let running: HashSet<_> = running.lines().map(str::trim).collect();
@@ -340,7 +359,7 @@ async fn read_inventory(spawner: &Spawner, purpose: Purpose) -> io::Result<Vec<D
         ));
     }
     distributions.sort_by_key(|entry| !entry.is_default);
-    Ok(distributions)
+    Ok(Some(distributions))
 }
 
 fn valid_name(name: &str) -> bool {

@@ -91,39 +91,46 @@ impl RuntimeStore for Runtimes {
     fn report(&self, change: Availability) -> BoxFuture<'_, io::Result<()>> {
         Box::pin(async move {
             let damage = self.damage.upgrade().ok_or_else(closing)?;
-            let (notices, removed) = self
+            // Select stale rows at write time. A retired launch can already have
+            // queued its first installation without any row visible to a reader.
+            let mut cleanup = Vec::new();
+            if let Availability::Inventory(places) = &change {
+                let names = places
+                    .iter()
+                    .map(|place| place.distro.as_str())
+                    .collect::<Vec<_>>();
+                let names = serde_json::to_string(&names).map_err(io::Error::other)?;
+                cleanup.push(WriteStatement {
+                    sql: Cow::Borrowed(
+                        "DELETE FROM wsl_runtimes
+                         WHERE distro NOT IN (SELECT value FROM json_each(@installed))",
+                    ),
+                    bindings: StatementBindings::Named(vec![text_binding("@installed", &names)]),
+                    expected_row_count: None,
+                });
+            }
+            let (notices, occurred_at) = self
                 .pool
                 .upgrade()
                 .ok_or_else(closing)?
                 .read(ReadLength::Short, move |reader| {
-                    let mut removed = Vec::new();
-                    if let Availability::Inventory(places) = &change {
-                        let mut query = reader.prepare("SELECT distro FROM wsl_runtimes")?;
-                        for name in query.query_map([], |row| row.get::<_, String>(0))? {
-                            let name = name?;
-                            if !places.iter().any(|place| place.distro.as_str() == name) {
-                                removed.push(WriteStatement {
-                                    sql: Cow::Borrowed(
-                                        "DELETE FROM wsl_runtimes WHERE distro=@distro",
-                                    ),
-                                    bindings: StatementBindings::Named(vec![text_binding(
-                                        "@distro", &name,
-                                    )]),
-                                    expected_row_count: None,
-                                });
-                            }
-                        }
-                    }
+                    // A delayed outage notice belongs only to sessions that existed
+                    // when launches stopped. Both instants use stored UTC milliseconds.
+                    let outage = match &change {
+                        Availability::NotAnswering { since } => Some(since),
+                        _ => None,
+                    };
                     let mut sessions = reader.prepare(
                         "SELECT id, place FROM sessions WHERE place IS NOT NULL
-                         AND state NOT IN ('closed','purgeRequested')",
+                         AND state NOT IN ('closed','purgeRequested')
+                         AND (?1 IS NULL OR created_at <= ?1)",
                     )?;
                     let mut already_removed = reader.prepare(
                         "SELECT EXISTS(SELECT 1 FROM session_events WHERE session_id=?1
                          AND type='session.notice.posted' AND CASE WHEN json_valid(payload)
                          THEN json_extract(payload,'$.kind')='distributionRemoved' END)",
                     )?;
-                    let mut rows = sessions.query([])?;
+                    let mut rows = sessions.query([outage.map(|since| since.as_str())])?;
                     let mut notices = Vec::new();
                     while let Some(row) = rows.next()? {
                         let Some(Place::Wsl(place)) = place_column(row, 1)? else {
@@ -148,7 +155,7 @@ impl RuntimeStore for Runtimes {
                                     distro: place.distro,
                                 }
                             }
-                            Availability::NotAnswering => {
+                            Availability::NotAnswering { .. } => {
                                 SessionNotice::WslNotAnswering { session_id }
                             }
                             Availability::RestartFailed {
@@ -167,32 +174,44 @@ impl RuntimeStore for Runtimes {
                         };
                         notices.push((session_id, notice));
                     }
-                    Ok::<_, ReadError>((notices, removed))
+                    Ok::<_, ReadError>((notices, outage.cloned()))
                 })
                 .await
                 .map_err(io::Error::other)?;
-            if !removed.is_empty() {
-                self.writer
-                    .upgrade()
-                    .ok_or_else(closing)?
-                    .write(removed)
-                    .await
-                    .map_err(io::Error::other)?;
+            if notices.is_empty() {
+                if !cleanup.is_empty() {
+                    self.writer
+                        .upgrade()
+                        .ok_or_else(closing)?
+                        .write(cleanup)
+                        .await
+                        .map_err(io::Error::other)?;
+                }
+                return Ok(());
             }
             let events = SessionEventAppender::new(
                 self.events.upgrade().ok_or_else(closing)?,
                 SESSION_EVENT_VERSION.clone(),
             );
+            // One commit for all affected transcripts and the inventory change.
+            // A failed report can be retried without duplicating a partial delivery.
+            let mut appends = Vec::with_capacity(notices.len());
             for (session, notice) in notices {
                 let event =
                     SessionEvent::SessionNoticePosted(SessionNoticePostedPayload::Notice(notice));
                 let draft =
                     SessionEventDraft::of_session(session, &event).map_err(io::Error::other)?;
-                events
-                    .append(draft, SessionEventLinkage::default())
-                    .await
-                    .map_err(io::Error::other)?;
+                let linkage = SessionEventLinkage {
+                    occurred_at: occurred_at.clone(),
+                    transactional_prelude: std::mem::take(&mut cleanup),
+                    ..SessionEventLinkage::default()
+                };
+                appends.push((draft, linkage));
             }
+            events
+                .append_together(appends)
+                .await
+                .map_err(io::Error::other)?;
             Ok(())
         })
     }
