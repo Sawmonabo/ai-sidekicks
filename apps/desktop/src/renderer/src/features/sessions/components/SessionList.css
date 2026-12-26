@@ -86,10 +86,9 @@
 }
 
 .meridian-session-list__scroll {
-  display: flex;
+  --meridian-session-row-height: var(--meridian-space-6);
+  --meridian-session-list-fade: calc(var(--meridian-session-row-height) / 2);
   flex: 1;
-  flex-direction: column;
-  gap: var(--meridian-space-1);
   min-height: 0;
   min-width: 0;
   overflow-y: auto;
@@ -97,15 +96,35 @@
   padding: 0 var(--meridian-space-3) var(--meridian-space-3);
 }
 
-.meridian-session-list__scroll > * {
-  flex-shrink: 0;
+.meridian-session-list__scroll[data-more-above] {
+  --meridian-session-fade-top: var(--meridian-session-list-fade);
+}
+
+.meridian-session-list__scroll[data-more-below] {
+  --meridian-session-fade-bottom: var(--meridian-session-list-fade);
+}
+
+.meridian-session-list__scroll:is([data-more-above], [data-more-below]) {
+  mask-image: linear-gradient(
+    to bottom,
+    transparent,
+    var(--meridian-surface) var(--meridian-session-fade-top, 0px),
+    var(--meridian-surface) calc(100% - var(--meridian-session-fade-bottom, 0px)),
+    transparent
+  );
+}
+
+.meridian-session-list__top {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-1);
 }
 
 .meridian-session-list h2 {
   display: flex;
   align-items: center;
   gap: var(--meridian-space-1);
-  margin: var(--meridian-space-4) var(--meridian-space-1) 0;
+  margin: var(--meridian-space-4) var(--meridian-space-1) var(--meridian-space-1);
   color: var(--meridian-text-muted);
   font-size: var(--meridian-text-xs);
   font-weight: 500;
@@ -171,15 +190,32 @@
 }
 
 .meridian-session-list__rows {
+  position: relative;
   padding: 0;
   margin: 0;
   list-style: none;
 }
 
-.meridian-session-list__fold ~ .meridian-session-list__rows,
-.meridian-session-list__group > .meridian-session-list__group {
+.meridian-session-list__rows > li {
+  display: flow-root;
+}
+
+.meridian-session-list__group:is([data-child], [data-nested]) {
   padding-inline-start: var(--meridian-space-2);
   margin-inline-start: var(--meridian-space-2);
+  border-inline-start: 1px solid var(--meridian-edge);
+}
+
+.meridian-session-list__group[data-child][data-nested] {
+  position: relative;
+  padding-inline-start: calc(3 * var(--meridian-space-2) + 1px);
+}
+
+.meridian-session-list__group[data-child][data-nested]::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: calc(2 * var(--meridian-space-2));
   border-inline-start: 1px solid var(--meridian-edge);
 }
 

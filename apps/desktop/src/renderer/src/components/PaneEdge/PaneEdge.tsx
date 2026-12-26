@@ -54,7 +54,8 @@ export function PaneEdge(props: PaneEdgeProps): React.JSX.Element {
   const edgeRef = useRef<HTMLDivElement>(null);
   const isWidth = growKey === "ArrowLeft" || growKey === "ArrowRight";
   const [reading, setReading] = useState<PaneEdgeReading | undefined>(undefined);
-  const [isHeld, setIsHeld] = useState(false);
+  const [held, setHeld] = useState<"pressed" | "moved">();
+  const isHeld = held !== undefined;
   const dragRef = useRef<EdgeDrag | undefined>(undefined);
 
   // Pair the press with its own layout, even if that layout goes away during capture.
@@ -114,7 +115,7 @@ export function PaneEdge(props: PaneEdgeProps): React.JSX.Element {
       }
       dragRef.current = undefined;
       drag.listeners.abort();
-      setIsHeld(false);
+      setHeld(undefined);
       const limits = isKept && drag.sizePx !== drag.start.sizePx ? measure() : undefined;
       onPreview(undefined);
       if (limits) onSet(clamp(drag.sizePx, limits));
@@ -206,7 +207,7 @@ export function PaneEdge(props: PaneEdgeProps): React.JSX.Element {
         listeners,
       };
       onPreview(start.sizePx);
-      setIsHeld(true);
+      setHeld("pressed");
     },
     [endDragRef, isWidth, measure, onPreview],
   );
@@ -223,6 +224,7 @@ export function PaneEdge(props: PaneEdgeProps): React.JSX.Element {
       const limits = measure();
       if (!limits) return;
       drag.sizePx = clamp(drag.start.sizePx + grows, limits);
+      setHeld(drag.sizePx === drag.start.sizePx ? "pressed" : "moved");
       setReading({ ...limits, sizePx: drag.sizePx });
       onPreview(drag.sizePx);
     },
@@ -237,7 +239,7 @@ export function PaneEdge(props: PaneEdgeProps): React.JSX.Element {
       data-place={
         props.place ?? (growKey === "ArrowLeft" || growKey === "ArrowUp" ? "start" : "end")
       }
-      data-held={isHeld ? "" : undefined}
+      data-held={held}
       role="separator"
       tabIndex={0}
       aria-labelledby={props.labelledBy}

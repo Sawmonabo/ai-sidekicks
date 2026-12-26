@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef } from "react";
+import { isPlainEscape } from "#renderer/lib/editable-target.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 
@@ -27,9 +28,9 @@ export function useNewSessionPick(frameStore: WindowStore): {
       }
     };
     function escape(event: KeyboardEvent): void {
-      if (event.key === "Escape" && !event.defaultPrevented) {
+      if (!event.defaultPrevented && isPlainEscape(event)) {
         event.preventDefault();
-        frameStore.toggleNewSessionPicker();
+        if (!event.repeat) frameStore.toggleNewSessionPicker();
       }
     }
     ownerDocument.addEventListener("pointerdown", dismiss, true);

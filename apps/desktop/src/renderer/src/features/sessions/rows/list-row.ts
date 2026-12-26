@@ -41,20 +41,29 @@ export function sessionRowAge(row: SessionListEntry, nowMilliseconds: number): s
   return minutes === 0 ? `${hours}h` : `${hours}h ${formatCount(minutes)}m`;
 }
 
-/** The next age or status change across the whole list. Infinity means no timer. */
+/** A drawn session shows its age and status. A group's rows contribute only
+ * status lapses to the group's dot, even if it has thousands of hidden sessions. */
 export function sessionRowsChangeAt(
-  rows: readonly SessionListEntry[],
+  rows: readonly (SessionListEntry | readonly SessionListEntry[])[],
   nowMilliseconds: number,
 ): number {
   let earliest = Number.POSITIVE_INFINITY;
+  function includeLapse(row: SessionListEntry): void {
+    const lapse = sessionActivityLapsesAt(row.activity, row.activityRenewedAt);
+    if (lapse > nowMilliseconds) earliest = Math.min(earliest, lapse);
+  }
   for (const row of rows) {
+    if (!("sessionId" in row)) {
+      for (const member of row) includeLapse(member);
+      continue;
+    }
+    includeLapse(row);
     const elapsed = workMilliseconds(row, nowMilliseconds);
     const ageChange =
       elapsed === undefined
         ? ageChangesAt(row.lastActivityAt, nowMilliseconds)
         : nowMilliseconds + MILLISECONDS_PER_MINUTE - (elapsed % MILLISECONDS_PER_MINUTE);
-    const lapse = sessionActivityLapsesAt(row.activity, row.activityRenewedAt);
-    earliest = Math.min(earliest, ageChange, lapse > nowMilliseconds ? lapse : Infinity);
+    earliest = Math.min(earliest, ageChange);
   }
   return earliest;
 }

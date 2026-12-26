@@ -30,6 +30,8 @@ export interface RowWindowOptions {
   readonly estimateRowHeightPx: (rowIndex: number) => number;
   /** Rows drawn past each edge, so a quick flick or arrow press does not meet an undrawn band. */
   readonly overscanRows: number;
+  /** Keep rows that own a live interaction mounted beyond the overscan. */
+  readonly rangeExtractor?: Virtualizer<HTMLDivElement, HTMLElement>["options"]["rangeExtractor"];
   /**
    * The viewport height the window is computed against before layout runs, in CSS pixels; the
    * observed size replaces it on the next tick. Absent, it is zero until the list is measured.
@@ -113,6 +115,7 @@ export function useRowWindow(options: RowWindowOptions): RowWindow {
     ...(options.rowKey === undefined ? {} : { getItemKey: options.rowKey }),
     anchorTo: options.preserveVisibleRow ? "end" : "start",
     overscan: options.overscanRows,
+    ...(options.rangeExtractor === undefined ? {} : { rangeExtractor: options.rangeExtractor }),
     indexAttribute: WINDOWED_ROW_INDEX_ATTRIBUTE,
     // React 19 warns when a virtualizer flushes synchronously from a lifecycle method, and no
     // scroll tick here must land in the same commit as its event.

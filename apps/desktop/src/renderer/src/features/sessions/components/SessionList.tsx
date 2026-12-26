@@ -7,7 +7,11 @@ import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { ListActionButton } from "#renderer/components/ListActionButton/ListActionButton.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useDrawnInstant } from "#renderer/hooks/useDrawnInstant.js";
-import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
+import {
+  WindowedListRow,
+  type WindowedRowTargetProps,
+} from "#renderer/components/WindowedListRow/WindowedListRow.js";
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import type { ScheduledHandle } from "#renderer/lib/clock.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
@@ -23,7 +27,14 @@ import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { GLYPH_SIZE_CHROME, GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
 import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import { SESSION_LIST_SEARCH_ID } from "../contributions/navigation.js";
-import { visibleSessionRows } from "../hooks/useSessionNavigation.js";
+import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
+import { SessionMenuAnchor } from "../hooks/useRowMenu.js";
+import { useSessionListWindow } from "../hooks/useSessionListWindow.js";
+import {
+  sessionListOrder,
+  type SessionListItem,
+  type SessionSection,
+} from "../rows/session-list-order.js";
 import { SessionPositions, useSessionPositions } from "../hooks/useSessionPositions.js";
 import { useSessionActions } from "../hooks/useSessionActions.js";
 import { PendingClonesContext } from "../SessionDestinationsProvider.js";
@@ -45,7 +56,7 @@ export function SessionList(
   const current = useWindowStore(frameStore, (state) => routeSessionId(state.route));
   const wasFolded = useRef(frameStore.getState().isFrameFolded);
   const isOpen = useWindowStore(frameStore, (state) => state.sessionsTrackList === "sessions");
-  const positions = useSessionPositions(isOpen);
+  const pickerOpen = useWindowStore(frameStore, (state) => state.newSessionPicker !== undefined);
   const { directory, recheckDirectory } = useAttention();
   const listed = useLatestRef(directory);
   const projectFeed = projectListFeedFor(bridge);
@@ -54,7 +65,8 @@ export function SessionList(
   const sessions = directory.status === "served" ? directory.sessions : NO_SESSIONS;
   const [query, setQuery] = useState("");
   const search = useRef<HTMLInputElement>(null);
-  const scroll = useDrawOverlayScrollbar<HTMLDivElement>();
+  const { isOnScreen } = useSessionViews();
+  const [folds, setFolds] = useState<ReadonlySet<string>>(() => new Set(["archived"]));
   const destinations = useSessionDestinations();
   const pending = useContext(PendingClonesContext);
   const { edit } = useSessionActions();
@@ -67,9 +79,8 @@ export function SessionList(
     }
   }, [clock]);
   useLayoutEffect(() => {
-    if (!isOpen) cancelOpen();
     return cancelOpen;
-  }, [cancelOpen, isOpen]);
+  }, [cancelOpen, isOpen, pickerOpen]);
   const onOpen = useCallback(
     (sessionId: string, waitForRename: boolean) => {
       cancelOpen();
@@ -78,34 +89,41 @@ export function SessionList(
         return;
       }
       // A second press edits the row in place before navigation would unmount the list.
+      const { routeWriteCount } = frameStore.getState();
       opening.current = clock.scheduleTimeout(() => {
         opening.current = undefined;
+        const latest = frameStore.getState();
+        if (
+          latest.routeWriteCount !== routeWriteCount ||
+          latest.isModalDialogOpen ||
+          latest.newSessionPicker ||
+          latest.sessionsTrackList !== "sessions"
+        )
+          return;
         const row = listedSessionOf(listed.current, sessionId);
         if (row && canOpenSession(row)) destinations.openSession(sessionId);
       }, 300);
     },
-    [cancelOpen, clock, destinations, listed],
+    [cancelOpen, clock, destinations, frameStore, listed],
   );
   useLayoutEffect(() => {
     const { isFrameFolded, newSessionPicker } = frameStore.getState();
     const widened = wasFolded.current && !isFrameFolded;
     wasFolded.current = isFrameFolded;
-    if (isOpen && !widened && edit === undefined && newSessionPicker === undefined) {
+    if (isOpen && !widened && newSessionPicker === undefined) {
       search.current?.focus({ preventScroll: true });
     }
-  }, [frameStore, isOpen, edit]);
+  }, [frameStore, isOpen]);
 
   const groups = useMemo(
     () => sessionDirectoryRows(sessions, projects, query),
     [sessions, projects, query],
   );
   const recentProjects = useMemo(() => projects.filter(canUseProjectFolder), [projects]);
-  const nowMilliseconds = useDrawnInstant(clock, sessions, (instant) =>
-    sessionRowsChangeAt(sessions, instant),
-  );
   const needle = query.trim().toLowerCase();
-  const matchingClones = pending.filter(({ project }) =>
-    project.name.toLowerCase().includes(needle),
+  const matchingClones = useMemo(
+    () => pending.filter(({ project }) => project.name.toLowerCase().includes(needle)),
+    [pending, needle],
   );
   const hasMatches =
     groups.chats.length > 0 ||
@@ -118,7 +136,57 @@ export function SessionList(
     !hasMatches &&
     matchingClones.length === 0 &&
     (sessions.length > 0 || pending.length > 0);
-  const groupProps = { current, nowMilliseconds, onOpen, cancelOpen, query: needle };
+  const inSearch = useSubjectScopedState<ReadonlySet<string>>(bridge, needle, () => new Set());
+  const chatCount = directory.status === "served" ? directory.chatCount : undefined;
+  const showChats = chatCount !== undefined && chatCount > 0;
+  const showProjectFailure = projectList.status === "failed";
+  const order = useMemo(
+    () =>
+      sessionListOrder(groups, {
+        clones: matchingClones,
+        showChats,
+        showProjectFailure,
+        isFolded: (key, matches) =>
+          folds.has(key) && (!needle || !matches || inSearch.value.has(key)),
+        isOnScreen: (id) => id === current || isOnScreen(id),
+        edit,
+      }),
+    [
+      groups,
+      matchingClones,
+      showChats,
+      showProjectFailure,
+      folds,
+      needle,
+      inSearch.value,
+      current,
+      isOnScreen,
+      edit,
+    ],
+  );
+  const rows = useSessionListWindow(order, search, query, () => setQuery(""), isOpen, cancelOpen);
+  const positions = useSessionPositions(isOpen, order.numbered, pickerOpen);
+  const drawn: (SessionListEntry | readonly SessionListEntry[])[] = [];
+  for (const { index } of rows.placements) {
+    const item = order.items[index]!;
+    if (item.kind === "session") drawn.push(item.row);
+    if (item.kind === "section" && item.section.activityRows) drawn.push(item.section.activityRows);
+  }
+  const nowMilliseconds = useDrawnInstant(clock, drawn, (instant) =>
+    sessionRowsChangeAt(drawn, instant),
+  );
+
+  function toggle(section: SessionSection): void {
+    function changed(previous: ReadonlySet<string>): ReadonlySet<string> {
+      const next = new Set(previous);
+      if (section.folded) next.delete(section.key);
+      else next.add(section.key);
+      return next;
+    }
+    setFolds(changed);
+    if (needle) inSearch.publish(changed(inSearch.value));
+  }
+
   function close(): void {
     frameStore.toggleSessionsTrackList("sessions");
   }
@@ -126,6 +194,90 @@ export function SessionList(
     setQuery("");
     search.current?.focus({ preventScroll: true });
   }
+  function draw(item: SessionListItem, target: WindowedRowTargetProps): React.ReactNode {
+    switch (item.kind) {
+      case "top":
+        return (
+          <div className="meridian-session-list__top">
+            <NewSessionControl
+              frameStore={frameStore}
+              bridge={bridge}
+              destinations={destinations}
+              recentProjects={recentProjects}
+            />
+            {sessions.length === 0 && pending.length === 0 ? (
+              <SessionListNothing directory={directory} onReadAgain={recheckDirectory} />
+            ) : null}
+            {noMatches ? (
+              <p className="meridian-session-list__empty">No matching sessions</p>
+            ) : null}
+          </div>
+        );
+      case "clone":
+        return (
+          <button
+            {...target}
+            className="meridian-session-list__fold"
+            type="button"
+            onClick={() => {
+              cancelOpen();
+              frameStore.navigate({ kind: "draft", draftId: item.draft.draftId });
+            }}
+          >
+            <Glyph name="workspace" size={GLYPH_SIZE_ROW} />
+            <span className="meridian-session-list__name">{item.draft.project.name}</span>
+            <span className="meridian-session-list__tally">New session</span>
+          </button>
+        );
+      case "chats":
+        return chatCount === undefined ? null : (
+          <h2>
+            <Glyph name="comment" size={GLYPH_SIZE_ROW} />
+            Chats <span>{formatCount(chatCount)}</span>
+          </h2>
+        );
+      case "projects":
+        return (
+          <>
+            {groups.projects.length + groups.unlisted.length > 0 ? (
+              <h2>
+                <Glyph name="workspace" size={GLYPH_SIZE_ROW} />
+                Projects
+                {projectList.status === "served" && groups.unlisted.length === 0 && (
+                  <span>{formatCount(groups.projects.length)}</span>
+                )}
+              </h2>
+            ) : null}
+            {projectList.status === "failed" ? (
+              <InlineRefusal
+                isQuiet
+                code="projects-unavailable"
+                detail="Couldn't load projects"
+                onTryAgain={
+                  projectList.retryStanding === "spent"
+                    ? () => projectLists.reread(projectFeed)
+                    : undefined
+                }
+              />
+            ) : null}
+          </>
+        );
+      case "section":
+      case "session":
+        return (
+          <SessionRowGroup
+            item={item}
+            target={target}
+            current={current}
+            nowMilliseconds={nowMilliseconds}
+            onOpen={onOpen}
+            cancelOpen={cancelOpen}
+            onToggle={toggle}
+          />
+        );
+    }
+  }
+
   return (
     <div
       className="meridian-session-list"
@@ -145,19 +297,7 @@ export function SessionList(
           return;
         }
         if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
-        const openFirst = event.key === "Enter" && event.target === search.current;
-        if (!openFirst && event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-        const list = event.currentTarget;
-        const rows = Array.from(visibleSessionRows(list.ownerDocument)).filter(
-          (row) => list.contains(row) && !row.disabled,
-        );
-        const index = rows.findIndex((row) => row === event.target);
-        if (!rows.length || (index === -1 && event.target !== search.current)) return;
-        event.preventDefault();
-        if (openFirst) rows[0]?.click();
-        else if (event.key === "ArrowDown") rows[index + 1]?.focus();
-        else if (index === 0) search.current?.focus();
-        else rows.at(index === -1 ? -1 : index - 1)?.focus();
+        rows.onKeyDown(event);
       }}
     >
       <div className="meridian-session-list__tools">
@@ -183,88 +323,33 @@ export function SessionList(
         </div>
         <ListActionButton label="Close sessions list" glyph="chevron-left" onClick={close} />
       </div>
-      <div ref={scroll} className="meridian-session-list__scroll">
-        <NewSessionControl
-          frameStore={frameStore}
-          bridge={bridge}
-          destinations={destinations}
-          recentProjects={recentProjects}
-        />
-        {matchingClones.map(({ project, draftId }) => (
-          <button
-            key={draftId}
-            className="meridian-session-list__fold"
-            type="button"
-            onClick={() => frameStore.navigate({ kind: "draft", draftId })}
-          >
-            <Glyph name="workspace" size={GLYPH_SIZE_ROW} />
-            <span className="meridian-session-list__name">{project.name}</span>
-            <span className="meridian-session-list__tally">New session</span>
-          </button>
-        ))}
-        <SessionPositions value={positions}>
-          {sessions.length === 0 && pending.length === 0 ? (
-            <SessionListNothing directory={directory} onReadAgain={recheckDirectory} />
-          ) : null}
-          {noMatches ? <p className="meridian-session-list__empty">No matching sessions</p> : null}
-          {directory.status === "served" && directory.chatCount > 0 ? (
-            <>
-              <h2>
-                <Glyph name="comment" size={GLYPH_SIZE_ROW} />
-                Chats <span>{formatCount(directory.chatCount)}</span>
-              </h2>
-              <SessionRowGroup {...groupProps} label="Chats" rows={groups.chats} />
-            </>
-          ) : null}
-          {groups.projects.length + groups.unlisted.length > 0 ? (
-            <h2>
-              <Glyph name="workspace" size={GLYPH_SIZE_ROW} />
-              Projects
-              {projectList.status === "served" && groups.unlisted.length === 0 && (
-                <span>{formatCount(groups.projects.length)}</span>
-              )}
-            </h2>
-          ) : null}
-          {projectList.status === "failed" ? (
-            <InlineRefusal
-              isQuiet
-              code="projects-unavailable"
-              detail="Couldn't load projects"
-              onTryAgain={
-                projectList.retryStanding === "spent"
-                  ? () => projectLists.reread(projectFeed)
-                  : undefined
-              }
-            />
-          ) : null}
-          {groups.projects.map((section) => (
-            <SessionRowGroup
-              {...groupProps}
-              key={section.project.projectId}
-              label={section.project.name}
-              project={section.project}
-              tally={section.project.sessionTally}
-              activityRows={section.allRows}
-              hasMatches={section.hasMatches}
-              initiallyFolded={false}
-              rows={section.rows}
-              groups={section.groups}
-            />
-          ))}
-          {groups.unlisted.length === 0 ? null : (
-            <SessionRowGroup {...groupProps} label="Projects" rows={groups.unlisted} />
-          )}
-          {groups.archivedCount === 0 ? null : (
-            <SessionRowGroup
-              {...groupProps}
-              label={`Archived (${formatCount(groups.archivedCount)})`}
-              initiallyFolded
-              rows={groups.archived}
-            />
-          )}
-        </SessionPositions>
+      <div ref={rows.scroll} className="meridian-session-list__scroll">
+        <SessionMenuAnchor value={rows.holdMenu}>
+          <SessionPositions value={positions}>
+            <ul className="meridian-session-list__rows" aria-label="Sessions" {...rows.listProps}>
+              {rows.placements.map(({ index, start }) => {
+                const item = order.items[index]!;
+                return (
+                  <WindowedListRow
+                    as="li"
+                    key={item.key}
+                    rowIndex={index}
+                    totalRowCount={order.items.length}
+                    isTabbable={rows.activeIndex === index}
+                    {...(rows.measure ? { rowRef: rows.measure } : {})}
+                    {...(start === undefined
+                      ? {}
+                      : { style: { position: "absolute", insetInline: 0, top: start } })}
+                  >
+                    {(target) => draw(item, target)}
+                  </WindowedListRow>
+                );
+              })}
+            </ul>
+          </SessionPositions>
+        </SessionMenuAnchor>
       </div>
-      {hasMatches && (
+      {(hasMatches || matchingClones.length > 0) && (
         <div className="meridian-session-list__keys">
           <span>↑↓ to move</span> · <span>Enter to open</span> · <span>Esc to close</span>
         </div>

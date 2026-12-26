@@ -110,9 +110,12 @@
 }
 
 /* A preview starts at the drawn width. Shrinking it a second time would make
-   the divider jump on press. Keep the same allocation when the person lets go. */
+   the divider jump on press. Let the previous preference shrink only once a
+   different divider actually moves. */
 .meridian-pane-layout__row > .meridian-pane-layout__pane:has(> [role="separator"][data-held]),
-.meridian-pane-layout__row:not(:has(> .meridian-pane-layout__pane > [role="separator"][data-held]))
+.meridian-pane-layout__row:not(
+    :has(> .meridian-pane-layout__pane > [role="separator"][data-held="moved"])
+  )
   > .meridian-pane-layout__pane[data-last-sized]:not([data-full-width]) {
   flex-shrink: 0;
   /* The row can scroll past the visible block. Cap the held preference against

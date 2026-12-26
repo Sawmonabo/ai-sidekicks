@@ -1,13 +1,24 @@
 import type { Menu } from "@base-ui/react/menu";
-import { useState, type MouseEvent } from "react";
+import { createContext, useContext, useLayoutEffect, useState, type MouseEvent } from "react";
+
+/** Keep an open menu's anchor in the session window until it dismisses. */
+export const SessionMenuAnchor: React.Context<(key: string | undefined) => void> = createContext<
+  (key: string | undefined) => void
+>(() => undefined);
 
 /** A right-click anchors to the pointer. A keyboard press anchors to the focused button. */
-export function useRowMenu(): {
+export function useRowMenu(key: string): {
   readonly anchor: Anchor | undefined;
   readonly open: (event: MouseEvent<HTMLElement>) => void;
   readonly dismiss: () => void;
 } {
   const [anchor, setAnchor] = useState<Anchor>();
+  const hold = useContext(SessionMenuAnchor);
+  useLayoutEffect(() => {
+    if (!anchor) return;
+    hold(key);
+    return () => hold(undefined);
+  }, [anchor, hold, key]);
   return {
     anchor,
     open(event) {

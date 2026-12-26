@@ -5,6 +5,8 @@ import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
+import { movedRowIndex, WINDOWED_ROW_MOVE_BY_KEY } from "#renderer/hooks/useWindowedRovingIndex.js";
+import { isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { distributionRefusal, placedPath } from "#renderer/lib/place.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
@@ -59,15 +61,58 @@ export function NewSessionChoices(
     wasCloning.current = isCloning;
   }, [isCloning]);
   const isHeld = isCloning || folder.isBusy || folder.picked !== undefined;
+  const [cursor, setCursor] = useState("chat");
+  const active =
+    cursor.startsWith("project:") &&
+    !recentProjects?.some((project) => cursor === `project:${project.projectId}`)
+      ? "chat"
+      : cursor;
+  function choice(key: string): React.ButtonHTMLAttributes<HTMLButtonElement> {
+    if (isStart) return {};
+    return {
+      tabIndex: !isHeld && active === key ? 0 : -1,
+      onFocus: () => setCursor(key),
+    };
+  }
+
+  // Only the picker's own buttons participate. Forms and inline confirmations
+  // keep their own keys, as do the independent controls on the empty screen.
+  function move(event: React.KeyboardEvent<HTMLDivElement>): void {
+    if (
+      isStart ||
+      isHeld ||
+      event.defaultPrevented ||
+      event.nativeEvent.isComposing ||
+      event.shiftKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey
+    )
+      return;
+    const direction = WINDOWED_ROW_MOVE_BY_KEY[event.key];
+    if (!direction) return;
+    const buttons = [
+      ...event.currentTarget.querySelectorAll<HTMLButtonElement>(
+        ':scope > button:not(:disabled, [aria-disabled="true"])',
+      ),
+    ].filter(isVisibleKeyTarget);
+    const from = buttons.findIndex((button) => button === event.target);
+    if (from < 0) return;
+    event.preventDefault();
+    buttons[movedRowIndex(direction, from, buttons.length, false)]?.focus();
+  }
+
   return (
     <div
       className="meridian-new-session__picker"
       data-start={isStart || undefined}
       role="group"
+      onKeyDown={move}
       aria-label={NEW_SESSION_COMMAND.title}
     >
       <button
         ref={props.firstRowRef}
+        {...choice("chat")}
         type="button"
         className={
           isStart ? "meridian-new-session__row meridian-accent-fill" : "meridian-new-session__row"
@@ -87,6 +132,7 @@ export function NewSessionChoices(
           {recentProjects.map((project) => (
             <button
               key={project.projectId}
+              {...choice(`project:${project.projectId}`)}
               type="button"
               className="meridian-new-session__row"
               disabled={isHeld}
@@ -110,10 +156,11 @@ export function NewSessionChoices(
       {isStart ? null : <p className="meridian-new-session__heading">Elsewhere</p>}
       <button
         ref={folder.buttonRef}
+        {...choice("folder")}
         type="button"
         className={projectActionClass}
         aria-disabled={isHeld}
-        onClick={isCloning ? undefined : folder.openFolder}
+        onClick={isHeld ? undefined : folder.openFolder}
       >
         <Glyph name="workspace" size={GLYPH_SIZE_CHROME} />
         Open folder…
@@ -143,6 +190,7 @@ export function NewSessionChoices(
         type="button"
         className={projectActionClass}
         ref={cloneButton}
+        {...choice("clone")}
         hidden={isCloning && !isStart}
         disabled={isHeld}
         onClick={() => {

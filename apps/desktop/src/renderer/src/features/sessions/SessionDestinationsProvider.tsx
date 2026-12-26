@@ -6,7 +6,7 @@ import { SessionDestinationsContext } from "#renderer/registries/screens/hooks/u
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { sessionDestinationActs, type CloneDraft } from "./destination-acts.js";
 import { SessionActionsContext, useWindowSessionActions } from "./hooks/useSessionActions.js";
-import { useSessionNavigation } from "./hooks/useSessionNavigation.js";
+import { OpenSessionListContext, useSessionNavigation } from "./hooks/useSessionNavigation.js";
 import { useDraftStart } from "./hooks/useDraftStart.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
 import type { SessionStart } from "./start.js";
@@ -27,7 +27,7 @@ export function SessionDestinationsProvider({
   const { frameStore, draftStore } = context;
   const clock = useClock();
   const actions = useWindowSessionActions(context);
-  useSessionNavigation(context);
+  const list = useSessionNavigation(context);
   const [pending, setPending] = useState<readonly CloneDraft[]>([]);
   const destinations = useMemo(
     () =>
@@ -61,7 +61,9 @@ export function SessionDestinationsProvider({
             <CloneStart context={context} draft={draft} />
           </ErrorBoundary>
         ))}
-        <SessionActionsContext value={actions}>{children}</SessionActionsContext>
+        <OpenSessionListContext value={list}>
+          <SessionActionsContext value={actions}>{children}</SessionActionsContext>
+        </OpenSessionListContext>
       </PendingClonesContext>
     </SessionDestinationsContext>
   );
