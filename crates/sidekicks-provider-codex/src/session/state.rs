@@ -412,6 +412,27 @@ impl CodexSessionRecord {
             .map(|servers| &servers.callback_tools.proxy)
     }
 
+    /// A loaded helper can outlive its lead's tool table. Only a matching generation
+    /// can translate the provider's server names or associate calls with a grant.
+    pub(crate) fn mcp_proxy_for_thread(
+        &self,
+        thread_id: Option<&str>,
+    ) -> Option<&crate::mcp::proxy::CodexProxy> {
+        let thread_id = thread_id?;
+        let proxy = self.mcp_proxy()?;
+        if thread_id != self.thread_id {
+            let helper = self
+                .delivery
+                .child_run_by_thread_id
+                .get(thread_id)
+                .or_else(|| self.delivery.resting_helper_by_thread_id.get(thread_id))?;
+            if helper.mcp_generation.as_ref() != Some(&proxy.generation()) {
+                return None;
+            }
+        }
+        Some(proxy)
+    }
+
     /// The run of the live turn `turn_id`, if it is live.
     pub(crate) fn active_turn_run(&self, turn_id: &str) -> Option<RunId> {
         find_run(&self.active_turns, turn_id)

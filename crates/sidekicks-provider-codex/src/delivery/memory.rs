@@ -5,6 +5,7 @@
 //! the prose being streamed, and the reorder buffer rows pass.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -17,6 +18,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::driver::mcp_server::status::McpBindingLifetime;
 use sidekicks_provider::driver::record_reading::{ReorderItemId, WrittenItems};
 use sidekicks_provider::driver::reorder_buffer::NormalizedEventReorderBuffer;
 use sidekicks_provider::driver::streamed_text::StreamedText;
@@ -89,12 +91,38 @@ pub(crate) struct CodexBoundChildRun {
     pub(crate) start_row_event_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
 }
 
+/// The child owns its admission through its final notifications. Other tasks can
+/// observe that lifetime but cannot extend it into the helper's next run.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct HelperAdmission {
+    /// The run accepted by the engine.
+    pub(crate) run_id: RunId,
+    lifetime: Arc<()>,
+}
+
+impl HelperAdmission {
+    /// Start a distinct admission even if the provider reuses a thread.
+    pub(crate) fn new(run_id: RunId) -> Self {
+        Self {
+            run_id,
+            lifetime: Arc::new(()),
+        }
+    }
+
+    /// A check on this admission for a route or a queued hook.
+    pub(crate) fn lifetime(&self) -> McpBindingLifetime {
+        McpBindingLifetime::new(&self.lifetime)
+    }
+}
+
 /// A helper Codex started, as its child run, and the spawn call and binding it came from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CodexChildRun {
+    /// The tool table inherited at spawn. Reattaching a thread alone proves no table.
+    pub(crate) mcp_generation: Option<McpBindingLifetime>,
     /// The admitted run, kept while resting for its final hooks. A refused run can still
     /// absorb frames through `bound` but never authorizes handlers.
-    pub(crate) admitted_run: Option<RunId>,
+    pub(crate) admission: Option<HelperAdmission>,
     /// The observed turn to bind when a start or reattachment opens this helper.
     pub(crate) hook_turn_id: Option<String>,
     /// Role named by the provider. Only this role's hooks may answer the helper.
@@ -225,6 +253,8 @@ pub(crate) struct CodexDeliveryMemory {
     pub(crate) pending_reroute_by_thread_id: HashMap<String, CodexRowDelivery>,
     /// Helpers' child runs, by the helper's thread id.
     pub(crate) child_run_by_thread_id: HashMap<String, CodexChildRun>,
+    /// Model reported for each spawned or restored helper, kept between its runs.
+    pub(crate) helper_models: HashMap<String, String>,
     /// Helpers whose own run ended, by the helper's thread id, kept for the session's life so a
     /// later message opens a new own run on each; it leaves as that run starts.
     pub(crate) resting_helper_by_thread_id: HashMap<String, CodexChildRun>,
@@ -315,6 +345,7 @@ impl CodexDeliveryMemory {
             seen_review_ids: VecDeque::new(),
             pending_reroute_by_thread_id: HashMap::new(),
             child_run_by_thread_id: HashMap::new(),
+            helper_models: HashMap::new(),
             resting_helper_by_thread_id: HashMap::new(),
             helper_message_by_thread_id: HashMap::new(),
             uncarried_helper_thread_ids: HashSet::new(),

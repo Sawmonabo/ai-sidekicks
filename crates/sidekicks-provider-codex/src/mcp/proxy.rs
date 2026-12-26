@@ -212,6 +212,18 @@ impl CodexProxy {
             && self.is_live()
     }
 
+    /// Control hooks must reach their original dial through a payer handoff.
+    pub(crate) fn is_connected(&self) -> bool {
+        self.source.get().is_some_and(|source| {
+            let Some(service) = source.service.upgrade() else {
+                return false;
+            };
+            service.connection().is_ok_and(|current| {
+                !current.is_closed() && source.connection.as_ptr() == Arc::as_ptr(&current)
+            })
+        })
+    }
+
     /// Charged or external effects require both the original dial and its payer.
     pub(crate) fn is_live(&self) -> bool {
         self.source.get().and_then(RouteSource::live).is_some()
@@ -222,6 +234,20 @@ impl CodexProxy {
         self.source
             .get()
             .is_some_and(|source| source.retired.is_cancelled())
+    }
+
+    /// The principal and checkout that issued this grant, independent of the live payer.
+    pub(crate) fn origin(&self) -> Option<(&ProviderAccountId, &Path)> {
+        let source = self.source.get()?;
+        (!source.retired.is_cancelled()).then_some((&source.account, &source.folder))
+    }
+
+    /// Compare the declarations and tool policy while the old conversation is held.
+    pub(crate) fn same_table(&self, other: &Self) -> bool {
+        let selected = lock(&other.bindings).clone();
+        let names = lock(&other.names).clone();
+        let tools = lock(&other.tool_settings).clone();
+        self.origin() == other.origin() && self.keeps_table(&selected, &names, &tools)
     }
 
     fn keeps_table(
@@ -267,6 +293,14 @@ impl CodexProxy {
             is_enabled: server.is_enabled,
         }));
         Ok(grants)
+    }
+
+    /// The loaded conversation kept its own table. Discard the replacement's aliases
+    /// before its listener can receive control hooks for the previous turn.
+    pub(crate) fn keep_control_only(&self) {
+        self.set_status(None);
+        self.leave_account();
+        lock(&self.names).clear();
     }
 
     /// Permanently retire the previous grant. Its own frames still use its original names.

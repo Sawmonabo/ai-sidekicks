@@ -86,29 +86,38 @@ impl ClaudeRunControls {
         };
         // The helper's task id is its agent id.
         let agent_id = params.subagent_id.as_str();
-        let route = self.start.routes.child_route_for(session_id, agent_id);
+        let owns_task = self
+            .start
+            .routes
+            .controls_child(params.run_id, session_id, agent_id);
         // Marked before anything is sent, so a tool use racing the stop is denied.
-        lock(&self.pauses).stop_helper(session_id, agent_id, HelperStopReason::StopAll);
+        let report = {
+            let mut pauses = lock(&self.pauses);
+            pauses.stop_helper(session_id, agent_id, HelperStopReason::StopAll);
+            pauses.interrupt_report(&session_id, agent_id)
+        };
+        let hook = if owns_task {
+            live.interrupt_hooks
+                .capture(&self.start, &live, Some(params.run_id))
+        } else {
+            None
+        };
         let stopped = live
             .channel
             .send_control_request(ClaudeControlRequest::StopTask {
                 task_id: agent_id.to_owned(),
             })
             .await;
-        let notify = || {
-            if let Some((run_id, route)) = &route
-                && !lock(&self.pauses).has_reported_interrupt(&session_id, agent_id)
+        let notify = |is_closing| {
+            if let Some(hook) = hook
+                && report.set(()).is_ok()
             {
-                live.interrupt_hooks.notify(
-                    &live,
-                    Some((*run_id, ClaudeRunRoute::Child(route.clone()))),
-                    false,
-                );
+                hook.notify(is_closing);
             }
         };
         match stopped {
             Ok(_) => {
-                notify();
+                notify(false);
                 // Claude Code withdraws a stopped helper's held callbacks itself, so the pause is
                 // dropped without answering them.
                 lock(&self.pauses).resume_helper(&session_id, agent_id, None);
@@ -120,7 +129,7 @@ impl ClaudeRunControls {
             }
             // Every helper ends with the process.
             Err(error) if stop_on_cut_write(&*live.channel, &error).await => {
-                notify();
+                notify(true);
                 Ok(HelperStopOutcome::Stopped)
             }
             Err(error) => Err(error.into()),

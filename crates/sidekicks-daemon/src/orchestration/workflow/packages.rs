@@ -123,7 +123,7 @@ impl PackageTools for Tools {
                 return Err("package setup was canceled".into());
             }
             let recorded = spawn_recorded_child(
-                &self.spawner, &self.records, command, None, |_, _| Ok(()),
+                &self.spawner, &self.records, command, None, None, |_, _| Ok(()),
             ).await?;
             let mut child = ChildTree::from_process(recorded.child);
             let result = tokio::select! {

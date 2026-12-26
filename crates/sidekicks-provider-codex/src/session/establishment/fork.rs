@@ -1,6 +1,7 @@
 //! The provider copy a new session keeps at rest until its first resume.
 
 use sidekicks_provider::driver::session_control::{ForkSessionParams, ProviderSessionHandle};
+use sidekicks_provider::runtime_binding::store::metadata::LiveRoutePatch;
 use sidekicks_provider::spawned_version::to_binding_version_carriers;
 use tokio::time::Instant;
 
@@ -141,11 +142,13 @@ impl CodexSessionEstablishment {
             return Err(error);
         }
         reservation.keep();
+        let mut runtime_metadata = source.runtime_metadata;
+        LiveRoutePatch::default().apply(&mut runtime_metadata);
         Ok(ProviderSessionHandle {
             provider_session_id: thread.session_id,
             resume_handle: thread.id,
             spawned_version: to_binding_version_carriers(&version),
-            runtime_metadata: source.runtime_metadata,
+            runtime_metadata,
         })
     }
 }

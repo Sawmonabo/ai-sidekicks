@@ -317,6 +317,7 @@ impl Opening {
                         take_row(&store, taken, earlier_run_id).await;
                     }
                     Ok(DriverResumeResult::Resumed {
+                        live_route: Default::default(),
                         binding_id,
                         resume_handle: NonEmptyText::new("conversation-1".to_owned())
                             .expect("a resume handle"),

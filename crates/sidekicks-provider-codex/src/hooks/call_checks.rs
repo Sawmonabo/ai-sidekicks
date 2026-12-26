@@ -93,7 +93,11 @@ pub(crate) trait CodexCallRuns: Send + Sync {
     ) -> Option<CodexHookCallRun>;
 
     /// The active conversation's MCP calls, where available.
-    fn proxy(&self, _session_id: SessionId) -> Option<Arc<crate::mcp::proxy::CodexProxy>> {
+    fn proxy(
+        &self,
+        _session_id: SessionId,
+        _thread_id: &str,
+    ) -> Option<Arc<crate::mcp::proxy::CodexProxy>> {
         None
     }
 
@@ -284,7 +288,7 @@ impl CodexCallChecks {
         ) else {
             return Ok(None);
         };
-        let proxy = runs.proxy(run.session_id);
+        let proxy = runs.proxy(run.session_id, &input.thread_id);
         let mut mcp_tool = if let ProviderAskAction::Tool { tool_name } = &action {
             proxy.as_ref().and_then(|proxy| {
                 proxy.hooked_tool(

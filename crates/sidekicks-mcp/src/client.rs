@@ -279,6 +279,7 @@ impl McpClient {
             changed: None,
             route: None,
             opening_registration: None,
+            opening_hook: None,
             http: self.http.clone(),
             prompt_watchers: Arc::clone(&self.prompt_watchers),
             task_watches: Arc::clone(&self.task_watches),

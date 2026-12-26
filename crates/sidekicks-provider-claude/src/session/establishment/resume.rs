@@ -570,6 +570,7 @@ fn resumed(
     runs: Vec<ResumedRunAnswer>,
 ) -> DriverResumeResult {
     DriverResumeResult::Resumed {
+        live_route: Default::default(),
         binding_id,
         resume_handle: NonEmptyText::new(resume_handle)
             .expect("a resumed conversation's id is never empty"),

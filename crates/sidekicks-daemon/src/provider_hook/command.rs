@@ -13,6 +13,7 @@ use sidekicks_provider::driver::child_records::spawn_recorded_child;
 use sidekicks_provider::port::agent_hook::{AgentCommand, matching_handlers};
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::Failure;
@@ -106,6 +107,7 @@ impl Event<'_> {
         line: &str,
         args: Option<&[String]>,
         cancel: &CancellationToken,
+        deadline: Instant,
     ) -> Result<Value, Failure> {
         let mut input = serde_json::to_vec(self.input)?;
         input.push(b'\n');
@@ -113,7 +115,9 @@ impl Event<'_> {
             status,
             stdout,
             stderr,
-        } = self.collect_command(line, args, cancel, input).await?;
+        } = self
+            .collect_command(line, args, cancel, deadline, input)
+            .await?;
         if status.code() == Some(2) {
             let reason = String::from_utf8_lossy(&stderr);
             return Ok(block(self.name, reason.trim()));
@@ -131,6 +135,7 @@ impl Event<'_> {
         line: &str,
         args: Option<&[String]>,
         cancel: &CancellationToken,
+        deadline: Instant,
         input: Vec<u8>,
     ) -> Result<ChildTreeOutput, Failure> {
         let mut command = if let Some(args) = args {
@@ -158,9 +163,20 @@ impl Event<'_> {
                     .iter()
                     .map(|(name, value)| (name, value)),
             );
-            let recorded =
-                spawn_recorded_child(self.spawner, &host.records, command, None, |_, _| Ok(()))
-                    .await?;
+            let dispatch = host.dispatch(request, cancel, deadline);
+            dispatch.check()?;
+            let admission = dispatch.clone();
+            let recorded = spawn_recorded_child(
+                self.spawner,
+                &host.records,
+                command,
+                None,
+                Some(Box::pin(async move {
+                    admission.verify().await.map_err(io::Error::other)
+                })),
+                move |_, _| dispatch.check().map_err(io::Error::other),
+            )
+            .await?;
             (
                 ChildTree::from_process(recorded.child),
                 Some(recorded.record),

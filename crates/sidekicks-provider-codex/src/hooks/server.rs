@@ -346,25 +346,25 @@ impl CodexHookDispatch {
         call: CodexHookCall,
         token: &CancellationToken,
     ) -> Option<CodexHookAnswer> {
-        // Cancellation is polled first, so an answer ready on the same poll is dropped too.
-        tokio::select! {
-            biased;
-            () = token.cancelled() => None,
-            answer = self.answer_call(event, call, token) => Some(answer),
+        match checked_input(event, call) {
+            Ok(input) => self.answer_checked(&input, token).await,
+            Err(answer) => (!token.is_cancelled()).then_some(answer),
         }
     }
 
-    async fn answer_call(
+    /// A post-tool caller may use the same verified input to deliver child answers.
+    pub(super) async fn answer_checked(
         &self,
-        event: CodexHookEvent,
-        call: CodexHookCall,
+        input: &CodexHookInput,
         token: &CancellationToken,
-    ) -> CodexHookAnswer {
-        let input = match checked_input(event, call) {
-            Ok(input) => input,
-            Err(answer) => return answer,
+    ) -> Option<CodexHookAnswer> {
+        // Cancellation is polled first, so an answer ready on the same poll is dropped too.
+        let result = tokio::select! {
+            biased;
+            () = token.cancelled() => return None,
+            answer = self.ask_answerers(input, token) => answer,
         };
-        match self.ask_answerers(&input, token).await {
+        Some(match result {
             Ok(answer) => answer,
             Err(error) => {
                 tracing::warn!(
@@ -376,9 +376,9 @@ impl CodexHookDispatch {
                     &describe_error(&error),
                     ANSWERER_FAILURE_FALLBACK.clone(),
                 );
-                failure_answer(event, detail.into_string())
+                failure_answer(input.event, detail.into_string())
             }
-        }
+        })
     }
 
     async fn ask_answerers(
@@ -412,7 +412,7 @@ pub(super) fn read_hook_thread_id(meta: Map<String, Value>) -> Result<String, Ho
     filter_non_empty(meta.thread_id).ok_or(HookInputError::NoConversation)
 }
 
-fn checked_input(
+pub(super) fn checked_input(
     event: CodexHookEvent,
     call: CodexHookCall,
 ) -> Result<CodexHookInput, CodexHookAnswer> {

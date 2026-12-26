@@ -384,6 +384,7 @@ fn resumed_with_runs_waiting(
         .collect();
     async move {
         Ok(DriverResumeResult::Resumed {
+            live_route: Default::default(),
             binding_id: params.binding_id,
             resume_handle: NonEmptyText::new("conversation-1".to_owned()).expect("a resume handle"),
             spawned_version: spawned_build("1.0.0", "/opt/provider/bin"),

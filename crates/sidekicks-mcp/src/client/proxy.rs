@@ -25,6 +25,7 @@ use sidekicks_provider::driver::mcp_server::status::{
     McpBindingLifetime, McpListedTool, McpServerReading, McpServerStatusEmission,
     McpServerStatusSink, McpToolAnnotations,
 };
+use sidekicks_provider::port::agent_hook::HookDispatch;
 use sidekicks_provider::port::tool_call_status_publisher::ToolCallStatusPublisher;
 use sidekicks_provider::port::tool_server_route::{
     FrontedConnection, FrontedServer, ToolServerProxy,
@@ -292,7 +293,8 @@ impl McpClient {
         name: &McpServerName,
         tool: &str,
         grant: &Arc<dyn FrontedConnection>,
-    ) -> Result<McpStandingConnection, ErrorData> {
+        hook: &HookDispatch,
+    ) -> Result<(McpStandingConnection, Arc<McpServerConnection>), ErrorData> {
         let front = self
             .fronts(session_id)
             .into_iter()
@@ -303,8 +305,8 @@ impl McpClient {
                     && Arc::ptr_eq(&registered, grant)
             })
             .ok_or_else(closed)?;
-        front.open_for_tool(tool).await?;
-        Ok(front.standing.clone())
+        let connection = front.open_for_tool(tool, Some(hook)).await?;
+        Ok((front.standing.clone(), connection))
     }
 
     /// A resource chosen on the provider's reported server uses its authenticated connection.
@@ -320,7 +322,7 @@ impl McpClient {
                 && &front.server.reach == reach
         });
         match front {
-            Some(front) => front.open(None, None).await.map(Some),
+            Some(front) => front.open(None, None, None).await.map(Some),
             None => Ok(None),
         }
     }
@@ -384,7 +386,7 @@ impl ConfiguredServer {
     /// Reopens this particular registration without repeating any tool call.
     pub(crate) async fn reconnect(&self, binding_id: &RuntimeBindingId) -> Result<(), String> {
         let connection = self
-            .open(Some(binding_id), None)
+            .open(Some(binding_id), None, None)
             .await
             .map_err(|error| error.message.to_string())?;
         if connection
@@ -451,21 +453,25 @@ impl ConfiguredServer {
         }
     }
 
-    async fn open_for_tool(&self, name: &str) -> Result<(), ErrorData> {
+    async fn open_for_tool(
+        &self,
+        name: &str,
+        hook: Option<&HookDispatch>,
+    ) -> Result<Arc<McpServerConnection>, ErrorData> {
         if !self.allows(name) {
             return Err(ErrorData::invalid_request(
                 "This tool is switched off",
                 None,
             ));
         }
-        self.open(None, Some(name)).await?;
-        Ok(())
+        self.open(None, Some(name), hook).await
     }
 
     async fn open(
         &self,
         reconnect: Option<&RuntimeBindingId>,
         tool: Option<&str>,
+        hook: Option<&HookDispatch>,
     ) -> Result<Arc<McpServerConnection>, ErrorData> {
         let binding = &self.server.binding;
         let registration = self.route.registration(binding)?;
@@ -497,6 +503,14 @@ impl ConfiguredServer {
                 return Err(self.request_error(ServiceError::TransportClosed));
             }
             return Ok(live);
+        }
+        if let Some(hook) = hook {
+            // Reuse checks its actor after tool selection. A fresh connection
+            // needs permission before starting the server as well.
+            hook.verify().await.map_err(|_| closed())?;
+            if !still_registered() {
+                return Err(closed());
+            }
         }
         self.report(McpServerStatus::Starting, None, None);
         let verify = || async {
@@ -530,6 +544,7 @@ impl ConfiguredServer {
         scope.changed = Some(Arc::clone(&self.changed));
         scope.route = Some(Arc::clone(&self.route));
         scope.opening_registration = registration.clone();
+        scope.opening_hook = hook.cloned();
         let opening = McpServerConnection::reach(
             scope,
             self.server.reach.clone(),
@@ -687,7 +702,7 @@ impl FrontedConnection for ConfiguredServer {
 
     fn initialize(&self) -> BoxFuture<'_, Result<InitializeResult, ErrorData>> {
         async move {
-            let connection = self.open(None, None).await?;
+            let connection = self.open(None, None, None).await?;
             let mut info = connection
                 .service
                 .peer()
@@ -723,7 +738,7 @@ impl FrontedConnection for ConfiguredServer {
     fn read(&self, request: ClientRequest) -> BoxFuture<'_, Result<ServerResult, ErrorData>> {
         async move {
             let registration = self.route.registration(&self.server.binding)?;
-            let connection = self.open(None, None).await?;
+            let connection = self.open(None, None, None).await?;
             self.check_reply(&connection, registration.as_ref())?;
             let cursor = if let ClientRequest::ListToolsRequest(page) = &request {
                 page.params
@@ -783,7 +798,7 @@ impl FrontedConnection for ConfiguredServer {
         progress: tokio::sync::watch::Sender<Option<rmcp::model::ProgressNotificationParam>>,
     ) -> BoxFuture<'static, AgentCallResult> {
         async move {
-            self.open_for_tool(&request.name).await?;
+            self.open_for_tool(&request.name, None).await?;
             let mut status = self.services.call_status(self.key.0, tool_call_id);
             status.progress = Some(progress);
             AgentDispatch {

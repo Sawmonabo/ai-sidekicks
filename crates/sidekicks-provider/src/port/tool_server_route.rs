@@ -12,6 +12,7 @@ use rmcp::ErrorData;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientRequest, InitializeResult, ServerResult,
 };
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::mcp::server::inventory::McpToolOverride;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
@@ -20,6 +21,7 @@ use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
+use subtle::ConstantTimeEq as _;
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -112,10 +114,8 @@ pub struct FrontedToolServer {
 /// Registers the conversation's external servers on the same authenticated listener.
 pub type RegisterServers = dyn Fn(Vec<FrontedServer>, u16) -> Vec<FrontedToolServer> + Send + Sync;
 
-/// Which live conversation of a session a spawn runs, so that two at once each keep an entry of
-/// their own: the session's own conversation is keyed by the session's id whichever spawn runs it,
-/// so a later spawn of it replaces the earlier one's entry, and one that runs beside another by an
-/// id of its own.
+/// A listener address. Independent conversations use separate nonces and an
+/// exact rejoin retains the nonce the provider already knows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ToolServerConversation(Uuid);
 
@@ -152,8 +152,37 @@ pub struct ToolServerRouteEntry {
     pub tool_input_schema_max_bytes: usize,
 }
 
+/// Identity supplied at registration by the driver that owns the conversation.
+#[derive(Clone)]
+pub struct ToolServerOwner {
+    /// The session's lead or the agent working independently of it.
+    pub agent_id: AgentId,
+    /// The exact conversation's tool table, replaced even on a same-agent fork.
+    pub generation: McpBindingLifetime,
+    /// Whether this entry still belongs to the service that installed it.
+    pub is_current: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+}
+
+/// Where the provider will look for this conversation's entries.
+#[derive(Clone, Copy)]
+pub enum ToolServerOpening<'a> {
+    /// A new conversation or one being loaded from disk.
+    New,
+    /// A conversation that survived an earlier daemon startup.
+    Adopt(ToolServerConversation),
+    /// A loaded conversation on a service that reconnected in this daemon.
+    Rejoin(&'a OpenedToolServerRoute),
+}
+
 /// The entries one spawn opened, admitted until this is dropped.
 pub struct OpenedToolServerRoute {
+    /// The opaque listener nonce issued to this conversation.
+    pub conversation: ToolServerConversation,
+    /// The earlier client still attached to this daemon's authorized conversation.
+    pub adopted: Option<ToolServerConversation>,
+    /// Publish a staged handoff only after the provider accepts it.
+    pub activate: Option<Box<dyn FnOnce() -> bool + Send + Sync>>,
+    accepted: bool,
     /// This conversation's browser setting, advanced only between turns.
     pub browser: Option<Arc<BrowserToolSwitch>>,
     /// Each server's entry.
@@ -163,41 +192,82 @@ pub struct OpenedToolServerRoute {
     /// Keeps the entries admitted.
     _hold: Box<dyn Send + Sync>,
     /// Holds the loopback listener in a distribution for exactly the spawn's admission.
-    listener: Option<crate::wsl::ProviderLoopback>,
+    listener: Option<Arc<crate::wsl::ProviderLoopback>>,
 }
 
 /// The daemon's tool servers at an address, registered through a `PortRegistration`. Until it is
 /// registered, a session starts with no daemon tool server entry.
 pub trait ToolServerRoute: Send + Sync {
-    /// Opens `spawn`'s entry on each of `server_names`, each under a secret derived from the
-    /// daemon's key for its address, so a later start of the daemon makes the same secret again,
-    /// and replaces any earlier spawn's entry of the same conversation there.
-    fn open(&self, spawn: ToolServerSpawn, server_names: &[&'static str]) -> OpenedToolServerRoute;
+    /// Opens the servers for the trusted owner. Refuses a handoff whose earlier
+    /// entry is no longer held by this conversation.
+    fn open(
+        &self,
+        spawn: ToolServerSpawn,
+        owner: ToolServerOwner,
+        server_names: &[&'static str],
+        opening: ToolServerOpening<'_>,
+    ) -> Option<OpenedToolServerRoute>;
 
-    /// Opens `spawn`'s entries as [`Self::open`] does, for a conversation the provider already
-    /// runs under an address an earlier start of the daemon gave it: while the hold is kept, a
-    /// request at any other conversation's address of the session with no live entry is answered
-    /// by this spawn when it presents the secret the daemon's key derives for that address.
-    fn adopt(&self, spawn: ToolServerSpawn, server_names: &[&'static str])
-    -> OpenedToolServerRoute;
-
-    /// Whether a conversation of `session_id` the provider still runs may call the address an
-    /// earlier start of the daemon gave it, which is no longer served: the servers moved off it
-    /// and this start opened no entry of the session, so such a conversation moves onto this route
-    /// rather than being adopted.
-    fn has_moved_for(&self, session_id: SessionId) -> bool;
+    /// Current local port. A persisted client on another port cannot be admitted.
+    fn listen_port(&self) -> u16;
 }
 
 impl OpenedToolServerRoute {
     /// The opened `entries`, admitted while `hold` is kept.
-    pub fn new(entries: Vec<ToolServerRouteEntry>, hold: Box<dyn Send + Sync>) -> Self {
+    pub fn new(
+        conversation: ToolServerConversation,
+        entries: Vec<ToolServerRouteEntry>,
+        hold: Box<dyn Send + Sync>,
+    ) -> Self {
         Self {
+            conversation,
+            adopted: None,
+            activate: None,
+            accepted: true,
             browser: None,
             registration: None,
             entries,
             _hold: hold,
             listener: None,
         }
+    }
+
+    /// Commit a staged registration after its conversation is accepted. Returns
+    /// false if the owner of the earlier address changed during the handoff.
+    pub fn accept(&mut self) -> bool {
+        if let Some(activate) = self.activate.take() {
+            self.accepted = activate();
+        }
+        self.accepted
+    }
+
+    /// Preserve the loaded client's exact guest port until the old route is released.
+    /// Returns false if the addresses or authentication belong to a different client.
+    pub fn retain_listener(&mut self, previous: &Self) -> bool {
+        if self.conversation != previous.conversation
+            || self.entries.len() != previous.entries.len()
+        {
+            return false;
+        }
+        for entry in &mut self.entries {
+            let Some(held) = previous.entry(&entry.server_name) else {
+                return false;
+            };
+            if entry.http_headers.len() != held.http_headers.len()
+                || !entry.http_headers.iter().zip(&held.http_headers).all(
+                    |((key, value), (prior_key, prior_value))| {
+                        key == prior_key
+                            && bool::from(value.as_bytes().ct_eq(prior_value.as_bytes()))
+                    },
+                )
+            {
+                return false;
+            }
+            entry.url.clone_from(&held.url);
+        }
+        self.adopted = previous.adopted;
+        self.listener.clone_from(&previous.listener);
+        true
     }
 
     /// Forwards the conversation's authenticated tools to one guest loopback port. Only the
@@ -209,8 +279,9 @@ impl OpenedToolServerRoute {
     ) -> std::io::Result<()> {
         let Some(first) = self.entries.first() else {
             if let Some((port, _)) = &self.registration {
-                self.listener =
-                    Some(crate::wsl::ProviderLoopback::open(spawner, &guest.place, *port).await?);
+                let listener =
+                    crate::wsl::ProviderLoopback::open(spawner, &guest.place, *port).await?;
+                self.listener = Some(Arc::new(listener));
             }
             return Ok(());
         };
@@ -230,7 +301,7 @@ impl OpenedToolServerRoute {
                 .map_err(|()| invalid_route())?;
             entry.url = url.into();
         }
-        self.listener = Some(listener);
+        self.listener = Some(Arc::new(listener));
         Ok(())
     }
 
@@ -243,7 +314,7 @@ impl OpenedToolServerRoute {
         register(
             servers,
             self.listener
-                .as_ref()
+                .as_deref()
                 .map_or(*port, crate::wsl::ProviderLoopback::port),
         )
     }

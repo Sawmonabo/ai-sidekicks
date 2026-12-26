@@ -25,6 +25,7 @@ use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::wire::list::UniqueList;
 use sidekicks_platforms::{PathRules, create_missing_private_folders, entry_identity, real_path};
+use sidekicks_provider::runtime_binding::store::metadata::discard_restored_routes;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::file::clone_or_copy::clone_or_copy;
 use sidekicks_std::file::manifest::manifest_reader;
@@ -839,9 +840,11 @@ async fn record_restore(
         None,
         SESSION_EVENT_VERSION.clone(),
     );
-    let appended = event_log
-        .append(envelope, EventLogAppendOptions::default())
-        .await;
+    let options = EventLogAppendOptions {
+        transactional_prelude: vec![discard_restored_routes()],
+        ..EventLogAppendOptions::default()
+    };
+    let appended = event_log.append(envelope, options).await;
     let closed = writer.close(None).await;
     appended.map_err(|failure| RestoreError::Record(Box::new(failure)))?;
     closed.map_err(|failure| RestoreError::Close(Box::new(failure)))?;

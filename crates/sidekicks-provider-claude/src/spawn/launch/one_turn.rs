@@ -18,6 +18,7 @@ use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::lenient_json::read_lenient;
 use sidekicks_provider::mcp::elicitation_form::compose_elicitation_result;
 use sidekicks_provider::outbound_text::OutboundText;
+use sidekicks_provider::port::agent_hook::HookDispatch;
 use sidekicks_provider::port::question::QuestionReply;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use tokio_util::sync::CancellationToken;
@@ -74,6 +75,8 @@ pub(crate) struct ClaudeOneTurnRequest<'a> {
     pub(crate) pre_approvals: ClaudePreApprovals<'a>,
     /// Whether the person sees the turn, which decides whether their hooks run in it.
     pub(crate) visibility: ClaudeRunVisibility,
+    /// Admission for a saved hook's isolated decision pass.
+    pub(crate) hook: Option<HookDispatch>,
     /// The one message.
     pub(crate) text: OutboundText,
     /// Ends the turn and its process at once when canceled.
@@ -214,7 +217,12 @@ pub(crate) async fn run_claude_one_turn(
     let turn = async {
         let frame =
             compose_claude_user_frame(&request.text, mint_uuid_v7().to_string(), Vec::new());
-        if let ClaudeWriteAttempt::Failed { cause, .. } = process.write_user_frame(frame).await {
+        if request.stop.is_cancelled() {
+            return Err(ClaudeLaunchError::TurnStopped);
+        }
+        if let ClaudeWriteAttempt::Failed { cause, .. } =
+            process.send_user_frame(frame, request.hook).await
+        {
             return Err(ClaudeLaunchError::MessageUnwritten(cause));
         }
         let mut reading = OneTurnReading::default();

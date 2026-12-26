@@ -111,15 +111,11 @@ struct CodexRegisteredHelper {
 }
 
 /// One session's frame router, usage accountant and terminal gate, kept on its task beside its
-/// record, with the model each spawned or restored helper runs on; the gate outlives each record,
-/// since a close covers whichever run is in flight.
+/// record. The gate outlives each record, since a close covers whichever run is in flight.
 pub(crate) struct CodexSessionRouting {
     router: ThreadFrameRouter<CodexRoutableFrame>,
     accountant: UsageDeltaAccountant,
     gate: TerminalEmissionGate,
-    // Each spawned or restored helper's model by its conversation, which its usage readings name,
-    // kept past each of its runs for the next.
-    helper_models: HashMap<String, String>,
     /// The hold on a resumed conversation's live notifications until the restart compare writes.
     pub(crate) resumed_delivery_hold: CodexResumedDeliveryHold,
 }
@@ -134,7 +130,6 @@ impl CodexSessionRouting {
             ),
             accountant: UsageDeltaAccountant::new(DESCRIPTOR.provider_id()),
             gate: TerminalEmissionGate::new(),
-            helper_models: HashMap::new(),
             resumed_delivery_hold: CodexResumedDeliveryHold::new(),
         }
     }
@@ -260,7 +255,10 @@ impl CodexSessionRouting {
                     .and_then(|reading| reading.model),
             };
             if let Some(model) = model {
-                self.helper_models.insert(helper_thread_id, model);
+                record
+                    .delivery
+                    .helper_models
+                    .insert(helper_thread_id, model);
             }
             for frame in released_frames {
                 self.route_frame(delivery, record, &frame, &mut routed)
@@ -299,7 +297,7 @@ impl CodexSessionRouting {
         }
         self.router.complete_child_thread(helper_thread_id);
         self.accountant.release_thread(helper_thread_id);
-        self.helper_models.remove(helper_thread_id);
+        record.delivery.helper_models.remove(helper_thread_id);
         record.delivery.forget_resting_helper(helper_thread_id);
         stopped_helpers.forget_helper(helper_thread_id);
     }
@@ -430,7 +428,9 @@ impl CodexSessionRouting {
             .model
             .or_else(|| reading.and_then(|reading| reading.model.clone()));
         if let Some(model) = &model {
-            self.helper_models
+            record
+                .delivery
+                .helper_models
                 .insert(child_thread_id.to_owned(), model.clone());
         }
         let helper_start = CodexHelperStart::new(
@@ -471,7 +471,7 @@ impl CodexSessionRouting {
             ThreadFrameRoute::Project | ThreadFrameRoute::RouteConnectionScoped => {
                 // Metered first, so no cumulative counter is passed on as a turn's own.
                 let usage = self.meter_usage_frame(record, frame, &route, routed);
-                self.meter_web_search(record, frame, false, routed);
+                Self::meter_web_search(record, frame, false, routed);
                 // Only the session's own conversation fills its meter.
                 if let Some(usage) = usage
                     && route == ThreadFrameRoute::Project
@@ -500,7 +500,7 @@ impl CodexSessionRouting {
                 self.deliver(delivery, record, frame, route, routed).await;
             }
             ThreadFrameRoute::ChildTranscript { .. } => {
-                self.meter_web_search(record, frame, true, routed);
+                Self::meter_web_search(record, frame, true, routed);
                 // A helper's rows go on its child run, which its last turn's end then closes.
                 self.deliver(delivery, record, frame, route, routed).await;
                 self.complete_child_on_terminal(delivery, record, frame)
@@ -534,7 +534,7 @@ impl CodexSessionRouting {
             return None;
         };
         let is_helper = matches!(route, ThreadFrameRoute::CarveOutUsage { .. });
-        reading.request = self.request_facts(
+        reading.request = Self::request_facts(
             record,
             &reading.thread_id,
             reading.named_turn_id.as_deref(),
@@ -557,7 +557,6 @@ impl CodexSessionRouting {
     // Charges the billed hosted web search a completed item of a helper's conversation, where
     // `is_helper`, or of any other states, at the facts its conversation's usage is priced by.
     fn meter_web_search(
-        &self,
         record: &CodexSessionRecord,
         frame: &CodexRoutableFrame,
         is_helper: bool,
@@ -566,7 +565,7 @@ impl CodexSessionRouting {
         let Some(search) = CodexWebSearch::read(&frame.method, &frame.params) else {
             return;
         };
-        let request = self.request_facts(record, search.thread_id(), search.turn_id(), is_helper);
+        let request = Self::request_facts(record, search.thread_id(), search.turn_id(), is_helper);
         routed
             .metered_usage
             .push(search.meter(UsageSightingSource::Stream, request));
@@ -577,7 +576,6 @@ impl CodexSessionRouting {
     // at its turn's sent tier and model, else the thread's, as for a turn the daemon started,
     // which keeps none.
     fn request_facts(
-        &self,
         record: &CodexSessionRecord,
         thread_id: &str,
         turn_id: Option<&str>,
@@ -594,7 +592,7 @@ impl CodexSessionRouting {
             .and_then(|input| input.sent_output_speed_for_turn.as_deref())
             .or(thread_speed);
         let model = if is_helper {
-            self.helper_models.get(thread_id)
+            record.delivery.helper_models.get(thread_id)
         } else {
             Some(input.map_or(&record.thread_settings.model, |input| &input.model))
         };
@@ -640,7 +638,7 @@ impl CodexSessionRouting {
             Some(ChildSpendAttribution::ParentRun) => {
                 self.router.complete_child_thread(thread_id);
                 self.accountant.release_thread(thread_id);
-                self.helper_models.remove(thread_id);
+                record.delivery.helper_models.remove(thread_id);
             }
             None => {}
         }

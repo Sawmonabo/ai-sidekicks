@@ -316,7 +316,7 @@ impl McpServerConnection {
         let (prompts, _is_complete) = self
             .list_every_page(
                 "prompts/list",
-                self.listing_registration()?.as_ref(),
+                self.registration()?.as_ref(),
                 |params| ClientRequest::ListPromptsRequest(ListPromptsRequest::with_param(params)),
                 |result| {
                     let ServerResult::ListPromptsResult(page) = result else {
@@ -334,7 +334,7 @@ impl McpServerConnection {
     pub(super) async fn list_all_resources(&self) -> Result<(Vec<Resource>, bool), ServiceError> {
         self.list_every_page(
             "resources/list",
-            self.listing_registration()?.as_ref(),
+            self.registration()?.as_ref(),
             |params| ClientRequest::ListResourcesRequest(ListResourcesRequest::with_param(params)),
             |result| {
                 let ServerResult::ListResourcesResult(page) = result else {
@@ -361,7 +361,7 @@ impl McpServerConnection {
         let mut cursors = PageCursors::default();
         let mut cursor = None;
         loop {
-            self.check_listing(registration).await?;
+            self.check_access(registration, None).await?;
             let params = PaginatedRequestParams::default().with_cursor(cursor);
             let answer = self
                 .requests
@@ -371,7 +371,7 @@ impl McpServerConnection {
             items.extend(page);
             cursor = cursors.follow(method, next_cursor);
             if cursor.is_none() {
-                self.check_listing(registration).await?;
+                self.check_access(registration, None).await?;
                 return Ok((items, cursors.is_complete()));
             }
         }

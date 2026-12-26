@@ -149,7 +149,10 @@ pub(crate) fn attribute_codex_ask(
             .and_then(|thread| record.delivery.child_run_by_thread_id.get(thread));
         if let Some(child) = child
             && let Some(bound) = &child.bound
-            && child.admitted_run == Some(bound.child_run_id)
+            && child
+                .admission
+                .as_ref()
+                .is_some_and(|admission| admission.run_id == bound.child_run_id)
         {
             return CodexRoutedAskAttribution::Attributed {
                 owner: CodexAskOwner {

@@ -1,7 +1,7 @@
 //! A provider process attached to one stream of the distribution server. A stream end owns
 //! the whole child tree, even while startup is blocked or the host is canceled.
 
-use std::future::{pending, ready};
+use std::future::{pending, poll_fn, ready};
 use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -36,6 +36,7 @@ use crate::driver::child_records::DaemonChildRecords;
 use crate::driver::command_sandbox::StepCommands;
 use crate::driver::command_sandbox::stdio::StdioSandbox;
 use crate::driver::{ProviderAccountFolders, ProviderDescriptor};
+use crate::port::agent_hook::HookDispatch;
 use crate::start_lock::{ServiceStartLock, check_and_clear_socket};
 
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -110,6 +111,11 @@ pub struct GuestVacancy(pub(super) WslStream, pub(super) GuestExecutable);
 /// Explicit acknowledgement that a service is ready to take connections. A failed start
 /// never releases the reservation ahead of its child's cleanup.
 pub struct GuestStart(CancellationToken);
+
+enum LaunchTarget<'a> {
+    Provider(GuestExecutable),
+    Tool(Option<&'a HookDispatch>),
+}
 
 // Drop the tree before releasing the reservation, including on failed delivery from the
 // spawner. The guest can release early only after the host has confirmed startup.
@@ -189,7 +195,7 @@ impl GuestVacancy {
     ) -> io::Result<(GuestChild, GuestStart)> {
         let child = launch_on_stream(
             self.0,
-            Some(self.1),
+            LaunchTarget::Provider(self.1),
             command,
             None,
             GuestLaunchCheck {
@@ -212,23 +218,34 @@ impl GuestStart {
     }
 }
 
-/// Start an independently configured tool on the distribution's search path.
+/// Starts a configured tool on the distribution's search path. A withdrawn hook
+/// cannot send the command or complete its launch after a wait for the guest.
 pub async fn launch_tool(
     spawner: &Spawner,
     place: &WslPlace,
     command: GuestCommand,
+    hook: Option<&HookDispatch>,
 ) -> io::Result<GuestChild> {
-    let stream = super::GuestTarget::Current(place)
-        .open(spawner, &Request::LaunchTool)
-        .await?;
+    let cancelled = async {
+        match hook {
+            Some(hook) => hook.cancelled_or_expired().await,
+            None => pending().await,
+        }
+    };
+    tokio::pin!(cancelled);
+    let stream = tokio::select! {
+        biased;
+        () = &mut cancelled => return Err(io::ErrorKind::Interrupted.into()),
+        stream = super::GuestTarget::Current(place).open(spawner, &Request::LaunchTool) => stream?,
+    };
     launch_on_stream(
         stream,
-        None,
+        LaunchTarget::Tool(hook),
         command,
         None,
         GuestLaunchCheck::default(),
         ready(Ok(())),
-        pending(),
+        cancelled,
     )
     .await
 }
@@ -272,7 +289,7 @@ pub async fn launch_checked<'a>(
     };
     launch_on_stream(
         stream,
-        Some(selected),
+        LaunchTarget::Provider(selected),
         command,
         secret,
         check,
@@ -284,7 +301,7 @@ pub async fn launch_checked<'a>(
 
 async fn launch_on_stream(
     mut stream: WslStream,
-    selected: Option<GuestExecutable>,
+    target: LaunchTarget<'_>,
     command: GuestCommand,
     secret: Option<(&str, &SecretString)>,
     mut check: GuestLaunchCheck<'_>,
@@ -293,35 +310,59 @@ async fn launch_on_stream(
 ) -> io::Result<GuestChild> {
     tokio::time::timeout(LAUNCH_TIMEOUT, async {
         tokio::pin!(cancelled);
-        let prepare = async {
-            // Confirm the original roots and selected program before sending
-            // the environment, settings or sign-in data.
-            if let Some(selected) = selected {
-                if selected.program.as_os_str() != command.program.as_os_str() {
-                    return Err(io::ErrorKind::InvalidInput.into());
-                }
-                stream.reply(&selected).await?;
-                stream.read_reply::<()>().await?;
-            }
-            if let Some(temporary) = check.temporary {
-                temporary.verify().await?;
-            }
-            if let Some((_, account)) = check.account {
-                account.verify().await.map_err(io::Error::from)?;
-            }
-            before_dispatch.await?;
-            stream.reply(&command).await
+        let (selected, hook) = match target {
+            LaunchTarget::Provider(selected) => (Some(selected), None),
+            LaunchTarget::Tool(hook) => (None, hook),
         };
-        tokio::select! {
-            biased;
-            () = &mut cancelled => return Err(io::ErrorKind::Interrupted.into()),
-            result = prepare => result?,
-        }
-        let secret = secret.map(|(variable, value)| (variable, value.expose_secret()));
-        tokio::select! {
-            biased;
-            () = &mut cancelled => return Err(io::ErrorKind::Interrupted.into()),
-            result = stream.reply(&secret) => result?,
+        let frames = async {
+            let prepare = async {
+                // Confirm the original roots and selected program before sending
+                // the environment, settings or sign-in data.
+                if let Some(selected) = selected {
+                    if selected.program.as_os_str() != command.program.as_os_str() {
+                        return Err(io::ErrorKind::InvalidInput.into());
+                    }
+                    stream.reply(&selected).await?;
+                    stream.read_reply::<()>().await?;
+                }
+                if let Some(temporary) = check.temporary {
+                    temporary.verify().await?;
+                }
+                if let Some((_, account)) = check.account {
+                    account.verify().await.map_err(io::Error::from)?;
+                }
+                before_dispatch.await?;
+                stream.reply(&command).await
+            };
+            tokio::select! {
+                biased;
+                () = &mut cancelled => return Err(io::ErrorKind::Interrupted.into()),
+                result = prepare => result?,
+            }
+            let secret = secret.map(|(variable, value)| (variable, value.expose_secret()));
+            if let Some(hook) = hook {
+                hook.check().map_err(io::Error::other)?;
+            }
+            tokio::select! {
+                biased;
+                () = &mut cancelled => return Err(io::ErrorKind::Interrupted.into()),
+                result = stream.reply(&secret) => result,
+            }
+        };
+        if let Some(hook) = hook {
+            // A stream can stall halfway through either frame. Recheck ownership
+            // before the first byte and each time the transport becomes writable.
+            tokio::pin!(frames);
+            let mut checking = None;
+            poll_fn(|context| {
+                let check = checking.get_or_insert_with(|| Box::pin(hook.verify()));
+                std::task::ready!(check.as_mut().poll(context)).map_err(io::Error::other)?;
+                checking = None;
+                frames.as_mut().poll(context)
+            })
+            .await?;
+        } else {
+            frames.await?;
         }
         // The guest requires the entire final frame, including an explicit absent secret.
         // Record its handoff before the next wait, even if the caller then times out.

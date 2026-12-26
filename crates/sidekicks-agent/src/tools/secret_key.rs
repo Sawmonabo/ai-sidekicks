@@ -1,9 +1,10 @@
 //! The daemon's tool-server key: 32 bytes in the credential store that each provider process's
 //! secret for the tool servers is derived from, as a keyed hash of the address its entry sits at.
 //! A start of the daemon makes the same secret again for an address an earlier start gave out,
-//! so a conversation the provider kept running across a restart is still admitted, and nothing
-//! per spawn is stored.
+//! so a verified conversation can rejoin using its saved listener address. No per-spawn
+//! secret is stored.
 
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_provider::bearer_token::BearerToken;
 use sidekicks_store::credential_store::seed_item::{Seed, encode_seed, item_seed, random_seed};
 use sidekicks_store::credential_store::{KeychainRefusal, SecretKeychain};
@@ -47,6 +48,16 @@ impl ToolServerSecretKey {
             .write_verified(TOOL_SERVER_KEY_ACCOUNT, &encode_seed(&seed))
             .await?;
         Ok(Self(seed))
+    }
+
+    /// The listener's private key for one trusted agent identity. Clients receive
+    /// only the secret for a particular path, including for built-in servers.
+    pub(super) fn for_agent(&self, agent: AgentId) -> Self {
+        let key = self.derive_key("ai-sidekicks agent tool server");
+        let id = uuid::Uuid::from(agent);
+        Self(Seed::new(
+            *blake3::keyed_hash(&key, id.as_bytes()).as_bytes(),
+        ))
     }
 
     /// The secret a provider process presents at `path`: the keyed hash of the path, never of the

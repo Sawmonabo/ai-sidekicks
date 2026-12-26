@@ -252,14 +252,20 @@ impl StdioSandbox {
         // Once an intent is written, finish recording and install the reaper even if the
         // caller has stopped waiting. Dropping the returned handles then kills the tree.
         let mut server = tokio::spawn(async move {
-            let mut recorded =
-                spawn_recorded_child(&spawner, &records, command, None, move |command, intent| {
+            let mut recorded = spawn_recorded_child(
+                &spawner,
+                &records,
+                command,
+                None,
+                None,
+                move |command, intent| {
                     if let Some(overlay) = overlay {
                         overlay(command, intent.nonce());
                     }
                     Ok(())
-                })
-                .await?;
+                },
+            )
+            .await?;
             let process_id = recorded.child.id().expect("the child was recorded by id");
             let input = recorded.child.stdin().take().expect("piped input");
             let output = recorded.child.stdout().take().expect("piped output");

@@ -148,7 +148,9 @@ mod tests {
             .entries
             .adopt(
                 session_id,
+                sidekicks_provider::driver::test_registry::new_agent_id(),
                 ToolServerConversation::of_session(session_id),
+                earlier.conversation,
                 Arc::new(key),
             )
             .expect("the spawn runs the session's own conversation");

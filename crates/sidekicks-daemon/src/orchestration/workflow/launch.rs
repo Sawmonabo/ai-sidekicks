@@ -419,6 +419,7 @@ impl StepLauncher {
             &self.records,
             command,
             None,
+            None,
             move |command, intent| {
                 if let Some(overlay) = overlay {
                     overlay(command, intent.nonce());

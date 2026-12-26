@@ -28,7 +28,7 @@ use sidekicks_provider::run::state_entry::RunStateEntry;
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{ITEM_COMPLETED_METHOD, TURN_COMPLETED_METHOD};
 use crate::delivery::frames::CodexFrameDelivery;
-use crate::delivery::memory::{CodexBoundChildRun, CodexChildRun, CodexSpawnCall};
+use crate::delivery::memory::{CodexBoundChildRun, CodexChildRun, CodexSpawnCall, HelperAdmission};
 use crate::delivery::reviewer::end_codex_review_turn;
 use crate::delivery::rows::CodexRowRun;
 use crate::service::supervisor::routing::CodexMultiAgentVersion;
@@ -226,16 +226,10 @@ impl CodexFrameDelivery {
         if let Some(spawn_call) = &spawn_call {
             record.settle_spawn_call(parent_thread_id, &spawn_call.tool_call_id);
         }
-        let parent_child = record
-            .delivery
-            .child_run_by_thread_id
-            .get(parent_thread_id)
-            .cloned();
+        let parent_child = record.delivery.child_run_by_thread_id.get(parent_thread_id);
         // The helper running on the parent thread is this helper's parent, whichever run it is
         // started beneath.
-        let parent_subagent_id = parent_child
-            .as_ref()
-            .map(|parent| parent.subagent_id.clone());
+        let parent_subagent_id = parent_child.map(|parent| parent.subagent_id.clone());
         let (agent_id, binding_id, parent_run_id) = if let Some(spawn_call) = &spawn_call {
             (
                 spawn_call.run.agent_id,
@@ -243,8 +237,8 @@ impl CodexFrameDelivery {
                 Some(spawn_call.run.run_id),
             )
         } else if let Some(parent) = parent_child {
-            let parent_run_id = parent.bound.map(|bound| bound.child_run_id);
-            (parent.agent_id, parent.binding_id, parent_run_id)
+            let parent_run_id = parent.bound.as_ref().map(|bound| bound.child_run_id);
+            (parent.agent_id, parent.binding_id.clone(), parent_run_id)
         } else {
             let Some(lead) = self.lead_row_run(record) else {
                 return;
@@ -252,7 +246,10 @@ impl CodexFrameDelivery {
             (lead.agent_id, lead.binding_id, Some(lead.run_id))
         };
         let mut child = CodexChildRun {
-            admitted_run: None,
+            mcp_generation: record
+                .mcp_proxy_for_thread(Some(parent_thread_id))
+                .map(|proxy| proxy.generation()),
+            admission: None,
             hook_turn_id: None,
             turn_cap: record
                 .thread_settings
@@ -349,7 +346,7 @@ impl CodexFrameDelivery {
             record.delivery.forget_turn_items(child_thread_id, turn_id);
         }
         record.delivery.forget_helper_run_marks(child_thread_id);
-        let Some(child) = record
+        let Some(mut child) = record
             .delivery
             .child_run_by_thread_id
             .remove(child_thread_id)
@@ -357,15 +354,21 @@ impl CodexFrameDelivery {
             return;
         };
         record.delivery.helper_waits.forget_helper(child_thread_id);
-        record.delivery.resting_helper_by_thread_id.insert(
-            child_thread_id.to_owned(),
-            CodexChildRun {
-                bound: None,
-                hook_turn_id: None,
-                ..child.clone()
-            },
-        );
-        let Some(bound) = child.bound.clone() else {
+        child.hook_turn_id = None;
+        let completion = child.bound.take().map(|bound| {
+            let row = subagent_row(
+                record,
+                &child,
+                bound.parent_run_id,
+                Some(bound.child_run_id),
+            );
+            (bound, row, child.binding_id.clone())
+        });
+        record
+            .delivery
+            .resting_helper_by_thread_id
+            .insert(child_thread_id.to_owned(), child);
+        let Some((bound, completed, binding_id)) = completion else {
             return;
         };
         let helper_route = self
@@ -376,18 +379,12 @@ impl CodexFrameDelivery {
             .dependencies
             .stopped_helpers
             .is_stopped_at_token_limit(child_thread_id);
-        let completed = LateAppendableRow::AgentSubagentCompleted(subagent_row(
-            record,
-            &child,
-            bound.parent_run_id,
-            Some(bound.child_run_id),
-        ));
         let row = InboundDelivery::SessionRow {
             binding: DeliveryBinding {
-                binding_id: child.binding_id.clone(),
+                binding_id: binding_id.clone(),
                 operation: None,
             },
-            row: completed,
+            row: LateAppendableRow::AgentSubagentCompleted(completed),
             content: None,
         };
         self.send(record, row, TURN_COMPLETED_METHOD).await;
@@ -411,7 +408,7 @@ impl CodexFrameDelivery {
         }
         let end = InboundDelivery::RunLifecycle {
             binding: DeliveryBinding {
-                binding_id: child.binding_id.clone(),
+                binding_id: binding_id.clone(),
                 operation: Some(DeliveryOperation {
                     correlation_key: child_thread_id,
                     is_opening: false,
@@ -428,7 +425,7 @@ impl CodexFrameDelivery {
         self.send(record, end, TURN_COMPLETED_METHOD).await;
         if let Some(hook) = crate::hooks::agents::AgentHookTarget::on(record, Some(child_thread_id))
         {
-            hook.notify_idle(bound.child_run_id, child.binding_id);
+            hook.notify_idle(bound.child_run_id, binding_id);
         }
     }
 
@@ -486,11 +483,11 @@ impl CodexFrameDelivery {
                 start_call_id: None,
             },
         };
-        child.admitted_run = None;
+        child.admission = None;
         let mut turn_number = None;
         let child_run_id = match self.send(record, start, method).await {
             Some(InboundOutcome::ChildRunStarted { run_id }) => {
-                child.admitted_run = Some(run_id);
+                child.admission = Some(HelperAdmission::new(run_id));
                 turn_number = sidekicks_provider::port::run_host::AgentRounds::open_helper(
                     self.dependencies.engine.as_ref(),
                     run_id,

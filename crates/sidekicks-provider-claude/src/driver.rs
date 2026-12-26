@@ -90,6 +90,7 @@ use sidekicks_provider::driver::session_messages::{
 use sidekicks_provider::port::running_command_publisher::{
     RunningCommandStart, StopCommandParams, WriteCommandInputParams,
 };
+use sidekicks_provider::port::tool_server_route::ToolServerOwner;
 use sidekicks_provider::pricing::receiver::TelemetryExportReader;
 use sidekicks_provider::pricing::rule::RequestPricer;
 
@@ -867,8 +868,12 @@ impl ProviderDriver for ClaudeDriver {
     fn calling_run(
         &self,
         session_id: SessionId,
+        owner: Option<ToolServerOwner>,
         call_meta: Map<String, Value>,
     ) -> BoxFuture<'_, Option<AgentToolCaller>> {
+        if owner.is_some() {
+            return ready(None).boxed();
+        }
         self.calling_run(session_id, call_meta).boxed()
     }
 

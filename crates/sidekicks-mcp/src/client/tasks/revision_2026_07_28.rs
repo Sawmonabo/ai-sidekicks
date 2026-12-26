@@ -80,7 +80,27 @@ pub(super) async fn call_tool(
     let mut params = CallToolRequestParams::new(call.dispatch.tool_name.clone());
     params.arguments.clone_from(&call.arguments);
     let mut state_only_rounds = 0;
-    for _round in 0..DEFAULT_MRTR_MAX_ROUNDS {
+    let registration = connection
+        .registration()
+        .map_err(McpToolCallError::Service)?;
+    for round in 0..DEFAULT_MRTR_MAX_ROUNDS {
+        if round != 0 {
+            // Input and backoff can outlive a grant. This is still a tools/call,
+            // before any accepted task that can survive a reconnect.
+            connection
+                .check_access(registration.as_ref(), Some(&call.dispatch.tool_name))
+                .await
+                .map_err(McpToolCallError::Service)?;
+            if call.hook_withdrawn().await {
+                return Ok(McpToolCallEnd::Canceled);
+            }
+            if !connection.is_current_on(standing) {
+                return Ok(McpToolCallEnd::ConnectionClosed);
+            }
+            connection
+                .require_registration(registration.as_ref())
+                .map_err(McpToolCallError::Service)?;
+        }
         let response = connection
             .requests
             .call_tool_once(params.clone())

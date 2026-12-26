@@ -183,6 +183,7 @@ async fn in_memory_pass(
     .await
     .map_err(CodexError::Driver)?;
     let request = PassRequest {
+        hook: None,
         purpose,
         session_id: filing.session_id,
         service,

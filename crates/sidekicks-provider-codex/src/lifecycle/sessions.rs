@@ -27,6 +27,7 @@ use sidekicks_provider::driver::session_control::{
     MoveSessionToForkResult, ProviderBuildChange, ProviderSessionHandle, PurgeSessionParams,
     ResumeSessionParams,
 };
+use sidekicks_provider::port::tool_server_route::ToolServerOwner;
 use sidekicks_provider::record_readers::filter_non_empty;
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 use tokio::time::{Instant, timeout_at};
@@ -54,6 +55,8 @@ use crate::session::slots::{CODEX_LET_GO_TIMEOUT, CodexSessionClaim, no_live_ses
 struct CodexToolCallMeta {
     #[serde(rename = "threadId")]
     thread_id: Option<String>,
+    #[serde(rename = "turnId")]
+    turn_id: Option<String>,
     #[serde(rename = "callId")]
     call_id: Option<String>,
 }
@@ -449,27 +452,24 @@ impl CodexDriver {
     pub(crate) fn calling_run(
         &self,
         session_id: SessionId,
+        owner: Option<ToolServerOwner>,
         call_meta: Map<String, Value>,
     ) -> Option<AgentToolCaller> {
+        let owner = owner?;
         let meta: CodexToolCallMeta = serde_json::from_value(Value::Object(call_meta)).ok()?;
         let thread_id = filter_non_empty(meta.thread_id)?;
-        let run_id = self
-            .sessions
-            .views
-            .lead_run_on(session_id, &thread_id)
-            .or_else(|| {
-                self.sessions
-                    .run_routes
-                    .helper_run_on(session_id, &thread_id)
-            })
-            .or_else(|| {
-                self.agents.find_map(|parts| {
-                    parts
-                        .views
-                        .lead_run_on(session_id, &thread_id)
-                        .or_else(|| parts.run_routes.helper_run_on(session_id, &thread_id))
-                })
-            })?;
+        let independent = self.agents.live(owner.agent_id);
+        let (views, routes) = match &independent {
+            Some((session, parts)) if *session == session_id => (&parts.views, &parts.run_routes),
+            Some(_) => return None,
+            None => (&self.sessions.views, &self.sessions.run_routes),
+        };
+        if !views.owns_tools(session_id, &owner)
+            || routes.proxy(session_id, &thread_id)?.generation() != owner.generation
+        {
+            return None;
+        }
+        let run_id = routes.command_run(session_id, &thread_id, meta.turn_id.as_deref())?;
         Some(AgentToolCaller {
             run_id,
             tool_call_id: filter_non_empty(meta.call_id)

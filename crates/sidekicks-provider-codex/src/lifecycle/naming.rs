@@ -1,7 +1,7 @@
 //! A Codex session's name: drawn from its first exchange in one short pass of Codex's own, on a
 //! throwaway, read-only conversation with no tool, MCP server or hook, on the session's service
-//! where its conversation is live, else in a separate pass on the original payer. Codex receives
-//! it through `thread/name/set`, so its session list shows it. A conversation the person's terminal
+//! where its conversation is live, else in a separate pass on the original payer. Codex receives it through
+//! `thread/name/set`, so its own session list shows it. A conversation the person's own terminal
 //! already named keeps that name. What a pass spends is recorded and priced as the session's own,
 //! counted toward no run, on the binding of its first completed run.
 
@@ -18,6 +18,7 @@ use sidekicks_provider::driver::contract::hook_command::{HookModelRequest, hook_
 use sidekicks_provider::driver::session_control::{
     NameSessionParams, NamingFirstMessage, run_naming_pass_until,
 };
+use sidekicks_provider::port::agent_hook::HookDispatch;
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -106,6 +107,8 @@ pub(crate) enum Pass {
 /// One short-lived turn on the session's provider service.
 struct PassRequest {
     purpose: Pass,
+    /// The original hook grant, rechecked before sending the private prompt.
+    hook: Option<HookDispatch>,
     /// The session, whose tier the title conversation's start declares.
     session_id: SessionId,
     /// The service the pass runs on, whose region its spend is priced in.
@@ -151,28 +154,39 @@ impl CodexDriver {
         request: HookModelRequest,
     ) -> Result<String, DriverError> {
         let parts = self.parts()?;
+        let dispatch = request.dispatch;
+        let check = || {
+            dispatch
+                .check()
+                .map_err(|reason| DriverError::Internal(reason.into()))
+        };
+        check()?;
         let service = tokio::select! {
-            () = request.cancel.cancelled() => {
+            biased;
+            () = dispatch.cancel.cancelled() => {
                 return Err(DriverError::Internal("The hook was canceled.".into()));
             }
             started = async {
                 let service = self.registry.session_service(
                     request.session_id,
-                    &request.account,
+                    &dispatch.account,
                     CodexConversationHome::Account,
                 ).await?;
+                check()?;
                 service.ensure_started(service.dependencies().startup_timeout).await?;
                 Ok::<_, DriverError>(service)
             } => started?,
         };
+        check()?;
         let filing = SessionUsageFiling {
             usage: Arc::clone(&parts.ports.usage),
             session_id: request.session_id,
             binding_id: request.binding_id,
-            provider_account_id: request.account,
+            provider_account_id: dispatch.account.clone(),
             pricing: CodexRecorderPricing::new(Arc::clone(&parts.pricing)),
         };
         let pass = PassRequest {
+            hook: Some(dispatch.clone()),
             purpose: if request.is_agent {
                 Pass::Agent
             } else {
@@ -185,7 +199,7 @@ impl CodexDriver {
             session_model: Some(request.model),
             prompt: request.prompt,
         };
-        let turn = run_on_service(pass, filing, request.cancel, request.deadline);
+        let turn = run_on_service(pass, filing, dispatch.cancel, dispatch.deadline);
         self.tasks
             .spawn(turn)
             .await
@@ -225,6 +239,7 @@ impl CodexDriver {
             self.sessions.views.conversation(session_id)
         {
             let request = PassRequest {
+                hook: None,
                 purpose: Pass::Title,
                 session_id,
                 service: Arc::clone(&conversation.service),
@@ -280,6 +295,7 @@ impl CodexDriver {
                         .await
                         .map_err(CodexError::Driver)?;
                         let request = PassRequest {
+                            hook: None,
                             purpose: Pass::Title,
                             session_id,
                             service,
@@ -520,6 +536,10 @@ async fn run_pass_until_stopped(
     let mut guards = payer.start_guards(stop);
     guards.push(&overflow);
     let requests = payer.requests(connection, &guards, deadline);
+    let requests = match &request.hook {
+        Some(dispatch) => requests.for_hook(dispatch)?,
+        None => requests,
+    };
     let started = tokio::select! {
         biased;
         () = stop.cancelled() => return Ok(None),
@@ -536,7 +556,7 @@ async fn run_pass_until_stopped(
         .dependencies()
         .exports
         .copy_thread(service.id(), &title_thread_id, filing, folder);
-    let turn = compose_quiet_turn(
+    let mut turn = compose_quiet_turn(
         title_thread_id.clone(),
         request.prompt.clone(),
         effort,
@@ -546,6 +566,14 @@ async fn run_pass_until_stopped(
             Pass::Prompt | Pass::Agent => Some(Value::Object(hook_decision_schema())),
         },
     );
+    if let Some(dispatch) = &request.hook {
+        // Codex may resolve an alias at thread start. Send the saved handler's
+        // original selection on the paid turn as well.
+        turn.model.clone_from(&request.session_model);
+        if stop.is_cancelled() || dispatch.check().is_err() {
+            return Ok(None);
+        }
+    }
     let start = async {
         let reply = requests.request(TURN_START_METHOD, &turn).await?;
         read_turn_id(&reply, TURN_START_METHOD)

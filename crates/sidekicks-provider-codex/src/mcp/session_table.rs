@@ -621,6 +621,7 @@ mod tests {
     // route opens every name it is handed.
     fn opened_route() -> OpenedToolServerRoute {
         OpenedToolServerRoute::new(
+            sidekicks_provider::port::tool_server_route::ToolServerConversation::mint(),
             DAEMON_TOOL_SERVER_NAMES
                 .iter()
                 .map(|server_name| ToolServerRouteEntry {

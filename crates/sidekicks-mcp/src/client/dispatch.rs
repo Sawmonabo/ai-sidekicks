@@ -153,18 +153,26 @@ struct DispatchTool {
     approval_revision: Option<u64>,
 }
 
-impl DispatchTool {
-    fn is_current(&self, standing: &McpStandingConnection) -> bool {
-        !self.connection.service.is_closed()
+impl McpServerConnection {
+    /// A replacement transport cannot continue an unaccepted call.
+    pub(super) fn is_current_on(&self, standing: &McpStandingConnection) -> bool {
+        !standing.is_stopping()
+            && !standing.is_closed()
+            && !self.service.is_closed()
             && standing
                 .current()
-                .is_some_and(|live| Arc::ptr_eq(&live, &self.connection))
+                .is_some_and(|live| std::ptr::eq(live.as_ref(), self))
             && self
-                .connection
                 .scope
                 .route
                 .as_ref()
                 .is_none_or(|route| route.is_current())
+    }
+}
+
+impl DispatchTool {
+    fn is_current(&self, standing: &McpStandingConnection) -> bool {
+        self.connection.is_current_on(standing)
             && self.approval_revision.is_none_or(|revision| {
                 self.connection.has_tool_revision(revision)
                     && self
@@ -211,6 +219,9 @@ impl McpToolDispatch {
         // Taken before the marks are read, so a close that marks after the read waits for it.
         let _tracked = standing.track();
         read_marks(standing, cancellation)?;
+        if call.hook.as_ref().is_some_and(|hook| hook.check().is_err()) {
+            return Err(McpToolDispatchError::Canceled);
+        }
         let connection = connection.ok_or(McpToolDispatchError::NotConnected)?;
         let is_task_tool = tokio::select! {
             biased;
@@ -239,6 +250,12 @@ impl McpToolDispatch {
         cancellation: &CancellationToken,
         binding_hold: Option<KeyHold<'_, McpBindingKey>>,
     ) -> Result<McpDispatchedCall, McpToolDispatchError> {
+        let registration = tool.connection.registration();
+        if call.hook.is_some()
+            && (registration.is_err() || call.hook_withdrawn().await || !tool.is_current(standing))
+        {
+            return Err(McpToolDispatchError::Canceled);
+        }
         read_marks(standing, cancellation)?;
         let receipt_id = match &call.claimed {
             Some(claimed) => claimed.receipt_id,
@@ -251,19 +268,21 @@ impl McpToolDispatch {
         // The claim orders this call before any waiting edit. No transport waits hold this lock.
         drop(binding_hold);
         // A withdrawal while the claim was queued must never send or replay the call.
-        if tool.approval_revision.is_some() || tool.connection.scope.route.is_some() {
-            let scope = &tool.connection.scope;
-            let policy = if let Some(route) = &scope.route {
-                let binding = scope.binding.as_ref().expect("a front has a binding");
+        if call.hook.is_some()
+            || tool.approval_revision.is_some()
+            || tool.connection.scope.route.is_some()
+        {
+            let policy = if let Ok(expected) = &registration {
                 tokio::select! {
                     biased;
                     () = standing.closed() => Ok(()),
                     () = cancellation.cancelled() => Ok(()),
-                    result = route.check(&scope.server_name, binding, Some(&call.dispatch.tool_name)) => result,
+                    result = tool.connection.check_access(expected.as_ref(), Some(&call.dispatch.tool_name)) => result,
                 }
             } else {
-                Ok(())
+                Err(ServiceError::TransportClosed)
             };
+            let withdrawn = policy.is_ok() && call.hook_withdrawn().await;
             let race = if standing.is_stopping() {
                 Some(CallRace::ClientStopping)
             } else if standing.is_closed() {
@@ -271,14 +290,18 @@ impl McpToolDispatch {
                     Ok(McpToolCallEnd::Canceled),
                     CommandOutcome::Unknown,
                 ))
-            } else if cancellation.is_cancelled() {
+            } else if cancellation.is_cancelled() || withdrawn {
                 Some(CallRace::Canceled)
-            } else if !tool.is_current(standing) {
+            } else if !tool.is_current(standing)
+                || !registration.is_ok_and(|expected| {
+                    tool.connection
+                        .require_registration(expected.as_ref())
+                        .is_ok()
+                })
+            {
                 Some(CallRace::Ended(Ok(McpToolCallEnd::ConnectionClosed)))
             } else if let Err(error) = policy {
-                Some(CallRace::Ended(Err(McpToolCallError::Service(
-                    ServiceError::McpError(error),
-                ))))
+                Some(CallRace::Ended(Err(McpToolCallError::Service(error))))
             } else {
                 None
             };

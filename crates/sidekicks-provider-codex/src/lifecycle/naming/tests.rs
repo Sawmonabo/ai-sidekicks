@@ -112,6 +112,7 @@ fn start_filed_pass(
 ) {
     let (connection, script, frames) = scripted_connection();
     let request = PassRequest {
+        hook: None,
         purpose: Pass::Title,
         session_id: filing.session_id,
         service,

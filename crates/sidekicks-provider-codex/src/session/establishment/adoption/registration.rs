@@ -2,11 +2,13 @@
 //! transferred or canceled on the same connection, including a canceled resume.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use futures::stream::{self, StreamExt};
 
 use crate::hooks::tools::CodexHookTools;
+use crate::mcp::proxy::CodexProxy;
+use crate::run::routes::{CodexRunBinding, CodexRunRoutes};
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 use crate::session::inbound::CodexSessionInboundSender;
@@ -35,6 +37,14 @@ struct Pending {
     subscribing: HashSet<String>,
     detach_lead: bool,
     agent: Option<Arc<CodexHookTools>>,
+    deliveries: Option<PendingDeliveries>,
+}
+
+// These routes can already receive hooks while adoption awaits usage and settings.
+struct PendingDeliveries {
+    routes: Arc<CodexRunRoutes>,
+    binding: CodexRunBinding,
+    proxy: Option<Weak<CodexProxy>>,
 }
 
 impl Reservation {
@@ -72,6 +82,7 @@ impl Reservation {
             },
             detach_lead: !in_place && agent.is_none(),
             agent: agent.cloned(),
+            deliveries: None,
         }));
         if let Some(thread) = fork {
             reservation.reserve_fork(thread.to_owned())?;
@@ -103,6 +114,7 @@ impl Reservation {
             subscribing: HashSet::from([thread.to_owned()]),
             detach_lead: false,
             agent: None,
+            deliveries: None,
         }))))
     }
 
@@ -142,14 +154,14 @@ impl Reservation {
 
     /// The root refused the request or the caller already canceled its subscription.
     pub(crate) fn refused(mut self) {
-        if let Some(pending) = self.0.take() {
+        if let Some(pending) = self.withdraw() {
             pending.release();
         }
     }
 
     /// Wait for cleanup while keeping it tracked if the attempt is canceled.
     pub(crate) async fn rollback(mut self) {
-        if let Some(pending) = self.0.take() {
+        if let Some(pending) = self.withdraw() {
             let tasks = pending.service.dependencies().tasks.clone();
             if let Err(error) = tasks.spawn(pending.rollback()).await {
                 tracing::warn!(
@@ -177,7 +189,33 @@ impl Reservation {
         pending.registered.retain(|thread| !gone.contains(thread));
     }
 
-    /// The session now owns every remaining subscription.
+    /// Track exactly the routes a new binding is about to publish.
+    pub(super) fn stage_deliveries(
+        &mut self,
+        routes: &Arc<CodexRunRoutes>,
+        binding: &CodexRunBinding,
+        record: &CodexSessionRecord,
+    ) {
+        let pending = self.0.as_mut().expect("the adoption has not committed");
+        pending.deliveries = Some(PendingDeliveries {
+            routes: Arc::clone(routes),
+            binding: binding.clone(),
+            proxy: record.mcp_proxy().map(Arc::downgrade),
+        });
+    }
+
+    // Withdraw synchronously while the slot still belongs to this attempt.
+    fn withdraw(&mut self) -> Option<Pending> {
+        let pending = self.0.take()?;
+        if let Some(delivery) = &pending.deliveries {
+            delivery
+                .routes
+                .withdraw_adoption(&delivery.binding, delivery.proxy.as_ref());
+        }
+        Some(pending)
+    }
+
+    /// The session now owns every remaining subscription and delivery.
     pub(crate) fn commit(mut self) {
         if let Some(pending) = self.0.take() {
             pending.service.commit_registration(&pending.registered);
@@ -187,7 +225,7 @@ impl Reservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        if let Some(pending) = self.0.take() {
+        if let Some(pending) = self.withdraw() {
             let tasks = pending.service.dependencies().tasks.clone();
             tasks.spawn(pending.rollback());
         }

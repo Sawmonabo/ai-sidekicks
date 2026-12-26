@@ -216,13 +216,16 @@ impl CodexAskHandOff {
             Ok(params) => params,
             Err(reason) => return refuse(reason),
         };
-        if request.method == CodexRoutedMethod::ElicitationRequest
-            && let Some(proxy) = record.mcp_proxy()
-        {
+        let thread = read_non_empty_string(&params, "threadId");
+        let target = AgentHookTarget::for_ask(record, thread, &owner);
+        let proxy = if request.method == CodexRoutedMethod::ElicitationRequest {
+            record.mcp_proxy_for_thread(thread)
+        } else {
+            None
+        };
+        if let Some(proxy) = proxy {
             proxy.restore_server(&mut params, "serverName");
         }
-        let target =
-            AgentHookTarget::for_ask(record, read_non_empty_string(&params, "threadId"), &owner);
         let on_sent = observe_answer(target.as_ref(), request, &params);
         // An unsupported server request raises no card and is declined.
         if request.ask_kind == CodexAskKind::Question
@@ -239,7 +242,7 @@ impl CodexAskHandOff {
         let approval = match request.ask_kind {
             CodexAskKind::Approval => {
                 match self
-                    .read_approval(record, owner.run_id, request, &params)
+                    .read_approval(record, owner.run_id, request, &params, proxy)
                     .await
                 {
                     Ok(approval) => Some(approval),
@@ -463,6 +466,7 @@ impl CodexAskHandOff {
         run_id: RunId,
         request: &CodexInboundServerRequest,
         params: &Map<String, Value>,
+        proxy: Option<&crate::mcp::proxy::CodexProxy>,
     ) -> Result<CodexHeldApproval, CodexServerRequestDecision> {
         let changed_paths = read_non_empty_string(params, "itemId")
             .and_then(|item_id| record.delivery.changed_paths_by_item_id.get(item_id))
@@ -473,14 +477,8 @@ impl CodexAskHandOff {
         let read_params = params.clone();
         let background_work = Arc::clone(&self.dependencies.background_work);
         let line_shells = Arc::clone(&self.dependencies.delivery.dependencies.line_shells);
-        let mcp_tool = if request.method == CodexRoutedMethod::ElicitationRequest {
-            record
-                .mcp_proxy()
-                .and_then(|proxy| proxy.elicited_tool(params))
-        } else {
-            None
-        };
-        let (reading, mcp_tool) = self
+        let mcp_tool = proxy.and_then(|proxy| proxy.elicited_tool(params));
+        let (mut reading, mcp_tool) = self
             .dependencies
             .shell_lines
             .read(line_length, move |reader| {
@@ -500,9 +498,17 @@ impl CodexAskHandOff {
         if let Some(refusal) = reading.command_refusal {
             return Err(refuse(refusal.to_owned()));
         }
+        let turn_id = read_non_empty_string(params, "turnId");
+        if let ProviderAskAction::Tool { tool_name } = &mut reading.action
+            && let Some(tool) = mcp_tool.as_ref()
+            && let Some(turn) = turn_id
+            && let Some(exact) = proxy.and_then(|proxy| proxy.hook_spelling(turn, tool))
+        {
+            *tool_name = exact;
+        }
         Ok(CodexHeldApproval {
             mcp_tool,
-            turn_id: read_non_empty_string(params, "turnId").map(str::to_owned),
+            turn_id: turn_id.map(str::to_owned),
             run_id,
             action: reading.action,
             rule_scopes: reading.rule_scopes,
@@ -535,15 +541,6 @@ impl CodexAskHandOff {
                 .and_then(|(key, corrections)| corrections.remove(key))
         };
         let mcp_tool = approval.mcp_tool.take();
-        if let ProviderAskAction::Tool { tool_name } = &mut approval.action
-            && let Some(tool) = mcp_tool.as_ref()
-            && let Some(turn) = approval.turn_id.as_deref()
-            && let Some(exact) = record
-                .mcp_proxy()
-                .and_then(|proxy| proxy.hook_spelling(turn, tool))
-        {
-            *tool_name = exact;
-        }
         let action = approval.action.clone();
         let rule_scopes = std::mem::take(&mut approval.rule_scopes);
         let command_rule = approval.command_rule.take();

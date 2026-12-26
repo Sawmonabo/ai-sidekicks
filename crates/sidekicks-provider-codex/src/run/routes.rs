@@ -19,6 +19,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::callback_tools::tasks::BackgroundCalls;
+use sidekicks_provider::driver::mcp_server::status::McpBindingLifetime;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::Notify;
 
@@ -46,14 +47,16 @@ pub(crate) struct CodexRunBinding {
 /// helper's end can say it is that interrupt's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexHelperRoute {
+    /// The tool table the helper inherited, if this daemon witnessed it.
+    pub(crate) mcp_generation: Option<McpBindingLifetime>,
     /// The conversation's approval policy when this helper started.
     pub(crate) approval_policy: CodexApprovalPolicy,
     /// The session the helper runs in.
     pub(crate) session_id: SessionId,
     /// The role observed when Codex registered this helper.
     pub(crate) role: Option<String>,
-    /// Whether the engine accepted this run for work beyond absorbing its frames.
-    pub(crate) is_admitted: bool,
+    /// A helper can authorize work only while it owns this admitted run.
+    pub(crate) admission: Option<McpBindingLifetime>,
     /// The helper's own conversation, which its turns run on.
     pub(crate) thread_id: String,
     /// The provider turn confirmed by the start event or by the resume reply.
@@ -121,7 +124,7 @@ struct Routes {
     helpers: HashMap<RunId, CodexHelperRoute>,
     // A provider turn id can recur on a different service.
     turn_runs: HashMap<(SessionId, String), (String, CodexHookCallRun)>,
-    proxies: HashMap<SessionId, std::sync::Weak<crate::mcp::proxy::CodexProxy>>,
+    proxies: HashMap<SessionId, (String, std::sync::Weak<crate::mcp::proxy::CodexProxy>)>,
     // By session.
     goal_turn_claims: HashMap<SessionId, RunId>,
     goal_replaces: HashMap<SessionId, CodexGoalReplace>,
@@ -150,6 +153,17 @@ pub(crate) enum CodexHookRun {
 }
 
 impl Routes {
+    fn bind_proxy(&mut self, record: &CodexSessionRecord) {
+        if let Some(proxy) = record.mcp_proxy() {
+            self.proxies.insert(
+                record.session_id,
+                (record.thread_id.clone(), Arc::downgrade(proxy)),
+            );
+        } else {
+            self.proxies.remove(&record.session_id);
+        }
+    }
+
     // Check the whole conversation before looking at the turn. A second run or a
     // refused run retained to absorb frames must never grant access to this thread.
     fn helper_on(&self, session_id: SessionId, thread_id: &str) -> HelperLookup<'_> {
@@ -163,7 +177,11 @@ impl Routes {
         if matching.next().is_some() {
             return HelperLookup::Denied;
         }
-        if !route.is_admitted {
+        if !route
+            .admission
+            .as_ref()
+            .is_some_and(McpBindingLifetime::is_current)
+        {
             return HelperLookup::Refused(run_id, route.turn_id.as_deref());
         }
         HelperLookup::Admitted(run_id, route)
@@ -277,6 +295,60 @@ impl CodexRunRoutes {
         routes.output_schemas.remove(&run_id);
     }
 
+    /// Undo only the routes published by an adoption canceled before installation.
+    pub(crate) fn withdraw_adoption(
+        &self,
+        expected: &CodexRunBinding,
+        proxy: Option<&std::sync::Weak<crate::mcp::proxy::CodexProxy>>,
+    ) {
+        let mut routes = self.lock();
+        let session = expected.session_id;
+        if let Some(proxy) = proxy
+            && routes
+                .proxies
+                .get(&session)
+                .is_some_and(|(_, live)| live.ptr_eq(proxy))
+        {
+            routes.proxies.remove(&session);
+        }
+        let Routes {
+            bindings,
+            sessions,
+            helpers,
+            turn_runs,
+            output_speeds_for_turn,
+            output_schemas,
+            ..
+        } = &mut *routes;
+        turn_runs.retain(|(owner, _), (_, turn)| {
+            *owner != session || bindings.get(&turn.run_id) != Some(expected)
+        });
+        bindings.retain(|run, binding| {
+            if binding != expected {
+                return true;
+            }
+            sessions.remove(run);
+            output_speeds_for_turn.remove(run);
+            output_schemas.remove(run);
+            self.background_tasks.end_run(*run);
+            false
+        });
+        let mut released = Vec::new();
+        helpers.retain(|run, helper| {
+            if helper.session_id != session || helper.binding_id != expected.binding_id {
+                return true;
+            }
+            released.push((*run, helper.thread_id.clone()));
+            self.background_tasks.end_run(*run);
+            false
+        });
+        drop(routes);
+        self.hook_ready.notify_waiters();
+        for (run, thread) in released {
+            lock(&self.helper_holds).forget_thread(session, &thread, run);
+        }
+    }
+
     /// Forgets every route of a run that ended with no turn of it live.
     pub(crate) fn forget_turnless_run(&self, run_id: RunId) {
         self.forget_run(run_id);
@@ -328,11 +400,7 @@ impl CodexRunRoutes {
             .as_ref()
             .map(|settings| CodexBuiltInAccess::from_list(|name| settings.allows_tool(name)));
         let mut routes = self.lock();
-        if let Some(proxy) = record.mcp_proxy() {
-            routes
-                .proxies
-                .insert(record.session_id, Arc::downgrade(proxy));
-        }
+        routes.bind_proxy(record);
         routes.turn_runs.insert(
             (record.session_id, turn_id.to_owned()),
             (
@@ -349,16 +417,59 @@ impl CodexRunRoutes {
         self.hook_ready.notify_waiters();
     }
 
-    /// The current conversation's tool identities, held only for its lifetime.
+    /// Replace the listener after an in-place resume. Only a verified rejoin can
+    /// carry the same tool table to helpers known to have inherited it.
+    pub(crate) fn resume_proxy(
+        &self,
+        record: &mut CodexSessionRecord,
+        previous: Option<McpBindingLifetime>,
+    ) {
+        let mut routes = self.lock();
+        routes.bind_proxy(record);
+        let Some((previous, proxy)) = previous.zip(record.mcp_proxy()) else {
+            return;
+        };
+        let generation = proxy.generation();
+        let delivery = &mut record.delivery;
+        for child in delivery
+            .child_run_by_thread_id
+            .values_mut()
+            .chain(delivery.resting_helper_by_thread_id.values_mut())
+        {
+            if child.mcp_generation.as_ref() != Some(&previous) {
+                continue;
+            }
+            child.mcp_generation = Some(generation.clone());
+            if let Some(bound) = &child.bound
+                && let Some(route) = routes.helpers.get_mut(&bound.child_run_id)
+                && route.mcp_generation.as_ref() == Some(&previous)
+            {
+                route.mcp_generation = child.mcp_generation.clone();
+            }
+        }
+    }
+
+    /// A session's proxy can name calls only for its lead and verified helpers.
     pub(crate) fn proxy(
         &self,
         session_id: SessionId,
+        thread_id: &str,
     ) -> Option<Arc<crate::mcp::proxy::CodexProxy>> {
-        self.lock().proxies.get(&session_id)?.upgrade()
+        let routes = self.lock();
+        let (lead, proxy) = routes.proxies.get(&session_id)?;
+        let proxy = proxy.upgrade()?;
+        let matches = match routes.helper_on(session_id, thread_id) {
+            HelperLookup::Admitted(_, helper) => {
+                lead != thread_id && helper.mcp_generation.as_ref() == Some(&proxy.generation())
+            }
+            HelperLookup::Missing => lead == thread_id,
+            HelperLookup::Denied | HelperLookup::Refused(..) => false,
+        };
+        matches.then_some(proxy)
     }
 
-    /// The command's owner at a relayed start. When the executor omits the turn,
-    /// only a unique lead turn or a unique admitted helper can supply the caller.
+    /// The live owner of a command or tool call. Without a turn, every lead
+    /// turn must name the same run, or a single helper must own the thread.
     pub(crate) fn command_run(
         &self,
         session_id: SessionId,
@@ -369,17 +480,19 @@ impl CodexRunRoutes {
         let turn = if turn_id.is_some() {
             turn_id
         } else {
-            let mut leads = routes
-                .turn_runs
-                .iter()
-                .filter_map(|((session, turn), (thread, _))| {
-                    (*session == session_id && thread == thread_id).then_some(turn.as_str())
-                });
-            let lead = leads.next();
-            if leads.next().is_some() {
-                return None;
+            let mut leads =
+                routes
+                    .turn_runs
+                    .iter()
+                    .filter_map(|((session, turn), (thread, owner))| {
+                        (*session == session_id && thread == thread_id)
+                            .then_some((turn.as_str(), owner.run_id))
+                    });
+            match leads.next() {
+                Some((turn, run)) if leads.all(|(_, other)| other == run) => Some(turn),
+                Some(_) => return None,
+                None => None,
             }
-            lead
         };
         if turn.is_some_and(|id| id.trim().is_empty()) {
             return None;
@@ -506,7 +619,7 @@ impl CodexRunRoutes {
     pub(crate) fn retire_helper_run(&self, run_id: RunId) -> Option<CodexHelperRoute> {
         let route = self.lock().helpers.remove(&run_id)?;
         self.hook_ready.notify_waiters();
-        lock(&self.helper_holds).forget_thread(&route.thread_id);
+        lock(&self.helper_holds).forget_thread(route.session_id, &route.thread_id, run_id);
         self.background_tasks.end_run(run_id);
         Some(route)
     }

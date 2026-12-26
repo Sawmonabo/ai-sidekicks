@@ -429,6 +429,7 @@ impl AgentDispatch {
             background: AtomicBool::new(false),
         }));
         let call = McpToolCall {
+            hook: None,
             claimed: Some(claimed),
             dispatch: McpTaskDispatchIdentity {
                 command_id,

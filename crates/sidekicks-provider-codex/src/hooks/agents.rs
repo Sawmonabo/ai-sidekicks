@@ -16,6 +16,7 @@ use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::mcp_server::status::McpBindingLifetime;
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusSink as _;
 use sidekicks_provider::port::agent_hook::{
     AgentCommandScope, AgentHookRequest, AgentHookTools, matching_handlers,
@@ -69,8 +70,22 @@ struct SavedHelper {
 
 #[derive(Clone)]
 struct HookOwner {
+    conversation: String,
+    helper_admission: Option<McpBindingLifetime>,
     run_id: Option<RunId>,
     binding_id: Option<RuntimeBindingId>,
+}
+
+impl HookOwner {
+    // A lead can have multiple turns. A helper's admission pins both identities.
+    fn attribute(&mut self, run: RunId, binding: RuntimeBindingId) -> bool {
+        if self.helper_admission.is_some() {
+            return self.run_id == Some(run) && self.binding_id.as_ref() == Some(&binding);
+        }
+        self.run_id = Some(run);
+        self.binding_id = Some(binding);
+        true
+    }
 }
 
 fn kind(handler: &JsonRecord) -> &str {
@@ -445,7 +460,10 @@ impl CodexAgentHooks {
         let route = run_id.and_then(|run| routes.helper_route(run));
         let lead = lock(&self.lead_thread).clone();
         let binding_id = if let Some(route) = &route {
-            if !route.is_admitted
+            if !route
+                .admission
+                .as_ref()
+                .is_some_and(McpBindingLifetime::is_current)
                 || route.thread_id != thread_id
                 || route.session_id != self.session_id
             {
@@ -464,7 +482,7 @@ impl CodexAgentHooks {
             // Only the lead's own start can precede the thread and turn registrations.
             if event != "SessionStart"
                 || is_helper
-                || lead.is_some_and(|id| id != thread_id)
+                || lead.as_deref().is_some_and(|id| id != thread_id)
                 || input.contains_key("agent_type")
                 || input.contains_key("agent_id")
             {
@@ -472,7 +490,12 @@ impl CodexAgentHooks {
             }
             self.proxy.upgrade().and_then(|proxy| proxy.binding_id())
         };
-        let owner = HookOwner { run_id, binding_id };
+        let owner = HookOwner {
+            conversation: lead.unwrap_or_else(|| thread_id.to_owned()),
+            helper_admission: route.as_ref().and_then(|route| route.admission.clone()),
+            run_id,
+            binding_id,
+        };
         let helper = if is_helper {
             // The same row runs on the lead. Only a registered helper selects a definition.
             let Some(role) = route.and_then(|route| route.role) else {
@@ -519,7 +542,7 @@ impl CodexAgentHooks {
     }
 
     async fn fire(
-        &self,
+        self: &Arc<Self>,
         service: &CodexService,
         owner: HookOwner,
         helper: Option<&str>,
@@ -584,29 +607,51 @@ impl CodexAgentHooks {
             .agent_hooks
             .require_port()
             .map_err(|error| DriverError::Internal(Box::new(error)))?;
-        runner
-            .fire(AgentHookRequest {
-                session_id: self.session_id,
-                run_id: owner.run_id,
-                binding_id: owner.binding_id,
-                tools,
-                expanded_arguments,
-                provider: DESCRIPTOR.provider_id(),
-                provider_account_id: service
-                    .provider_account_id()
-                    .unwrap_or_else(|| self.account.clone()),
-                model: input
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&self.model)
-                    .to_owned(),
-                working_folder: self.working_folder.clone(),
-                command_environment: Arc::clone(&self.command_environment),
-                handlers,
-                input,
-                cancel,
-            })
-            .await
+        // Recovery can keep these handlers while handing the root to a checked
+        // fork. A pending job belongs to the original root and registration only.
+        let hooks = Arc::downgrade(self);
+        let conversation = owner.conversation;
+        let admission = owner.helper_admission;
+        let request = AgentHookRequest {
+            session_id: self.session_id,
+            run_id: owner.run_id,
+            binding_id: owner.binding_id,
+            tools,
+            expanded_arguments,
+            provider: DESCRIPTOR.provider_id(),
+            provider_account_id: self.account.clone(),
+            is_current: Arc::new(move |account| {
+                if admission
+                    .as_ref()
+                    .is_some_and(|helper| !helper.is_current())
+                {
+                    return false;
+                }
+                let Some(hooks) = hooks.upgrade() else {
+                    return false;
+                };
+                let current = lock(&hooks.lead_thread);
+                if current.as_ref().is_some_and(|root| root != &conversation) {
+                    return false;
+                }
+                drop(current);
+                hooks.external.upgrade().is_some()
+                    && hooks.proxy.upgrade().is_some_and(|proxy| {
+                        proxy.origin().is_some_and(|(owner, _)| owner == account) && proxy.is_live()
+                    })
+            }),
+            model: input
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or(&self.model)
+                .to_owned(),
+            working_folder: self.working_folder.clone(),
+            command_environment: Arc::clone(&self.command_environment),
+            handlers,
+            input,
+            cancel,
+        };
+        runner.fire(request).await
     }
 }
 
@@ -685,7 +730,6 @@ fn gate_row(event: &str, helper: bool) -> CodexHookRow {
 pub(crate) struct AgentHookTarget {
     hooks: Arc<CodexAgentHooks>,
     service: Arc<CodexService>,
-    conversation: String,
     owner: HookOwner,
     helper: Option<(String, String)>,
     model: String,
@@ -702,10 +746,14 @@ impl AgentHookTarget {
         }
         let hooks = record.thread_settings.agent_hooks.as_ref()?;
         let mut owner = HookOwner {
+            conversation: record.thread_id.clone(),
+            helper_admission: None,
             run_id: record.sole_active_run(),
             binding_id: record.binding_id.clone(),
         };
         let helper = if let Some(thread) = thread_id.filter(|thread| *thread != record.thread_id) {
+            // A restored role alone cannot authorize a saved handler on a new listener.
+            record.mcp_proxy_for_thread(Some(thread))?;
             let child = record
                 .delivery
                 .child_run_by_thread_id
@@ -713,26 +761,33 @@ impl AgentHookTarget {
                 .or_else(|| record.delivery.resting_helper_by_thread_id.get(thread))?;
             let role = child.role.as_ref()?;
             hooks.helpers.get(role)?;
-            owner.run_id = Some(child.admitted_run?);
+            let admission = child.admission.as_ref()?;
+            owner.run_id = Some(admission.run_id);
+            owner.helper_admission = Some(admission.lifetime());
             owner.binding_id = Some(child.binding_id.clone());
             Some((role.clone(), thread.to_owned()))
         } else {
             hooks.lead.as_ref()?;
             None
         };
-        let model = record
-            .thread_settings
-            .helper_definition(helper.as_ref().map(|(role, _)| role.as_str()))
-            .and_then(|definition| definition.model.as_ref())
-            .map_or_else(
-                || record.thread_settings.model.clone(),
-                |model| model.as_str().to_owned(),
-            );
+        let model = helper
+            .as_ref()
+            .and_then(|(role, thread)| {
+                record
+                    .delivery
+                    .helper_models
+                    .get(thread)
+                    .cloned()
+                    .or_else(|| {
+                        let definition = record.thread_settings.helper_definition(Some(role))?;
+                        Some(definition.model.as_ref()?.as_str().to_owned())
+                    })
+            })
+            .unwrap_or_else(|| record.thread_settings.model.clone());
         Some(Self {
             model,
             hooks: Arc::clone(hooks),
             service: Arc::clone(&record.service),
-            conversation: record.thread_id.clone(),
             owner,
             helper,
         })
@@ -746,14 +801,10 @@ impl AgentHookTarget {
         owner: &crate::server_requests::CodexAskOwner,
     ) -> Option<Self> {
         let mut target = Self::on(record, thread_id)?;
-        if target.helper.is_some() && target.owner.run_id != Some(owner.run_id) {
-            return None;
-        }
-        target.owner = HookOwner {
-            run_id: Some(owner.run_id),
-            binding_id: Some(owner.binding_id.clone()),
-        };
-        Some(target)
+        target
+            .owner
+            .attribute(owner.run_id, owner.binding_id.clone())
+            .then_some(target)
     }
 
     /// Codex sends `SessionEnd` only on the root conversation. Each retained helper's handlers
@@ -777,8 +828,9 @@ impl AgentHookTarget {
 
     /// Fires the notification for an agent whose turn returned control to its caller.
     pub(crate) fn notify_idle(mut self, ended: RunId, binding: RuntimeBindingId) {
-        self.owner.binding_id = Some(binding);
-        self.owner.run_id = Some(ended);
+        if !self.owner.attribute(ended, binding) {
+            return;
+        }
         self.notify(
             "Notification",
             json!({"notification_type":"idle_prompt","message":"Waiting for input."}),
@@ -805,7 +857,10 @@ impl AgentHookTarget {
         let Value::Object(mut input) = input else {
             return;
         };
-        input.insert("session_id".to_owned(), Value::from(self.conversation));
+        input.insert(
+            "session_id".to_owned(),
+            Value::from(self.owner.conversation.as_str()),
+        );
         input.insert(
             "cwd".to_owned(),
             Value::from(self.hooks.working_folder.to_string_lossy().as_ref()),

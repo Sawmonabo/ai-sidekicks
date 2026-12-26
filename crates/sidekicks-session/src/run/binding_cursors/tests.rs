@@ -166,6 +166,7 @@ async fn a_relaunch_dropped_before_its_record_ends_the_writes_waiting_on_its_bin
     harness
         .cursors
         .record_relaunch(RuntimeBindingRelaunch {
+            live_route: Default::default(),
             predecessor_id: leg.id.clone(),
             binding_id: minted.clone(),
             resume_handle: "conversation-2".to_owned(),

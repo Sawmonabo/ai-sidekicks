@@ -5,6 +5,7 @@
 //! is denied, so no agent wakes it around the hold.
 
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 use serde::Serialize;
 use serde::ser::{SerializeMap, Serializer};
@@ -125,7 +126,7 @@ pub(crate) struct ClaudeRunPauses {
     /// Each session's lead pause and the run it stops; a lead holds no callback.
     lead_pauses: HookPauses<SessionId, RunId, ()>,
     /// Each paused helper, by session and agent id, and its held callbacks.
-    helper_pauses: HookPauses<(SessionId, String), (), ClaudeHeldCallback>,
+    helper_pauses: HookPauses<(SessionId, String), Arc<OnceLock<()>>, ClaudeHeldCallback>,
     /// The stopped helpers, whose tool uses are denied.
     stopped_helpers: ClaudeStoppedHelpers,
     /// The one renewal job standing for each held helper, by session and agent id.
@@ -147,7 +148,7 @@ impl ClaudeRunPauses {
             (*session_id, agent_id.to_owned()),
             *session_id,
             PausedRole::Helper,
-            (),
+            Arc::default(),
         );
     }
 
@@ -180,25 +181,28 @@ impl ClaudeRunPauses {
     /// Holds the helper `agent_id` an interrupt ended at its next tool call, as a pause does. The
     /// pause is marked as already in effect, so the first held call reports no `paused` on a run
     /// the interrupt already ended.
-    pub(crate) fn hold_interrupted_helper(&mut self, session_id: &SessionId, agent_id: &str) {
+    pub(crate) fn hold_interrupted_helper(
+        &mut self,
+        session_id: &SessionId,
+        agent_id: &str,
+    ) -> Arc<OnceLock<()>> {
         let helper = (*session_id, agent_id.to_owned());
-        self.helper_pauses
-            .pause(helper.clone(), *session_id, PausedRole::Helper, ());
+        self.pause_helper(session_id, agent_id);
         self.helper_pauses.mark_taken_effect(&helper);
+        self.interrupt_report(session_id, agent_id)
     }
 
-    /// Claims the interrupted helper's event. A subtree stop during this hold must not repeat it.
-    pub(crate) fn mark_helper_interrupt(&mut self, session_id: &SessionId, agent_id: &str) -> bool {
+    /// A subtree stop shares an interrupt's report for the same hold. Both may
+    /// finish after the hold ends. A later hold has its own report.
+    pub(crate) fn interrupt_report(
+        &self,
+        session_id: &SessionId,
+        agent_id: &str,
+    ) -> Arc<OnceLock<()>> {
         self.helper_pauses
-            .report_effect(&(*session_id, agent_id.to_owned()))
-            .is_some()
-    }
-
-    /// Whether a subtree stop follows a helper interrupt in the same hold.
-    pub(crate) fn has_reported_interrupt(&self, session_id: &SessionId, agent_id: &str) -> bool {
-        self.helper_pauses
-            .reported(&(*session_id, agent_id.to_owned()))
-            .is_some()
+            .get(&(*session_id, agent_id.to_owned()))
+            .map(|pause| Arc::clone(pause.detail()))
+            .unwrap_or_default()
     }
 
     /// Whether a pause holds the helper `agent_id`, the person's pause or an interrupt's hold.

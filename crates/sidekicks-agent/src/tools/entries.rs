@@ -7,15 +7,15 @@
 //! change. A spawn holds its entry's guard, so the entry leaves the table when the spawn drops, and
 //! every call and standing stream the spawn's process left open ends with it. A spawn that adopts
 //! a conversation the provider kept from an earlier start of the daemon also answers, while it
-//! holds its adoption, each other conversation of its session with no live entry whose request
-//! presents the secret the daemon's key derives for that conversation's path; the adoption keeps
-//! those conversations' closes, so each is a client of its own.
+//! holds its adoption, earlier clients authenticated by the same agent's key. Their stream
+//! closes remain separate even when several conversations belong to one agent.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
@@ -25,9 +25,9 @@ use sidekicks_provider::driver::callback_tool::CallbackToolDispatcher;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::port::hook_tool_server::HookToolServer;
 use sidekicks_provider::port::tool_server_route::{
-    BrowserToolSwitch, FrontedConnection, FrontedServer, ToolServerProxy,
+    BrowserToolSwitch, FrontedConnection, ToolServerConversation, ToolServerOpening,
+    ToolServerOwner, ToolServerProxy, ToolServerSpawn,
 };
-use sidekicks_provider::port::tool_server_route::{ToolServerConversation, ToolServerSpawn};
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::Notify;
@@ -35,6 +35,8 @@ use tokio::sync::Notify;
 use crate::tools::group::{BrowserTools, ToolGroupLoading};
 use crate::tools::secret_key::ToolServerSecretKey;
 use crate::tools::server::ToolServerPath;
+
+mod registration;
 
 /// Names what a listing mark's tag is drawn for, so it is never another hash of a server's secret.
 const LISTING_MARK_CONTEXT: &str = "ai-sidekicks tool server listing mark";
@@ -45,8 +47,8 @@ type SpawnKey = (SessionId, ToolServerConversation);
 /// The live entries by the conversation each spawn runs.
 type EntryMap = Mutex<HashMap<SpawnKey, Arc<ToolServerEntry>>>;
 
-/// The live adoptions by the session each answers for.
-type AdoptionMap = Mutex<HashMap<SessionId, ToolServerAdoption>>;
+/// An independent agent can hold a conversation alongside the lead in the same session.
+type AdoptionMap = Mutex<HashMap<SessionId, HashMap<AgentId, ToolServerAdoption>>>;
 
 /// The closes an adoption's earlier conversations asked for, one row a conversation and server,
 /// made at its first standing stream or close.
@@ -54,6 +56,8 @@ type AdoptedStreamCloses = Mutex<Vec<AdoptedClientCloses>>;
 
 /// A spawn that answers its session's earlier conversations on the servers it opened.
 struct ToolServerAdoption {
+    /// Only the nonce kept on this conversation's binding can reattach.
+    previous: ToolServerConversation,
     /// The adopting spawn's entry, which answers them.
     entry: Arc<ToolServerEntry>,
     /// The key their secrets are derived from.
@@ -159,6 +163,8 @@ pub(crate) enum StandingStreamEvent {
 
 /// One session spawn's entry, across every tool server it opened.
 pub struct ToolServerEntry {
+    /// A listener's registration. In-process channels have no external clients.
+    pub(super) owner: Option<ToolServerOwner>,
     /// The provider the spawn runs.
     provider: ProviderId,
     /// The agents this conversation may address through the bridge.
@@ -201,11 +207,12 @@ pub struct ToolServerEntries {
 /// A spawn's hold on its adoption: dropping it takes the adoption out of the table, unless a later
 /// spawn of the session adopted there already.
 #[must_use = "dropping the guard takes the spawn's adoption out of the table"]
-pub struct ToolServerAdoptionGuard {
+pub(super) struct ToolServerAdoptionGuard {
     /// The table the adoption sits in.
     adoptions: Weak<AdoptionMap>,
-    /// The session it answers for.
+    /// The session and agent that supplied this registration.
     session_id: SessionId,
+    agent_id: AgentId,
     /// The adopting entry, to tell this adoption from a later one under the same key.
     entry: Weak<ToolServerEntry>,
 }
@@ -215,6 +222,8 @@ pub struct ToolServerAdoptionGuard {
 /// replaced it already.
 #[must_use = "dropping the guard takes the spawn's entry out of the table"]
 pub struct ToolServerEntryGuard {
+    /// The earlier clients the listener reattached at acceptance, if any.
+    adoption: Arc<Mutex<Option<ToolServerAdoptionGuard>>>,
     /// The table the entry sits in.
     entries: Weak<EntryMap>,
     /// Where it sits.
@@ -269,6 +278,22 @@ impl ToolServerEntries {
         spawn: ToolServerSpawn,
         servers: Vec<(&'static str, BearerToken)>,
     ) -> ToolServerEntryGuard {
+        let (entry, guard) = self.prepare(spawn, servers, None, ToolServerOpening::New);
+        let previous = lock(&self.entries).insert(guard.key, entry);
+        if let Some(previous) = previous {
+            previous.end();
+        }
+        guard
+    }
+
+    // A held route prepares its replacement without publishing a new dispatcher.
+    fn prepare(
+        &self,
+        spawn: ToolServerSpawn,
+        servers: Vec<(&'static str, BearerToken)>,
+        owner: Option<ToolServerOwner>,
+        opening: ToolServerOpening<'_>,
+    ) -> (Arc<ToolServerEntry>, ToolServerEntryGuard) {
         let key = (spawn.session_id, spawn.conversation);
         let servers = servers
             .into_iter()
@@ -284,11 +309,17 @@ impl ToolServerEntries {
             bridge.allows_page_tools &= group.builtins().iter().all(|tool| {
                 group.loading(&tool.name) == ToolGroupLoading::UpFront || allowed(&tool.name)
             });
+            // A turn in progress keeps its original listing until the pending
+            // browser switch can be applied at the next turn boundary.
+            if let ToolServerOpening::Rejoin(previous) = opening {
+                return previous.browser.clone();
+            }
             self.browser_settings
                 .as_ref()
                 .map(|settings| Arc::new(BrowserToolSwitch::new(settings)))
         });
         let entry = Arc::new(ToolServerEntry {
+            owner,
             provider: spawn.provider,
             browser,
             bridge: Box::new(bridge),
@@ -300,37 +331,47 @@ impl ToolServerEntries {
             stream_changes: Notify::new(),
         });
         let guard = ToolServerEntryGuard {
+            adoption: Arc::default(),
             entries: Arc::downgrade(&self.entries),
             key,
             entry: Arc::downgrade(&entry),
         };
-        let previous = lock(&self.entries).insert(key, entry);
-        if let Some(previous) = previous {
-            previous.end();
-        }
-        guard
+        (entry, guard)
     }
 
-    /// Makes the live entry of `session_id`'s `conversation` answer each other conversation of
-    /// its session that has no live entry, on the servers it opened, for a request presenting
-    /// the secret `key` derives for that conversation's path, replacing the session's earlier
-    /// adoption; `None` when no entry runs that conversation. The adoption leaves when the
-    /// returned guard drops.
-    pub fn adopt(
+    /// Admit an earlier client only under this agent's key. A second registration
+    /// for the same agent must wait until the prior conversation releases its claim.
+    pub(super) fn adopt(
         &self,
         session_id: SessionId,
+        agent_id: AgentId,
         conversation: ToolServerConversation,
+        previous: ToolServerConversation,
         key: Arc<ToolServerSecretKey>,
     ) -> Option<ToolServerAdoptionGuard> {
         let entry = Arc::clone(lock(&self.entries).get(&(session_id, conversation))?);
+        if entry
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.agent_id != agent_id)
+        {
+            return None;
+        }
+        let mut adoptions = lock(&self.adoptions);
+        let owners = adoptions.entry(session_id).or_default();
+        if owners.contains_key(&agent_id) {
+            return None;
+        }
         let guard = ToolServerAdoptionGuard {
             adoptions: Arc::downgrade(&self.adoptions),
             session_id,
+            agent_id,
             entry: Arc::downgrade(&entry),
         };
-        lock(&self.adoptions).insert(
-            session_id,
+        owners.insert(
+            agent_id,
             ToolServerAdoption {
+                previous,
                 entry,
                 key,
                 stream_closes: Arc::default(),
@@ -360,32 +401,37 @@ impl ToolServerEntries {
         path: &ToolServerPath,
         authorization: Option<&[u8]>,
     ) -> Option<ToolServerClient> {
-        if let Some(entry) = lock(&self.entries).get(&(path.session_id, path.conversation)) {
+        let own = lock(&self.entries)
+            .get(&(path.session_id, path.conversation))
+            .cloned();
+        let client = if let Some(entry) = own {
             let server = entry.server(&path.server_name)?;
-            return server
+            server
                 .token
                 .admits(authorization)
-                .then(|| ToolServerClient {
-                    entry: Arc::clone(entry),
+                .then_some(ToolServerClient {
+                    entry,
                     server,
                     closes: ClientClosesPlace::OwnConversation,
-                });
-        }
-        let adoptions = lock(&self.adoptions);
-        let adoption = adoptions.get(&path.session_id)?;
-        let server = adoption.entry.server(&path.server_name)?;
-        adoption
-            .key
-            .secret_of(path)
-            .admits(authorization)
-            .then(|| ToolServerClient {
+                })?
+        } else {
+            // Authenticate the issuing agent before looking up any server, including
+            // built-ins with names shared across all conversations.
+            let adoptions = lock(&self.adoptions);
+            let adoption = adoptions.get(&path.session_id)?.values().find(|owner| {
+                owner.previous == path.conversation
+                    && owner.key.secret_of(path).admits(authorization)
+            })?;
+            ToolServerClient {
                 entry: Arc::clone(&adoption.entry),
-                server,
+                server: adoption.entry.server(&path.server_name)?,
                 closes: ClientClosesPlace::Adopted(AdoptedClient {
                     conversation: path.conversation,
                     stream_closes: Arc::clone(&adoption.stream_closes),
                 }),
-            })
+            }
+        };
+        client.entry.is_current(&path.server_name).then_some(client)
     }
 
     /// Tells every live spawn of `session_id` that opened the tool server `server_name` that its
@@ -401,108 +447,16 @@ impl ToolServerEntries {
     }
 }
 
-impl ToolServerEntryGuard {
-    /// A handle to this spawn, which cannot keep it alive after its guard drops.
-    pub(super) fn registration(&self) -> ServerRegistration {
-        ServerRegistration {
-            key: self.key,
-            entry: self.entry.clone(),
-        }
-    }
-
-    /// The switch of this entry alone, retained by the provider between turns.
-    pub(super) fn browser(&self) -> Option<Arc<BrowserToolSwitch>> {
-        self.entry.upgrade()?.browser.clone()
-    }
-
-    /// Applies the browser switch to a client that re-lists on a notice.
-    pub(super) fn refresh_browser_tools(&self) {
-        if let Some(entry) = self.entry.upgrade()
-            && entry.browser.as_ref().is_some_and(|switch| switch.apply())
-        {
-            entry.raise_tools_changed(DAEMON_TOOL_SERVER_NAME);
-        }
-    }
-}
-
-/// Installs only the declarations selected by a driver for one live conversation.
-pub(super) struct ServerRegistration {
-    key: SpawnKey,
-    entry: Weak<ToolServerEntry>,
-}
-
-impl ServerRegistration {
-    /// The grant behind this spawn's external path, without extending its lifetime.
-    pub(super) fn connection(&self, name: &str) -> Option<Weak<dyn FrontedConnection>> {
-        let server = self.entry.upgrade()?.server(name)?;
-        server.external.as_ref().map(Arc::downgrade)
-    }
-
-    /// Include the provider, place and scope in the listener's grant or in-process name.
-    pub(super) fn path(
-        &self,
-        server: &FrontedServer,
-        mut digest: blake3::Hasher,
-    ) -> ToolServerPath {
-        serde_json::to_writer(&mut digest, &server.binding).expect("a server binding writes");
-        ToolServerPath {
-            session_id: self.key.0,
-            conversation: self.key.1,
-            server_name: digest.finalize().to_hex().to_string(),
-        }
-    }
-
-    /// Replaces this spawn's previous external servers together, preserving the daemon entries.
-    pub(super) fn replace(
-        &self,
-        proxy: &dyn ToolServerProxy,
-        servers: Vec<(FrontedServer, ToolServerPath, BearerToken)>,
-        preserved: &[String],
-    ) {
-        let Some(entry) = self.entry.upgrade() else {
-            return;
-        };
-        let mut kept = preserved.to_vec();
-        let additions: Vec<_> = servers
-            .into_iter()
-            .filter_map(|(server, path, token)| {
-                if let Some(existing) = entry.server(&path.server_name)
-                    && existing.token.admits(Some(token.header_value().as_bytes()))
-                    && existing
-                        .external
-                        .as_ref()
-                        .is_some_and(|external| external.matches(&server))
-                {
-                    kept.push(path.server_name);
-                    return None;
-                }
-                let weak = self.entry.clone();
-                let name = path.server_name.clone();
-                let changed = Arc::new(move || {
-                    if let Some(entry) = weak.upgrade() {
-                        entry.raise_tools_changed(&name);
-                    }
-                });
-                let connection = proxy.bind(self.key.0, server, changed);
-                Some(OpenedServer::new(path.server_name, token, Some(connection)))
-            })
-            .collect();
-        let mut live = lock(&entry.servers);
-        live.retain(|server| {
-            if server.external.is_none() || kept.contains(&server.name) {
-                return true;
-            }
-            if let Some(external) = &server.external {
-                external.retire();
-            }
-            false
-        });
-        live.extend(additions);
-        entry.stream_changes.notify_waiters();
-    }
-}
-
 impl ToolServerEntry {
+    /// Recheck the original registration after any wait before dispatch.
+    pub(super) fn is_current(&self, server: &str) -> bool {
+        !self.has_ended.load(Ordering::Acquire)
+            && self
+                .owner
+                .as_ref()
+                .is_none_or(|owner| (owner.is_current)(server))
+    }
+
     fn end(&self) {
         if !self.has_ended.swap(true, Ordering::AcqRel) {
             self.end_wakes.notify_waiters();
@@ -720,10 +674,16 @@ impl Drop for ToolServerAdoptionGuard {
             return;
         };
         let mut adoptions = lock(&adoptions);
-        if adoptions
-            .get(&self.session_id)
+        let Some(owners) = adoptions.get_mut(&self.session_id) else {
+            return;
+        };
+        if owners
+            .get(&self.agent_id)
             .is_some_and(|live| Weak::ptr_eq(&Arc::downgrade(&live.entry), &self.entry))
         {
+            owners.remove(&self.agent_id);
+        }
+        if owners.is_empty() {
             adoptions.remove(&self.session_id);
         }
     }

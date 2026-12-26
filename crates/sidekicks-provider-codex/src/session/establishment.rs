@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use serde_json::Map;
 use serde_json::value::RawValue;
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::session::id::SessionId;
@@ -17,7 +18,7 @@ use sidekicks_provider::driver::session_control::{
     CreateSessionParams, DriverResumeResult, ProviderSessionHandle, ResumeSessionParams,
 };
 use sidekicks_provider::port::reviewer_denial::ReviewerDenialPort;
-use sidekicks_provider::port::tool_server_route::ToolServerRoute;
+use sidekicks_provider::port::tool_server_route::{ToolServerOpening, ToolServerRoute};
 use sidekicks_provider::process_identity::ProviderProcessIds as _;
 use sidekicks_provider::process_registry::ProviderProcessRegistry;
 use sidekicks_provider::run::posture::ExecutionPostureService;
@@ -66,7 +67,10 @@ use crate::session::level_fallback::{CodexProfileFallback, read_codex_profile_fa
 use crate::session::owed_turn_ends::{end_owed_codex_helper_turn, end_owed_codex_turns};
 use crate::session::slots::CodexSessionSlots;
 use crate::session::state::{CodexEstablishedConversation, CodexSessionRecord};
-use crate::thread::settings::tool_servers::{ChangedToolRoute, CodexDaemonToolServers};
+use crate::thread::settings::tool_servers::recovery::live_route;
+use crate::thread::settings::tool_servers::{
+    ChangedToolRoute, CodexDaemonToolServers, CodexToolHost,
+};
 use crate::thread::settings::{
     CodexServiceTierChange, CodexThreadSettings, compose_codex_thread_start_params,
     set_codex_project_config,
@@ -449,12 +453,14 @@ impl CodexSessionEstablishment {
             .open_tool_servers(
                 &service,
                 params.session_id,
+                params.agent_id,
                 CodexCallbackTools::new(
                     params.callback_tools.as_deref(),
                     &params.agent_pack,
                     settings.agent_settings.as_ref(),
                     params.on_mcp_server_status.clone(),
                 ),
+                ToolServerOpening::New,
             )
             .await?;
         crate::hooks::agents::prepare(
@@ -570,6 +576,9 @@ impl CodexSessionEstablishment {
                     cause: None,
                 })?;
             call.check()?;
+            if let Some(opened) = &mut record.daemon_tool_servers {
+                opened.accept(false)?;
+            }
             Ok::<_, CodexError>((fallback, version))
         }
         .await;
@@ -585,6 +594,8 @@ impl CodexSessionEstablishment {
         // `id` is the resume key; `sessionId` groups a thread tree, so the two differ.
         let mut runtime_metadata = Map::new();
         home.keep_in(&mut runtime_metadata);
+        live_route(&record, &thread.id, record.daemon_tool_servers.as_ref())
+            .apply(&mut runtime_metadata);
         let handle = ProviderSessionHandle {
             provider_session_id: thread.session_id,
             resume_handle: thread.id,
@@ -766,33 +777,44 @@ impl CodexSessionEstablishment {
         &self,
         service: &Arc<CodexService>,
         session_id: SessionId,
+        agent_id: AgentId,
         callback_tools: CodexCallbackTools,
+        opening: ToolServerOpening<'_>,
     ) -> Result<Option<CodexDaemonToolServers>, CodexError> {
         CodexDaemonToolServers::open(
-            &self.dependencies.tool_server_route,
-            &self.dependencies.callback_tool_host,
-            &self.dependencies.hook_tools,
+            CodexToolHost {
+                route: &self.dependencies.tool_server_route,
+                host: &self.dependencies.callback_tool_host,
+                hooks: &self.dependencies.hook_tools,
+            },
             service,
             session_id,
+            agent_id,
             callback_tools,
+            opening,
         )
         .await
     }
 
-    // Replaces the record's adopted entries with ones opened for its conversation loaded anew, so
-    // the addresses an earlier start of the daemon gave the session are answered no longer.
+    // A cold load or new fork must not re-admit addresses from a previous daemon.
     async fn reopen_tool_servers(
         &self,
         record: &mut CodexSessionRecord,
         service: &Arc<CodexService>,
     ) -> Result<(), CodexError> {
+        let callbacks = record.callback_tools();
         let Some(adopted) = record.daemon_tool_servers.take() else {
             return Ok(());
         };
-        let callback_tools = adopted.callback_tools.clone();
         adopted.rollback();
         record.daemon_tool_servers = self
-            .open_tool_servers(service, record.session_id, callback_tools)
+            .open_tool_servers(
+                service,
+                record.session_id,
+                record.lead_agent_id,
+                callbacks,
+                ToolServerOpening::New,
+            )
             .await?;
         Ok(())
     }

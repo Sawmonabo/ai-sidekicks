@@ -574,7 +574,7 @@ impl SessionDirectoryProviderPort {
             .deps
             .binding_cursors
             .take_driver_relaunch(session_id, &provider);
-        let (binding_id, resume_handle, spawned_version, runs) = match result {
+        let (binding_id, resume_handle, spawned_version, runs, live_route) = match result {
             DriverResumeResult::Failed {
                 recovery_condition,
                 failure,
@@ -605,8 +605,8 @@ impl SessionDirectoryProviderPort {
                 resume_handle,
                 spawned_version,
                 runs,
-                ..
-            } => (binding_id, resume_handle, spawned_version, runs),
+                live_route,
+            } => (binding_id, resume_handle, spawned_version, runs, live_route),
         };
         // The leg the opening continued, read again only for a relaunch that opened nothing.
         let (opened, predecessor) = match opened {
@@ -694,6 +694,7 @@ impl SessionDirectoryProviderPort {
         self.deps
             .binding_cursors
             .record_relaunch(RuntimeBindingRelaunch {
+                live_route,
                 predecessor_id: predecessor.id,
                 binding_id,
                 resume_handle: resume_handle.as_str().to_owned(),

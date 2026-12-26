@@ -295,7 +295,6 @@ pub(crate) fn register_tool_server(
             .register(Arc::new(AgentToolServerRoute::new(
                 Arc::clone(&entries),
                 listener.port(),
-                listener.moved_from(),
                 Arc::new(key),
                 session_tools,
             )))?;

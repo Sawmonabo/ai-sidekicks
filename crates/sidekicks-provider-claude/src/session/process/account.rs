@@ -4,7 +4,7 @@
 //! on.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_std::mutex_lock::lock;
@@ -24,6 +24,8 @@ pub(crate) struct ClaudeProcessAccount(Arc<Mutex<ClaudeProcessSignIn>>);
 #[derive(Debug, Default)]
 struct ClaudeProcessSignIn {
     launch_account: Option<ProviderAccountId>,
+    // A queued event loses authority permanently on a move, even a move back.
+    admission: Arc<()>,
     provider_account_id: Option<ProviderAccountId>,
     account_before_moves: Option<ProviderAccountId>,
     moves: VecDeque<(u64, ProviderAccountId)>,
@@ -34,6 +36,7 @@ impl ClaudeProcessAccount {
     pub(crate) fn new(provider_account_id: Option<ProviderAccountId>) -> Self {
         Self(Arc::new(Mutex::new(ClaudeProcessSignIn {
             launch_account: provider_account_id.clone(),
+            admission: Arc::new(()),
             account_before_moves: provider_account_id.clone(),
             provider_account_id,
             moves: VecDeque::new(),
@@ -49,6 +52,15 @@ impl ClaudeProcessAccount {
     /// The account the process runs on now.
     pub(crate) fn read(&self) -> Option<ProviderAccountId> {
         lock(&self.0).provider_account_id.clone()
+    }
+
+    /// Capture the account and this uninterrupted period of work on it together.
+    pub(crate) fn admission(&self) -> Option<(ProviderAccountId, Weak<()>)> {
+        let account = lock(&self.0);
+        Some((
+            account.provider_account_id.clone()?,
+            Arc::downgrade(&account.admission),
+        ))
     }
 
     /// The account the process ran on at `at_ms`, in Unix milliseconds.
@@ -74,6 +86,7 @@ impl ClaudeProcessAccount {
         sign_in
             .moves
             .push_back((read_unix_time_ms(), provider_account_id.clone()));
+        sign_in.admission = Arc::new(());
         sign_in.provider_account_id = Some(provider_account_id);
     }
 }

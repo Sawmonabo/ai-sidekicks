@@ -343,6 +343,7 @@ impl McpTaskHandleSink for CountingSink {
 /// A call of the `track` tool on the `tracker` server, made by a new run.
 pub(super) fn track_call() -> McpToolCall {
     McpToolCall {
+        hook: None,
         claimed: None,
         dispatch: track_dispatch(),
         arguments: None,

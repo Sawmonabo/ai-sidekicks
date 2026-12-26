@@ -8,7 +8,7 @@
 //! waiter waits on the transition's settle cell, then reads the slot again.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::ports::DriverPorts;
@@ -27,8 +27,40 @@ pub(crate) type ClaudePredecessorExited = Arc<dyn Fn(Arc<LiveClaudeSession>) + S
 #[derive(Default)]
 struct SlotTable {
     by_session: HashMap<SessionId, ClaudeSessionSlot>,
+    // An interrupt can outlive a process close, but not its replacement.
+    interrupts: HashMap<SessionId, Weak<()>>,
     // Sessions whose rewind predecessor exited while the fork held the slot.
     exited_predecessors: HashSet<SessionId>,
+}
+
+/// A live process observed before sending an interrupt.
+pub(crate) struct ClaudeInterruptSlot {
+    table: Weak<Mutex<SlotTable>>,
+    session_id: SessionId,
+    admission: Arc<()>,
+}
+
+impl ClaudeInterruptSlot {
+    /// An establishing slot may already have rebound its conversation. Installation
+    /// permanently retires this observation, even if the successor also exits.
+    pub(crate) fn is_current(&self, closing: bool) -> bool {
+        let Some(table) = self.table.upgrade() else {
+            return false;
+        };
+        let table = lock(&table);
+        if !table
+            .interrupts
+            .get(&self.session_id)
+            .is_some_and(|current| current.ptr_eq(&Arc::downgrade(&self.admission)))
+        {
+            return false;
+        }
+        match table.by_session.get(&self.session_id) {
+            Some(ClaudeSessionSlot::Live { .. }) => true,
+            Some(ClaudeSessionSlot::Closing { .. }) | None => closing,
+            _ => false,
+        }
+    }
 }
 
 /// One slot per session, shared by every transition and the guards that settle them.
@@ -117,6 +149,32 @@ pub(crate) struct ClaudeSlotClose {
 }
 
 impl ClaudeSessionSlots {
+    /// Observe only the original live slot. A failed rewind can restore that
+    /// same process without granting its interrupts to another.
+    pub(crate) fn observe_interrupt(
+        &self,
+        live: &Arc<LiveClaudeSession>,
+    ) -> Option<ClaudeInterruptSlot> {
+        let mut table = lock(&self.table);
+        let session_id = live.session_id;
+        if !matches!(table.by_session.get(&session_id),
+            Some(ClaudeSessionSlot::Live { session }) if Arc::ptr_eq(session, live))
+        {
+            return None;
+        }
+        table
+            .interrupts
+            .retain(|_, token| token.strong_count() != 0);
+        let current = table.interrupts.entry(session_id).or_default();
+        let admission = current.upgrade().unwrap_or_default();
+        *current = Arc::downgrade(&admission);
+        Some(ClaudeInterruptSlot {
+            table: Arc::downgrade(&self.table),
+            session_id,
+            admission,
+        })
+    }
+
     /// The slots, with what runs when a restored predecessor had exited.
     pub(crate) fn new(predecessor_exited: ClaudePredecessorExited) -> Self {
         Self {
@@ -483,6 +541,7 @@ impl ClaudeSlotClaim {
             Some(_) | None => return Err(live),
         };
         table.exited_predecessors.remove(&self.session_id);
+        table.interrupts.remove(&self.session_id);
         table
             .by_session
             .insert(self.session_id, ClaudeSessionSlot::Live { session: live });

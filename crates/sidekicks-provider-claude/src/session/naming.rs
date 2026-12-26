@@ -30,6 +30,7 @@ use sidekicks_provider::driver::session_control::{
     run_naming_pass_until,
 };
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
+use sidekicks_provider::port::agent_hook::HookDispatch;
 use sidekicks_provider::port::usage_sink::MeteredUsageOwner;
 use sidekicks_provider::run::posture::compose_folderless_posture;
 use tokio::time::Instant;
@@ -68,6 +69,17 @@ const CLAUDE_RESTING_PROCESS_MODEL: &str = "haiku";
 /// How long a whole naming pass may run, its title verb and its one-turn pass together: as long
 /// as one request to the process may wait.
 const CLAUDE_NAMING_DEADLINE: Duration = CLAUDE_REQUEST_DEADLINE;
+
+enum StructuredPass<'a> {
+    Generate {
+        cancel: &'a CancellationToken,
+        deadline: Instant,
+    },
+    Hook {
+        dispatch: &'a HookDispatch,
+        offers_tools: bool,
+    },
+}
 
 impl ClaudeDriver {
     /// A non-default model may still need its own context reading.
@@ -151,9 +163,10 @@ impl ClaudeDriver {
                 legs,
                 charge,
                 request.prompt,
-                false,
-                &request.cancel,
-                deadline,
+                StructuredPass::Generate {
+                    cancel: &request.cancel,
+                    deadline,
+                },
             )
             .await?;
         if let Some(RunFailureCause::Refused {
@@ -203,10 +216,14 @@ impl ClaudeDriver {
         &self,
         request: HookModelRequest,
     ) -> Result<String, DriverError> {
+        request
+            .dispatch
+            .check()
+            .map_err(|reason| DriverError::Internal(reason.into()))?;
         let mut legs = compose_resting_legs(
             &self.sources,
             request.session_id,
-            request.account.clone(),
+            request.dispatch.account.clone(),
             Some(request.working_folder),
             None,
             Some(Vec::new()),
@@ -219,16 +236,17 @@ impl ClaudeDriver {
             session_id: request.session_id,
             binding_id: request.binding_id,
             owner: MeteredUsageOwner::Session,
-            provider_account_id: request.account,
+            provider_account_id: request.dispatch.account.clone(),
         };
         let reply = self
             .run_structured_turn(
                 legs,
                 charge,
                 request.prompt,
-                request.is_agent,
-                &request.cancel,
-                request.deadline,
+                StructuredPass::Hook {
+                    dispatch: &request.dispatch,
+                    offers_tools: request.is_agent,
+                },
             )
             .await?;
         Ok(reply.text)
@@ -239,11 +257,21 @@ impl ClaudeDriver {
         mut legs: ClaudeSpawnBoundLegs,
         charge: ClaudeOneTurnCharge,
         prompt: String,
-        offers_tools: bool,
-        cancel: &CancellationToken,
-        deadline: Instant,
+        pass: StructuredPass<'_>,
     ) -> Result<crate::spawn::launch::one_turn::ClaudeOneTurnReply, DriverError> {
         let parts = self.parts()?;
+        let (offers_tools, cancel, deadline, hook) = match pass {
+            StructuredPass::Generate { cancel, deadline } => (false, cancel, deadline, None),
+            StructuredPass::Hook {
+                dispatch,
+                offers_tools,
+            } => (
+                offers_tools,
+                &dispatch.cancel,
+                dispatch.deadline,
+                Some(dispatch.clone()),
+            ),
+        };
         let tools = if offers_tools {
             ["Read", "Grep", "Glob"]
                 .into_iter()
@@ -265,8 +293,9 @@ impl ClaudeDriver {
         };
         let starts = Arc::clone(&self.starts);
         run_naming_pass_until(cancel, deadline, |stop| {
-            let turn =
-                async move { run_hidden_turn(&*starts, &legs, text, &stop, offers_tools).await };
+            let turn = async move {
+                run_hidden_turn(&*starts, &legs, text, &stop, offers_tools, hook).await
+            };
             parts.session_controls.run_recorded_turn(turn, charge)
         })
         .await
@@ -356,7 +385,7 @@ async fn draw_claude_title(
         provider_account_id: legs.payer.id.clone(),
     };
     let (starts, stop) = (Arc::clone(starts), stop.clone());
-    let turn = async move { run_hidden_turn(&*starts, &legs, text, &stop, false).await };
+    let turn = async move { run_hidden_turn(&*starts, &legs, text, &stop, false, None).await };
     match controls.run_recorded_turn(turn, charge).await {
         Ok(reply) => Ok(clean_title(&reply.text)),
         Err(ClaudeLaunchError::TurnStopped) => Ok(None),
@@ -598,9 +627,14 @@ async fn run_hidden_turn(
     text: OutboundText,
     stop: &CancellationToken,
     offers_tools: bool,
+    hook: Option<HookDispatch>,
 ) -> ClaudeOneTurnOutcome {
     // A pass stopped while its legs were composed starts no process, so spends nothing.
-    if stop.is_cancelled() {
+    if stop.is_cancelled()
+        || hook
+            .as_ref()
+            .is_some_and(|dispatch| dispatch.check().is_err())
+    {
         return ClaudeOneTurnOutcome {
             reply: Err(ClaudeLaunchError::TurnStopped),
             spend: None,
@@ -608,6 +642,7 @@ async fn run_hidden_turn(
     }
     starts
         .run_one_turn(ClaudeOneTurnRequest {
+            hook,
             spawn: ClaudeSessionSpawn {
                 agent_pack: &[],
                 legs,

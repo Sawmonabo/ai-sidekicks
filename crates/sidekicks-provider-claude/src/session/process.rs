@@ -30,6 +30,7 @@ use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::child_records::{
     ChildSecret, DaemonChildRecords, RecordedChild, spawn_recorded_child,
 };
+use sidekicks_provider::port::agent_hook::HookDispatch;
 use sidekicks_provider::port::raw_provider_messages::RawProviderMessages;
 use sidekicks_provider::pricing::receiver::TelemetryTarget;
 use sidekicks_provider::pricing::receiver::bearers::TelemetryHolderId;
@@ -461,11 +462,15 @@ impl ClaudeCodeProcess {
                 .transpose()
                 .map_err(ClaudeLaunchError::Spawn)?;
             let (_guard, check) = selection.map(ClaudeProbeFolders::recorded_check).unzip();
-            let spawned =
-                spawn_recorded_child(spawner, child_records, command, secret, move |_, intent| {
-                    check.map_or(Ok(()), |verify| verify(intent))
-                })
-                .await;
+            let spawned = spawn_recorded_child(
+                spawner,
+                child_records,
+                command,
+                secret,
+                None,
+                move |_, intent| check.map_or(Ok(()), |verify| verify(intent)),
+            )
+            .await;
             let RecordedChild { mut child, record } = match spawned {
                 Ok(spawned) => spawned,
                 Err(error) => {
@@ -658,6 +663,21 @@ impl ClaudeCodeProcess {
         self.end.borrow().is_some()
     }
 
+    /// Send a user message, retaining a hook's dispatch guard through the input queue.
+    pub(crate) fn send_user_frame(
+        &self,
+        frame: ClaudeUserFrame,
+        hook: Option<HookDispatch>,
+    ) -> BoxFuture<'_, ClaudeWriteAttempt> {
+        self.input
+            .write_line(
+                compose_line(&frame),
+                CLAUDE_REQUEST_DEADLINE,
+                hook.map(LineGuard::Hook),
+            )
+            .boxed()
+    }
+
     /// Sends one control request and settles on its answer within `deadline`, failing as
     /// `send_control_request` does.
     async fn send_control_request_within(
@@ -716,10 +736,7 @@ impl ClaudeProcessChannel for ClaudeCodeProcess {
     }
 
     fn write_user_frame(&self, frame: ClaudeUserFrame) -> BoxFuture<'_, ClaudeWriteAttempt> {
-        let line = compose_line(&frame);
-        self.input
-            .write_line(line, CLAUDE_REQUEST_DEADLINE, None)
-            .boxed()
+        self.send_user_frame(frame, None)
     }
 
     fn terminate(&self) -> BoxFuture<'_, ()> {

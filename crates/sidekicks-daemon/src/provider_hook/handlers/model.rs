@@ -1,6 +1,8 @@
 //! The model pass runs on the authenticated agent's account, including an agent whose
 //! conversation is separate from the lead. No account fallback is allowed.
 
+use std::sync::Arc;
+
 use serde::Deserialize;
 use serde_json::Value;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -10,7 +12,7 @@ use sidekicks_provider::driver::contract::hook_command::HookModelRequest;
 use sidekicks_provider::port::agent_hook::AgentHookRequest;
 use sidekicks_provider::runtime_binding::store::read_binding;
 use sidekicks_session::run::read::{RunStateReader, read_run_provider};
-use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -27,7 +29,7 @@ impl HookServices {
     /// Verify the authenticated event's leg. A native helper uses its caller's provider
     /// binding but keeps its own run for the receipt. Fails on a moved or missing leg.
     pub(super) async fn binding(
-        &self,
+        pool: &DatabaseReadPool,
         request: &AgentHookRequest,
     ) -> Result<(RuntimeBindingId, RunId), Failure> {
         let session = request.session_id;
@@ -35,48 +37,45 @@ impl HookServices {
         let provider = request.provider.clone();
         let run_id = request.run_id;
         let binding_id = request.binding_id.clone();
-        self.pool
-            .read(ReadLength::Short, move |reader| {
-                const MISSING: &str = "No conversation matches this hook’s session and account.";
-                if query_registered_account(reader, &account)?
-                    .is_none_or(|registered| registered.provider != provider)
-                {
-                    return Err("The hook's provider account is no longer registered.".into());
-                }
-                let runs = RunStateReader::new(reader);
-                let id = if let Some(run) = run_id {
-                    let owner = read_run_provider(reader, &run)?.ok_or(MISSING)?;
-                    if binding_id.is_some_and(|expected| expected != owner.binding_id)
-                        || runs
-                            .read_run(&run)?
-                            .is_none_or(|row| row.session_id != session)
-                    {
-                        return Err(MISSING.into());
-                    }
-                    owner.binding_id
-                } else {
-                    binding_id.ok_or(MISSING)?
-                };
-                let binding = read_binding(reader, &id)?.ok_or(MISSING)?;
-                if binding.provider_name != provider
-                    || binding.spawn_config.provider_account_id != account
-                    || runs
-                        .read_run(&binding.run_id)?
-                        .is_none_or(|row| row.session_id != session)
-                    || read_run_provider(reader, &binding.run_id)?
-                        .is_none_or(|owner| owner.binding_id != id)
-                {
-                    return Err(MISSING.into());
-                }
-                Ok((id, run_id.unwrap_or(binding.run_id)))
-            })
-            .await
+        pool.read(ReadLength::Short, move |reader| -> Result<_, Failure> {
+            const MISSING: &str = "No conversation matches this hook’s session and account.";
+            if query_registered_account(reader, &account)?
+                .is_none_or(|registered| registered.provider != provider)
+            {
+                return Err("The hook's provider account is no longer registered.".into());
+            }
+            let runs = RunStateReader::new(reader);
+            let id = binding_id.ok_or(MISSING)?;
+            let binding = read_binding(reader, &id)?.ok_or(MISSING)?;
+            // A finished run can still own its closing event. A superseded
+            // binding no longer owns either the root or its native helper.
+            let owns = |run| -> Result<bool, Failure> {
+                Ok(runs
+                    .read_run(&run)?
+                    .is_some_and(|row| row.session_id == session)
+                    && read_run_provider(reader, &run)?.is_some_and(|owner| owner.binding_id == id))
+            };
+            if binding.provider_name != provider
+                || binding.spawn_config.provider_account_id != account
+                || !owns(binding.run_id)?
+            {
+                return Err(MISSING.into());
+            }
+            if let Some(run) = run_id
+                && run != binding.run_id
+                && !owns(run)?
+            {
+                return Err(MISSING.into());
+            }
+            Ok((id, run_id.unwrap_or(binding.run_id)))
+        })
+        .await
     }
 
     /// Runs an isolated evaluation and converts a negative answer into an event refusal.
     pub(super) async fn check_model(
         &self,
-        request: &AgentHookRequest,
+        request: &Arc<AgentHookRequest>,
         prompt: String,
         model: Option<String>,
         is_agent: bool,
@@ -96,7 +95,9 @@ impl HookServices {
             () = cancel.cancelled() => return Err("The model hook was canceled.".into()),
             hold = hold => hold?.ok_or("The provider account service stopped.")?,
         };
-        let (binding_id, _) = self.binding(request).await?;
+        let (binding_id, _) = Self::binding(&self.pool, request).await?;
+        let dispatch = self.dispatch(request, cancel, deadline);
+        dispatch.check()?;
         let input = serde_json::to_string(&request.input)?;
         let body = if prompt.contains("$ARGUMENTS") {
             prompt.replace("$ARGUMENTS", &input)
@@ -111,13 +112,11 @@ impl HookServices {
             .answer_hook_model(HookModelRequest {
                 session_id: request.session_id,
                 binding_id,
-                account: request.provider_account_id.clone(),
+                dispatch,
                 model: model.unwrap_or_else(|| request.model.clone()),
                 working_folder: request.working_folder.clone(),
                 prompt,
                 is_agent,
-                cancel: cancel.clone(),
-                deadline,
             })
             .await?;
         let decision: Decision = serde_json::from_str(&answer)?;

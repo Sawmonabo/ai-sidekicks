@@ -26,8 +26,8 @@ pub trait RuntimeBindingWriter: Send + Sync {
         rebind: RuntimeBindingRebind,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>>;
 
-    /// Replaces binding `binding_id`'s recovery data with `runtime_metadata`, which a resume of
-    /// its conversation hands back. Fails when nothing was recorded.
+    /// Merge changed recovery members into `binding_id` without overwriting an
+    /// independently committed route. Null removes a member. Fails on a missing row.
     fn keep_recovery_data(
         &self,
         binding_id: RuntimeBindingId,
@@ -65,6 +65,7 @@ impl RuntimeBindingWriter for RuntimeBindingStore {
         async move {
             let patch = RuntimeBindingPatch {
                 resume_handle: Some(rebind.resume_handle),
+                runtime_metadata: Some(rebind.live_route.changes()),
                 ..RuntimeBindingPatch::default()
             };
             match self

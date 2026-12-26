@@ -95,6 +95,7 @@ use sidekicks_provider::port::running_command_publisher::{
     RunningCommandStart, StopCommandParams, WriteCommandInputParams, command_act_unsupported,
 };
 use sidekicks_provider::port::session_inbox_address::SessionInboxProvider;
+use sidekicks_provider::port::tool_server_route::ToolServerOwner;
 use sidekicks_provider::pricing::receiver::TelemetryExportReader;
 use sidekicks_provider::pricing::rule::RequestPricer;
 
@@ -885,8 +886,9 @@ impl ProviderDriver for CodexDriver {
     fn calling_run(
         &self,
         session_id: SessionId,
+        owner: Option<ToolServerOwner>,
         call_meta: Map<String, Value>,
     ) -> BoxFuture<'_, Option<AgentToolCaller>> {
-        ready(self.calling_run(session_id, call_meta)).boxed()
+        ready(self.calling_run(session_id, owner, call_meta)).boxed()
     }
 }

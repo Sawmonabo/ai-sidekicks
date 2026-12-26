@@ -228,8 +228,10 @@ pub fn resumed_agent_handle(
         DriverResumeResult::Resumed {
             resume_handle,
             spawned_version,
+            live_route,
             ..
         } => {
+            live_route.apply(&mut handle.runtime_metadata);
             resume_handle.as_str().clone_into(&mut handle.resume_handle);
             handle.spawned_version = spawned_version;
             Ok(handle)

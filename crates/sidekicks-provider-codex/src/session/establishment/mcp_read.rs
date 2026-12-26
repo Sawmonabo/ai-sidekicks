@@ -357,14 +357,11 @@ pub(crate) async fn compose_codex_call_table(
             }
         }
     }
-    if can_front
-        && !settings.tool_servers.is_empty()
-        && let Some(opened) = opened
-    {
-        let serving = services
-            .account_services(account)
-            .into_iter()
-            .find(|candidate| std::ptr::eq(candidate.as_ref(), service))
+    if let Some(opened) = opened {
+        let serving = opened
+            .service
+            .upgrade()
+            .filter(|candidate| std::ptr::eq(candidate.as_ref(), service))
             .ok_or_else(changed_route)?;
         opened
             .callback_tools
@@ -379,6 +376,9 @@ pub(crate) async fn compose_codex_call_table(
         &mut servers,
         retained,
     )?;
+    if let Some(opened) = opened {
+        opened.admit_entries(&servers, retained)?;
+    }
     let verify_empty = opened.is_some() || settings.agent_hooks.is_some();
     let hooks = ThreadHooks::prepare(service, &servers, rows, verify_empty).await?;
     call.check()?;

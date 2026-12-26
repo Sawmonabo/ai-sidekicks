@@ -23,6 +23,7 @@ use rmcp::service::ServiceError;
 use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_provider::port::agent_hook::HookDispatch;
 use sidekicks_provider::record_readers::read_non_empty_string;
 use strum::{EnumString, IntoStaticStr, VariantArray};
 use tokio::sync::watch;
@@ -94,8 +95,10 @@ pub(crate) struct McpTaskHandleObservation {
 }
 
 /// One tool call, with the run its questions are asked in, in its connection's session.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct McpToolCall {
+    /// A saved hook keeps its own occurrence and deadline through selection and retries.
+    pub(crate) hook: Option<HookDispatch>,
     /// A provider call is claimed before the foreground can hand it to the background.
     pub(crate) claimed: Option<crate::client::dispatch::agent::ClaimedAgentCall>,
     /// The dispatch.
@@ -104,6 +107,16 @@ pub(crate) struct McpToolCall {
     pub(crate) arguments: Option<Map<String, Value>>,
     /// The run that calls.
     pub(crate) run_id: RunId,
+}
+
+impl McpToolCall {
+    /// A live connection alone cannot authorize a displaced handler.
+    pub(super) async fn hook_withdrawn(&self) -> bool {
+        match &self.hook {
+            Some(hook) => hook.verify().await.is_err(),
+            None => false,
+        }
+    }
 }
 
 /// How a tool call ended.

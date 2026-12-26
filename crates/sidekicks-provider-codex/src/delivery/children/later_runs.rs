@@ -108,6 +108,9 @@ impl CodexFrameDelivery {
         {
             return;
         }
+        // Starting a new turn ends the old run's authority even while we wait
+        // for the message that identifies this turn's parent.
+        resting.admission = None;
         resting.hook_turn_id = Some(turn_id.to_owned());
         let message = record
             .delivery

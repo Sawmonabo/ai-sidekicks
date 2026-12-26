@@ -12,6 +12,7 @@ use serde_json::value::RawValue;
 use sidekicks_contracts::jsonrpc::message::JsonRpcId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::port::agent_hook::HookDispatch;
 use tokio::sync::MutexGuard;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -43,6 +44,7 @@ pub(super) enum Selection<'a> {
     Pass {
         folders: Option<&'a LaunchFolders>,
         deadline: Instant,
+        hook: Option<&'a HookDispatch>,
     },
     Home(&'a HeldServiceOnHome),
     Purge(&'a PurgeSelection, &'a CodexAppServerConnection),
@@ -82,9 +84,9 @@ impl<'a> Dispatch<'a> {
 
 impl Selection<'_> {
     async fn verify(self) -> Result<(), CodexError> {
-        let folders = match self {
-            Self::Folders(folders) => Some(folders),
-            Self::Pass { folders, .. } => folders,
+        let (folders, hook) = match self {
+            Self::Folders(folders) => (Some(folders), None),
+            Self::Pass { folders, hook, .. } => (folders, hook),
             Self::Home(held) => return held.verify().await,
             Self::Purge(selection, connection) => return selection.verify(connection).await,
         };
@@ -93,6 +95,12 @@ impl Selection<'_> {
                 .verify()
                 .await
                 .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
+        }
+        // Check the original lead and proxy after every wait for the folders.
+        // The proxy can lock the primary connection, so do this before locking
+        // the detached connection's state to poll the socket.
+        if let Some(hook) = hook {
+            hook.verify().await.map_err(CodexError::Driver)?;
         }
         Ok(())
     }
@@ -144,10 +152,36 @@ impl<'a> CodexRequests<'a> {
             connection,
             dispatch: Some(Dispatch::Guarded {
                 guards,
-                selection: Some(Selection::Pass { folders, deadline }),
+                selection: Some(Selection::Pass {
+                    folders,
+                    deadline,
+                    hook: None,
+                }),
                 on_queued: None,
             }),
         }
+    }
+
+    /// A hook's source conversation can change independently of the selected account.
+    /// Refuse a hook turn without its original account selection.
+    pub(crate) fn for_hook(mut self, source: &'a HookDispatch) -> Result<Self, CodexError> {
+        let Some(Dispatch::Guarded {
+            selection:
+                Some(Selection::Pass {
+                    folders: Some(_),
+                    hook,
+                    ..
+                }),
+            ..
+        }) = &mut self.dispatch
+        else {
+            return Err(CodexError::Transport {
+                detail: "The hook's Codex account is unavailable.".to_owned(),
+                cause: None,
+            });
+        };
+        *hook = Some(source);
+        Ok(self)
     }
 
     /// Record dispatch at the first successful queue, before a fallible flush.

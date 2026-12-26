@@ -222,6 +222,7 @@ impl ClaudeSessionEstablishment {
             began_at: Timestamp::now(),
         };
         let rebind = |resume_handle: &str, left: Vec<LeftConversation>| RuntimeBindingRebind {
+            live_route: Default::default(),
             binding_id: params.binding_id.clone(),
             resume_handle: resume_handle.to_owned(),
             left_conversations: left,

@@ -3,15 +3,12 @@
 //! configuration carries as an `Authorization` header, so the address itself holds no secret and
 //! a later start of the daemon makes the same secret again.
 
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::port::tool_server_route::{
-    FrontedToolServer, OpenedToolServerRoute, ToolServerRoute, ToolServerRouteEntry,
-    ToolServerSpawn,
+    FrontedToolServer, OpenedToolServerRoute, ToolServerOpening, ToolServerOwner, ToolServerRoute,
+    ToolServerRouteEntry, ToolServerSpawn,
 };
-use sidekicks_std::mutex_lock::lock;
 
 use crate::tools::entries::{ToolServerEntries, ToolServerEntryGuard};
 use crate::tools::group::AgentTool;
@@ -32,11 +29,6 @@ pub struct AgentToolServerRoute {
     entries: Arc<ToolServerEntries>,
     /// The listener's port on `127.0.0.1`.
     port: u16,
-    /// The port an earlier start kept, which another program held, so the listener moved off it.
-    moved_from: Option<u16>,
-    /// Each session this start opened an entry of, kept only once the listener moved: a
-    /// conversation of one of them calls this start's address, not the earlier one.
-    opened_sessions: Mutex<HashSet<SessionId>>,
     /// The key every entry's secret is derived from.
     key: Arc<ToolServerSecretKey>,
     /// The bytes of the largest input schema the offered session tools list, plus the margin.
@@ -44,13 +36,11 @@ pub struct AgentToolServerRoute {
 }
 
 impl AgentToolServerRoute {
-    /// The route on the listener at `port`, moved off the port `moved_from` an earlier start kept
-    /// where it is `Some`, admitting against `entries`, its secrets derived from `key`, its schema
-    /// bound taken over `session_tools`, the session tools the daemon answers.
+    /// The route on the listener at `port`. Its key issues the original path's
+    /// secret again only when an accepted conversation presents that path.
     pub fn new(
         entries: Arc<ToolServerEntries>,
         port: u16,
-        moved_from: Option<u16>,
         key: Arc<ToolServerSecretKey>,
         session_tools: &[AgentTool],
     ) -> Self {
@@ -75,8 +65,6 @@ impl AgentToolServerRoute {
         Self {
             entries,
             port,
-            moved_from,
-            opened_sessions: Mutex::default(),
             key,
             schema_bound_bytes: largest_schema_bytes + SCHEMA_BOUND_MARGIN_BYTES,
         }
@@ -85,12 +73,12 @@ impl AgentToolServerRoute {
     fn registration(
         &self,
         guard: &ToolServerEntryGuard,
+        key: Arc<ToolServerSecretKey>,
     ) -> Option<(
         u16,
         Box<sidekicks_provider::port::tool_server_route::RegisterServers>,
     )> {
         let proxy = self.entries.proxy.clone()?;
-        let key = Arc::clone(&self.key);
         let registration = guard.registration();
         Some((
             self.port,
@@ -131,17 +119,18 @@ impl AgentToolServerRoute {
             }),
         ))
     }
+}
 
-    // Adds `spawn`'s entry on each of `server_names`. Answers each server's entry as the spawn's
-    // configuration carries it and the guard that keeps the spawn admitted.
-    fn open_entry(
+impl ToolServerRoute for AgentToolServerRoute {
+    fn open(
         &self,
         spawn: ToolServerSpawn,
+        owner: ToolServerOwner,
         server_names: &[&'static str],
-    ) -> (Vec<ToolServerRouteEntry>, ToolServerEntryGuard) {
-        if self.moved_from.is_some() {
-            lock(&self.opened_sessions).insert(spawn.session_id);
-        }
+        opening: ToolServerOpening<'_>,
+    ) -> Option<OpenedToolServerRoute> {
+        let conversation = spawn.conversation;
+        let key = Arc::new(self.key.for_agent(owner.agent_id));
         // A provider that shortens large schemas must leave the agent descriptions intact.
         let listing_bytes = spawn.bridge.agents.as_ref().map_or(0, |listing| {
             serde_json::to_string(&**listing)
@@ -168,7 +157,7 @@ impl AgentToolServerRoute {
                 conversation: spawn.conversation,
                 server_name: (*server_name).to_owned(),
             };
-            let token = self.key.secret_of(&path);
+            let token = key.secret_of(&path);
             entries.push(ToolServerRouteEntry {
                 server_name: (*server_name).to_owned(),
                 url: format!("http://127.0.0.1:{}{path}", self.port),
@@ -180,42 +169,28 @@ impl AgentToolServerRoute {
             });
             servers.push((*server_name, token));
         }
-        (entries, self.entries.insert(spawn, servers))
-    }
-}
-
-impl ToolServerRoute for AgentToolServerRoute {
-    fn open(&self, spawn: ToolServerSpawn, server_names: &[&'static str]) -> OpenedToolServerRoute {
-        let (entries, guard) = self.open_entry(spawn, server_names);
+        let (guard, activate) =
+            self.entries
+                .stage(spawn, servers, owner, Arc::clone(&key), opening)?;
         let browser = guard.browser();
-        let registration = self.registration(&guard);
-        let mut opened = OpenedToolServerRoute::new(entries, Box::new(guard));
+        let registration = self.registration(&guard, key);
+        let mut opened = OpenedToolServerRoute::new(conversation, entries, Box::new(guard));
+        if let ToolServerOpening::Rejoin(previous) = opening
+            && !opened.retain_listener(previous)
+        {
+            return None;
+        }
+        if let ToolServerOpening::Adopt(prior) = opening {
+            opened.adopted = Some(prior);
+        }
+        opened.activate = Some(activate);
         opened.browser = browser;
         opened.registration = registration;
-        opened
+        Some(opened)
     }
 
-    fn adopt(
-        &self,
-        spawn: ToolServerSpawn,
-        server_names: &[&'static str],
-    ) -> OpenedToolServerRoute {
-        let (session_id, conversation) = (spawn.session_id, spawn.conversation);
-        let (entries, guard) = self.open_entry(spawn, server_names);
-        let adoption = self
-            .entries
-            .adopt(session_id, conversation, Arc::clone(&self.key));
-        // The adoption goes first, so it never answers through an entry already let go.
-        let browser = guard.browser();
-        let registration = self.registration(&guard);
-        let mut opened = OpenedToolServerRoute::new(entries, Box::new((adoption, guard)));
-        opened.browser = browser;
-        opened.registration = registration;
-        opened
-    }
-
-    fn has_moved_for(&self, session_id: SessionId) -> bool {
-        self.moved_from.is_some() && !lock(&self.opened_sessions).contains(&session_id)
+    fn listen_port(&self) -> u16 {
+        self.port
     }
 }
 
@@ -226,9 +201,11 @@ mod tests {
     use reqwest::StatusCode;
     use reqwest::header::WWW_AUTHENTICATE;
     use sidekicks_contracts::session::id::SessionId;
-    use sidekicks_provider::driver::test_registry::second_provider;
+    use sidekicks_provider::driver::mcp_server::status::McpBindingLifetime;
+    use sidekicks_provider::driver::test_registry::{new_agent_id, second_provider};
     use sidekicks_provider::port::tool_server_route::{
-        OpenedToolServerRoute, ToolServerConversation, ToolServerRoute, ToolServerSpawn,
+        OpenedToolServerRoute, ToolServerConversation, ToolServerOpening, ToolServerOwner,
+        ToolServerRoute, ToolServerSpawn,
     };
     use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
     use sidekicks_store::credential_store::SecretKeychain;
@@ -284,7 +261,6 @@ mod tests {
         AgentToolServerRoute::new(
             Arc::clone(&served.entries),
             4_100,
-            None,
             Arc::new(key),
             &session::TOOLS,
         )
@@ -298,6 +274,13 @@ mod tests {
             test_keychain(KeychainService::ToolServerKey);
         let session_id = SessionId::new(SECOND_SESSION).expect("the text is a UUID");
 
+        let agent_id = new_agent_id();
+        let generation = Arc::new(());
+        let owner = || ToolServerOwner {
+            agent_id,
+            generation: McpBindingLifetime::new(&generation),
+            is_current: Arc::new(|_| true),
+        };
         let earlier = serve_stub().await;
         let spawn = stand_in_spawn(session_id);
         let earlier_path = ToolServerPath {
@@ -305,16 +288,31 @@ mod tests {
             conversation: spawn.conversation,
             server_name: DAEMON_TOOL_SERVER_NAME.to_owned(),
         };
-        let kept = route_over(&earlier, keychain.as_ref())
+        let mut kept = route_over(&earlier, keychain.as_ref())
             .await
-            .open(spawn, &[DAEMON_TOOL_SERVER_NAME]);
+            .open(
+                spawn,
+                owner(),
+                &[DAEMON_TOOL_SERVER_NAME],
+                ToolServerOpening::New,
+            )
+            .expect("the conversation has a fresh address");
+        assert!(kept.accept());
         let (path, secret) = path_and_secret(&kept);
         let kept_session = earlier.handshake(&path, &secret, REVISION).await;
         drop((kept, earlier));
 
         let later = serve_stub().await;
         let route = route_over(&later, keychain.as_ref()).await;
-        let adopted = route.adopt(stand_in_spawn(session_id), &[DAEMON_TOOL_SERVER_NAME]);
+        let mut adopted = route
+            .open(
+                stand_in_spawn(session_id),
+                owner(),
+                &[DAEMON_TOOL_SERVER_NAME],
+                ToolServerOpening::Adopt(earlier_path.conversation),
+            )
+            .expect("the restored owner can adopt its earlier conversation");
+        assert!(adopted.accept());
         let answered = ping(&later, &path, &kept_session, REVISION)
             .bearer_auth(&secret)
             .send()
@@ -322,7 +320,9 @@ mod tests {
             .expect("an answer");
         assert_eq!(answered.status(), StatusCode::OK);
 
-        let other_key = ToolServerSecretKey::of_bytes(7).secret_of(&earlier_path);
+        let other_key = ToolServerSecretKey::of_bytes(7)
+            .for_agent(agent_id)
+            .secret_of(&earlier_path);
         let refused = initialize(&later, &path, REVISION)
             .bearer_auth(other_key.text().as_str())
             .send()
@@ -337,7 +337,7 @@ mod tests {
             conversation: ToolServerConversation::mint(),
             server_name: DAEMON_TOOL_SERVER_NAME.to_owned(),
         };
-        let its_own = route.key.secret_of(&other_session);
+        let its_own = route.key.for_agent(agent_id).secret_of(&other_session);
         let refused = initialize(&later, &other_session.to_string(), REVISION)
             .bearer_auth(its_own.text().as_str())
             .send()

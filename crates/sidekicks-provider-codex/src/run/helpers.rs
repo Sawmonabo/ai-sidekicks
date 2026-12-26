@@ -575,13 +575,15 @@ mod tests {
             params.session_id = new_session_id();
         }
         let run_routes = Arc::clone(&session.task.run_routes);
+        let admission = crate::delivery::memory::HelperAdmission::new(helper_run);
         run_routes.bind_helper_run(
             helper_run,
             crate::run::routes::CodexHelperRoute {
+                mcp_generation: None,
                 approval_policy: crate::permission_level::CodexApprovalPolicy::OnRequest,
                 session_id: params.session_id,
                 role: None,
-                is_admitted: true,
+                admission: Some(admission.lifetime()),
                 turn_id: None,
                 thread_id: HELPER_THREAD.to_owned(),
                 binding_id: session.record_binding().await,

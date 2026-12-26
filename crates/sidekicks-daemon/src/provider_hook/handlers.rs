@@ -18,7 +18,7 @@ use sidekicks_provider::driver::child_records::DaemonChildRecords;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::port::agent_hook::{
-    AgentCommandResult, AgentHookHandler, AgentHookRequest,
+    AgentCommandResult, AgentHookHandler, AgentHookRequest, HookDispatch,
 };
 use sidekicks_queue::provider_session::account_starts::SessionAccountStarts;
 use sidekicks_std::outbound_http::KeptOutboundClient;
@@ -37,6 +37,8 @@ pub(super) use sidekicks_provider::port::agent_hook::block;
 
 /// A single answer's maximum size. Commands and HTTP use the same bound.
 pub(super) const OUTPUT_BYTES: usize = 1024 * 1024;
+/// Also bounds a hook's connection attempt. A shorter row deadline wins.
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 const PARALLEL_HANDLERS: usize = 12;
 const FAILURE_BLOCK: &str = "The hook failed and its settings block this action.";
 
@@ -64,7 +66,7 @@ pub(crate) struct HookServices {
 #[derive(Clone, Copy)]
 pub(super) enum HookContext<'event> {
     /// An authenticated request on a conversation's tool route.
-    Daemon(&'event HookServices, &'event AgentHookRequest),
+    Daemon(&'event HookServices, &'event Arc<AgentHookRequest>),
     /// A private file of this provider's commands.
     Local(fn(&str) -> tokio::process::Command),
 }
@@ -125,6 +127,10 @@ struct Row {
 impl AgentHookHandler for HookServices {
     fn fire(&self, request: AgentHookRequest) -> BoxFuture<'_, Result<Value, DriverError>> {
         Box::pin(async move {
+            let request = Arc::new(request);
+            request
+                .check_authority()
+                .map_err(|reason| DriverError::Internal(reason.into()))?;
             let name = request
                 .input
                 .get("hook_event_name")
@@ -142,14 +148,51 @@ impl AgentHookHandler for HookServices {
             };
             let run = event.answer(&request.handlers);
             tokio::pin!(run);
-            tokio::select! {
+            let answer = tokio::select! {
                 answer = &mut run => answer,
                 () = self.stop.cancelled() => {
                     cancel.cancel();
                     run.await
                 }
             }
-            .map_err(DriverError::Internal)
+            .map_err(DriverError::Internal)?;
+            Self::verify_binding(&self.pool, &request).await?;
+            request
+                .check_authority()
+                .map_err(|reason| DriverError::Internal(reason.into()))?;
+            Ok(answer)
+        })
+    }
+}
+
+impl HookServices {
+    /// Commands on a genuine start or close can precede a binding. Once
+    /// either identity exists, it must still belong to this conversation.
+    async fn verify_binding(
+        pool: &DatabaseReadPool,
+        request: &AgentHookRequest,
+    ) -> Result<(), DriverError> {
+        if request.run_id.is_some() || request.binding_id.is_some() {
+            Self::binding(pool, request)
+                .await
+                .map_err(DriverError::Internal)?;
+        }
+        Ok(())
+    }
+
+    /// Keep the original storage lookup available to a queued handler.
+    pub(super) fn dispatch(
+        &self,
+        request: &Arc<AgentHookRequest>,
+        cancel: &CancellationToken,
+        deadline: Instant,
+    ) -> HookDispatch {
+        let pool = Arc::clone(&self.pool);
+        let source = Arc::clone(request);
+        request.dispatch(cancel, deadline, move || {
+            let pool = Arc::clone(&pool);
+            let source = Arc::clone(&source);
+            Box::pin(async move { Self::verify_binding(&pool, &source).await })
         })
     }
 }
@@ -201,7 +244,7 @@ impl Event<'_> {
                 Duration::from_secs(30)
             }
             (None, "MessageDisplay", _) => Duration::from_secs(10),
-            _ => Duration::from_secs(600),
+            _ => DEFAULT_TIMEOUT,
         };
         let deadline = Instant::now()
             .checked_add(timeout)
@@ -262,7 +305,7 @@ impl Event<'_> {
             return Err("Only commands can run from a private hook file.".into());
         };
         let cancel = self.cancel.child_token();
-        let run = self.collect_command(&command, args.as_deref(), &cancel, raw.to_vec());
+        let run = self.collect_command(&command, args.as_deref(), &cancel, deadline, raw.to_vec());
         let result = before_deadline(run, &cancel, deadline).await;
         Ok((row.on_failure.as_deref() == Some("block"), result))
     }
@@ -307,10 +350,17 @@ impl Event<'_> {
             HookContext::Daemon(host, request) => Ok((host, request)),
             HookContext::Local(_) => Err("Only commands can run in a helper hook file."),
         };
+        if let HookContext::Daemon(_, request) = self.context {
+            request.check_authority()?;
+        }
+        if cancel.is_cancelled() {
+            return Err("The hook was canceled.".into());
+        }
         let is_agent = matches!(handler, Handler::Agent { .. });
         match handler {
             Handler::Command { command, args } => {
-                self.command(&command, args.as_deref(), cancel).await
+                self.command(&command, args.as_deref(), cancel, deadline)
+                    .await
             }
             Handler::Http {
                 url,
@@ -319,8 +369,9 @@ impl Event<'_> {
             } => {
                 let (host, request) = daemon()?;
                 tokio::select! {
+                    biased;
                     () = cancel.cancelled() => Err("The HTTP hook was canceled.".into()),
-                    answer = host.send_http(request, url, headers, &allowed_env_vars) => answer,
+                    answer = host.send_http(request, url, headers, &allowed_env_vars, host.dispatch(request, cancel, deadline)) => answer,
                 }
             }
             Handler::McpTool {
@@ -329,7 +380,14 @@ impl Event<'_> {
                 input,
             } => {
                 let (host, request) = daemon()?;
-                host.call_tool(request, server, tool, input, cancel).await
+                host.call_tool(
+                    request,
+                    server,
+                    tool,
+                    input,
+                    host.dispatch(request, cancel, deadline),
+                )
+                .await
             }
             Handler::Prompt { prompt, model } | Handler::Agent { prompt, model } => {
                 let (host, request) = daemon()?;

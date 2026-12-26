@@ -421,7 +421,8 @@ pub(crate) async fn register_method_inputs(
             accounts: Arc::clone(&accounts.starts),
             pool: Arc::clone(&reads),
             tools: tool_caller,
-            http: sidekicks_std::outbound_http::KeptOutboundClient::new(1),
+            http: sidekicks_std::outbound_http::KeptOutboundClient::new(1)
+                .single_attempt(crate::provider_hook::handlers::DEFAULT_TIMEOUT),
             spawner: resource_copy_spawner.clone(),
             records: Arc::clone(&orphan_guard) as _,
             stop: work_stop.clone(),

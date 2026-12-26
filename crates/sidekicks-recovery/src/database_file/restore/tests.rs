@@ -3,6 +3,7 @@ use std::path::Path;
 
 use serde_json::json;
 use sidekicks_platforms::{make_folder_link, real_path, remove_link};
+use sidekicks_provider::driver::schema::schema_parts;
 use sidekicks_store::backup_mirror::MirrorRoot;
 use sidekicks_store::data_folder::lock::DataFolderLock;
 use sidekicks_store::data_folder::{agent_memory_folder, data_folder};
@@ -10,7 +11,7 @@ use sidekicks_store::database::connection::writer_open::{
     DAEMON_DATABASE_FILE_NAME, SEARCH_INDEX_FOLDER_NAME, open_database,
 };
 use sidekicks_store::database::schema::session_directory::insert_session_row;
-use sidekicks_store::database::schema::{DatabaseSchema, SchemaPart, SchemaParts, schema_parts};
+use sidekicks_store::database::schema::{DatabaseSchema, SchemaPart, SchemaParts};
 use sidekicks_store::database::sibling_path;
 
 use super::{

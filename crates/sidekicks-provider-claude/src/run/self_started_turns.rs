@@ -134,16 +134,15 @@ impl ClaudeSelfStartedTurns {
         if routes.is_turn_held_by_run(session_id) || !self.start.is_live(live) {
             return;
         }
+        let hook = live.interrupt_hooks.capture(&self.start, live, None);
         match send_claude_interrupt(live, false).await {
             Ok(outcome) => {
-                live.interrupt_hooks.notify(
-                    live,
-                    None,
-                    matches!(
+                if let Some(hook) = hook {
+                    hook.notify(matches!(
                         outcome,
                         crate::intervention::ClaudeInterruptOutcome::Stopped
-                    ),
-                );
+                    ));
+                }
                 live.is_self_started_turn_interrupted
                     .store(true, Ordering::Relaxed);
             }

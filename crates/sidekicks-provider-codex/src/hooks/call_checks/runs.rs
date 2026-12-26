@@ -31,8 +31,12 @@ impl CodexEngineCallRuns {
 }
 
 impl CodexCallRuns for CodexEngineCallRuns {
-    fn proxy(&self, session_id: SessionId) -> Option<Arc<crate::mcp::proxy::CodexProxy>> {
-        self.run_routes.proxy(session_id)
+    fn proxy(
+        &self,
+        session_id: SessionId,
+        thread_id: &str,
+    ) -> Option<Arc<crate::mcp::proxy::CodexProxy>> {
+        self.run_routes.proxy(session_id, thread_id)
     }
 
     fn find_call_run(

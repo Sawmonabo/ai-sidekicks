@@ -21,7 +21,7 @@ use sidekicks_provider::driver::session_control::{
 };
 use sidekicks_provider::left_conversations::LeftConversation;
 use sidekicks_provider::port::reviewer_denial::ReviewerDenialPort;
-use sidekicks_provider::port::tool_server_route::ToolServerRoute;
+use sidekicks_provider::port::tool_server_route::{ToolServerOpening, ToolServerRoute};
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
 use sidekicks_provider::runtime_binding::store::{RuntimeBindingRebind, mint_runtime_binding_id};
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
@@ -54,7 +54,8 @@ use crate::session::establishment::mcp_read::{
 use crate::session::history::read_codex_turns;
 use crate::session::level_fallback::{CodexProfileFallback, read_codex_profile_fallback};
 use crate::session::state::CodexSessionRecord;
-use crate::thread::settings::tool_servers::CodexDaemonToolServers;
+use crate::thread::settings::tool_servers::recovery::live_route;
+use crate::thread::settings::tool_servers::{CodexDaemonToolServers, CodexToolHost};
 use crate::thread::settings::{
     CodexServiceTierChange, CodexThreadSettings, choose_codex_mode_effort,
     compose_codex_thread_fork_params, set_codex_project_config,
@@ -361,6 +362,11 @@ pub(crate) async fn bind_codex_first_run(
     rebind(
         bindings,
         RuntimeBindingRebind {
+            live_route: live_route(
+                record,
+                &record.thread_id,
+                record.daemon_tool_servers.as_ref(),
+            ),
             binding_id: binding_id.clone(),
             resume_handle: record.thread_id.clone(),
             left_conversations: compose_left_conversations(
@@ -613,13 +619,15 @@ async fn move_record_to_fork(
         None
     };
     let _payer = service.hold_payer(&task.record.provider_account_id, connection)?;
-    let runtime_metadata = task.context_readings.recovery_data(task.record);
+    if let Some(servers) = tool_servers {
+        servers.accept(false)?;
+    }
     record_fork_in_binding(
         task.record,
-        &runtime_metadata,
+        task.context_readings,
+        tool_servers.as_ref(),
         dependencies,
         binding_id.as_ref(),
-        &pre_fork_thread_id,
         &forked.thread_id,
     )
     .await?;
@@ -712,12 +720,16 @@ async fn open_fork_tool_servers(
     dependencies: &CodexForkDependencies,
 ) -> Result<Option<CodexDaemonToolServers>, CodexError> {
     CodexDaemonToolServers::open(
-        &dependencies.tool_server_route,
-        &dependencies.callback_tool_host,
-        &dependencies.hook_tools,
+        CodexToolHost {
+            route: &dependencies.tool_server_route,
+            host: &dependencies.callback_tool_host,
+            hooks: &dependencies.hook_tools,
+        },
         &record.service,
         record.session_id,
+        record.lead_agent_id,
         record.callback_tools(),
+        ToolServerOpening::New,
     )
     .await
 }
@@ -760,12 +772,13 @@ async fn open_fork_legs(
 // the first run's binding records it. A failed write lets the fork go.
 async fn record_fork_in_binding(
     record: &mut CodexSessionRecord,
-    runtime_metadata: &Map<String, Value>,
+    context: &CodexSessionContextReadings,
+    tool_servers: Option<&CodexDaemonToolServers>,
     dependencies: &CodexForkDependencies,
     binding_id: Option<&RuntimeBindingId>,
-    pre_fork_thread_id: &str,
     forked_thread_id: &str,
 ) -> Result<(), CodexError> {
+    let pre_fork_thread_id = record.thread_id.as_str();
     let Some(binding_id) = binding_id else {
         record
             .left_thread_ids_awaiting_binding
@@ -777,11 +790,12 @@ async fn record_fork_in_binding(
     rebind(
         dependencies.bindings.as_ref(),
         RuntimeBindingRebind {
+            live_route: live_route(record, forked_thread_id, tool_servers),
             binding_id: binding_id.clone(),
             resume_handle: forked_thread_id.to_owned(),
             left_conversations: compose_left_conversations(
                 record,
-                runtime_metadata,
+                &context.recovery_data(record),
                 &left_thread_ids,
             ),
         },

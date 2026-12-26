@@ -26,12 +26,16 @@ use sidekicks_provider::callback_tools::spawn_binding::{
     CallbackToolSpawnBinding, bind_callback_tools_for_spawn,
 };
 use sidekicks_provider::driver::contract::ProviderDriver;
+use sidekicks_provider::driver::mcp_server::status::McpBindingLifetime;
 use sidekicks_provider::driver::native_helpers::BridgeListing;
+use sidekicks_provider::driver::test_registry::new_agent_id;
 use sidekicks_provider::driver::{DriverServices, ProviderRegistration};
 use sidekicks_provider::port::in_process_tool_servers::{
     InProcessToolServerError, InProcessToolServerOutbound, SpawnInProcessToolServers,
 };
-use sidekicks_provider::port::tool_server_route::{ToolServerConversation, ToolServerSpawn};
+use sidekicks_provider::port::tool_server_route::{
+    ToolServerConversation, ToolServerOpening, ToolServerOwner, ToolServerSpawn,
+};
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use tokio_util::sync::CancellationToken;
 
@@ -147,11 +151,23 @@ async fn a_started_daemon_lists_the_tools_it_answers_on_both_routes() {
     assert_eq!(listed_names(&listed), expected);
 
     let codex = bind_spawn(host, sidekicks_provider_codex::DESCRIPTOR.provider_id());
+    let generation = Arc::new(());
+    let owner = ToolServerOwner {
+        agent_id: new_agent_id(),
+        generation: McpBindingLifetime::new(&generation),
+        is_current: Arc::new(|_| true),
+    };
     let opened = ports
         .tool_server_route
         .require_port()
         .expect("the start registers the route at the listener")
-        .open(codex.spawn(), &[DAEMON_TOOL_SERVER_NAME]);
+        .open(
+            codex.spawn(),
+            owner,
+            &[DAEMON_TOOL_SERVER_NAME],
+            ToolServerOpening::New,
+        )
+        .expect("the spawn opens its own listener route");
     let entry = opened
         .entry(DAEMON_TOOL_SERVER_NAME)
         .expect("the spawn opened the daemon's entry");

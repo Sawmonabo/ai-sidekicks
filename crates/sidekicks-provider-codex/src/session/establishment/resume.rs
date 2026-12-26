@@ -6,13 +6,15 @@ use std::sync::Arc;
 
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_provider::port::tool_server_route::ToolServerOpening;
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
 
 use super::adoption::answer_codex_resumed_turns;
 use super::adoption::registration::{Opening, Reservation};
 use super::mcp_read::CodexCall;
 use super::resumed_thread::{
-    CodexResumedThread, ContinuationSettings, prepare_adoption, read_resumed_thread,
+    CodexResumedThread, ContinuationSettings, accept_adoption, prepare_adoption,
+    read_resumed_thread,
 };
 use super::{
     CodexInPlaceOutcome, CodexInPlaceResume, CodexSessionEstablishment, compose_failed_resume,
@@ -20,6 +22,7 @@ use super::{
 use crate::exec_relay::session_environments::{SessionEnvironment, add_codex_session_environment};
 use crate::notification_routing::CodexRoutedFrames;
 use crate::service::supervisor::CodexService;
+use crate::service::supervisor::start::read_codex_loaded_threads;
 use crate::session::calls::CodexSessionTask;
 use crate::session::errors::CodexError;
 use crate::session::state::CodexSessionRecord;
@@ -32,6 +35,8 @@ use crate::transport::diagnostics::CodexTransportDiagnostic;
 struct PreparedResume {
     reservation: Reservation,
     connection: Arc<CodexAppServerConnection>,
+    loaded: bool,
+    rejoining: bool,
     resumed: CodexResumedThread,
     settings: CodexThreadSettings,
     tool_servers: Option<CodexDaemonToolServers>,
@@ -69,12 +74,33 @@ impl CodexSessionEstablishment {
                 .fresh_thread_settings(&self.dependencies.services)
                 .await?;
             settings.skill_pack = service.load_skill_pack(task.record.session_id).await?;
+            // Thread registrations survive a crash. Only a thread still loaded
+            // by this same service can hold the original listener address.
+            let loaded = task.record.daemon_tool_servers.is_some()
+                && read_codex_loaded_threads(&connection)
+                    .await?
+                    .contains(&task.record.thread_id);
+            let opening = if loaded
+                && let Some(previous) = &task.record.daemon_tool_servers
+                && Arc::ptr_eq(&task.record.service, &service)
+                && previous.callback_tools.proxy.origin()
+                    == Some((
+                        &task.record.provider_account_id,
+                        settings.working_directory.as_path(),
+                    )) {
+                ToolServerOpening::Rejoin(previous.route())
+            } else {
+                ToolServerOpening::New
+            };
+            let rejoining = matches!(opening, ToolServerOpening::Rejoin(_));
             call.check()?;
             let tool_servers = self
                 .open_tool_servers(
                     &service,
                     task.record.session_id,
+                    task.record.lead_agent_id,
                     task.record.callback_tools(),
+                    opening,
                 )
                 .await?;
             if let Some(servers) = &tool_servers {
@@ -99,6 +125,7 @@ impl CodexSessionEstablishment {
                         &service,
                         &connection,
                         tool_servers.as_ref(),
+                        loaded && !rejoining,
                     )
                     .await
                 {
@@ -107,17 +134,14 @@ impl CodexSessionEstablishment {
                         break Ok(PreparedResume {
                             reservation,
                             connection,
+                            loaded,
+                            rejoining,
                             resumed,
                             settings,
                             tool_servers,
                         });
                     }
-                    Err(error) => {
-                        if let Some(tool_servers) = tool_servers {
-                            tool_servers.rollback();
-                        }
-                        break Err(error);
-                    }
+                    Err(error) => break Err(error),
                 }
             }
         }
@@ -180,10 +204,20 @@ impl CodexSessionEstablishment {
         let PreparedResume {
             mut reservation,
             connection,
+            loaded,
+            rejoining,
             mut resumed,
             settings,
-            tool_servers,
+            mut tool_servers,
         } = prepared?;
+        let verified = rejoining
+            && task
+                .record
+                .daemon_tool_servers
+                .as_ref()
+                .zip(tool_servers.as_ref())
+                .is_some_and(|(prior, next)| prior.same_addresses(next));
+        let changed = loaded && !verified;
         let runs = answer_codex_resumed_turns(
             resumed.status,
             &resumed.listed_turns,
@@ -193,33 +227,50 @@ impl CodexSessionEstablishment {
             let record = &*task.record;
             let call = CodexCall::new(&service, &record.provider_account_id, &connection)?;
             let needs_fork = resumed.needs_fork(
-                resumed.was_held && should_continue,
-                record.is_config_fork_owed,
+                (resumed.was_held || loaded) && should_continue,
+                changed || record.is_config_fork_owed,
             );
+            if rejoining && needs_fork {
+                // A new conversation needs a live listener during initialization.
+                // Drop the staged replacement and leave the old entry alone.
+                drop(tool_servers.take());
+                let callbacks = record.callback_tools();
+                callbacks
+                    .proxy
+                    .set_status(function_legs.on_mcp_server_status.clone());
+                tool_servers = self
+                    .open_tool_servers(
+                        &service,
+                        record.session_id,
+                        record.lead_agent_id,
+                        callbacks,
+                        ToolServerOpening::New,
+                    )
+                    .await?;
+            }
             let continuation = needs_fork.then_some(ContinuationSettings {
                 reservation: &mut reservation,
                 settings: &settings,
                 services: &self.dependencies.services,
             });
-            prepare_adoption(
+            let (result, fork) = prepare_adoption(
                 record,
-                tool_servers.as_ref(),
+                tool_servers.as_ref().filter(|_| !changed || needs_fork),
                 call,
                 &resumed,
                 &binding_id,
                 runs,
                 continuation,
             )
-            .await
+            .await?;
+            accept_adoption(call, tool_servers.as_mut(), fork.as_ref(), changed)?;
+            Ok::<_, CodexError>((result, fork))
         }
         .await;
         let (result, fork) = match adopted {
             Ok(adopted) => adopted,
             Err(error) => {
                 reservation.rollback().await;
-                if let Some(tool_servers) = tool_servers {
-                    tool_servers.rollback();
-                }
                 return Err(error);
             }
         };
@@ -229,9 +280,17 @@ impl CodexSessionEstablishment {
         {
             hooks.bind_lead(&record.thread_id);
         }
+        if changed && fork.is_none() {
+            record.is_config_fork_owed = true;
+            record.needs_hook_fork = true;
+        }
         record.thread_settings = settings;
         record.has_daemon_hook_rows = resumed.has_daemon_hook_rows;
         record.service = service;
+        let previous = record
+            .mcp_proxy()
+            .filter(|_| verified && fork.is_none())
+            .map(|proxy| proxy.generation());
         record.daemon_tool_servers = tool_servers;
         let retired = if record.binding_id.as_ref() == Some(&binding_id) {
             None
@@ -266,11 +325,13 @@ impl CodexSessionEstablishment {
         let delivery = &self.dependencies.delivery;
         let routed = if let Some(fork) = fork {
             let previous = fork.install(record, &connection).await;
+            self.dependencies.run_routes.resume_proxy(record, None);
             let thread_id = record.thread_id.clone();
             task.routing
                 .move_session_thread(delivery, record, thread_id, &previous)
                 .await
         } else {
+            self.dependencies.run_routes.resume_proxy(record, previous);
             let thread_id = record.thread_id.clone();
             task.routing
                 .rebind_session_thread(delivery, record, thread_id)
@@ -300,6 +361,7 @@ impl CodexSessionEstablishment {
         service: &Arc<CodexService>,
         connection: &Arc<CodexAppServerConnection>,
         tool_servers: Option<&CodexDaemonToolServers>,
+        moved: bool,
     ) -> Result<(CodexResumedThread, Reservation), CodexError> {
         let call = CodexCall::new(service, &record.provider_account_id, connection)?;
         add_codex_session_environment(
@@ -322,12 +384,14 @@ impl CodexSessionEstablishment {
         let was_held = reservation.was_held();
         let adoption = service.begin_request_adoption(std::slice::from_ref(&record.thread_id));
         drop(payer);
-        let kind = if was_held {
+        let kind = if moved {
+            super::ResumeKind::LoadedAdoption { was_held }
+        } else if was_held {
             super::ResumeKind::Held
         } else {
             super::ResumeKind::Cold
         };
-        let accepted = match Self::request_resume_with_settings(
+        let mut accepted = match Self::request_resume_with_settings(
             &self.dependencies.services,
             record,
             settings,
@@ -344,6 +408,9 @@ impl CodexSessionEstablishment {
                 return Err(error);
             }
         };
+        if moved {
+            accepted.hooks.has_daemon = false;
+        }
         match read_resumed_thread(record, connection, accepted, was_held).await {
             Ok(resumed) => {
                 for listed in &resumed.listed_turns {

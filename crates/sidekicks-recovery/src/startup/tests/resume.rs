@@ -557,6 +557,7 @@ pub(super) fn resumed_on(
     turn_of: impl Fn(RunId) -> ProviderTurnAnswer,
 ) -> DriverResumeResult {
     DriverResumeResult::Resumed {
+        live_route: Default::default(),
         binding_id,
         resume_handle: NonEmptyText::new(params.resume_handle.clone()).expect("a resume handle"),
         spawned_version: spawned_build("1.0.1", "/opt/provider/bin"),

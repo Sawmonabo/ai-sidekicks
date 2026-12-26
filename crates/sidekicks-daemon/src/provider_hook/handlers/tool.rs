@@ -7,9 +7,8 @@ use regex::{Captures, Regex};
 use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::{McpServerName, McpToolName};
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_provider::port::agent_hook::AgentHookRequest;
+use sidekicks_provider::port::agent_hook::{AgentHookRequest, HookDispatch};
 use sidekicks_workflow::engine::ports::tool_call::{StepToolCall, StepToolCallEnd, ToolCommandId};
-use tokio_util::sync::CancellationToken;
 
 use super::{Failure, HookServices, blocks, read_answer};
 
@@ -24,13 +23,13 @@ impl HookServices {
         server: McpServerName,
         tool: McpToolName,
         mut arguments: Option<Map<String, Value>>,
-        cancel: &CancellationToken,
+        dispatch: HookDispatch,
     ) -> Result<Value, Failure> {
         let grant = request
             .tools
             .connection(&server)
             .ok_or("This conversation has no active grant for the hook’s server.")?;
-        let (_, run_id) = self.binding(request).await?;
+        let (_, run_id) = Self::binding(&self.pool, request).await?;
         if let Some(expanded) = &request.expanded_arguments {
             arguments = Some(expanded.clone());
         } else if let Some(arguments) = &mut arguments {
@@ -45,9 +44,9 @@ impl HookServices {
             tool,
             arguments,
             command_id: ToolCommandId::Independent(mint_uuid_v7().to_string()),
-            cancel: cancel.clone(),
+            cancel: dispatch.cancel.clone(),
         };
-        match self.tools.call_tool(call, &grant).await? {
+        match self.tools.call_tool(call, &grant, dispatch).await? {
             StepToolCallEnd::Answered { result } => {
                 if result.get("isError").and_then(Value::as_bool) == Some(true) {
                     return Err("The hook tool reported a failure.".into());

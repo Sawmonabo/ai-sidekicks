@@ -39,6 +39,7 @@ use crate::delivery::requests::ClaudeInboundRequests;
 use crate::delivery::stream::ClaudeSessionStream;
 use crate::delivery::stream::daemon_ends::ClaudeStreamDialogPorts;
 use crate::hooks::helper_steers::ClaudeHelperSteers;
+use crate::hooks::interrupt::ClaudeInterrupt;
 use crate::hooks::pause::ClaudeRunPauses;
 use crate::run::controls::{ClaudeChoiceSettling, settle_claude_choice};
 use crate::run::routes::{ClaudeChildRunRoute, ClaudeRunRoute};
@@ -70,6 +71,13 @@ pub(crate) enum ClaudeInterruptOutcome {
     Answered(ClaudeInterruptReceipt),
     /// The process was stopped, which ends its turn as surely.
     Stopped,
+}
+
+#[derive(PartialEq)]
+enum HelperCommandStop {
+    Ended,
+    ProcessStopped,
+    Failed,
 }
 
 // What a steer's write reaches, shared with the task that writes the rows a `Send now` held.
@@ -148,19 +156,15 @@ pub(crate) async fn interrupt_claude_turn(
     live: &LiveClaudeSession,
     stream: Option<&ClaudeSessionStream>,
     run_id: RunId,
-    route: Option<ClaudeRunRoute>,
+    hook: Option<ClaudeInterrupt>,
 ) -> Result<(), ClaudeSessionError> {
     if let Some(stream) = stream {
         stream.mark_interrupted(run_id);
     }
     let is_running = stream.is_some_and(|stream| stream.has_open_turn(run_id));
     let sent = send_claude_interrupt(live, false).await;
-    if is_running && let (Ok(outcome), Some(route)) = (&sent, route) {
-        live.interrupt_hooks.notify(
-            live,
-            Some((run_id, route)),
-            matches!(outcome, ClaudeInterruptOutcome::Stopped),
-        );
+    if is_running && let (Ok(outcome), Some(hook)) = (&sent, hook) {
+        hook.notify(matches!(outcome, ClaudeInterruptOutcome::Stopped));
     }
     if let (Err(_), Some(stream)) = (&sent, stream) {
         stream.unmark_interrupted(run_id);
@@ -321,6 +325,9 @@ impl ClaudeInterventions {
         let is_running = stream
             .as_ref()
             .is_some_and(|stream| stream.has_open_turn(run_id));
+        let hook = live
+            .interrupt_hooks
+            .capture(&self.writer.start, &live, Some(run_id));
         let sent = timeout_at(answer_by, async {
             if settle_claude_choice(
                 &self.writer.dialogs,
@@ -392,10 +399,9 @@ impl ClaudeInterventions {
         let is_stopped = matches!(outcome, Ok(ClaudeInterruptOutcome::Stopped));
         if is_running
             && outcome.is_ok()
-            && let Some(route) = route
+            && let Some(hook) = hook
         {
-            live.interrupt_hooks
-                .notify(&live, Some((run_id, route)), is_stopped);
+            hook.notify(is_stopped);
         }
         let mut response = match outcome {
             Ok(ClaudeInterruptOutcome::Answered(receipt)) => {
@@ -442,6 +448,9 @@ impl ClaudeInterventions {
         route: &ClaudeChildRunRoute,
     ) -> Result<ApplyInterventionResponse, DriverError> {
         let live = self.writer.start.live_session(route.session_id)?;
+        let hook = live
+            .interrupt_hooks
+            .capture(&self.writer.start, &live, Some(run_id));
         if settle_claude_choice(
             &self.writer.dialogs,
             &live,
@@ -452,7 +461,8 @@ impl ClaudeInterventions {
         {
             return Ok(applied());
         }
-        lock(&self.pauses).hold_interrupted_helper(&route.session_id, route.agent_id.as_str());
+        let report =
+            lock(&self.pauses).hold_interrupted_helper(&route.session_id, route.agent_id.as_str());
         let command_ids = self
             .writer
             .start
@@ -469,8 +479,12 @@ impl ClaudeInterventions {
                     })
                     .await;
                 match stopped {
-                    Ok(_) | Err(ClaudeSessionError::ControlRequestRefused { .. }) => true,
-                    Err(error) if stop_on_cut_write(&*live.channel, &error).await => true,
+                    Ok(_) | Err(ClaudeSessionError::ControlRequestRefused { .. }) => {
+                        HelperCommandStop::Ended
+                    }
+                    Err(error) if stop_on_cut_write(&*live.channel, &error).await => {
+                        HelperCommandStop::ProcessStopped
+                    }
                     Err(error) => {
                         tracing::warn!(
                             session_id = %live.session_id,
@@ -478,23 +492,18 @@ impl ClaudeInterventions {
                             error = &error as &(dyn std::error::Error + 'static),
                             "a command of an interrupted Claude Code helper could not be stopped"
                         );
-                        false
+                        HelperCommandStop::Failed
                     }
                 }
             }
         });
-        let is_every_command_stopped = futures::future::join_all(stops)
-            .await
-            .into_iter()
-            .all(|is_stopped| is_stopped);
-        if is_every_command_stopped {
-            if lock(&self.pauses).mark_helper_interrupt(&route.session_id, route.agent_id.as_str())
+        let stopped = futures::future::join_all(stops).await;
+        let is_closing = stopped.contains(&HelperCommandStop::ProcessStopped);
+        if is_closing || !stopped.contains(&HelperCommandStop::Failed) {
+            if let Some(hook) = hook
+                && report.set(()).is_ok()
             {
-                live.interrupt_hooks.notify(
-                    &live,
-                    Some((run_id, ClaudeRunRoute::Child(route.clone()))),
-                    false,
-                );
+                hook.notify(is_closing);
             }
             return Ok(applied());
         }

@@ -19,6 +19,7 @@ use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_platforms::{ChildTreeOutput, RegularFileOpen, open_regular_file};
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::process::Command;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::driver::contract::error::DriverError;
@@ -195,8 +196,10 @@ pub struct AgentHookRequest {
     pub expanded_arguments: Option<Map<String, Value>>,
     /// Provider and account on whose behalf the hook runs.
     pub provider: ProviderId,
-    /// Account to charge for a model response.
+    /// The account that admitted the event, including after a queued wait.
     pub provider_account_id: ProviderAccountId,
+    /// Whether that account still owns this occurrence on its original conversation.
+    pub is_current: Arc<dyn Fn(&ProviderAccountId) -> bool + Send + Sync>,
     /// Agent's active model.
     pub model: String,
     /// Folder where the event occurred.
@@ -209,6 +212,85 @@ pub struct AgentHookRequest {
     pub input: Map<String, Value>,
     /// Canceled if the provider drops the request.
     pub cancel: CancellationToken,
+}
+
+/// A handler waiting for a worker or a private model process must still be
+/// authorized when that worker is ready to start the action.
+#[derive(Clone)]
+pub struct HookDispatch {
+    /// Original account for attribution, including work already sent.
+    pub account: ProviderAccountId,
+    /// The handler's cancellation and timeout share the event's lifetime.
+    pub cancel: CancellationToken,
+    /// Deadline set when the handler started, before any preparation.
+    pub deadline: Instant,
+    is_current: Arc<dyn Fn(&ProviderAccountId) -> bool + Send + Sync>,
+    verify_binding: Arc<dyn Fn() -> BoxFuture<'static, Result<(), DriverError>> + Send + Sync>,
+}
+
+impl HookDispatch {
+    /// Recheck the stored owner after an asynchronous wait, then the live
+    /// admission again in case it changed during the read.
+    pub async fn verify(&self) -> Result<(), DriverError> {
+        self.check()
+            .map_err(|reason| DriverError::Internal(reason.into()))?;
+        tokio::select! {
+            biased;
+            () = self.cancelled_or_expired() => {}
+            result = (self.verify_binding)() => result?,
+        }
+        self.check()
+            .map_err(|reason| DriverError::Internal(reason.into()))
+    }
+
+    /// Refuse a displaced or expired request at the last point before dispatch.
+    pub fn check(&self) -> Result<(), &'static str> {
+        if Instant::now() >= self.deadline {
+            return Err("The hook timed out.");
+        }
+        check_authority(&self.cancel, (self.is_current)(&self.account))
+    }
+
+    /// Wake a blocked check or guest write when the original deadline or caller ends it.
+    pub(crate) async fn cancelled_or_expired(&self) {
+        tokio::select! {
+            () = self.cancel.cancelled() => (),
+            () = tokio::time::sleep_until(self.deadline) => (),
+        }
+    }
+}
+
+impl AgentHookRequest {
+    /// Bind one handler's deadline to the original provider admission.
+    pub fn dispatch(
+        &self,
+        cancel: &CancellationToken,
+        deadline: Instant,
+        verify_binding: impl Fn() -> BoxFuture<'static, Result<(), DriverError>> + Send + Sync + 'static,
+    ) -> HookDispatch {
+        HookDispatch {
+            account: self.provider_account_id.clone(),
+            cancel: cancel.clone(),
+            deadline,
+            is_current: Arc::clone(&self.is_current),
+            verify_binding: Arc::new(verify_binding),
+        }
+    }
+
+    /// Reject work that outlived its provider request or the grant that produced it.
+    pub fn check_authority(&self) -> Result<(), &'static str> {
+        check_authority(&self.cancel, (self.is_current)(&self.provider_account_id))
+    }
+}
+
+fn check_authority(cancel: &CancellationToken, current: bool) -> Result<(), &'static str> {
+    if cancel.is_cancelled() {
+        return Err("The hook was canceled.");
+    }
+    if !current {
+        return Err("The hook’s conversation or account changed.");
+    }
+    Ok(())
 }
 
 /// Answers saved hook events the provider delegates to the daemon.

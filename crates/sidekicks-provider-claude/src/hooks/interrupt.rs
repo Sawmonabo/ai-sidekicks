@@ -1,6 +1,6 @@
 //! Which interrupts Claude Code reports itself, learned from this process's startup listing.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -18,9 +18,13 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::capability_probe::UNSUPPORTED_SUBTYPE_PREFIX;
+use crate::delivery::stream::ClaudeSessionStream;
 use crate::run::routes::ClaudeRunRoute;
+use crate::run::start::ClaudeRunStart;
 use crate::session::errors::ClaudeSessionError;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
+use crate::session::process::account::ClaudeProcessAccount;
+use crate::session::slots::ClaudeInterruptSlot;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::control::ClaudeControlRequest;
 use crate::session::transport::inbound::ClaudeControlAnswer;
@@ -49,6 +53,17 @@ pub(crate) struct ClaudeInterruptHooks {
     runner: AgentHookPort,
 }
 
+/// The interrupt's original actor and grants, captured before the first control wait.
+pub(crate) struct ClaudeInterrupt {
+    request: AgentHookRequest,
+    catalog: Option<watch::Receiver<Option<InterruptEvent>>>,
+    runner: AgentHookPort,
+    account: ClaudeProcessAccount,
+    slot: ClaudeInterruptSlot,
+    helper_event: Option<Weak<()>>,
+    helper_stream: Option<Arc<ClaudeSessionStream>>,
+}
+
 impl ClaudeInterruptHooks {
     /// A new process always reads its own catalog, including on relaunch.
     pub(crate) fn new(runner: AgentHookPort) -> Self {
@@ -58,31 +73,38 @@ impl ClaudeInterruptHooks {
         }
     }
 
-    /// Starts an interrupt's handlers outside the stop's deadline. Helpers and an immediate
-    /// process close never get Claude Code's own event.
-    pub(crate) fn notify(
+    /// Select the actual run before asking the provider to stop. A missing route cannot
+    /// become a runless interrupt, which belongs only to a failed provider turn opening.
+    pub(crate) fn capture(
         &self,
-        live: &LiveClaudeSession,
-        owner: Option<(RunId, ClaudeRunRoute)>,
-        is_closing: bool,
-    ) {
-        let (run_id, binding_id, helper) = match owner.as_ref() {
-            Some((
-                run,
-                ClaudeRunRoute::Lead {
-                    session_id,
-                    binding_id,
-                },
-            )) if *session_id == live.session_id => (Some(*run), Some(binding_id.clone()), None),
-            Some((run, ClaudeRunRoute::Child(route)))
-                if route.session_id == live.session_id && !route.is_refused =>
-            {
-                (Some(*run), Some(route.binding_id.clone()), Some(route))
-            }
-            Some(_) => return,
-            None => (None, None, None),
-        };
+        start: &ClaudeRunStart,
+        live: &Arc<LiveClaudeSession>,
+        run_id: Option<RunId>,
+    ) -> Option<ClaudeInterrupt> {
+        let (provider_account_id, admission) = live.account.admission()?;
         let legs = &live.spawn_bound_legs;
+        if provider_account_id != legs.payer.id {
+            return None;
+        }
+        let slot = start.slots.observe_interrupt(live)?;
+        let session = live.session_id;
+        let route = match run_id {
+            Some(run) => Some(start.routes.route_of(run)?),
+            None => None,
+        };
+        let (binding_id, helper) = match &route {
+            Some(ClaudeRunRoute::Lead {
+                session_id,
+                binding_id,
+            }) if *session_id == session => (Some(binding_id.clone()), None),
+            Some(ClaudeRunRoute::Child(route))
+                if route.session_id == session && !route.is_refused =>
+            {
+                (Some(route.binding_id.clone()), Some(route))
+            }
+            Some(_) => return None,
+            None => (None, None),
+        };
         let mut input = json!({
             "session_id": live.provider_session_id, "cwd": legs.working_directory,
             "hook_event_name":"Interrupt", "source":"user", "reason":"stop", "via":"client"
@@ -95,9 +117,7 @@ impl ClaudeInterruptHooks {
                 .as_ref()
                 .and_then(|settings| settings.hooks.as_ref()),
             Some(route) => {
-                let Some(role) = route.role.as_deref() else {
-                    return;
-                };
+                let role = route.role.as_deref()?;
                 let definition = legs.subagent_policy.as_ref().and_then(|policy| {
                     policy
                         .definitions()
@@ -113,21 +133,42 @@ impl ClaudeInterruptHooks {
                 definition.and_then(|definition| definition.hooks.as_ref())
             }
         };
-        let Some(hooks) = hooks else { return };
+        let hooks = hooks?;
         let Value::Object(input) = input else {
             unreachable!()
         };
         let handlers = match matching_handlers(hooks, "Interrupt", &input) {
-            Ok(handlers) if handlers.is_empty() => return,
+            Ok(handlers) if handlers.is_empty() => return None,
             Ok(handlers) => handlers,
             Err(error) => {
                 tracing::warn!(
                     error = &error as &(dyn std::error::Error + 'static),
                     "could not match a Claude Code interrupt hook"
                 );
-                return;
+                return None;
             }
         };
+        let mut helper_stream = None;
+        let mut helper_event = None;
+        if let Some(route) = helper {
+            let run = run_id?;
+            if !start
+                .routes
+                .controls_child(run, session, route.agent_id.as_str())
+            {
+                return None;
+            }
+            let original = start.streams.get(session)?;
+            if !original.account().admission()?.1.ptr_eq(&admission) {
+                return None;
+            }
+            let (event, selected) = original.helper_interrupt(route.agent_id.as_str(), run)?;
+            if let Some(selected) = selected {
+                model = Some(selected.as_str().to_owned());
+            }
+            helper_event = Some(event);
+            helper_stream = Some(original);
+        }
         let request = AgentHookRequest {
             session_id: live.session_id,
             run_id,
@@ -138,7 +179,8 @@ impl ClaudeInterruptHooks {
                 Some(Arc::downgrade(&grant))
             }),
             provider: crate::DESCRIPTOR.provider_id(),
-            provider_account_id: live.admitted_provider_account_id(),
+            provider_account_id,
+            is_current: Arc::new(move |_| admission.strong_count() != 0),
             model: model.unwrap_or_else(|| lock(&live.settings).running_model.clone()),
             working_folder: legs.working_directory.clone(),
             command_environment: crate::spawn::environment::without_interrupted_turn_resume(
@@ -149,11 +191,45 @@ impl ClaudeInterruptHooks {
             input,
             cancel: CancellationToken::new(),
         };
-        let mut catalog = self.catalog.subscribe();
-        let needs_catalog = helper.is_none() && !is_closing;
-        let runner = self.runner.clone();
+        Some(ClaudeInterrupt {
+            request,
+            catalog: helper.is_none().then(|| self.catalog.subscribe()),
+            runner: self.runner.clone(),
+            account: live.account.clone(),
+            slot,
+            helper_event,
+            helper_stream,
+        })
+    }
+}
+
+impl ClaudeInterrupt {
+    /// Start handlers outside the stop's deadline. Helpers and an immediate
+    /// process close never get Claude Code's own event.
+    pub(crate) fn notify(self, is_closing: bool) {
+        let Self {
+            mut request,
+            catalog,
+            runner,
+            account,
+            slot,
+            helper_event,
+            helper_stream,
+        } = self;
+        let account_current = request.is_current;
+        request.is_current = Arc::new(move |id| {
+            slot.is_current(is_closing)
+                && helper_event
+                    .as_ref()
+                    .is_none_or(|event| event.strong_count() != 0)
+                && account_current(id)
+        });
+        // A closing interrupt intentionally outlives its process. Keep its account
+        // observation alive without retaining a grant through an account change.
+        let closing = is_closing.then_some((account, helper_stream));
         tokio::spawn(async move {
-            if needs_catalog {
+            let _closing = closing;
+            if !is_closing && let Some(mut catalog) = catalog {
                 let event = catalog
                     .wait_for(Option::is_some)
                     .await
@@ -162,6 +238,9 @@ impl ClaudeInterruptHooks {
                 if event != Some(InterruptEvent::Absent) {
                     return;
                 }
+            }
+            if request.check_authority().is_err() {
+                return;
             }
             match runner.require_port() {
                 Err(error) => tracing::warn!(

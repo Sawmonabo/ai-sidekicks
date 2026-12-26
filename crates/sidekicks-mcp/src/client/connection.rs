@@ -137,6 +137,9 @@ pub(crate) struct McpConnectionScope {
     pub(super) route: Option<Arc<RouteLifetime>>,
     /// The producer that authorized the handshake and any startup listing.
     pub(super) opening_registration: Option<RuntimeBindingId>,
+    /// Only the startup path uses this admission. A shared transport must not
+    /// retain the hook that first opened it.
+    pub(super) opening_hook: Option<sidekicks_provider::port::agent_hook::HookDispatch>,
     /// The client's one HTTP client, which a server at an address is reached through.
     pub(crate) http: reqwest::Client,
     /// The listeners of each session's prompts.
@@ -433,9 +436,7 @@ impl McpServerConnection {
     /// The latest tool hints and task support on this connection. A missing tool makes no
     /// promises. A failed listing propagates its request error and leaves the refresh due.
     pub(super) async fn tool(&self, name: &str) -> Result<(ToolMetadata, u64), McpRequestError> {
-        let registration = self
-            .listing_registration()
-            .map_err(McpRequestError::Service)?;
+        let registration = self.registration().map_err(McpRequestError::Service)?;
         let listing = self.list_tools(RequestWait::Ordinary, registration).await?;
         Ok((
             listing.tools.get(name).copied().unwrap_or_default(),
@@ -466,7 +467,7 @@ impl McpServerConnection {
             let tools = self
                 .read_tools(&mut cursors, revision, wait, registration.as_ref())
                 .await?;
-            self.check_listing(registration.as_ref())
+            self.check_access(registration.as_ref(), None)
                 .await
                 .map_err(McpRequestError::Service)?;
             let current = self.tool_revision.load(Ordering::Acquire);
@@ -484,8 +485,8 @@ impl McpServerConnection {
         }
     }
 
-    /// Capture one producer across every page, including waits for a previous listing.
-    pub(super) fn listing_registration(&self) -> Result<Option<RuntimeBindingId>, ServiceError> {
+    /// Pin one producer across a paged listing or a tool call's rounds of input.
+    pub(super) fn registration(&self) -> Result<Option<RuntimeBindingId>, ServiceError> {
         if self.closing.is_cancelled() {
             return Err(ServiceError::TransportClosed);
         }
@@ -500,21 +501,23 @@ impl McpServerConnection {
         route.registration(binding).map_err(ServiceError::McpError)
     }
 
-    fn require_registration(
+    /// A later registration cannot continue an earlier request on this transport.
+    pub(super) fn require_registration(
         &self,
         expected: Option<&RuntimeBindingId>,
     ) -> Result<(), ServiceError> {
-        if self.listing_registration()?.as_ref() != expected {
+        if self.registration()?.as_ref() != expected {
             return Err(ServiceError::TransportClosed);
         }
         Ok(())
     }
 
-    /// No page may continue a previous registration's discovery. The connection's
-    /// workflow guard reads only local account and withdrawal state, never a tool list.
-    pub(super) async fn check_listing(
+    /// Recheck one tool's settings for a call and all settings for discovery.
+    /// The workflow guard reads only local account and withdrawal state.
+    pub(super) async fn check_access(
         &self,
         expected: Option<&RuntimeBindingId>,
+        tool: Option<&str>,
     ) -> Result<(), ServiceError> {
         self.require_registration(expected)?;
         if let Some(route) = &self.scope.route {
@@ -524,7 +527,7 @@ impl McpServerConnection {
                 .as_ref()
                 .ok_or(ServiceError::TransportClosed)?;
             route
-                .check(&self.scope.server_name, binding, None)
+                .check(&self.scope.server_name, binding, tool)
                 .await
                 .map_err(ServiceError::McpError)?;
         } else if let Some(grant) = &self.scope.workflow {
@@ -551,7 +554,7 @@ impl McpServerConnection {
         let mut cursor: Option<String> = None;
         loop {
             let params = cursor.map(|cursor| json!({ "cursor": cursor }));
-            self.check_listing(registration)
+            self.check_access(registration, None)
                 .await
                 .map_err(McpRequestError::Service)?;
             let page = self.requests.send_raw("tools/list", params, wait).await?;

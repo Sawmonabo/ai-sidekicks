@@ -1,5 +1,4 @@
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
@@ -8,12 +7,12 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::callback_tools::host::test_host::completing_callback_tool_host;
 use sidekicks_provider::driver::session_control::DriverResumeResult;
 use sidekicks_provider::port::tool_server_route::{
-    OpenedToolServerRoute, ToolServerRoute, ToolServerRouteEntry, ToolServerSpawn,
+    OpenedToolServerRoute, ToolServerConversation, ToolServerOpening, ToolServerOwner,
+    ToolServerRoute, ToolServerRouteEntry, ToolServerSpawn,
 };
 use sidekicks_provider::process_identity::ProviderProcessIds as _;
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
-use sidekicks_std::mutex_lock::lock;
 
 use crate::service::supervisor::test_service::{
     ScriptedCodexService, start_scripted_codex_service,
@@ -31,12 +30,9 @@ mod joined_service;
 mod runs_left_standing;
 mod unanswered_start;
 
-/// A route that opens every entry it is asked for at a fixed address under a fixed secret, moved
-/// off an earlier start's address where `is_moved`, and then adopting no conversation of a session
-/// it opened no entry of.
+/// A fixed listener, expecting the exact prior address only when the port still matches.
 struct EveryEntryRoute {
-    is_moved: bool,
-    opened_sessions: Mutex<HashSet<SessionId>>,
+    expected_adoption: Option<ToolServerConversation>,
 }
 
 // A start Codex runs under another profile than the level's, as it does where the person's
@@ -103,8 +99,7 @@ async fn a_start_whose_hook_rows_codex_does_not_list_lets_its_conversation_go() 
     let folder = tempfile::tempdir().expect("the test makes a folder");
     let establishment = session.establishment(folder.path());
     let route: Arc<dyn ToolServerRoute> = Arc::new(EveryEntryRoute {
-        is_moved: false,
-        opened_sessions: Mutex::default(),
+        expected_adoption: None,
     });
     assert!(
         establishment
@@ -207,18 +202,19 @@ async fn a_resume_whose_mode_update_fails_leaves_the_record_and_the_new_service_
     assert_eq!(session.processes.process_identity(&session_id), None);
 }
 
-impl EveryEntryRoute {
-    // `spawn`'s entries, its session noted as opened.
-    fn open_entries(
+impl ToolServerRoute for EveryEntryRoute {
+    fn open(
         &self,
-        spawn: &ToolServerSpawn,
-        server_names: &[&str],
-    ) -> OpenedToolServerRoute {
-        lock(&self.opened_sessions).insert(spawn.session_id);
-        Self::entries(server_names)
-    }
-
-    fn entries(server_names: &[&str]) -> OpenedToolServerRoute {
+        spawn: ToolServerSpawn,
+        _owner: ToolServerOwner,
+        server_names: &[&'static str],
+        opening: ToolServerOpening<'_>,
+    ) -> Option<OpenedToolServerRoute> {
+        let prior = match opening {
+            ToolServerOpening::Adopt(previous) => Some(previous),
+            _ => None,
+        };
+        assert_eq!(prior, self.expected_adoption);
         let entries = server_names
             .iter()
             .map(|server_name| ToolServerRouteEntry {
@@ -228,29 +224,13 @@ impl EveryEntryRoute {
                 tool_input_schema_max_bytes: 4_096,
             })
             .collect();
-        OpenedToolServerRoute::new(entries, Box::new(()))
-    }
-}
-
-impl ToolServerRoute for EveryEntryRoute {
-    fn open(&self, spawn: ToolServerSpawn, server_names: &[&'static str]) -> OpenedToolServerRoute {
-        self.open_entries(&spawn, server_names)
+        let mut opened = OpenedToolServerRoute::new(spawn.conversation, entries, Box::new(()));
+        opened.adopted = prior;
+        Some(opened)
     }
 
-    fn adopt(
-        &self,
-        spawn: ToolServerSpawn,
-        server_names: &[&'static str],
-    ) -> OpenedToolServerRoute {
-        assert!(
-            !self.has_moved_for(spawn.session_id),
-            "a moved route adopts no conversation of a session it opened no entry of"
-        );
-        self.open_entries(&spawn, server_names)
-    }
-
-    fn has_moved_for(&self, session_id: SessionId) -> bool {
-        self.is_moved && !lock(&self.opened_sessions).contains(&session_id)
+    fn listen_port(&self) -> u16 {
+        1
     }
 }
 

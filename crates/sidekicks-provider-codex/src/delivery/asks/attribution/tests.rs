@@ -6,7 +6,7 @@ use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_provider::driver::test_registry::new_run_id;
 
 use super::attribute_codex_ask;
-use crate::delivery::memory::{CodexBoundChildRun, CodexChildRun};
+use crate::delivery::memory::{CodexBoundChildRun, CodexChildRun, HelperAdmission};
 use crate::delivery::rows::test_row_run;
 use crate::run::routes::CodexRunBinding;
 use crate::server_requests::{
@@ -70,7 +70,8 @@ async fn a_helpers_ask_is_attributed_to_its_own_run(
         run_routes,
         HELPER_THREAD.to_owned(),
         CodexChildRun {
-            admitted_run: is_helper_bound.then_some(helper_run_id),
+            mcp_generation: None,
+            admission: is_helper_bound.then(|| HelperAdmission::new(helper_run_id)),
             hook_turn_id: None,
             turn_cap: None,
             role: None,

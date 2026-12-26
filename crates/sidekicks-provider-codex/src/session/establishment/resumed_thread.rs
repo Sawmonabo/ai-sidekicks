@@ -36,6 +36,7 @@ use crate::session::slots::unsubscribe_codex_thread;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::settings::memories::compose_codex_memory_config;
 use crate::thread::settings::tool_servers::CodexDaemonToolServers;
+use crate::thread::settings::tool_servers::recovery::live_route;
 use crate::thread::settings::{
     CodexServiceTierChange, CodexThreadSettings, MCP_SERVERS_KEY, choose_codex_mode_effort,
     compose_codex_bare_thread_resume_params, compose_codex_level_config,
@@ -424,8 +425,11 @@ pub(super) async fn prepare_adoption(
     let thread_id = fork
         .as_ref()
         .map_or(record.thread_id.as_str(), CodexRecoveryFork::thread_id);
-    call.check()?;
+    // A moved listener offered fresh addresses to a thread whose old
+    // configuration still applies. Only the new fork can have accepted them.
+    let active = servers.filter(|_| fork.is_some() || !record.needs_hook_fork);
     let result = DriverResumeResult::Resumed {
+        live_route: live_route(record, thread_id, active),
         binding_id: binding_id.clone(),
         resume_handle: NonEmptyText::new(thread_id.to_owned())
             .expect("a resumed conversation's id is never empty"),
@@ -433,4 +437,19 @@ pub(super) async fn prepare_adoption(
         runs,
     };
     Ok((result, fork))
+}
+
+/// Transfer registrations after every provider check. The caller keeps the
+/// original and any prepared fork reserved until the session takes ownership.
+pub(super) fn accept_adoption(
+    call: CodexCall<'_>,
+    servers: Option<&mut CodexDaemonToolServers>,
+    fork: Option<&CodexRecoveryFork>,
+    unverified: bool,
+) -> Result<(), CodexError> {
+    let _payer = call.hold()?;
+    if let Some(servers) = servers {
+        servers.accept(unverified && fork.is_none())?;
+    }
+    Ok(())
 }

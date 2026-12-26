@@ -703,6 +703,7 @@ impl ClaudeSessionControls {
             };
             starts
                 .run_one_turn(ClaudeOneTurnRequest {
+                    hook: None,
                     spawn: ClaudeSessionSpawn {
                         agent_pack: &[],
                         legs: &legs,

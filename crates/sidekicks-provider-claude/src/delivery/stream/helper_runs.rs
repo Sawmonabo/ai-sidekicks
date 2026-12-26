@@ -154,6 +154,7 @@ impl ClaudeDeliveryStream {
             Some(run_id) => self.continue_helper_run(session, &carrier, run_id).await,
             None => None,
         };
+        let mut model = resume.and_then(|resume| resume.model.clone());
         let (run_id, refusal) = if let Some(run_id) = continued {
             (Some(run_id), None)
         } else {
@@ -162,6 +163,9 @@ impl ClaudeDeliveryStream {
             let (ask, model_id, effort) = helper_call.map_or((None, None, None), |call| {
                 (call.ask, call.model_id, call.effort)
             });
+            if model_id.is_some() {
+                model.clone_from(&model_id);
+            }
             let child = InboundDelivery::ChildRun {
                 binding: DeliveryBinding {
                     binding_id: carrier.binding_id.clone(),
@@ -245,6 +249,7 @@ impl ClaudeDeliveryStream {
                 run_id,
                 carrier.clone(),
                 role,
+                model,
             );
         }
         let is_refused = refusal.is_some();

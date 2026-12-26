@@ -107,6 +107,16 @@ struct AdmittedRoute {
     descriptor: &'static ProviderDescriptor,
 }
 
+impl AdmittedRoute {
+    fn check(&self) -> Result<(), McpError> {
+        if self.entry.is_current(&self.path.server_name) {
+            Ok(())
+        } else {
+            Err(not_admitted())
+        }
+    }
+}
+
 impl ToolServerPath {
     /// Reads a request's path; `None` for a path naming no session, conversation and tool server.
     pub fn parse(path: &str) -> Option<Self> {
@@ -230,7 +240,9 @@ impl AgentToolServer {
     // that takes them there; the hooks entry takes none, since only hook rows call its tools.
     async fn info_for(&self, route: &AdmittedRoute) -> Result<InitializeResult, McpError> {
         if let Some(server) = &route.external {
-            return server.initialize().await;
+            let info = server.initialize().await?;
+            route.check()?;
+            return Ok(info);
         }
         let info = self.get_info();
         if route.path.server_name == DAEMON_HOOKS_TOOL_SERVER_NAME {
@@ -248,14 +260,17 @@ impl AgentToolServer {
         request: ClientRequest,
     ) -> Result<ServerResult, McpError> {
         let route = self.admitted(&context.extensions)?;
-        let Some(server) = route.external else {
+        let Some(server) = &route.external else {
             return Err(McpError::invalid_request(
                 "Not a configured tool server",
                 None,
             ));
         };
         tokio::select! {
-            answer = server.read(request) => answer,
+            answer = server.read(request) => {
+                route.check()?;
+                answer
+            },
             () = context.ct.cancelled() => Err(McpError::internal_error("The read was canceled", None)),
             () = route.entry.ended() => Err(not_admitted()),
         }
@@ -314,6 +329,7 @@ impl AgentToolServer {
             }
         }
         tools.extend(self.browser_tools(&route).await?);
+        route.check()?;
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -411,15 +427,20 @@ impl AgentToolServer {
             .providers
             .lookup(route.entry.provider())
             .map_err(|error| McpError::internal_error(error.to_string(), None))?;
-        let Some(caller) = driver
-            .calling_run(session_id, context.meta.0.0.clone())
-            .await
-        else {
+        let calling_run = || {
+            driver.calling_run(
+                session_id,
+                route.entry.owner.clone(),
+                context.meta.0.0.clone(),
+            )
+        };
+        let Some(caller) = calling_run().await else {
             return Ok(CallToolResult::error(vec![ContentBlock::text(
                 NO_CALLING_RUN,
             )]));
         };
-        let tool_call_id = match caller.tool_call_id {
+        route.check()?;
+        let tool_call_id = match caller.tool_call_id.clone() {
             Some(tool_call_id) => tool_call_id,
             None => ToolCallId::new(context.id.to_string()).map_err(|error| {
                 McpError::invalid_params(
@@ -456,7 +477,14 @@ impl AgentToolServer {
         }
         let browser = match tool {
             Some(_) => None,
-            None => Some(self.resolve_browser_call(route, &request.name).await?),
+            None => {
+                let browser = self.resolve_browser_call(route, &request.name).await?;
+                if calling_run().await.as_ref() != Some(&caller) {
+                    return Err(not_admitted());
+                }
+                route.check()?;
+                Some(browser)
+            }
         };
         let tool_name = FreeFormText::new(request.name.to_string())
             .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
@@ -612,13 +640,14 @@ impl ServerHandler for AgentToolServer {
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         let route = self.admitted(&context.extensions)?;
-        if let Some(server) = route.external {
+        if let Some(server) = &route.external {
             let request = ClientRequest::ListToolsRequest(ListToolsRequest::with_param(
                 request.unwrap_or_default(),
             ));
             let ServerResult::ListToolsResult(tools) = server.read(request).await? else {
                 return Err(unexpected_result());
             };
+            route.check()?;
             return Ok(tools);
         }
         self.answer_list_tools(&context).await

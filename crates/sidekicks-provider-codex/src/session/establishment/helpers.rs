@@ -12,7 +12,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_provider::driver::run_control::ReattachedHelper;
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 
-use crate::delivery::memory::{CodexBoundChildRun, CodexChildRun};
+use crate::delivery::memory::{CodexBoundChildRun, CodexChildRun, HelperAdmission};
 use crate::notification_routing::CodexRoutedFrames;
 use crate::run::routes::{CodexHelperRoute, CodexRunRoutes};
 use crate::service::supervisor::routing::CodexMultiAgentVersion;
@@ -86,10 +86,15 @@ pub(crate) fn bind_codex_helper_run(
         run_routes.bind_helper_run(
             bound.child_run_id,
             CodexHelperRoute {
+                mcp_generation: child.mcp_generation.clone(),
                 approval_policy: record.approval_policy(),
                 session_id: record.session_id,
                 role: child.role.clone(),
-                is_admitted: child.admitted_run == Some(bound.child_run_id),
+                admission: child
+                    .admission
+                    .as_ref()
+                    .filter(|admission| admission.run_id == bound.child_run_id)
+                    .map(HelperAdmission::lifetime),
                 thread_id: thread_id.clone(),
                 turn_id: child.hook_turn_id.clone(),
                 binding_id: child.binding_id.clone(),
@@ -128,7 +133,8 @@ pub(crate) async fn restore_reattached_codex_helper(
     }
     if let Some(binding_id) = task.record.binding_id.clone() {
         let child = CodexChildRun {
-            admitted_run: Some(helper.run_id),
+            mcp_generation: None,
+            admission: Some(HelperAdmission::new(helper.run_id)),
             hook_turn_id: newest_turn.map(|turn| turn.id),
             turn_cap: task
                 .record

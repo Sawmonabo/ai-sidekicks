@@ -355,7 +355,7 @@ fn text_of(result: &CallToolResult) -> &str {
 /// A driver whose every call maps to `run_id`.
 fn driver_answering(run_id: RunId) -> MockProviderDriver {
     let mut driver = MockProviderDriver::new();
-    driver.expect_calling_run().returning(move |_, _| {
+    driver.expect_calling_run().returning(move |_, _, _| {
         async move {
             Some(AgentToolCaller {
                 run_id,

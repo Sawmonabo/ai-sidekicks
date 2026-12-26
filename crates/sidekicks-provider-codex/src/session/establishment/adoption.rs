@@ -13,6 +13,7 @@ use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_provider::driver::session_control::{
     DriverResumeResult, LiveRunResume, ProviderTurnAnswer, ResumeSessionParams, ResumedRunAnswer,
 };
+use sidekicks_provider::port::tool_server_route::ToolServerOpening;
 use sidekicks_provider::run::turn_end::StartedTurn;
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 use tokio::time::Instant;
@@ -23,14 +24,14 @@ use super::continuation::{answer_continued_runs, find_cut_turns, read_cut_turns}
 use super::helpers::{CodexReopenedHelper, bind_codex_helper_run, order_parents_first};
 use super::mcp_read::CodexCall;
 use super::resumed_thread::{
-    CodexResumedThread, ContinuationSettings, prepare_adoption, read_resumed_thread,
-    request_thread_resume,
+    CodexResumedThread, ContinuationSettings, accept_adoption, prepare_adoption,
+    read_resumed_thread, request_thread_resume,
 };
 use super::{
     CodexEstablishedSession, CodexHandleResume, CodexSessionEstablishment, compose_failed_resume,
 };
 use crate::app_server_protocol::TurnItemsView;
-use crate::delivery::memory::{CodexBoundChildRun, CodexChildRun};
+use crate::delivery::memory::{CodexBoundChildRun, CodexChildRun, HelperAdmission};
 use crate::exec_relay::session_environments::{SessionEnvironment, add_codex_session_environment};
 use crate::run::routes::{CodexRunBinding, CodexRunRoutes};
 use crate::run::turn_interrupt::interrupt_codex_running_turn;
@@ -52,9 +53,8 @@ use crate::session::history::{
 use crate::session::owed_turn_ends::is_codex_turn_in_progress;
 use crate::session::slots::unsubscribe_codex_thread;
 use crate::session::state::{CodexEstablishedConversation, CodexSessionRecord};
-use crate::thread::settings::{
-    compose_codex_bare_thread_resume_params, tool_servers::CodexDaemonToolServers,
-};
+use crate::thread::settings::compose_codex_bare_thread_resume_params;
+use crate::thread::settings::tool_servers::recovery;
 use crate::thread::view::{CodexThreadPaths, CodexThreadStatus};
 use crate::transport::connection::CodexAppServerConnection;
 
@@ -139,47 +139,36 @@ impl CodexSessionEstablishment {
                     .await?,
             ),
         );
-        let enrollment = self
-            .dependencies
-            .services
-            .enroll(&service, params.session_id)?;
+        let session_id = params.session_id;
+        let enrollment = self.dependencies.services.enroll(&service, session_id)?;
         // A dormant binding never changes the payer of a shared service.
         let connection = service.connection()?;
         let call = CodexCall::new(&service, &params.provider_account_id, &connection)?;
-        composed.thread_settings.skill_pack = service.load_skill_pack(params.session_id).await?;
+        composed.thread_settings.skill_pack = service.load_skill_pack(session_id).await?;
         let loaded = read_codex_loaded_threads(&connection).await?;
-        let session_id = params.session_id;
         let thread_id = params.resume_handle.clone();
         let is_loaded = loaded.contains(&thread_id);
-        let is_moved = service.dependencies().guest.is_some()
-            || self
-                .dependencies
-                .tool_server_route
-                .port()
-                .is_some_and(|route| route.has_moved_for(session_id));
-        let callback_tools = crate::agent_list::CodexCallbackTools::new(
+        let (opening, prior_table) = if is_loaded {
+            let route = self.dependencies.tool_server_route.port();
+            recovery::opening(
+                params,
+                &service,
+                &composed.thread_settings.working_directory,
+                route.map(|route| route.listen_port()),
+            )
+        } else {
+            (ToolServerOpening::New, None)
+        };
+        let is_moved = is_loaded && matches!(opening, ToolServerOpening::New);
+        let callbacks = crate::agent_list::CodexCallbackTools::new(
             params.callback_tools.as_deref(),
             &params.agent_pack,
             params.agent_settings.as_ref(),
             params.on_mcp_server_status.clone(),
         );
-        // A loaded conversation takes no new table, so it keeps calling at the address and with
-        // the secret a start of the daemon gave it, which the adopted entries answer. Once the
-        // servers moved off an earlier start's address, a session this start opened no entry of is
-        // not adopted, so a secret sent to that old address opens nothing.
-        let daemon_tool_servers = if is_loaded && !is_moved {
-            CodexDaemonToolServers::adopt(
-                &self.dependencies.tool_server_route,
-                &self.dependencies.callback_tool_host,
-                &self.dependencies.hook_tools,
-                &service,
-                session_id,
-                callback_tools,
-            )?
-        } else {
-            self.open_tool_servers(&service, session_id, callback_tools)
-                .await?
-        };
+        let daemon_tool_servers = self
+            .open_tool_servers(&service, session_id, params.agent_id, callbacks, opening)
+            .await?;
         crate::hooks::agents::prepare(
             &mut composed.thread_settings,
             &service,
@@ -237,7 +226,14 @@ impl CodexSessionEstablishment {
         let adoption = service.begin_request_adoption(&registered);
         drop(payer);
         let accepted = match self
-            .request_adoption(&mut record, &service, &connection, is_loaded, is_moved)
+            .request_adoption(
+                &mut record,
+                &service,
+                &connection,
+                is_loaded,
+                is_moved,
+                prior_table.as_ref(),
+            )
             .await
         {
             Ok(adopted) => adopted,
@@ -249,11 +245,7 @@ impl CodexSessionEstablishment {
         };
         record.has_daemon_hook_rows = accepted.hooks.has_daemon;
         let newest = read_codex_resumed_newest_turn(&accepted.reply);
-        if let Some(proxy) = record.mcp_proxy() {
-            proxy.report_bindings();
-        }
-        // A helper copied its lead's servers when it was spawned, so a loaded one still calls the
-        // address they moved off until the fork lets it go.
+        // Loaded helpers still use the addresses they inherited from their lead.
         if is_moved && helpers.iter().any(|helper| helper.is_loaded) {
             record.is_config_fork_owed = true;
         }
@@ -262,9 +254,7 @@ impl CodexSessionEstablishment {
             tracing::warn!(
                 session_id = %session_id,
                 thread_id = %thread_id,
-                "the daemon's tool servers moved while codex held this conversation or its helpers \
-                 loaded, so their calls to them and their hook rows reach nothing until the \
-                 conversation moves onto them at its next idle point"
+                "Codex needs a fork at idle to use the new tool and hook addresses"
             );
         }
         let adopted = async {
@@ -284,6 +274,9 @@ impl CodexSessionEstablishment {
                         find_cut_turns(run, &params.live_runs, &resumed.listed_turns).is_some()
                     }));
             let needs_fork = resumed.needs_fork(will_continue, record.is_config_fork_owed);
+            if needs_fork && matches!(opening, ToolServerOpening::Adopt(_)) {
+                self.reopen_tool_servers(&mut record, &service).await?;
+            }
             let continuation = needs_fork.then_some(ContinuationSettings {
                 reservation: &mut reservation,
                 settings: &record.thread_settings,
@@ -299,6 +292,12 @@ impl CodexSessionEstablishment {
                 continuation,
             )
             .await?;
+            accept_adoption(
+                call,
+                record.daemon_tool_servers.as_mut(),
+                fork.as_ref(),
+                record.needs_hook_fork,
+            )?;
             Ok::<_, CodexError>((resumed, result, fork))
         }
         .await;
@@ -310,6 +309,9 @@ impl CodexSessionEstablishment {
                 return Err(error);
             }
         };
+        if let Some(proxy) = record.mcp_proxy() {
+            proxy.report_bindings();
+        }
         let wait = newest.as_ref().and_then(read_codex_open_wait);
         if is_loaded && resumed.status == Some(CodexThreadStatus::Active) {
             let is_held = params
@@ -359,6 +361,7 @@ impl CodexSessionEstablishment {
             agent_id: params.agent_id,
             step_bound: composed.step_bound,
         };
+        reservation.stage_deliveries(&self.dependencies.run_routes, &binding, &record);
         // After every step that can fail, so a failed adoption never leaves a continuation running.
         let held_run_continue = params.held_run_continue.as_ref();
         let mut continued = self
@@ -425,6 +428,7 @@ impl CodexSessionEstablishment {
         connection: &CodexAppServerConnection,
         mut is_loaded: bool,
         is_moved: bool,
+        prior: Option<&recovery::DaemonTable>,
     ) -> Result<ResumeReply, CodexError> {
         add_codex_session_environment(
             service,
@@ -470,7 +474,11 @@ impl CodexSessionEstablishment {
                         return Ok(reply);
                     }
                     let Err(error) = verified else {
-                        record.is_config_fork_owed = reply.fallback.is_some();
+                        let proven = prior
+                            .zip(record.daemon_tool_servers.as_ref())
+                            .is_some_and(|(table, servers)| table.matches(servers));
+                        record.needs_hook_fork = !proven || reply.fallback.is_some();
+                        record.is_config_fork_owed = record.needs_hook_fork;
                         return Ok(reply);
                     };
                     // Keep this queue through unload so the retry cannot steal a newer one.
@@ -488,7 +496,7 @@ impl CodexSessionEstablishment {
                     Some(writers) => return Err(still_written(error, writers)),
                 },
                 Ok(reply) => {
-                    record.is_config_fork_owed = is_loaded && reply.fallback.is_some();
+                    record.is_config_fork_owed = false;
                     return Ok(reply);
                 }
                 Err(error) => return Err(error),
@@ -499,8 +507,19 @@ impl CodexSessionEstablishment {
                 return Err(error);
             }
             // A moved conversation's entries were opened fresh, never adopted.
-            if is_loaded && !is_moved {
+            if is_loaded && !is_moved && record.daemon_tool_servers.is_some() {
                 self.reopen_tool_servers(record, service).await?;
+                crate::hooks::agents::prepare(
+                    &mut record.thread_settings,
+                    service,
+                    record.session_id,
+                    &record.provider_account_id,
+                    record.daemon_tool_servers.as_ref(),
+                )
+                .await?;
+                if let Some(hooks) = &record.thread_settings.agent_hooks {
+                    hooks.bind_lead(&record.thread_id);
+                }
             }
             is_loaded = false;
         }
@@ -830,7 +849,8 @@ fn restore_helper(
     let is_gone = helper.answer() == ProviderTurnAnswer::Gone;
     let newest_turn = helper.newest_turn.filter(|_| !is_gone)?;
     let child = CodexChildRun {
-        admitted_run: Some(helper.run_id),
+        mcp_generation: None,
+        admission: Some(HelperAdmission::new(helper.run_id)),
         hook_turn_id: Some(newest_turn.id.clone()),
         turn_cap: record
             .thread_settings

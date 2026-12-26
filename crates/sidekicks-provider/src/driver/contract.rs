@@ -92,6 +92,7 @@ use crate::driver::session_messages::{
 use crate::port::running_command_publisher::{
     RunningCommandStart, StopCommandParams, WriteCommandInputParams,
 };
+use crate::port::tool_server_route::ToolServerOwner;
 use crate::pricing::receiver::TelemetryExportReader;
 use crate::pricing::rule::RequestPricer;
 
@@ -880,11 +881,11 @@ pub trait ProviderDriver:
         is_owner_client_secret_read: bool,
     ) -> BoxFuture<'_, Result<McpSignInEntryReading, DriverError>>;
 
-    /// Resolves tool call metadata to the lead or helper that made the call. A missing
-    /// run leaves the call unauthorized.
+    /// Match the metadata to a run on this listener. In-process calls have no listener.
     fn calling_run(
         &self,
         session_id: SessionId,
+        owner: Option<ToolServerOwner>,
         call_meta: Map<String, Value>,
     ) -> BoxFuture<'_, Option<AgentToolCaller>>;
 }

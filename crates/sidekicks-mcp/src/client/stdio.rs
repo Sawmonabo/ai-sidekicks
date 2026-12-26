@@ -39,6 +39,7 @@ use sidekicks_provider::driver::command_sandbox::stdio::{
 };
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::mcp_server::names_windows_program;
+use sidekicks_provider::port::agent_hook::HookDispatch;
 use sidekicks_provider::process_exit::compose_process_exit;
 use sidekicks_provider::run::posture::CredentialDenyPath;
 use sidekicks_provider::spawn_environment::{
@@ -164,10 +165,14 @@ impl ServerPipes {
         server: McpStdioServer,
         server_name: McpServerName,
         scrubber: StreamScrubber,
+        hook: Option<HookDispatch>,
     ) -> io::Result<Self> {
         let daemon_pid = std::process::id();
+        let verify = hook
+            .clone()
+            .map(|hook| async move { hook.verify().await.map_err(io::Error::other) }.boxed());
         spawner
-            .run(move || {
+            .run_checked(verify, move || {
                 let program = find_server_program(&server)?;
                 let mut command = Command::new(program);
                 command
@@ -179,6 +184,9 @@ impl ServerPipes {
                     .stderr(Stdio::piped());
                 if let Some(working_folder) = &server.working_folder {
                     command.current_dir(working_folder);
+                }
+                if let Some(hook) = hook {
+                    hook.check().map_err(io::Error::other)?;
                 }
                 let mut child = wrap_group_child_command(command, daemon_pid).spawn()?;
                 let output = child.inner_mut().stdout().take();
@@ -317,6 +325,12 @@ impl McpServerConnection {
             environment,
             ..server
         };
+        let hook = scope.opening_hook.take();
+        if let Some(hook) = &hook {
+            hook.check()
+                .map_err(io::Error::other)
+                .map_err(McpConnectionError::Start)?;
+        }
         let pipes = if let Some(sandbox) = scope.sandbox.take() {
             let mut pipes = start
                 .launch(sandbox.start(spawner, &scope, scrubber, sandbox_profiles))
@@ -342,7 +356,7 @@ impl McpServerConnection {
                 files: Vec::new(),
             };
             let child = start
-                .launch(wsl::launch_tool(spawner, place, command))
+                .launch(wsl::launch_tool(spawner, place, command, hook.as_ref()))
                 .await?;
             let process = StdioProcess::observed(
                 child.ends,
@@ -363,6 +377,7 @@ impl McpServerConnection {
                     server,
                     scope.server_name.clone(),
                     scrubber,
+                    hook,
                 ))
                 .await?
         };

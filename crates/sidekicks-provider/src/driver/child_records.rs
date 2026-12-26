@@ -125,7 +125,8 @@ pub struct UnrecordedChildren;
 /// Starts `command` on `spawner`'s thread as a child of the daemon leading a process group of its
 /// own, so the sweep's kill and its end of survivors reach what the child started, while the
 /// daemon's own stop reaches the child alone, with `secret` handed on its pipe where given;
-/// recorded in `records` across the start. The final `prepare` sees the nonce and may reject
+/// recorded in `records` across the start. When supplied, `verify` runs after the durable intent
+/// and the spawner queue wait. The final `prepare` sees the nonce and may reject
 /// the launch before spawn. Fails with the record's error, the pipe's, the spawn's
 /// or the spawner's. An unconfirmed post-spawn failure carries [`UnconfirmedChild`].
 pub async fn spawn_recorded_child(
@@ -133,6 +134,7 @@ pub async fn spawn_recorded_child(
     records: &Arc<dyn DaemonChildRecords>,
     command: Command,
     secret: Option<ChildSecret>,
+    verify: Option<BoxFuture<'static, io::Result<()>>>,
     prepare: impl FnOnce(&mut Command, &ChildIntent) -> io::Result<()> + Send + 'static,
 ) -> io::Result<RecordedChild> {
     // The intent write, queued dispatch and recording have one owner even if
@@ -144,6 +146,7 @@ pub async fn spawn_recorded_child(
         Arc::clone(records),
         command,
         secret,
+        verify,
         prepare,
         cancel,
     ));
@@ -158,6 +161,7 @@ async fn record_child(
     records: Arc<dyn DaemonChildRecords>,
     mut command: Command,
     secret: Option<ChildSecret>,
+    verify: Option<BoxFuture<'static, io::Result<()>>>,
     prepare: impl FnOnce(&mut Command, &ChildIntent) -> io::Result<()> + Send + 'static,
     cancel: CancellationToken,
 ) -> io::Result<Handoff> {
@@ -171,12 +175,21 @@ async fn record_child(
         records,
         intent: Arc::clone(&intent),
     };
+    let verify = verify.map(|verify| {
+        let waiter = cancel.clone();
+        Box::pin(async move {
+            waiter
+                .run_until_cancelled(verify)
+                .await
+                .ok_or(io::ErrorKind::Interrupted)?
+        }) as BoxFuture<'static, io::Result<()>>
+    });
     // Set last, so no variable the command already carries replaces it.
     command.env(SPAWN_NONCE_ENVIRONMENT_NAME, intent.nonce());
     let daemon_pid = std::process::id();
     // A wrapper can fail after the child starts, losing the only handle.
     let spawned = spawner
-        .run(move || {
+        .run_checked(verify, move || {
             // A pending job can outlive the requesting future. Run its gate
             // after the queue wait, on the thread that starts the process.
             if cancel.is_cancelled() {

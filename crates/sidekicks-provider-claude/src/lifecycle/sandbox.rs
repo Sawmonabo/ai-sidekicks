@@ -457,7 +457,7 @@ async fn start_runtime(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut recorded =
-        spawn_recorded_child(&spawner, &records, command, None, |_, _| Ok(())).await?;
+        spawn_recorded_child(&spawner, &records, command, None, None, |_, _| Ok(())).await?;
     let stdin = recorded
         .child
         .stdin()

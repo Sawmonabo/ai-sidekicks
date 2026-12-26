@@ -291,6 +291,7 @@ async fn a_real_session_asks_copy_refuses_a_pre_approved_write_and_leaves_no_fil
         &executable,
         &shell_lines,
         ClaudeOneTurnRequest {
+            hook: None,
             spawn: ClaudeSessionSpawn {
                 agent_pack: &[],
                 legs: &legs,

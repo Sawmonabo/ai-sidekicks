@@ -35,7 +35,7 @@ pub(in crate::service) async fn start_managed_codex_service(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let selected = Arc::clone(&socket);
-    let started = spawn_recorded_child(spawner, child_records, command, None, move |_, _| {
+    let started = spawn_recorded_child(spawner, child_records, command, None, None, move |_, _| {
         selected.dispatch()?;
         check()
     })

@@ -17,7 +17,8 @@ use sidekicks_provider::driver::test_registry::new_run_id;
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 
 use super::adoption::{
-    AdoptionScript, CONTINUATION_TURN, ROOT_TURN, adopt_continuing, lead_run, page_turn,
+    AdoptionScript, CONTINUATION_TURN, ROOT_TURN, RouteScript, adopt_continuing, lead_run,
+    page_turn,
 };
 use crate::service::supervisor::test_service::start_scripted_joined_service;
 use crate::session::test_fixture::TestCodexSession;
@@ -45,10 +46,13 @@ async fn an_answer_reaches_a_running_continuation_as_a_keyed_steer() {
         &mut session,
         vec![lead],
         Some(approved_publish(run_id, card)),
-        AdoptionScript::loaded_active(
-            json!([page_turn(CONTINUATION_TURN, "inProgress", ROOT_TURN)]),
-            page_turn(CONTINUATION_TURN, "inProgress", ROOT_TURN),
-        ),
+        AdoptionScript {
+            route: RouteScript::Verified,
+            ..AdoptionScript::loaded_active(
+                json!([page_turn(CONTINUATION_TURN, "inProgress", ROOT_TURN)]),
+                page_turn(CONTINUATION_TURN, "inProgress", ROOT_TURN),
+            )
+        },
     )
     .await;
 

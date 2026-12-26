@@ -48,6 +48,7 @@ use crate::output_validation::{
     ProviderOutputValidationError, check_contract_version, check_resume_handle,
 };
 
+pub mod metadata;
 pub mod reported_tool_servers;
 mod spawn_config;
 
@@ -115,7 +116,8 @@ const UPDATE_BINDING_SQL: &str = "
                                  ELSE contract_version END,
          resume_handle    = CASE WHEN @sets_resume_handle THEN @resume_handle
                                  ELSE resume_handle END,
-         runtime_metadata = CASE WHEN @sets_runtime_metadata THEN @runtime_metadata
+         runtime_metadata = CASE WHEN @sets_runtime_metadata
+                                 THEN json_patch(runtime_metadata, @runtime_metadata)
                                  ELSE runtime_metadata END,
          updated_at       = @updated_at
    WHERE id = @id AND provider_name = @provider_name AND spawn_config = @spawn_config
@@ -129,7 +131,8 @@ const INSERT_RELAUNCHED_BINDING_SQL: &str = "
      resume_handle, spawn_config, runtime_metadata, created_at, updated_at)
   SELECT @id, run_id, provider_name, contract_version, @cli_version_raw, @cli_version_semver,
          @resume_handle,
-         json_set(spawn_config, @path_member, @resolved_executable_path), runtime_metadata,
+         json_set(spawn_config, @path_member, @resolved_executable_path),
+         json_patch(runtime_metadata, @route_patch),
          @timestamp, @timestamp
     FROM runtime_bindings
    WHERE id = @predecessor_id";
@@ -139,6 +142,9 @@ const INSERT_RELAUNCHED_BINDING_SQL: &str = "
 const SET_SPAWN_CONFIG_MEMBER_SQL: &str = "
   UPDATE runtime_bindings
      SET spawn_config = json_set(spawn_config, @member, @value),
+         runtime_metadata = CASE WHEN json_extract(spawn_config, @member) IS NOT @value
+                                 THEN json_patch(runtime_metadata, @route_patch)
+                                 ELSE runtime_metadata END,
          updated_at   = @updated_at
    WHERE id = @id";
 
@@ -270,13 +276,15 @@ pub struct RuntimeBindingPatch {
     pub contract_version: Option<FreeFormText<PROVIDER_WIRE_CONTRACT_VERSION_MAX_LEN>>,
     /// A new resume handle.
     pub resume_handle: Option<String>,
-    /// New recovery data.
+    /// A JSON merge patch of changed recovery members. Null removes a member.
     pub runtime_metadata: Option<Map<String, Value>>,
 }
 
 /// A binding pointed at the conversation its session moved onto, and the ones the session left.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RuntimeBindingRebind {
+    /// The driver's verified route for this conversation, or a withdrawal.
+    pub live_route: metadata::LiveRoutePatch,
     /// The binding.
     pub binding_id: RuntimeBindingId,
     /// The conversation it runs on now.
@@ -289,6 +297,8 @@ pub struct RuntimeBindingRebind {
 /// the binding it minted for the session's leg.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RuntimeBindingRelaunch {
+    /// The driver's verified route for this conversation, or a withdrawal.
+    pub live_route: metadata::LiveRoutePatch,
     /// The binding the session ran on before, whose run, provider and legs carry over.
     pub predecessor_id: RuntimeBindingId,
     /// The id the driver minted for the relaunched leg.
@@ -705,6 +715,10 @@ pub fn compose_relaunch_statements(
             ),
             text_binding("@timestamp", &timestamp),
             text_binding("@predecessor_id", relaunch.predecessor_id.as_str()),
+            text_binding(
+                "@route_patch",
+                &Value::Object(relaunch.live_route.changes()).to_string(),
+            ),
         ]),
         expected_row_count: Some(1),
     });
@@ -740,12 +754,18 @@ pub(crate) fn compose_spawn_config_text(
 
 // Sets the spawn record's `member` of binding `id` to `value`.
 fn set_spawn_config_member(id: &RuntimeBindingId, member: &str, value: &str) -> WriteStatement {
+    let route_patch = if member == PROVIDER_ACCOUNT_MEMBER {
+        Value::Object(metadata::LiveRoutePatch::default().changes()).to_string()
+    } else {
+        "{}".to_owned()
+    };
     WriteStatement {
         sql: Cow::Borrowed(SET_SPAWN_CONFIG_MEMBER_SQL),
         bindings: StatementBindings::Named(vec![
             text_binding("@id", id.as_str()),
             text_binding("@member", &format!("$.{member}")),
             text_binding("@value", value),
+            text_binding("@route_patch", &route_patch),
             text_binding("@updated_at", WireInstant::now().as_str()),
         ]),
         expected_row_count: None,

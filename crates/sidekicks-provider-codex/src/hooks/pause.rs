@@ -132,14 +132,7 @@ impl CodexRunPauses {
             state.interrupt_sent_threads.insert(thread_id.clone());
             state.pauses.take_held(&thread_id)
         };
-        for call in parked {
-            if call.send(HeldAnswer::Interrupt).is_err() {
-                tracing::debug!(
-                    thread_id = thread_id.as_str(),
-                    "a parked Codex hook call stopped waiting before its denial"
-                );
-            }
-        }
+        deny_parked(&thread_id, parked);
     }
 
     /// Holds an interrupted helper without reporting another transition when the call arrives.
@@ -313,15 +306,27 @@ impl CodexRunPauses {
 
 impl PauseState {
     /// A helper's queued messages and held calls end with its own run.
-    pub(crate) fn forget_thread(&mut self, thread_id: &str) {
-        self.end_pause(thread_id);
-        self.words_by_thread_id.remove(thread_id);
+    pub(crate) fn forget_thread(&mut self, session: SessionId, thread_id: &str, run: RunId) {
+        if self.pauses.get(&thread_id.to_owned()).is_some_and(|pause| {
+            pause.detail().session_id == session && pause.detail().run_id == run
+        }) && let Some(pause) = self.end_pause(thread_id)
+        {
+            deny_parked(thread_id, pause.held);
+        }
+        if self
+            .words_by_thread_id
+            .get(thread_id)
+            .is_some_and(|words| words.session_id == session && words.run_id == run)
+        {
+            self.words_by_thread_id.remove(thread_id);
+        }
     }
 
     /// Lets go of the session's holds and waiting words once the service drops its routes.
     pub(crate) fn forget_session(&mut self, session_id: &SessionId) {
-        for (thread_id, _) in self.pauses.forget_session(session_id) {
+        for (thread_id, pause) in self.pauses.forget_session(session_id) {
             self.interrupt_sent_threads.remove(&thread_id);
+            deny_parked(&thread_id, pause.held);
         }
         self.words_by_thread_id
             .retain(|_, waiting| waiting.session_id != *session_id);
@@ -357,6 +362,15 @@ impl PauseState {
     fn end_pause(&mut self, thread_id: &str) -> Option<EndedHookPause<CodexHookPause, HeldCall>> {
         self.interrupt_sent_threads.remove(thread_id);
         self.pauses.resume(&thread_id.to_owned())
+    }
+}
+
+// Each held call receives its own answer. No provider request runs under the pause lock.
+fn deny_parked(thread_id: &str, parked: Vec<HeldCall>) {
+    for call in parked {
+        if call.send(HeldAnswer::Interrupt).is_err() {
+            tracing::debug!(thread_id, "a parked Codex hook call stopped waiting");
+        }
     }
 }
 

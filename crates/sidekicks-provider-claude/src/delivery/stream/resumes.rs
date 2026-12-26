@@ -10,7 +10,9 @@
 //! turn opens.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_provider::run::delivery::{InboundDelivery, InboundOutcome};
@@ -44,6 +46,9 @@ pub(crate) struct ClaudeHelperResumes {
 #[derive(Debug)]
 struct ClaudeHelperRecord {
     role: Option<String>,
+    model: Option<ProviderToken>,
+    // A resume can reuse the run id. An ordinary end still admits a late receipt.
+    invocation: Option<Arc<()>>,
     /// The call its start named.
     start_call_id: Option<String>,
     /// The run.
@@ -61,6 +66,8 @@ struct ClaudeHelperRecord {
 pub(super) struct ClaudeHelperResume {
     /// Role from the first start when a resume names only the helper.
     pub(super) role: Option<String>,
+    /// The model supplied to the helper's original Agent call.
+    pub(super) model: Option<ProviderToken>,
     /// The run that sent the resuming message, else the previous own run's parent for a resume
     /// naming that run's start; `None` when the call is not read, or its run can carry no start.
     pub(super) carrier: Option<ClaudeBoundRun>,
@@ -96,6 +103,25 @@ struct ClaudePendingCorrection {
     carrier: ClaudeBoundRun,
 }
 
+impl ClaudeSessionStream {
+    /// The invocation of this helper, and the model its Agent call selected.
+    pub(crate) fn helper_interrupt(
+        &self,
+        agent_id: &str,
+        run_id: RunId,
+    ) -> Option<(Weak<()>, Option<ProviderToken>)> {
+        let readings = self.lock();
+        let record = readings.helper_resumes.helpers.get(agent_id)?;
+        if record.run_id != run_id {
+            return None;
+        }
+        Some((
+            Arc::downgrade(record.invocation.as_ref()?),
+            record.model.clone(),
+        ))
+    }
+}
+
 impl ClaudeHelperResumes {
     /// The resume of the helper `agent_id` started under the call `call_id`, or `None` for a
     /// helper with no own run yet. A `SendMessage` call it names is taken; a run that has ended,
@@ -108,7 +134,9 @@ impl ClaudeHelperResumes {
         agent_id: &str,
         call_id: Option<&str>,
     ) -> Option<ClaudeHelperResume> {
-        let record = self.helpers.get(agent_id)?;
+        let record = self.helpers.get_mut(agent_id)?;
+        // The next invocation starts now, even if its carrier is still unknown.
+        record.invocation = None;
         let call_run = call_id.and_then(|call_id| self.message_calls.remove(call_id));
         let is_start_call = call_id.is_some() && call_id == record.start_call_id.as_deref();
         let is_awaiting_call = call_id.is_some() && call_run.is_none() && !is_start_call;
@@ -131,11 +159,14 @@ impl ClaudeHelperResumes {
         run_id: RunId,
         parent: ClaudeBoundRun,
         role: Option<String>,
+        model: Option<ProviderToken>,
     ) {
         self.helpers.insert(
             agent_id.to_owned(),
             ClaudeHelperRecord {
                 role,
+                model,
+                invocation: Some(Arc::new(())),
                 start_call_id: start_call_id.map(str::to_owned),
                 run_id,
                 parent,
@@ -223,6 +254,7 @@ impl ClaudeHelperRecord {
     ) -> ClaudeHelperResume {
         ClaudeHelperResume {
             role: self.role.clone(),
+            model: self.model.clone(),
             carrier: carrier.filter(|carrier| can_carry(routes, continuable_run, carrier.run_id)),
             is_awaiting_call,
             interrupted: self

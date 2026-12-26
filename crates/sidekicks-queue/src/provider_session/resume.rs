@@ -402,14 +402,14 @@ impl ProviderSessions {
                 return Err(self.release_marks_after(session_id, claims, failed).await);
             }
         };
-        let (binding_id, resume_handle, spawned_version, runs) = match answer {
+        let (binding_id, resume_handle, spawned_version, runs, live_route) = match answer {
             DriverResumeResult::Resumed {
                 binding_id,
                 resume_handle,
                 spawned_version,
                 runs,
-                ..
-            } => (binding_id, resume_handle, spawned_version, runs),
+                live_route,
+            } => (binding_id, resume_handle, spawned_version, runs, live_route),
             DriverResumeResult::Failed {
                 recovery_condition,
                 failure,
@@ -537,6 +537,7 @@ impl ProviderSessions {
                 .deps
                 .binding_cursors
                 .record_relaunch(RuntimeBindingRelaunch {
+                    live_route,
                     predecessor_id: leg.id.clone(),
                     binding_id,
                     resume_handle: resume_handle.as_str().to_owned(),

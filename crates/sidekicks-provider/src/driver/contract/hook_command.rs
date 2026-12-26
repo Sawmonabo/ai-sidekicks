@@ -3,21 +3,22 @@
 
 use std::path::PathBuf;
 
-use super::error::DriverError;
 use futures::future::BoxFuture;
 use serde_json::{Map, Value, json};
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use tokio_util::sync::CancellationToken;
+
+use super::error::DriverError;
+use crate::port::agent_hook::HookDispatch;
 
 /// A short-lived check on the requesting agent's account. Its answer is a JSON decision,
 /// and its usage belongs to the session on the supplied binding.
 pub struct HookModelRequest {
     /// The session owning the hook.
     pub session_id: SessionId,
-    /// The active account, held through the call.
-    pub account: ProviderAccountId,
+    /// Check the originating conversation immediately before sending the turn.
+    pub dispatch: HookDispatch,
     /// The binding on which to record provider usage.
     pub binding_id: RuntimeBindingId,
     /// The hook's own model or its agent's.
@@ -28,10 +29,6 @@ pub struct HookModelRequest {
     pub prompt: String,
     /// Only agent checks may use read-only tools.
     pub is_agent: bool,
-    /// The driver stops its turn and files its usage on cancellation.
-    pub cancel: CancellationToken,
-    /// The deadline, shared with the calling hook.
-    pub deadline: tokio::time::Instant,
 }
 
 /// The decision both providers enforce on the output of a hook evaluation.

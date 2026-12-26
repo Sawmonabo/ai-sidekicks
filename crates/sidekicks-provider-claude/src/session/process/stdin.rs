@@ -4,11 +4,15 @@
 //! before the next is taken, so a failure reports how far its own line got: nothing reached the
 //! pipe, or some of it may have.
 
+use std::future::poll_fn;
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
+use sidekicks_provider::port::agent_hook::HookDispatch;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -21,10 +25,27 @@ const QUEUED: u8 = 0;
 const WRITING: u8 = 1;
 const ABANDONED: u8 = 2;
 
-/// A queued request may be withdrawn before the writer reaches it.
+/// A request may be withdrawn while queued or while the pipe is full.
 pub(super) enum LineGuard {
     /// The provider withdrew its control request. Even a partial reply must stop.
     Inbound(CancellationToken),
+    /// A private model check needs the original actor until its prompt is sent.
+    Hook(HookDispatch),
+}
+
+impl LineGuard {
+    fn refusal(&self) -> Option<io::Error> {
+        match self {
+            Self::Inbound(token) => token.is_cancelled().then(input_closed),
+            Self::Hook(dispatch) => dispatch.check().err().map(io::Error::other),
+        }
+    }
+}
+
+// Withdrawal before the first byte leaves the pipe usable. An I/O failure does not.
+enum LineFailure {
+    Withdrawn(io::Error),
+    Input(io::Error),
 }
 
 // One line waiting for the writer. A line enqueued without an answer has no state and no sender.
@@ -157,18 +178,9 @@ async fn write_lines<Input>(
                 None => break,
             },
         };
-        let withdrawn = match line.guard.take() {
-            Some(LineGuard::Inbound(token)) => Some(token),
-            None => None,
-        };
-        if withdrawn
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
-        {
-            answer(
-                &mut line,
-                failed(ClaudeWriteDelivery::Unsent, input_closed()),
-            );
+        let guard = line.guard.take();
+        if let Some(cause) = guard.as_ref().and_then(LineGuard::refusal) {
+            answer(&mut line, failed(ClaudeWriteDelivery::Unsent, cause));
             continue;
         }
         if let Some(state) = &line.state
@@ -182,27 +194,33 @@ async fn write_lines<Input>(
         // a partial answer requires ending input to protect the following request.
         let mut accepted = 0;
         let lost = async {
-            match withdrawn {
-                Some(token) => token.cancelled().await,
+            match &guard {
+                Some(LineGuard::Inbound(token)) => token.cancelled().await,
+                Some(LineGuard::Hook(dispatch)) => tokio::select! {
+                    () = dispatch.cancel.cancelled() => {},
+                    () = tokio::time::sleep_until(dispatch.deadline) => {},
+                },
                 None => std::future::pending().await,
             }
         };
         let written = tokio::select! {
             biased;
-            () = closed.cancelled() => Err((ClaudeWriteDelivery::Indeterminate, input_closed())),
-            () = lost => {
-                if accepted == 0 {
-                    answer(&mut line, failed(ClaudeWriteDelivery::Unsent, input_closed()));
-                    continue;
-                }
-                Err((ClaudeWriteDelivery::Indeterminate, input_closed()))
+            () = closed.cancelled() => {
+                answer(&mut line, failed(ClaudeWriteDelivery::Indeterminate, input_closed()));
+                break;
             },
-            written = write_whole_line(&mut input, &line.bytes, &mut accepted) => written,
+            () = lost => Err(LineFailure::Withdrawn(
+                guard.as_ref().and_then(LineGuard::refusal).unwrap_or_else(input_closed)
+            )),
+            written = write_whole_line(&mut input, &line.bytes, &mut accepted, guard.as_ref()) => written,
         };
         match written {
             Ok(()) => answer(&mut line, ClaudeWriteAttempt::Written),
-            Err((delivery, cause)) => {
-                answer(&mut line, failed(delivery, cause));
+            Err(LineFailure::Withdrawn(cause)) if accepted == 0 => {
+                answer(&mut line, failed(ClaudeWriteDelivery::Unsent, cause));
+            }
+            Err(LineFailure::Input(cause) | LineFailure::Withdrawn(cause)) => {
+                answer(&mut line, failed(delivery_after(accepted), cause));
                 break;
             }
         }
@@ -222,27 +240,52 @@ async fn write_whole_line<Input>(
     input: &mut Input,
     bytes: &[u8],
     written: &mut usize,
-) -> Result<(), (ClaudeWriteDelivery, io::Error)>
+    guard: Option<&LineGuard>,
+) -> Result<(), LineFailure>
 where
     Input: AsyncWrite + Unpin,
 {
+    let hook = match guard {
+        Some(LineGuard::Hook(dispatch)) => Some(dispatch),
+        _ => None,
+    };
+    let mut needs_verification = hook.is_some();
     while *written < bytes.len() {
-        match input.write(&bytes[*written..]).await {
-            Ok(0) => {
-                return Err((
-                    delivery_after(*written),
-                    io::Error::from(io::ErrorKind::WriteZero),
-                ));
+        // The stored binding can change behind another line or while the pipe is full.
+        if needs_verification && let Some(dispatch) = hook {
+            dispatch
+                .verify()
+                .await
+                .map_err(|error| LineFailure::Withdrawn(io::Error::other(error)))?;
+            needs_verification = false;
+        }
+        let result = poll_fn(|context| {
+            // Only a wake after Pending reaches this branch. Refresh the binding
+            // before polling the pipe again, keeping the exact partial-write offset.
+            if needs_verification {
+                return Poll::Ready(None);
             }
+            if let Some(cause) = guard.and_then(LineGuard::refusal) {
+                return Poll::Ready(Some(Err(LineFailure::Withdrawn(cause))));
+            }
+            match Pin::new(&mut *input).poll_write(context, &bytes[*written..]) {
+                Poll::Pending => {
+                    needs_verification = hook.is_some();
+                    Poll::Pending
+                }
+                Poll::Ready(sent) => Poll::Ready(Some(sent.map_err(LineFailure::Input))),
+            }
+        })
+        .await;
+        let Some(result) = result else { continue };
+        match result {
+            Ok(0) => return Err(LineFailure::Input(io::ErrorKind::WriteZero.into())),
             Ok(taken) => *written += taken,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err((delivery_after(*written), error)),
+            Err(LineFailure::Input(error)) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
         }
     }
-    input
-        .flush()
-        .await
-        .map_err(|error| (ClaudeWriteDelivery::Indeterminate, error))
+    input.flush().await.map_err(LineFailure::Input)
 }
 
 fn delivery_after(written: usize) -> ClaudeWriteDelivery {

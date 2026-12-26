@@ -272,6 +272,7 @@ async fn run_a_busy_session(
                 reading.service = Arc::clone(&resume.service);
                 let _unheard = reply.send(CodexInPlaceOutcome {
                     result: DriverResumeResult::Resumed {
+                        live_route: Default::default(),
                         binding_id: resume.binding_id,
                         resume_handle: NonEmptyText::new(BUSY_THREAD.to_owned())
                             .expect("the conversation's id is text"),

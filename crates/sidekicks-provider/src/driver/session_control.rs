@@ -644,6 +644,8 @@ pub struct ProviderSessionHandle {
 pub enum DriverResumeResult {
     /// The conversation resumed.
     Resumed {
+        /// The driver's private route to keep with the resumed handle.
+        live_route: crate::runtime_binding::store::metadata::LiveRoutePatch,
         /// The new binding, stored by the daemon.
         binding_id: RuntimeBindingId,
         /// The conversation the session runs on now, for the daemon to record: the one it was

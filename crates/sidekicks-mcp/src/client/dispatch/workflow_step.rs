@@ -10,6 +10,7 @@ use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_platforms::{PathRules, Spawner};
 use sidekicks_provider::driver::child_records::DaemonChildRecords;
 use sidekicks_provider::driver::mcp_server::resources::{McpServerLaunch, McpServerReach};
+use sidekicks_provider::port::agent_hook::HookDispatch;
 use sidekicks_provider::port::tool_server_route::FrontedConnection;
 use sidekicks_provider::run::posture::{CURATED_CREDENTIAL_POLICY_REF, ExecutionPostureService};
 use sidekicks_provider::spawn_environment::{
@@ -62,30 +63,35 @@ impl McpStepToolCaller {
         &self,
         call: StepToolCall,
         grant: &Arc<dyn FrontedConnection>,
+        hook: HookDispatch,
     ) -> Result<StepToolCallEnd, PortError> {
-        let standing = tokio::select! {
+        hook.check()?;
+        let (standing, connection) = tokio::select! {
             biased;
             () = call.cancel.cancelled() => return Ok(StepToolCallEnd::Canceled),
             () = self.client.stopping.cancelled() => return Ok(StepToolCallEnd::Stopping),
             result = self.client.hook_connection(
-                call.session_id, &call.server, call.tool.as_str(), grant,
+                call.session_id, &call.server, call.tool.as_str(), grant, &hook,
             ) => result.map_err(|failure| failure.message.into_owned())?,
         };
-        self.dispatch_call(&standing, call).await
+        self.dispatch_call(&standing, Some(connection), call, Some(hook))
+            .await
     }
 
     async fn dispatch_call(
         &self,
         standing: &McpStandingConnection,
+        connection: Option<Arc<McpServerConnection>>,
         mut call: StepToolCall,
+        hook: Option<HookDispatch>,
     ) -> Result<StepToolCallEnd, PortError> {
         let contact = watch::Sender::new(McpTaskContact::Reached);
         let answer = self
             .dispatch
             .call(
                 standing,
-                standing.current(),
-                take_call(&mut call),
+                connection,
+                take_call(&mut call, hook),
                 &contact,
                 &call.cancel,
             )
@@ -103,8 +109,9 @@ impl McpStepToolCaller {
     }
 }
 
-fn take_call(call: &mut StepToolCall) -> McpToolCall {
+fn take_call(call: &mut StepToolCall, hook: Option<HookDispatch>) -> McpToolCall {
     McpToolCall {
+        hook,
         claimed: None,
         dispatch: McpTaskDispatchIdentity {
             command_id: call.command_id.to_string(),
@@ -397,7 +404,7 @@ impl StepToolCaller for WorkflowTools {
                     .call_on(
                         &standing,
                         tool,
-                        take_call(call),
+                        take_call(call, None),
                         &contact,
                         &call.cancel,
                         Some(hold),
@@ -533,12 +540,12 @@ mod tests {
             .client
             .standing_connection(fixture.session_id, &fixture.name);
         let end = caller
-            .dispatch_call(&standing, step_call("command-1"))
+            .dispatch_call(&standing, standing.current(), step_call("command-1"), None)
             .await
             .expect("the call ends");
         fixture.client.stop().await;
         let stopped = caller
-            .dispatch_call(&standing, step_call("command-2"))
+            .dispatch_call(&standing, standing.current(), step_call("command-2"), None)
             .await
             .expect("a call the stop ends is no failure");
 

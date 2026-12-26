@@ -9,7 +9,7 @@ use reqwest::Url;
 use reqwest::header::{HeaderName, HeaderValue};
 use serde_json::Value;
 use sidekicks_platforms::PathRules;
-use sidekicks_provider::port::agent_hook::AgentHookRequest;
+use sidekicks_provider::port::agent_hook::{AgentHookRequest, HookDispatch};
 use sidekicks_std::outbound_http::{CappedBodyError, read_capped_body};
 
 use super::{Failure, HookServices, OUTPUT_BYTES, read_answer};
@@ -27,6 +27,7 @@ impl HookServices {
         url: String,
         headers: Option<BTreeMap<String, String>>,
         allowed: &[String],
+        dispatch: HookDispatch,
     ) -> Result<Value, Failure> {
         let url = Url::parse(&url)?;
         if !matches!(url.scheme(), "http" | "https")
@@ -35,7 +36,8 @@ impl HookServices {
         {
             return Err("A hook needs an HTTP address without embedded credentials.".into());
         }
-        let mut post = self.http.client()?.post(url).json(&request.input);
+        let client = self.http.client()?;
+        let mut post = client.post(url).json(&request.input);
         if let Some(headers) = headers {
             for (key, text) in headers {
                 let name = HeaderName::from_bytes(key.as_bytes())?;
@@ -59,7 +61,12 @@ impl HookServices {
                 post = post.header(name, value);
             }
         }
-        let response = post.send().await.map_err(reqwest::Error::without_url)?;
+        let post = post.build().map_err(reqwest::Error::without_url)?;
+        dispatch.verify().await?;
+        let response = client
+            .execute(post)
+            .await
+            .map_err(reqwest::Error::without_url)?;
         if !response.status().is_success() {
             return Err(format!("The hook returned HTTP {}.", response.status()).into());
         }

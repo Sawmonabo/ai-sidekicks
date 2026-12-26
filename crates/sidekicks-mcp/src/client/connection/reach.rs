@@ -88,6 +88,10 @@ impl McpServerConnection {
                         }
                         None => (start, Arc::new(NoAuthorization)),
                     };
+                    if let Some(hook) = scope.opening_hook.take() {
+                        // Resolving the server's credentials can outlive the caller.
+                        start.wait_for(hook.verify()).await??;
+                    }
                     let connection =
                         Self::connect_http(&address, headers, authorizer, start, scope).await?;
                     Ok(connection)

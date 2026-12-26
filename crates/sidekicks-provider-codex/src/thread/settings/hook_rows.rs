@@ -71,7 +71,9 @@ pub(crate) fn codex_daemon_hook_rows() -> Vec<CodexHookRow> {
         .map(|event| {
             let members = match event {
                 CodexHook::Tool(_) => TOOL_EVENT_MEMBERS.as_slice(),
-                CodexHook::SubagentStop => &["hook_event_name", "session_id", "agent_id"],
+                CodexHook::SubagentStop => {
+                    &["hook_event_name", "session_id", "agent_id", "turn_id"]
+                }
                 CodexHook::Stop => &["hook_event_name", "session_id", "turn_id"],
                 CodexHook::PreModelRequest | CodexHook::PostModelRequest => {
                     REQUEST_EVENT_MEMBERS.as_slice()

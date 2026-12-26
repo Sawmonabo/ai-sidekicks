@@ -293,7 +293,9 @@ impl CodexFrameDelivery {
         // what it lacks.
         let mut members: Map<String, Value> =
             serde_json::from_str(params.get()).unwrap_or_default();
-        if let Some(proxy) = record.mcp_proxy() {
+        if let Some(proxy) =
+            record.mcp_proxy_for_thread(read_non_empty_string(&members, "threadId"))
+        {
             for key in ["item", "action"] {
                 if let Some(item) = members.get_mut(key).and_then(Value::as_object_mut)
                     && item.get("type").and_then(Value::as_str)

@@ -6,6 +6,7 @@
 use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::{Map, Value, json};
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::callback_tools::host::{CallbackToolHost, CallbackToolSpawnRequest};
 use sidekicks_provider::callback_tools::spawn_binding::{
@@ -15,10 +16,9 @@ use sidekicks_provider::driver::agent_tools::{SHELL_ANSWER_CHARACTERS, SHELL_RUN
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 use sidekicks_provider::driver::native_helpers::BridgeListing;
-use sidekicks_provider::port::hook_tool_server::HookToolServer;
 use sidekicks_provider::port::tool_server_route::{
     FrontedConnection, FrontedServer, FrontedToolServer, OpenedToolServerRoute,
-    ToolServerConversation, ToolServerRoute, ToolServerSpawn,
+    ToolServerConversation, ToolServerOpening, ToolServerOwner, ToolServerRoute, ToolServerSpawn,
 };
 use sidekicks_provider::tool_server_name::{
     DAEMON_HOOKS_TOOL_SERVER_NAME, DAEMON_TOOL_SERVER_NAME, DAEMON_TOOL_SERVER_NAMES,
@@ -38,6 +38,8 @@ use crate::service::command_line::CODEX_HOOK_TIMEOUT;
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 
+pub(crate) mod recovery;
+
 /// Seconds Codex waits on one call to the daemon's tool server: Codex's own default, above the
 /// 120 s a session ask is held and the route's own bound, so the route answers first.
 const CODEX_DAEMON_TOOL_TIMEOUT_SECONDS: u64 = 300;
@@ -55,12 +57,23 @@ const MODEL_SURFACES: [&str; 3] = ["direct", DEFERRED_SURFACE, "code_mode"];
 pub(crate) struct CodexDaemonToolServers {
     /// The callback tools the session asked for, which every later spawn installs again.
     pub(crate) callback_tools: CodexCallbackTools,
+    /// Service that owns the hooks and the external routes together.
+    pub(crate) service: Weak<CodexService>,
     /// The spawn's entries.
     route: OpenedToolServerRoute,
+    port: u16,
+    admitted: Arc<Mutex<Admission>>,
     /// Exact external grants already installed on this spawn's authenticated route.
     pub(crate) external: Arc<ExternalServers>,
     /// The spawn's installation, whose dispatcher the entries answer calls through.
-    binding: CallbackToolSpawnBinding,
+    binding: Option<CallbackToolSpawnBinding>,
+    accepted: bool,
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct Admission {
+    names: Vec<&'static str>,
+    daemon_only: bool,
 }
 
 /// The route's installed addresses and grants. Only its owner can replace them.
@@ -79,75 +92,191 @@ impl ExternalServers {
     }
 }
 
+/// The daemon's registered listener, dispatcher and hook handler.
+pub(crate) struct CodexToolHost<'a> {
+    /// The authenticated listener.
+    pub(crate) route: &'a PortRegistration<Arc<dyn ToolServerRoute>>,
+    /// The callback dispatcher for one spawn.
+    pub(crate) host: &'a PortRegistration<Arc<CallbackToolHost>>,
+    /// The hook handlers for this service.
+    pub(crate) hooks: &'a Arc<CodexHookTools>,
+}
+
 impl CodexDaemonToolServers {
-    /// Opens the daemon's entries for a new spawn of `session_id`'s conversation on `service`, its
-    /// hook rows' calls answered by `hook_tools`, and installs `callback_tools` for it, replacing
-    /// the earlier spawn's installation; the earlier spawn's entries stay admitted until its hold
-    /// is let go. None until the route's owner registered it. Fails when the callback-tool host is
-    /// not registered beside the route.
+    /// Prepare the entries of this agent's conversation. A held thread keeps the
+    /// same nonce and forwarded port until the checked registration takes over.
+    /// Returns none without a listener and fails when its host or route is unavailable.
     pub(crate) async fn open(
-        route: &PortRegistration<Arc<dyn ToolServerRoute>>,
-        host: &PortRegistration<Arc<CallbackToolHost>>,
-        hook_tools: &Arc<CodexHookTools>,
+        ports: CodexToolHost<'_>,
         service: &Arc<CodexService>,
         session_id: SessionId,
+        agent_id: AgentId,
         callback_tools: CodexCallbackTools,
+        opening: ToolServerOpening<'_>,
     ) -> Result<Option<Self>, CodexError> {
-        let mut opened = Self::open_on(
-            route,
+        let Some(route) = ports.route.port() else {
+            return Ok(None);
+        };
+        let host = ports
+            .host
+            .require_port()
+            .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
+        let binding = bind_callback_tools_for_spawn(
             host,
-            hook_tools.for_session(
+            CallbackToolSpawnRequest {
                 session_id,
-                service,
-                Arc::clone(&callback_tools.agent_hooks),
-                Arc::clone(&callback_tools.proxy),
-            ),
+                provider: DESCRIPTOR.provider_id(),
+                requested_tools: callback_tools.tools.clone(),
+                provider_registration_unavailable: None,
+            },
+        );
+        let mut bridge =
+            BridgeListing::from_admission(binding.admission(), callback_tools.agents.clone());
+        bridge.allows_page_tools &= callback_tools.allows_page_tools;
+        let hooks = ports.hooks.for_session(
             session_id,
+            service,
+            Arc::clone(&callback_tools.agent_hooks),
+            Arc::clone(&callback_tools.proxy),
+        );
+        let port = route.listen_port();
+        let admitted = Arc::new(Mutex::new(Admission::default()));
+        let entries = Arc::clone(&admitted);
+        let proxy = Arc::downgrade(&callback_tools.proxy);
+        let owner = ToolServerOwner {
+            agent_id,
+            generation: callback_tools.proxy.generation(),
+            is_current: Arc::new(move |server| {
+                if DAEMON_TOOL_SERVER_NAMES.contains(&server)
+                    && !lock(&entries).names.contains(&server)
+                {
+                    return false;
+                }
+                proxy.upgrade().is_some_and(|proxy| {
+                    if server == DAEMON_HOOKS_TOOL_SERVER_NAME {
+                        proxy.is_connected()
+                    } else {
+                        proxy.is_live()
+                    }
+                })
+            }),
+        };
+        let conversation = match opening {
+            ToolServerOpening::Rejoin(previous) => previous.conversation,
+            ToolServerOpening::New | ToolServerOpening::Adopt(_) => ToolServerConversation::mint(),
+        };
+        let spawn = ToolServerSpawn {
+            session_id,
+            conversation,
+            provider: DESCRIPTOR.provider_id(),
+            dispatcher: Arc::clone(binding.dispatcher()),
+            bridge,
+            hook_tools: Some(hooks),
+        };
+        let Some(route) = route.open(spawn, owner, DAEMON_TOOL_SERVER_NAMES, opening) else {
+            binding.rollback();
+            return Err(changed_route());
+        };
+        // Keep rollback armed through the guest listener wait, including cancellation.
+        let mut opened = Self {
             callback_tools,
-            |route, spawn| route.open(spawn, DAEMON_TOOL_SERVER_NAMES),
-        )?;
-        if let Some(guest) = &service.dependencies().guest
-            && let Some(servers) = opened.as_mut()
-            && let Err(error) = servers
+            port,
+            admitted,
+            service: Arc::downgrade(service),
+            route,
+            external: Arc::default(),
+            binding: Some(binding),
+            accepted: false,
+        };
+        if !matches!(opening, ToolServerOpening::Rejoin(_))
+            && let Some(guest) = &service.dependencies().guest
+        {
+            opened
                 .route
                 .forward_to(&service.dependencies().spawner, guest)
                 .await
-        {
-            if let Some(servers) = opened {
-                servers.rollback();
-            }
-            return Err(CodexError::Transport {
-                detail: "The daemon's tools could not open in the distribution.".to_owned(),
-                cause: Some(Box::new(error)),
-            });
+                .map_err(|error| CodexError::Transport {
+                    detail: "The daemon's tools could not open in the distribution.".to_owned(),
+                    cause: Some(Box::new(error)),
+                })?;
         }
-        Ok(opened)
+        Ok(Some(opened))
     }
 
-    /// Opens the daemon's entries as [`Self::open`] does for a conversation Codex still holds
-    /// loaded from an earlier start of the daemon, which keeps the address and secret that start
-    /// gave it: while this is kept, its calls there are answered by this spawn.
-    pub(crate) fn adopt(
-        route: &PortRegistration<Arc<dyn ToolServerRoute>>,
-        host: &PortRegistration<Arc<CallbackToolHost>>,
-        hook_tools: &Arc<CodexHookTools>,
-        service: &Arc<CodexService>,
-        session_id: SessionId,
-        callback_tools: CodexCallbackTools,
-    ) -> Result<Option<Self>, CodexError> {
-        Self::open_on(
-            route,
-            host,
-            hook_tools.for_session(
-                session_id,
-                service,
-                Arc::clone(&callback_tools.agent_hooks),
-                Arc::clone(&callback_tools.proxy),
-            ),
-            session_id,
-            callback_tools,
-            |route, spawn| route.adopt(spawn, DAEMON_TOOL_SERVER_NAMES),
-        )
+    /// Commit once the provider confirms the staged conversation.
+    /// Reject a stale owner without displacing its replacement.
+    pub(crate) fn accept(&mut self, control_only: bool) -> Result<(), CodexError> {
+        let proxy = &self.callback_tools.proxy;
+        if !proxy.is_live() {
+            return Err(changed_route());
+        }
+        if control_only {
+            proxy.keep_control_only();
+        }
+        if !self.route.accept() {
+            return Err(changed_route());
+        }
+        self.accepted = true;
+        Ok(())
+    }
+
+    /// Remember only the daemon entries the provider permitted. A retained grant
+    /// cannot be changed by a helper reopen or a read of another thread.
+    pub(crate) fn admit_entries(
+        &self,
+        table: &Map<String, Value>,
+        retained: bool,
+    ) -> Result<(), CodexError> {
+        let names = DAEMON_TOOL_SERVER_NAMES
+            .iter()
+            .copied()
+            .filter(|name| {
+                table
+                    .get(*name)
+                    .and_then(|row| row.get(ENTRY_SWITCH_MEMBER))
+                    == Some(&Value::Bool(true))
+            })
+            .collect::<Vec<_>>();
+        let accepted = Admission {
+            names,
+            daemon_only: table.iter().all(|(name, server)| {
+                DAEMON_TOOL_SERVER_NAMES.contains(&name.as_str())
+                    || server.get(ENTRY_SWITCH_MEMBER) == Some(&Value::Bool(false))
+            }),
+        };
+        let mut held = lock(&self.admitted);
+        if retained && *held != accepted {
+            return Err(changed_route());
+        }
+        *held = accepted;
+        Ok(())
+    }
+
+    /// Compare the listener's keyed evidence, including transport, policy and alias.
+    pub(crate) fn same_addresses(&self, other: &Self) -> bool {
+        let admitted = lock(&other.admitted).clone();
+        if *lock(&self.admitted) != admitted
+            || !self
+                .callback_tools
+                .proxy
+                .same_table(&other.callback_tools.proxy)
+        {
+            return false;
+        }
+        let left = lock(&self.external.0).clone();
+        let right = lock(&other.external.0).clone();
+        match (left, right) {
+            (Some(left), Some(right)) => {
+                // Native servers have no daemon receipt. Their loaded transport
+                // cannot be compared, so they need a fork before further work.
+                left.len() == lock(&self.callback_tools.proxy.bindings).len()
+                    && left.len() == right.len()
+                    && left.iter().zip(right.iter()).all(|(a, b)| {
+                        a.entry.server_name == b.entry.server_name && a.entry.url == b.entry.url
+                    })
+            }
+            _ => false,
+        }
     }
 
     /// The spawn's entries.
@@ -193,57 +322,18 @@ impl CodexDaemonToolServers {
 
     /// Lets go of a spawn that never established: its entries leave and the installation it
     /// replaced answers again.
-    pub(crate) fn rollback(self) {
-        self.binding.rollback();
+    pub(crate) fn rollback(mut self) {
+        self.accepted = false;
     }
+}
 
-    // Installs `callback_tools` for a new spawn and opens its entries on the route through
-    // `open_entries`, its hook rows answered by `hook_tools`.
-    fn open_on(
-        route: &PortRegistration<Arc<dyn ToolServerRoute>>,
-        host: &PortRegistration<Arc<CallbackToolHost>>,
-        hook_tools: Arc<dyn HookToolServer>,
-        session_id: SessionId,
-        callback_tools: CodexCallbackTools,
-        open_entries: impl FnOnce(&dyn ToolServerRoute, ToolServerSpawn) -> OpenedToolServerRoute,
-    ) -> Result<Option<Self>, CodexError> {
-        let Some(route) = route.port() else {
-            return Ok(None);
-        };
-        let host = host
-            .require_port()
-            .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
-        let binding = bind_callback_tools_for_spawn(
-            host,
-            CallbackToolSpawnRequest {
-                session_id,
-                provider: DESCRIPTOR.provider_id(),
-                requested_tools: callback_tools.tools.clone(),
-                provider_registration_unavailable: None,
-            },
-        );
-        let mut bridge =
-            BridgeListing::from_admission(binding.admission(), callback_tools.agents.clone());
-        bridge.allows_page_tools &= callback_tools.allows_page_tools;
-        let route = open_entries(
-            route.as_ref(),
-            ToolServerSpawn {
-                session_id,
-                // A key of the spawn's own, so a spawn that never establishes leaves the one it
-                // would have followed admitted.
-                conversation: ToolServerConversation::mint(),
-                provider: DESCRIPTOR.provider_id(),
-                dispatcher: Arc::clone(binding.dispatcher()),
-                bridge,
-                hook_tools: Some(hook_tools),
-            },
-        );
-        Ok(Some(Self {
-            callback_tools,
-            route,
-            external: Arc::default(),
-            binding,
-        }))
+impl Drop for CodexDaemonToolServers {
+    fn drop(&mut self) {
+        if !self.accepted
+            && let Some(binding) = self.binding.take()
+        {
+            binding.rollback();
+        }
     }
 }
 

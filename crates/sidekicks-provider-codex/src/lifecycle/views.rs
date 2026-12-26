@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
@@ -22,6 +23,7 @@ use sidekicks_provider::driver::contract::params_and_results::{
 use sidekicks_provider::driver::mcp_server::read::{McpLegRequest, McpLiveLeg};
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusSink;
 use sidekicks_provider::driver::ports::BindingReports;
+use sidekicks_provider::port::tool_server_route::ToolServerOwner;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::commands::CodexCommandSource;
@@ -32,6 +34,7 @@ use crate::thread::view::CodexThreadPaths;
 
 /// One live session's view.
 struct CodexSessionView {
+    agent_id: AgentId,
     service: Arc<CodexService>,
     proxy: Option<Weak<CodexProxy>>,
     thread_id: String,
@@ -79,6 +82,7 @@ pub(crate) struct CodexSessionViews {
 impl CodexSessionView {
     fn of(record: &CodexSessionRecord) -> Self {
         Self {
+            agent_id: record.lead_agent_id,
             service: Arc::clone(&record.service),
             proxy: record.mcp_proxy().map(Arc::downgrade),
             thread_id: record.thread_id.clone(),
@@ -106,6 +110,7 @@ impl CodexSessionView {
             _ => false,
         };
         same_proxy
+            && self.agent_id == record.lead_agent_id
             && Arc::ptr_eq(&self.service, &record.service)
             && self.thread_id == record.thread_id
             && self.provider_account_id == record.provider_account_id
@@ -240,13 +245,14 @@ impl CodexSessionViews {
             })
     }
 
-    /// The run `session_id`'s own conversation is running while `thread_id` names that
-    /// conversation; `None` for another conversation, no live record or no one running run.
-    pub(crate) fn lead_run_on(&self, session_id: SessionId, thread_id: &str) -> Option<RunId> {
-        self.lock()
+    /// Check the accepted conversation and grant, including same-agent replacements.
+    pub(crate) fn owns_tools(&self, session_id: SessionId, owner: &ToolServerOwner) -> bool {
+        let proxy = self
+            .lock()
             .get(&session_id)
-            .filter(|view| view.thread_id == thread_id)
-            .and_then(|view| view.run_id)
+            .filter(|view| view.agent_id == owner.agent_id)
+            .and_then(|view| view.proxy.as_ref()?.upgrade());
+        proxy.is_some_and(|proxy| proxy.generation() == owner.generation && proxy.is_live())
     }
 
     /// Every live turn of `session_id`'s conversation, oldest first; none with no live record.
