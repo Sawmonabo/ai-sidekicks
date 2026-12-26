@@ -13,6 +13,7 @@ use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::{
@@ -29,7 +30,9 @@ use sidekicks_store::events::session::read::{readable_event_sql, session_read_bo
 use sidekicks_workspace::git::process::{GitCall, GitError, GitOutput, GitRunner, background_read};
 use sidekicks_workspace::working_folder::{WorkingFolderReadError, read_working_folder};
 
-use crate::hand_over::{TranscriptFileError, TranscriptFileWriter, stream_conversation};
+use crate::hand_over::{
+    TranscriptFileError, TranscriptFileWriter, TranscriptPathError, stream_conversation,
+};
 
 /// How a hand-over transcript's file name starts, before the export's own part.
 pub(crate) const HAND_OVER_TRANSCRIPT_FILE_STEM: &str = "hand-over-transcript";
@@ -73,6 +76,9 @@ pub(crate) enum HandOverBriefComposeError {
     /// The session has no working folder in place, so there is no branch or change to read.
     #[error("the session has no working folder to read its branch and changes from")]
     NoWorkingFolder,
+    /// The destination cannot resolve its transcript pointer.
+    #[error(transparent)]
+    TranscriptPath(#[from] TranscriptPathError),
     /// git could not read the working folder's branch, status or diff.
     #[error("the working folder's branch or changes could not be read")]
     Git(#[source] GitError),
@@ -170,6 +176,7 @@ pub(crate) async fn compose_hand_over_brief(
     git: &GitRunner,
     session_id: SessionId,
     export: &HandOverBriefExport,
+    target: &ProviderDescriptor,
     target_context_window_tokens: u64,
     after_sequence: Option<i64>,
 ) -> Result<ComposedBrief, HandOverBriefComposeError> {
@@ -247,6 +254,9 @@ pub(crate) async fn compose_hand_over_brief(
         }
         None => WorkingDiff::NoCommitYet,
     };
+    let transcript_file = writer
+        .provider_path(&export.transcript_file, git.spawner(), target, place)
+        .await?;
     let parts = BriefFrameParts {
         coverage: match after_sequence {
             None => BriefCoverage::WholeConversation,
@@ -257,7 +267,7 @@ pub(crate) async fn compose_hand_over_brief(
         branch: &branch,
         status: &status,
         diff,
-        transcript_file: &export.transcript_file,
+        transcript_file: &transcript_file,
     };
     Ok(BriefFrame::for_context_window(target_context_window_tokens).render(&parts, history))
 }
@@ -300,6 +310,7 @@ pub(crate) mod tests {
         DriverHandoverBriefResult, ExportHandoverBriefParams, HandoverSummaryKind,
         ResumeSessionParams,
     };
+    use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
     use sidekicks_provider::driver::test_registry::{first_provider, new_run_id, second_provider};
     use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
     use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
@@ -589,9 +600,18 @@ pub(crate) mod tests {
             transcript_file: PathBuf::from("/data/sessions/s/hand-over-transcript-1.txt"),
         };
 
-        let whole = compose_hand_over_brief(&writer, &git, log.session_id, &export, 200_000, None)
-            .await
-            .expect("the brief composes");
+        let target = STAND_IN_PROVIDERS[0];
+        let whole = compose_hand_over_brief(
+            &writer,
+            &git,
+            log.session_id,
+            &export,
+            target,
+            200_000,
+            None,
+        )
+        .await
+        .expect("the brief composes");
         let start = writer
             .last_move_from(log.session_id, lead, first_provider())
             .await
@@ -601,9 +621,17 @@ pub(crate) mod tests {
             .await
             .expect("the return transcript exports");
         let transcript = fs::read_to_string(&path).expect("the transcript reads");
-        let since = compose_hand_over_brief(&writer, &git, log.session_id, &export, 200_000, start)
-            .await
-            .expect("the brief composes");
+        let since = compose_hand_over_brief(
+            &writer,
+            &git,
+            log.session_id,
+            &export,
+            target,
+            200_000,
+            start,
+        )
+        .await
+        .expect("the brief composes");
 
         for text in [&whole.text, &since.text, &transcript] {
             assert_eq!(text.matches("Keep the old key.").count(), 1, "{text}");

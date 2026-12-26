@@ -153,6 +153,8 @@ impl ProviderSwitches {
             &self.git,
             session_id,
             &export,
+            self.providers
+                .descriptor(&target.lead.binding.provider_name)?,
             window,
             after,
         )

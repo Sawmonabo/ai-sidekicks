@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
+use sidekicks_platforms::Spawner;
 use sidekicks_session::create::SessionCreation;
 use sidekicks_session::create::hand_off::{HandOffEnding, HandOffSeeding};
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -25,11 +26,13 @@ pub(super) fn build_plan_hand_off(
     read_damaged_from_sequence: &Arc<DamagedFromSequenceReader>,
     providers: &Providers,
     data_folder: &Path,
+    spawner: Spawner,
 ) -> Arc<PlanHandOff> {
     let plan_hand_off = Arc::new(PlanHandOff::new(PlanHandOffDeps {
         verdicts: Arc::clone(&session.plan_verdicts),
         creation: Arc::clone(creation),
         queue: Arc::clone(&session.queue),
+        spawner,
         transcripts: TranscriptFileWriter::new(
             Arc::clone(reads),
             Arc::clone(read_damaged_from_sequence),
