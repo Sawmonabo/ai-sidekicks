@@ -8,7 +8,7 @@ use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 
-use super::{CaptureFolderSweep, CapturePacking};
+use super::{CaptureFolderSweep, CapturePacking, SweepPoints};
 use crate::git::process::{GitCall, GitRunner, in_folder, read_git_common_folder, test_git_runner};
 use crate::git::turn_snapshot::capture::GitFloorReports;
 use crate::git::turn_snapshot::capture_folder::{CaptureFolder, git_folder_argument};
@@ -165,9 +165,7 @@ async fn a_sweep_pass_clears_what_a_cut_git_or_a_crash_left_and_keeps_the_rest()
             &common,
             workspace_mount_id(),
             None,
-            &[],
-            &[],
-            &[],
+            SweepPoints::default(),
             settled,
         )
         .await;
@@ -232,9 +230,7 @@ async fn a_sweep_pass_clears_what_a_cut_git_or_a_crash_left_and_keeps_the_rest()
             &common,
             workspace_mount_id(),
             Some(&pass),
-            &[],
-            &[],
-            &[],
+            SweepPoints::default(),
             settled,
         )
         .await;
@@ -290,9 +286,7 @@ async fn a_sweep_packs_the_captures_whose_base_no_ref_reaches_and_skips_an_idle_
             &common,
             workspace_mount_id(),
             None,
-            &[],
-            &[],
-            &[],
+            SweepPoints::default(),
             SystemTime::now(),
         )
         .await;
@@ -345,9 +339,7 @@ async fn a_sweep_packs_the_captures_whose_base_no_ref_reaches_and_skips_an_idle_
             &common,
             workspace_mount_id(),
             None,
-            &[],
-            &[],
-            &[],
+            SweepPoints::default(),
             settled,
         )
         .await;
@@ -361,9 +353,7 @@ async fn a_sweep_packs_the_captures_whose_base_no_ref_reaches_and_skips_an_idle_
             &common,
             workspace_mount_id(),
             Some(&pass),
-            &[],
-            &[],
-            &[],
+            SweepPoints::default(),
             settled,
         )
         .await;
@@ -381,9 +371,7 @@ async fn a_sweep_packs_the_captures_whose_base_no_ref_reaches_and_skips_an_idle_
             &common,
             workspace_mount_id(),
             Some(&idle),
-            &[],
-            &[],
-            &[],
+            SweepPoints::default(),
             settled,
         )
         .await;
@@ -439,9 +427,7 @@ async fn a_sweep_of_a_deleted_repository_answers_its_absence_and_keeps_its_folde
             &common,
             workspace_mount_id(),
             None,
-            &[],
-            &[],
-            &[],
+            SweepPoints::default(),
             SystemTime::now(),
         )
         .await;

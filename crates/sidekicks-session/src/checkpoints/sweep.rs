@@ -17,6 +17,7 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rusqlite::{Connection, named_params};
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::repo::mount::RepoMountId;
@@ -42,7 +43,7 @@ use sidekicks_workspace::folder::canonical_path::listed_folder_key;
 use sidekicks_workspace::git::turn_snapshot::capture_folder::plain_capture_folder;
 use sidekicks_workspace::git::turn_snapshot::folder_work::CaptureHold;
 use sidekicks_workspace::git::turn_snapshot::repack::{
-    CaptureFolderPass, CaptureFolderSweep, CapturePacking, PackingError, SnapshotPoint,
+    CaptureFolderPass, CaptureFolderSweep, CapturePacking, PackingError, SnapshotPoint, SweepPoints,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -63,8 +64,8 @@ pub const CHECKPOINT_SWEEP_INTERVAL: Duration = Duration::from_hours(1);
 /// The statements the sweep prepares on a pooled connection: every owner's repositories, one
 /// session's window points, the owed folders, the sessions holding unused shadows, and the orphans
 /// walk's start, its sessions on a first walk, its active sessions, one marked session's check,
-/// one session's copy hashes, cloned shadows and volume folders, and the run owner check.
-pub const CHECKPOINT_SWEEP_STATEMENT_CAPACITY: usize = 12;
+/// its copy hashes, cloned shadows and volume folders, the run owner check and wave trees.
+pub const CHECKPOINT_SWEEP_STATEMENT_CAPACITY: usize = 13;
 
 /// A pair's row from a session run's context; the parts are read in this order, so a pair keeps
 /// its first part's spelling and place.
@@ -130,6 +131,13 @@ const WINDOW_POINTS_SQL: &str = "SELECT command.git_common_dir, command.commit_b
   JOIN session_checkpoints AS checkpoint ON checkpoint.checkpoint_id = command.checkpoint_id
   JOIN repo_mounts AS mount ON mount.id = command.repo_mount_id
  WHERE checkpoint.session_id = @sessionId AND command.git_common_dir IS NOT NULL";
+
+// The workflow run's canceled waves have no refs. Each event records the tree it keeps.
+const WAVE_TREES_SQL: &str = "SELECT DISTINCT json_extract(payload, '$.tree') AS tree
+  FROM session_events
+  WHERE session_id = @sessionId AND workflow_run_id = @runId AND type = @type
+    AND json_extract(payload, '$.tree') IS NOT NULL
+  ORDER BY tree";
 
 /// What the sweep is built from.
 pub struct CheckpointSweepDeps {
@@ -553,9 +561,9 @@ impl CheckpointSweep {
             } else {
                 None
             };
-            let window_points = match self.read_window_points(&pair, &mut session_windows).await {
+            let sweep_points = match self.read_sweep_points(&pair, &mut session_windows).await {
                 Ok(read) => read,
-                // Without its windows' points a pass could drop their captures, so none runs.
+                // Without the recorded points a pass could drop a capture, so none runs.
                 Err(error) => {
                     lock(&self.passes).remove(&pair.key);
                     failure.get_or_insert(error);
@@ -580,9 +588,7 @@ impl CheckpointSweep {
                             &common,
                             pair.key.lineage_id,
                             last.as_ref(),
-                            &window_points.points,
-                            &window_points.kept_commits,
-                            &window_points.unplaced_points,
+                            sweep_points,
                             now,
                         )
                         .await
@@ -718,15 +724,37 @@ impl CheckpointSweep {
     // before-capture and, once taken, its after-capture, the commit of every point of the session's
     // windows whatever repository their rows spell, which the reclaim keeps, and the points of the
     // windows whose spelling no longer resolves; each session's windows are read once a pass, into
-    // `session_windows`. A workflow run's pair has none.
-    async fn read_window_points(
+    // `session_windows`. A workflow run instead keeps its own canceled wave trees.
+    async fn read_sweep_points(
         &self,
         pair: &Pair,
         session_windows: &mut HashMap<SessionId, Vec<WindowPointRow>>,
-    ) -> Result<WindowPoints, CheckpointSweepError> {
+    ) -> Result<SweepPoints, CheckpointSweepError> {
         let session_id = pair.session_id;
-        if pair.workflow_run.is_some() {
-            return Ok(WindowPoints::default());
+        if let Some((_, run)) = pair.workflow_run {
+            // A wave has no ref. Its event names the tree on this run's bound checkout.
+            return self
+                .deps
+                .reads
+                .read(ReadLength::Long, move |reader| {
+                    let event = SessionEventType::WorkflowParallelJoinBranchesCanceled;
+                    let wave_trees = reader
+                        .prepare_cached(WAVE_TREES_SQL)?
+                        .query_map(
+                            named_params! {
+                                "@sessionId": session_id.text().as_str(),
+                                "@runId": run.text().as_str(),
+                                "@type": event.as_str(),
+                            },
+                            |row| text_column(row, 0, closed_word::<GitObjectId>),
+                        )?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    Ok(SweepPoints {
+                        wave_trees,
+                        ..SweepPoints::default()
+                    })
+                })
+                .await;
         }
         let rows = match session_windows.entry(session_id) {
             Entry::Occupied(read) => read.into_mut(),
@@ -751,26 +779,16 @@ impl CheckpointSweep {
                 .flat_map(|(_, _, points)| points.iter().cloned())
                 .collect::<Vec<SnapshotPoint>>()
         };
-        Ok(WindowPoints {
+        Ok(SweepPoints {
             points: points_spelled(&pair.window_spellings, true),
             kept_commits: rows
                 .iter()
                 .flat_map(|(_, _, points)| points.iter().map(|point| point.commit.clone()))
                 .collect(),
             unplaced_points: points_spelled(&pair.unplaced_spellings, false),
+            wave_trees: Vec::new(),
         })
     }
-}
-
-/// What a pair's pass is handed of its session's windows.
-#[derive(Default)]
-struct WindowPoints {
-    /// The points of the windows on the pair's repository.
-    points: Vec<SnapshotPoint>,
-    /// The commit of every point of the session's windows, whatever their repository.
-    kept_commits: Vec<GitObjectId>,
-    /// The points of the windows whose recorded repository no longer resolves.
-    unplaced_points: Vec<SnapshotPoint>,
 }
 
 // A window's recorded common git folder, the lineage of the mount it recorded, and its points.

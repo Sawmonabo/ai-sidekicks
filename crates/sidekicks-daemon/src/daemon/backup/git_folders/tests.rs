@@ -18,7 +18,7 @@ use sidekicks_workspace::git::turn_snapshot::capture::{CheckoutCaptureInput, Git
 use sidekicks_workspace::git::turn_snapshot::capture_folder::is_capture_folder;
 use sidekicks_workspace::git::turn_snapshot::command_capture::CommandCaptureService;
 use sidekicks_workspace::git::turn_snapshot::repack::{
-    CaptureFolderSweep, CapturePacking, PackingError,
+    CaptureFolderSweep, CapturePacking, PackingError, SweepPoints,
 };
 use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 use sidekicks_workspace::managed::service::managed_workspaces_folder;
@@ -132,9 +132,7 @@ impl LiveGitFolders for SweepDuringCopy {
                     &common,
                     workspace_mount_id(),
                     None,
-                    &[],
-                    &[],
-                    &[],
+                    SweepPoints::default(),
                     SystemTime::now(),
                 )
                 .await;

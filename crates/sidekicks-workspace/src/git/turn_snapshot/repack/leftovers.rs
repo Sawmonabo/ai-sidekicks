@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime};
 
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_platforms::remove_tree;
+use sidekicks_std::file::time_precision::COARSEST_TIME_PRECISION;
 use sidekicks_std::missing_entry::{MissingEntry as _, is_gone};
 
 use super::reclaim::RECLAIM_PACK_PREFIX;
@@ -27,11 +28,6 @@ use crate::git::turn_snapshot::capture_folder::{
 /// call's bound in a capture folder, the fold's the longest, and past any one capture, which a
 /// partial folder and a scratch index never outlive.
 pub(super) const STALE_LEFTOVER_AGE: Duration = Duration::from_hours(1);
-
-/// The coarsest step a file system keeps a file's time in (FAT's two seconds), taken off the run's
-/// start so a scratch index or a loose object this run writes never reads as written before it
-/// began.
-const FILE_TIME_STEP: Duration = Duration::from_secs(2);
 
 /// The name prefixes of the temporary files a pack write keeps in the pack folder until it
 /// finishes: `pack-objects`' and `index-pack`'s `tmp_`, and `repack`'s `.tmp-`.
@@ -108,13 +104,10 @@ fn is_index_without_pack(pack_folder: &Path, name: &OsStr) -> bool {
         )
 }
 
-/// Removes the stale leftovers of the capture folder `folder`: its temporary packs, then, when
-/// `is_object_folder_walked`, the temporary loose objects in its fan-out folders, then its scratch
-/// indexes and their locks, a scratch index written before `run_began_at` at any age. Answers the
-/// loose objects the walk found an hour old or written before `run_began_at`, none when it did not
-/// walk; the record of a capture whose own pack failed is lost with the run, so its loose objects
-/// are packed at the run's first pass, before any fold rolls them up. Blocking. Fails as a
-/// listing, a stat or a removal does; a folder or an entry already gone is none.
+/// Clears old temporary packs, scratch indexes and locks, allowing for coarse timestamps
+/// on indexes from before this run. When walking the object folders, clears stale temporary
+/// files and returns loose objects at least an hour old or written before this run.
+/// Blocking. Fails on listing, stat or removal errors. Missing entries need no cleanup.
 pub(super) fn clear_capture_folder_leftovers(
     folder: &Path,
     is_object_folder_walked: bool,
@@ -123,10 +116,31 @@ pub(super) fn clear_capture_folder_leftovers(
     let objects = folder.join(OBJECTS_SEGMENT);
     remove_stale_temporary_packs(&objects.join(PACK_SEGMENT))?;
     let run_cutoff = run_began_at
-        .checked_sub(FILE_TIME_STEP)
+        .checked_sub(COARSEST_TIME_PRECISION)
         .unwrap_or(SystemTime::UNIX_EPOCH);
-    let mut stale_objects = Vec::new();
-    if is_object_folder_walked && let Some(entries) = fs::read_dir(&objects).none_if_missing()? {
+    remove_stale_entries(
+        &folder.join(INDEXES_SEGMENT),
+        stale_cutoff().max(run_cutoff),
+        is_scratch_index_file_name,
+    )?;
+    if is_object_folder_walked {
+        // A completed object is immutable. Include even a commit written just before a
+        // restart on a coarse clock so a fold cannot hide it from recovery.
+        loose_objects(folder, Some(stale_cutoff().max(run_began_at)))
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+/// Lists loose objects through the sweep's cutoff, or all of them for an explicit
+/// retry. Temporary files are only cleaned by a sweep, with their usual grace period.
+pub(super) fn loose_objects(
+    folder: &Path,
+    cutoff: Option<SystemTime>,
+) -> io::Result<Vec<GitObjectId>> {
+    let objects = folder.join(OBJECTS_SEGMENT);
+    let mut loose = Vec::new();
+    if let Some(entries) = fs::read_dir(&objects).none_if_missing()? {
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
@@ -134,24 +148,16 @@ pub(super) fn clear_capture_folder_leftovers(
                 && entry.file_type()?.is_dir()
             {
                 let fan_out_folder = entry.path();
-                remove_stale_entries(&fan_out_folder, stale_cutoff(), |name| {
-                    has_any_prefix(name, &[TEMPORARY_OBJECT_PREFIX])
-                })?;
-                read_stale_loose_objects(
-                    &fan_out_folder,
-                    fan_out,
-                    stale_cutoff().max(run_cutoff),
-                    &mut stale_objects,
-                )?;
+                if cutoff.is_some() {
+                    remove_stale_entries(&fan_out_folder, stale_cutoff(), |name| {
+                        has_any_prefix(name, &[TEMPORARY_OBJECT_PREFIX])
+                    })?;
+                }
+                read_loose_objects(&fan_out_folder, fan_out, cutoff, &mut loose)?;
             }
         }
     }
-    remove_stale_entries(
-        &folder.join(INDEXES_SEGMENT),
-        stale_cutoff().max(run_cutoff),
-        is_scratch_index_file_name,
-    )?;
-    Ok(stale_objects)
+    Ok(loose)
 }
 
 /// Removes, whole, each capture folder still being made in the captures folder of the owner whose
@@ -166,13 +172,12 @@ pub(super) fn clear_partial_capture_folders(owner_folder: &Path) -> io::Result<u
     )
 }
 
-// Adds to `stale_objects` each loose object in the fan-out folder `fan_out_folder`, named
-// `fan_out`, last written at or before `cutoff`; a name that is no object id is passed over.
-fn read_stale_loose_objects(
+// A name that is no object id is passed over.
+fn read_loose_objects(
     fan_out_folder: &Path,
     fan_out: &str,
-    cutoff: SystemTime,
-    stale_objects: &mut Vec<GitObjectId>,
+    cutoff: Option<SystemTime>,
+    loose: &mut Vec<GitObjectId>,
 ) -> io::Result<()> {
     let Some(entries) = fs::read_dir(fan_out_folder).none_if_missing()? else {
         return Ok(());
@@ -186,12 +191,15 @@ fn read_stale_loose_objects(
         else {
             continue;
         };
-        match entry.metadata().and_then(|metadata| metadata.modified()) {
-            Ok(modified) if modified <= cutoff => stale_objects.push(object),
-            Ok(_) => {}
-            Err(gone) if is_gone(&gone) => {}
-            Err(failure) => return Err(failure),
+        if let Some(cutoff) = cutoff {
+            match entry.metadata().and_then(|metadata| metadata.modified()) {
+                Ok(modified) if modified <= cutoff => {}
+                Ok(_) => continue,
+                Err(gone) if is_gone(&gone) => continue,
+                Err(failure) => return Err(failure),
+            }
         }
+        loose.push(object);
     }
     Ok(())
 }

@@ -114,6 +114,11 @@ pub async fn remove_captured_run_folder(
     definition: WorkflowDefinitionId,
     run: WorkflowRunId,
 ) -> Result<(), (PathBuf, io::Error)> {
+    // Admission is drained and the run was deleted or its session marked for purge.
+    // A failed listing or removal cannot leave a live owner for packing to wait on.
+    let held = packing.hold_owner_folders(&folder).await;
+    packing.forget_owner(&folder).await;
+    let _held = held.map_err(|error| (folder.clone(), error))?;
     if let Some(place) = distribution_place(place) {
         // Pruning may have sent a reclaim mark whose reply was lost.
         let owner = workflow_run_folder(Path::new(""), &definition, &run);
@@ -131,13 +136,7 @@ pub async fn remove_captured_run_folder(
         .await
         .map_err(|error| (folder.clone(), error))?;
     }
-    let _held = packing
-        .hold_owner_folders(&folder)
-        .await
-        .map_err(|error| (folder.clone(), error))?;
-    remove_run_folder(folder.clone()).await?;
-    packing.forget_owner(&folder);
-    Ok(())
+    remove_run_folder(folder).await
 }
 
 /// The test database's snapshot service, sharing the same packing holds as its pruner.

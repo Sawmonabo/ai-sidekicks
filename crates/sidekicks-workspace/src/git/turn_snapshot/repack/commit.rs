@@ -110,7 +110,7 @@ impl CapturePacking {
         // The commit with its objects, less everything the base's tree holds.
         let mut revisions = format!("{}\n", captured.commit.as_str());
         if let Some(base) = &captured.base {
-            revisions.push_str("--not\n");
+            revisions.push('^');
             revisions.push_str(base.as_str());
             revisions.push('\n');
         }
@@ -129,7 +129,7 @@ impl CapturePacking {
                     detail: Box::new(failure),
                 }
                 .warn();
-                self.keep_failed_pack(folder, captured);
+                self.keep_failed_pack(captured, &hold);
                 return true;
             }
         };

@@ -4,174 +4,251 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
+use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_std::scheduler::budget::run_blocking;
 
-use super::answers::{BasePresence, read_bases_present, read_object_ids};
+use super::answers::{read_loose_points, read_object_ids, read_object_types};
+use super::leftovers::loose_objects;
+use super::ref_state::read_ref_state;
 use super::{
     BaseReach, CapturePacking, CapturedCommit, PACK_SIZE_LIMIT_PIN, PATH_WALK_PIN, PackingError,
     SnapshotPoint, log_base_lost, pack_name_base,
 };
-use crate::git::cat_file::object_lines;
+use crate::git::cat_file::{ObjectType, object_lines};
 use crate::git::process::GitCall;
 use crate::git::turn_snapshot::capture::CORE_FSYNC_PIN;
 use crate::git::turn_snapshot::capture_folder::{CaptureFolder, in_git_folder};
-use crate::git::turn_snapshot::capture_steps::UNRESOLVED_NAME_EXIT_CODE;
+use crate::git::turn_snapshot::capture_steps::{UNRESOLVED_NAME_EXIT_CODE, joined};
 use crate::git::turn_snapshot::diagnostics::CaptureDiagnostic;
+use crate::git::turn_snapshot::refs::USE_REPLACE_REFS_PIN;
 
-/// The captures of one capture folder whose own pack failed, with the folder they go into.
+/// Bounds Git object lookups even with SHA-256 ids and a tree and parent per commit.
+pub(super) const BATCH: usize = 4096;
+
+/// The durable captures outside the run refs for one owner and repository.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+pub struct SweepPoints {
+    /// Command captures on this mount lineage and repository.
+    pub points: Vec<SnapshotPoint>,
+    /// Every command commit the session's windows name, for reclaim across spellings.
+    pub kept_commits: Vec<GitObjectId>,
+    /// Command captures whose repository spelling no longer resolves.
+    pub unplaced_points: Vec<SnapshotPoint>,
+    /// Ref-less canceled waves of this workflow run.
+    pub wave_trees: Vec<GitObjectId>,
+}
+
+impl SweepPoints {
+    // A ref or window can land after an overlapping sweep has already packed its commit.
+    // Remember a fixed-size stamp of both inputs, and distrust coarse timestamps.
+    pub(super) async fn fingerprint(
+        &self,
+        folder: &Path,
+        read_at: SystemTime,
+    ) -> Result<Option<[u8; 32]>, PackingError> {
+        let path = folder.to_owned();
+        let refs = joined(run_blocking(move || read_ref_state(&path)).await)
+            .map_err(PackingError::Folder)?;
+        if refs.has_entry_near(read_at) {
+            return Ok(None);
+        }
+        let data = serde_json::to_vec(&(refs, self))
+            .map_err(|error| PackingError::Folder(std::io::Error::other(error)))?;
+        Ok(Some(Sha256::digest(data).into()))
+    }
+}
+
+/// One outstanding pack per folder can be retried directly. Multiple failures use the loose
+/// commits themselves, including captures without refs, so the record never grows with retries.
 #[derive(Clone)]
 pub(super) struct FailedPacks {
     pub(super) capture_folder: CaptureFolder,
-    points: Vec<SnapshotPoint>,
-}
-
-// What a read of the captures whose own pack failed found: the ones it can pack, as they are
-// packed, the same ones as recorded, and those whose tree is gone.
-#[derive(Default)]
-struct FailedPointsRead {
-    packable: Vec<SnapshotPoint>,
-    recorded: Vec<SnapshotPoint>,
-    gone: Vec<SnapshotPoint>,
+    single: Option<SnapshotPoint>,
 }
 
 impl CapturePacking {
-    // Keeps `captured`, whose own pack into `folder` failed, for the folder's next fold or sweep.
-    pub(super) fn keep_failed_pack(&self, folder: PathBuf, captured: &CapturedCommit) {
+    // Under the folder hold, before a purge can remove the folder and forget its failures.
+    pub(super) fn keep_failed_pack(&self, captured: &CapturedCommit, _hold: &KeyHold<'_, PathBuf>) {
         let point = SnapshotPoint {
             commit: captured.commit.clone(),
             tree: captured.tree.clone(),
             base: captured.base.clone(),
         };
-        lock(&self.failed_packs)
-            .entry(folder)
+        let folder = captured.capture_folder.folder();
+        let mut failures = lock(&self.failed_packs);
+        let failed = failures
+            .entry(folder.to_owned())
+            .and_modify(|failed| {
+                if failed.single.as_ref() != Some(&point) {
+                    failed.single = None;
+                }
+            })
             .or_insert_with(|| FailedPacks {
                 capture_folder: captured.capture_folder.clone(),
-                points: Vec::new(),
-            })
-            .points
-            .push(point);
+                single: Some(point),
+            });
+        // A fold can see loose commits only. After coalescing, wait for the sweep's
+        // complete recorded points in case another fold already packed one of them.
+        if failed.single.is_none() {
+            lock(&self.swept_folders).remove(folder);
+        }
     }
 
-    // Packs the captures of `folder` whose own pack failed, each tree on its base's tree and the
-    // commits after, and forgets them once that pack succeeds. A capture whose tree is gone from
-    // the folder and the repository is logged and forgotten, since nothing can pack it, and one
-    // whose base is gone or names no commit is packed whole. Never fails: a failure is logged and
-    // the captures kept.
+    // Every retry runs before any reclaim or fold can pack a loose commit on its own.
+    // Keep the record on error or cancellation. No other pack can register under this hold.
     pub(super) async fn pack_failed_captures(
         &self,
         place: Option<&Place>,
         folder: &Path,
         hold: &KeyHold<'_, PathBuf>,
-    ) {
+    ) -> Result<(), PackingError> {
         let Some(failed) = lock(&self.failed_packs).get(folder).cloned() else {
-            return;
+            return Ok(());
         };
-        let packed = match self.read_failed_points(place, &failed).await {
-            Ok(read) => read,
-            Err(failure) => {
-                CaptureDiagnostic::PackFailed {
-                    capture_folder: folder.to_path_buf(),
-                    detail: Box::new(failure),
-                }
-                .warn();
-                return;
-            }
+        let capture = &failed.capture_folder;
+        let points = if let Some(point) = failed.single {
+            vec![point]
+        } else {
+            let path = folder.to_owned();
+            let loose = joined(run_blocking(move || loose_objects(&path, None)).await)
+                .map_err(PackingError::Folder)?;
+            self.loose_commits(place, folder, &loose, hold).await?
         };
-        if !packed.gone.is_empty() {
-            CaptureDiagnostic::ObjectsGone {
-                capture_folder: folder.to_path_buf(),
-                objects: packed.gone.iter().map(|point| point.tree.clone()).collect(),
-            }
-            .warn();
-            self.forget_failed_points(folder, &packed.gone);
+        let packable = self.read_failed_points(place, capture, points).await?;
+        if !packable.is_empty() {
+            let points: Vec<_> = packable.iter().collect();
+            self.pack_stale_points(place, capture, &points, false, hold)
+                .await?;
+            let commits: Vec<_> = packable.into_iter().map(|point| point.commit).collect();
+            self.pack_listed_objects(place, folder, &commits, hold)
+                .await?;
         }
-        if packed.packable.is_empty() {
-            return;
-        }
-        let points: Vec<&SnapshotPoint> = packed.packable.iter().collect();
-        let commits: Vec<GitObjectId> = packed
-            .packable
-            .iter()
-            .map(|point| point.commit.clone())
-            .collect();
-        let pack = match self
-            .pack_stale_points(place, &failed.capture_folder, &points, hold)
-            .await
-        {
-            Ok(()) => {
-                self.pack_listed_objects(place, folder, &commits, hold)
-                    .await
-            }
-            Err(failure) => Err(failure),
-        };
-        if let Err(failure) = pack {
-            CaptureDiagnostic::PackFailed {
-                capture_folder: folder.to_path_buf(),
-                detail: Box::new(failure),
-            }
-            .warn();
-            return;
-        }
-        self.forget_failed_points(folder, &packed.recorded);
+        lock(&self.failed_packs).remove(folder);
+        Ok(())
     }
 
-    // Reads which of `failed`'s captures can be packed, the folder and the repository read
-    // together: a capture whose tree is gone cannot, and one whose base is gone or names no
-    // commit is packed with no base. Fails as git's read does.
-    async fn read_failed_points(
+    // Limit both the request and the response even for a folder with many failed packs.
+    // Only checks of borrowed trees and their bases attach the repository.
+    pub(super) async fn object_types(
         &self,
         place: Option<&Place>,
-        failed: &FailedPacks,
-    ) -> Result<FailedPointsRead, PackingError> {
-        let ids: Vec<&GitObjectId> = failed
-            .points
+        folder: &Path,
+        capture: Option<&CaptureFolder>,
+        ids: &[&GitObjectId],
+    ) -> Result<Vec<Option<ObjectType>>, PackingError> {
+        let mut types = Vec::with_capacity(ids.len());
+        for batch in ids.chunks(BATCH) {
+            let arguments = in_git_folder(
+                folder,
+                &[&USE_REPLACE_REFS_PIN],
+                &["cat-file", "--batch-check"],
+            );
+            let mut call = GitCall::read(arguments).with_input(object_lines(batch.iter().copied()));
+            if let Some(capture) = capture {
+                for (name, value) in capture.write_environment() {
+                    call = call.with_environment(name, value);
+                }
+            }
+            let output = self.git.run(place, call).await?;
+            types.extend(read_object_types(&output.stdout, batch)?);
+        }
+        Ok(types)
+    }
+
+    // A failed capture may have borrowed its entire tree. Its commit can be the only loose
+    // object and a command or workflow tree need not have a ref. Read its own header without
+    // walking into parents that may only exist in the repository, or may already be gone.
+    pub(super) async fn loose_commits(
+        &self,
+        place: Option<&Place>,
+        folder: &Path,
+        loose: &[GitObjectId],
+        _hold: &KeyHold<'_, PathBuf>,
+    ) -> Result<Vec<SnapshotPoint>, PackingError> {
+        let mut points = Vec::new();
+        for batch in loose.chunks(BATCH) {
+            let ids: Vec<_> = batch.iter().collect();
+            let presence = self.object_types(place, folder, None, &ids).await?;
+            let commits: Vec<_> = ids
+                .into_iter()
+                .zip(presence)
+                .filter_map(|(id, kind)| (kind == Some(ObjectType::Commit)).then_some(id))
+                .collect();
+            if commits.is_empty() {
+                continue;
+            }
+            let arguments = in_git_folder(
+                folder,
+                &[&USE_REPLACE_REFS_PIN],
+                &[
+                    "log",
+                    "--no-walk=unsorted",
+                    "--stdin",
+                    "--no-patch",
+                    "--no-show-signature",
+                    "--no-notes",
+                    "--no-decorate",
+                    "--format=%H %T %P%x00",
+                ],
+            );
+            let call = GitCall::read(arguments).with_input(object_lines(commits.iter().copied()));
+            let output = self.git.run(place, call).await?;
+            points.extend(read_loose_points(&output.stdout, &commits)?);
+        }
+        Ok(points)
+    }
+
+    // A tree gone from both stores is logged and forgotten. A missing base or one that
+    // names no commit leaves nothing out of the pack.
+    pub(super) async fn read_failed_points(
+        &self,
+        place: Option<&Place>,
+        capture: &CaptureFolder,
+        points: Vec<SnapshotPoint>,
+    ) -> Result<Vec<SnapshotPoint>, PackingError> {
+        let mut packable = Vec::new();
+        let mut gone = Vec::new();
+        let ids: Vec<_> = points
             .iter()
             .flat_map(|point| std::iter::once(&point.tree).chain(point.base.as_ref()))
             .collect();
-        let arguments = in_git_folder(
-            failed.capture_folder.folder(),
-            &[],
-            &["cat-file", "--batch-check"],
-        );
-        let mut call = GitCall::read(arguments).with_input(object_lines(ids.iter().copied()));
-        for (name, value) in failed.capture_folder.write_environment() {
-            call = call.with_environment(name, value);
-        }
-        let output = self.git.run(place, call).await?;
-        let mut presence = read_bases_present(&output.stdout, &ids)?.into_iter();
-        let mut read = FailedPointsRead::default();
-        for point in &failed.points {
-            let is_tree_gone = presence.next() == Some(BasePresence::Missing);
-            let is_base_commit =
-                point.base.is_none() || presence.next() == Some(BasePresence::Commit);
-            if is_tree_gone {
-                read.gone.push(point.clone());
-                continue;
+        let mut presence = self
+            .object_types(place, capture.folder(), Some(capture), &ids)
+            .await?
+            .into_iter();
+        for mut point in points {
+            let tree = presence.next().flatten();
+            if let Some(base) = &point.base {
+                let kind = presence.next().flatten();
+                if kind != Some(ObjectType::Commit) {
+                    log_base_lost(
+                        capture.folder(),
+                        base,
+                        kind.map(|object| object.to_string()),
+                    );
+                    point.base = None;
+                }
             }
-            let mut packable = point.clone();
-            if !is_base_commit {
-                packable.base = None;
-            }
-            read.packable.push(packable);
-            read.recorded.push(point.clone());
-        }
-        Ok(read)
-    }
-
-    // Forgets `points` among `folder`'s captures whose own pack failed, never one a pack failing
-    // meanwhile kept.
-    fn forget_failed_points(&self, folder: &Path, points: &[SnapshotPoint]) {
-        let mut failed_packs = lock(&self.failed_packs);
-        if let Some(kept) = failed_packs.get_mut(folder) {
-            kept.points.retain(|point| !points.contains(point));
-            if kept.points.is_empty() {
-                failed_packs.remove(folder);
+            if tree_present(tree)? {
+                packable.push(point);
+            } else {
+                gone.push(point.tree);
             }
         }
+        if !gone.is_empty() {
+            CaptureDiagnostic::ObjectsGone {
+                capture_folder: capture.folder().to_owned(),
+                objects: gone,
+            }
+            .warn();
+        }
+        Ok(packable)
     }
 
     // Each of `points` whose commit the capture folder `folder` holds, the folder read alone, for
@@ -188,17 +265,11 @@ impl CapturePacking {
             return Ok(Vec::new());
         }
         let commits: Vec<&GitObjectId> = points.iter().map(|point| &point.commit).collect();
-        let arguments = in_git_folder(folder, &[], &["cat-file", "--batch-check"]);
-        let input = object_lines(commits.iter().copied());
-        let output = self
-            .git
-            .run(place, GitCall::read(arguments).with_input(input))
-            .await?;
-        let presence = read_bases_present(&output.stdout, &commits)?;
+        let presence = self.object_types(place, folder, None, &commits).await?;
         Ok(points
             .iter()
             .zip(presence)
-            .filter(|(_point, presence)| *presence == BasePresence::Commit)
+            .filter(|(_point, presence)| *presence == Some(ObjectType::Commit))
             .map(|(point, _presence)| point.clone())
             .collect())
     }
@@ -222,24 +293,20 @@ impl CapturePacking {
         if bases.is_empty() {
             return Ok(BaseReach::default());
         }
-        let input = object_lines(bases.iter().copied());
-        let arguments = in_git_folder(common_folder, &[], &["cat-file", "--batch-check"]);
-        let output = self
-            .git
-            .run(place, GitCall::read(arguments).with_input(input))
+        let presence = self
+            .object_types(place, common_folder, None, &bases)
             .await?;
-        let presence = read_bases_present(&output.stdout, &bases)?;
         let mut reach = BaseReach::default();
         let mut commits = Vec::new();
         for (base, presence) in bases.into_iter().zip(presence) {
             match presence {
-                BasePresence::Commit => commits.push(base),
-                BasePresence::Missing => {
+                Some(ObjectType::Commit) => commits.push(base),
+                None => {
                     log_base_lost(folder, base, None);
                     reach.unreached.insert(base.clone());
                 }
-                BasePresence::NotACommit(found_type) => {
-                    log_base_lost(folder, base, Some(found_type));
+                Some(found_type) => {
+                    log_base_lost(folder, base, Some(found_type.to_string()));
                     reach.unreached.insert(base.clone());
                 }
             }
@@ -279,9 +346,27 @@ impl CapturePacking {
         hold: &KeyHold<'_, PathBuf>,
     ) -> Result<(), PackingError> {
         let mut revisions = String::new();
-        for tree in trees {
-            revisions.push_str(tree.as_str());
-            revisions.push('\n');
+        let types = self
+            .object_types(place, capture_folder.folder(), Some(capture_folder), trees)
+            .await?;
+        let mut gone = Vec::new();
+        for (tree, kind) in trees.iter().copied().zip(types) {
+            if tree_present(kind)? {
+                revisions.push_str(tree.as_str());
+                revisions.push('\n');
+            } else {
+                gone.push(tree.clone());
+            }
+        }
+        if !gone.is_empty() {
+            CaptureDiagnostic::ObjectsGone {
+                capture_folder: capture_folder.folder().to_owned(),
+                objects: gone,
+            }
+            .warn();
+        }
+        if revisions.is_empty() {
+            return Ok(());
         }
         let arguments = in_git_folder(
             common_folder,
@@ -297,7 +382,7 @@ impl CapturePacking {
                             command: "rev-parse",
                             reason: "the HEAD tree is not an object id",
                         })?;
-                revisions.push_str("--not\n");
+                revisions.push('^');
                 revisions.push_str(head_tree.as_str());
                 revisions.push('\n');
             }
@@ -317,6 +402,7 @@ impl CapturePacking {
         place: Option<&Place>,
         capture_folder: &CaptureFolder,
         points: &[&SnapshotPoint],
+        verify: bool,
         hold: &KeyHold<'_, PathBuf>,
     ) -> Result<(), PackingError> {
         let mut trees_by_base: HashMap<Option<&GitObjectId>, Vec<&GitObjectId>> = HashMap::new();
@@ -333,12 +419,17 @@ impl CapturePacking {
                 revisions.push('\n');
             }
             if let Some(base) = base {
-                revisions.push_str("--not\n");
+                revisions.push('^');
                 revisions.push_str(base.as_str());
                 revisions.push_str("^{tree}\n");
             }
-            self.pack_revisions(place, capture_folder, revisions.into_bytes(), hold)
-                .await?;
+            if verify {
+                self.pack_present_objects(place, capture_folder, revisions.into_bytes(), None)
+                    .await?;
+            } else {
+                self.pack_revisions(place, capture_folder, revisions.into_bytes(), hold)
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -363,5 +454,19 @@ impl CapturePacking {
         self.git.run(place, call).await?;
         self.prune_packed(place, folder).await?;
         Ok(())
+    }
+}
+
+// A missing tree can be skipped. Any other object in its place is a malformed point.
+fn tree_present(kind: Option<ObjectType>) -> Result<bool, PackingError> {
+    match kind {
+        None => Ok(false),
+        Some(ObjectType::Tree) => Ok(true),
+        Some(ObjectType::Blob | ObjectType::Tag | ObjectType::Commit) => {
+            Err(PackingError::UnreadableAnswer {
+                command: "cat-file",
+                reason: "a capture does not name a tree",
+            })
+        }
     }
 }

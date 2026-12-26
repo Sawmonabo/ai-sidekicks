@@ -2,8 +2,8 @@
 //! base's tree is packed into its capture folder, so a gc in the repository never takes a captured
 //! file away; once a folder holds more packs than the last fold left, and at each sweep, its packs
 //! are folded. The sweep also packs the trees of captures whose base no ref of the repository
-//! reaches any more, packs again a capture whose own pack failed once its loose objects are an hour
-//! old, reclaims the objects of a run whose refs were deleted from the folder, and skips a folder
+//! reaches any more, retries failed packs and recovers loose captures left by a previous run,
+//! reclaims the objects of a run whose refs were deleted from the folder, and skips a folder
 //! whose refs, packs and loose objects are as its last pass left them and that has no reclaim due.
 //! Every pass, a skipped one too, first removes what a git cut at its bound or a daemon stopped
 //! mid-write left once it is an hour old: git's temporaries, scratch indexes and their locks, and
@@ -51,7 +51,6 @@ use leftovers::{
     clear_capture_folder_leftovers, clear_partial_capture_folders, remove_stale_temporary_packs,
 };
 use object_folders::{ObjectFolderState, read_object_folder_state};
-use reclaim::ReclaimKept;
 use ref_state::{RefState, read_ref_state};
 use stale_captures::FailedPacks;
 
@@ -63,6 +62,8 @@ mod object_folders;
 mod reclaim;
 mod ref_state;
 mod stale_captures;
+
+pub use stale_captures::SweepPoints;
 
 /// The packs a capture folder may hold before a fold is due, when no fold has run there yet.
 const FOLD_PACK_THRESHOLD: u64 = 10;
@@ -157,6 +158,8 @@ pub struct SnapshotPoint {
 pub struct CaptureFolderPass {
     /// The stat data of the repository's refs.
     ref_state: RefState,
+    /// Capture refs and recorded points, absent when the timestamp could mask a change.
+    roots: Option<[u8; 32]>,
     /// The stat data of the capture folder's object folders, read under its hold.
     object_folders: ObjectFolderState,
     /// The packs the folder held as `object_folders` read, once git counted no loose object and
@@ -321,10 +324,10 @@ impl CapturePacking {
     }
 
     /// Forgets what this daemon run keeps of the capture folders under the owner folder
-    /// `owner_folder`, for an owner whose folder was removed: how many packs each folder's last
+    /// `owner_folder`, for a retired owner: how many packs each folder's last
     /// fold left, when a fold there failed, the captures whose own pack failed and whether a sweep
     /// pass read it.
-    pub fn forget_owner(&self, owner_folder: &Path) {
+    pub(super) fn forget_local_owner(&self, owner_folder: &Path) {
         self.carries().forget_owner(owner_folder);
         lock(&self.packs_left_by_fold).retain(|folder, _| !folder.starts_with(owner_folder));
         lock(&self.failed_folds).retain(|folder, _| !folder.starts_with(owner_folder));
@@ -415,27 +418,11 @@ impl CapturePacking {
         Ok(())
     }
 
-    /// One sweep pass over the capture folder of the owner whose folder is `owner_folder`, for the
-    /// repository whose common git folder is `common_folder`, of the mount lineage `lineage_id`,
-    /// running git for the project at `place`, its blocking work charged to the meter of the
-    /// metered run whose task calls, if any. A repository whose common git folder is gone answers
-    /// `RepositoryGone` and keeps its capture folder; a capture folder a purge removed before the
-    /// pass's turn answers `Absent`. Every pass first removes the owner's capture folders still
-    /// being made and, once git has counted the folder's objects, git's temporaries and the scratch
-    /// indexes left in it, each once it is an hour old, a scratch index also once it predates this
-    /// daemon run. Skipped when the repository's refs read as `last_pass` left them, read at
-    /// `read_at`, and the folder holds no loose object, no capture whose own pack failed and no
-    /// fold is due, with no git process run once its object folders also read as the last count
-    /// left them; else the trees of the folder's captures and of `extra_points` whose base no ref
-    /// reaches are packed, the captures whose tree is a loose object an hour old are packed again
-    /// on their own base, those loose objects are packed, a folder a prune marked once its run's
-    /// refs are gone is reclaimed from its refs, `extra_points` and its kept indexes, and the packs
-    /// folded; a folder holding a reclaim due is never skipped. The reclaim also keeps what each of
-    /// `kept_commits` reaches, a commit the folder lacks skipped, so a capture an owner's window
-    /// recorded under another spelling of the repository stays whole; each of `unplaced_points`,
-    /// recorded under a spelling that no longer resolves, whose commit the folder holds joins
-    /// `extra_points` for the packing of what no ref reaches. Fails with the step's failure, so no
-    /// pass is kept and the next sweep runs it all.
+    /// Packs this owner's captures and recorded points on their repository's disk. A missing
+    /// capture folder or repository is left alone. An idle pass can reuse the prior count when
+    /// refs, recorded points and object folders are unchanged. Each pass clears old temporary
+    /// files, and a pending retry or reclaim always prevents a skip. Reclaim keeps the owner's
+    /// refs, recorded points and indexes. Any failure discards the pass for the next sweep.
     #[expect(
         clippy::too_many_arguments,
         reason = "each is one fact of the pass the caller holds"
@@ -447,9 +434,7 @@ impl CapturePacking {
         common_folder: &Path,
         lineage_id: RepoMountId,
         last_pass: Option<&CaptureFolderPass>,
-        extra_points: &[SnapshotPoint],
-        kept_commits: &[GitObjectId],
-        unplaced_points: &[SnapshotPoint],
+        recorded: SweepPoints,
         read_at: SystemTime,
     ) -> Result<CaptureFolderSweep, PackingError> {
         let settled = self
@@ -460,9 +445,7 @@ impl CapturePacking {
         if let Some(distribution) = crate::wsl::distribution_place(place) {
             let pass = super::distribution::Pass {
                 last: last_pass.filter(|_| settled == common_folder).cloned(),
-                extra: extra_points.to_vec(),
-                commits: kept_commits.to_vec(),
-                unplaced: unplaced_points.to_vec(),
+                points: recorded,
                 read_at,
             };
             return self
@@ -506,12 +489,17 @@ impl CapturePacking {
         if is_folder_removed(&folder).await {
             return Ok(CaptureFolderSweep::Absent);
         }
+        // A failed or interrupted pass cannot authorize a later fold over unrecovered objects.
+        let known = lock(&self.swept_folders).remove(&folder);
+        let roots = recorded.fingerprint(&folder, read_at).await?;
+        let verify = !known || roots.is_none() || last_pass.is_none_or(|last| last.roots != roots);
         let objects = folder.join(OBJECTS_SEGMENT);
         let object_folders = joined(run_blocking(move || read_object_folder_state(&objects)).await)
             .map_err(PackingError::Folder)?;
         let due_marks = self.read_due_marks(place, &folder, &hold).await?;
         let is_unchanged = last_pass.is_some_and(|last| last.is_unchanged_by(&ref_state));
-        let is_held_back = !due_marks.is_empty() || lock(&self.failed_packs).contains_key(&folder);
+        let is_held_back =
+            verify || !due_marks.is_empty() || lock(&self.failed_packs).contains_key(&folder);
         // An idle folder starts no git process: its refs and its object folders read as the last
         // count left them, so that count still holds.
         if let Some(packs) = last_pass.and_then(|last| last.unchanged_packs(&object_folders))
@@ -523,11 +511,13 @@ impl CapturePacking {
             lock(&self.swept_folders).insert(folder.clone());
             return Ok(CaptureFolderSweep::Skipped(CaptureFolderPass {
                 ref_state,
+                roots,
                 object_folders,
                 counted_packs: Some(packs),
                 read_at,
             }));
         }
+        self.pack_failed_captures(place, &folder, &hold).await?;
         let counts = self.count_objects(place, &folder, &hold).await?;
         // A temporary loose object counts as garbage and a stale one as loose, so the fan-out
         // folders are listed only then.
@@ -535,10 +525,9 @@ impl CapturePacking {
         let stale_objects = self
             .clear_leftovers(&folder, is_object_folder_walked)
             .await?;
-        // Read now: the walk has found what an earlier run left loose, which this pass packs.
-        lock(&self.swept_folders).insert(folder.clone());
         let mut pass = CaptureFolderPass {
             ref_state,
+            roots,
             object_folders,
             counted_packs: None,
             read_at,
@@ -549,14 +538,37 @@ impl CapturePacking {
             && !self.is_fold_due(&folder, counts.packs)
         {
             pass.counted_packs = (counts.garbage == 0).then_some(counts.packs);
+            lock(&self.swept_folders).insert(folder);
             return Ok(CaptureFolderSweep::Skipped(pass));
         }
         let mut points = self.read_capture_points(place, &folder, &hold).await?;
-        points.extend_from_slice(extra_points);
+        points.extend_from_slice(&recorded.points);
         points.extend(
-            self.read_points_held(place, &folder, unplaced_points, &hold)
+            self.read_points_held(place, &folder, &recorded.unplaced_points, &hold)
                 .await?,
         );
+        let stale: HashSet<_> = stale_objects.iter().collect();
+        if !stale.is_empty() {
+            // The commit itself is the source of its tree and parent, whether a ref or a
+            // window names it or not. A gone tree must not block other captures' recovery.
+            let loose = self
+                .loose_commits(place, &folder, &stale_objects, &hold)
+                .await?;
+            points.retain(|point| !stale.contains(&point.commit));
+            if verify {
+                points.extend(loose);
+            } else {
+                points.extend(
+                    self.read_failed_points(place, &capture_folder, loose)
+                        .await?,
+                );
+            }
+        }
+        if verify {
+            points = self
+                .read_failed_points(place, &capture_folder, points)
+                .await?;
+        }
         let reach = self
             .read_base_reach(place, &folder, common_folder, &points, &hold)
             .await?;
@@ -569,6 +581,7 @@ impl CapturePacking {
                     .is_some_and(|base| reach.unreached.contains(base))
             })
             .map(|point| &point.tree)
+            .chain(&recorded.wave_trees)
             .collect();
         if !unreached_trees.is_empty() {
             self.pack_unreached_trees(
@@ -580,13 +593,14 @@ impl CapturePacking {
             )
             .await?;
         }
-        if !stale_objects.is_empty() {
-            // A capture whose own pack failed left its tree loose; one whose base no ref reaches
-            // was packed above.
-            let stale: HashSet<&GitObjectId> = stale_objects.iter().collect();
+        if verify || !stale.is_empty() {
+            // A borrowed tree can leave only a loose commit. The previous pass handled
+            // every capture whose base no ref reaches.
             let failed_points: Vec<&SnapshotPoint> = points
                 .iter()
-                .filter(|point| stale.contains(&point.tree))
+                .filter(|point| {
+                    verify || stale.contains(&point.commit) || stale.contains(&point.tree)
+                })
                 .filter(|point| {
                     point
                         .base
@@ -594,25 +608,24 @@ impl CapturePacking {
                         .is_none_or(|base| reach.reached.contains(base))
                 })
                 .collect();
-            self.pack_stale_points(place, &capture_folder, &failed_points, &hold)
+            self.pack_stale_points(place, &capture_folder, &failed_points, verify, &hold)
                 .await?;
-            self.pack_listed_objects(place, &folder, &stale_objects, &hold)
-                .await?;
+            if !stale.is_empty() {
+                self.pack_listed_objects(place, &folder, &stale_objects, &hold)
+                    .await?;
+            }
         }
         if !due_marks.is_empty() {
-            let reclaim = ReclaimKept {
-                points: extra_points,
-                commits: kept_commits,
-            };
-            self.reclaim(place, &folder, &reclaim, &due_marks, &hold)
+            self.reclaim(place, &folder, &recorded, &due_marks, &hold)
                 .await?;
         }
         self.fold_held(place, &folder, &hold).await?;
+        lock(&self.swept_folders).insert(folder);
         Ok(CaptureFolderSweep::Swept(pass))
     }
 
     // Clears the capture folder `folder`'s stale leftovers, its fan-out folders walked when
-    // `is_object_folder_walked`, and answers the loose objects the walk found an hour old.
+    // requested, returning loose objects from before this run or at least an hour old.
     async fn clear_leftovers(
         &self,
         folder: &Path,
@@ -656,7 +669,7 @@ impl CapturePacking {
             call = call.with_environment(name, value);
         }
         if let Err(failure) = self.git.run(place, call).await {
-            self.pack_present_objects(place, capture_folder, revisions, failure)
+            self.pack_present_objects(place, capture_folder, revisions, Some(failure))
                 .await?;
         }
         self.prune_packed(place, folder).await?;
@@ -730,9 +743,11 @@ impl CapturePacking {
         folder: &Path,
         hold: &KeyHold<'_, PathBuf>,
     ) -> Result<(), PackingError> {
-        self.pack_failed_captures(place, folder, hold).await;
+        self.pack_failed_captures(place, folder, hold).await?;
         let counts = self.count_objects(place, folder, hold).await?;
-        if !self.is_fold_due(folder, counts.packs) {
+        // A completed commit may still be waiting for its own pack. Leave it loose so a
+        // failure or interruption can still be recovered by the next sweep.
+        if counts.loose != 0 || !self.is_fold_due(folder, counts.packs) {
             return Ok(());
         }
         let folded = match self.can_fold(place).await {

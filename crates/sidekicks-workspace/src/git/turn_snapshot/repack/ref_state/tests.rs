@@ -71,6 +71,7 @@ async fn a_pass_reads_unchanged_only_when_no_ref_of_any_worktree_moved(
         .expect("the repository's git folder is read");
     let pass_at = |read_at| CaptureFolderPass {
         ref_state: read_ref_state(&common).expect("the refs' facts are read"),
+        roots: None,
         object_folders: read_object_folder_state(&common.join("objects"))
             .expect("the object folders' facts are read"),
         counted_packs: None,

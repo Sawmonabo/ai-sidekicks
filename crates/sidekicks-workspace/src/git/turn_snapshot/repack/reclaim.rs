@@ -26,10 +26,10 @@ use super::leftovers::STALE_LEFTOVER_AGE;
 use super::{
     CapturePacking, FOLD_TIMEOUT, PACK_EXTENSION, PACK_INDEX_EXTENSION,
     PACK_REVERSE_INDEX_EXTENSION, PACK_SEGMENT, PACK_SIZE_LIMIT_PIN, PATH_WALK_PIN, PackingError,
-    SnapshotPoint, pack_name_base,
+    SweepPoints, pack_name_base,
 };
 use crate::git::cat_file::object_lines;
-use crate::git::process::GitCall;
+use crate::git::process::{GitCall, GitError};
 use crate::git::turn_snapshot::capture::CORE_FSYNC_PIN;
 use crate::git::turn_snapshot::capture_folder::{
     CaptureFolder, INDEXES_SEGMENT, OBJECTS_SEGMENT, in_git_folder, is_scratch_index_file_name,
@@ -53,13 +53,6 @@ struct FolderPack {
     data_file: PathBuf,
     /// Its modified time when listed.
     modified: SystemTime,
-}
-
-/// The commits a reclaim keeps beside the folder's refs and kept indexes: the points recorded on
-/// its repository, and every other commit its owner's windows recorded.
-pub(super) struct ReclaimKept<'a> {
-    pub(super) points: &'a [SnapshotPoint],
-    pub(super) commits: &'a [GitObjectId],
 }
 
 impl CapturePacking {
@@ -132,7 +125,7 @@ impl CapturePacking {
         Ok(due)
     }
 
-    /// Repacks the capture folder `folder`, with nothing attached, from what its refs, the commits
+    /// Repacks the capture folder `folder`, with nothing attached, from what its refs, the objects
     /// `kept` names and its kept indexes reach, dropping every pack older than an hour that
     /// held anything else, then removes `due_marks` once the folder holds nothing outside that
     /// set. Every git call shares one fold's time bound. Fails with the step's failure, the marks
@@ -141,7 +134,7 @@ impl CapturePacking {
         &self,
         place: Option<&Place>,
         folder: &Path,
-        kept: &ReclaimKept<'_>,
+        kept: &SweepPoints,
         due_marks: &[PathBuf],
         _hold: &KeyHold<'_, PathBuf>,
     ) -> Result<(), PackingError> {
@@ -231,14 +224,13 @@ impl CapturePacking {
         Ok(())
     }
 
-    // Every object of `folder` its refs, the commits `kept` names and its kept indexes reach, the
-    // folder alone attached, so what the captures borrow from the repository is left out; a
-    // commit the folder lacks is skipped.
+    // Keep what refs, command commits, wave trees and indexes reach locally. Skip any
+    // objects the captures borrow from the repository.
     async fn read_kept_objects(
         &self,
         place: Option<&Place>,
         folder: &Path,
-        kept: &ReclaimKept<'_>,
+        kept: &SweepPoints,
         started: Instant,
     ) -> Result<HashSet<GitObjectId>, PackingError> {
         const LISTING: [&str; 5] = [
@@ -250,13 +242,28 @@ impl CapturePacking {
         ];
         let mut arguments = LISTING.to_vec();
         arguments.extend(["--all", "--stdin"]);
-        let commits = object_lines(
-            kept.points
-                .iter()
-                .map(|point| &point.commit)
-                .chain(kept.commits),
+        // Older Git accepts missing descendants but rejects a missing starting object.
+        // A command can belong to another folder and a wave can borrow its whole tree.
+        let mut roots: Vec<_> = kept
+            .points
+            .iter()
+            .map(|point| &point.commit)
+            .chain(&kept.kept_commits)
+            .chain(&kept.wave_trees)
+            .collect();
+        roots.sort_unstable();
+        roots.dedup();
+        let timeout = remaining(started);
+        let types = tokio::time::timeout(timeout, self.object_types(place, folder, None, &roots))
+            .await
+            .map_err(|_| GitError::TimedOut { timeout })??;
+        let local = object_lines(
+            roots
+                .into_iter()
+                .zip(types)
+                .filter_map(|(root, kind)| kind.map(|_| root)),
         );
-        let call = GitCall::read(in_git_folder(folder, &[], &arguments)).with_input(commits);
+        let call = GitCall::read(in_git_folder(folder, &[], &arguments)).with_input(local);
         let output = self.git.run_within(place, call, remaining(started)).await?;
         let mut kept: HashSet<GitObjectId> = read_object_ids(&output.stdout, "rev-list")?
             .into_iter()

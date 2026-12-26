@@ -11,25 +11,24 @@ use crate::git::process::{GitCall, GitError};
 use crate::git::turn_snapshot::capture::CORE_FSYNC_PIN;
 use crate::git::turn_snapshot::capture_folder::{CaptureFolder, in_git_folder};
 use crate::git::turn_snapshot::diagnostics::CaptureDiagnostic;
+use crate::git::turn_snapshot::refs::USE_REPLACE_REFS_PIN;
 
 impl CapturePacking {
-    // After the pack of `revisions` into `capture_folder` failed with `failure`, lists every object
-    // they reach, the repository attached; when some are gone from both stores, logs them and
-    // packs the present ones as a bare list, the repository attached, so what they borrow is
-    // copied. Fails with `failure` when nothing is gone, so another cause surfaces as it was, and
-    // as the listing or the pack fails.
+    // On recovery, copy only objects missing locally from the tree delta. After a failed
+    // pack, salvage the available objects if Git confirms a loss, or return the original
+    // failure. The repository is attached to the revision walk and copy, never the local check.
     pub(super) async fn pack_present_objects(
         &self,
         place: Option<&Place>,
         capture_folder: &CaptureFolder,
         revisions: Vec<u8>,
-        failure: GitError,
+        failure: Option<GitError>,
     ) -> Result<(), PackingError> {
         let folder = capture_folder.folder();
         // A tip gone from both stores is printed missing too, never failed.
         let arguments = in_git_folder(
             folder,
-            &[],
+            &[&USE_REPLACE_REFS_PIN],
             &[
                 "rev-list",
                 "--objects",
@@ -43,21 +42,46 @@ impl CapturePacking {
             listing = listing.with_environment(name, value);
         }
         let output = self.git.run(place, listing).await?;
-        let (present, gone) = read_listed_objects(&output.stdout)?;
-        if gone.is_empty() {
-            return Err(failure.into());
+        let (mut present, gone) = read_listed_objects(&output.stdout)?;
+        if let Some(failure) = failure {
+            if gone.is_empty() {
+                return Err(failure.into());
+            }
+        } else {
+            // A concurrent fold or reclaim can own the commit but miss borrowed objects.
+            // Compare only the tree delta with this store alone. A healthy pack stays as is.
+            let mut missing = Vec::new();
+            for batch in present.chunks(super::stale_captures::BATCH) {
+                let ids: Vec<_> = batch.iter().collect();
+                let presence = self.object_types(place, folder, None, &ids).await?;
+                missing.extend(
+                    batch
+                        .iter()
+                        .zip(presence)
+                        .filter(|(_, kind)| kind.is_none())
+                        .map(|(id, _)| id.clone()),
+                );
+            }
+            present = missing;
         }
-        CaptureDiagnostic::ObjectsGone {
-            capture_folder: folder.to_path_buf(),
-            objects: gone,
+        if !gone.is_empty() {
+            CaptureDiagnostic::ObjectsGone {
+                capture_folder: folder.to_path_buf(),
+                objects: gone,
+            }
+            .warn();
         }
-        .warn();
         if present.is_empty() {
             return Ok(());
         }
         let mut arguments = in_git_folder(
             folder,
-            &[&CORE_FSYNC_PIN, &PACK_SIZE_LIMIT_PIN, &PATH_WALK_PIN],
+            &[
+                &CORE_FSYNC_PIN,
+                &PACK_SIZE_LIMIT_PIN,
+                &PATH_WALK_PIN,
+                &USE_REPLACE_REFS_PIN,
+            ],
             &["pack-objects", "-q", "--non-empty"],
         );
         arguments.push(pack_name_base(folder));

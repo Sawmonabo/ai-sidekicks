@@ -1,6 +1,7 @@
 //! Snapshots run in the checkout's distribution. The owner folder is relative to the
 //! daemon's private data mount. No Windows file API sees a Linux repository path.
 
+use std::error::Error;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -20,7 +21,7 @@ use super::capture_folder::{CaptureFolder, plain_capture_folder};
 use super::command_capture::CommandCaptureService;
 use super::command_capture::evidence::FileEvidence;
 use super::refs::RunSnapshotPoint;
-use super::repack::{CaptureFolderPass, CapturePacking, CapturedCommit, SnapshotPoint};
+use super::repack::{CaptureFolderPass, CapturePacking, CapturedCommit, SweepPoints};
 use super::retention::RunContextKey;
 use super::service::TurnSnapshotCaptureInput;
 use super::service::recovery::TurnComparison;
@@ -102,6 +103,8 @@ pub(crate) enum Task {
     },
     /// Move one owner's captures under the guest's packing locks.
     Relocate(PathBuf, Box<CaptureCarry>),
+    /// Drop the removed owner's in-memory packing state.
+    ForgetOwner(PathBuf),
     /// One capture of the supplied checkout.
     Capture(Box<CheckoutCaptureInput>, Capture),
     /// A pack runs after the caller has recorded the snapshot.
@@ -123,9 +126,7 @@ pub(crate) enum Task {
 #[derive(Serialize, Deserialize)]
 pub(super) struct Pass {
     pub(super) last: Option<CaptureFolderPass>,
-    pub(super) extra: Vec<SnapshotPoint>,
-    pub(super) commits: Vec<GitObjectId>,
-    pub(super) unplaced: Vec<SnapshotPoint>,
+    pub(super) points: SweepPoints,
     pub(super) read_at: SystemTime,
 }
 
@@ -183,6 +184,43 @@ impl CommandCaptureService {
 }
 
 impl CapturePacking {
+    /// Forgets a retired owner's capture state under the caller's purge hold. A session can
+    /// have used more than one live distribution. A disconnected guest loses its own state.
+    /// Report a missed cache eviction without masking the result of removal.
+    pub async fn forget_owner(&self, owner: &Path) {
+        self.forget_local_owner(owner);
+        let spawner = self.spawner();
+        let guests = wsl::running_distributions(spawner).borrow().clone();
+        if guests.is_empty() {
+            return;
+        }
+        let relative = match wsl::data_relative(spawner, owner) {
+            Ok(relative) => relative,
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "the removed capture owner could not be located on the guest"
+                );
+                return;
+            }
+        };
+        let request = Request(Work::Snapshot(Task::ForgetOwner(relative)));
+        let replies = futures::future::join_all(
+            guests
+                .iter()
+                .map(|guest| wsl::request_if_running::<()>(spawner, guest, &request)),
+        )
+        .await;
+        for reply in replies {
+            if let Err(error) = reply {
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "the guest did not confirm forgetting a removed capture owner"
+                );
+            }
+        }
+    }
+
     /// Locates the capture folder on the same disk and with the same naming rules as its writer.
     pub(super) async fn existing(
         &self,
@@ -266,6 +304,9 @@ static RECORDER: OnceLock<CommandCaptureService> = OnceLock::new();
 
 /// Runs the distribution's capture, read or maintenance request using one set of folder locks.
 pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) -> io::Result<()> {
+    if matches!(task, Task::ForgetOwner(_)) && RECORDER.get().is_none() {
+        return stream.reply(&()).await;
+    }
     let recorder = RECORDER.get_or_init(|| {
         let floor = Arc::new(GitFloorReports::default());
         let packing = Arc::new(CapturePacking::new(git.clone(), Arc::clone(&floor)));
@@ -301,6 +342,12 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
             let owner = mounted(data, &relative)?;
             require_absolute(carry.moved_to())?;
             carry.relocate_here(&recorder.packing, &owner).await?;
+            stream.reply(&()).await
+        }
+        Task::ForgetOwner(relative) => {
+            recorder
+                .packing
+                .forget_local_owner(&mounted(data, &relative)?);
             stream.reply(&()).await
         }
         Task::Capture(input, operation) => {
@@ -383,9 +430,7 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
                     &common,
                     lineage,
                     pass.last.as_ref(),
-                    &pass.extra,
-                    &pass.commits,
-                    &pass.unplaced,
+                    pass.points,
                     pass.read_at,
                 )
                 .await

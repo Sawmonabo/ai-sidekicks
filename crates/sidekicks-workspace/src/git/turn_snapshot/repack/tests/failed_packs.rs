@@ -17,7 +17,7 @@ use crate::git::process::{GitCall, GitRunner, in_folder, read_git_common_folder,
 use crate::git::turn_snapshot::capture::GitFloorReports;
 use crate::git::turn_snapshot::capture_folder::{CaptureFolder, git_folder_argument};
 use crate::git::turn_snapshot::repack::{
-    CaptureFolderSweep, CapturePacking, CapturedCommit, PackingError,
+    CaptureFolderSweep, CapturePacking, CapturedCommit, PackingError, SweepPoints,
 };
 use crate::git::turn_snapshot::service::TurnSnapshotCaptureOutcome;
 use crate::git::turn_snapshot::service::test_support::{
@@ -126,9 +126,7 @@ async fn a_sweep_packs_again_a_capture_whose_own_pack_failed(#[case] is_restarte
             &common,
             workspace_mount_id(),
             None,
-            &[],
-            &[],
-            &[],
+            SweepPoints::default(),
             SystemTime::now(),
         )
         .await;
@@ -220,9 +218,7 @@ async fn a_sweep_or_a_pack_queued_behind_the_owners_hold_finds_its_folder_gone(
                     &common,
                     workspace_mount_id(),
                     None,
-                    &[],
-                    &[],
-                    &[],
+                    SweepPoints::default(),
                     SystemTime::now(),
                 )
                 .await
@@ -460,9 +456,7 @@ async fn sweep(failed: &FailedCapture) -> Result<CaptureFolderSweep, PackingErro
             &failed.common,
             workspace_mount_id(),
             None,
-            &[],
-            &[],
-            &[],
+            SweepPoints::default(),
             SystemTime::now(),
         )
         .await

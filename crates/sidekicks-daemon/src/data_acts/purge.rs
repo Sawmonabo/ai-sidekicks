@@ -452,7 +452,7 @@ impl SessionPurge {
         remove_session_storage_folder(&deps.data_folder, session_id)
             .await
             .map_err(SessionPurgeError::StorageFolder)?;
-        deps.packing.forget_owner(&storage_folder);
+        deps.packing.forget_owner(&storage_folder).await;
         drop(capture_hold);
         remove_tree_awaited(&restored_clones_folder(&deps.data_folder, &session_id))
             .await
@@ -531,7 +531,8 @@ impl SessionPurge {
                         })
                         .await?
                     else {
-                        // The guarding row disappeared in between. Decide again on the committed state.
+                        // The guarding row disappeared in between. Decide again on the
+                        // committed state.
                         continue;
                     };
                     Err(SessionPurgeError::HandOffUnfinished(hand_off_unfinished(
