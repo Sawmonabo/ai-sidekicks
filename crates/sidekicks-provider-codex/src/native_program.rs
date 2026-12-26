@@ -6,7 +6,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::platform::Arch;
-use sidekicks_platforms::{PathRules, PerSystem, ProgramStart, RUNNING_ARCH, real_path};
+use sidekicks_platforms::{
+    PathRules, PerSystem, ProgramStart, RUNNING_ARCH, is_native_command_path, real_path,
+};
 
 /// The npm launcher's script, in its package's `bin` folder.
 const LAUNCHER_SCRIPT_NAME: &str = "codex.js";
@@ -120,6 +122,9 @@ fn resolve_codex_native_program(
     environment: &[(String, String)],
 ) -> io::Result<CodexNativeProgram> {
     let invoked_script = start.leading_arguments.first().unwrap_or(&start.program);
+    if !is_native_command_path(invoked_script) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     let script = real_path(invoked_script)?;
     let Some(launcher_folder) = launcher_folder(&script) else {
         return Ok(CodexNativeProgram {
@@ -138,6 +143,9 @@ fn resolve_codex_native_program(
         .join(format!("{triple_arch}-{triple_system}"))
         .join("bin")
         .join(program_name);
+    if !is_native_command_path(&program) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     if !program.try_exists()? {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -231,7 +239,10 @@ fn resolve_node_package(from: &Path, package: &str) -> Option<PathBuf> {
                 .join("@openai")
                 .join(package)
         })
-        .find(|candidate| candidate.join("package.json").is_file())
+        .find(|candidate| {
+            let manifest = candidate.join("package.json");
+            is_native_command_path(&manifest) && manifest.is_file()
+        })
 }
 
 // The package manager that installed the launcher package at `package_root`, as the launcher
@@ -280,9 +291,16 @@ fn detect_package_manager(
 
 // Whether `node_modules` is a pnpm install folder whose `@openai/codex` is `package_root`.
 fn is_pnpm_install(node_modules: &Path, package_root: &Path) -> bool {
-    node_modules.join(".modules.yaml").exists()
-        && real_path(&node_modules.join("@openai").join(LAUNCHER_PACKAGE_NAME))
-            .is_ok_and(|installed| installed == package_root)
+    let manifest = node_modules.join(".modules.yaml");
+    is_native_command_path(&manifest)
+        && manifest.exists()
+        && contains_launcher(node_modules, package_root)
+}
+
+fn contains_launcher(node_modules: &Path, package_root: &Path) -> bool {
+    let launcher = node_modules.join("@openai").join(LAUNCHER_PACKAGE_NAME);
+    is_native_command_path(&launcher)
+        && real_path(&launcher).is_ok_and(|installed| installed == package_root)
 }
 
 // Whether `packages` is a Vite+ packages folder whose active `@openai/codex` install, which its
@@ -299,7 +317,11 @@ fn is_vite_plus_install(packages: &Path, package_root: &Path) -> bool {
     if packages.file_name() != Some("packages".as_ref()) {
         return false;
     }
-    let Ok(text) = std::fs::read(packages.join("@openai").join("codex.json")) else {
+    let manifest = packages.join("@openai").join("codex.json");
+    if !is_native_command_path(&manifest) {
+        return false;
+    }
+    let Ok(text) = std::fs::read(manifest) else {
         return false;
     };
     let Ok(record) = serde_json::from_slice::<InstallRecord>(&text) else {
@@ -324,8 +346,5 @@ fn is_vite_plus_install(packages: &Path, package_root: &Path) -> bool {
         install.join(NODE_MODULES_FOLDER_NAME),
     ]
     .iter()
-    .any(|node_modules| {
-        real_path(&node_modules.join("@openai").join(LAUNCHER_PACKAGE_NAME))
-            .is_ok_and(|installed| installed == package_root)
-    })
+    .any(|node_modules| contains_launcher(node_modules, package_root))
 }

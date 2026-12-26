@@ -11,6 +11,7 @@ use sidekicks_platforms::{HeldFolder, PathRules, check_isolated_file, distributi
 use sidekicks_provider::account::credential_home::{
     check_managed_home, home_path, is_managed_profile,
 };
+use sidekicks_provider::installation::UpdateSource;
 use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::file::bounded_read::{FILE_READ_CEILING, read_within_ceiling};
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
@@ -291,6 +292,15 @@ pub(crate) async fn check_person_paths(
     environment: &[(String, String)],
     home: &Path,
 ) -> io::Result<ClaudePersonConfigFiles> {
+    select_person_paths(data, environment, home, false).await
+}
+
+async fn select_person_paths(
+    data: &Path,
+    environment: &[(String, String)],
+    home: &Path,
+    for_update: bool,
+) -> io::Result<ClaudePersonConfigFiles> {
     let places = claude_profile_places(environment, PathRules::NATIVE, home);
     for folder in [&places.config_folder, &places.config_file_folder] {
         if !folder.is_absolute() || distribution_of(folder).is_some() {
@@ -300,7 +310,12 @@ pub(crate) async fn check_person_paths(
     let profile = ConfigProfile::in_environment(environment, PathRules::NATIVE);
     let current = places.config_file_folder.join(profile.file_name());
     let (files, paths) = read_within_ceiling(&places.config_folder, move |folder| {
-        let resolve = |path| follow_links(path, &mut BTreeSet::new());
+        let resolve = |path: PathBuf| {
+            if for_update {
+                UpdateSource::require_native_path(&path)?;
+            }
+            follow_links(path, &mut BTreeSet::new())
+        };
         let legacy = folder.join(LEGACY_PERSON_CONFIG_FILE);
         let user_settings = folder.join(CLAUDE_USER_SETTINGS_FILE);
         let mut paths = vec![resolve(user_settings.clone())?, resolve(legacy.clone())?];
@@ -338,7 +353,14 @@ pub(crate) async fn check_person_paths(
     let legacy = files
         .user_settings
         .with_file_name(LEGACY_PERSON_CONFIG_FILE);
-    if read_within_ceiling(&legacy, uses_legacy).await? != (files.person_config == legacy) {
+    let still_legacy = read_within_ceiling(&legacy, move |path| {
+        if for_update {
+            UpdateSource::require_native_path(path)?;
+        }
+        uses_legacy(path)
+    })
+    .await?;
+    if still_legacy != (files.person_config == legacy) {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(files)
@@ -368,6 +390,11 @@ pub(crate) struct ClaudePersonConfigFiles {
 }
 
 impl ClaudePersonConfigFiles {
+    /// Select the same active files without letting an installation check open a WSL share.
+    pub(crate) async fn for_update(source: UpdateSource<'_>) -> io::Result<Self> {
+        select_person_paths(source.data, source.login, source.home, true).await
+    }
+
     /// Keep the selected legacy or current file in force through the final write.
     pub(super) async fn edit_file(&self, data: &Path) -> io::Result<ConfigFile> {
         let legacy = self.user_settings.with_file_name(LEGACY_PERSON_CONFIG_FILE);

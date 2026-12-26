@@ -8,7 +8,9 @@ use std::sync::LazyLock;
 use regex::{Regex, RegexBuilder};
 
 use crate::path::rules::PathRules;
-use crate::{FileFacts, RegularFileOpen, file_facts_of, open_regular_file, real_path};
+use crate::{
+    FileFacts, RegularFileOpen, file_facts_of, is_native_command_path, open_regular_file, real_path,
+};
 
 // The script an npm or pnpm shim hands its arguments to, written relative to the shim's folder:
 // `"%dp0%\…\cli.js" %*` from npm, `"%~dp0\…\cli.js" %*` from pnpm.
@@ -34,6 +36,9 @@ pub struct ProgramStart {
 }
 
 impl ProgramStart {
+    /// The PATH name shared by Node script resolution and command watches.
+    pub const NODE_COMMAND: &str = "node";
+
     /// Bind a canonical Unix script naming `/usr/bin/env node` to the selected runtime
     /// before the child's own environment can change its lookup. Execute-only files
     /// run directly. Other read errors, replaced files and missing Node fail discovery.
@@ -87,7 +92,7 @@ fn uses_env_node(build: &Path, expected: FileFacts) -> io::Result<bool> {
         .split(|&byte| matches!(byte, b' ' | b'\t'))
         .filter(|word| !word.is_empty());
     Ok(words.next() == Some(b"/usr/bin/env".as_slice())
-        && words.next() == Some(b"node".as_slice())
+        && words.next() == Some(ProgramStart::NODE_COMMAND.as_bytes())
         && words.next().is_none())
 }
 
@@ -124,6 +129,9 @@ fn program_start_with_rules(
             leading_arguments: Vec::new(),
         });
     }
+    if !is_native_command_path(build) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     let shim_text = String::from_utf8_lossy(&std::fs::read(build)?).into_owned();
     let script = read_command_shim_script(&shim_text).ok_or_else(|| {
         io::Error::new(
@@ -135,7 +143,11 @@ fn program_start_with_rules(
         )
     })?;
     let shim_folder = build.parent().unwrap_or(Path::new(""));
+    let script = shim_folder.join(script);
     let beside_node = shim_folder.join("node.exe");
+    if !is_native_command_path(&script) || !is_native_command_path(&beside_node) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     let is_node_beside = match std::fs::metadata(&beside_node) {
         Ok(metadata) => metadata.is_file(),
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
@@ -148,7 +160,7 @@ fn program_start_with_rules(
     };
     Ok(ProgramStart {
         program,
-        leading_arguments: vec![shim_folder.join(script)],
+        leading_arguments: vec![script],
     })
 }
 
@@ -156,7 +168,7 @@ fn find_node(
     build: &Path,
     find_on_search_path: impl FnOnce(&str) -> Option<PathBuf>,
 ) -> io::Result<PathBuf> {
-    find_on_search_path("node").ok_or_else(|| {
+    find_on_search_path(ProgramStart::NODE_COMMAND).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             format!(

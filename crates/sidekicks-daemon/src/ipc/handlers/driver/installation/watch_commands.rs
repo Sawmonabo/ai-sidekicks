@@ -1,14 +1,16 @@
 //! Background observations live only while the daemon and the place are up.
 
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::settings::ProviderInstallation;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_provider::installation::{CommandTarget, CommandWatch, read_build};
-use sidekicks_provider::wsl::{CommandCheck, CommandReading, inspect, wait_for_change};
+use sidekicks_provider::installation::{CheckedBuild, CommandTarget, CommandWatch, read_build};
+use sidekicks_provider::wsl::{CommandCheck, CommandReading, inspect, watch_command};
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -27,6 +29,7 @@ pub(super) struct CommandWatcher {
 struct Resolution {
     path: Option<String>,
     target: Option<CommandTarget>,
+    watch_paths: Vec<PathBuf>,
 }
 
 impl Installations {
@@ -35,10 +38,16 @@ impl Installations {
         self: &Arc<Self>,
         key: &Key,
         path: Option<String>,
-        target: Option<CommandTarget>,
+        checked: Option<&CheckedBuild>,
         login: LoginChanges,
     ) {
-        let next = Resolution { path, target };
+        let mut next = Resolution {
+            path,
+            target: checked.map(|build| build.target.clone()),
+            watch_paths: checked
+                .map(|build| build.watch_paths.clone())
+                .unwrap_or_default(),
+        };
         let mut watchers = lock(&self.watchers);
         if let Some(watcher) = watchers.get(key)
             && !watcher.sender.is_closed()
@@ -48,9 +57,17 @@ impl Installations {
                 .is_some_and(CancellationToken::is_cancelled)
         {
             let sender = &watcher.sender;
-            if *sender.borrow() != next {
-                sender.send_replace(next);
+            let previous = sender.borrow();
+            if next.target.is_none() && previous.path == next.path {
+                // A broken interpreter or missing vendor binary may be repaired in
+                // place. Retain the old watch locations, never its authorization.
+                next.watch_paths.clone_from(&previous.watch_paths);
             }
+            if *previous == next {
+                return;
+            }
+            drop(previous);
+            sender.send_replace(next);
             return;
         }
         let (sender, receiver) = watch::channel(next);
@@ -88,23 +105,28 @@ impl Installations {
         let mut retried = false;
         loop {
             let current = input.borrow_and_update().clone();
-            let mut login_changed = false;
-            let result = tokio::select! {
-                changed = input.changed() => {
-                    if changed.is_err() {
-                        return;
+            let result = match self.arm_command(&key, &current, &mut login).await {
+                Ok(changed) => {
+                    // Bridge the previous lookup and registration, including the gap
+                    // while a version read or a competing edit held the check lock.
+                    self.reconcile(&key, &current, &input, &login).await;
+                    tokio::select! {
+                        edit = input.changed() => {
+                            if edit.is_err() {
+                                return;
+                            }
+                            Ok(())
+                        }
+                        capture = login.changed(), if key.1.is_none() => {
+                            if capture.is_err() {
+                                return;
+                            }
+                            Ok(())
+                        }
+                        event = changed => event,
                     }
-                    retried = false;
-                    continue;
                 }
-                changed = login.changed(), if key.1.is_none() && current.path.is_none() => {
-                    if changed.is_err() {
-                        return;
-                    }
-                    login_changed = true;
-                    Ok(())
-                }
-                changed = self.wait_for_command(&key, &current) => changed,
+                Err(error) => Err(error),
             };
             if let Err(error) = result {
                 if error.kind() == io::ErrorKind::NotConnected {
@@ -114,6 +136,10 @@ impl Installations {
                     error = &error as &(dyn std::error::Error + 'static),
                     provider = %key.0, "the provider command watch failed"
                 );
+                if input.has_changed().unwrap_or(false) {
+                    retried = false;
+                    continue;
+                }
                 if retried {
                     return;
                 }
@@ -122,45 +148,57 @@ impl Installations {
                 continue;
             }
             retried = false;
-            for attempt in 0..2 {
-                if attempt > 0 {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-                let _guard = self.check_lock(&key).lock_owned().await;
-                if input.has_changed().unwrap_or(true) {
-                    // The winning check may have read the old login path before it
-                    // acquired this watch. Reconcile against its new setting.
-                    if login_changed {
-                        login.mark_changed();
-                    }
-                    break;
-                }
-                match self
-                    .recheck_target(&key, &current, attempt > 0, &login)
-                    .await
-                {
-                    Ok(_) => break,
-                    Err(error) => tracing::warn!(
-                        error = &error as &(dyn std::error::Error + 'static),
-                        provider = %key.0, "a provider command change could not be checked"
-                    ),
-                }
+        }
+    }
+
+    async fn reconcile(
+        self: &Arc<Self>,
+        key: &Key,
+        current: &Resolution,
+        input: &watch::Receiver<Resolution>,
+        login: &LoginChanges,
+    ) {
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            let _guard = self.check_lock(key).lock_owned().await;
+            if input.has_changed().unwrap_or(true) {
+                // A new registration will compare the winning edit.
+                return;
+            }
+            match self
+                .recheck_target(
+                    key,
+                    current.path.clone(),
+                    current.target.as_ref(),
+                    attempt > 0,
+                    login,
+                )
+                .await
+            {
+                Ok(_) => return,
+                Err(error) => tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    provider = %key.0, "a provider command change could not be checked"
+                ),
             }
         }
     }
 
-    async fn wait_for_command(&self, key: &Key, current: &Resolution) -> io::Result<()> {
-        let target = current
-            .target
-            .as_ref()
-            .map(|target| target.resolved_path.clone());
+    async fn arm_command(
+        &self,
+        key: &Key,
+        current: &Resolution,
+        login: &mut LoginChanges,
+    ) -> io::Result<BoxFuture<'static, io::Result<()>>> {
         if let Some(Place::Wsl(place)) = &key.1 {
-            return wait_for_change(
+            return watch_command(
                 &self.spawner,
                 place,
                 key.0.clone(),
                 current.path.clone(),
-                target,
+                current.watch_paths.clone(),
             )
             .await;
         }
@@ -168,19 +206,18 @@ impl Installations {
             .providers
             .descriptor(&key.0)
             .map_err(io::Error::other)?;
-        let mut environment = self.environment(descriptor).await?;
-        if current.path.is_none() {
-            self.search.include_service_path(&mut environment);
-        }
+        let mut environment = login.borrow_and_update().to_vec();
+        // An explicit launcher may take its interpreter from the service PATH.
+        self.search.include_service_path(&mut environment);
         let mut watcher = CommandWatch::start(
             descriptor,
             &self.home,
             &environment,
             current.path.clone(),
-            target,
+            current.watch_paths.clone(),
         )
         .await?;
-        watcher.changed().await
+        Ok(Box::pin(async move { watcher.changed().await }))
     }
 
     /// Confirms the exact command under the place's check lock before dispatch or
@@ -214,20 +251,18 @@ impl Installations {
         }
         let login = self.environment.subscribe();
         let path = self.search.override_for(&key.0, key.1.as_ref()).await?;
-        let automatic_path = key.1.is_none() && path.is_none();
-        let current = Resolution {
-            path,
-            target: stored.target,
-        };
-        Ok(self.recheck_target(key, &current, false, &login).await?
-            && !(automatic_path && login.has_changed().unwrap_or(true)))
+        Ok(self
+            .recheck_target(key, path, stored.target.as_ref(), false, &login)
+            .await?
+            && !(key.1.is_none() && login.has_changed().unwrap_or(true)))
     }
 
     // Only an unchanged lookup can still authorize an update for this target.
     async fn recheck_target(
         self: &Arc<Self>,
         key: &Key,
-        current: &Resolution,
+        path: Option<String>,
+        target: Option<&CommandTarget>,
         retry: bool,
         login: &LoginChanges,
     ) -> Result<bool, HandlerError> {
@@ -238,39 +273,50 @@ impl Installations {
                 &self.spawner,
                 place,
                 descriptor,
-                current.path.as_deref(),
-                current
-                    .target
-                    .as_ref()
-                    .map_or(CommandCheck::RunningServer, CommandCheck::Watch),
+                path.as_deref(),
+                target.map_or(CommandCheck::RunningServer, CommandCheck::Watch),
             )
             .await
             {
                 Ok(CommandReading::Unchanged) => return Ok(true),
-                Ok(CommandReading::Checked(None)) if current.target.is_none() => return Ok(true),
                 Ok(reading) => reading.into_build(),
                 Err(error) if error.kind() == io::ErrorKind::NotConnected => return Ok(false),
                 Err(error) => return Err(internal(error)),
             }
-        } else if let Some(build) = self
-            .resolve_native(key, descriptor, current.path.clone())
-            .await
-            .map_err(internal)?
-        {
-            let target = CommandTarget::read(&self.spawner, &build, descriptor)
-                .await
-                .map_err(internal)?;
-            if Some(&target) == current.target.as_ref() {
-                return Ok(true);
-            }
-            read_build(&self.spawner, build, descriptor, &self.home, &self.data)
-                .await
-                .map(Some)
-        } else if current.target.is_some() {
-            Ok(None)
         } else {
-            return Ok(true);
+            let resolved = async {
+                let Some(build) = self.resolve_native(key, descriptor, path).await? else {
+                    return Ok(None);
+                };
+                let identity = CommandTarget::read(&self.spawner, &build, descriptor).await?;
+                Ok(Some((build, identity)))
+            }
+            .await;
+            match resolved {
+                Ok(Some((_, identity))) if target == Some(&identity) => return Ok(true),
+                Ok(Some((build, _))) => {
+                    read_build(&self.spawner, build, descriptor, &self.home, &self.data)
+                        .await
+                        .map(Some)
+                }
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            }
         };
+        // Both a missing and an unreadable command lack an identity. Leave an
+        // unchanged absence alone, but publish a transition between the two.
+        if target.is_none()
+            && !matches!(checked, Ok(Some(_)))
+            && let Some(previous) = self.stored(key).await?
+        {
+            let damaged = matches!(
+                previous.installation,
+                ProviderInstallation::Indeterminate {}
+            );
+            if damaged == checked.is_err() {
+                return Ok(false);
+            }
+        }
         let checked = match checked {
             Err(error) if !retry => return Err(internal(error)),
             reading => reading,

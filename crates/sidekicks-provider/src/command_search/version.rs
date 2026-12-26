@@ -32,6 +32,8 @@ pub(crate) struct VersionProgram {
     launcher: ProgramStart,
     /// The effective program after the driver's native launcher resolution.
     pub(crate) start: ProgramStart,
+    // A runtime or vendor package can switch a link without changing the old file.
+    program_link: Option<PathBuf>,
     launched: Vec<FileFacts>,
     runtime: Vec<(String, String)>,
 }
@@ -49,12 +51,17 @@ impl VersionProgram {
     ) -> io::Result<Option<Self>> {
         let facts = file_facts(build)?;
         let mut launcher = start_resolved_build(build, &runtime)?;
-        let Some(mut start) = resolve(scope, &launcher, &mut runtime, native)? else {
+        let Some((mut start, mut program_link)) = resolve(scope, &launcher, &mut runtime, native)?
+        else {
             return Ok(None);
         };
         // A launcher replaced by its native vendor binary needs no interpreter.
         if start == launcher {
-            launcher.resolve_env_node(facts, |name| scope.candidates(name, &runtime).next())?;
+            launcher.resolve_env_node(facts, |name| {
+                program_link = scope.candidates(name, &runtime).next();
+                program_link.clone()
+            })?;
+            program_link = program_link.filter(|path| path != &launcher.program);
             if start != launcher {
                 // Keep the script's execute check when invoking Node directly.
                 if scope.executable(build)?.as_deref() != Some(build) {
@@ -68,9 +75,7 @@ impl VersionProgram {
                 start = launcher.clone();
             }
         }
-        let launched = std::iter::once(&launcher.program)
-            .chain(&launcher.leading_arguments)
-            .chain((start.program != launcher.program).then_some(&start.program))
+        let launched = launch_files(&launcher, &start)
             .filter(|path| *path != build)
             .map(|path| file_facts(path))
             .collect::<io::Result<_>>()?;
@@ -81,9 +86,20 @@ impl VersionProgram {
             facts,
             launcher,
             start,
+            program_link,
             launched,
             runtime,
         }))
+    }
+
+    /// The selected names and the files they pointed at during the version read.
+    pub(crate) fn watch_paths(&self) -> Vec<PathBuf> {
+        let mut paths = vec![self.candidate.clone(), self.build.clone()];
+        paths.extend(launch_files(&self.launcher, &self.start).cloned());
+        paths.extend(self.program_link.clone());
+        paths.sort_unstable();
+        paths.dedup();
+        paths
     }
 
     /// Apply the driver's own launcher settings to the actual process environment.
@@ -94,6 +110,7 @@ impl VersionProgram {
         native: Option<ResolveNativeProgram>,
     ) -> io::Result<ProgramStart> {
         resolve(scope, &self.launcher, environment, native)?
+            .map(|(start, _)| start)
             .filter(|start| *start == self.start)
             .ok_or_else(changed)
     }
@@ -174,23 +191,35 @@ pub(crate) fn runtime_environment(environment: &[(String, String)]) -> Vec<(Stri
     .collect()
 }
 
+fn launch_files<'a>(
+    launcher: &'a ProgramStart,
+    start: &'a ProgramStart,
+) -> impl Iterator<Item = &'a PathBuf> {
+    std::iter::once(&launcher.program)
+        .chain(&launcher.leading_arguments)
+        .chain((start.program != launcher.program).then_some(&start.program))
+}
+
 fn resolve(
     scope: &CommandScope,
     launcher: &ProgramStart,
     environment: &mut Vec<(String, String)>,
     native: Option<ResolveNativeProgram>,
-) -> io::Result<Option<ProgramStart>> {
+) -> io::Result<Option<(ProgramStart, Option<PathBuf>)>> {
     let mut start = launcher.clone();
     if let Some(resolve) = native {
         resolve(&mut start, environment)?;
     }
+    let mut program_link = None;
     if scope.guest || start.program != launcher.program {
         let Some(program) = scope.executable(&start.program)? else {
             return Ok(None);
         };
-        start.program = program;
+        if start.program.as_os_str() != program.as_os_str() {
+            program_link = Some(std::mem::replace(&mut start.program, program));
+        }
     }
-    Ok(Some(start))
+    Ok(Some((start, program_link)))
 }
 
 fn changed() -> io::Error {

@@ -11,7 +11,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use futures::StreamExt as _;
@@ -22,8 +22,8 @@ use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_platforms::{
     FileFacts, LoginEnvironment, PathRules, ProgramFolder, ProgramStart, Spawner, file_facts,
-    find_executables, program_install_folders, real_path, user_programs_folder,
-    windows_drive_mounts,
+    find_executables, is_native_command_path, program_install_folders, real_path,
+    user_programs_folder, windows_drive_mounts,
 };
 use sidekicks_std::missing_entry::is_gone;
 use sidekicks_std::mutex_lock::lock;
@@ -62,7 +62,13 @@ pub struct ProviderCommandSearch {
     spawner: Spawner,
     data_folder: PathBuf,
     // Per canonical path, one entry, so a replaced build takes its place.
-    versions: Mutex<LruCache<PathBuf, FoundBuildVersion>>,
+    versions: VersionCache,
+}
+
+type VersionCache = Arc<Mutex<LruCache<PathBuf, FoundBuildVersion>>>;
+
+fn version_cache() -> VersionCache {
+    Arc::new(Mutex::new(LruCache::new(RETAINED_READS)))
 }
 
 enum SearchPaths {
@@ -152,11 +158,11 @@ impl CommandScope {
     /// Both paths of a link must lie outside excluded mounts.
     pub(crate) fn target(&self, path: &Path) -> io::Result<Option<PathBuf>> {
         let excluded = |path: &Path| self.skipped.iter().any(|root| path.starts_with(root));
-        if excluded(path) {
+        if excluded(path) || !is_native_command_path(path) {
             return Ok(None);
         }
         let target = real_path(path)?;
-        Ok((!excluded(&target)).then_some(target))
+        Ok((!excluded(&target) && is_native_command_path(&target)).then_some(target))
     }
 
     // The distribution rechecks the program after selecting it and at launch.
@@ -240,13 +246,19 @@ impl ProviderCommandSearch {
         mounts: Vec<PathBuf>,
         login: Arc<[(String, String)]>,
     ) -> Self {
+        // Each distribution server is a separate process for one connection.
+        // Keep the bounded rankings across its requests, never the mounts or login.
+        static GUEST_VERSIONS: LazyLock<VersionCache> = LazyLock::new(version_cache);
         Self {
             paths: SearchPaths::Guest(login),
             scope: CommandScope {
                 skipped: mounts.into(),
                 guest: true,
             },
-            ..Self::new(spawner, data_folder)
+            spawner,
+            data_folder,
+            versions: Arc::clone(&GUEST_VERSIONS),
+            settings: None,
         }
     }
 
@@ -257,7 +269,7 @@ impl ProviderCommandSearch {
             paths: SearchPaths::Supplied,
             spawner,
             data_folder,
-            versions: Mutex::new(LruCache::new(RETAINED_READS)),
+            versions: version_cache(),
             settings: None,
         }
     }
@@ -679,6 +691,9 @@ pub(crate) fn expand_folder(folder: ProgramFolder) -> Vec<PathBuf> {
         ProgramFolder::Folder(folder) => return vec![folder],
         ProgramFolder::EachVersion { versions, child } => (versions, child),
     };
+    if !is_native_command_path(&versions) {
+        return Vec::new();
+    }
     let entries = match std::fs::read_dir(&versions) {
         Ok(entries) => entries,
         Err(error) if is_gone(&error) => return Vec::new(),

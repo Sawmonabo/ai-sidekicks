@@ -1,4 +1,4 @@
-//! One nonrecursive watch covers the lookup folders, links and resolved command. An event only
+//! One nonrecursive watch covers lookup folders, links, scripts and executables. An event only
 //! asks for another lookup. The target identity decides whether the provider changed.
 
 use std::collections::HashSet;
@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use notify::{Config, Event, EventKind, PathOp, RecommendedWatcher, Watcher};
-use sidekicks_platforms::{PathRules, find_executables, real_path};
+use sidekicks_platforms::{
+    PathRules, ProgramFolder, ProgramStart, is_native_command_path, real_path, visit_command_links,
+};
 use tokio::sync::mpsc;
 
 use crate::command_search::{expand_folder, list_command_folders};
@@ -27,37 +29,46 @@ struct Chain {
 }
 
 impl Chain {
-    fn add_folder(&mut self, folder: &Path, chain: bool) {
-        if let Ok(folder) = real_path(folder) {
-            self.folders.insert(folder.clone());
+    fn add_folder(&mut self, folder: &Path, chain: bool) -> bool {
+        // Most PATH candidates are absent, especially with multiple extensions.
+        // Their parent is already watched, so do not resolve it for every miss.
+        if self.folders.contains(folder) {
             if chain {
-                self.chain.insert(folder);
+                self.chain.insert(folder.to_owned());
             }
+            return true;
         }
+        if !is_native_command_path(folder) {
+            return false;
+        }
+        let Ok(folder) = real_path(folder) else {
+            return false;
+        };
+        if !is_native_command_path(&folder) {
+            return false;
+        }
+        self.folders.insert(folder.clone());
+        if chain {
+            self.chain.insert(folder);
+        }
+        true
+    }
+
+    fn follow_links(&mut self, path: &Path) -> bool {
+        visit_command_links(path, |entry| {
+            if let Some(folder) = entry.parent() {
+                let name = entry.file_name().and_then(|name| name.to_str());
+                self.add_folder(folder, name.is_none());
+                if let Some(name) = name {
+                    self.names.insert(name.to_owned());
+                }
+            }
+        })
     }
 
     fn add_program(&mut self, path: &Path) {
-        let mut next = path.to_path_buf();
-        let mut visited = HashSet::new();
-        while visited.insert(next.clone()) && visited.len() <= 64 {
-            let mut follow = None;
-            for entry in next.ancestors() {
-                if let Some(folder) = entry.parent()
-                    && let Ok(target) = std::fs::read_link(entry)
-                {
-                    self.add_folder(folder, true);
-                    follow = Some(
-                        folder
-                            .join(target)
-                            .join(next.strip_prefix(entry).expect("ancestor of command")),
-                    );
-                    break;
-                }
-            }
-            let Some(link) = follow else { break };
-            next = link;
-        }
-        if let Ok(target) = real_path(path)
+        if self.follow_links(path)
+            && let Ok(target) = real_path(path)
             && let Some(folder) = target.parent()
         {
             self.add_folder(folder, true);
@@ -101,47 +112,68 @@ impl CommandWatch {
         home: &Path,
         environment: &[(String, String)],
         typed: Option<String>,
-        target: Option<PathBuf>,
+        watch_paths: Vec<PathBuf>,
     ) -> io::Result<Self> {
         let home = home.to_owned();
         let environment = environment.to_vec();
         tokio::task::spawn_blocking(move || {
             let mut chain = Chain::default();
-            if let Some(path) = typed {
-                let path = Path::new(&path);
-                if let Some(parent) = path.parent() {
-                    chain.add_folder(parent, true);
+            let mut programs: HashSet<_> = watch_paths.into_iter().collect();
+            let rules = PathRules::NATIVE;
+            // Even a fixed launcher can start the first Node on PATH.
+            let mut names = vec![ProgramStart::NODE_COMMAND];
+            let folders = if let Some(path) = typed {
+                programs.extend(rules.executable_candidates(
+                    &path,
+                    &environment,
+                    Path::new(""),
+                    &[],
+                ));
+                Vec::new()
+            } else if let Some(lookup) = descriptor.command_lookup(rules) {
+                names.extend_from_slice(lookup.names);
+                list_command_folders(descriptor, &home, &environment)
+            } else {
+                Vec::new()
+            };
+            // Watch the version manager itself, including a missing ancestor.
+            // Creating a new version need not touch any previously selected bin.
+            for folder in &folders {
+                if let ProgramFolder::EachVersion { versions, .. } = folder
+                    && chain.follow_links(versions)
+                {
+                    chain.add_folder(versions, true);
                 }
-                chain.add_program(path);
-            } else if let Some(lookup) = descriptor.command_lookup(PathRules::NATIVE) {
-                let folders = list_command_folders(descriptor, &home, &environment);
-                let rules = PathRules::NATIVE;
-                let search = rules
-                    .environment_value(&environment, "PATH")
-                    .unwrap_or_default()
-                    .split(rules.search_path_separator())
-                    .filter(|entry| !entry.is_empty())
-                    .map(PathBuf::from);
-                for folder in search.chain(folders.into_iter().flat_map(expand_folder)) {
-                    chain.add_folder(&folder, false);
-                    for &name in lookup.names {
-                        chain.names.insert(name.to_owned());
-                        let command = folder.join(name);
-                        if let Some(path) = command.to_str() {
-                            for program in find_executables(path, &environment, Path::new(""), &[])
-                            {
-                                chain.add_program(&program);
-                            }
+            }
+            let search = rules
+                .environment_value(&environment, "PATH")
+                .unwrap_or_default()
+                .split(rules.search_path_separator())
+                .filter(|entry| !entry.is_empty())
+                .map(PathBuf::from);
+            for folder in search.chain(folders.into_iter().flat_map(expand_folder)) {
+                if !chain.follow_links(&folder) || !chain.add_folder(&folder, false) {
+                    continue;
+                }
+                for name in &names {
+                    let command = folder.join(name);
+                    if let Some(path) = command.to_str() {
+                        for candidate in
+                            rules.executable_candidates(path, &environment, Path::new(""), &[])
+                        {
+                            chain.add_program(&candidate);
                         }
                     }
                 }
             }
-            if let Some(target) = target
-                && let Some(folder) = target.parent()
-            {
-                chain.add_folder(folder, true);
+            chain.names.extend(names.into_iter().map(str::to_owned));
+            for program in programs {
+                if let Some(folder) = program.parent() {
+                    chain.add_folder(folder, true);
+                }
+                chain.add_program(&program);
             }
-            let paths = chain
+            let mut paths = chain
                 .folders
                 .iter()
                 .map(PathOp::watch_non_recursive)
@@ -158,13 +190,30 @@ impl CommandWatch {
                     if let Err(mpsc::error::TrySendError::Full(Err(error))) =
                         writes.try_send(signal)
                     {
-                        tracing::warn!(%error,"the provider command watch lost events");
+                        tracing::warn!(
+                            error = &error as &(dyn std::error::Error + 'static),
+                            "the provider command watch lost events"
+                        );
                     }
                 },
                 Config::default().with_follow_symlinks(false),
             )
             .map_err(io::Error::other)?;
-            watcher.update_paths(paths).map_err(io::Error::other)?;
+            // notify keeps earlier registrations. Each failed root consumes one
+            // operation, so only the unattempted suffix needs another batch.
+            while let Err(error) = watcher.update_paths(paths) {
+                if error.origin.is_none() {
+                    return Err(io::Error::other(error));
+                }
+                tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "a provider command folder could not be watched"
+                );
+                paths = error.remaining;
+                if paths.is_empty() {
+                    break;
+                }
+            }
             Ok(Self {
                 _watcher: watcher,
                 events,

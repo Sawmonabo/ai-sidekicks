@@ -220,7 +220,10 @@ pub use credential_store::{
 };
 pub use entry_identity::{DirectoryIdentity, EntryIdentity, IdentifiedEntry, NotAnEntryIdentity};
 pub use environment_value_limits::EnvironmentValueLimits;
-pub use executable_search::{find_executables, is_path_command, user_programs_folder};
+pub use executable_search::{
+    find_executables, is_native_command_path, is_path_command, user_programs_folder,
+    visit_command_links,
+};
 pub use file_facts::{FILE_CHANGE_TIMES_MAY_MISS_WRITES, FileFacts};
 pub use file_snapshot::MappedFileSnapshot;
 pub use file_watch::{

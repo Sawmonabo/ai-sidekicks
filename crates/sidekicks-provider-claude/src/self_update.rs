@@ -12,7 +12,7 @@ use sidekicks_provider::installation::{UpdatePolicy, UpdateSource};
 use sidekicks_provider::switch_variable::is_switched_on;
 
 use crate::descriptor::WINGET_PACKAGE;
-use crate::mcp::config::{ClaudePersonConfigFiles, check_person_paths};
+use crate::mcp::config::ClaudePersonConfigFiles;
 use crate::session::settings_file::{
     ClaudeSettingsFiles, ClaudeSettingsReadError, find_claude_setting, managed_update_settings,
     read_update_settings,
@@ -271,7 +271,7 @@ pub(crate) fn read_update(
     source: UpdateSource<'_>,
 ) -> BoxFuture<'_, std::io::Result<UpdatePolicy>> {
     Box::pin(async move {
-        let files = check_person_paths(source.data, source.login, source.home).await?;
+        let files = ClaudePersonConfigFiles::for_update(source).await?;
         let config = files
             .user_settings
             .parent()

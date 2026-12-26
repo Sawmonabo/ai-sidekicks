@@ -353,7 +353,7 @@ impl Installations {
         self.arm_watch(
             key,
             command_path(key, &inputs),
-            target.cloned(),
+            installed.as_ref().map(|current| &current.build),
             inspection.login,
         );
         if installed.is_some() && (key.1.is_none() || refresh) {

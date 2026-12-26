@@ -10,7 +10,6 @@ use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::install_table::ProviderInstallKind;
 use sidekicks_provider::installation::{UpdatePolicy, UpdateSource};
 use sidekicks_std::file::bounded_read::{FileSnapshot, read_within_ceiling};
-use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::missing_entry::MissingEntry;
 
 // The standalone install's marker file, under the Codex home.
@@ -33,6 +32,7 @@ pub(crate) async fn read_codex_self_update(
         .fold(codex_home.to_path_buf(), |path, part| path.join(part));
     // The installer writes the selected directory name verbatim, without a newline.
     let text = read_within_ceiling(&file, |path| {
+        UpdateSource::require_native_path(path)?;
         let marker = FileSnapshot::read(path, 512, |_| Ok(()))?;
         String::from_utf8(marker.bytes).map_err(|_| io::ErrorKind::InvalidData.into())
     })
@@ -52,12 +52,16 @@ pub(crate) fn read_update(
             crate::service::home::personal_home(source.login, source.home, PathRules::NATIVE);
         let standalone = home.join("packages/standalone");
         let profile = source.personal_profile(&home, &[&standalone]).await?;
-        let releases = resolve_real_location(&standalone.join("releases")).await?;
+        let releases =
+            read_within_ceiling(&standalone.join("releases"), UpdateSource::profile_location)
+                .await?;
         let mut automatic_environment = Some(Vec::new());
         let kind = if let Ok(relative) = source.path.strip_prefix(&releases) {
             let release = relative.iter().next().and_then(|name| name.to_str());
             let marker = read_codex_self_update(&home).await?.auto_update_version;
-            let selected = resolve_real_location(&standalone.join("current")).await?;
+            let selected =
+                read_within_ceiling(&standalone.join("current"), UpdateSource::profile_location)
+                    .await?;
             let login = |key| PathRules::NATIVE.environment_value(source.login, key);
             let release = release.ok_or(io::ErrorKind::InvalidData)?;
             // An installer changes the selected release and its tracking mode.

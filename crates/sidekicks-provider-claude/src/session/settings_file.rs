@@ -17,6 +17,7 @@ use serde::de::IgnoredAny;
 use serde_json::{Map, Value};
 use sidekicks_platforms::{PathRules, real_path};
 use sidekicks_provider::inbound_json::decode_inbound_json;
+use sidekicks_provider::installation::UpdateSource;
 use sidekicks_provider::project_rule_folders::RuleFileHolds;
 use sidekicks_std::file::atomic_write::{AtomicWriteError, rewrite_file_in_place};
 use sidekicks_std::file::bounded_read::{FileSnapshot, read_within_ceiling};
@@ -212,10 +213,11 @@ pub(crate) fn read_setup_file_with_facts(path: &Path, kind: SetupFile) -> io::Re
 
 /// Follow the person's own links before the regular-file open, within the file-read deadline.
 pub(crate) async fn read_settings_bytes(path: &Path) -> io::Result<Vec<u8>> {
-    read_within_ceiling(path, |path| {
-        read_setup_file(&real_path(path)?, SetupFile::Personal)
-    })
-    .await
+    read_within_ceiling(path, read_personal_settings).await
+}
+
+fn read_personal_settings(path: &Path) -> io::Result<Vec<u8>> {
+    read_setup_file(&real_path(path)?, SetupFile::Personal)
 }
 
 /// One settings file as read: `None` when the daemon cannot read it or a folder stands at its
@@ -237,7 +239,12 @@ pub(crate) async fn read_claude_settings_json(
 /// Require a readable settings object before authorizing an update. A missing
 /// file sets nothing, but access errors and malformed JSON leave policy unknown.
 pub(crate) async fn read_update_settings(file: &Path) -> io::Result<Option<Map<String, Value>>> {
-    let bytes = match read_settings_bytes(file).await {
+    let bytes = match read_within_ceiling(file, |path| {
+        UpdateSource::require_native_path(path)?;
+        read_personal_settings(path)
+    })
+    .await
+    {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
@@ -370,6 +377,13 @@ pub(crate) async fn list_managed_settings_files(
 
 /// Read even normally optional managed settings strictly for authorization.
 pub(crate) async fn managed_update_settings(folder: &Path) -> ClaudeSettingsFiles {
+    let path = folder.join(MANAGED_SETTINGS_DROP_IN_FOLDER);
+    if let Err(failure) = read_within_ceiling(&path, UpdateSource::require_native_path).await {
+        return ClaudeSettingsFiles {
+            failures: vec![ClaudeSettingsReadError { path, failure }],
+            ..Default::default()
+        };
+    }
     let mut failures = Vec::new();
     let paths = managed_files(folder, &mut failures, |failure| {
         failure.kind() == ErrorKind::NotFound

@@ -30,7 +30,7 @@ mod socket;
 mod watch;
 pub use read_folder::{GuestLaunchFolder, GuestLaunchSource, GuestSocket, RegisteredFolder};
 pub(crate) use read_folder::{GuestReadCheck, GuestReadFolder};
-pub use watch::wait_for_change;
+pub use watch::watch_command;
 
 pub use crate::command::channel::guest::guest_child_process;
 pub(crate) use command::check_command;
@@ -85,8 +85,8 @@ pub enum Request {
         provider: ProviderId,
         /// The person's override.
         command: Option<String>,
-        /// The last resolved target in the distribution.
-        target: Option<PathBuf>,
+        /// The files selected by this distribution's last command check.
+        watch_paths: Vec<PathBuf>,
     },
     /// Run an installer or update command as the signed-in user.
     Install(GuestInstall),
@@ -297,8 +297,17 @@ pub async fn serve(
         Request::Watch {
             provider,
             command,
-            target,
-        } => watch::observe(spawner, stream, descriptor(&provider)?, command, target).await,
+            watch_paths,
+        } => {
+            watch::observe(
+                spawner,
+                stream,
+                descriptor(&provider)?,
+                command,
+                watch_paths,
+            )
+            .await
+        }
         Request::Install(install) => {
             command::execute(
                 spawner,

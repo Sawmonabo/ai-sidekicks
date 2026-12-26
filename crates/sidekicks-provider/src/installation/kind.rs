@@ -3,12 +3,14 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use sidekicks_platforms::{DirectoryIdentity, PathRules, Spawner, distribution_of};
+use sidekicks_platforms::{
+    DirectoryIdentity, PathRules, Spawner, distribution_of, is_native_command_path,
+};
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::file::real_location::real_location;
 use sidekicks_std::missing_entry::MissingEntry;
@@ -43,6 +45,22 @@ pub struct UpdateSource<'a> {
 }
 
 impl UpdateSource<'_> {
+    /// Check a profile or policy path on a disk worker before any read that
+    /// could follow it into a stopped distribution.
+    pub fn require_native_path(path: &Path) -> io::Result<()> {
+        if !is_native_command_path(path) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
+    /// Resolve a local profile entry, allowing a not-yet-created file or folder.
+    /// Run on a disk worker.
+    pub fn profile_location(path: &Path) -> io::Result<PathBuf> {
+        Self::require_native_path(path)?;
+        real_location(path)
+    }
+
     /// Bind the provider's chosen personal folder and settings paths without
     /// relaying a private path to the host. A fresh install may lack the folder.
     pub async fn personal_profile(&self, folder: &Path, files: &[&Path]) -> io::Result<[u8; 32]> {
@@ -51,11 +69,11 @@ impl UpdateSource<'_> {
         }
         let paths: Vec<_> = files.iter().map(|file| file.to_path_buf()).collect();
         let (root, identity, files) = read_within_ceiling(folder, move |folder| {
-            let root = real_location(folder)?;
+            let root = Self::profile_location(folder)?;
             let identity = DirectoryIdentity::read(&root).none_if_missing()?;
             let resolved = paths
                 .iter()
-                .map(|file| real_location(file))
+                .map(|file| Self::profile_location(file))
                 .collect::<io::Result<Vec<_>>>()?;
             Ok((root, identity, resolved))
         })
