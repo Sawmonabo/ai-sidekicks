@@ -40,7 +40,10 @@ impl CommandChannel {
         if inspected.public_key != *key {
             return Ok(None);
         }
-        let (ancestry, prefix) = if let PartyRecord::Prefix { proof, agent_line } = first {
+        let (ancestry, prefix) = if let PartyRecord::Prefix {
+            proof, agent_line, ..
+        } = first
+        {
             if !inspected.can_wrap_command
                 || self
                     .prefix
@@ -52,7 +55,7 @@ impl CommandChannel {
             // The first entry can reach the guest watch before the parent's spawn reply.
             // Only a prefix may wait for and use that opening pin.
             let Some((ancestry, proof)) = self
-                .match_prefix(&pinned, proof.as_ref(), *agent_line, &programs)
+                .match_prefix(&pinned, proof.as_ref(), agent_line.is_some(), &programs)
                 .await?
             else {
                 return Ok(None);

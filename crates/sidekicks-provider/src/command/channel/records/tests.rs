@@ -143,6 +143,15 @@ impl RecordedNotes {
 }
 
 impl NotedWrapperCalls for RecordedNotes {
+    fn take_native_wrapper(
+        &self,
+        _: SessionId,
+        _: super::ProviderProcessIdentity,
+        _: &[u8; 32],
+    ) -> Option<super::NotedWrapperCall> {
+        None
+    }
+
     fn pair_started_wrapper(
         &self,
         _session_id: SessionId,

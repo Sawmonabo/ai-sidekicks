@@ -13,6 +13,7 @@ use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
+use sidekicks_provider::command::channel::prefix::Programs;
 use sidekicks_provider::driver::callback_tool::CallbackToolDispatcher;
 use sidekicks_provider::driver::command_sandbox::stdio::StdioHelper;
 use sidekicks_provider::driver::native_helpers::PackAgent;
@@ -26,6 +27,7 @@ use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 
 use crate::DESCRIPTOR;
 use crate::command_shape::CLAUDE_SHELL_PREFIX_COMMAND;
+use crate::delivery::commands::ClaudeCommandChannel;
 use crate::hooks::registration::compose_claude_initialize_request;
 use crate::mcp::config::{
     ClaudeLaunchProbe, list_claude_session_config_homes, read_claude_session_tool_servers,
@@ -376,6 +378,7 @@ pub(crate) async fn bring_up_claude_process(
             request.turn_holds,
         )
         .await?;
+    let policy = policy.map(|prepare| prepare(process.identity()));
     if let (Some(policy), Some(channel)) = (&policy, &legs.command_channel)
         && let Err(error) = channel
             .prepare_prefix(process.as_ref(), Arc::clone(policy))
@@ -410,7 +413,13 @@ pub(crate) async fn bring_up_claude_process(
     match configure(
         &process,
         legs.effort.as_ref(),
-        initialize,
+        (
+            initialize,
+            policy
+                .as_ref()
+                .map(|policy| policy.programs())
+                .zip(legs.command_channel.as_deref()),
+        ),
         request
             .confirm_model_for
             .map(|agent| (agent, legs.model.as_str())),
@@ -539,7 +548,10 @@ pub(crate) async fn confirm_requested_model(
 async fn configure(
     process: &ClaudeCodeProcess,
     effort: Option<&RequestedEffort>,
-    initialize: ClaudeControlRequest,
+    (initialize, programs): (
+        ClaudeControlRequest,
+        Option<(&Programs, &ClaudeCommandChannel)>,
+    ),
     model: Option<(AgentId, &str)>,
     memory_session: Option<SessionId>,
     places: &ClaudeAddedFolderPlaces<'_>,
@@ -548,7 +560,14 @@ async fn configure(
         &ClaudeSettingsReply,
     ) -> Result<ClaudeFlagSettings, ClaudeLaunchError>,
 ) -> Result<(ClaudeInitializeDeclaration, ClaudeSettingsReadback), ClaudeLaunchError> {
-    let response = process.send_initialize(initialize).await?;
+    let response = process.send_initialize(initialize).await;
+    if let Some((programs, channel)) = programs {
+        channel
+            .end_prefix_startup(process, programs)
+            .await
+            .map_err(ClaudeLaunchError::Spawn)?;
+    }
+    let response = response?;
     let initialize =
         initialize_reply::read_claude_initialize_declaration(response.response.as_deref());
     confirm_requested_model(process, &initialize, model).await?;

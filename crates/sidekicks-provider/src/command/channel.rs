@@ -93,7 +93,9 @@ pub enum PartyRecord {
     /// A protected entry seeks a verdict before revealing any command.
     Prefix {
         /// Only a known agent command can use a verified native sandbox.
-        agent_line: bool,
+        agent_line: Option<[u8; 32]>,
+        /// Whether a server handshake can wait for the initialization reply.
+        negotiation: bool,
         /// Optional bounded provider input facts, never a copy of stdin.
         proof: Option<prefix::HookInput>,
     },
@@ -162,6 +164,8 @@ pub enum PartyRecord {
 pub enum DaemonRequest {
     /// A verdict for this party on this provider launch.
     Prefix {
+        /// The original provider launch that can issue this decision.
+        permit: prefix::Permit,
         /// Deny, run an identified provider action, or use the supplied sandbox.
         verdict: Box<prefix::Verdict>,
     },
@@ -170,6 +174,9 @@ pub enum DaemonRequest {
     Acknowledged {},
     /// The wrapper may start its command.
     Go {
+        /// The native exemption this release completes, only on a protected channel.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        permit: Option<prefix::Permit>,
         /// A memory job the wrapper must attach to the new process before it runs.
         memory_group: Option<String>,
         /// The agent paired to this line, absent on an ambiguous or relayed start.
@@ -185,9 +192,18 @@ pub enum DaemonRequest {
 }
 
 impl DaemonRequest {
-    fn starts_server(&self) -> bool {
-        matches!(self, Self::Prefix { verdict }
-            if matches!(**verdict, prefix::Verdict::Protected(_)))
+    fn prefix_access(&self) -> Option<prefix::Access> {
+        match self {
+            Self::Prefix { permit, verdict } => Some(prefix::Access::for_verdict(*permit, verdict)),
+            Self::Go {
+                permit: Some(permit),
+                ..
+            } => Some(prefix::Access::for_verdict(
+                *permit,
+                &prefix::Verdict::Native,
+            )),
+            _ => None,
+        }
     }
 }
 
@@ -376,8 +392,7 @@ impl CommandChannel {
                 }
             })?;
         let keys = ChannelKem::gen_keypair();
-        let prefix =
-            prefix.and_then(|id| prefix::install(&requests, &folder, wrapper, id, &keys.1));
+        let prefix = prefix.and_then(|id| prefix::install(requests, &folder, wrapper, id, &keys.1));
         let channel = Self {
             folder,
             held: Arc::new(held),
@@ -511,25 +526,15 @@ impl CommandChannel {
         request: &DaemonRequest,
     ) -> io::Result<()> {
         let plaintext = Zeroizing::new(serde_json::to_vec(request).map_err(io::Error::other)?);
-        let starts_server = request.starts_server();
+        let access = request.prefix_access();
+        let starts_server = access.is_some_and(prefix::Access::starts_server);
         let (public_key, sequence, authority) = {
             let mut parties = lock(&self.parties);
             let admitted = parties.by_id.get_mut(&party).ok_or_else(|| {
                 io::Error::new(ErrorKind::NotFound, "no such party on the command channel")
             })?;
             admitted.is_server |= starts_server;
-            let authority = match request {
-                DaemonRequest::Prefix { .. } | DaemonRequest::Go { .. } => {
-                    admitted.prefix.map(|prefix| {
-                        (
-                            self.provider.clone(),
-                            prefix.launch,
-                            admitted.process.clone(),
-                        )
-                    })
-                }
-                _ => None,
-            };
+            let authority = prefix::Publication::for_request(self, admitted, request, access)?;
             admitted.next_request += 1;
             (
                 admitted.inspected.public_key.clone(),
@@ -538,8 +543,12 @@ impl CommandChannel {
             )
         };
         let server = if starts_server {
-            let (providers, launch, process) = authority.as_ref().ok_or(ErrorKind::NotConnected)?;
-            Some(prefix::Server::for_launch(providers, *launch, process)?)
+            Some(
+                authority
+                    .as_ref()
+                    .ok_or(ErrorKind::NotConnected)?
+                    .server()?,
+            )
         } else {
             None
         };
@@ -547,13 +556,11 @@ impl CommandChannel {
         let sealed = seal(&self.keys, &public_key, &context, &plaintext)?;
         let folder = self.folder.join(REQUESTS_FOLDER);
         tokio::task::spawn_blocking(move || {
-            // The owner may have switched while the wrap or the blocking writer waited.
-            if let Some((providers, launch, party)) = authority
-                && (party.record()?.is_none() || !providers.borrow().holds(launch, starts_server))
-            {
-                return Err(ErrorKind::NotConnected.into());
+            let name = record_name(&public_key, sequence);
+            match authority {
+                Some(authority) => authority.publish(&folder, &name, &sealed),
+                None => write_record(&folder, &name, &sealed),
             }
-            write_record(&folder, &record_name(&public_key, sequence), &sealed)
         })
         .await
         .map_err(io::Error::other)??;

@@ -310,7 +310,7 @@ impl ClaudeInspectorReads {
         let live = Arc::clone(live);
         let sources = Arc::clone(sources);
         tokio::spawn(async move {
-            reads.list_hooks(&live, &sources).await;
+            reads.list_hooks(&live, &sources, false).await;
         });
     }
 
@@ -479,10 +479,22 @@ impl ClaudeInspectorReads {
         start.refresh_memory(live, &read, true).await;
     }
 
-    // The listing at process start settles even when its catalog cannot be read on retry.
-    // Claude Code's hooks are kept for the session, so no inspector
-    // opening sends one; the control request's own deadline bounds the send.
-    async fn list_hooks(&self, live: &LiveClaudeSession, sources: &ClaudeSpawnSources) {
+    /// Read at process start and after a protected launch's settings change.
+    /// The provider request's own deadline bounds the wait.
+    pub(crate) async fn list_hooks(
+        &self,
+        live: &LiveClaudeSession,
+        sources: &ClaudeSpawnSources,
+        refresh: bool,
+    ) {
+        let read = live
+            .spawn_bound_legs
+            .command_channel
+            .as_ref()
+            .and_then(|channel| channel.hook_read(live.channel.as_ref()));
+        if refresh && read.is_none() {
+            return;
+        }
         let outcome = match crate::hooks::interrupt::read_catalog(live, sources).await {
             Ok(answer) => {
                 let legs = &live.spawn_bound_legs;
@@ -513,11 +525,11 @@ impl ClaudeInspectorReads {
                     .await
                     {
                         Some(listing) => {
-                            if let Some(channel) = &legs.command_channel
+                            if let Some(read) = read
                                 && let SessionHookListResponse::ByEvent { hooks, .. } =
                                     &listing.response
                             {
-                                channel.note_hooks(live.channel.as_ref(), hooks);
+                                read.keep(hooks);
                             }
                             for unread in &listing.unread {
                                 record_unheard_claude_failure(

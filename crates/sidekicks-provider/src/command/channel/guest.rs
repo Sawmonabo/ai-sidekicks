@@ -88,6 +88,7 @@ pub(super) enum Operation {
     Bind(Uuid),
     Prepare(Uuid),
     Retire(Uuid),
+    Advance(Uuid, u64),
     Send(PartyId, DaemonRequest),
     Hold(PartyId),
     LimitMemory(PartyId, u64),
@@ -124,10 +125,33 @@ pub(super) struct GuestChannel {
 }
 
 impl GuestChannel {
+    pub(super) async fn retire(&self, key: Uuid) -> io::Result<()> {
+        tokio::time::timeout(
+            super::stop::COMMAND_STOP_WAIT * 2,
+            self.request(Operation::Retire(key)),
+        )
+        .await?
+    }
+
+    pub(super) async fn advance(&self, key: Uuid, revision: u64) -> io::Result<()> {
+        tokio::time::timeout(
+            super::stop::COMMAND_STOP_WAIT,
+            self.request(Operation::Advance(key, revision)),
+        )
+        .await?
+    }
+
     pub(super) async fn open(&self, operation: Operation) -> io::Result<WslStream> {
         let mut stream = match &operation {
             Operation::Bind(_)
             | Operation::Prepare(_)
+            | Operation::Advance(..)
+            | Operation::Send(
+                _,
+                DaemonRequest::Go {
+                    permit: Some(_), ..
+                },
+            )
             | Operation::Send(_, DaemonRequest::Prefix { .. })
             | Operation::Retire(_)
             | Operation::Close(_) => wsl::observe(&self.spawner, &self.place, &Request::Commands)
@@ -138,12 +162,9 @@ impl GuestChannel {
         // The guest validates the process pin again before publishing the verdict.
         // Check the host-owned settings after the last wait before handoff.
         if let Operation::Send(_, request) = &operation
-            && request.starts_server()
-            && lock(&self.policy)
-                .as_ref()
-                .is_none_or(|(_, policy)| !policy.programs().ready())
+            && let Some(access) = request.prefix_access()
         {
-            return Err(io::ErrorKind::PermissionDenied.into());
+            access.check_guest(&self.policy)?;
         }
         stream
             .reply(&Call::Control {
@@ -213,6 +234,7 @@ pub(crate) async fn serve(spawner: &Spawner, mut stream: WslStream) -> io::Resul
                 return Err(io::ErrorKind::NotConnected.into());
             };
             match operation {
+                Operation::Advance(key, revision) => entry.channel.advance_prefix(key, revision)?,
                 Operation::Retire(key) => entry.channel.retire_prefix(key).await?,
                 Operation::Prepare(key) => {
                     entry.channel.prepare(guest_child_process(key)?, key, None);

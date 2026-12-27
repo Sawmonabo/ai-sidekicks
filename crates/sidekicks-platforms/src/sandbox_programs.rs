@@ -29,6 +29,22 @@ pub fn install_command_prefix(
     }
 }
 
+/// A pin can still name an unreaped process. Check its exit event before publishing
+/// a prefix decision. An unsupported platform cannot prove a live prefix.
+pub fn prefix_process_alive(process: &crate::PinnedProcess) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        process
+            .wait_for_exit(std::time::Duration::ZERO)
+            .map(|ended| !ended)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = process;
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
 /// A server prefix cannot be started on this host.
 #[cfg(not(target_os = "linux"))]
 pub fn wait_for_prefix(_: u32, _: &crate::PinnedProcess) -> io::Result<bool> {
@@ -52,7 +68,7 @@ impl PrefixInput {
     }
 
     /// No authenticated prefix input on this host.
-    pub fn inspect<T>(&self, _: fn(&[u8]) -> Option<T>) -> Option<(u32, T)> {
+    pub fn inspect<T>(&self, _: impl FnOnce(&[u8], Option<u32>) -> T) -> Option<T> {
         match *self {}
     }
 

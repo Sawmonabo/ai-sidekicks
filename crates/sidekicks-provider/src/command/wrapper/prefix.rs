@@ -37,35 +37,43 @@ pub(super) fn run(
     let Ok(input) = PrefixInput::take() else {
         return REFUSED;
     };
-    let proof = input
-        .inspect(prefix.read_prefix_hook)
-        .and_then(|(creator, (session, event))| {
-            let line = input.line().to_str()?;
-            Some(HookInput {
-                creator,
-                session,
-                event,
-                line: *blake3::hash(line.as_bytes()).as_bytes(),
-            })
-        });
+    let (proof, negotiation) = input
+        .inspect(|bytes, writer| {
+            let proof = writer.and_then(|creator| {
+                let (session, event) = (prefix.read_prefix_hook)(bytes)?;
+                let line = input.line().to_str()?;
+                Some(HookInput {
+                    creator,
+                    session,
+                    event,
+                    line: *blake3::hash(line.as_bytes()).as_bytes(),
+                })
+            });
+            (proof, starts_negotiation(bytes))
+        })
+        .unwrap_or_default();
     let agent = input.line().to_str().and_then(prefix.read_agent_command);
     if party
         .records
         .send(&PartyRecord::Prefix {
             proof,
-            agent_line: agent.is_some(),
+            negotiation,
+            agent_line: agent
+                .as_ref()
+                .map(|line| *blake3::hash(line.as_bytes()).as_bytes()),
         })
         .is_err()
     {
         return REFUSED;
     }
     let deadline = Some(Instant::now() + LIMIT);
-    let Ok(Some(DaemonRequest::Prefix { verdict })) = party.requests.next_request(deadline) else {
+    let Ok(Some(DaemonRequest::Prefix { verdict, .. })) = party.requests.next_request(deadline)
+    else {
         return REFUSED;
     };
     match *verdict {
         Verdict::Refuse => REFUSED,
-        Verdict::Hook => replace(native(&input, Path::new(POSIX_SHELL))),
+        Verdict::Hook | Verdict::StartupHook => replace(native(&input, Path::new(POSIX_SHELL))),
         Verdict::Native => {
             let Some(command) = agent else {
                 return REFUSED;
@@ -107,6 +115,22 @@ pub(super) fn run(
             run_child(command, &state, &records, Some(party.requests), Some(owner))
         }
     }
+}
+
+// A server can negotiate while initialize is outstanding. Only decide whether
+// waiting for settings is safe here. Neither method exempts a command from isolation.
+fn starts_negotiation(bytes: &[u8]) -> bool {
+    let Ok(message) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return false;
+    };
+    message.get("jsonrpc").and_then(|v| v.as_str()) == Some("2.0")
+        && message
+            .get("id")
+            .is_some_and(|v| v.is_number() || v.is_string())
+        && matches!(
+            message.get("method").and_then(|v| v.as_str()),
+            Some("initialize" | "server/discover")
+        )
 }
 
 fn native(input: &PrefixInput, shell: &Path) -> Command {

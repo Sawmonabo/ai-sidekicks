@@ -603,6 +603,7 @@ fn wait_for_go(
     loop {
         match requests.next_request(deadline) {
             Ok(Some(DaemonRequest::Go {
+                permit: _,
                 memory_group,
                 owner,
             })) => {

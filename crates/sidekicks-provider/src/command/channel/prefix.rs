@@ -13,7 +13,7 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::inspector::SessionProviderEventHook;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_ipc::caller_process::contract::CallerProcessReader;
-use sidekicks_platforms::sandbox_programs::install_command_prefix;
+use sidekicks_platforms::sandbox_programs::{install_command_prefix, prefix_process_alive};
 use sidekicks_platforms::{HeldFolder, PinnedProcess};
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
@@ -22,11 +22,13 @@ use uuid::Uuid;
 use super::endpoint::CommandEndpoint;
 use super::guest::Operation;
 use super::{
-    COMMAND_CHANNEL_KEY_VARIABLE, COMMAND_CHANNEL_VARIABLE, ChannelPublicKey, CommandChannel,
-    DaemonRequest, PartyId, REQUESTS_FOLDER, is_same_running_process, public_key_hex,
+    AdmittedParty, COMMAND_CHANNEL_KEY_VARIABLE, COMMAND_CHANNEL_VARIABLE, ChannelPublicKey,
+    CommandChannel, DaemonRequest, PartyId, REQUESTS_FOLDER, is_same_running_process,
+    public_key_hex,
 };
 use crate::driver::command_sandbox::StepCommands;
 use crate::driver::command_sandbox::stdio::{PrefixCommand, StdioSandbox};
+use crate::process_identity::ProviderProcessIdentity;
 
 /// The marker follows the party key through the restart. No provider is chosen by environment.
 pub(crate) const PROTECTED_PREFIX: &str = "--protected-prefix=";
@@ -94,6 +96,8 @@ pub enum Origin {
 
 /// The provider chooses within the owner's evidence for this one admission.
 pub trait PrefixPolicy: Send + Sync {
+    /// The exact spawn that authenticated this channel's command notes.
+    fn process(&self) -> ProviderProcessIdentity;
     /// Resolve without waiting on initialization that might itself depend on the prefix.
     fn decide(&self, origin: Origin) -> Decision;
     /// The settings confirmed for this process only.
@@ -108,6 +112,8 @@ pub enum Decision {
     Native,
     /// An identified provider hook.
     Hook,
+    /// A verified startup event that must finish before initialization.
+    StartupHook,
     /// A protected local tool server.
     Protect {
         /// Driver whose guest counterpart owns this policy in a distribution.
@@ -124,21 +130,76 @@ pub enum Decision {
 pub struct Programs(watch::Sender<Settings>);
 
 enum Settings {
+    Starting,
     Pending,
-    Ready(Arc<StdioSandbox>),
-    Checking(Arc<StdioSandbox>, Arc<()>),
+    Ready {
+        sandbox: Arc<StdioSandbox>,
+        revision: u64,
+    },
+    Checking(Arc<StdioSandbox>, u64),
     Unavailable,
+    Retired,
+}
+
+impl Settings {
+    fn revision(&self) -> u64 {
+        match self {
+            Self::Starting => 0,
+            Self::Ready { revision, .. } | Self::Checking(_, revision) => *revision,
+            Self::Pending | Self::Unavailable | Self::Retired => 1,
+        }
+    }
 }
 
 impl Default for Programs {
     fn default() -> Self {
-        Self(watch::Sender::new(Settings::Pending))
+        Self(watch::Sender::new(Settings::Starting))
     }
 }
 
 impl Programs {
-    pub(super) fn ready(&self) -> bool {
-        matches!(&*self.0.borrow(), Settings::Ready(_))
+    /// A startup hook can block the initialization reply. No other event
+    /// can use this interval to dispense with a catalog match.
+    pub fn starting(&self) -> bool {
+        matches!(&*self.0.borrow(), Settings::Starting)
+    }
+
+    /// Close the startup exception the instant the provider answers initialize.
+    pub async fn end_startup(
+        &self,
+        endpoint: &CommandEndpoint,
+        key: Option<Uuid>,
+    ) -> io::Result<()> {
+        self.0.send_if_modified(|state| {
+            if !matches!(state, Settings::Starting) {
+                return false;
+            }
+            *state = Settings::Pending;
+            true
+        });
+        if let Some(guest) = endpoint.guest() {
+            let launch = key.ok_or(io::ErrorKind::NotConnected)?;
+            if guest.advance(launch, 1).await.is_err() {
+                self.0.send_replace(Settings::Retired);
+                guest.retire(launch).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn authorize(&self, action: Action) -> io::Result<watch::Ref<'_, Settings>> {
+        let settings = self.0.borrow();
+        let allowed = match action {
+            Action::Server | Action::Native | Action::Hook => {
+                matches!(*settings, Settings::Ready { .. })
+            }
+            Action::StartupHook => matches!(*settings, Settings::Starting),
+            Action::Refuse => true,
+        };
+        if !allowed {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(settings)
     }
 
     /// Publish once, after the launch settings are acknowledged.
@@ -147,9 +208,29 @@ impl Programs {
             if !matches!(state, Settings::Pending) {
                 return false;
             }
-            *state = sandbox.map_or(Settings::Unavailable, |s| Settings::Ready(Arc::new(s)));
+            *state = sandbox.map_or(Settings::Unavailable, |s| Settings::Ready {
+                sandbox: Arc::new(s),
+                revision: 1,
+            });
             true
         });
+    }
+}
+
+/// Only the latest settings revision can supply launch evidence for a hook.
+pub struct HookRead {
+    policy: Arc<dyn PrefixPolicy>,
+    revision: u64,
+}
+
+impl HookRead {
+    /// A late inspector reply cannot certify a new launch or a changed catalog.
+    pub fn keep(self, hooks: &[SessionProviderEventHook]) {
+        if let Ok(settings) = self.policy.programs().authorize(Action::Hook)
+            && settings.revision() == self.revision
+        {
+            self.policy.note_hooks(hooks);
+        }
     }
 }
 
@@ -158,10 +239,19 @@ pub struct ProgramChange {
     endpoint: CommandEndpoint,
     launch: Uuid,
     policy: Arc<dyn PrefixPolicy>,
-    check: Arc<()>,
+    check: u64,
 }
 
 impl ProgramChange {
+    /// In a distribution, wait for the owning kernel to close the previous
+    /// publication interval before acknowledging the settings change.
+    pub async fn suspend_guest(&self) -> io::Result<()> {
+        if let Some(guest) = self.endpoint.guest() {
+            guest.advance(self.launch, self.check).await?;
+        }
+        Ok(())
+    }
+
     /// Keep running servers only if this is still their latest read and the
     /// effective settings agree. A superseding read owns its own decision.
     pub fn unchanged(&self, current: &StdioSandbox) -> bool {
@@ -170,14 +260,17 @@ impl ProgramChange {
             let Settings::Checking(previous, check) = state else {
                 return false;
             };
-            if !Arc::ptr_eq(check, &self.check) {
+            if *check != self.check {
                 return false;
             }
             if previous.as_ref() != current {
                 changed = true;
                 return false;
             }
-            *state = Settings::Ready(Arc::clone(previous));
+            *state = Settings::Ready {
+                sandbox: Arc::clone(previous),
+                revision: self.check,
+            };
             true
         });
         !changed
@@ -186,16 +279,12 @@ impl ProgramChange {
     /// Invalidate the exact launch before waiting on its protected parties.
     /// Fails if their retirement cannot be confirmed on the owning machine.
     pub async fn retire(self) -> io::Result<()> {
-        self.policy.programs().0.send_replace(Settings::Unavailable);
+        self.policy.programs().0.send_replace(Settings::Retired);
         if let Some(channel) = self.endpoint.local() {
             return channel.retire_prefix(self.launch).await;
         }
         let guest = self.endpoint.guest().ok_or(io::ErrorKind::NotConnected)?;
-        tokio::time::timeout(
-            super::stop::COMMAND_STOP_WAIT * 2,
-            guest.request(Operation::Retire(self.launch)),
-        )
-        .await?
+        guest.retire(self.launch).await
     }
 }
 
@@ -204,6 +293,8 @@ impl ProgramChange {
 pub enum Verdict {
     /// The provider already isolated this invocation.
     Native,
+    /// The channel verified a startup event before initialize returned.
+    StartupHook,
     /// The channel owner established a provider hook.
     Hook,
     /// This trusted outer command starts the isolated helper.
@@ -217,6 +308,7 @@ impl fmt::Debug for Verdict {
         f.write_str(match self {
             Self::Native => "Native",
             Self::Hook => "Hook",
+            Self::StartupHook => "StartupHook",
             Self::Protected(_) => "Protected",
             Self::Refuse => "Refuse",
         })
@@ -228,6 +320,7 @@ pub(super) struct Bound {
     pub(super) pin: PinnedProcess,
     pub(super) launch: Option<Uuid>,
     policy: Option<Arc<dyn PrefixPolicy>>,
+    guest_revision: Option<u64>,
 }
 
 #[derive(Clone, Default)]
@@ -247,6 +340,7 @@ impl Providers {
                 pin,
                 launch: None,
                 policy: None,
+                guest_revision: None,
             });
             self.candidate = None;
         }
@@ -263,15 +357,142 @@ impl Providers {
             .chain(&self.candidate)
             .find(|owner| owner.launch == Some(launch))
     }
+}
 
-    pub(super) fn holds(&self, launch: Uuid, server: bool) -> bool {
-        self.owner(launch).is_some_and(|owner| {
-            matches!(owner.pin.record(), Ok(Some(_)))
-                && (!server
-                    || owner
-                        .policy
-                        .as_ref()
-                        .is_none_or(|policy| policy.programs().ready()))
+#[derive(Clone, Copy)]
+enum Action {
+    Server,
+    Hook,
+    StartupHook,
+    Native,
+    Refuse,
+}
+
+/// One protected launch at one acknowledged settings revision. Carried from
+/// the original decision through native release or the guest's final write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Permit {
+    launch: Uuid,
+    revision: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Access {
+    permit: Permit,
+    action: Action,
+}
+
+impl Access {
+    pub(super) fn for_verdict(permit: Permit, verdict: &Verdict) -> Self {
+        let action = match verdict {
+            Verdict::Protected(_) => Action::Server,
+            Verdict::Native => Action::Native,
+            Verdict::StartupHook => Action::StartupHook,
+            Verdict::Hook => Action::Hook,
+            Verdict::Refuse => Action::Refuse,
+        };
+        Self { permit, action }
+    }
+
+    pub(super) fn starts_server(self) -> bool {
+        matches!(self.action, Action::Server)
+    }
+
+    fn check<'a>(&self, programs: &'a Programs) -> io::Result<watch::Ref<'a, Settings>> {
+        let settings = programs.authorize(self.action)?;
+        if !matches!(self.action, Action::Refuse) && settings.revision() != self.permit.revision {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(settings)
+    }
+
+    // The guest owns the launch pin and serializes publication with its
+    // retirement. The host checks this same launch's settings at handoff.
+    pub(super) fn check_guest(self, policy: &GuestPolicy) -> io::Result<()> {
+        let current = lock(policy);
+        let (_, owner) = current
+            .as_ref()
+            .filter(|(key, _)| *key == self.permit.launch)
+            .ok_or(io::ErrorKind::NotConnected)?;
+        drop(self.check(owner.programs())?);
+        Ok(())
+    }
+}
+
+pub(super) struct Publication {
+    providers: watch::Sender<Providers>,
+    access: Access,
+    party: PinnedProcess,
+    folder: Arc<HeldFolder>,
+}
+
+impl Publication {
+    pub(super) fn for_request(
+        channel: &CommandChannel,
+        admitted: &AdmittedParty,
+        request: &DaemonRequest,
+        access: Option<Access>,
+    ) -> io::Result<Option<Self>> {
+        let access = match (access, admitted.prefix) {
+            (Some(access), Some(origin)) if origin.launch == access.permit.launch => access,
+            (Some(_), _) => return Err(io::ErrorKind::PermissionDenied.into()),
+            (None, Some(_)) if matches!(request, DaemonRequest::Go { .. }) => {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(Self {
+            providers: channel.provider.clone(),
+            access,
+            party: admitted.process.clone(),
+            folder: Arc::clone(
+                &channel
+                    .prefix
+                    .as_ref()
+                    .ok_or(io::ErrorKind::NotConnected)?
+                    .folder,
+            ),
+        }))
+    }
+
+    pub(super) fn server(&self) -> io::Result<Server> {
+        Server::for_launch(&self.providers, self.access.permit.launch, &self.party)
+    }
+
+    pub(super) fn publish(self, folder: &Path, name: &str, sealed: &[u8]) -> io::Result<()> {
+        let launch = self.access.permit.launch;
+        let policy = self
+            .providers
+            .borrow()
+            .owner(launch)
+            .ok_or(io::ErrorKind::NotConnected)?
+            .policy
+            .clone();
+        super::files::publish_record(&self.folder, folder, name, sealed, || {
+            let pins = self.providers.borrow();
+            let owner = pins.owner(launch).ok_or(io::ErrorKind::NotConnected)?;
+            let settings = match (&policy, &owner.policy) {
+                (Some(original), Some(current)) if Arc::ptr_eq(original, current) => {
+                    Some(self.access.check(original.programs())?)
+                }
+                (None, None)
+                    if owner.guest_revision == Some(self.access.permit.revision)
+                        || matches!(self.access.action, Action::Refuse) =>
+                {
+                    // A delegated launch must still be the child the guest
+                    // registered. A missing local policy alone proves nothing.
+                    let child = super::guest::guest_child_process(launch)?;
+                    if !is_same_running_process(&child, &owner.pin)? {
+                        return Err(io::ErrorKind::NotConnected.into());
+                    }
+                    None
+                }
+                _ => return Err(io::ErrorKind::NotConnected.into()),
+            };
+            if !prefix_process_alive(&self.party)? || !prefix_process_alive(&owner.pin)? {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
+            Ok((pins, settings))
         })
     }
 }
@@ -338,12 +559,13 @@ impl Drop for Server {
 pub(super) type GuestPolicy = Mutex<Option<(Uuid, Arc<dyn PrefixPolicy>)>>;
 
 pub(super) struct Entry {
+    folder: Arc<HeldFolder>,
     pub(super) program: PathBuf,
     pub(super) marker: String,
 }
 
 pub(super) fn install(
-    held: &HeldFolder,
+    held: HeldFolder,
     folder: &Path,
     wrapper: &Path,
     provider: &str,
@@ -351,7 +573,7 @@ pub(super) fn install(
 ) -> Option<Entry> {
     let marker = format!("{PROTECTED_PREFIX}{provider}");
     let installed = install_command_prefix(
-        held,
+        &held,
         &folder.join(REQUESTS_FOLDER),
         wrapper,
         &marker,
@@ -361,7 +583,11 @@ pub(super) fn install(
         ],
     );
     match installed {
-        Ok(program) => program.map(|program| Entry { program, marker }),
+        Ok(program) => program.map(|program| Entry {
+            program,
+            marker,
+            folder: Arc::new(held),
+        }),
         Err(error) => {
             tracing::warn!(kind = ?error.kind(), "the protected command entry is unavailable");
             None
@@ -404,6 +630,24 @@ impl CommandChannel {
         Ok(())
     }
 
+    pub(super) fn advance_prefix(&self, launch: Uuid, revision: u64) -> io::Result<()> {
+        let mut held = false;
+        self.provider.send_modify(|pins| {
+            for owner in pins.active.iter_mut().chain(&mut pins.candidate) {
+                if owner.launch == Some(launch)
+                    && let Some(stored) = &mut owner.guest_revision
+                {
+                    *stored = (*stored).max(revision);
+                    held = true;
+                }
+            }
+        });
+        if !held {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        Ok(())
+    }
+
     pub(super) fn prepare(
         &self,
         pin: PinnedProcess,
@@ -414,6 +658,7 @@ impl CommandChannel {
             providers.candidate = Some(Bound {
                 pin,
                 launch: Some(launch),
+                guest_revision: policy.is_none().then_some(0),
                 policy,
             });
         });
@@ -466,16 +711,11 @@ impl CommandEndpoint {
         }
     }
 
-    /// An old inspector read must never seed the next process's catalog.
-    pub fn note_prefix_hooks(
-        &self,
-        pin: Option<PinnedProcess>,
-        key: Option<Uuid>,
-        hooks: &[SessionProviderEventHook],
-    ) {
-        if let Some((_, policy)) = self.original_policy(pin, key) {
-            policy.note_hooks(hooks);
-        }
+    /// Bind the settings revision before asking this process for its catalog.
+    pub fn hook_read(&self, pin: Option<PinnedProcess>, key: Option<Uuid>) -> Option<HookRead> {
+        let (_, policy) = self.original_policy(pin, key)?;
+        let revision = policy.programs().authorize(Action::Hook).ok()?.revision();
+        Some(HookRead { policy, revision })
     }
 
     /// Stop issuing new server grants synchronously, before a settings read can wait.
@@ -485,12 +725,18 @@ impl CommandEndpoint {
         key: Option<Uuid>,
     ) -> Option<ProgramChange> {
         let (launch, policy) = self.original_policy(pin, key)?;
-        let check = Arc::new(());
+        let mut check = 0;
         let suspended = policy.programs().0.send_if_modified(|state| {
-            let (Settings::Ready(previous) | Settings::Checking(previous, _)) = state else {
+            check = state.revision() + 1;
+            let (Settings::Ready {
+                sandbox: previous, ..
+            }
+            | Settings::Checking(previous, _)) = state
+            else {
                 return false;
             };
-            *state = Settings::Checking(Arc::clone(previous), Arc::clone(&check));
+            policy.note_hooks(&[]);
+            *state = Settings::Checking(Arc::clone(previous), check);
             true
         });
         suspended.then(|| ProgramChange {
@@ -510,25 +756,53 @@ impl CommandEndpoint {
         (*key == launch).then(|| Arc::clone(policy))
     }
 
+    pub(super) fn native_owner(
+        &self,
+        proof: Provenance,
+    ) -> Option<(ProviderProcessIdentity, Permit)> {
+        if !matches!(proof.isolation, Isolation::Namespace) {
+            return None;
+        }
+        let owner = self.policy(proof.launch)?;
+        let revision = owner.programs().authorize(Action::Native).ok()?.revision();
+        Some((
+            owner.process(),
+            Permit {
+                launch: proof.launch,
+                revision,
+            },
+        ))
+    }
+
     pub(super) async fn answer_prefix(
         &self,
         party: PartyId,
         proof: Provenance,
         hook: Option<HookInput>,
+        native: Option<Permit>,
+        negotiation: bool,
     ) {
         let policy = self.policy(proof.launch);
+        let has_note = native.is_some();
+        let mut permit = native.unwrap_or_else(|| Permit {
+            launch: proof.launch,
+            revision: policy
+                .as_ref()
+                .map_or(0, |owner| owner.programs().0.borrow().revision()),
+        });
         let choice = match &policy {
             None => Decision::Refuse,
             Some(policy) => policy.decide(match (proof.isolation, hook) {
-                (Isolation::Namespace, _) => Origin::Isolated,
+                (Isolation::Namespace, _) if has_note => Origin::Isolated,
                 (Isolation::ProviderSocket, Some(input)) => Origin::ProviderInput(input),
                 _ => Origin::Other,
             }),
         };
         let mut hold = None;
         let verdict = match (choice, proof.isolation) {
-            (Decision::Native, Isolation::Namespace) => Verdict::Native,
+            (Decision::Native, Isolation::Namespace) if has_note => Verdict::Native,
             (Decision::Hook, Isolation::ProviderSocket) => Verdict::Hook,
+            (Decision::StartupHook, Isolation::ProviderSocket) => Verdict::StartupHook,
             (Decision::Protect { provider, driver }, _) => {
                 let guest = self.guest().map(|guest| (&guest.spawner, &guest.place));
                 let wrapped = async {
@@ -536,12 +810,24 @@ impl CommandEndpoint {
                     let mut settings = policy.programs().0.subscribe();
                     let sandbox = match &*settings
                         .wait_for(|state| {
-                            matches!(state, Settings::Ready(_) | Settings::Unavailable)
+                            // A startup hook can itself be holding up initialize.
+                            // Unknown input must not create a dependency cycle.
+                            match state {
+                                Settings::Starting => !negotiation,
+                                Settings::Pending | Settings::Checking(..) => false,
+                                _ => true,
+                            }
                         })
                         .await
                         .map_err(|_| io::ErrorKind::NotConnected)?
                     {
-                        Settings::Ready(current) => current.as_ref().clone(),
+                        Settings::Ready {
+                            sandbox: current,
+                            revision,
+                        } => {
+                            permit.revision = *revision;
+                            current.as_ref().clone()
+                        }
                         _ => return Err(io::Error::from(io::ErrorKind::PermissionDenied)),
                     };
                     let plan = sandbox
@@ -563,6 +849,7 @@ impl CommandEndpoint {
             _ => Verdict::Refuse,
         };
         let request = DaemonRequest::Prefix {
+            permit,
             verdict: Box::new(verdict),
         };
         // A protected verdict stays on its originating delivery until the follower

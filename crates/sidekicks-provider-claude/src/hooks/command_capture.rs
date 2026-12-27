@@ -724,6 +724,41 @@ impl ClaudeCommandOwner {
 }
 
 impl NotedWrapperCalls for ClaudeCommandWindows {
+    fn take_native_wrapper(
+        &self,
+        session_id: SessionId,
+        process: ProviderProcessIdentity,
+        line: &[u8; 32],
+    ) -> Option<NotedWrapperCall> {
+        let mut windows = lock(&self.windows);
+        let mut candidates = windows.iter().filter_map(|((session, id), entry)| {
+            if *session != session_id || entry.process != process || entry.refusal.is_some() {
+                return None;
+            }
+            let ClaudeCommandWindowState::Noted {
+                line: noted,
+                shared_starts: None,
+                executing_run_id,
+                ..
+            } = &entry.state
+            else {
+                return None;
+            };
+            (blake3::hash(noted.as_bytes()).as_bytes() == line).then_some((id, *executing_run_id))
+        });
+        let (id, executing_run_id) = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        let key = (session_id, id.clone());
+        let tool_call_id = ToolCallId::new(id.clone()).ok()?;
+        windows.remove(&key)?;
+        Some(NotedWrapperCall {
+            tool_call_id,
+            executing_run_id,
+        })
+    }
+
     fn pair_started_wrapper(&self, session_id: SessionId, line: &str) -> Option<NotedWrapperCall> {
         let mut windows = lock(&self.windows);
         let matches = windows

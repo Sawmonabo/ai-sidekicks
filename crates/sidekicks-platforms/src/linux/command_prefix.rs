@@ -119,9 +119,9 @@ impl PrefixInput {
         Self::parse(bytes)
     }
 
-    /// Inspect a bounded envelope from a single sender without consuming input. The
-    /// sender must match the socket creator here and the provider pin at admission.
-    pub fn inspect<T>(&self, parse: fn(&[u8]) -> Option<T>) -> Option<(u32, T)> {
+    /// Inspect one bounded envelope without consuming input. Report a sender only
+    /// when its credentials match the creator. Unattributed bytes carry no authority.
+    pub fn inspect<T>(&self, parse: impl FnOnce(&[u8], Option<u32>) -> T) -> Option<T> {
         let input = UnixStream::from(io::stdin().as_fd().try_clone_to_owned().ok()?);
         if getsockopt(&input, sockopt::SockType).ok()? != SockType::Stream
             || !getsockopt(&input, sockopt::PassCred).ok()?
@@ -145,7 +145,7 @@ impl PrefixInput {
         // Linux stops a credentialled stream read at a sender change. Require all
         // queued bytes in that one read. Data queued before SO_PASSCRED may have
         // no writer PID, even when the socket itself has a known creator.
-        let read = {
+        let (read, writer) = {
             let mut messages = nix::cmsg_space!(UnixCredentials);
             let mut buffer = [IoSliceMut::new(bytes)];
             let peek = recvmsg::<()>(
@@ -156,12 +156,16 @@ impl PrefixInput {
             )
             .ok()?;
             let mut headers = peek.cmsgs().ok()?;
-            let ControlMessageOwned::ScmCredentials(writer) = headers.next()? else {
-                return None;
+            let writer = match headers.next() {
+                Some(ControlMessageOwned::ScmCredentials(writer))
+                    if writer.uid() == getuid().as_raw()
+                        && u32::try_from(writer.pid()).ok() == Some(creator.id()) =>
+                {
+                    Some(creator.id())
+                }
+                _ => None,
             };
             if headers.next().is_some()
-                || writer.uid() != getuid().as_raw()
-                || u32::try_from(writer.pid()).ok()? != creator.id()
                 || peek
                     .flags
                     .intersects(MsgFlags::MSG_TRUNC | MsgFlags::MSG_CTRUNC)
@@ -169,12 +173,12 @@ impl PrefixInput {
             {
                 return None;
             }
-            peek.bytes
+            (peek.bytes, writer)
         };
         if read == 0 || read == bytes.len() || !creator.holds_id().ok()? {
             return None;
         }
-        Some((creator.id(), parse(&bytes[..read])?))
+        Some(parse(&bytes[..read], writer))
     }
 
     /// Put the complete private startup frame on the isolated helper's input stream.

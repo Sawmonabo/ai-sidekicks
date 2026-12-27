@@ -37,7 +37,9 @@ use crate::DESCRIPTOR;
 use crate::delivery::claude_delivery_origin;
 use crate::run::start::ClaudeRunStart;
 use crate::session::errors::record_unheard_claude_failure;
-use crate::session::establishment::spawn_sources::ClaudeSettingsSourcesReading;
+use crate::session::establishment::spawn_sources::{
+    ClaudeSettingsSourcesReading, ClaudeSpawnSources,
+};
 use crate::session::ignored_settings::doctor::{
     ClaudeDoctorReadings, hash_claude_settings_content,
 };
@@ -292,27 +294,70 @@ impl ClaudeIgnoredSettings {
             .filter(|watch| Arc::ptr_eq(&watch.channel, &live.channel))
     }
 
-    /// Invalidate the dialog before answering the hook. After the reply, withdraw the old
-    /// grants and read again after a quiet second. An unreadable reply leaves the notices
-    /// as they stand and grants nothing.
-    pub(crate) fn read_again(
+    /// Invalidate grants before answering the hook. After the reply, refresh
+    /// the grants and read the notices again after a quiet second.
+    pub(crate) async fn read_again(
         self: &Arc<Self>,
         live: &Arc<LiveClaudeSession>,
         start: &ClaudeRunStart,
-    ) -> impl Future<Output = ()> + Send + 'static {
+        sources: &Arc<ClaudeSpawnSources>,
+        answer: impl Future<Output = bool> + Send,
+    ) {
+        live.invalidate_mcp_settings();
         let session_id = live.session_id;
         let watch = self.watch_for(live);
         let read = watch
             .as_ref()
             .and_then(|_| live.inspector_reads.invalidate_memory(live));
-        let programs = Some((live.invalidate_resource_programs(), live.suspend_programs()));
+        let resources = live.invalidate_resource_programs();
+        let programs = live.suspend_programs();
+        let refresh_hooks = programs.is_some();
+        // The guest owns publication. Don't acknowledge the change until
+        // the old revision can no longer receive an outstanding verdict.
+        let programs = match programs {
+            Some(change) if change.suspend_guest().await.is_err() => {
+                live.launch_held.require_relaunch_before_next_turn();
+                if let Err(error) = change.retire().await {
+                    tracing::warn!(
+                        kind = ?error.kind(), "could not confirm protected server retirement"
+                    );
+                    if !matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotConnected | std::io::ErrorKind::NotFound
+                    ) && start.is_live(live)
+                        && live.process_exit.get().is_none()
+                    {
+                        live.channel.terminate().await;
+                        start.restarts.start_owed_relaunch(live);
+                        return;
+                    }
+                }
+                None
+            }
+            current => Some((resources, current)),
+        };
+        answer.await;
+        if programs.is_none() {
+            start.restarts.start_owed_relaunch(live);
+        }
+        // Release the reader so it can process the replies to the following controls.
+        let sources = Arc::clone(sources);
         let ignored = Arc::clone(self);
         let live = Arc::clone(live);
         let start = start.clone();
-        async move {
+        tokio::spawn(async move {
             let turn = hold_claude_permission_sends(session_id).await;
             start.follow_settings_change(&live, &turn, programs).await;
             drop(turn);
+            if refresh_hooks && start.is_live(&live) {
+                let hooks = Arc::clone(&live);
+                tokio::spawn(async move {
+                    hooks
+                        .inspector_reads
+                        .list_hooks(&hooks, &sources, true)
+                        .await;
+                });
+            }
             let mcp = Arc::clone(&live);
             tokio::spawn(async move { mcp.refresh_mcp_settings().await });
             let (Some(read), Some(watch)) = (read, watch) else {
@@ -326,7 +371,7 @@ impl ClaudeIgnoredSettings {
                 ignored.raise_from_reply(&watch, &report).await;
             }
             ignored.raise_from_doctor(&watch).await;
-        }
+        });
     }
 
     /// Explain a managed setting only on a press, for the process that supplied the policy.

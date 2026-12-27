@@ -15,7 +15,7 @@ use sidekicks_provider::command::askpass::command_prompt_environment;
 use sidekicks_provider::command::channel::endpoint::{CommandEndpoint, CommandWatch};
 use sidekicks_provider::command::channel::follower::CommandChannelFollower;
 use sidekicks_provider::command::channel::prefix::{
-    Decision, GuestLaunch, Origin, PrefixPolicy, ProgramChange, Programs,
+    Decision, GuestLaunch, HookRead, Origin, PrefixPolicy, ProgramChange, Programs,
 };
 use sidekicks_provider::command::channel::records::{LineCapture, follow_channel_records};
 use sidekicks_provider::command::channel::{CommandChannel, command_channel_root};
@@ -23,6 +23,7 @@ use sidekicks_provider::command::running_set::RunningCommandSets;
 use sidekicks_provider::command::waiting_checks::InputWaitReader;
 use sidekicks_provider::command::wrapper::COMMAND_PROVIDER_VARIABLE;
 use sidekicks_provider::driver::command_sandbox::StepCommands;
+use sidekicks_provider::process_identity::ProviderProcessIdentity;
 use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
@@ -405,7 +406,8 @@ impl ClaudeCommandChannel {
         selected: Option<&str>,
         session: &str,
         permissions: &ClaudeFlagSettings,
-    ) -> io::Result<Option<Arc<dyn PrefixPolicy>>> {
+    ) -> io::Result<Option<impl FnOnce(ProviderProcessIdentity) -> Arc<dyn PrefixPolicy> + use<>>>
+    {
         if self
             .protected_program()
             .is_none_or(|path| selected != Some(path))
@@ -416,12 +418,16 @@ impl ClaudeCommandChannel {
             return Err(io::ErrorKind::PermissionDenied.into());
         };
         let driver = self.sandbox.clone().ok_or(io::ErrorKind::NotConnected)?;
-        Ok(Some(Arc::new(LaunchPolicy {
-            session: session.to_owned(),
-            driver,
-            programs: Programs::default(),
-            hooks: OnceLock::new(),
-        })))
+        let session = session.to_owned();
+        Ok(Some(move |process| {
+            Arc::new(LaunchPolicy {
+                session,
+                process,
+                driver,
+                programs: Programs::default(),
+                hooks: Mutex::default(),
+            }) as Arc<dyn PrefixPolicy>
+        }))
     }
 
     /// Bind only prefix decisions during a fork. Until adoption, ordinary command
@@ -451,16 +457,21 @@ impl ClaudeCommandChannel {
             .suspend_programs(process.pinned_process(), process.guest_key())
     }
 
-    /// Match the existing hook read to its launch pin without sending a second control.
-    pub(crate) fn note_hooks(
+    /// Close the startup hook exception on the same process and owning machine.
+    pub(crate) async fn end_prefix_startup(
         &self,
         process: &dyn ClaudeProcessChannel,
-        hooks: &[SessionProviderEventHook],
-    ) {
-        if self.protected_program().is_some() {
-            self.channel
-                .note_prefix_hooks(process.pinned_process(), process.guest_key(), hooks);
-        }
+        programs: &Programs,
+    ) -> io::Result<()> {
+        programs
+            .end_startup(&self.channel, process.guest_key())
+            .await
+    }
+
+    /// Match a hook catalog read to the originating launch and settings revision.
+    pub(crate) fn hook_read(&self, process: &dyn ClaudeProcessChannel) -> Option<HookRead> {
+        self.channel
+            .hook_read(process.pinned_process(), process.guest_key())
     }
 
     /// Binds the channel to the pinned provider process and follows its records into
@@ -551,24 +562,33 @@ fn environment_text(value: OsString) -> io::Result<String> {
 
 struct LaunchPolicy {
     session: String,
+    process: ProviderProcessIdentity,
     driver: Arc<dyn StepCommands>,
     programs: Programs,
-    hooks: OnceLock<Vec<(String, [u8; 32])>>,
+    hooks: Mutex<Vec<(String, [u8; 32])>>,
 }
 
 impl PrefixPolicy for LaunchPolicy {
+    fn process(&self) -> ProviderProcessIdentity {
+        self.process
+    }
+
     fn decide(&self, origin: Origin) -> Decision {
         match origin {
             Origin::Isolated => return Decision::Native,
             Origin::ProviderInput(input) => {
-                if input.session == self.session
-                    && self.hooks.get().is_none_or(|hooks| {
-                        hooks
-                            .iter()
-                            .any(|(event, line)| event == &input.event && line == &input.line)
-                    })
-                {
-                    return Decision::Hook;
+                if input.session == self.session {
+                    if self.programs.starting()
+                        && matches!(input.event.as_str(), "SessionStart" | "Setup")
+                    {
+                        return Decision::StartupHook;
+                    }
+                    if lock(&self.hooks)
+                        .iter()
+                        .any(|(event, line)| event == &input.event && line == &input.line)
+                    {
+                        return Decision::Hook;
+                    }
                 }
             }
             Origin::Other => {}
@@ -584,17 +604,15 @@ impl PrefixPolicy for LaunchPolicy {
     }
 
     fn note_hooks(&self, hooks: &[SessionProviderEventHook]) {
-        self.hooks.get_or_init(|| {
-            hooks
-                .iter()
-                .filter(|row| !row.disabled && row.hook_type.as_str() == "command")
-                .map(|row| {
-                    (
-                        row.event.as_str().to_owned(),
-                        *blake3::hash(row.command_text.as_str().as_bytes()).as_bytes(),
-                    )
-                })
-                .collect()
-        });
+        *lock(&self.hooks) = hooks
+            .iter()
+            .filter(|row| !row.disabled && row.hook_type.as_str() == "command")
+            .map(|row| {
+                (
+                    row.event.as_str().to_owned(),
+                    *blake3::hash(row.command_text.as_str().as_bytes()).as_bytes(),
+                )
+            })
+            .collect();
     }
 }

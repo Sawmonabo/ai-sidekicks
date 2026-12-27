@@ -35,12 +35,15 @@ use tokio_util::task::AbortOnDropHandle;
 use super::endpoint::{CommandEndpoint, CommandWatch, Watch};
 use super::guest::{Event, Operation};
 use super::memory::CommandMemoryLimit;
+use super::prefix::Permit;
 use crate::command::channel::{DaemonRequest, PartyId, PartyRecord, ReceivedRecord};
 use crate::command::running_set::{PromptAnswer, RunningCommandSets, WrapperCommand};
 use crate::command::waiting_checks::{InputWaitReader, WaitingChecks, WaitingState};
 use crate::port::command_capture::{
     CommandCapture, CommandWindowEnd, CommandWindowOpenError, CommandWindowStart,
 };
+
+use crate::process_identity::ProviderProcessIdentity;
 
 /// What the daemon holds of one wrapper while its command runs.
 struct FollowedWrapper {
@@ -74,6 +77,7 @@ enum WindowCall {
 struct FollowedHelper {
     wrapper: Option<PartyId>,
     _decision: Option<AbortOnDropHandle<()>>,
+    native: Option<([u8; 32], NotedWrapperCall, Permit)>,
     _process_end: Option<AbortOnDropHandle<()>>,
     following: u64,
 }
@@ -93,6 +97,15 @@ pub struct NotedWrapperCall {
 /// The provider's tool calls noted before the wrapper that runs each one starts, which a line's
 /// start pairs with.
 pub trait NotedWrapperCalls: Send + Sync {
+    /// Consume one uniquely identified pending call of this process. No command
+    /// text is released to the channel until both the note and isolation match.
+    fn take_native_wrapper(
+        &self,
+        session_id: SessionId,
+        process: ProviderProcessIdentity,
+        line: &[u8; 32],
+    ) -> Option<NotedWrapperCall>;
+
     /// Records a wrapper start for `line` in `session_id`, returning the tool call only when
     /// the provider's notes establish a unique match.
     fn pair_started_wrapper(&self, session_id: SessionId, line: &str) -> Option<NotedWrapperCall>;
@@ -203,30 +216,55 @@ impl RecordFollower {
         let session_id = self.session_id;
         let party = received.party;
         match received.record {
-            PartyRecord::Prefix { proof, .. } => {
+            PartyRecord::Prefix {
+                proof,
+                agent_line,
+                negotiation,
+            } => {
                 let Some(origin) = received.prefix else {
                     return;
                 };
                 let channel = Arc::clone(&self.channel);
-                let answer = tokio::spawn(async move {
-                    channel.answer_prefix(party, origin, proof).await;
+                let native = agent_line.and_then(|line| {
+                    let (process, permit) = channel.native_owner(origin)?;
+                    let notes = self.line_capture.noted_calls.as_ref()?;
+                    let call = notes.take_native_wrapper(session_id, process, &line)?;
+                    Some((line, call, permit))
                 });
-                self.follow_helper(party, None, Some(AbortOnDropHandle::new(answer)));
+                let permit = native.as_ref().map(|entry| entry.2);
+                let answer = tokio::spawn(async move {
+                    channel
+                        .answer_prefix(party, origin, proof, permit, negotiation)
+                        .await;
+                });
+                self.follow_helper(party, None, Some(AbortOnDropHandle::new(answer)), native);
             }
             PartyRecord::Starting {
                 command,
                 stdout_path,
                 process,
             } => {
-                self.helpers.remove(&party);
-                send_request(&self.channel, party, &DaemonRequest::Acknowledged {}).await;
+                let native = self.helpers.remove(&party).and_then(|helper| helper.native);
                 // Only an agent's own line pairs and is captured: a relayed command is captured by
                 // its relay, and a wrapper under another runs part of that one's command.
                 let is_line = !received.is_nested && process.is_none();
                 // Match only against this channel's notes, even if no capture is registered.
                 let notes = self.line_capture.noted_calls.as_ref().filter(|_| is_line);
-                let noted =
-                    notes.and_then(|calls| calls.pair_started_wrapper(session_id, &command));
+                let (noted, permit) = if received.prefix.is_some() {
+                    let Some((_, call, permit)) = native.filter(|(digest, ..)| {
+                        is_line && digest == blake3::hash(command.as_bytes()).as_bytes()
+                    }) else {
+                        send_request(&self.channel, party, &DaemonRequest::Stop {}).await;
+                        return;
+                    };
+                    (Some(call), Some(permit))
+                } else {
+                    (
+                        notes.and_then(|calls| calls.pair_started_wrapper(session_id, &command)),
+                        None,
+                    )
+                };
+                send_request(&self.channel, party, &DaemonRequest::Acknowledged {}).await;
                 let run_id = noted.as_ref().and_then(|call| call.executing_run_id);
                 // A nested wrapper inherits its command's budget, including the parent.
                 let limit = self
@@ -248,6 +286,7 @@ impl RecordFollower {
                         },
                         party,
                         Arc::clone(&self.channel),
+                        permit,
                         limit,
                     ))
                 } else {
@@ -256,10 +295,10 @@ impl RecordFollower {
                         // Other parties must still be able to stop or ask while the OS replies.
                         let channel = Arc::clone(&self.channel);
                         tokio::spawn(async move {
-                            release_command(&channel, party, Some(limit), owner).await;
+                            release_command(&channel, party, permit, Some(limit), owner).await;
                         });
                     } else {
-                        release_command(&self.channel, party, None, owner).await;
+                        release_command(&self.channel, party, permit, None, owner).await;
                     }
                     None
                 };
@@ -407,7 +446,7 @@ impl RecordFollower {
                     self.set
                         .prompt_opened(session_id, wrapper, party, prompt, is_masked, answer);
                 }
-                self.follow_helper(party, received.wrapper, None);
+                self.follow_helper(party, received.wrapper, None, None);
             }
         }
     }
@@ -417,6 +456,7 @@ impl RecordFollower {
         party: PartyId,
         wrapper: Option<PartyId>,
         decision: Option<AbortOnDropHandle<()>>,
+        native: Option<([u8; 32], NotedWrapperCall, Permit)>,
     ) {
         let (following, process_end) = self.watch_process_end(party);
         self.helpers.insert(
@@ -425,6 +465,7 @@ impl RecordFollower {
                 wrapper,
                 following,
                 _decision: decision,
+                native,
                 _process_end: process_end.map(AbortOnDropHandle::new),
             },
         );
@@ -567,6 +608,7 @@ impl Drop for RecordFollower {
 async fn release_command(
     channel: &CommandEndpoint,
     party: PartyId,
+    permit: Option<Permit>,
     limit: Option<CommandMemoryLimit>,
     owner: Option<CommandOwner>,
 ) {
@@ -578,6 +620,7 @@ async fn release_command(
         channel,
         party,
         &DaemonRequest::Go {
+            permit,
             memory_group,
             owner,
         },
@@ -596,6 +639,7 @@ fn open_window(
     start: CommandWindowStart,
     party: PartyId,
     channel: Arc<CommandEndpoint>,
+    permit: Option<Permit>,
     limit: Option<CommandMemoryLimit>,
 ) -> mpsc::UnboundedSender<WindowCall> {
     let (calls, mut waiting_calls) = mpsc::unbounded_channel();
@@ -605,7 +649,7 @@ fn open_window(
             run_id,
         });
         let opened = capture.open_window(start).await;
-        release_command(&channel, party, limit, owner).await;
+        release_command(&channel, party, permit, limit, owner).await;
         let window = match opened {
             Ok(window) => window,
             Err(CommandWindowOpenError::Refused(refusal)) => {
