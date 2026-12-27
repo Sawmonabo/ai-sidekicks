@@ -561,6 +561,7 @@ interface SessionConvertResponse {
 interface SessionConvertedPayload extends SessionConvertResponse {
   sessionId: SessionId;
   repoMountId: RepoMountId;
+  note?: string; // when files were skipped, the note queued for the agent (up to 1024 code points)
 }
 type SessionConvertSkipReason =
   | "repositoryHasFile"
@@ -570,10 +571,10 @@ type SessionConvertSkipReason =
 interface SessionConvertSkippedFile {
   path: string; // relative to the workspace
   reason: SessionConvertSkipReason;
+  artifactId?: ArtifactId; // the saved regular file in the held chat folder, if available
 }
 
-// SessionConversionSkippedFileList — session.conversion.skippedFile.list. The files a conversion
-// did not copy, a page at a time in the order of their path keys, every one on some page. A path
+// session.conversion.skippedFile.list pages through all skipped files in key order. A path
 // key is the path's stable bytes compared byte by byte: on macOS and Linux the path's own bytes, on
 // Windows its UTF-16 units as two little-endian bytes each, so the order follows no text collation
 // and a client keeps it as given. A session never converted, or one that copied every file,

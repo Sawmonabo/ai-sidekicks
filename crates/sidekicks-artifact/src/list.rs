@@ -10,7 +10,8 @@
 
 use std::sync::LazyLock;
 
-use rusqlite::{Connection, named_params};
+use rusqlite::{Connection, OptionalExtension as _, named_params};
+use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::artifacts::operations::{ArtifactListEntry, ArtifactListResponse};
 use sidekicks_contracts::plan::{PlanId, PlanState};
 use sidekicks_contracts::session::id::SessionId;
@@ -57,6 +58,35 @@ static FILE_ENTRIES_SQL: LazyLock<String> = LazyLock::new(|| {
   ORDER BY manifests.workspace_path, manifests.repo_mount_id"
     )
 });
+
+/// The newest saved version of a regular file in the session's held chat folder. Resolve a
+/// skipped path in the same snapshot as its conversion record, never against the bound project.
+pub fn saved_chat_file(
+    connection: &Connection,
+    session_id: SessionId,
+    path: &str,
+) -> rusqlite::Result<Option<ArtifactId>> {
+    connection
+        .prepare_cached(
+            "SELECT manifests.id, refs.media_type
+           FROM artifact_manifests AS manifests
+           JOIN artifact_payload_refs AS refs ON refs.manifest_id = manifests.id
+          WHERE manifests.repo_mount_id = (
+                    SELECT min(repo_mount_id) FROM managed_folder_holds
+                     WHERE session_id = ?1 HAVING count(*) = 1)
+            AND manifests.workspace_path = ?2
+          ORDER BY manifests.version_number DESC LIMIT 1",
+        )?
+        .query_row([session_id.text().as_str(), path], |row| {
+            if row.get::<_, String>(1)? == crate::chat_file_versions::FOLDER_MEDIA_TYPE {
+                Ok(None)
+            } else {
+                text_column(row, 0, |text| ArtifactId::new(&text)).map(Some)
+            }
+        })
+        .optional()
+        .map(Option::flatten)
+}
 
 /// The artifacts of `session_id`: its plans, then the files and folders of its chat folder. Fails
 /// with `session.notFound` for a session the daemon does not hold, and as the read fails.

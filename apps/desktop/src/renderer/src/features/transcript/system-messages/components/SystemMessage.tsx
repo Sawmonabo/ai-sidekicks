@@ -1,3 +1,5 @@
+import { CONVERSION_NOTE_LABEL } from "@ai-sidekicks/contracts/transcript/search";
+import { ConversionFiles } from "./ConversionFiles.js";
 import { OpenSettingsFile } from "#renderer/components/OpenSettingsFile/OpenSettingsFile.js";
 import type { ProviderPlaceRequest } from "@ai-sidekicks/contracts/provider/settings";
 import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
@@ -26,7 +28,7 @@ import { TranscriptRowLayout } from "../../components/TranscriptRowLayout/Transc
 import { TranscriptTime } from "../../components/TranscriptTime/TranscriptTime.js";
 import { flowCutHeightPx } from "../../rows/bodies/flow-cut.js";
 import { FullBody } from "../../rows/bodies/FullBody.js";
-import { briefSummaryKey } from "../content.js";
+import { briefSummaryKey, hasSummary } from "../content.js";
 import { SYSTEM_MESSAGE_BINDINGS } from "../kinds.js";
 import { type SystemMessageReading } from "../classifier.js";
 
@@ -56,9 +58,9 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
   const binding = SYSTEM_MESSAGE_BINDINGS[systemMessage.kind];
   const labelId = useId();
   const summaryId = useId();
-  const { summary } = systemMessage;
-  const openSummary = props.isSummaryOpen ? summary : undefined;
-  const isSummaryOpen = openSummary !== undefined;
+  const { summary, conversion } = systemMessage;
+  const expandable = hasSummary(systemMessage);
+  const isSummaryOpen = expandable && props.isSummaryOpen;
   return (
     <TranscriptRowLayout>
       {systemMessage.briefBy === undefined ? null : (
@@ -77,7 +79,7 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
             <ReviewerDecision block={systemMessage.block} />
           ) : systemMessage.parent !== undefined ? (
             <ForkedFrom parent={systemMessage.parent} label={systemMessage.label} />
-          ) : summary === undefined ? (
+          ) : !expandable ? (
             <span className="meridian-system-message__label">{systemMessage.label}</span>
           ) : (
             <SummaryButton
@@ -141,8 +143,24 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
       {systemMessage.lastLines === undefined ? null : (
         <pre className="meridian-system-message__last-lines">{systemMessage.lastLines}</pre>
       )}
-      {openSummary === undefined ? null : (
-        <SystemMessageSummary id={summaryId} labelId={labelId} summary={openSummary} />
+      {isSummaryOpen && (
+        <SystemMessageSummary id={summaryId} labelId={labelId}>
+          {conversion ? (
+            <ConversionFiles key={systemMessage.rowId} sessionId={conversion.sessionId} />
+          ) : (
+            <span>{summary}</span>
+          )}
+        </SystemMessageSummary>
+      )}
+      {conversion?.note !== undefined && (
+        <>
+          <div className="meridian-system-message__line">
+            <div className="meridian-system-message" data-tone="quiet">
+              <span className="meridian-system-message__label">{CONVERSION_NOTE_LABEL}</span>
+            </div>
+          </div>
+          <div className="meridian-system-message__detail">{conversion.note}</div>
+        </>
       )}
     </TranscriptRowLayout>
   );
@@ -194,7 +212,11 @@ function HandOverBrief(props: {
       {props.isOpen ? (
         <div id={summaryId}>
           <FullBody rowId={props.rowId} name="hand-over brief">
-            {(summary) => <SystemMessageSummary labelId={labelId} summary={summary} />}
+            {(summary) => (
+              <SystemMessageSummary labelId={labelId}>
+                <span>{summary}</span>
+              </SystemMessageSummary>
+            )}
           </FullBody>
         </div>
       ) : null}
@@ -256,13 +278,13 @@ function SideQuestion({
 }
 
 /**
- * The summary in the provider's own words, as plain text with its line breaks kept, in a panel cut
+ * The disclosure contents, as plain text with its line breaks kept, in a panel cut
  * at the share of the visible flow a call's output is cut at, which scrolls inside itself.
  */
 function SystemMessageSummary(props: {
   readonly id?: string;
   readonly labelId: string;
-  readonly summary: string;
+  readonly children: React.JSX.Element;
 }): React.JSX.Element {
   const scrollbarRef = useDrawOverlayScrollbar<HTMLDivElement>(undefined, {
     start: "on-first-interaction",
@@ -282,7 +304,7 @@ function SystemMessageSummary(props: {
     >
       {/* An element, not bare text: React writes a lone text child through `textContent`, which
           would delete the scrollbar drawn inside the box. */}
-      <span>{props.summary}</span>
+      {props.children}
     </div>
   );
 }

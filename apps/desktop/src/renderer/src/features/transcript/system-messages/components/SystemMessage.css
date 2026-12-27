@@ -81,6 +81,18 @@
   cursor: pointer;
 }
 
+.meridian-system-message__files {
+  display: grid;
+  gap: var(--meridian-space-1);
+  white-space: normal;
+}
+
+.meridian-system-message__files .meridian-clickable-word {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+
 /* The last lines a dead provider process printed, verbatim, in the mono face. */
 .meridian-system-message__last-lines {
   margin: 0;

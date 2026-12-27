@@ -24,11 +24,11 @@ export function hasDocumentReader(request: Pick<ArtifactRequest, "plan" | "mimeT
 export function useOpenArtifact(
   frameStore: WindowStore,
   session: SessionStore | undefined,
-): (request: ArtifactRequest) => void {
+): (request: ArtifactRequest, pane?: "file") => void {
   const bridge = usePlatformBridge();
   const current = useLatestRef({ frameStore, session });
   return useCallback(
-    (request) => {
+    (request, pane) => {
       const { sessionId, artifactId, name } = request;
       // A press can finish after its view was handed another session.
       if (
@@ -68,7 +68,10 @@ export function useOpenArtifact(
         } as const;
         frameStore.paneOpenRequests.request({
           sessionId,
-          address: shape === "chat" ? { kind: "file", entity } : { kind: "diff", entity },
+          address:
+            pane === "file" || shape === "chat"
+              ? { kind: "file", entity }
+              : { kind: "diff", entity },
           restoreFocus: request.restoreFocus,
         });
       }

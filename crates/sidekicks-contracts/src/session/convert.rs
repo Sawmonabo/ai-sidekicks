@@ -6,6 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::{IntoStaticStr, VariantArray};
 
+use crate::artifacts::id::ArtifactId;
 use crate::free_form_string::{FILE_PATH_MAX_LEN, FilesystemPath};
 use crate::jsonrpc::page::{PAGE_MAX_BYTES, fits_one_page};
 use crate::method::KeyedRequest;
@@ -16,7 +17,7 @@ use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::id::ClientUuid;
 use crate::wire::integer::{BoundedInt, SafeInt, count_bound};
 use crate::wire::list::BoundedVec;
-use crate::wire::text::pattern_text;
+use crate::wire::text::{FreeFormText, pattern_text};
 use crate::wire::{False, True};
 
 /// Converts a chat to a project. `path` is the folder the person typed; it travels as data and the
@@ -73,6 +74,14 @@ pub struct SessionConvertSkippedFile {
     pub path: FilesystemPath,
     /// Why it was not copied.
     pub reason: SessionConvertSkipReason,
+    /// The preserved file in the chat folder, absent for links and files without a saved version.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ArtifactId")]
+    pub artifact_id: Option<ArtifactId>,
 }
 
 /// How many of the workspace's files were copied into the repository and how many were not. A
@@ -89,6 +98,9 @@ pub struct SessionConvertResponse {
     pub skipped_count: SafeInt<0>,
 }
 
+/// A short message for the next provider input, also shown verbatim in the conversation.
+pub type ConversionNote = FreeFormText<1024>;
+
 /// The `session.converted` payload: the project the chat became, and the copy's outcome.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -101,6 +113,14 @@ pub struct SessionConvertedPayload {
     pub copied_count: SafeInt<0>,
     /// Files not copied.
     pub skipped_count: SafeInt<0>,
+    /// Which files stayed behind, only when the conversion skipped some files.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ConversionNote")]
+    pub note: Option<ConversionNote>,
 }
 
 /// The most skipped files one `session.conversion.skippedFile.list` page carries, and its default.

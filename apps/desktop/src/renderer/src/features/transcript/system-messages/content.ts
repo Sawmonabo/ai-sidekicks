@@ -1,3 +1,4 @@
+import type { SessionConvertedPayload } from "@ai-sidekicks/contracts/session/convert";
 import type { ProviderAccountId } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderPlaceRequest } from "@ai-sidekicks/contracts/provider/settings";
 import type { LeadTurnRetry } from "@ai-sidekicks/contracts/run/queue";
@@ -36,6 +37,7 @@ export interface SystemMessageContent {
       }
     >;
   };
+  readonly conversion?: SessionConvertedPayload;
   readonly sweptFrom?: WorktreeId;
   readonly label: string;
   readonly block?: ReviewerBlock;
@@ -57,6 +59,11 @@ export interface SystemMessageContent {
   readonly lastLines?: string;
   readonly summary?: string | undefined;
   readonly file?: { readonly ref: FilePathRef; readonly line: number | undefined };
+}
+
+/** Receipts fold the file list only when there are skipped paths to show. */
+export function hasSummary(message: SystemMessageContent): boolean {
+  return message.summary !== undefined || (message.conversion?.skippedCount ?? 0) > 0;
 }
 
 /** The brief and the loss list on one switch event fold independently. */

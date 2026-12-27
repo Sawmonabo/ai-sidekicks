@@ -1,4 +1,5 @@
-import { useCallback, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
+import type { SubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import type { ReviewMenu } from "../panes.js";
 import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
@@ -24,6 +25,7 @@ export function useReviewMenu(
   store: SessionStore | undefined,
   entry: SessionListEntry | undefined,
   isDirectoryCurrent: (() => boolean) | undefined,
+  copies: SubjectScopedState<boolean>,
 ): ReviewMenu {
   const button = useRef<HTMLButtonElement>(null);
   const project = projectOfSession(useProjectList(projectListFeedFor(bridge)), entry);
@@ -66,43 +68,44 @@ export function useReviewMenu(
             ? "Nothing changed in this worktree yet."
             : undefined;
   const open = useCallback(
-    async (requestNumber?: number) => {
+    async (destination: Parameters<typeof openReview>[4]) => {
       if (!store || !sessionId || !canReview()) return;
       const owner = scope.openRound();
       const { lastOpened, focusedPaneId } = layout.snapshot();
       const { sessionsTrackList, isModalDialogOpen } = frame.getState();
       const document = button.current?.ownerDocument;
       const origin = document?.activeElement;
-      const refusal = await openReview(
-        bridge,
-        store,
-        frame,
-        owner.signal,
-        requestNumber === undefined ? "resume" : { requestNumber },
-        {
-          isCurrent: () => {
-            const latest = layout.snapshot();
-            if (
-              !owner.isCurrent ||
-              !canReview() ||
-              frame.getState().sessionsTrackList !== sessionsTrackList ||
-              latest.lastOpened !== lastOpened ||
-              (focusedPaneId !== undefined && latest.focusedPaneId !== focusedPaneId)
-            )
-              return false;
-            return (
-              document?.activeElement === origin ||
-              (isModalDialogOpen && (!origin?.isConnected || origin === document?.body))
-            );
-          },
-          restoreFocus: () => button.current?.focus({ preventScroll: true }),
-          refresh,
+      const refusal = await openReview(bridge, store, frame, owner.signal, destination, {
+        isCurrent: () => {
+          const latest = layout.snapshot();
+          if (
+            !owner.isCurrent ||
+            !canReview() ||
+            frame.getState().sessionsTrackList !== sessionsTrackList ||
+            latest.lastOpened !== lastOpened ||
+            (focusedPaneId !== undefined && latest.focusedPaneId !== focusedPaneId)
+          )
+            return false;
+          return (
+            document?.activeElement === origin ||
+            (isModalDialogOpen && (!origin?.isConnected || origin === document?.body))
+          );
         },
-      );
+        restoreFocus: () => button.current?.focus({ preventScroll: true }),
+        refresh,
+      });
       if (owner.isCurrent && canReview()) frame.reportAct("open Review", refusal, sessionId);
     },
     [store, sessionId, bridge, canReview, frame, layout, refresh, scope],
   );
+  const { value: pending, publish } = copies;
+  useEffect(() => {
+    if (!pending) return;
+    if (store && isCommandTarget && entry?.shape === "chat") return;
+    publish(false);
+    if (isCommandTarget && canReview()) void open("changes");
+  }, [pending, publish, store, isCommandTarget, entry, canReview, open]);
+
   const toggle = useCallback(() => {
     if (reason !== undefined || !canReview()) return;
     if (retry) {
@@ -117,7 +120,7 @@ export function useReviewMenu(
           (pane.entity?.kind === "workspace" || pane.entity?.kind === "worktree"),
       );
     if (pane) layout.close(pane.paneId);
-    else void open();
+    else void open("resume");
   }, [reason, retry, layout, open, canReview]);
   const words = requestWords(host.hostKind);
   return useMemo(
@@ -129,7 +132,7 @@ export function useReviewMenu(
       run: toggle,
       request: newest && {
         label: `${words.short} ${words.prefix}${newest.number}`,
-        open: () => void open(newest.number),
+        open: () => void open({ requestNumber: newest.number }),
       },
     }),
     [summary, reason, failure, retry, toggle, newest, words.short, words.prefix, open],

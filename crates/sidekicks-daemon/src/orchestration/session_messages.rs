@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 
 use sidekicks_artifact::staging::StagedAttachmentStore;
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::SessionMessageState;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
@@ -25,6 +26,7 @@ use sidekicks_std::scheduler::armed_instant::ArmedInstant;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::log_service::EventLogService;
 use sidekicks_store::events::session::appender::SessionEventAppender;
+use sidekicks_store::events::session::followers::FollowerAttachment;
 use tokio::sync::{Mutex, broadcast};
 use tokio_util::sync::CancellationToken;
 
@@ -85,6 +87,8 @@ pub(crate) struct SessionMessageService {
     pub(crate) waits: SessionWaitStore,
     pending: PendingCalls,
     notes: notes::PendingNotes,
+    // Mark notes only after the conversion commits, even if the requester has disconnected.
+    _conversions: FollowerAttachment,
     incoming: broadcast::Sender<SessionId>,
     own: Weak<Self>,
 }
@@ -127,6 +131,18 @@ impl SessionMessageService {
             arming: Mutex::new(()),
             pending: PendingCalls::default(),
             notes: notes::PendingNotes::default(),
+            _conversions: {
+                let messages: Weak<Self> = own.clone();
+                database.followers.follow_all(move |event| {
+                    if event.envelope.event_type() == SessionEventType::SessionConverted
+                        && event.envelope.payload().contains_key("note")
+                        && let Some(messages) = messages.upgrade()
+                    {
+                        messages.notes.mark(event.envelope.session_id());
+                    }
+                    Ok(())
+                })
+            },
             incoming: broadcast::channel(64).0,
             own: own.clone(),
         });

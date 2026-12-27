@@ -73,7 +73,12 @@ ts_constants! {
         SessionEventType::AgentRunRecoveryStepsAdded,
         SessionEventType::AgentRunFailed,
         SessionEventType::SessionSweptToCheckout,
+        SessionEventType::SessionConverted,
     ];
+    /// The chat's conversion receipt, followed by its copy counts.
+    pub const CONVERTED_TO_PROJECT_LABEL: &str = "Converted to project";
+    /// The words queued for the next provider input after a conversion left files behind.
+    pub const CONVERSION_NOTE_LABEL: &str = "Note to the sidekick";
     /// The interruption labels used by the conversation and its search.
     pub const TURN_INTERRUPTED_LABEL: &str = "Turn interrupted";
     /// How an interruption names one running child after the count.

@@ -1,6 +1,8 @@
 // The open session owns its saved panes. Their read and save failures go to diagnostics while
 // the pane layout keeps the arrangement on screen, including unsaved changes.
 
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
+import { payloadOf } from "#renderer/store/session/entities/vocabulary.js";
 import { ConversationLockContext } from "#renderer/hooks/useConversationLock.js";
 import { createElement, useCallback, useMemo, useSyncExternalStore } from "react";
 
@@ -154,8 +156,32 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
   // Subscription routing follows the known session, even between complete listings.
   const isChat = lastEntry?.shape === "chat";
   const isReadOnly = lastEntry !== undefined && !canEditSession(lastEntry);
+  // Keep the live transition until the directory also shows the project. Restored history
+  // and a repair already start as a project and must not open another pane.
+  const copies = useSubjectScopedState(sessionStore ?? props.frameStore, sessionId, () => false);
+  const { publish: showCopies } = copies;
+  const subscribe = useCallback(
+    (notify: () => void) => {
+      if (!sessionStore) return () => undefined;
+      return sessionStore.readable.subscribe((state, previous) => {
+        if (
+          previous.shape === "chat" &&
+          state.shape === "project" &&
+          previous.degradedCause === undefined &&
+          state.degradedCause === undefined &&
+          state.cursor > previous.cursor &&
+          state.lastAdmittedEvents.some(
+            (event) => (payloadOf(event, "session.converted")?.copiedCount ?? 0) > 0,
+          )
+        )
+          showCopies(true);
+        notify();
+      });
+    },
+    [sessionStore, showCopies],
+  );
   const workflowDefinitionId = useSyncExternalStore(
-    sessionStore?.readable.subscribe ?? subscribeToNothing,
+    subscribe,
     () => sessionStore?.snapshot().workflowDefinitionId ?? lastEntry?.workflowDefinitionId,
   );
   const isWorkflow = workflowDefinitionId !== undefined;
@@ -200,6 +226,7 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
     isReadOnly ? undefined : sessionStore,
     entry,
     isDirectoryCurrent,
+    copies,
   );
   const controls = useMemo<SessionPaneControls | undefined>(
     () =>
@@ -355,10 +382,6 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
 
 /** The transcript's identity as a pane, the one the conversation mounts. */
 const CONVERSATION_PANE_ID = "conversation";
-
-function subscribeToNothing(): () => void {
-  return () => undefined;
-}
 
 /** The open composer, drawn from its own render so a throw in the renderer lands in its boundary. */
 function OpenComposer(

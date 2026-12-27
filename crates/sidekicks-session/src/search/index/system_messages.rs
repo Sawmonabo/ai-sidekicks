@@ -108,6 +108,23 @@ pub(super) fn message_text(
                 exit["outputTail"].as_str(),
             )
         }
+        SessionEventType::SessionConverted => {
+            let copied = event["copiedCount"].as_u64()?;
+            let skipped = event["skippedCount"].as_u64()?;
+            let unit = if copied == 1 { "file" } else { "files" };
+            let mut label = format!(
+                "{} · {} {unit} copied",
+                words::CONVERTED_TO_PROJECT_LABEL,
+                numbers.count(copied)
+            );
+            if skipped > 0 {
+                label.push_str(&format!(" · {} not copied", numbers.count(skipped)));
+            }
+            if let Some(note) = text("note") {
+                label.push_str(&format!("\n{}\n{note}", words::CONVERSION_NOTE_LABEL));
+            }
+            label
+        }
         SessionEventType::SessionSweptToCheckout => words::SWEPT_TO_CHECKOUT_LABEL.into(),
         _ => return None,
     })

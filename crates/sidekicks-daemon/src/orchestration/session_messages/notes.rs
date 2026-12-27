@@ -1,7 +1,6 @@
 //! A send's later results travel with the sender's next provider input. The durable queue is
 //! written with the event. Only the senders that have work need a read at a tool boundary.
 
-use sidekicks_session::messaging::paused_queue::MessageSource;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -11,10 +10,12 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::SessionMessageState;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::port::session_message_reading_publisher::DeliveryNotes;
+use sidekicks_session::messaging::delivery_note;
+use sidekicks_session::messaging::paused_queue::MessageSource;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 use sidekicks_store::database::stored_column::text_column;
 
 use super::SessionMessageService;
@@ -40,7 +41,7 @@ impl PendingNotes {
         lock(&self.senders).contains_key(&session_id)
     }
 
-    fn mark(&self, session_id: SessionId) {
+    pub(super) fn mark(&self, session_id: SessionId) {
         lock(&self.senders).entry(session_id).or_default().revision += 1;
     }
 
@@ -83,16 +84,10 @@ impl SessionMessageService {
                 reason: reason.map(str::to_owned),
             },
         };
-        Some(WriteStatement {
-            sql: Cow::Borrowed(
-                "INSERT INTO session_delivery_notes (session_id, note) VALUES (@sessionId, @note)",
-            ),
-            bindings: StatementBindings::Named(vec![
-                text_binding("@sessionId", context.source.peer_id()?.text().as_str()),
-                text_binding("@note", &result.to_string()),
-            ]),
-            expected_row_count: Some(1),
-        })
+        Some(delivery_note(
+            context.source.peer_id()?,
+            &result.to_string(),
+        ))
     }
 
     /// Make a committed note visible without waking the sender.

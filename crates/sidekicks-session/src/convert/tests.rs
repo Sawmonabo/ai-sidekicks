@@ -339,11 +339,14 @@ impl Fixture {
             pages += 1;
             let page = self
                 .conversion
-                .list_skipped_files(&SessionConversionSkippedFileListRequest {
-                    session_id: session_id(),
-                    after_cursor: after_cursor.take(),
-                    limit: None,
-                })
+                .list_skipped_files(
+                    &SessionConversionSkippedFileListRequest {
+                        session_id: session_id(),
+                        after_cursor: after_cursor.take(),
+                        limit: None,
+                    },
+                    |_, _, _| Ok(None),
+                )
                 .await
                 .expect("a page is read");
             match page {
@@ -477,5 +480,6 @@ fn skipped(path: &str, reason: SessionConvertSkipReason) -> SessionConvertSkippe
     SessionConvertSkippedFile {
         path: FilesystemPath::new(path.to_owned()).expect("a wire path"),
         reason,
+        artifact_id: None,
     }
 }

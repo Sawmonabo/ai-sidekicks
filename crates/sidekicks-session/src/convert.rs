@@ -73,8 +73,8 @@ mod staging;
 /// The statements the conversion's reads keep prepared on each read connection: the session's
 /// facts, the conversion a key runs under, a session's stopped conversion, every stopped
 /// conversion, the files a conversion dealt with, its counts, a page of its skipped files and
-/// whether the session exists.
-pub const SESSION_CONVERSION_STATEMENT_CAPACITY: usize = 8;
+/// whether the session exists, plus the preserved version of a skipped file.
+pub const SESSION_CONVERSION_STATEMENT_CAPACITY: usize = 9;
 
 const SELECT_SESSION_FACTS_SQL: &str =
     "SELECT shape, state, place FROM sessions WHERE id = @session_id";
@@ -508,6 +508,9 @@ impl SessionConversion {
             repo_mount_id,
             copied_count: counts.copied_count,
             skipped_count: counts.skipped_count,
+            note: self
+                .conversion_note(session_id, counts.skipped_count.get())
+                .await?,
         })
         .await?;
         Ok(counts)
@@ -738,9 +741,13 @@ impl SessionConversion {
     ) -> Result<(), SessionConversionError> {
         let session_id = payload.session_id;
         let repo_mount_id = payload.repo_mount_id;
+        let note = payload
+            .note
+            .as_ref()
+            .map(|note| crate::messaging::delivery_note(session_id, note.as_str()));
         let draft =
             SessionEventDraft::of_session(session_id, &SessionEvent::SessionConverted(payload))?;
-        let linkage = SessionEventLinkage {
+        let mut linkage = SessionEventLinkage {
             transactional_prelude: vec![
                 WriteStatement {
                     sql: Cow::Borrowed(OPEN_CHAT_SQL.as_str()),
@@ -761,6 +768,7 @@ impl SessionConversion {
             ],
             ..SessionEventLinkage::default()
         };
+        linkage.transactional_prelude.extend(note);
         match self.appender.append(draft, linkage).await {
             Ok(_receipt) => Ok(()),
             Err(error) if error.refused_statement_index() == Some(OPEN_CHAT_GUARD_INDEX) => {

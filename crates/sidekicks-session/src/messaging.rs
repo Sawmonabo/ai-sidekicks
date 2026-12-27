@@ -3,8 +3,12 @@
 //! session set. Each is a plain store over its table; the services that deliver, wake and remind
 //! read them, and nothing here holds a timer or a task.
 
+use std::borrow::Cow;
+
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::connection::read_pool::DatabaseReadError;
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::writer::WriteError;
 
 use crate::directory::lookups::SessionWriteError;
@@ -15,6 +19,20 @@ pub mod reminders;
 pub mod schema;
 pub mod waits;
 pub mod webhooks;
+
+/// Queue a note with its source event. A provider takes it with the next input to this session.
+pub fn delivery_note(session_id: SessionId, note: &str) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(
+            "INSERT INTO session_delivery_notes (session_id, note) VALUES (@sessionId, @note)",
+        ),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@sessionId", session_id.text().as_str()),
+            text_binding("@note", note),
+        ]),
+        expected_row_count: Some(1),
+    }
+}
 
 /// Why a messaging store did not read or keep what it was asked; a refused write keeps nothing.
 #[derive(Debug, thiserror::Error)]

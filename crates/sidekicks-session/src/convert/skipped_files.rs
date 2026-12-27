@@ -2,24 +2,28 @@
 //! A page's cursor is the key of the last file it carried, written as base64url without padding, so
 //! a client reads nothing into it.
 
+use std::ffi::OsStr;
 use std::sync::LazyLock;
 
 use base64::Engine as _;
 use base64::alphabet::URL_SAFE;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
-use rusqlite::named_params;
+use rusqlite::{Connection, named_params};
+use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
 use sidekicks_contracts::jsonrpc::page::{PAGE_MAX_BYTES, count_entries_fitting_one_frame};
 use sidekicks_contracts::session::convert::{
-    SESSION_CONVERT_SKIPPED_FILE_PAGE_LIMIT_MAX, SessionConversionSkippedFileListRequest,
-    SessionConversionSkippedFileListResponse, SessionConvertSkippedFile,
-    SessionConvertSkippedFileCursor, SessionConvertSkippedFilesContinuing,
-    SessionConvertSkippedFilesTerminal,
+    ConversionNote, SESSION_CONVERT_SKIPPED_FILE_PAGE_LIMIT_MAX,
+    SessionConversionSkippedFileListRequest, SessionConversionSkippedFileListResponse,
+    SessionConvertSkipReason, SessionConvertSkippedFile, SessionConvertSkippedFileCursor,
+    SessionConvertSkippedFilesContinuing, SessionConvertSkippedFilesTerminal,
 };
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::{False, True};
 use sidekicks_ipc::not_found::session::session_not_found;
+use sidekicks_platforms::os_text_stable_bytes;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::schema::session_directory::ConvertedFileOutcome;
 use sidekicks_store::database::stored_column::{closed_word, text_column};
@@ -49,13 +53,73 @@ static SELECT_SKIPPED_FILES_PAGE_SQL: LazyLock<String> = LazyLock::new(|| {
 });
 
 impl SessionConversion {
+    // Name whole entries from one bounded page. Quote names as data, even for a path with
+    // embedded line breaks. The same words go to the conversation and the provider.
+    pub(super) async fn conversion_note(
+        &self,
+        session_id: SessionId,
+        skipped: u64,
+    ) -> Result<Option<ConversionNote>, SessionConversionError> {
+        if skipped == 0 {
+            return Ok(None);
+        }
+        let page = self
+            .list_skipped_files(
+                &SessionConversionSkippedFileListRequest {
+                    session_id,
+                    after_cursor: None,
+                    limit: None,
+                },
+                |_, _, _| Ok(None),
+            )
+            .await?;
+        let files = match &page {
+            SessionConversionSkippedFileListResponse::Continuing(page) => page.files.as_slice(),
+            SessionConversionSkippedFileListResponse::Terminal(page) => page.files.as_slice(),
+        };
+        const NAME_BYTES: usize = 900;
+        let mut names = Vec::new();
+        let mut length = 0;
+        for file in files {
+            let path = file.path.as_str();
+            let mut name = serde_json::to_string(path).expect("a path is text");
+            if names.is_empty() && name.len() + 2 > NAME_BYTES {
+                // Even a deeply nested path should identify the file in a short note.
+                if let Some((_, leaf)) = path.rsplit_once('/') {
+                    name = serde_json::to_string(&format!("…/{leaf}")).expect("a name is text");
+                }
+            }
+            length += name.len() + 2;
+            if length > NAME_BYTES {
+                break;
+            }
+            names.push(name);
+        }
+        let named = u64::try_from(names.len()).expect("one page fits in a count");
+        let remaining = skipped.saturating_sub(named);
+        let files = match (names.is_empty(), remaining) {
+            (true, 1) => "One file".to_owned(),
+            (true, _) => format!("{skipped} files"),
+            (_, 0) => names.join(", "),
+            (_, _) => format!("{} and {remaining} more", names.join(", ")),
+        };
+        let note = format!(
+            "{files} stayed in the chat folder. Conversion left the project unchanged at those paths."
+        );
+        Ok(Some(
+            ConversionNote::new(note).expect("the names and count leave room for the note"),
+        ))
+    }
+
     /// `session.conversion.skippedFile.list`: one page of the files the session's conversion did
     /// not copy, in key order, each with its reason, cut at the page limit or the page's byte
     /// budget, whichever comes first. A session never converted, or one whose conversion copied
-    /// every file, answers an empty last page. Refuses `session.notFound`.
+    /// every file, answers an empty last page. `saved_file` resolves preserved versions inside
+    /// this same snapshot, before the byte cut. Refuses `session.notFound`.
     pub async fn list_skipped_files(
         &self,
         request: &SessionConversionSkippedFileListRequest,
+        saved_file: fn(&Connection, SessionId, &str) -> rusqlite::Result<Option<ArtifactId>>,
     ) -> Result<SessionConversionSkippedFileListResponse, SessionConversionError> {
         let session_id = request.session_id;
         let limit = request
@@ -84,11 +148,31 @@ impl SessionConversion {
                             "@row_count": row_count,
                         },
                         |row| {
+                            let key = row.get::<_, Vec<u8>>(0)?;
+                            let path = text_column(row, 1, FilesystemPath::new)?;
+                            let reason = text_column(row, 2, closed_word)?;
+                            // A native path or a guest path can have a lossy display spelling.
+                            // Never select another file whose text happens to match.
+                            let shown = path.as_str();
+                            let exact = key.as_slice() == shown.as_bytes()
+                                || os_text_stable_bytes(OsStr::new(shown)).as_ref()
+                                    == key.as_slice();
+                            let artifact_id = if exact
+                                && matches!(
+                                    reason,
+                                    SessionConvertSkipReason::RepositoryHasFile
+                                        | SessionConvertSkipReason::RepositoryPathNotAFolder
+                                ) {
+                                saved_file(&snapshot, session_id, path.as_str())?
+                            } else {
+                                None
+                            };
                             Ok((
-                                row.get::<_, Vec<u8>>(0)?,
+                                key,
                                 SessionConvertSkippedFile {
-                                    path: text_column(row, 1, FilesystemPath::new)?,
-                                    reason: text_column(row, 2, closed_word)?,
+                                    path,
+                                    reason,
+                                    artifact_id,
                                 },
                             ))
                         },

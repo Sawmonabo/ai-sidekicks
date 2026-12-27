@@ -13,6 +13,7 @@ import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { sessionDirectoryFeeds } from "#renderer/store/session/directory/feeds.js";
+import { useSessionDirectory } from "#renderer/store/session/directory/useSessionDirectory.js";
 import { canConvertSession, listedSessionOf } from "#renderer/store/session/directory/state.js";
 
 /** What the form converts and how it closes. */
@@ -25,6 +26,10 @@ export interface ConvertToProjectFormProps {
 
 /** The conversion form starts with the destination of a drop, if any. */
 export function ConvertToProjectForm(props: ConvertToProjectFormProps): React.JSX.Element {
+  return <ConversionFields key={JSON.stringify([props.sessionId, props.initialPath])} {...props} />;
+}
+
+function ConversionFields(props: ConvertToProjectFormProps): React.JSX.Element {
   const [path, setPath] = useState(props.initialPath ?? "");
   const [refusal, setRefusal] = useState<ExtendedRefusal | undefined>(undefined);
   const [isConverting, setIsConverting] = useState(false);
@@ -33,7 +38,7 @@ export function ConvertToProjectForm(props: ConvertToProjectFormProps): React.JS
   const warningId = useId();
   const field = useRef<HTMLInputElement>(null);
   const feed = sessionDirectoryFeedFor(props.bridge);
-  const directory = sessionDirectoryFeeds.stateOf(feed);
+  const directory = useSessionDirectory(feed);
   const session = listedSessionOf(directory, props.sessionId);
   const canConvert =
     !isConverting &&
@@ -62,6 +67,7 @@ export function ConvertToProjectForm(props: ConvertToProjectFormProps): React.JS
         if (!canConvert || !sessionDirectoryFeeds.isCurrent(feed, directory)) {
           return;
         }
+        const submittedField = field.current;
         setIsConverting(true);
         setRefusal(undefined);
         void callDaemon(props.bridge, "session.convert", {
@@ -69,6 +75,9 @@ export function ConvertToProjectForm(props: ConvertToProjectFormProps): React.JS
           path,
           clientIdempotencyKey: idempotencyKey,
         }).then((reply) => {
+          // The committed event can already have moved this row to its project. Only the
+          // still-mounted form owns this reply. The transcript owns the durable receipt.
+          if (!submittedField || submittedField !== field.current) return;
           setIsConverting(false);
           if (reply.status === "refused") {
             setRefusal(reply.refusal);

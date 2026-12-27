@@ -1,3 +1,4 @@
+import { CONVERSION_NOTE_LABEL } from "@ai-sidekicks/contracts/transcript/search";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 import { SEND_FAILED_ROW_TYPE, type SystemMessageContent } from "./content.js";
 import {
@@ -96,9 +97,10 @@ export function systemMessageLinesOf(
   systemMessage: SystemMessageReading,
   isSummaryOpen: boolean,
 ): readonly string[] {
-  const { label, commit, aside } = systemMessage;
+  const { label, commit, aside, conversion } = systemMessage;
   return [
     commit === undefined ? label : `${label} · ${commit.shortId} · ${commit.subject}`,
+    ...(conversion?.note === undefined ? [] : [CONVERSION_NOTE_LABEL, conversion.note]),
     ...(aside === undefined ? [] : [aside.question, aside.answer]),
     ...(systemMessage.detail === undefined ? [] : [systemMessage.detail]),
     ...(systemMessage.lastLines === undefined ? [] : [systemMessage.lastLines]),

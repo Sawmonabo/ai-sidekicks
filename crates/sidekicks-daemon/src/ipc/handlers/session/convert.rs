@@ -29,7 +29,12 @@ pub(crate) fn register_session_convert(
     registry.register::<SessionConversionSkippedFileList, _>(
         move |request: SessionConversionSkippedFileListRequest, _context: HandlerContext| {
             let conversion = Arc::clone(&conversion);
-            async move { Ok(conversion.list_skipped_files(&request).await?) }.boxed()
+            async move {
+                Ok(conversion
+                    .list_skipped_files(&request, sidekicks_artifact::list::saved_chat_file)
+                    .await?)
+            }
+            .boxed()
         },
     )
 }

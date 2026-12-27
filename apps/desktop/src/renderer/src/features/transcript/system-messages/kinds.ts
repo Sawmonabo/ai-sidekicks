@@ -1,9 +1,11 @@
+import type { SessionConvertedPayload } from "@ai-sidekicks/contracts/session/convert";
 import type { PlanHandOffCompletedPayload } from "@ai-sidekicks/contracts/plan";
 import {
   CAPTURES_LEFT_BEHIND_LABEL,
   CHILDREN_INTERRUPTED_LABEL,
   CHILDREN_STOPPED_LABEL,
   COMPACTION_LABEL,
+  CONVERTED_TO_PROJECT_LABEL,
   CONVERSATION_RELOADED_LABEL,
   FAST_OUTPUT_UNAVAILABLE_LABEL,
   OUTPUT_SPEED_CHANGED_LABEL,
@@ -178,6 +180,7 @@ export type SystemMessageKind =
   | "provider-restarted"
   | "provider-crash-loop"
   | "settings-ignored"
+  | "converted"
   | "swept-to-checkout"
   | "main-checkout-operation"
   | "worktree-rebuilt"
@@ -724,6 +727,17 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
         label: settingsIgnoredWords(notice, provider, context.places),
         ...(ref === undefined ? {} : { file: { ref, line: notice.line } }),
       };
+    },
+  },
+  converted: {
+    wireType: "session.converted",
+    tone: "quiet",
+    read: (row) => {
+      const conversion = row.payload as unknown as SessionConvertedPayload;
+      const { copiedCount, skippedCount } = conversion;
+      const copied = `${quantity(copiedCount, "file")} copied`;
+      const skipped = skippedCount === 0 ? "" : ` · ${formatCount(skippedCount)} not copied`;
+      return { label: `${CONVERTED_TO_PROJECT_LABEL} · ${copied}${skipped}`, conversion };
     },
   },
   "swept-to-checkout": {
