@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
-use sidekicks_agent::definition::pack::qualified_name;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
@@ -145,7 +144,13 @@ impl AgentBridge {
                     run_id,
                     parent,
                     state,
-                    name: qualified_name(&agent.binding.provider_name, agent.name.as_str()),
+                    // A pack alias may now name a different definition. Only the handle
+                    // addresses this conversation once its first admission has committed.
+                    name: format!(
+                        "{} ({})",
+                        agent.name.as_str().escape_debug(),
+                        agent.binding.provider_name
+                    ),
                 })
             })
             .await

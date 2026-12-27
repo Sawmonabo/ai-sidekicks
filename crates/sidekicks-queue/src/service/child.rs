@@ -680,7 +680,11 @@ impl RunQueue {
             let mut agent = resolve_agent(
                 &self.pool,
                 &self.providers,
-                AgentResolutionTarget::Run(session_id, Some(definition)),
+                if task.is_some() {
+                    AgentResolutionTarget::Bridge(session_id, definition)
+                } else {
+                    AgentResolutionTarget::Run(session_id, Some(definition))
+                },
                 binding,
             )
             .await

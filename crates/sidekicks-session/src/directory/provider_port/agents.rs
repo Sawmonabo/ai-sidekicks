@@ -1,6 +1,6 @@
 //! Native helper definitions shared by a provider start and a session vocabulary read.
 
-use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::provider::driver::commands::ProviderCommandBinding;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::session_control::SubagentDefinition;
 use sidekicks_provider::driver::session_pack::NativeAgentRead;
@@ -13,7 +13,7 @@ pub async fn read_spawn_subagent_definitions(
     pool: &DatabaseReadPool,
     providers: &sidekicks_provider::driver::registry::ProviderRegistry,
     session_id: SessionId,
-    provider: &ProviderId,
+    binding: ProviderCommandBinding,
     purpose: NativeAgentRead,
 ) -> Result<Vec<SubagentDefinition>, sidekicks_provider::driver::contract::error::DriverError> {
     use sidekicks_provider::driver::contract::error::DriverError;
@@ -29,12 +29,7 @@ pub async fn read_spawn_subagent_definitions(
         .require_port()
         .map_err(|error| DriverError::Internal(Box::new(error)))?;
     packs
-        .native_agents(
-            session_id,
-            provider.clone(),
-            folder.unwrap_or_default(),
-            purpose,
-        )
+        .native_agents(session_id, binding, folder.unwrap_or_default(), purpose)
         .await
 }
 

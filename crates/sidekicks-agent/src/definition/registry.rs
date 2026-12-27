@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use sidekicks_contracts::agent::definition::refusal::AgentDefinitionUpdateRefusedDetails;
 use sidekicks_contracts::agent::definition::{
-    AgentDefinitionListEntry, AgentDefinitionOrigin, AgentDefinitionScope,
+    AgentDefinitionId, AgentDefinitionListEntry, AgentDefinitionOrigin, AgentDefinitionScope,
 };
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -142,27 +143,48 @@ impl DefinitionRegistry {
         })
     }
 
+    /// Pair the published names with the settled records of this project and distribution.
+    /// No registry write can change a binding between the two reads.
+    pub(super) async fn session_entries(
+        &self,
+        session_id: SessionId,
+    ) -> Result<(Vec<StoredDefinition>, Entries), AgentDefinitionStoreError> {
+        let _guard = self.writes.lock().await;
+        let rows = AgentDefinitionStore::list(&self.store.pool, Some(session_id)).await?;
+        Ok((rows, self.entries.borrow().clone()))
+    }
+
+    fn published(&self, id: AgentDefinitionId) -> Result<AgentDefinitionListEntry, HandlerError> {
+        self.entries
+            .borrow()
+            .iter()
+            .find(|entry| entry.definition_id == id)
+            .cloned()
+            .ok_or_else(|| refused(AgentDefinitionRefusal::NotFound { definition_id: id }))
+    }
+
     async fn publish(&self) -> Result<(), HandlerError> {
-        let rows = AgentDefinitionStore::list(&self.store.pool, None)
+        let mut rows = AgentDefinitionStore::list(&self.store.pool, None)
             .await
             .map_err(store_error)?;
         let roots = self.roots().await?;
         let guests = self.library.guest_homes().await;
         let visibility = self.library.visibility();
         let mut names = transfer::DefinitionNames::from_rows(&rows);
+        rows.retain(|row| {
+            row.place
+                .distribution
+                .as_ref()
+                .is_none_or(|place| guests.iter().any(|(p, _)| p == place))
+                && (row.place.project_id.is_none()
+                    || roots.iter().any(|root| {
+                        root.place == row.place
+                            && (row.is_orphaned || root.contains(&row.source_path))
+                    }))
+        });
+        let mut forms = super::pack::call_forms(self.library.providers(), &rows);
         let entries = rows
             .into_iter()
-            .filter(|row| {
-                row.place
-                    .distribution
-                    .as_ref()
-                    .is_none_or(|place| guests.iter().any(|(p, _)| p == place))
-                    && (row.place.project_id.is_none()
-                        || roots.iter().any(|root| {
-                            root.place == row.place
-                                && (row.is_orphaned || root.contains(&row.source_path))
-                        }))
-            })
             .map(|row| {
                 let base = roots
                     .iter()
@@ -172,6 +194,7 @@ impl DefinitionRegistry {
                     .then(|| names.copy_name(&row.place, &row.fields.name))
                     .transpose()?;
                 let mut entry = self.entry(row, &visibility, base)?;
+                entry.call_forms = forms.remove(&entry.definition_id).unwrap_or_default();
                 entry.copy_name = copy_name;
                 Ok::<_, HandlerError>(entry)
             })
@@ -195,7 +218,6 @@ impl DefinitionRegistry {
         visibility: &Visibility,
         base: &Path,
     ) -> Result<AgentDefinitionListEntry, HandlerError> {
-        let call_forms = super::pack::call_forms(self.library.providers(), &row);
         let memory_name = super::memory::memory_name(&row.place.origin, &row.fields.name);
         let (origin, origin_provider, plugin_name) = match row.place.origin {
             DefinitionOrigin::Ours => (AgentDefinitionOrigin::Ours, None, None),
@@ -245,7 +267,7 @@ impl DefinitionRegistry {
             .transpose()?;
         Ok(AgentDefinitionListEntry {
             definition_id: row.definition_id,
-            call_forms,
+            call_forms: Default::default(),
             copy_name: None,
             name: fields.name,
             description: fields.description,

@@ -10,6 +10,7 @@ use std::sync::{Arc, RwLock, Weak};
 use futures::future::BoxFuture;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::project::ProjectId;
+use sidekicks_contracts::provider::driver::commands::ProviderCommandBinding;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
 use sidekicks_contracts::session::id::SessionId;
@@ -127,7 +128,6 @@ impl SessionPackSource for PackLibrary {
                 .map_err(|error| DriverError::Internal(Box::new(error)))?;
             let scope = self.scope(session_id, provider).await?;
             crate::definition::pack::other_agents(
-                &self.reads,
                 session_id,
                 scope.project,
                 &scope.provider,
@@ -141,7 +141,7 @@ impl SessionPackSource for PackLibrary {
     fn native_agents(
         &self,
         session_id: SessionId,
-        provider: ProviderId,
+        binding: ProviderCommandBinding,
         working_folder: PathBuf,
         purpose: NativeAgentRead,
     ) -> BoxFuture<'_, Result<Vec<SubagentDefinition>, DriverError>> {
@@ -149,6 +149,7 @@ impl SessionPackSource for PackLibrary {
             let skills = self
                 .library()
                 .map_err(|error| DriverError::Internal(Box::new(error)))?;
+            let provider = binding.provider_name.clone();
             let scope = if purpose == NativeAgentRead::PlanHandoff {
                 self.stored_scope(session_id, provider).await?
             } else {
@@ -169,7 +170,7 @@ impl SessionPackSource for PackLibrary {
                 &self.reads,
                 session_id,
                 scope.project,
-                &scope.provider,
+                &binding,
                 &skills,
                 &self.data_folder,
                 &working_folder,

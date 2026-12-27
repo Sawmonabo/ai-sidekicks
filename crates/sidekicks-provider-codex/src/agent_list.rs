@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use sidekicks_contracts::provider::driver::commands::ProviderCommandBinding;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_provider::driver::agent_run::AgentSettings;
 use sidekicks_provider::driver::agent_run::memory::agent_memory_enabled;
@@ -179,7 +180,10 @@ async fn changed_definitions(
     let next = source
         .native_agents(
             record.session_id,
-            DESCRIPTOR.provider_id(),
+            ProviderCommandBinding {
+                provider_name: DESCRIPTOR.provider_id(),
+                provider_account_id: record.provider_account_id.clone(),
+            },
             settings.working_directory.clone(),
             NativeAgentRead::Launch {
                 auto_memory: read_notes,

@@ -23,7 +23,7 @@ use sidekicks_provider::driver::session_control::SessionAccountPin;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 
 use super::run_start_resolution::AgentResolutionError;
-use super::store::{DefinitionOrigin, StoredDefinition};
+use super::store::StoredDefinition;
 use crate::errors::AgentDefinitionRefusal;
 
 /// Resolves exactly the binding the caller selected. Refuses an unknown provider, account or
@@ -46,11 +46,7 @@ pub(super) async fn resolve_binding(
             },
         ));
     };
-    let provider_file = definition.is_some_and(|row| match &row.place.origin {
-        DefinitionOrigin::Provider(origin) => origin == &provider_name,
-        DefinitionOrigin::Plugin(_) => true,
-        DefinitionOrigin::Ours => false,
-    });
+    let provider_file = definition.is_some_and(|row| row.place.origin.native_to(&provider_name));
     let requested_model = request.model_id.or_else(|| {
         saved
             .filter(|binding| !provider_file || binding.model_id.as_str() != INHERIT_MODEL)

@@ -266,7 +266,7 @@ impl DefinitionRegistry {
         };
         self.publish().await?;
         Ok(AgentDefinitionCreateResponse {
-            definition: self.entry(row, &self.library.visibility(), &root.base)?,
+            definition: self.published(row.definition_id)?,
         })
     }
 
@@ -407,7 +407,7 @@ impl DefinitionRegistry {
         if picked.is_none() && fields == row.fields {
             check(stop)?;
             return Ok(AgentDefinitionUpdateResponse {
-                definition: self.entry(row, &self.library.visibility(), &root.base)?,
+                definition: self.published(row.definition_id)?,
             });
         }
         // A provider editor can fix a missing field without replacing the rest of the
@@ -520,7 +520,7 @@ impl DefinitionRegistry {
         }
         self.publish().await?;
         Ok(AgentDefinitionUpdateResponse {
-            definition: self.entry(updated, &self.library.visibility(), &root.base)?,
+            definition: self.published(updated.definition_id)?,
         })
     }
 

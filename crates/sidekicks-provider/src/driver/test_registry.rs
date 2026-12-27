@@ -23,6 +23,7 @@ use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::provider::account::record::{
     CredentialGeneration, ProviderAccountId, ProviderAuthMode,
 };
+use sidekicks_contracts::provider::driver::commands::ProviderCommandBinding;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
@@ -312,7 +313,7 @@ impl SessionPackSource for TestPack {
     fn native_agents(
         &self,
         _session_id: SessionId,
-        _provider: ProviderId,
+        _binding: ProviderCommandBinding,
         _working_folder: PathBuf,
         _purpose: NativeAgentRead,
     ) -> BoxFuture<'_, Result<Vec<SubagentDefinition>, DriverError>> {

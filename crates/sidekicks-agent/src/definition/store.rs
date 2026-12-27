@@ -111,6 +111,17 @@ pub(crate) enum DefinitionOrigin {
     Plugin(NonEmptyText),
 }
 
+impl DefinitionOrigin {
+    /// Only a provider's own files and installed plugins inherit its native defaults.
+    pub(super) fn native_to(&self, provider: &ProviderId) -> bool {
+        match self {
+            Self::Provider(origin) => origin == provider,
+            Self::Plugin(_) => true,
+            Self::Ours => false,
+        }
+    }
+}
+
 /// Where a definition sits: its origin, and the project it belongs to, `None` for every project.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(crate) struct DefinitionPlace {
@@ -120,6 +131,13 @@ pub(crate) struct DefinitionPlace {
     pub(in crate::definition) distribution: Option<WslPlace>,
     /// The project, `None` at global scope.
     pub(in crate::definition) project_id: Option<ProjectId>,
+}
+
+impl DefinitionPlace {
+    /// A global definition authored here is shared across host and distribution sessions.
+    pub(super) fn shared(&self) -> bool {
+        self.project_id.is_none() && matches!(self.origin, DefinitionOrigin::Ours)
+    }
 }
 
 /// One stored definition.

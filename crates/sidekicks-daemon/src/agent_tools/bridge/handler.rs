@@ -6,7 +6,7 @@ use serde_json::Value;
 use sidekicks_agent::tools::bridge::{
     AgentHandleArguments, AgentMessageArguments, AgentRunArguments, AgentWaitArguments,
 };
-use sidekicks_contracts::agent::definition::binding::AgentBindingOverrides;
+use sidekicks_contracts::agent::definition::binding::{AgentBindingOverrides, ProviderToken};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::orchestration::{
     AgentRunCreateRequest, DefinitionRunCreateRequest, LiveAgentRunCreateRequest,
@@ -293,6 +293,10 @@ impl AgentBridge {
                 session_id: session,
                 target_definition_id: agent.definition_id,
                 binding: Some(AgentBindingOverrides {
+                    provider_name: Some(
+                        ProviderToken::new(agent.provider.to_string())
+                            .expect("a provider id fits a provider token"),
+                    ),
                     model_id: task.model.take(),
                     effort: task.effort.take().map(Some),
                     ..AgentBindingOverrides::default()

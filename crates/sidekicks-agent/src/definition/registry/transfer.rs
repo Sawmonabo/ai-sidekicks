@@ -241,10 +241,24 @@ impl DefinitionRegistry {
         if !rows.is_empty() {
             self.publish().await?;
         }
-        let visibility = self.library.visibility();
+        let snapshot = self.entries.borrow();
+        let entries = snapshot
+            .iter()
+            .map(|entry| (entry.definition_id, entry))
+            .collect::<HashMap<_, _>>();
         let definitions = rows
             .into_iter()
-            .map(|row| self.entry(row, &visibility, &root.base))
+            .map(|row| {
+                entries
+                    .get(&row.definition_id)
+                    .copied()
+                    .cloned()
+                    .ok_or_else(|| {
+                        refused(AgentDefinitionRefusal::NotFound {
+                            definition_id: row.definition_id,
+                        })
+                    })
+            })
             .collect::<Result<_, _>>()?;
         Ok(AgentDefinitionImportResponse {
             definitions,

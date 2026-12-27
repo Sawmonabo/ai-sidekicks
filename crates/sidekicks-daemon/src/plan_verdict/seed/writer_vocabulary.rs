@@ -77,20 +77,21 @@ impl WriterVocabularyReader {
             .check_capability(provider, DriverCapabilityFlag::ProviderCommands)?;
         let provider_account_id =
             resolve_admitted_account(&self.provider_accounts, provider, bound_account).await?;
+        let binding = ProviderCommandBinding {
+            provider_name: provider.clone(),
+            provider_account_id,
+        };
         let known = driver
             .list_known_names(KnownNamesParams {
                 session_id: planning_session_id,
                 writer_binding,
                 independent_agent,
-                binding: ProviderCommandBinding {
-                    provider_name: provider.clone(),
-                    provider_account_id,
-                },
+                binding: binding.clone(),
                 subagent_definitions: read_spawn_subagent_definitions(
                     &self.reads,
                     &self.providers,
                     planning_session_id,
-                    provider,
+                    binding,
                     NativeAgentRead::PlanHandoff,
                 )
                 .await?,

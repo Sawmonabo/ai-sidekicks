@@ -12,6 +12,7 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_agent::tools::group::{AgentTool, AgentToolGroup};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::commands::ProviderCommandBinding;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
@@ -323,7 +324,10 @@ fn compose_opening(
                         &reads,
                         &providers,
                         session_id,
-                        &opening.provider,
+                        ProviderCommandBinding {
+                            provider_name: opening.provider.clone(),
+                            provider_account_id: opening.create_params.provider_account_id.clone(),
+                        },
                         NativeAgentRead::Launch { auto_memory: false },
                     )
                     .await?;

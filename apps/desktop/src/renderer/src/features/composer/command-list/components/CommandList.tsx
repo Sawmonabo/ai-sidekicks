@@ -22,6 +22,8 @@ import { REVIEW_TARGETS } from "../console/session.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import type { ComposerProps, DraftComposerProps } from "#renderer/registries/composer/registry.js";
 import { agentDefinitionFeedFor } from "#renderer/services/daemon/definitions.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { useProviderAccountRead } from "#renderer/services/provider-accounts/hooks/useProviderAccountRead.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import { skillListFeedFor } from "#renderer/services/daemon/skills.js";
@@ -33,6 +35,7 @@ import { listedSessionOf } from "#renderer/store/session/directory/state.js";
 import { useSessionDirectory } from "#renderer/store/session/directory/useSessionDirectory.js";
 import { useSkillListState } from "#renderer/store/skills/hooks/useSkillListState.js";
 import type { ComposerHeldDraft } from "../../held-draft/holder.js";
+import { ComposerLeadContext } from "../../chips/hooks/useComposerLead.js";
 import { readSlashCommandName, splitFirstWord } from "../../slash-command-syntax.js";
 import { useComposerAddress } from "../../hooks/useComposerAddress.js";
 import type { ComposerTarget } from "../../target.js";
@@ -164,6 +167,12 @@ function CommandPicker(
   const control = useControlChoices(argumentWord ?? (isOpen ? "persistent" : undefined));
   const skills = useSkillListState(skillListFeedFor(bridge), isOpen);
   const agents = useAgentDefinitions(agentDefinitionFeedFor(bridge), isOpen);
+  const lead = useContext(ComposerLeadContext)?.lead?.binding;
+  const accounts = useProviderAccountRead(
+    bridge,
+    useClock(),
+    isOpen && props.providerName !== undefined,
+  );
   const drafts = useSharedFeedsState(
     projectLists,
     projectListFeedFor(bridge),
@@ -467,6 +476,12 @@ function CommandPicker(
     ...scope,
     skills: skills.state.status === "served" ? skills.state.skills : [],
     definitions: agents.state.status === "served" ? agents.state.definitions : [],
+    accounts: accounts.state,
+    payer:
+      target === undefined
+        ? null
+        : (list?.commands[0]?.binding.providerAccountId ??
+          (lead && lead.providerName === props.providerName ? lead.providerAccountId : undefined)),
     projectId,
   });
   const matches = onlySkills

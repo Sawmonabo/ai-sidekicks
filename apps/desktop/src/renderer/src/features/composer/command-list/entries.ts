@@ -1,5 +1,6 @@
 import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
 import type { Place } from "@ai-sidekicks/contracts/place";
+import type { ProviderAccountId } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { QueuedSkillPick } from "@ai-sidekicks/contracts/run/queue";
 import type { SessionServerPrompt } from "@ai-sidekicks/contracts/session/controls/methods";
@@ -7,6 +8,7 @@ import type { SkillListEntry } from "@ai-sidekicks/contracts/skill";
 
 import { isAvailableInPlace, isDisabledInProject } from "#renderer/store/catalog-origin.js";
 import { definitionLoadError } from "#renderer/store/agents/definitions.js";
+import type { ProviderAccountState } from "#renderer/services/provider-accounts/reading.js";
 import type { CommandDefinition } from "#renderer/registries/commands/definition.js";
 import { aliasesOf, consoleWord } from "./console/words.js";
 import { resolveCommand, type CommandScope } from "./console/recognizer.js";
@@ -44,6 +46,9 @@ export interface CommandSources extends CommandScope {
   readonly runnableCommands: readonly Pick<CommandDefinition, "id" | "title">[];
   readonly skills: readonly SkillListEntry[];
   readonly definitions: readonly AgentDefinitionListEntry[];
+  readonly accounts: ProviderAccountState;
+  /** The live payer when known, null for the current account, undefined until known. */
+  readonly payer: ProviderAccountId | null | undefined;
   readonly projectId: string | undefined;
   readonly place: Place | undefined;
 }
@@ -199,6 +204,30 @@ export function composeCommandList(input: CommandSources): readonly CommandListE
     });
   }
   commands.push(...skills);
+  const accounts = input.accounts.kind === "loaded" ? input.accounts.value.accounts : [];
+  const byId = new Map(accounts.map((account) => [account.accountId, account.provider]));
+  const defaults = new Map(
+    accounts
+      .filter((account) => account.isDefault)
+      .map((account) => [account.provider, account.accountId]),
+  );
+  const payer = input.payer === null ? defaults.get(providerName) : input.payer;
+  const accountError = (agent: AgentDefinitionListEntry) => {
+    if (input.accounts.kind !== "loaded")
+      return input.accounts.kind === "not-loaded" ? "Reading accounts…" : "Couldn’t read accounts";
+    const binding = agent.bindings.default;
+    const target = binding.providerName;
+    if (target === undefined) return "Provider unavailable";
+    if (target === providerName && input.payer === undefined)
+      return "Checking the session account…";
+    const inherits =
+      target === providerName && (agent.originProvider === target || agent.origin === "plugin");
+    const account = binding.providerAccountId ?? (inherits ? payer : defaults.get(target));
+    if (account === undefined || byId.get(account) !== target) return "Account unavailable";
+    if (target === providerName && account !== payer)
+      return "This Sidekick needs a different account";
+    return undefined;
+  };
   const local = new Set(
     input.definitions
       .filter(
@@ -230,7 +259,7 @@ export function composeCommandList(input: CommandSources): readonly CommandListE
       description: agent.description,
       agent,
       callForm,
-      loadError: definitionLoadError(agent)?.reason,
+      loadError: definitionLoadError(agent)?.reason ?? accountError(agent),
     });
   }
   for (const prompt of list?.serverPrompts ?? []) {

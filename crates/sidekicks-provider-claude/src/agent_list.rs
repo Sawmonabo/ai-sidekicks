@@ -1,6 +1,7 @@
 //! A Claude Code lead reaches agents on other providers through one native helper per agent.
 //! The tool exclusion belongs to the lead's entry so the forwarding helpers still have the tools.
 
+use sidekicks_contracts::provider::driver::commands::ProviderCommandBinding;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::native_helpers::{BRIDGE_TOOLS, BridgeListing, PackAgent};
@@ -105,7 +106,10 @@ pub(crate) async fn refresh_agents(
         *definitions = source
             .native_agents(
                 session_id,
-                DESCRIPTOR.provider_id(),
+                ProviderCommandBinding {
+                    provider_name: DESCRIPTOR.provider_id(),
+                    provider_account_id: live.admitted_provider_account_id(),
+                },
                 legs.working_directory.clone(),
                 // A new memory request first goes through the next process's dialog.
                 NativeAgentRead::Launch {

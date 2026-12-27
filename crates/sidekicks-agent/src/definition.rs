@@ -5,7 +5,7 @@
 
 pub mod file;
 pub mod memory;
-pub mod pack;
+pub(crate) mod pack;
 pub(crate) mod record;
 pub mod registry;
 mod resolver;

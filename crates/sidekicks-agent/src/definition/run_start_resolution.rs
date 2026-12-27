@@ -51,6 +51,9 @@ pub enum AgentResolutionError {
     /// General has no saved provider.
     #[error("Choose a provider for General.")]
     MissingProvider,
+    /// The name chosen in the bridge belonged to a different saved target.
+    #[error("The Sidekick’s provider changed. Choose it again.")]
+    TargetChanged,
     /// The account registry could not be read.
     #[error("The provider accounts could not be read.")]
     Account(#[from] rusqlite::Error),
@@ -84,7 +87,9 @@ impl AgentResolutionError {
             Self::Definition(reason) => reason.code(),
             Self::Unreadable(_) => RefusalCode::AgentDefinitionUnreadable,
             Self::Refused(_) => RefusalCode::AgentDefinitionResolutionRefused,
-            Self::MissingProvider | Self::Provider(DriverError::ProviderAxisInvalid(_)) => {
+            Self::MissingProvider
+            | Self::TargetChanged
+            | Self::Provider(DriverError::ProviderAxisInvalid(_)) => {
                 RefusalCode::AgentProviderAxisInvalid
             }
             Self::Provider(DriverError::Refused(refusal)) => refusal.code,
@@ -126,6 +131,8 @@ pub enum AgentResolutionTarget {
     Lead(AgentDefinitionId),
     /// An independent helper or workflow step, including General.
     Run(SessionId, Option<AgentDefinitionId>),
+    /// The chosen bridge entry must still run on the provider named by its pack.
+    Bridge(SessionId, AgentDefinitionId),
 }
 
 /// The name and description the lead reads when choosing a saved helper for a task.
@@ -159,7 +166,7 @@ async fn read_available(
             }
         })?;
     if let Some(session_id) = session_id
-        && !is_shared(&stored.place)
+        && !stored.place.shared()
     {
         let (project, distribution) = session_scope(pool, session_id)
             .await
@@ -174,10 +181,6 @@ async fn read_available(
         return Err(AgentDefinitionRefusal::NotFound { definition_id }.into());
     }
     Ok(stored)
-}
-
-fn is_shared(place: &super::store::DefinitionPlace) -> bool {
-    place.project_id.is_none() && matches!(place.origin, super::store::DefinitionOrigin::Ours)
 }
 
 /// The snapshot and any location required by the saved definition.
@@ -201,11 +204,24 @@ pub async fn resolve_agent(
     let (definition, session_id) = match start {
         AgentResolutionTarget::Lead(id) => (Some(id), None),
         AgentResolutionTarget::Run(session, id) => (id, Some(session)),
+        AgentResolutionTarget::Bridge(session, id) => (Some(id), Some(session)),
     };
     let agent_id = AgentId::try_from(mint_uuid_v7()).expect("a minted UUID is an agent id");
     let saved = match definition {
         Some(definition_id) => {
             let stored = read_available(pool, definition_id, session_id).await?;
+            if matches!(start, AgentResolutionTarget::Bridge(..)) {
+                let expected = binding
+                    .as_ref()
+                    .and_then(|request| request.provider_name.as_ref());
+                let current = stored.fields.bindings.default.provider_name();
+                if expected
+                    .zip(current)
+                    .is_none_or(|(expected, current)| expected.as_str() != current.as_str())
+                {
+                    return Err(AgentResolutionError::TargetChanged);
+                }
+            }
             Some(stored)
         }
         None => None,
@@ -220,7 +236,7 @@ pub async fn resolve_agent(
     .await?;
     let place = saved
         .as_ref()
-        .filter(|stored| !is_shared(&stored.place))
+        .filter(|stored| !stored.place.shared())
         .and_then(|stored| {
             stored
                 .place

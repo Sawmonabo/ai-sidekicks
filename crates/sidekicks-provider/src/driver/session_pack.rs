@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use futures::future::BoxFuture;
+use sidekicks_contracts::provider::driver::commands::ProviderCommandBinding;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
 use sidekicks_contracts::session::id::SessionId;
@@ -108,7 +109,7 @@ pub trait SessionPackSource: Send + Sync {
     fn native_agents(
         &self,
         session_id: SessionId,
-        provider: ProviderId,
+        binding: ProviderCommandBinding,
         working_folder: PathBuf,
         purpose: NativeAgentRead,
     ) -> BoxFuture<'_, Result<Vec<SubagentDefinition>, DriverError>>;

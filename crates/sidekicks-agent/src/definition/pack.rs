@@ -1,31 +1,30 @@
 //! The saved agents a session offers through native helpers and the bridge.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::path::Path;
 
-use sidekicks_contracts::agent::definition::AgentDefinitionCallForm;
 use sidekicks_contracts::agent::definition::binding::{AgentListedProviderBinding, INHERIT_MODEL};
+use sidekicks_contracts::agent::definition::{AgentDefinitionCallForm, AgentDefinitionId};
+use sidekicks_contracts::name_fold::fold_name;
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::project::ProjectId;
+use sidekicks_contracts::provider::driver::commands::ProviderCommandBinding;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_provider::account::registry::record::query_registered_account;
 use sidekicks_provider::driver::agent_run::memory::AgentMemory;
 use sidekicks_provider::driver::native_helpers::PackAgent;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::session_control::SubagentDefinition;
 use sidekicks_provider::driver::session_pack::NativeAgentRead;
-use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 
-use super::store::{AgentDefinitionStore, DefinitionOrigin, StoredDefinition};
+use super::store::{DefinitionOrigin, DefinitionPlace, StoredDefinition};
 use crate::session_pack::{OWN_PLUGIN, packed_name};
 use crate::skill::SkillLibrary;
-
-/// The identifier to use in a provider's pack and when addressing a saved agent.
-pub fn qualified_name(provider: &ProviderId, name: &str) -> String {
-    packed_name(OWN_PLUGIN, &format!("{provider}-{}", identifier(name)))
-}
 
 fn identifier(name: &str) -> String {
     let parts = name
@@ -48,50 +47,142 @@ pub(super) fn native_name(origin: &DefinitionOrigin, name: &str) -> String {
     }
 }
 
-/// Computes each mention from the same identifier the running agent's pack will contain.
+/// All the places where one spelling has been claimed. A project cannot consume
+/// another project's names. A global definition authored here reaches every place.
+#[derive(Default)]
+struct Occupied<'a> {
+    shared: bool,
+    distributions: HashSet<Option<&'a WslPlace>>,
+    globals: HashSet<Option<&'a WslPlace>>,
+    projects: HashSet<ProjectId>,
+}
+
+impl<'a> Occupied<'a> {
+    fn contains(&self, place: &DefinitionPlace) -> bool {
+        let distribution = place.distribution.as_ref();
+        self.shared
+            || (place.shared() && !self.distributions.is_empty())
+            || self.globals.contains(&distribution)
+            || place.project_id.map_or_else(
+                || self.distributions.contains(&distribution),
+                |project| self.projects.contains(&project),
+            )
+    }
+
+    fn claim(&mut self, place: &'a DefinitionPlace) {
+        let distribution = place.distribution.as_ref();
+        self.shared |= place.shared();
+        self.distributions.insert(distribution);
+        if let Some(project) = place.project_id {
+            self.projects.insert(project);
+        } else {
+            self.globals.insert(distribution);
+        }
+    }
+}
+
+/// Reserve provider-native names first. A local version of the same definition
+/// inherits its global alias. Other collisions get a suffix from the persistent
+/// id, independent of scan order or memory folder. Publish once for every caller.
 pub(super) fn call_forms(
     providers: &ProviderRegistry,
-    row: &StoredDefinition,
-) -> Record<ProviderId, AgentDefinitionCallForm> {
-    let Some(target) = row.fields.bindings.default.provider_name() else {
-        return Record::default();
-    };
-    if providers.descriptor(target).is_err() {
-        return Record::default();
-    }
-    let name = row.fields.name.as_str();
-    let forms = providers
-        .drivers()
-        .map(|(provider, _)| {
-            let identifier = if provider == target {
-                native_name(&row.place.origin, name)
-            } else {
-                qualified_name(target, name)
-            };
-            let descriptor = providers
-                .descriptor(provider)
-                .expect("a registered provider");
-            let mention = format!("{}{identifier}", descriptor.agent_call_prefix);
+    rows: &[StoredDefinition],
+) -> HashMap<AgentDefinitionId, Record<ProviderId, AgentDefinitionCallForm>> {
+    let mut forms = HashMap::<_, BTreeMap<_, _>>::new();
+    for (provider, _) in providers.drivers() {
+        let prefix = &providers
+            .descriptor(provider)
+            .expect("a registered provider")
+            .agent_call_prefix;
+        let mut ordered = rows
+            .iter()
+            .filter_map(|row| {
+                let target = row.fields.bindings.default.provider_name()?;
+                providers.descriptor(target).ok()?;
+                let fixed = target == provider && row.place.origin.native_to(provider);
+                Some((row, target, fixed))
+            })
+            .collect::<Vec<_>>();
+        ordered.sort_unstable_by_key(|(row, _, fixed)| {
             (
+                !*fixed,
+                !row.place.shared(),
+                row.place.project_id.is_some(),
+                row.definition_id,
+            )
+        });
+        let mut used = HashMap::<String, Occupied>::new();
+        let mut globals = HashMap::new();
+        for (row, target, fixed) in ordered {
+            let place = &row.place;
+            let raw = row.fields.name.as_str();
+            let mut name = if fixed {
+                native_name(&place.origin, raw)
+            } else if provider == target {
+                native_name(&DefinitionOrigin::Ours, raw)
+            } else {
+                packed_name(OWN_PLUGIN, &format!("{target}-{}", identifier(raw)))
+            };
+            if !row.is_orphaned && !row.load_failed_on(target) {
+                let location = if place.origin == DefinitionOrigin::Ours {
+                    None
+                } else {
+                    place.distribution.as_ref()
+                };
+                let key = (location, &place.origin, target, fold_name(raw));
+                if !fixed
+                    && place.project_id.is_some()
+                    && let Some(global) = globals.get(&key)
+                {
+                    name.clone_from(global);
+                } else if !fixed && used.get(&name).is_some_and(|slots| slots.contains(place)) {
+                    let digest =
+                        blake3::hash(row.definition_id.text().as_str().as_bytes()).to_hex();
+                    name.push_str("--");
+                    name.push_str(&digest[..16]);
+                    while used.get(&name).is_some_and(|slots| slots.contains(place)) {
+                        name.push('-');
+                    }
+                }
+                if place.project_id.is_none() {
+                    globals.insert(key, name.clone());
+                }
+                used.entry(name.clone()).or_default().claim(place);
+            }
+            let text = format!("{prefix}{name}");
+            forms.entry(row.definition_id).or_default().insert(
                 provider.clone(),
                 AgentDefinitionCallForm {
-                    identifier: NonEmptyText::new(identifier).expect("agent names are nonempty"),
-                    text: NonEmptyText::new(mention).expect("agent names are nonempty"),
+                    identifier: NonEmptyText::new(name).expect("agent names are nonempty"),
+                    text: NonEmptyText::new(text).expect("agent names are nonempty"),
                 },
+            );
+        }
+    }
+    forms
+        .into_iter()
+        .map(|(id, names)| {
+            (
+                id,
+                Record::new(names).expect("provider ids are safe record keys"),
             )
         })
-        .collect();
-    Record::new(forms).expect("provider ids are safe record keys")
+        .collect()
 }
 
 async fn active_definitions(
-    pool: &DatabaseReadPool,
     session_id: SessionId,
     project: Option<ProjectId>,
+    provider: &ProviderId,
     library: &SkillLibrary,
-    handoff: Option<&ProviderId>,
-) -> Result<Vec<StoredDefinition>, Box<dyn Error + Send + Sync>> {
-    let mut definitions = AgentDefinitionStore::list(pool, Some(session_id)).await?;
+    handoff: bool,
+) -> Result<BTreeMap<String, StoredDefinition>, Box<dyn Error + Send + Sync>> {
+    let registry = library
+        .agents
+        .get()
+        .and_then(std::sync::Weak::upgrade)
+        .ok_or("The agent registry stopped.")?;
+    let (mut definitions, entries) = registry.session_entries(session_id).await?;
     {
         let visibility = library.visibility();
         definitions.retain(|row| match &row.place.origin {
@@ -104,7 +195,7 @@ async fn active_definitions(
             DefinitionOrigin::Ours | DefinitionOrigin::Plugin(_) => true,
         });
     }
-    if let Some(provider) = handoff {
+    if handoff {
         for row in &definitions {
             if matches!(&row.place.origin, DefinitionOrigin::Provider(id) if id == provider)
                 && row.fields.bindings.default.provider_name() == Some(provider)
@@ -112,64 +203,67 @@ async fn active_definitions(
                 && row.load_failed_on(provider)
                 && !super::registry::scan::duplicate_name(row)
             {
-                let registry = library
-                    .agents
-                    .get()
-                    .and_then(std::sync::Weak::upgrade)
-                    .ok_or("The agent registry stopped.")?;
                 registry.check_role_source(row).await?;
             }
         }
     }
-    definitions.retain(|row| {
-        row.fields
-            .bindings
-            .default
-            .provider_name()
-            .is_some_and(|target| !row.load_failed_on(target))
-    });
-    Ok(definitions)
+    let mut selected = BTreeMap::new();
+    let mut rows = definitions
+        .into_iter()
+        .map(|row| (row.definition_id, row))
+        .collect::<HashMap<_, _>>();
+    for entry in entries.iter() {
+        let Some(row) = rows.remove(&entry.definition_id) else {
+            continue;
+        };
+        let Some(form) = entry.call_forms.as_map().get(provider) else {
+            continue;
+        };
+        let Some(target) = row.fields.bindings.default.provider_name() else {
+            continue;
+        };
+        if entry.updated_at != row.updated_at || row.load_failed_on(target) {
+            continue;
+        }
+        let name = form.identifier.as_str();
+        if row.place.project_id.is_some() || !selected.contains_key(name) {
+            selected.insert(name.to_owned(), row);
+        }
+    }
+    Ok(selected)
 }
 
 /// Lists the session's active agents on other providers in identifier order, with project names
 /// shadowing global names. Propagates a failed read of the registry.
 pub(crate) async fn other_agents(
-    pool: &DatabaseReadPool,
     session_id: SessionId,
     project: Option<ProjectId>,
     provider: &ProviderId,
     library: &SkillLibrary,
 ) -> Result<Vec<PackAgent>, Box<dyn Error + Send + Sync>> {
-    let definitions = active_definitions(pool, session_id, project, library, None).await?;
-    let mut agents = BTreeMap::new();
-    for definition in definitions {
+    let definitions = active_definitions(session_id, project, provider, library, false).await?;
+    let mut agents = Vec::new();
+    for (name, definition) in definitions {
         let Some(target) = definition.fields.bindings.default.provider_name() else {
             continue;
         };
         if target == provider {
             continue;
         }
-        let name = qualified_name(target, definition.fields.name.as_str());
-        if definition.place.project_id.is_none() && agents.contains_key(&name) {
-            continue;
-        }
         let Ok(descriptor) = library.providers().descriptor(target) else {
             // A stored binding may name a provider no longer installed on this computer.
             continue;
         };
-        agents.insert(
-            name.clone(),
-            PackAgent {
-                name,
-                display_name: definition.fields.name.as_str().to_owned(),
-                description: definition.fields.description,
-                definition_id: definition.definition_id,
-                provider: target.clone(),
-                provider_display_name: descriptor.name.to_owned(),
-            },
-        );
+        agents.push(PackAgent {
+            name,
+            display_name: definition.fields.name.as_str().to_owned(),
+            description: definition.fields.description,
+            definition_id: definition.definition_id,
+            provider: target.clone(),
+            provider_display_name: descriptor.name.to_owned(),
+        });
     }
-    Ok(agents.into_values().collect())
+    Ok(agents)
 }
 
 /// Names and launch settings for native helpers. A project's definition wins over a global
@@ -182,18 +276,34 @@ pub(crate) async fn native_agents(
     pool: &DatabaseReadPool,
     session_id: SessionId,
     project: Option<ProjectId>,
-    provider: &ProviderId,
+    payer: &ProviderCommandBinding,
     library: &SkillLibrary,
     data_folder: &Path,
     working_folder: &Path,
     purpose: NativeAgentRead,
     guest: Option<(&sidekicks_contracts::place::WslPlace, &Path)>,
 ) -> Result<Vec<SubagentDefinition>, Box<dyn Error + Send + Sync>> {
+    let provider = &payer.provider_name;
     let driver = library.providers().lookup(provider)?;
-    let handoff = (purpose == NativeAgentRead::PlanHandoff).then_some(provider);
-    let definitions = active_definitions(pool, session_id, project, library, handoff).await?;
-    let mut agents = BTreeMap::new();
-    for definition in definitions {
+    let definitions = active_definitions(
+        session_id,
+        project,
+        provider,
+        library,
+        purpose == NativeAgentRead::PlanHandoff,
+    )
+    .await?;
+    let account = payer.provider_account_id.clone();
+    let registered = pool
+        .read(ReadLength::Short, move |reader| {
+            Ok::<_, Box<dyn Error + Send + Sync>>(query_registered_account(reader, &account)?)
+        })
+        .await?;
+    let Some(registered) = registered.filter(|account| account.provider == *provider) else {
+        return Ok(Vec::new());
+    };
+    let mut agents = Vec::new();
+    for (name, definition) in definitions {
         let fields = definition.fields;
         let AgentListedProviderBinding::Supported(binding) = fields.bindings.default else {
             continue;
@@ -201,8 +311,16 @@ pub(crate) async fn native_agents(
         if binding.provider_name != *provider {
             continue;
         }
-        let name = native_name(&definition.place.origin, fields.name.as_str());
-        if definition.place.project_id.is_none() && agents.contains_key(&name) {
+        // Native helpers share their parent's credentials. A provider's own unpinned
+        // file inherits those credentials. An unpinned saved binding follows the mark.
+        let inherits = definition.place.origin.native_to(provider);
+        if !binding
+            .provider_account_id
+            .as_ref()
+            .map_or(inherits || registered.is_default, |pin| {
+                pin == &registered.account_id
+            })
+        {
             continue;
         }
         let mut memory = fields.memory_scope.map(|scope| {
@@ -224,23 +342,19 @@ pub(crate) async fn native_agents(
                 .map(sidekicks_contracts::wire::text::FreeFormText::into_string)
                 .collect()
         });
-        let model = (binding.model_id.as_str() != INHERIT_MODEL
-            || matches!(definition.place.origin, DefinitionOrigin::Ours))
-        .then_some(binding.model_id);
-        agents.insert(
-            name.clone(),
-            SubagentDefinition {
-                name,
-                prompt: fields.instructions,
-                description: fields.description,
-                model,
-                tools,
-                effort: binding.effort,
-                turn_cap: fields.turn_cap,
-                hooks: fields.hooks,
-                memory,
-            },
-        );
+        let model =
+            (binding.model_id.as_str() != INHERIT_MODEL || !inherits).then_some(binding.model_id);
+        agents.push(SubagentDefinition {
+            name,
+            prompt: fields.instructions,
+            description: fields.description,
+            model,
+            tools,
+            effort: binding.effort,
+            turn_cap: fields.turn_cap,
+            hooks: fields.hooks,
+            memory,
+        });
     }
-    Ok(agents.into_values().collect())
+    Ok(agents)
 }
