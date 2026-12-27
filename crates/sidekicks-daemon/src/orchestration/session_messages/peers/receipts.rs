@@ -118,6 +118,14 @@ impl SessionMessageService {
                 (Some(run), None) => self.exact_outcome(row, run, send.clone()).await?,
                 (None, _) => None,
             }
+        } else if row.finished
+            && send.state == State::Delivered
+            && !send.starts_turn
+            && self
+                .lost_opening(row.local, row.binding.route.message_id)
+                .await?
+        {
+            Some(SessionWaitEnd::NotFound {})
         } else {
             None
         };

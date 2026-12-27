@@ -27,6 +27,7 @@ import { classifyTranscriptRow, isFoldableCall } from "../rows/kind.js";
 import { type TranscriptRowDensity } from "../rows/renderer.js";
 import {
   sessionTaskAnswerStart,
+  sessionToolLines,
   sessionToolReading,
   sessionToolOpen,
 } from "../rows/session-tool.js";
@@ -226,20 +227,19 @@ function readToolRowText(
 ): SelectedPart | Promise<SelectedPart> {
   if (row.sessionTool !== undefined) {
     const content = loggedContentOf(row, sources);
-    const { word, subject, result, failed, body, files } = sessionToolReading(
+    const reading = sessionToolReading(
       content === undefined ? row : { ...row, content },
       sources.directory,
       sources.clockLocale,
     );
+    const { word, subject, failed, files } = reading;
     const { elapsed } = toolRowHeadingOf(row);
     const open = sessionToolOpen(row, sources.densityOf(row.id) === "collapsed");
-    return plainPart(
-      [
-        [word, subject, failed ? "Failed" : undefined, elapsed].filter(Boolean).join(" "),
-        result,
-        ...(open ? [body, ...files] : []),
-      ].filter(Boolean),
-    );
+    return plainPart([
+      [word, subject, failed ? "Failed" : undefined, elapsed].filter(Boolean).join(" "),
+      ...sessionToolLines(reading, open),
+      ...(open ? files : []),
+    ]);
   }
   const reading = toolRowHeadingOf(row);
   if (reading.patchCall && sources.patches && sources.densityOf(row.id) === "expanded") {

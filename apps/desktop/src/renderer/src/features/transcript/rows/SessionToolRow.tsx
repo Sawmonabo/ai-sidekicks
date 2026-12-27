@@ -13,7 +13,12 @@ import { ToolOutput } from "./bodies/ToolOutput.js";
 import { OutputHeightCut } from "./bodies/OutputHeightCut.js";
 import type { ToolRowProps } from "./card-props.js";
 import { useClippedSubject } from "./hooks/useClippedSubject.js";
-import { sessionTaskAnswerStart, sessionToolOpen, sessionToolReading } from "./session-tool.js";
+import {
+  sessionTaskAnswerStart,
+  sessionToolLines,
+  sessionToolOpen,
+  sessionToolReading,
+} from "./session-tool.js";
 import { toolRowHeadingOf } from "./tool-heading.js";
 import { ToolInput } from "./ToolInput.js";
 import { ToolLine } from "./ToolLine.js";
@@ -32,11 +37,8 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
         message.senderOrigin !== "webhook" &&
         message.content?.kind !== "reminder"),
   );
-  const { word, subject, result, body, failed, files, reply } = sessionToolReading(
-    row,
-    directory,
-    clockLocale,
-  );
+  const reading = sessionToolReading(row, directory, clockLocale);
+  const { word, subject, result, body = "", failed, files, reply } = reading;
   const webhook = message?.content?.kind === "webhook" ? message.content : undefined;
   const inlineMessage = !webhook && message !== undefined && message.content?.kind !== "wakeUp";
   const { subjectLine, clipped } = useClippedSubject(subject, inlineMessage);
@@ -50,19 +52,22 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
     failed ||
     (start !== undefined &&
       (row.content?.status === "available" || (large && fullReads !== undefined)));
+  const answer = word === "SessionAsk" || (word === "SessionWait" && result !== "Waiting");
+  const multiline = (answer || !!reply) && reading.body !== undefined;
   const expandable =
+    multiline ||
     large ||
     unavailable ||
     files.length > 0 ||
     fullRequest !== "" ||
     (body !== "" && (reply !== undefined || !inlineMessage || clipped || body.includes("\n")));
   // A one-line answer has no disclosure. It still owns a copy action.
-  const answer = word === "SessionAsk" || (word === "SessionWait" && result !== "Waiting");
   const singleAnswer = answer && canCopy && result !== "" && !expandable;
   const open =
     singleAnswer ||
     ((expandable || !!reply) && sessionToolOpen(row, props.density === "collapsed"));
-  const resultWithBody = result !== "" && (answer || word === "SessionRead" || reply !== undefined);
+  const resultWithBody =
+    multiline || (result !== "" && (answer || word === "SessionRead" || reply !== undefined));
   const copy = useClipboardCopy(() => {
     if (start !== undefined && row.toolResult) {
       if (row.content?.status === "available" && row.content.body.length > start) {
@@ -77,7 +82,9 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
       }
     }
     if (webhook) return { text: [word, subject, result, body].filter(Boolean).join("\n") };
-    if (reply) return { text: [reply.firstLine, body].filter(Boolean).join("\n") };
+    if (reply)
+      return { text: [reply.firstLine, ...(reading.body === undefined ? [] : [body])].join("\n") };
+    if (answer) return { text: [...sessionToolLines(reading), ...files].join("\n") };
     return {
       text: [failed || resultWithBody ? result : "", body, ...files].filter(Boolean).join("\n"),
     };
@@ -113,9 +120,7 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
             rowKey={row.id}
             className="meridian-transcript-session-tool__result"
           >
-            {result}
-            {open && body !== "" ? "\n" : null}
-            {open ? body : null}
+            {sessionToolLines(reading, open).join("\n")}
           </OutputHeightCut>
         ) : (
           result

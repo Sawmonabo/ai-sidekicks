@@ -108,14 +108,15 @@ impl CodexFrameDelivery {
                 .ok()
                 .and_then(SafeInt::new);
             let delivery = outcome.close(task.session_id, &held, duration);
-            if let Err(error) = dispatch.dispatch(delivery).await {
+            let posted = dispatch.dispatch(delivery).await;
+            if let Err(error) = &posted {
                 tracing::error!(
                     error = error.as_ref() as &(dyn Error + 'static),
                     task_id = %task.id,
                     "could not record a background tool result"
                 );
             }
-            calls.reported(&task.id);
+            calls.finish_reporting(&task.id, posted.is_ok());
         });
     }
 }

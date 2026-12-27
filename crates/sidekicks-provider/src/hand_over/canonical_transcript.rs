@@ -824,6 +824,7 @@ pub fn shown_tool_result_body(text: &str, end_cause: Option<ToolCallEndCause>) -
     match end_cause {
         Some(end_cause) if text.is_empty() => match end_cause {
             ToolCallEndCause::Stopped => "Stopped",
+            ToolCallEndCause::OutcomeUnknown => "Outcome unknown. Check before retrying.",
             ToolCallEndCause::ProcessExit => "Process exited",
             ToolCallEndCause::DaemonRestart => {
                 "Service restarted: outcome unknown; check before redoing"

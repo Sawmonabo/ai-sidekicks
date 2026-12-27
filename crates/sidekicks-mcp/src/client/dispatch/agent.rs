@@ -99,8 +99,26 @@ struct Receipt {
     command_id: String,
     call: BackgroundCall,
     claimed: ClaimedAgentCall,
-    outcome: Mutex<Option<CommandOutcome>>,
+    outcome: Mutex<ReceiptOutcome>,
     background: AtomicBool,
+}
+
+// Closing a session can settle the receipt before a caller reads the result. Keep
+// the dispatch's certainty independent of who still owes a write.
+#[derive(Clone, Copy)]
+enum ReceiptOutcome {
+    Pending(CommandOutcome),
+    Settled(CommandOutcome),
+    Stopping,
+}
+
+impl ReceiptOutcome {
+    fn pending(self) -> Option<CommandOutcome> {
+        match self {
+            Self::Pending(outcome) => Some(outcome),
+            Self::Settled(_) | Self::Stopping => None,
+        }
+    }
 }
 
 impl AgentCallReceipt {
@@ -138,20 +156,31 @@ impl AgentCallReceipt {
         reader: &rusqlite::Connection,
         run: RunId,
         command_id: &str,
+        conversation: SessionId,
     ) -> rusqlite::Result<Option<String>> {
         Ok(
             crate::command_receipts::read_step_receipt(reader, command_id)?
                 .filter(|(receipt, _)| receipt.run_id == run)
                 .and_then(|(receipt, _)| receipt.background)
+                .filter(|call| call.conversation == Some(conversation))
                 .map(|call| format!("{}/{}", call.server, call.tool)),
         )
     }
 
+    /// The recorded destination of a restored call.
+    pub fn original_conversation(&self) -> Option<SessionId> {
+        self.0.call.conversation
+    }
+
     /// Records the handoff before the provider receives a handle.
-    pub async fn background(&self) -> Result<(), ErrorData> {
+    pub async fn background(&self, conversation: SessionId) -> Result<(), ErrorData> {
+        let call = BackgroundCall {
+            conversation: Some(conversation),
+            ..self.0.call.clone()
+        };
         self.0
             .store
-            .background(self.command_id(), &self.0.call)
+            .background(self.command_id(), &call)
             .await
             .map_err(write_failed)?;
         self.0.background.store(true, Ordering::Release);
@@ -160,7 +189,7 @@ impl AgentCallReceipt {
 
     /// Records the foreground result unless the dispatch already settled it or the client stopped.
     pub async fn complete(&self) -> Result<(), ErrorData> {
-        let outcome = *lock(&self.0.outcome);
+        let outcome = lock(&self.0.outcome).pending();
         if let Some(outcome) = outcome {
             self.0
                 .store
@@ -171,20 +200,49 @@ impl AgentCallReceipt {
         Ok(())
     }
 
+    /// Preserve the dispatch outcome even when a server returned a cancellation error
+    /// code for a task it could no longer find.
+    pub fn background_result(&self, result: AgentCallResult) -> BackgroundResult {
+        match result {
+            Ok(reply) => {
+                let body = serde_json::to_string(&reply).expect("a tool result serializes as JSON");
+                if reply.is_error == Some(true) {
+                    BackgroundResult::Failed(body)
+                } else {
+                    BackgroundResult::Completed(body)
+                }
+            }
+            Err(error)
+                if matches!(
+                    *lock(&self.0.outcome),
+                    ReceiptOutcome::Pending(CommandOutcome::Unknown)
+                        | ReceiptOutcome::Settled(CommandOutcome::Unknown)
+                        | ReceiptOutcome::Stopping
+                ) =>
+            {
+                BackgroundResult::Unknown(error.message.into_owned())
+            }
+            Err(error) if error.code.0 == -32800 => {
+                BackgroundResult::Stopped(ToolCallEndCause::Stopped)
+            }
+            Err(error) => BackgroundResult::Failed(error.message.into_owned()),
+        }
+    }
+
     /// Recover an already recorded result without polling a server that may have expired it.
     pub fn restore_result(&self, result: &BackgroundResult) {
-        *lock(&self.0.outcome) = Some(match result {
+        *lock(&self.0.outcome) = ReceiptOutcome::Pending(match result {
             BackgroundResult::Completed(_) => CommandOutcome::Completed,
             BackgroundResult::Failed(_) | BackgroundResult::Stopped(ToolCallEndCause::Stopped) => {
                 CommandOutcome::Failed
             }
-            BackgroundResult::Stopped(_) => CommandOutcome::Unknown,
+            BackgroundResult::Unknown(_) | BackgroundResult::Stopped(_) => CommandOutcome::Unknown,
         });
     }
 
     /// Ends the receipt in the notification's queue write, unless already settled or stopping.
     pub fn delivery_statement(&self) -> Option<WriteStatement> {
-        let outcome = (*lock(&self.0.outcome))?;
+        let outcome = lock(&self.0.outcome).pending()?;
         Some(crate::command_receipts::hand_off_statement(
             self.0.claimed.receipt_id,
             outcome,
@@ -193,7 +251,7 @@ impl AgentCallReceipt {
 
     /// Ends a call whose caller has gone, without claiming the result reached it.
     pub async fn abandon(&self) -> Result<(), ErrorData> {
-        let outcome = *lock(&self.0.outcome);
+        let outcome = lock(&self.0.outcome).pending();
         if let Some(outcome) = outcome {
             self.0
                 .store
@@ -206,7 +264,7 @@ impl AgentCallReceipt {
 
     /// Records a background result after the agent's own hook took its notification.
     pub async fn delivered(&self) -> Result<(), ErrorData> {
-        let outcome = *lock(&self.0.outcome);
+        let outcome = lock(&self.0.outcome).pending();
         if let Some(outcome) = outcome {
             self.0
                 .store
@@ -224,17 +282,24 @@ impl AgentCallReceipt {
         let dispatched = match dispatched {
             Ok(dispatched) => dispatched,
             Err(McpToolDispatchError::ClientStopping) => {
-                *lock(&self.0.outcome) = None;
+                *lock(&self.0.outcome) = ReceiptOutcome::Stopping;
                 return Err(canceled());
             }
-            Err(McpToolDispatchError::Canceled) => return Err(canceled()),
-            Err(error) => return Err(ErrorData::internal_error(error.to_string(), None)),
+            Err(error) => {
+                // Dispatch errors precede the send. A lost reply comes back as a dispatched
+                // call with an unknown outcome instead.
+                *lock(&self.0.outcome) = ReceiptOutcome::Pending(CommandOutcome::Failed);
+                return Err(match error {
+                    McpToolDispatchError::Canceled => canceled(),
+                    error => ErrorData::internal_error(error.to_string(), None),
+                });
+            }
         };
         if let Some(write) = dispatched.settled_write {
-            *lock(&self.0.outcome) = None;
+            *lock(&self.0.outcome) = ReceiptOutcome::Settled(dispatched.outcome);
             write.map_err(write_failed)?;
         } else {
-            *lock(&self.0.outcome) = Some(dispatched.outcome);
+            *lock(&self.0.outcome) = ReceiptOutcome::Pending(dispatched.outcome);
         }
         match dispatched.end {
             Ok(McpToolCallEnd::Answered { result }) => {
@@ -435,12 +500,13 @@ impl AgentDispatch {
             store: self.dispatch.receipts.clone(),
             command_id: command_id.clone(),
             call: BackgroundCall {
+                conversation: None,
                 server,
                 tool: tool.clone(),
                 tool_call_id,
             },
             claimed: claimed.clone(),
-            outcome: Mutex::new(Some(CommandOutcome::Unknown)),
+            outcome: Mutex::new(ReceiptOutcome::Pending(CommandOutcome::Unknown)),
             background: AtomicBool::new(false),
         }));
         let call = McpToolCall {
@@ -477,7 +543,7 @@ impl AgentDispatch {
                         .is_some_and(|task| task.endpoint.is_address()),
                 )),
             },
-            outcome: Mutex::new(Some(CommandOutcome::Unknown)),
+            outcome: Mutex::new(ReceiptOutcome::Pending(CommandOutcome::Unknown)),
             background: AtomicBool::new(true),
         }));
         calls

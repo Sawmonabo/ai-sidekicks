@@ -104,6 +104,8 @@ pub struct BackgroundStart {
     pub survives_restart: bool,
     /// Session that owns this call.
     pub session_id: SessionId,
+    /// The provider conversation selected before work began.
+    pub conversation: SessionId,
     /// The run that made the call.
     pub run_id: RunId,
     /// The call id its provider reports on the transcript.
@@ -124,6 +126,8 @@ pub struct BackgroundCall {
     pub id: String,
     /// The caller's session.
     pub session_id: SessionId,
+    /// The provider conversation selected before work began.
+    pub conversation: SessionId,
     /// The run that made the call, even if the answer comes after it ends.
     pub run_id: RunId,
     /// The terminal provider for a call without a hosted transcript.
@@ -157,6 +161,8 @@ pub enum BackgroundResult {
     Completed(String),
     /// The tool reported an error.
     Failed(String),
+    /// The task may have run, but the server could not confirm its outcome.
+    Unknown(String),
     /// No result was produced.
     Stopped(ToolCallEndCause),
 }
@@ -178,6 +184,7 @@ impl BackgroundCalls {
             caller_ended: CancellationToken::new(),
             reported: CancellationToken::new(),
             session_id: call.session_id,
+            conversation: call.conversation,
             run_id: call.run_id,
             terminal,
             tool_call_id: call.tool_call_id,
@@ -261,10 +268,14 @@ impl BackgroundCalls {
         });
     }
 
-    /// Releases the driver's hold once the final tool row has landed.
-    pub fn reported(&self, id: &str) {
+    /// A failed append leaves a durable task in flight for recovery. Local calls have
+    /// no receipt to recover and release the driver on either outcome.
+    pub fn finish_reporting(&self, id: &str, recorded: bool) {
         let mut entries = lock(&self.0);
         if let Some(Entry::Task(entry)) = entries.get_mut(id) {
+            if !recorded && entry.task.record_stop.is_some() {
+                return;
+            }
             entry.task.reported.cancel();
             if entry.delivered {
                 entries.remove(id);
@@ -436,6 +447,9 @@ impl BackgroundResult {
         match self {
             Self::Completed(body) => format!("{name} completed.\n{body}"),
             Self::Failed(body) => format!("{name} failed.\n{body}"),
+            Self::Unknown(body) => {
+                format!("{name} has an unknown outcome. Check before retrying.\n{body}")
+            }
             Self::Stopped(ToolCallEndCause::Stopped) => format!("{name} stopped."),
             Self::Stopped(cause) => {
                 format!(
@@ -486,6 +500,12 @@ impl BackgroundResult {
             ),
             Self::Failed(body) => (
                 LateAppendableRow::AgentToolCallFailed(payload.into_failed(None)),
+                Some(body.clone()),
+            ),
+            Self::Unknown(body) => (
+                LateAppendableRow::AgentToolCallFailed(
+                    payload.into_failed(Some(ToolCallEndCause::OutcomeUnknown)),
+                ),
                 Some(body.clone()),
             ),
             Self::Stopped(cause) => (

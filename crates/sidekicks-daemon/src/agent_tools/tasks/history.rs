@@ -21,9 +21,7 @@ use sidekicks_session::run::held_tool_calls::{read_held_task, read_task_end};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, SessionEventReads};
 
-use super::{
-    AgentToolError, BackgroundTasks, ToolResult, mcp_result, record_stop, same_agent, unknown,
-};
+use super::{AgentToolError, BackgroundTasks, ToolResult, record_stop, same_agent, unknown};
 
 impl BackgroundTasks {
     /// Reads a finished task only for the conversation that received the handle.
@@ -37,10 +35,16 @@ impl BackgroundTasks {
         }
         let (session, current, id) = (call.session_id, call.run_id, id.to_owned());
         let directory = &self.messages.directory;
+        let owner = Arc::clone(directory);
         let damage = Arc::clone(&directory.read_damaged_from_sequence);
         directory
             .pool
             .read(ReadLength::Short, move |reader| {
+                let Some(conversation) =
+                    super::current_conversation(reader, &owner, session, current)?
+                else {
+                    return Err(unknown(&id));
+                };
                 let Some((run, tool, result)) =
                     read_result(reader, damage.as_ref(), session, current, &id)?
                 else {
@@ -48,6 +52,7 @@ impl BackgroundTasks {
                     if damage(&session).is_none()
                         && let Some((_, send)) = read_message_receipt(reader, session, &id)?
                         && let Some(SessionMessageKind::TaskResult { body }) = send.content
+                        && send.receiver_conversation == Some(conversation)
                         && let Some(run) = send.run_id
                         && same_agent(reader, session, current, run)?
                     {
@@ -55,14 +60,21 @@ impl BackgroundTasks {
                     }
                     return Err(unknown(&id));
                 };
-                let label = match AgentCallReceipt::read_background_label(reader, run, &id)? {
+                let label = match AgentCallReceipt::read_background_label(
+                    reader,
+                    run,
+                    &id,
+                    conversation,
+                )? {
                     Some(label) => label,
-                    None if tool == ask::DESCRIPTION.name
+                    None if (tool == ask::DESCRIPTION.name
                         || tool
                             == compose_tool_server_tool_name(
                                 DAEMON_TOOL_SERVER_NAME,
                                 ask::DESCRIPTION.name,
-                            ) =>
+                            ))
+                        && super::current_conversation(reader, &owner, session, run)?
+                            == Some(conversation) =>
                     {
                         format!("{DAEMON_TOOL_SERVER_NAME}/{}", ask::DESCRIPTION.name)
                     }
@@ -124,6 +136,9 @@ impl BackgroundTasks {
         };
         let task = self.calls.start(
             BackgroundStart {
+                conversation: receipt
+                    .original_conversation()
+                    .expect("a resumed task has a recorded destination"),
                 id: id.to_owned(),
                 session_id: session,
                 run_id: run,
@@ -145,8 +160,12 @@ impl BackgroundTasks {
             receipt.restore_result(&recorded);
             recorded
         } else if follows {
-            self.follow(&task, async move { mcp_result(call.work.await) }, true)
-                .await
+            self.follow(
+                &task,
+                async { receipt.background_result(call.work.await) },
+                true,
+            )
+            .await
         } else {
             BackgroundResult::Stopped(ToolCallEndCause::DaemonRestart)
         };
@@ -169,9 +188,10 @@ impl BackgroundTasks {
                     task_id = id,
                     "could not close a resumed tool call"
                 );
+                return;
             }
         }
-        self.calls.reported(id);
+        self.calls.finish_reporting(id, true);
         self.deliver(&task, &outcome, caller.child, Some(&receipt))
             .await;
     }
@@ -211,6 +231,7 @@ fn read_result(
         (done.tool_name, BackgroundResult::Completed(body))
     } else if let SessionEvent::AgentToolCallFailed(failed) = event {
         let result = match failed.end_cause {
+            Some(ToolCallEndCause::OutcomeUnknown) => BackgroundResult::Unknown(body),
             Some(cause) => BackgroundResult::Stopped(cause),
             None => BackgroundResult::Failed(body),
         };

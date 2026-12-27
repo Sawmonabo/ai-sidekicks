@@ -4,7 +4,9 @@
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::ownership::ConversationWriter;
 use sidekicks_provider::driver::session_messages::{WriterRead, require_desktop_writer};
-use sidekicks_session::messaging::paused_queue::{MessageSource, PausedMessages};
+use sidekicks_session::messaging::paused_queue::{
+    MessageSource, PausedMessages, QueueHead, next_held,
+};
 use sidekicks_session::queue_store::QueueItemReader;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -14,6 +16,23 @@ use super::SessionMessageService;
 use super::send::SessionSendError;
 
 impl SessionMessageService {
+    pub(super) async fn delivery_head(
+        &self,
+        target: SessionId,
+    ) -> Result<QueueHead, SessionSendError> {
+        let directory = std::sync::Arc::clone(&self.directory);
+        self.directory
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                next_held(reader, target, || {
+                    Ok(directory
+                        .addressed_lead(reader, target)?
+                        .map(|(_, reference)| reference))
+                })
+            })
+            .await
+    }
+
     async fn writer_for_delivery(
         &self,
         target: SessionId,
@@ -124,6 +143,15 @@ impl SessionMessageService {
         let mut changes = after_busy.unwrap_or_else(|| self.log.change_count(&target));
         let mut refreshes = self.list_feed.refreshes();
         while self.open_sessions.is_open(target) && self.accepting(target).await? {
+            let head = self.delivery_head(target).await?;
+            if (head.withheld && head.next.is_none()) || (blocked && !idle) {
+                blocked = false;
+                tokio::select! {
+                    changed = changes.changed() => if changed.is_err() {return Ok(false);},
+                    changed = refreshes.changed() => if changed.is_err() {return Ok(false);},
+                }
+                continue;
+            }
             if idle {
                 let release = self.lead_release(target)?;
                 if blocked || release.is_some() || !self.lead_idle(target).await? {
@@ -144,19 +172,9 @@ impl SessionMessageService {
                 }
                 // A revocation can remove the last external event while waiting for
                 // another writer. Release the waiter without needing that writer to exit.
-                if !self
-                    .directory
-                    .pool
-                    .read(ReadLength::Short, move |reader| {
-                        sidekicks_session::messaging::paused_queue::next_held(reader, target)
-                            .map(|next| {
-                                next.is_some_and(|held| {
-                                    matches!(held.source, MessageSource::Webhook(_))
-                                })
-                            })
-                            .map_err(SessionSendError::from)
-                    })
-                    .await?
+                if !head
+                    .next
+                    .is_some_and(|held| matches!(held.source, MessageSource::Webhook(_)))
                 {
                     return Ok(true);
                 }

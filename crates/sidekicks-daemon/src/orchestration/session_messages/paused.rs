@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::control::RunSessionSend;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
@@ -179,13 +178,13 @@ impl SessionMessageService {
     /// queued notification. Returns false for a closed session and fails on delivery errors.
     pub(crate) async fn queue_task_result(
         &self,
-        session: SessionId,
-        run: RunId,
+        task: &sidekicks_provider::callback_tools::tasks::BackgroundCall,
         id: QueueItemId,
-        terminal: Option<&ProviderId>,
         body: String,
         receipt: Option<&WriteStatement>,
     ) -> Result<bool, SessionSendError> {
+        let session = task.session_id;
+        let terminal = task.terminal.as_ref();
         let _hold = self.deliveries.acquire(session).await;
         // A terminal's id belongs to its provider. Looking up the id alone can pick the
         // wrong conversation when another provider or a hosted session uses the same id.
@@ -220,9 +219,9 @@ impl SessionMessageService {
             target_session_id: session,
             sender_name: delivery.sender_name.clone(),
             target_name: session.to_string(),
-            selected_conversation: None,
+            selected_conversation: Some(task.conversation),
             is_terminal_target: false,
-            run_id: Some(run),
+            run_id: Some(task.run_id),
             tool_call_id: None,
             waiting: false,
             composer_mentions: None,
@@ -238,7 +237,6 @@ impl SessionMessageService {
         .await?;
         if !self.paused(session).await? {
             self.drain_running(session).await?;
-            let _subscribers = self.incoming.send(session);
         }
         Ok(true)
     }
@@ -351,6 +349,8 @@ impl SessionMessageService {
         new_message: bool,
     ) -> Result<SessionMessageSent, SessionSendError> {
         let target = context.target_session_id;
+        let task_changed = matches!(delivery.kind, SessionMessageKind::TaskResult { .. })
+            .then(|| self.log.change_count(&target));
         let listing = self.directory.read_entries().await?;
         if new_message && context.composer_mentions.is_some() {
             self.require_writer(context.source.peer_id().ok_or(SessionSendError::Denied)?)
@@ -364,6 +364,10 @@ impl SessionMessageService {
             }
         }
         let Some(entry) = Self::recipient(&listing, context, &delivery.kind) else {
+            if let Some(changed) = task_changed {
+                self.wait_for_writer(target, false, Some(changed))?;
+                return Ok(SessionMessageSent::Queued);
+            }
             return Ok(SessionMessageSent::Refused {
                 words: "The receiving conversation changed or its owner could not be verified."
                     .into(),
@@ -388,6 +392,9 @@ impl SessionMessageService {
         let result = driver.deliver_session_message(delivery).await?;
         if result == SessionMessageSent::Sent {
             self.states.accepted(&id.to_string());
+            if task_changed.is_some() {
+                let _subscribers = self.incoming.send(target);
+            }
         }
         Ok(result)
     }

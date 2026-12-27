@@ -11,7 +11,7 @@ use sidekicks_provider::driver::session_messages::{
     SessionMessageSent, SessionMessageTarget,
 };
 use sidekicks_session::messaging::paused_queue::{
-    HeldMessage, MessageSource, attempt_statement, next_held, receiver_record,
+    HeldMessage, MessageSource, attempt_statement, receiver_record,
 };
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::session_read_bound;
@@ -29,14 +29,13 @@ impl SessionMessageService {
         target: SessionId,
     ) -> Result<(), SessionSendError> {
         while !self.stop.is_cancelled() {
-            let next = self
-                .directory
-                .pool
-                .read(ReadLength::Short, move |reader| {
-                    next_held(reader, target).map_err(SessionSendError::from)
-                })
-                .await?;
-            let Some(held) = next else { break };
+            let head = self.delivery_head(target).await?;
+            let Some(held) = head.next else {
+                if head.withheld {
+                    self.wait_for_writer(target, false, None)?;
+                }
+                break;
+            };
             if held.send.target_session_id != target
                 || held.send.source_session_id != held.source.address()
             {

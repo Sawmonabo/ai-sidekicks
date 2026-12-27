@@ -66,6 +66,7 @@ pub(super) struct Caller {
     pub(super) wait: AgentToolWait,
     terminal: Option<ProviderId>,
     child: bool,
+    conversation: Option<SessionId>,
     handles: bool,
 }
 
@@ -92,10 +93,11 @@ impl BackgroundTasks {
         caller: Caller,
         ask: impl Future<Output = ToolResult<SessionAskResult>> + Send + 'static,
     ) -> Result<ToolResult<SessionAskResult>, String> {
-        if !caller.handles {
+        let Some(conversation) = caller.conversation.filter(|_| caller.handles) else {
             return Ok(ask.await);
-        }
+        };
         let request = BackgroundStart {
+            conversation,
             id: mint_uuid_v7().to_string(),
             survives_restart: false,
             session_id: call.session_id,
@@ -147,9 +149,10 @@ impl BackgroundTasks {
         terminal: Option<ProviderId>,
     ) -> ToolResult<Caller> {
         let directory = &self.messages.directory;
-        let (provider, child) = if let Some(provider) = &terminal {
-            (provider.clone(), false)
+        let (provider, child, conversation) = if let Some(provider) = &terminal {
+            (provider.clone(), false, Some(session))
         } else {
+            let original = Arc::clone(directory);
             directory
                 .pool
                 .read(ReadLength::Short, move |reader| {
@@ -160,7 +163,14 @@ impl BackgroundTasks {
                     else {
                         return Err(AgentToolError::Refused("The calling run ended.".to_owned()));
                     };
-                    Ok((binding.provider, parent.parent_run_id.is_some()))
+                    let conversation = original
+                        .conversation_for_run(reader, session, &binding)
+                        .map_err(AgentToolError::failed)?;
+                    Ok((
+                        binding.provider,
+                        parent.parent_run_id.is_some(),
+                        conversation,
+                    ))
                 })
                 .await?
         };
@@ -173,6 +183,7 @@ impl BackgroundTasks {
             wait: descriptor.agent_tool_wait,
             terminal,
             child,
+            conversation,
             handles: descriptor.agent_tool_long_call == AgentToolLongCall::DaemonHandle,
         })
     }
@@ -214,7 +225,7 @@ impl BackgroundTasks {
             () = sleep_until(started + HOLD) => {},
         }
         if let Some(receipt) = &receipt {
-            if let Err(error) = receipt.background().await {
+            if let Err(error) = receipt.background(call.conversation).await {
                 tracing::error!(
                     error = &error as &(dyn Error + 'static),
                     "could not record the task, keeping its call in the foreground"
@@ -326,14 +337,9 @@ impl BackgroundTasks {
             self.calls.delivered(&task.id);
             return;
         }
-        let notify = self.messages.queue_task_result(
-            session,
-            task.run_id,
-            id,
-            task.terminal.as_ref(),
-            body,
-            end.as_ref(),
-        );
+        let notify = self
+            .messages
+            .queue_task_result(task, id, body, end.as_ref());
         match stop.run_until_cancelled(notify).await {
             Some(Ok(false)) => {
                 if let Some(receipt) = receipt
@@ -378,6 +384,7 @@ impl BackgroundTasks {
             .wait_seconds
             .map_or(0.0, |seconds| seconds.get().min(MAX_WAIT_SECONDS));
         if let Ok(outcome) = timeout(Duration::from_secs_f64(wait), task.wait()).await {
+            self.check_owner(call, &task).await?;
             return Ok(outcome.text(&task.id, &task.label));
         }
         Ok(format!("MCP task {id} ({}) is running.", task.label))
@@ -398,6 +405,7 @@ impl BackgroundTasks {
         }
         super::session::acting_level(call)?;
         task.request_stop().await.map_err(AgentToolError::Refused)?;
+        self.check_owner(call, &task).await?;
         if let Some(outcome) = task.result() {
             return Ok(outcome.text(&task.id, &task.label));
         }
@@ -425,22 +433,51 @@ impl BackgroundTasks {
         if call.terminal.as_ref().map(|caller| &caller.provider) != task.terminal.as_ref() {
             return Err(unknown(id));
         }
-        if task.terminal.is_none() && call.run_id != task.run_id {
+        self.check_owner(call, &task).await?;
+        Ok(Some(task))
+    }
+
+    async fn check_owner(
+        &self,
+        call: &CallbackToolInvocation,
+        task: &BackgroundCall,
+    ) -> ToolResult<()> {
+        if task.terminal.is_none() {
+            let directory = Arc::clone(&self.messages.directory);
+            let conversation = task.conversation;
             let (session, current, original) = (call.session_id, call.run_id, task.run_id);
             let same = self
                 .messages
                 .directory
                 .pool
                 .read(ReadLength::Short, move |reader| {
-                    same_agent(reader, session, current, original)
+                    Ok::<_, AgentToolError>(
+                        same_agent(reader, session, current, original)?
+                            && current_conversation(reader, &directory, session, current)?
+                                == Some(conversation),
+                    )
                 })
                 .await?;
             if !same {
-                return Err(unknown(id));
+                return Err(unknown(&task.id));
             }
         }
-        Ok(Some(task))
+        Ok(())
     }
+}
+
+fn current_conversation(
+    reader: &rusqlite::Connection,
+    directory: &crate::orchestration::session_directory::SessionDirectory,
+    session: SessionId,
+    run: RunId,
+) -> ToolResult<Option<SessionId>> {
+    let Some(binding) = read_run_provider(reader, &run)? else {
+        return Ok(None);
+    };
+    directory
+        .conversation_for_run(reader, session, &binding)
+        .map_err(AgentToolError::failed)
 }
 
 fn same_agent(
@@ -456,23 +493,6 @@ fn same_agent(
 
 fn unknown(id: &str) -> AgentToolError {
     AgentToolError::Refused(format!("No MCP task {id} belongs to this conversation."))
-}
-
-fn mcp_result(result: AgentCallResult) -> BackgroundResult {
-    match result {
-        Ok(reply) => {
-            let body = serde_json::to_string(&reply).expect("a tool result serializes as JSON");
-            if reply.is_error == Some(true) {
-                BackgroundResult::Failed(body)
-            } else {
-                BackgroundResult::Completed(body)
-            }
-        }
-        Err(error) if error.code.0 == -32800 => {
-            BackgroundResult::Stopped(ToolCallEndCause::Stopped)
-        }
-        Err(error) => BackgroundResult::Failed(error.message.into_owned()),
-    }
 }
 
 fn record_stop(receipt: &AgentCallReceipt) -> RecordStop {
@@ -500,7 +520,13 @@ impl AgentCalls for BackgroundTasks {
                     return Err(McpError::internal_error(error.to_string(), None));
                 }
             };
+            let Some(conversation) = caller.conversation.filter(|_| caller.handles) else {
+                let result = call.work.await;
+                receipt.complete().await?;
+                return result;
+            };
             let start = BackgroundStart {
+                conversation,
                 id: receipt.command_id().to_owned(),
                 session_id: call.session_id,
                 run_id: call.run_id,
@@ -511,12 +537,16 @@ impl AgentCalls for BackgroundTasks {
                 record_stop: Some(record_stop(&receipt)),
                 survives_restart: false,
             };
-            let result = if caller.handles {
-                self.hold_call(start, caller, call.work, mcp_result, Some(receipt.clone()))
-                    .await
-            } else {
-                Ok(call.work.await)
-            };
+            let background = receipt.clone();
+            let result = self
+                .hold_call(
+                    start,
+                    caller,
+                    call.work,
+                    move |result| background.background_result(result),
+                    Some(receipt.clone()),
+                )
+                .await;
             match result {
                 Ok(result) => {
                     receipt.complete().await?;

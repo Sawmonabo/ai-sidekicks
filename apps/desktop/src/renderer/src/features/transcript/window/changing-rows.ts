@@ -66,7 +66,7 @@ export class ChangingRowIndex {
       if (!window.liveRunIds.has(runId)) {
         continue;
       }
-      for (const rowId of toolCalls.runningRowIdByCallId.values()) {
+      for (const rowId of toolCalls.runningRowIds) {
         changingRowIds.add(rowId);
       }
       if (toolCalls.unpairedRowId !== undefined) {
@@ -85,13 +85,26 @@ export class ChangingRowIndex {
       growth.replacedPositions.every((position) => {
         const previousRow = this.#rows[position] as ProjectedTranscriptRow;
         const nextRow = rows[position] as ProjectedTranscriptRow;
-        return previousRow.type === nextRow.type && previousRow.payload === nextRow.payload;
+        return (
+          previousRow.type === nextRow.type &&
+          previousRow.payload === nextRow.payload &&
+          !(previousRow.toolResult && !nextRow.toolResult)
+        );
       });
     const admitFrom = isGrowth ? growth.appendedFrom : 0;
     if (!isGrowth) {
       this.#isInSequenceOrder = true;
       this.#toolCallsByRunId.clear();
       this.#newestQuestionRowIdByRunId.clear();
+    } else {
+      // Pairing belongs to the transcript window. A task may settle an older
+      // opening after a new one has already taken the same provider call id.
+      for (const position of growth.replacedPositions) {
+        const opening = rows[position]!;
+        if (opening.kind === "run" && opening.toolResult) {
+          this.#toolCallsByRunId.get(opening.runId)?.runningRowIds.delete(opening.id);
+        }
+      }
     }
     for (let position = admitFrom; position < rows.length; position += 1) {
       const row = rows[position] as ProjectedTranscriptRow;
@@ -123,20 +136,16 @@ export class ChangingRowIndex {
     }
     let toolCalls = this.#toolCallsByRunId.get(row.runId);
     if (toolCalls === undefined) {
-      toolCalls = { runningRowIdByCallId: new Map(), unpairedRowId: undefined };
+      toolCalls = { runningRowIds: new Set(), unpairedRowId: undefined };
       this.#toolCallsByRunId.set(row.runId, toolCalls);
     }
     // Any newer tool row of the run settles the call that named none.
     toolCalls.unpairedRowId = undefined;
-    const toolCallId = readWireString(projectedPayload(row)["toolCallId"]);
-    if (row.type !== TOOL_CALL_OPENING_EVENT_TYPE) {
-      if (toolCallId !== undefined) {
-        toolCalls.runningRowIdByCallId.delete(toolCallId);
-      }
-    } else if (toolCallId === undefined) {
+    if (row.type !== TOOL_CALL_OPENING_EVENT_TYPE || row.toolResult) return;
+    if (readWireString(projectedPayload(row)["toolCallId"]) === undefined) {
       toolCalls.unpairedRowId = row.id;
     } else {
-      toolCalls.runningRowIdByCallId.set(toolCallId, row.id);
+      toolCalls.runningRowIds.add(row.id);
     }
   }
 
@@ -157,10 +166,10 @@ export class ChangingRowIndex {
 }
 
 /**
- * One run's tool calls still running, by call id, since two runs may reuse a provider's call id,
+ * One run's tool calls still running, by opening row,
  * and its newest tool row when that row named no call.
  */
 interface RunToolCalls {
-  readonly runningRowIdByCallId: Map<string, string>;
+  readonly runningRowIds: Set<string>;
   unpairedRowId: string | undefined;
 }

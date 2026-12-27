@@ -15,7 +15,7 @@ import { toolRowHeadingOf, toolRowHeadingText } from "../rows/tool-heading.js";
 import type { PlanProposedPayload } from "@ai-sidekicks/contracts/plan";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
 import { questionText } from "#renderer/store/session/events/question-reading.js";
-import { sessionToolReading } from "../rows/session-tool.js";
+import { sessionToolLines, sessionToolReading } from "../rows/session-tool.js";
 import type { SessionDirectoryState } from "#renderer/store/session/directory/state.js";
 import { userMessageTextOf } from "../rows/user-message.js";
 import { systemMessageLinesOf, type SystemMessageReading } from "../system-messages/classifier.js";
@@ -322,23 +322,14 @@ function drawnTextOf(
     case "tool-call": {
       const heading = toolRowHeadingOf(row);
       if (row.sessionTool !== undefined) {
-        const { word, subject, result, body, files, failed } = sessionToolReading(
-          row,
-          sessionWords?.directory,
-          sessionWords?.clockLocale,
-        );
+        const reading = sessionToolReading(row, sessionWords?.directory, sessionWords?.clockLocale);
+        const { word, subject, failed, files } = reading;
         return [
-          word,
-          subject,
-          failed && "Failed",
-          heading.elapsed,
-          result,
-          body,
+          ...[word, subject, failed && "Failed", heading.elapsed].filter(Boolean),
+          ...sessionToolLines(reading),
           ...files,
-          heading.originalName,
-        ]
-          .filter(Boolean)
-          .join("\n");
+          ...(heading.originalName ? [heading.originalName] : []),
+        ].join("\n");
       }
       const output =
         heading.outputId && row.content?.status === "available"

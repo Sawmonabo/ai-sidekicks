@@ -22,7 +22,9 @@ use sidekicks_provider::driver::session_messages::{
 };
 use sidekicks_session::agent_tree::read::head::read_run_final_message;
 use sidekicks_session::directory::lookups::session_exists;
-use sidekicks_session::messaging::paused_queue::{read_message_receipt, receiver_opening};
+use sidekicks_session::messaging::paused_queue::{
+    had_receiver_opening, read_message_receipt, receiver_opening,
+};
 use sidekicks_session::messaging::waits::{SessionWait, SessionWaitStore, WaitTarget};
 use sidekicks_session::queue_store::{CurrentLeadRun, QueueItemReader};
 use sidekicks_session::run::read::RunStateReader;
@@ -353,6 +355,21 @@ impl SessionMessageService {
         });
     }
 
+    /// An unavailable opening cannot be treated as a successful absorbed message.
+    pub(super) async fn lost_opening(
+        &self,
+        session: SessionId,
+        message: QueueItemId,
+    ) -> Result<bool, SessionSendError> {
+        self.directory
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                had_receiver_opening(reader, session, &message.to_string())
+                    .map_err(SessionSendError::from)
+            })
+            .await
+    }
+
     async fn observe(
         &self,
         key: &WaitKey,
@@ -404,7 +421,13 @@ impl SessionMessageService {
         }
         // Delivery without an identified turn is final. It cannot authorize
         // reading whatever happens to be the newest turn on the next launch.
-        if target.message_id.is_some() && received && turn.is_none() {
+        if let Some(message) = target.message_id
+            && received
+            && turn.is_none()
+        {
+            if target.terminal_provider.is_none() && self.lost_opening(session, message).await? {
+                return Ok(Some(SessionWaitEnd::NotFound {}));
+            }
             return Ok(Some(SessionWaitEnd::Finished {
                 answer: String::new(),
             }));

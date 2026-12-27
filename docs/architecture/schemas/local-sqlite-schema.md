@@ -388,6 +388,7 @@ CREATE TABLE command_receipts (
   background_server    TEXT,
   background_tool      TEXT,
   background_call_id   TEXT,
+  background_conversation TEXT, -- Provider, home, execution place and native conversation.
   -- 1 once a backgrounded call's result has reached the conversation, so a result that arrives
   -- after a restart is delivered once; only a backgrounded call's result is owed a delivery.
   delivered            INTEGER NOT NULL DEFAULT 0 CHECK(delivered IN (0, 1)),
@@ -398,7 +399,8 @@ CREATE TABLE command_receipts (
     AND (mcp_task_id IS NULL) = (mcp_server_endpoint IS NULL)),
   CHECK((backgrounded = 0) = (background_server IS NULL)
     AND (backgrounded = 0) = (background_tool IS NULL)
-    AND (backgrounded = 0) = (background_call_id IS NULL)),
+    AND (backgrounded = 0) = (background_call_id IS NULL)
+    AND (backgrounded = 0) = (background_conversation IS NULL)),
   CHECK(delivered <= backgrounded)
 ) STRICT;
 

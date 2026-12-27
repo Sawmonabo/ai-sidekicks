@@ -397,6 +397,27 @@ impl SessionDirectory {
         .await
     }
 
+    /// Resolve a run's binding directly. The session's current lead may have changed.
+    pub(crate) fn conversation_for_run(
+        &self,
+        reader: &rusqlite::Connection,
+        session: SessionId,
+        binding: &sidekicks_session::run::read::RunProvider,
+    ) -> Result<Option<SessionId>, SessionDirectoryError> {
+        let Some(binding) =
+            sidekicks_provider::runtime_binding::store::read_binding(reader, &binding.binding_id)?
+        else {
+            return Ok(None);
+        };
+        let folder = read_working_folder(reader, &session)?;
+        Ok(Conversation::of_binding(
+            &self.providers,
+            &binding,
+            distribution_place(folder.place.as_ref()),
+        )
+        .map(|(conversation, _)| conversation.reference))
+    }
+
     fn saved_lead(
         reader: &rusqlite::Connection,
         id: SessionId,

@@ -119,6 +119,7 @@ impl Fixture {
             &background_statement(
                 command_id,
                 &crate::command_receipts::BackgroundCall {
+                    conversation: Some(self.session_id),
                     server: "tracker".to_owned(),
                     tool: "track".to_owned(),
                     tool_call_id: sidekicks_contracts::provider::tool_call::ToolCallId::new(

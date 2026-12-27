@@ -20,8 +20,9 @@ import { withoutResidualEscapes } from "./ansi/escape-sequences.js";
 
 const END_CAUSE_LABELS: Record<ToolCallEndCause, string> = {
   stopped: "Stopped",
-  daemonRestart: "Background service restarted",
-  daemonStop: "Background service stopped",
+  daemonRestart: "Service restarted",
+  daemonStop: "Service stopped",
+  outcomeUnknown: "Outcome unknown",
   processExit: "Process exited",
 };
 

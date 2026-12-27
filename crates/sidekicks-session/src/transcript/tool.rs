@@ -26,8 +26,10 @@ const LABEL_INDEX: &str = "idx_tool_display";
 pub(crate) enum Display {
     /// The visible label and original name for inspection, before the literal arguments.
     Search,
-    /// The rowid of the printed result on this opening, for transcript Find alone.
+    /// The printed result or SessionAsk delivery on this opening, for transcript Find alone.
     Output,
+    /// A background answer from the exact task that took this opening.
+    Answer,
     /// A child's latest action, or a lead's action frozen at the interruption.
     Activity,
 }
@@ -200,6 +202,7 @@ pub(crate) fn display_sql(opening: &str, display: Display, through: &str) -> Str
             );
             format!(
                 "CASE
+               WHEN json_extract(delivery.payload, '$.word') = 'SessionAsk' THEN delivery.rowid
                WHEN delivery.rowid IS NOT NULL THEN NULL
                WHEN coalesce(json_array_length(result.payload, '$.{OMITTED_PATCHES_PAYLOAD_KEY}'), 0) > 0
                  THEN CASE WHEN {printed} THEN result.rowid END
@@ -209,6 +212,10 @@ pub(crate) fn display_sql(opening: &str, display: Display, through: &str) -> Str
                WHEN result.content_payload IS NOT NULL THEN result.rowid END"
             )
         }
+        Display::Answer => "CASE WHEN json_extract(result.payload, '$.taskId')
+            = json_extract(moved.payload, '$.taskId') AND result.content_payload IS NOT NULL
+            THEN result.rowid END"
+            .to_owned(),
         Display::Activity => {
             let action = "coalesce(json_extract(result.payload, '$.action'),
                                    json_extract(moved.payload, '$.action'),

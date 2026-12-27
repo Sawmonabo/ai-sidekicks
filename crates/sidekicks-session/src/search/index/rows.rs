@@ -215,7 +215,7 @@ pub(crate) struct SourceRow {
     pub(crate) body: Option<StoredBodyPlace>,
     continuation_bytes: u64,
     // The settled result belongs to the same opening, visible only in transcript Find.
-    output: Option<StoredBodyPlace>,
+    output: Option<pages::Output>,
     /// Reasoning and system messages belong only to a find in the open session.
     pub(crate) transcript_only: bool,
     /// A log row's id and position in its session's log; `None` on a title, group or tag.
@@ -233,12 +233,7 @@ impl SourceRow {
             .and_then(|body| body.content_length)
             .unwrap_or(0)
             .saturating_add(self.continuation_bytes)
-            .saturating_add(
-                self.output
-                    .as_ref()
-                    .and_then(|body| body.content_length)
-                    .unwrap_or(0),
-            );
+            .saturating_add(self.output.as_ref().map_or(0, pages::Output::length));
         self.text
             .len()
             .saturating_add(usize::try_from(body_len).unwrap_or(usize::MAX))
@@ -538,7 +533,8 @@ fn row_sql(kind: IndexRowKind, choice: RowChoice) -> String {
                FROM session_events AS creation WHERE creation.session_id = event.session_id
                 AND creation.type = '{created}' AND {creation_readable}
                 AND json_valid(creation.payload) LIMIT 1) END,
-           {output_body}
+           {output_body}, CASE WHEN output.type = '{session_tool}' THEN output.payload END,
+           {task_body}, task.type = '{failed}'
       FROM session_events AS event
       JOIN sessions AS session ON session.id = event.session_id
  LEFT JOIN session_events AS output ON output.rowid =
@@ -546,6 +542,10 @@ fn row_sql(kind: IndexRowKind, choice: RowChoice) -> String {
                 THEN {output}
                 WHEN event.type IN ({output_types}) AND json_valid(event.payload)
                 THEN CASE WHEN {printed} THEN event.rowid END END
+ LEFT JOIN session_events AS task ON task.rowid =
+           CASE WHEN output.type = '{session_tool}'
+                AND json_extract(output.payload, '$.taskAnswerStart') IS NOT NULL
+                THEN {task_answer} END
      WHERE event.type IN ({types}) AND ({event_text}) IS NOT NULL
        AND {readable} AND {is_row}
        AND CASE WHEN event.type IN ({output_types}) THEN {opening} IS NULL ELSE TRUE END
@@ -557,6 +557,10 @@ fn row_sql(kind: IndexRowKind, choice: RowChoice) -> String {
             event_body = EVENT_BODY_SQL.as_str(),
             output = tool::display_sql("event", Display::Output, "@read_bound"),
             output_body = stored_body_place_sql("output"),
+            session_tool = SessionEventType::SessionToolUpdated.as_str(),
+            task_answer = tool::display_sql("event", Display::Answer, "@read_bound"),
+            task_body = stored_body_place_sql("task"),
+            failed = SessionEventType::AgentToolCallFailed.as_str(),
             output_types = tool::output_types_sql(),
             printed = tool::printed_output_sql("event"),
             opening = tool::opening_sql("event"),
@@ -731,7 +735,7 @@ fn whole_source_row_of(
         text,
         body,
         output: if kind == IndexRowKind::Event {
-            StoredBodyPlace::read(row, OUTPUT_COLUMN)?
+            pages::Output::read(row)?
         } else {
             None
         },

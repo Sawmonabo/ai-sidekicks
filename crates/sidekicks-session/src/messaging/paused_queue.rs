@@ -313,6 +313,33 @@ pub fn receiver_record(
     Ok(Some((arrival, run)))
 }
 
+/// Absence of an active turn does not prove that the message was absorbed.
+/// Earlier opening evidence can only rule out success, never authorize an answer.
+pub fn had_receiver_opening(
+    reader: &Connection,
+    session: SessionId,
+    message: &str,
+) -> rusqlite::Result<bool> {
+    reader
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM session_checkpoints
+                          WHERE session_id = ?1 AND turn_opening_id = ?2)
+             OR EXISTS (SELECT 1 FROM session_events
+                          WHERE session_id = ?1 AND correlation_id = ?2 AND type = ?3
+                            AND json_extract(payload, '$.messageId') = ?2
+                            AND json_extract(payload, '$.targetSessionId') = ?1
+                            AND json_extract(payload, '$.startsTurn') = 1)",
+        )?
+        .query_row(
+            params![
+                session.text().as_str(),
+                message,
+                SessionEventType::SessionToolUpdated.as_str()
+            ],
+            |row| row.get(0),
+        )
+}
+
 /// Only the provider's exact opening or the checkpoint for this message can select a reply.
 /// A reopened, rolled back or hidden opening cannot authorize reading a later answer.
 pub fn receiver_opening(
@@ -374,16 +401,50 @@ pub fn read_open_send(
         .optional()
 }
 
-/// Only the head is read into memory while resuming a long queue.
-pub fn next_held(reader: &Connection, target: SessionId) -> rusqlite::Result<Option<HeldMessage>> {
-    reader
-        .prepare_cached(
-            "SELECT q.source_event_id, q.source_session_id, e.payload, 0, q.attempts
+/// The first eligible delivery. A result for another conversation stays queued until
+/// that conversation becomes current again, without blocking independent messages.
+pub struct QueueHead {
+    /// The next message this session can deliver.
+    pub next: Option<HeldMessage>,
+    /// True if at least one task still awaits its original conversation.
+    pub withheld: bool,
+}
+
+/// Read one message at a time, resolving the current lead only for a task result.
+pub fn next_held<E: From<rusqlite::Error>>(
+    reader: &Connection,
+    target: SessionId,
+    current: impl FnOnce() -> Result<Option<SessionId>, E>,
+) -> Result<QueueHead, E> {
+    let mut statement = reader.prepare_cached(
+        "SELECT q.source_event_id, q.source_session_id, e.payload, 0, q.attempts
         FROM session_paused_message_queue q LEFT JOIN session_events e ON e.id = q.source_event_id
-        WHERE q.target_session_id = ?1 ORDER BY q.arrival_sequence LIMIT 1",
-        )?
-        .query_row([target.text().as_str()], held_message)
-        .optional()
+        WHERE q.target_session_id = ?1 ORDER BY q.arrival_sequence",
+    )?;
+    let mut head = QueueHead {
+        next: None,
+        withheld: false,
+    };
+    let mut current = Some(current);
+    let mut address = None;
+    for row in statement.query_map([target.text().as_str()], held_message)? {
+        let held = row?;
+        if matches!(
+            held.send.content,
+            Some(SessionMessageKind::TaskResult { .. })
+        ) {
+            if let Some(resolve) = current.take() {
+                address = resolve()?;
+            }
+            if address.is_none() || held.send.receiver_conversation != address {
+                head.withheld = true;
+                continue;
+            }
+        }
+        head.next = Some(held);
+        break;
+    }
+    Ok(head)
 }
 
 /// Both directions of a pair's outstanding sends, an external sender's deliveries,

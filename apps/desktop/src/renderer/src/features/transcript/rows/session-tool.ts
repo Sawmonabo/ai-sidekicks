@@ -19,7 +19,7 @@ export interface SessionToolReading {
   readonly word: string;
   readonly subject: string;
   readonly result: string;
-  readonly body: string;
+  readonly body: string | undefined;
   readonly failed: boolean;
   readonly files: readonly string[];
   /** A send or start that returned an answer keeps the request out of the copied reply. */
@@ -64,12 +64,22 @@ export function sessionToolReading(
       ...reading,
       failed: row.toolResult?.failed === true,
       result: output.slice(start, newline < 0 ? output.length : newline),
-      body: newline < 0 ? "" : output.slice(newline + 1),
+      body: newline < 0 ? undefined : output.slice(newline + 1),
     };
   }
   // A stop or failure can be the only ending of a waiting call. Preserve any actual reply.
   if (!row.toolResult?.failed || reading.failed || reading.reply) return reading;
   return { ...reading, failed: true, result: toolResultLine(toolRowHeadingOf(row), output) };
+}
+
+/** An answer can begin or end with a blank line. Only an absent body omits the break. */
+export function sessionToolLines(reading: SessionToolReading, open = true): string[] {
+  const { word, result, body, reply } = reading;
+  const answer = word === "SessionAsk" || word === "SessionWait" || reply !== undefined;
+  if (answer && body !== undefined) return open ? [result, body] : [result];
+  const lines = result === "" ? [] : [result];
+  if (open && body) lines.push(body);
+  return lines;
 }
 
 // Delivery can arrive before the session tool's own outcome. Keep the initiating operation.
@@ -113,7 +123,7 @@ function deliveryOf(
       word: call!.word,
       subject: call!.subject,
       result: call!.result ?? "",
-      body: call!.body ?? "",
+      body: call!.body,
       failed: call!.failed,
       files: [],
     };
@@ -162,7 +172,7 @@ function deliveryOf(
       subject: call?.word === "SessionWait" ? call.subject : peer,
       result: first,
       failed: outcome === "failed" || outcome === "deleted" || outcome === "notFound",
-      body: split === -1 ? "" : body.slice(split + 1),
+      body: split === -1 ? undefined : body.slice(split + 1),
       files,
     };
   }
@@ -173,7 +183,7 @@ function deliveryOf(
     result: (outcome?.result ?? stateWords(message, peer)) + count,
     failed:
       outcome?.failed === true || message.state === "refused" || message.state === "notDelivered",
-    body: firstLine !== undefined ? (outcome?.body ?? "") : body,
+    body: firstLine !== undefined ? outcome?.body : body,
     files,
     reply: firstLine === undefined ? undefined : { firstLine, request: body },
   };

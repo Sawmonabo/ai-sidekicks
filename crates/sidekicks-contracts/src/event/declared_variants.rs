@@ -367,6 +367,8 @@ pub enum ToolCallEndCause {
     DaemonStop,
     /// The provider's process ended while the service ran on.
     ProcessExit,
+    /// The server's reply was lost or it could no longer identify the task.
+    OutcomeUnknown,
     /// No result came and no one asked: the task was stopped, a saved ending cancelled it, or the
     /// provider's background list dropped it.
     Stopped,

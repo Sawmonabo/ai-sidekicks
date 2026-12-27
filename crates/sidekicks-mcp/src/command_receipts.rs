@@ -9,6 +9,7 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, Row};
 use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_store::database::statement::{
     DATABASE_NOW_SQL, StatementBindings, WriteStatement, text_binding,
@@ -67,7 +68,7 @@ static CLEAR_UNKEPT_ENDPOINTS_SQL: LazyLock<String> = LazyLock::new(|| {
 });
 
 const BACKGROUND_SQL: &str = "UPDATE command_receipts SET backgrounded = 1,
-  background_server = ?, background_tool = ?, background_call_id = ?
+  background_server = ?, background_tool = ?, background_call_id = ?, background_conversation = ?
   WHERE command_id = ? AND completed_at IS NULL AND backgrounded = 0";
 
 static HAND_OFF_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -83,7 +84,7 @@ static HAND_OFF_SQL: LazyLock<String> = LazyLock::new(|| {
 const IN_FLIGHT_SQL: &str = "SELECT id, command_id, run_id, mcp_task_id, mcp_task_generation,
   mcp_server_name, mcp_server_endpoint, backgrounded,
   background_server, background_tool, background_call_id, cancel_requested, session_stopped,
-  mcp_task_grant FROM command_receipts
+  mcp_task_grant, background_conversation FROM command_receipts
   WHERE started_at IS NOT NULL AND completed_at IS NULL
   ORDER BY run_id";
 
@@ -154,6 +155,8 @@ pub(crate) struct InFlightReceipt {
 /// The provider's names for a call the conversation is owed an answer to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BackgroundCall {
+    /// Recorded at handoff using the original run's provider and home.
+    pub(crate) conversation: Option<SessionId>,
     /// The server's name, including a plugin namespace.
     pub(crate) server: String,
     /// The tool's name.
@@ -336,6 +339,11 @@ pub(crate) fn background_statement(command_id: &str, call: &BackgroundCall) -> W
             Value::Text(call.server.clone()),
             Value::Text(call.tool.clone()),
             Value::Text(call.tool_call_id.as_str().to_owned()),
+            Value::Text(
+                call.conversation
+                    .expect("only an addressed call can move to the background")
+                    .to_string(),
+            ),
             Value::Text(command_id.to_owned()),
         ]),
         expected_row_count: Some(1),
@@ -393,11 +401,11 @@ pub(crate) fn read_step_receipt(
             "SELECT id, command_id, run_id, mcp_task_id, mcp_task_generation,
         mcp_server_name, mcp_server_endpoint, backgrounded,
         background_server, background_tool, background_call_id, cancel_requested, session_stopped,
-        mcp_task_grant, completed_at IS NOT NULL
+        mcp_task_grant, background_conversation, completed_at IS NOT NULL
         FROM command_receipts WHERE command_id=?",
         )?
         .query_row([command_id], |row| {
-            Ok((in_flight_receipt_from_row(row)?, row.get(14)?))
+            Ok((in_flight_receipt_from_row(row)?, row.get(15)?))
         })
         .optional()
 }
@@ -421,6 +429,7 @@ fn in_flight_receipt_from_row(row: &Row<'_>) -> rusqlite::Result<InFlightReceipt
         session_stopped: row.get(12)?,
         background: if row.get(7)? {
             Some(BackgroundCall {
+                conversation: Some(text_column(row, 14, |text| SessionId::new(&text))?),
                 server: row.get(8)?,
                 tool: row.get(9)?,
                 tool_call_id: text_column(
