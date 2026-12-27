@@ -52,7 +52,7 @@ export function SessionTerminalPane(props: SessionTerminalPaneProps): React.JSX.
   const { bridge, sessionStore, frameStore } = props;
   // The store keys a session by the daemon's own id.
   const sessionId = sessionStore.sessionId as SessionId;
-  const thisDeviceId = useMainProcessState(frameStore).negotiation?.deviceId;
+  const thisDeviceId = useMainProcessState(frameStore).deviceId;
   const { isFocused } = useSessionViews();
   const history = sessionStore.heldValues.valueOf(SHELL_HISTORY, () => new ShellHistory());
   const shells = useSessionShells(

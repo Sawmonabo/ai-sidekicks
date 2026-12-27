@@ -9,11 +9,14 @@ import { navigationRoute } from "#renderer/routing/readers.js";
 export function WaitingWork({
   work,
   navigation,
+  className,
 }: {
   readonly work: DaemonWorkInFlight;
-  readonly navigation: RouteNavigation;
+  readonly navigation?: RouteNavigation;
+  readonly className: string;
 }): React.JSX.Element {
   const parts: ReactNode[] = work.titles.map((title) => {
+    if (!navigation) return title.title;
     const target =
       title.kind === "session"
         ? title
@@ -51,7 +54,7 @@ export function WaitingWork({
       </Fragment>,
     );
   return (
-    <p className="meridian-settings-page__aside">
+    <p className={className}>
       {parts.flatMap((part, index) => (index === 0 ? [part] : [" · ", part]))}
     </p>
   );

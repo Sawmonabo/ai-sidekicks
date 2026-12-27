@@ -24,6 +24,7 @@ import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
 import { DaemonRefusal } from "../client/process.js";
 import type { ServiceProgram } from "./program.js";
 import type { IsolatedService } from "./start.js";
+import type { DaemonSupervisorOptions } from "./supervision.js";
 
 /** The offline operations the supervisor can run against this installation's store. */
 export interface OfflineBackups {
@@ -144,4 +145,44 @@ export function offlineBackups(
       );
     },
   };
+}
+
+/** Keep live listing on the connected service, which chooses its configured folder. */
+export async function serviceBackupList(
+  helper: DaemonSupervisorOptions["helper"],
+): Promise<OfflineBackupListing> {
+  const { location } = await helper.call("daemon.backup.read", {});
+  if (location.status === "unavailable") throw new Error("Couldn't read the backup folder");
+  const { folder, backups } = location.listing;
+  return { folder, backups };
+}
+
+/** Restore only the selected listing on the original service, or offline if it
+ * was selected offline. A later Stop always wins over the implicit restart. */
+export async function restoreListedBackup(
+  { helper, backups }: Pick<DaemonSupervisorOptions, "helper" | "backups">,
+  backup: BackupListEntry,
+  restore: {
+    list: () => Promise<OfflineBackupListing>;
+    stop?: (() => Promise<void>) | undefined;
+    isCurrent: () => boolean;
+    quitting: () => boolean;
+  },
+): Promise<DaemonBackupRestoredPayload> {
+  if (!restore.stop) await helper.wasStopped(true);
+  const listing = await restore.list();
+  const matches = listing.backups.filter((entry) => entry.backupId === backup.backupId);
+  if (matches.length !== 1 || matches[0]?.source !== backup.source) {
+    throw new Error("The selected backup changed. Choose it again.");
+  }
+  if (restore.stop) await backups.check(listing.folder, backup);
+  if ((restore.stop && (await helper.wasStopped())) || restore.quitting() || !restore.isCurrent()) {
+    throw new Error("The background service changed while reading the backup. Try again.");
+  }
+  await restore.stop?.();
+  if (restore.quitting()) throw new Error("The app is quitting.");
+  if ((await helper.wasStopped()) || restore.quitting()) {
+    throw new Error("The background service stopped before the restore.");
+  }
+  return backups.restore(listing.folder, backup);
 }

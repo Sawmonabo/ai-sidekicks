@@ -27,7 +27,6 @@ import { formatCount } from "#renderer/lib/wire/figures.js";
 import {
   NOT_ANSWERING_MESSAGE,
   type DaemonConnection,
-  type MainProcessNegotiation,
   type MainProcessState,
   type ServiceCannotStop,
 } from "#shared/daemon/status-topic.js";
@@ -39,10 +38,13 @@ import {
  */
 export type ServiceBootStage = "awaitingAnswer" | "notAnswering" | "answered";
 
+/** The shared line in General and on the cover during an idle restart. */
+export const WAITING_FOR_WORK = "Waiting for running work to finish";
+
 /** What a window holds before anything has reported. The store is born on it. */
 export const UNREPORTED_MAIN_PROCESS_STATE: MainProcessState = {
   connection: { kind: "unreported" },
-  negotiation: undefined,
+  deviceId: undefined,
   startedByApp: undefined,
   whileSignedOut: undefined,
   cannotStart: undefined,
@@ -63,15 +65,12 @@ export function mainProcessReportsAreEqual(
     left.whileSignedOut === right.whileSignedOut &&
     cannotStartsAreEqual(left.cannotStart, right.cannotStart) &&
     cannotStopsAreEqual(left.cannotStop, right.cannotStop) &&
-    mainProcessNegotiationsAreEqual(left.negotiation, right.negotiation) &&
+    left.deviceId === right.deviceId &&
     daemonConnectionsAreEqual(left.connection, right.connection)
   );
 }
 
-/**
- * The boot stage a connection state reads as. A handshake answered, refused or not, is the
- * service answering.
- */
+/** Only a service admitted for the current release can uncover a window. */
 export function serviceBootStageOf(connection: DaemonConnection): ServiceBootStage {
   switch (connection.kind) {
     case "unreported":
@@ -79,9 +78,9 @@ export function serviceBootStageOf(connection: DaemonConnection): ServiceBootSta
     case "starting":
     case "repairing":
     case "transient_disconnect":
+    case "waitingForWork":
       return "awaitingAnswer";
     case "connected":
-    case "version_incompatible":
       return "answered";
     case "unknown":
     case "degraded":
@@ -135,8 +134,8 @@ export function describeDaemonConnection(connection: DaemonConnection): string {
       return "Running";
     case "transient_disconnect":
       return "Reconnecting…";
-    case "version_incompatible":
-      return "Version mismatch";
+    case "waitingForWork":
+      return WAITING_FOR_WORK;
     // A loss main does not recognize reads exactly as one it gave up on, never as running.
     case "unknown":
     case "degraded":
@@ -167,9 +166,14 @@ function daemonConnectionsAreEqual(left: DaemonConnection, right: DaemonConnecti
     case "connecting":
     case "starting":
     case "connected":
-    case "version_incompatible":
     case "stopped":
       return true;
+    case "waitingForWork":
+      return (
+        right.kind === "waitingForWork" &&
+        left.waitId === right.waitId &&
+        left.waitingOn === right.waitingOn
+      );
     case "repairing":
       return (
         right.kind === "repairing" &&
@@ -191,28 +195,6 @@ function daemonConnectionsAreEqual(left: DaemonConnection, right: DaemonConnecti
         left.lastError === right.lastError
       );
   }
-}
-
-/** The handshake's facts, compared member by member. Absent equals absent. */
-function mainProcessNegotiationsAreEqual(
-  left: MainProcessNegotiation | undefined,
-  right: MainProcessNegotiation | undefined,
-): boolean {
-  if (left === undefined || right === undefined) {
-    return left === right;
-  }
-  return (
-    left.compatible === right.compatible &&
-    left.deviceId === right.deviceId &&
-    left.reason === right.reason &&
-    left.behind === right.behind &&
-    left.appProtocolVersion === right.appProtocolVersion &&
-    left.daemonProtocolVersion === right.daemonProtocolVersion &&
-    left.daemonSupportedProtocols.length === right.daemonSupportedProtocols.length &&
-    left.daemonSupportedProtocols.every(
-      (version, position) => version === right.daemonSupportedProtocols[position],
-    )
-  );
 }
 
 /** Why the service cannot start, compared reason and folder. Absent equals absent. */

@@ -49,7 +49,7 @@ export class NotificationFeed {
       if (
         connection.kind === "stopped" ||
         connection.kind === "degraded" ||
-        connection.kind === "version_incompatible"
+        connection.kind === "waitingForWork"
       ) {
         options.onSettled();
       }

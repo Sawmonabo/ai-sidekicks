@@ -6,22 +6,10 @@ import {
   CONNECTION_UNAVAILABLE_CODE,
   type JsonRpcError,
 } from "@ai-sidekicks/contracts/jsonrpc/message";
-import {
-  CURRENT_PROTOCOL_VERSION,
-  NEGOTIATION_REASON_CEILING_EXCEEDED,
-  NEGOTIATION_REASON_FLOOR_EXCEEDED,
-  type ConnectionInitializeResponse,
-} from "@ai-sidekicks/contracts/jsonrpc/negotiation";
 import type { ProcessIdentity } from "@ai-sidekicks/contracts/process-identity";
 
-import type { MainProcessNegotiation } from "#shared/daemon/status-topic.js";
-import { describeFailure } from "#shared/failure-message.js";
 import type { ClientHelperHandshake, ClientHelperLinkState } from "../client/messages.js";
-import {
-  DaemonRefusal,
-  type ClientHelperConnectOutcome,
-  type ClientHelperProcess,
-} from "../client/process.js";
+import type { ClientHelperConnectOutcome, ClientHelperProcess } from "../client/process.js";
 import { describeExit, type StartedService } from "../service/start.js";
 import { NOT_CONNECTED_MESSAGE } from "./status.js";
 
@@ -82,125 +70,18 @@ export interface CurrentLink {
   readonly isReconnecting?: true;
 }
 
-/** One socket's negotiation and the identity of its responder when available. */
-export interface LinkedService {
-  readonly handshake: ClientHelperHandshake;
-  readonly identity: ProcessIdentity | undefined;
-}
-
-/** The latest socket during one start. A lost socket needs a new handshake before use. */
+/** The latest socket while startup observes the login setting. Native admission
+ * has already checked its responder. A loss invalidates the earlier answer. */
 export class OpeningLink {
-  #current: ClientHelperHandshake | "reconnecting" | "ended" | undefined;
-  #changed = Promise.withResolvers<undefined>();
+  #current: ClientHelperHandshake | "lost" | undefined;
 
   public update(state: ClientHelperLinkState): void {
     if (state === "quiet" || state === "open") return;
-    this.#current =
-      typeof state === "object" ? state.reopened : state === "reconnecting" ? state : "ended";
-    this.#changed.resolve(undefined);
-    this.#changed = Promise.withResolvers<undefined>();
+    this.#current = typeof state === "object" ? state.reopened : "lost";
   }
 
-  public isCurrent(linked: LinkedService): boolean {
-    return this.#current === linked.handshake;
+  public current(initial: ClientHelperHandshake): ClientHelperHandshake {
+    if (this.#current === "lost") throw new Error(NOT_CONNECTED_MESSAGE);
+    return this.#current ?? initial;
   }
-
-  /** Use the scheduled identity already verified before replay. Each replacement
-   * socket during startup shares the original identity deadline. */
-  public async readIdentity(
-    initial: ClientHelperHandshake,
-    helper: Pick<ClientHelperProcess, "facts" | "call" | "readProcessIdentity">,
-    logWarning: (message: string) => void,
-    started?: StartedService,
-    onTimeout?: () => void,
-  ): Promise<LinkedService> {
-    this.#current ??= initial;
-    const first = this.#latest();
-    if (first !== "reconnecting" && first.verifiedProcess !== null) {
-      return { handshake: first, identity: first.verifiedProcess };
-    }
-    const { handshakeDeadlineMs } = await helper.facts();
-    const timeout = new Error(
-      `The background service did not answer daemon.status.read within ` +
-        `${String(handshakeDeadlineMs / 1000)} seconds`,
-    );
-    const deadline = Promise.withResolvers<never>();
-    const timer = setTimeout(() => deadline.reject(timeout), handshakeDeadlineMs);
-    try {
-      for (;;) {
-        const handshake = this.#latest();
-        const changed = this.#changed.promise;
-        if (handshake === "reconnecting") {
-          await Promise.race([changed, deadline.promise]);
-          continue;
-        }
-        if (handshake.verifiedProcess !== null) {
-          return { handshake, identity: handshake.verifiedProcess };
-        }
-        const read = new AbortController();
-        try {
-          const status = await Promise.race([
-            helper.call("daemon.status.read", {}, read.signal),
-            changed,
-            deadline.promise,
-          ]);
-          if (status !== undefined && handshake === this.#current) {
-            return { handshake, identity: status.processIdentity };
-          }
-        } catch (failure) {
-          if (failure === timeout) {
-            if (handshake === this.#current && started !== undefined) onTimeout?.();
-            throw failure;
-          }
-          if (handshake !== this.#current) continue;
-          if (!(failure instanceof DaemonRefusal) || isConnectionUnavailable(failure.refusal))
-            throw failure;
-          logWarning(
-            "The background service did not name its process: " + describeFailure(failure),
-          );
-          if (started === undefined || started.hasExited())
-            return { handshake, identity: undefined };
-          const identity = await Promise.race([
-            helper.readProcessIdentity(started.processId),
-            changed,
-            deadline.promise,
-          ]);
-          if (handshake === this.#current) {
-            return { handshake, identity: started.hasExited() ? undefined : identity };
-          }
-        } finally {
-          // The deadline can expire while this link still has the read queued.
-          read.abort();
-        }
-      }
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  #latest(): ClientHelperHandshake | "reconnecting" {
-    if (this.#current === undefined || this.#current === "ended") {
-      throw new Error(NOT_CONNECTED_MESSAGE);
-    }
-    return this.#current;
-  }
-}
-
-/** What the handshake settled, as the status topic carries it. */
-export function negotiationOf(response: ConnectionInitializeResponse): MainProcessNegotiation {
-  return {
-    compatible: response.compatible,
-    deviceId: response.deviceId,
-    daemonProtocolVersion: response.protocolVersion,
-    appProtocolVersion: CURRENT_PROTOCOL_VERSION,
-    daemonSupportedProtocols: response.daemonSupportedProtocols ?? [],
-    reason: response.reason,
-    // Too old for the service is the app's update to make; too new is the service's.
-    behind:
-      response.reason === NEGOTIATION_REASON_FLOOR_EXCEEDED
-        ? "app"
-        : response.reason === NEGOTIATION_REASON_CEILING_EXCEEDED
-          ? "service"
-          : undefined,
-  };
 }

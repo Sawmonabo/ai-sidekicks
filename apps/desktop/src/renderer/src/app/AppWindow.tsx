@@ -90,7 +90,7 @@ export interface AppWindowProps {
   readonly appearance: AppearanceClient;
   /** The app's own name, the title of a window whose route names nothing more particular. */
   readonly appTitle: string;
-  /** Whether the service has answered since the app opened; it never goes back to false. */
+  /** Whether the current release has answered and the console may be shown. */
   readonly hasServiceAnswered: boolean;
 }
 
@@ -135,6 +135,7 @@ function WindowBody(props: AppWindowProps): React.JSX.Element {
         <BootCover
           cover={cover}
           requestStart={props.bridge.daemon.requestStart}
+          requestRestart={props.bridge.daemon.requestRestart}
           recovery={<OfflineRestore frameStore={frameStore} />}
         />
       )}

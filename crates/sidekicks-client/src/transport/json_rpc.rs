@@ -121,7 +121,7 @@ impl JsonRpcClient {
         S: AsyncRead + AsyncWrite + Send + 'static,
     {
         let (answer, opening) = self.initialize_link(stream, initialize).await?;
-        opening.accept(answer)
+        opening.accept(answer, false)
     }
 
     /// Runs the handshake without releasing held calls. A failed handshake or dropped
@@ -172,7 +172,7 @@ impl JsonRpcClient {
     /// calls go out on it; fails as not connected, with the link's fault, where it ended
     /// meanwhile.
     pub(crate) fn install(&self, link: &Link) -> Result<(), ClientError> {
-        self.shared.install(link.shared(), None)
+        self.shared.install(link.shared(), None, false)
     }
 
     /// A typed call, registered now; the params are the caller's own (written with
@@ -438,9 +438,11 @@ impl OpeningLink<'_> {
     pub(crate) fn accept(
         mut self,
         answer: HandshakeAnswer,
+        restart_only: bool,
     ) -> Result<(HandshakeAnswer, Link), ClientError> {
         if let HandshakeAnswer::Initialized(response) = &answer {
-            self.client.install(&self.link, Some(&response.device_id))?;
+            self.client
+                .install(&self.link, Some(&response.device_id), restart_only)?;
         }
         self.is_open = true;
         Ok((

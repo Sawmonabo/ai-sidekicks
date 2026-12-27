@@ -30,8 +30,7 @@ export function subscribeDaemonStatus(
 }
 
 /**
- * What a link state says about the service. A handshake answered, refused or not, is the service
- * there; a loss, a stop and a state this window does not know are the service gone, never a guess
+ * Only a matching release is reachable. A different release, a loss, a stop and a state this window does not know are the service gone, never a guess
  * that it is up. While main is still looking for the service at boot nothing is said, so the
  * first answer is the link coming up, not coming back.
  */
@@ -40,13 +39,13 @@ function reachabilityOf(
 ): Exclude<TransportReachability, "unknown"> | undefined {
   switch (connection.kind) {
     case "connected":
-    case "version_incompatible":
       return "reachable";
     case "unreported":
     case "connecting":
     case "starting":
     case "repairing":
       return undefined;
+    case "waitingForWork":
     case "transient_disconnect":
     case "unknown":
     case "degraded":

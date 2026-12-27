@@ -61,8 +61,13 @@ export function createDaemonPreload(
     requestStop: async () => {
       settleDaemonCall(await ipc.invoke(BRIDGE_CHANNELS.requestDaemonStop));
     },
-    requestRestart: async () => {
-      settleDaemonCall(await ipc.invoke(BRIDGE_CHANNELS.requestDaemonRestart));
+    requestRestart: async (waitId) => {
+      settleDaemonCall(
+        await ipc.invoke(
+          BRIDGE_CHANNELS.requestDaemonRestart,
+          ...(waitId === undefined ? [] : [waitId]),
+        ),
+      );
     },
     cancelBackupRead: async (requestId) => {
       await ipc.invoke(BRIDGE_CHANNELS.cancelBackupRead, requestId);

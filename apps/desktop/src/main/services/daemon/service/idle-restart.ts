@@ -1,8 +1,15 @@
-import type { DaemonIdleRestartNotification } from "@ai-sidekicks/contracts/daemon/idle-restart";
+import { randomUUID } from "node:crypto";
+import type {
+  DaemonIdleRestartNotification,
+  DaemonWorkInFlight,
+} from "@ai-sidekicks/contracts/daemon/idle-restart";
 import type { ProcessIdentity } from "@ai-sidekicks/contracts/process-identity";
 import { describeSubscriptionEnd } from "#shared/daemon/forwarding.js";
 import type { ClientHelperProcess } from "../client/process.js";
-import type { DaemonLink } from "../link/status.js";
+import type { DaemonSupervisorOptions } from "./supervision.js";
+import type { ClientHelperHandshake } from "../client/messages.js";
+import { unlinkedState, type DaemonLink } from "../link/status.js";
+import { describeFailure } from "#shared/failure-message.js";
 
 /** The installer can withdraw while work remains. A closed frame commits the restart. */
 export interface IdleRestart {
@@ -25,8 +32,13 @@ export async function waitForIdle(
   const closed = Promise.withResolvers<boolean>();
   const cancel = (): void => closed.resolve(false);
   signal.addEventListener("abort", cancel, { once: true });
+  const attached = link.client !== undefined;
   const unwatch = link.subscribe(({ connection }) => {
-    if (connection.kind !== "connected")
+    if (
+      attached
+        ? connection.kind !== "connected"
+        : connection.kind !== "connecting" && connection.kind !== "waitingForWork"
+    )
       closed.reject(new Error("The service disconnected during the update."));
   });
   let stop: (() => void) | undefined;
@@ -35,6 +47,7 @@ export async function waitForIdle(
       "daemon.idleRestart.subscribe",
       {},
       (frame) => {
+        if (signal.aborted) return;
         if (frame.kind === "closed") closed.resolve(true);
         onFrame(frame);
       },
@@ -47,4 +60,39 @@ export async function waitForIdle(
     unwatch();
     signal.removeEventListener("abort", cancel);
   }
+}
+
+/** A found service from another release never serves windows. The cover appears
+ * only after work is reported or the service cannot answer the wait. */
+export function waitForRelease(
+  { helper, link }: Pick<DaemonSupervisorOptions, "helper" | "link">,
+  { verifiedProcess: identity, initializeResponse }: ClientHelperHandshake,
+  warn: (message: string) => void,
+  finish: () => Promise<void>,
+): AbortController {
+  const wait = new AbortController();
+  const { signal } = wait;
+  const waitId = randomUUID();
+  const waiting = (waitingOn?: DaemonWorkInFlight): void => {
+    if (!signal.aborted) link.report(unlinkedState({ kind: "waitingForWork", waitId, waitingOn }));
+  };
+  link.detach(unlinkedState({ kind: "connecting" }));
+  if (!initializeResponse.compatible) {
+    waiting();
+    return wait;
+  }
+  void waitForIdle(helper, link, identity, signal, (frame) => {
+    if (frame.kind === "waiting") waiting(frame.waitingOn);
+  })
+    .then(async (closed) => {
+      if (closed && !signal.aborted) await finish();
+    })
+    .catch((failure: unknown) => {
+      // A refusal from a service that predates the subscription never proves idle.
+      if (!signal.aborted) {
+        warn(describeFailure(failure));
+        waiting();
+      }
+    });
+  return wait;
 }

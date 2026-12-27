@@ -4,7 +4,7 @@
 
 import path from "node:path";
 
-import { utilityProcess, type UtilityProcess } from "electron";
+import { app, utilityProcess, type UtilityProcess } from "electron";
 
 import { ISOLATED_HOME_ENV, type IsolatedService } from "../service/start.js";
 
@@ -16,7 +16,7 @@ const CLIENT_HELPER_SERVICE_NAME = "Client Helper";
 
 /** Forks the client helper with the same private home on every reconnect. */
 export function startClientHelper(isolated: IsolatedService | undefined): UtilityProcess {
-  return utilityProcess.fork(CLIENT_HELPER_ENTRY, [], {
+  return utilityProcess.fork(CLIENT_HELPER_ENTRY, [app.getVersion()], {
     serviceName: CLIENT_HELPER_SERVICE_NAME,
     ...(isolated === undefined
       ? {}

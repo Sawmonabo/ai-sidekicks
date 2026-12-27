@@ -1,6 +1,6 @@
 // Main keeps only release identity and presentation. The stock updater owns its
 // cache, the selected asset, the SHA-512 check and the platform's install handoff.
-import { lstat, readFile } from "node:fs/promises";
+import { lstat, readFile, unlink } from "node:fs/promises";
 import path from "node:path";
 import { RELEASE_VERSION_MAX_LEN } from "@ai-sidekicks/contracts/release-manifest";
 import type { UpdateInfo } from "electron-updater";
@@ -29,6 +29,15 @@ const releaseSchema = z.strictObject({
 const recordSchema = z.strictObject({
   latest: releaseSchema,
   staged: z.optional(z.strictObject({ version, cacheFile: z.string() })),
+  // The target is always latest.version. No executable or restore path is read from disk.
+  install: z.optional(
+    z.strictObject({
+      from: version,
+      phase: z.enum(["installing", "rolledBack"]),
+      cause: z.optional(z.literal("serviceStartFailed")),
+      copyId: z.optional(z.uuid()),
+    }),
+  ),
 });
 
 export type Release = z.infer<typeof releaseSchema>;
@@ -82,8 +91,17 @@ export async function readRecord(
     throw error;
   }
   const record = recordSchema.safeParse(stored);
-  if (!record.success || !semver.gt(record.data.latest.version, installed)) return undefined;
-  const { latest, staged } = record.data;
+  if (!record.success) return undefined;
+  const { latest, staged, install } = record.data;
+  if (
+    install &&
+    semver.gt(latest.version, install.from) &&
+    (latest.version === installed || install.from === installed)
+  ) {
+    if (installed === latest.version || install.phase === "rolledBack") return { latest, install };
+  }
+  if (!semver.gt(latest.version, installed)) return undefined;
+  const offered: UpdateRecord = { latest, ...(install?.from === installed && { install }) };
   // Presence is presentation only. No recorded path is ever installed, executed or fed
   // to the updater. A new process must re-check the feed and the updater's own cache.
   if (
@@ -95,18 +113,25 @@ export async function readRecord(
     path.basename(path.dirname(staged.cacheFile)) === "pending"
   ) {
     try {
-      if ((await lstat(staged.cacheFile)).isFile()) return { latest, staged };
+      if ((await lstat(staged.cacheFile)).isFile()) return { ...offered, staged };
     } catch (error) {
       if (!isMissingPath(error)) throw error;
     }
   }
-  return { latest };
+  return offered;
 }
 
+/** Publish a complete decision before the installer or rollback touches the bundle. */
 export function saveRecord(
   userData: string,
   record: UpdateRecord,
   system: OwnerOnlyFileOperatingSystem,
 ): Promise<void> {
   return writeOwnerOnlyJsonFile(path.join(userData, RECORD_NAME), record, system);
+}
+
+/** Only the running matching release supersedes its pending install record. */
+export async function clearRecord(userData: string): Promise<void> {
+  const file = path.join(userData, RECORD_NAME);
+  if (readOwnedPath(file, "privateFile")) await unlink(file);
 }

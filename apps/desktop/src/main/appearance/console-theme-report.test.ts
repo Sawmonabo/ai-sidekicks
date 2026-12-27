@@ -73,7 +73,7 @@ describe("ConsoleThemeReport", () => {
     }).start();
 
     const first = createClient();
-    link.attach(first.client, unlinkedState({ kind: "version_incompatible" }));
+    link.attach(first.client, unlinkedState({ kind: "starting" }));
     expect(first.reports).toEqual([]);
 
     link.attach(first.client, CONNECTED);

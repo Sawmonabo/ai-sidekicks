@@ -23,10 +23,12 @@ import type { WhileSignedOut } from "#shared/daemon/status-topic.js";
 import type { FilePathRef } from "#shared/preload-api.js";
 import type { ClientHelperAnswer, ClientHelperRequest } from "#shared/daemon/port-message.js";
 
-/** The handshake and any scheduled process verified on that same socket. */
+/** Desktop admission is settled on every socket before the native client can replay calls. */
 export interface ClientHelperHandshake {
   readonly initializeResponse: ConnectionInitializeResponse;
-  readonly verifiedProcess: ProcessIdentity | null;
+  readonly restartOnly: boolean;
+  readonly verifiedLaunch?: boolean;
+  readonly verifiedProcess: ProcessIdentity;
 }
 
 /**
@@ -42,11 +44,9 @@ export type ClientHelperLinkState =
   | "deviceChanged"
   | { readonly reopened: ClientHelperHandshake };
 
-/** The daemon client's fixed bounds, reported once at start. */
+/** The daemon client's quit allowance, reported once at start. */
 export interface ClientHelperFacts {
   readonly kind: "helper.started";
-  /** How long a connect waits for a daemon that is starting, in milliseconds. */
-  readonly handshakeDeadlineMs: number;
   /** How long a flush may take before a quit goes ahead without it, in milliseconds. */
   readonly flushWaitMs: number;
 }
@@ -90,6 +90,7 @@ export type ClientHelperServiceAsk =
       readonly kind: "daemon.end";
       readonly askId: number;
       readonly request: DaemonEndingRequest;
+      readonly selected?: ProcessIdentity;
       /** Whether the ending's handshake presents the token file's token. */
       readonly presentsToken: boolean;
     }

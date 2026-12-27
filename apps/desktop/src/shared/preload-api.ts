@@ -409,7 +409,7 @@ interface ServiceControls {
   /** Begin a fresh start. The status topic reports how it goes. */
   requestStart(): Promise<void>;
   requestStop(): Promise<void>;
-  requestRestart(): Promise<void>;
+  requestRestart(waitId?: string): Promise<void>;
   /**
    * Replace the store and restart the service. An offline choice names a picked folder or null
    * for the configured one. It never stops a service that started in the meantime.

@@ -4,6 +4,7 @@ import type { UpdateFailedStep, UpdateSelfBlock, UpdateState } from "#shared/pre
 import { figurePart, type FigureSentencePart } from "#renderer/lib/figure-sentence.js";
 import { formatDate, formatRelativeTime, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
 import { UPDATER_UNREACHABLE_DETAIL } from "#renderer/store/update/unreachable.js";
+import { WAITING_FOR_WORK } from "#renderer/store/window/main-process-state.js";
 
 /** The whole update path, in order, drawn as numbered steps once an update has been found. */
 export const UPDATE_PATH_STEPS = [
@@ -103,7 +104,7 @@ export function updateStateLine(
     case "ready":
       return ["Ready to install · ", figurePart("wire", state.version)];
     case "waiting":
-      return ["Waiting for running work to finish"];
+      return [WAITING_FOR_WORK];
     case "restarting":
       return ["Restarting…"];
     case "rolledBack":

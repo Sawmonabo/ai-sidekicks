@@ -288,6 +288,7 @@ fn recording_terms() -> (DaemonEndingTerms, Arc<Mutex<Vec<EndCall>>>) {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&calls);
     let terms = DaemonEndingTerms {
+        selected: None,
         flush_wait: PATIENCE,
         drain_bound: DRAIN_BOUND,
         kill_grace: KILL_GRACE,

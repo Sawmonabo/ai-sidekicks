@@ -5,6 +5,7 @@
 // daemon's method map because it must speak while no service answers: at boot, while a start
 // is retried, and when the service wrote down why it cannot start or stop.
 
+import type { DaemonWorkInFlight } from "@ai-sidekicks/contracts/daemon/idle-restart";
 import type { DaemonRepairProgress } from "@ai-sidekicks/contracts/daemon/recovery";
 import type {
   DaemonCannotStart,
@@ -28,37 +29,11 @@ export type DaemonStatusTopic = typeof DAEMON_STATUS_TOPIC;
 export type DaemonStatusRequest = Readonly<Record<string, never>>;
 
 /**
- * What the handshake settled, as `DaemonHelloAck` carries it. The members are the ack's own: the
- * app renders them, and reads `deviceId` to tell this device's shell holds from another's.
- */
-export interface MainProcessNegotiation {
-  readonly compatible: boolean;
-  /**
-   * This device as the service names it: the device of main's one connection, which every window
-   * shares, so a shell's holder is this device when the service names this id.
-   */
-  readonly deviceId: string;
-  /** The daemon's chosen protocol version, verbatim. */
-  readonly daemonProtocolVersion: string;
-  /** The version this build proposed, verbatim. */
-  readonly appProtocolVersion: string;
-  /** The daemon's full supported set, where the refused ack carried one. */
-  readonly daemonSupportedProtocols: readonly string[];
-  /** The ack's own `reason`, present only on the incompatible arm. */
-  readonly reason: string | undefined;
-  /**
-   * Which side is behind when the two are outside each other's range (each app accepts its own
-   * service version and the one before it); its update fixes it. Absent while compatible.
-   */
-  readonly behind: "app" | "service" | undefined;
-}
-
-/**
  * Where this window stands with the background service. Before a link exists: `connecting` while
  * main looks for a running service and handshakes, `starting` while a service main started comes
- * up, and `repairing` while the service answers that it is repairing its database file. With a
- * link: `connected`, or `version_incompatible` when the handshake was refused and the link serves
- * reads alone. After a link is lost: `transient_disconnect` while main brings it back with
+ * up, and `repairing` while the service answers that it is repairing its database file. While replacing
+ * another release, `waitingForWork` names what holds up its restart. Only a matching release
+ * reaches `connected`. After a link is lost: `transient_disconnect` while main brings it back with
  * backoff, `unknown` for a loss whose cause main does not recognize, drawn as `degraded` and never
  * as `connected`, and `degraded` once the backoff gives up. `stopped` is the service ended on the
  * person's `Stop`. `unreported` is what a window holds before main's first delivery; main never
@@ -74,8 +49,11 @@ export type DaemonConnection =
       readonly progress: DaemonRepairProgress | undefined;
     }
   | { readonly kind: "connected" }
-  /** The handshake was refused. The facts are on `MainProcessState.negotiation`. */
-  | { readonly kind: "version_incompatible" }
+  | {
+      readonly kind: "waitingForWork";
+      readonly waitId: string;
+      readonly waitingOn: DaemonWorkInFlight | undefined;
+    }
   | {
       readonly kind: "transient_disconnect";
       /** The start being made now, counted from 1 since the loss. */
@@ -128,8 +106,8 @@ export type ServiceCannotStop =
  */
 export interface MainProcessState {
   readonly connection: DaemonConnection;
-  /** What the handshake settled, on every arm it settled on. */
-  readonly negotiation: MainProcessNegotiation | undefined;
+  /** This device as the linked service names it, for matching terminal holds. */
+  readonly deviceId: string | undefined;
   /** Whether this app started the service itself or found one already running. */
   readonly startedByApp: boolean | undefined;
   /** Windows and macOS only. */

@@ -13,7 +13,9 @@ use sidekicks_client::daemon_connection::handshake_wait::{HandshakeWaitEnd, wait
 use sidekicks_client::daemon_connection::{
     DaemonConnection, DaemonEndpoint, HANDSHAKE_DEADLINE, ScheduledStart,
 };
-use sidekicks_client::daemon_ending::{self, DaemonEnd, DaemonEndingTerms, DaemonEndingVerb};
+use sidekicks_client::daemon_ending::{
+    self, DaemonEnd, DaemonEndingError, DaemonEndingTerms, DaemonEndingVerb,
+};
 use sidekicks_client::error::ClientError;
 use sidekicks_client::service_status::{
     is_data_folder_held, observe_manual_stop, read_service_status, record_login_consent,
@@ -21,6 +23,7 @@ use sidekicks_client::service_status::{
 use sidekicks_contracts::daemon::data::DAEMON_DATA_FOLDER_NAME;
 use sidekicks_contracts::daemon::recovery::DaemonRepairingDetails;
 use sidekicks_contracts::jsonrpc::message::JsonRpcError;
+use sidekicks_contracts::release_manifest::ReleaseVersion;
 use sidekicks_platforms::service::{scheduled_service, while_signed_out, withdraw_banner};
 use sidekicks_platforms::{
     DaemonInstance as Instance, ServiceOwner, SystemServiceOwner, service_registration,
@@ -64,14 +67,21 @@ impl DaemonInstance {
     /// Pins the identity of a supplied private home. A refusal stays with this helper so that
     /// every operation reports it and none can fall through to the account's daemon.
     #[napi(constructor, catch_unwind)]
-    pub fn new(isolated_home: Option<String>) -> Self {
-        let instance = match isolated_home.map(std::path::PathBuf::from) {
+    pub fn new(isolated_home: Option<String>, desktop_version: Option<String>) -> Self {
+        let mut instance = match isolated_home.map(std::path::PathBuf::from) {
             Some(home) => Instance::isolated(&home).map_err(|error| error.to_string()),
             None => Ok(Instance::Account),
         };
+        let mut start = ScheduledStart::default();
+        if let Some(version) = desktop_version {
+            match ReleaseVersion::new(version) {
+                Ok(release) => start = ScheduledStart::for_desktop(release),
+                Err(error) => instance = Err(error.to_string()),
+            }
+        }
         Self {
             instance,
-            scheduled_start: Mutex::default(),
+            scheduled_start: Mutex::new(start),
             registration: Arc::default(),
         }
     }
@@ -185,17 +195,36 @@ impl DaemonInstance {
         &self,
         request: DaemonEndingRequest,
         presents_token: bool,
+        selected_json: Option<String>,
     ) -> DaemonEndingOutcome {
         let verb = match request {
             DaemonEndingRequest::Stop => DaemonEndingVerb::Stop,
             DaemonEndingRequest::Restart => DaemonEndingVerb::Restart,
         };
-        let ended = match Self::endpoint(&self.instance, presents_token) {
-            Ok(endpoint) => {
-                daemon_ending::end_daemon(endpoint, verb, &DaemonEndingTerms::default())
-                    .await
-                    .map_err(|error| ending_error(&error))
+        let selected = match selected_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+        {
+            Ok(selection) => selection,
+            Err(error) => {
+                return ending_outcome(
+                    Err(ending_error(&DaemonEndingError::Identity(error))),
+                    None,
+                );
             }
+        };
+        let ended = match Self::endpoint(&self.instance, presents_token) {
+            Ok(endpoint) => daemon_ending::end_daemon(
+                endpoint,
+                verb,
+                &DaemonEndingTerms {
+                    selected,
+                    ..DaemonEndingTerms::default()
+                },
+            )
+            .await
+            .map_err(|error| ending_error(&error)),
             Err(error) => Err(error),
         };
         let ending = match ended {

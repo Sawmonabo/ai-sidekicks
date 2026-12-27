@@ -245,8 +245,12 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
     },
     [BRIDGE_CHANNELS.requestDaemonStop]: () =>
       answerServiceCall(() => supervisor.endService("daemon.stop")),
-    [BRIDGE_CHANNELS.requestDaemonRestart]: () =>
-      answerServiceCall(() => supervisor.endService("daemon.restart")),
+    [BRIDGE_CHANNELS.requestDaemonRestart]: (_event, waitId) =>
+      answerServiceCall(() => {
+        if (waitId === undefined) return supervisor.endService("daemon.restart");
+        if (typeof waitId !== "string") throw new TypeError("Invalid restart request.");
+        return supervisor.endService("daemon.restart", waitId);
+      }),
     [BRIDGE_CHANNELS.readBackups]: (event, request) =>
       answerServiceCall(async () => {
         if (!isPlainObject(request)) throw new TypeError("Missing backup request");

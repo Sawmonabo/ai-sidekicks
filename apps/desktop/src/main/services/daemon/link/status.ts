@@ -17,7 +17,7 @@ export type DaemonLinkListener = (state: MainProcessState) => void;
 export function unlinkedState(connection: DaemonConnection): MainProcessState {
   return {
     connection,
-    negotiation: undefined,
+    deviceId: undefined,
     startedByApp: undefined,
     whileSignedOut: undefined,
     cannotStart: undefined,

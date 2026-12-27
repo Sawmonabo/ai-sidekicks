@@ -11,6 +11,7 @@ import type { MainOperatingSystem } from "../../operating-system/contract.js";
 import type { MainDiagnosticLog } from "../diagnostic-log.js";
 import { isMissingPath } from "../missing-path.js";
 import { installRelease, type DesktopInstall } from "./install.js";
+import { finishInstall } from "./recovery.js";
 import {
   offeredRelease,
   readRecord,
@@ -37,6 +38,7 @@ export class AppUpdates {
   readonly #options: UpdateOptions;
   readonly #userData = app.getPath("userData");
   #record: UpdateRecord | undefined;
+  #recovering = false;
   #pending: string | undefined;
   #state: UpdateState = { status: "idle" };
   #feed: AppUpdater | undefined;
@@ -56,8 +58,12 @@ export class AppUpdates {
     const updates = new AppUpdates(options);
     try {
       const blocked = await installBlock(options.system);
-      if (app.isPackaged) {
+      if (app.isPackaged && !app.commandLine.hasSwitch("user-data-dir")) {
         updates.#record = await readRecord(updates.#userData, app.getVersion());
+        const install = updates.#record?.install;
+        updates.#recovering =
+          install !== undefined &&
+          (install.from !== app.getVersion() || install.phase === "installing" || !!install.copyId);
         updates.#pending = updates.#record?.staged?.version;
       }
       if (blocked !== undefined) {
@@ -72,7 +78,11 @@ export class AppUpdates {
         feed.logger = null;
         feed.on("download-progress", ({ percent }) => updates.#progress(percent));
         updates.#feed = feed;
-        if (updates.#record) updates.#offer(updates.#record.latest);
+        if (updates.#record && !updates.#recovering) {
+          if (updates.#record.install)
+            updates.#show({ status: "rolledBack", version: updates.#record.latest.version });
+          else updates.#offer(updates.#record.latest);
+        }
       }
     } catch (failure) {
       options.log.write({ level: "error", source: SOURCE, message: describeFailure(failure) });
@@ -97,17 +107,19 @@ export class AppUpdates {
       };
       this.#automatic = setInterval(check, CHECK_EVERY_MS);
       this.#automatic.unref();
-      check();
+      if (this.#state.status !== "rolledBack") check();
     }
   }
 
   /** A running desktop can perform the quit work and supervise the selected service. */
   public attach(desktop: DesktopInstall): void {
     this.#desktop = desktop;
+    if (this.#record && this.#recovering) void this.#finishInstall(this.#record, desktop);
   }
 
   /** An inspection uses no download, record write or change of the screen. */
   public request(request: Request): Promise<AppUpdateReply> {
+    if (this.#recovering) return Promise.resolve({ kind: "failed" });
     if (this.#restart) {
       const version = this.#record?.staged?.version;
       return Promise.resolve(
@@ -124,12 +136,23 @@ export class AppUpdates {
     if (this.#restart) return;
     const desktop = this.#desktop;
     const feed = this.#feed;
-    const release = this.#record?.latest;
+    const record = this.#record;
+    const release = record?.latest;
+    if (this.#recovering) {
+      if (record && desktop && this.#state.status === "error")
+        await this.#finishInstall(record, desktop);
+      return;
+    }
+    if (this.#state.status === "error" && this.#state.step === "restart" && !record?.staged) {
+      await this.request("check");
+      return;
+    }
     if (
       !desktop ||
       !feed ||
       !release ||
-      this.#record?.staged?.version !== release.version ||
+      !record ||
+      record.staged?.version !== release.version ||
       (this.#state.status !== "ready" &&
         !(this.#state.status === "error" && this.#state.step === "restart"))
     ) {
@@ -142,6 +165,9 @@ export class AppUpdates {
         const answer = await this.#run("download", release);
         if (answer.kind !== "ready" || answer.version !== release.version) return;
       }
+      const staged = this.#record;
+      if (staged?.latest !== release || staged.staged?.version !== release.version)
+        throw new Error("The staged update changed.");
       const installed = await desktop.supervisor.restartWhenIdle({
         signal: controller.signal,
         onFrame: (frame) => {
@@ -151,7 +177,7 @@ export class AppUpdates {
               : { status: "restarting" },
           );
         },
-        install: () => installRelease(feed, desktop),
+        install: () => installRelease(feed, desktop, this.#options.system, staged),
       });
       if (!installed) this.#offer(release);
     } catch (failure) {
@@ -169,6 +195,30 @@ export class AppUpdates {
   /** Closing the subscription after admission has closed cannot cancel the install. */
   public cancelRestart(): void {
     if (this.#state.status !== "restarting") this.#restart?.abort();
+  }
+
+  async #finishInstall(record: UpdateRecord, desktop: DesktopInstall): Promise<void> {
+    try {
+      if (this.#feed) this.#show({ status: "restarting" });
+      this.#record = await finishInstall(record, desktop, this.#options.system);
+      this.#recovering = false;
+      if (!this.#feed) return;
+      if (this.#record?.install?.phase === "rolledBack") {
+        this.#show({ status: "rolledBack", version: record.latest.version });
+      } else if (this.#record) {
+        this.#show({ status: "error", step: "restart" });
+      } else {
+        this.#show({ status: "idle" });
+        if (this.#automatic) void this.request("check");
+      }
+    } catch (failure) {
+      this.#options.log.write({
+        level: "error",
+        source: SOURCE,
+        message: describeFailure(failure),
+      });
+      this.#show({ status: "error", step: "restart" });
+    }
   }
 
   #run(request: Request, requested?: Release): Promise<AppUpdateReply> {
@@ -209,9 +259,13 @@ export class AppUpdates {
           return { kind: "current" };
         }
         release = offeredRelease(result.updateInfo, this.#record?.latest);
+        if (release === this.#record?.latest && this.#record.install?.phase === "rolledBack") {
+          if (!isInspection) this.#show({ status: "rolledBack", version: release.version });
+          return { kind: "current" };
+        }
         if (isInspection) return { kind: "available", version: release.version };
         if (release !== this.#record?.latest) {
-          const next = { ...this.#record, latest: release };
+          const next = { staged: this.#record?.staged, latest: release };
           await saveRecord(this.#userData, next, this.#options.system);
           this.#record = next;
         }

@@ -12,7 +12,6 @@
 // after it, as the client helper posts the acknowledgment before the stream's first value; a
 // caller that does not hear it is handed the values at once.
 
-import { CURRENT_PROTOCOL_VERSION } from "@ai-sidekicks/contracts/jsonrpc/negotiation";
 import type {
   GitDiffPageRequest,
   GitDiffPageResponse,
@@ -60,15 +59,7 @@ const SESSION_RECORD_READ = "session.read";
 /** The status topic's one delivery: a service this app found running, linked and answering. */
 const FIXTURE_SERVICE_STATE: MainProcessState = {
   connection: { kind: "connected" },
-  negotiation: {
-    compatible: true,
-    deviceId: FIXTURE_DEVICE_ID,
-    daemonProtocolVersion: CURRENT_PROTOCOL_VERSION,
-    appProtocolVersion: CURRENT_PROTOCOL_VERSION,
-    daemonSupportedProtocols: [],
-    reason: undefined,
-    behind: undefined,
-  },
+  deviceId: FIXTURE_DEVICE_ID,
   startedByApp: false,
   whileSignedOut: undefined,
   cannotStart: undefined,

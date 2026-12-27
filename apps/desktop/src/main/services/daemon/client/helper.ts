@@ -31,14 +31,16 @@ import type {
 } from "#shared/daemon/port-message.js";
 import type { FilePathRef } from "#shared/preload-api.js";
 
-import type {
-  ClientHelperAddon,
-  ClientHelperConnectAnswer,
-  ClientHelperDaemonClient,
+import {
+  desktopHandshake,
+  type ClientHelperAddon,
+  type ClientHelperConnectAnswer,
+  type ClientHelperDaemonClient,
 } from "./addon.js";
 import { Channel, type HeldCall, HeldStream } from "./channel.js";
 import { ConnectionShells, type FlowTelling } from "./connection-shells.js";
 import type {
+  ClientHelperHandshake,
   ClientHelperLinkState,
   ClientHelperToMainMessage,
   MainToClientHelperMessage,
@@ -89,7 +91,6 @@ export function serveClientHelper(
   });
   parentPort.postMessage({
     kind: "helper.started",
-    handshakeDeadlineMs: addon.HANDSHAKE_DEADLINE_MS,
     flushWaitMs: addon.DAEMON_FLUSH_WAIT_MS,
   });
 }
@@ -211,13 +212,18 @@ class ClientHelper {
           this.#shells.forgetConnection();
         }
         isReconnecting = typeof state === "string";
-        if (!isReconnecting && this.#linkOutcome !== undefined && "client" in this.#linkOutcome) {
+        if (
+          typeof state === "object" &&
+          !state.reopened.restartOnly &&
+          "client" in (this.#linkOutcome ?? {})
+        ) {
           this.#shells.tellUntold();
         }
       }
       this.#parentPort.postMessage({ kind: "link.state", generation, state });
     };
     let connected: ClientHelperConnectAnswer | undefined;
+    let handshake: ClientHelperHandshake | undefined;
     try {
       connected = await (waitsForStart
         ? this.#addon.instance.waitForDaemon(
@@ -232,6 +238,7 @@ class ClientHelper {
           )
         : this.#addon.instance.connect(presentsToken, onState, lastStop));
       if (isCurrent() && connected.client !== undefined) {
+        handshake = desktopHandshake(connected);
         this.#pageRequests.register(connected.client, isCurrent);
       }
     } catch (failure) {
@@ -255,7 +262,7 @@ class ClientHelper {
       await connected.client?.close();
       return;
     }
-    if (connected.client === undefined) {
+    if (connected.client === undefined || handshake === undefined) {
       this.#linkGeneration = undefined;
       const error = wireErrorOf(connected.error);
       this.#parentPort.postMessage({
@@ -268,18 +275,14 @@ class ClientHelper {
       this.#settleLink({ error });
       return;
     }
-    const initializeResponse = connected.initializeResponse as ConnectionInitializeResponse;
+    const { initializeResponse } = handshake;
     if (this.#deviceId !== undefined && this.#deviceId !== initializeResponse.deviceId) {
       this.#shells.forgetDevice();
     }
     this.#deviceId = initializeResponse.deviceId;
-    this.#parentPort.postMessage({
-      kind: "link.connected",
-      generation,
-      handshake: { initializeResponse, verifiedProcess: connected.verifiedProcess ?? null },
-    });
+    this.#parentPort.postMessage({ kind: "link.connected", generation, handshake });
     this.#settleLink({ client: connected.client });
-    this.#shells.tellUntold();
+    if (!connected.restartOnly) this.#shells.tellUntold();
   }
 
   /**

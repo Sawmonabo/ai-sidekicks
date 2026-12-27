@@ -99,8 +99,8 @@ function StartedShellBody(props: ShellBodyProps): React.JSX.Element {
   const { terminalId, status } = shell;
   const standingEvents = useSessionStore(sessionStore, selectStandingEvents);
   // An unlinked report carries no handshake. Keep typing into the same device's queue until
-  // a fresh negotiation says who it is, including while the service restarts.
-  const negotiatedId = useMainProcessState(frameStore).negotiation?.deviceId;
+  // a new link says who it is, including while the service restarts.
+  const negotiatedId = useMainProcessState(frameStore).deviceId;
   const [thisDeviceId, setThisDeviceId] = useState(negotiatedId);
   if (negotiatedId !== undefined && negotiatedId !== thisDeviceId) {
     setThisDeviceId(negotiatedId);

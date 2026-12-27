@@ -1,7 +1,7 @@
 // The boot cover a window draws until the background service first answers: the working line while
 // main looks for the service, starts it or waits out its repair, and the not-answering card once
 // main has given up. At the first answer the cover fades with what it last held and is then gone
-// for the window's life; a window that opens after the answer never draws it. Under reduced motion,
+// until a different service release requires a restart. Under reduced motion,
 // or where no fade runs, it goes at once.
 
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
@@ -22,6 +22,7 @@ import type { DaemonConnection, MainProcessState } from "#shared/daemon/status-t
  * before main's first report, or the card saying the service is not answering.
  */
 export type BootCoverContent =
+  | Extract<DaemonConnection, { kind: "waitingForWork" }>
   | {
       readonly kind: "working";
       /** The line, its figures drawn through the figure components. */
@@ -45,7 +46,7 @@ export interface DrawnBootCover {
 /**
  * The boot cover for the window `frameStore` holds, or `undefined` once it has gone or when the
  * service had answered before the window opened. `hasServiceAnswered` is the app's own latch:
- * once it is true, the cover never comes back.
+ * ordinary reconnects leave the console in place.
  */
 export function useBootCover(
   frameStore: WindowStore,
@@ -104,7 +105,7 @@ export function useBootCover(
   };
 }
 
-/** The cover drawn and what it holds, fading with that content, or gone for good. */
+/** The cover drawn and what it holds, fading with that content, or gone. */
 type HeldCover =
   | { readonly state: "covering" | "fading"; readonly content: BootCoverContent }
   | { readonly state: "gone" };
@@ -113,7 +114,7 @@ const GONE_COVER: HeldCover = { state: "gone" };
 
 /**
  * The cover after the latest report: `held` itself while what it shows is unchanged, fading with
- * its last content at the first answer, and gone for good once gone.
+ * its last content at the first answer.
  */
 function followService(
   held: HeldCover,
@@ -121,7 +122,7 @@ function followService(
   service: MainProcessState,
 ): HeldCover {
   if (held.state !== "covering") {
-    return held;
+    return hasServiceAnswered ? held : { state: "covering", content: contentOf(service) };
   }
   if (hasServiceAnswered) {
     return { state: "fading", content: held.content };
@@ -136,6 +137,7 @@ function followService(
  * being connected to, so it reads as connecting rather than reconnecting.
  */
 function contentOf({ connection, cannotStart }: MainProcessState): BootCoverContent {
+  if (connection.kind === "waitingForWork") return connection;
   switch (serviceBootStageOf(connection)) {
     case "notAnswering":
       return { kind: "notAnswering", cannotStart };
@@ -159,6 +161,7 @@ function contentOf({ connection, cannotStart }: MainProcessState): BootCoverCont
 }
 
 function contentsAreEqual(left: BootCoverContent, right: BootCoverContent): boolean {
+  if (left.kind === "waitingForWork") return left === right;
   return left.kind === "working" && right.kind === "working"
     ? lineWords(left.line) === lineWords(right.line)
     : left.kind === "notAnswering" &&

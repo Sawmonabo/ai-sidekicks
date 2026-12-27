@@ -4,12 +4,14 @@
 import { execFile } from "node:child_process";
 
 /**
- * Runs a program with its arguments and answers its standard output. Rejects when the program
+ * Runs a program with its arguments and answers its standard output, optionally including
+ * diagnostics for programs that report their result there. Rejects when the program
  * cannot start, exits non-zero, or outlives its bound.
  */
 export type ProgramRunner = (
   command: string,
   programArguments: readonly string[],
+  output?: "stdout" | "diagnostics",
 ) => Promise<string>;
 
 /**
@@ -20,15 +22,15 @@ export type ProgramRunner = (
 const PROGRAM_RUN_BOUND_MS = 10_000;
 
 /** The runner over `child_process.execFile`, with no shell between the call and the program. */
-export const runProgram: ProgramRunner = (command, programArguments) =>
+export const runProgram: ProgramRunner = (command, programArguments, output = "stdout") =>
   new Promise((resolve, reject) => {
     execFile(
       command,
       [...programArguments],
       { timeout: PROGRAM_RUN_BOUND_MS, encoding: "utf8", windowsHide: true },
-      (failure, standardOutput) => {
+      (failure, standardOutput, diagnostics) => {
         if (failure === null) {
-          resolve(standardOutput);
+          resolve(output === "diagnostics" ? standardOutput + "\n" + diagnostics : standardOutput);
         } else {
           reject(failure);
         }

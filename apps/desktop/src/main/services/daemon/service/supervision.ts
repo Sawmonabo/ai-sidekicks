@@ -21,7 +21,6 @@ export interface DaemonSupervisorOptions {
     | "listen"
     | "call"
     | "subscribe"
-    | "facts"
     | "readServiceStatus"
     | "wasStopped"
     | "whileSignedOut"

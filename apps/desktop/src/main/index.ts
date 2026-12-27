@@ -594,6 +594,7 @@ function startApplication(
         };
         updates.attach({
           supervisor,
+          link: daemonLink,
           saveWindows,
           beforeQuit: () => {
             handedToInstaller = true;

@@ -282,15 +282,7 @@ function mountPane(wire: RecordedShellWire): ReturnType<typeof render> {
   const frameStore = new WindowStore();
   frameStore.publishMainProcessReport({
     ...UNREPORTED_MAIN_PROCESS_STATE,
-    negotiation: {
-      compatible: true,
-      deviceId: THIS_DEVICE_ID,
-      daemonProtocolVersion: "1",
-      appProtocolVersion: "1",
-      daemonSupportedProtocols: [],
-      reason: undefined,
-      behind: undefined,
-    },
+    deviceId: THIS_DEVICE_ID,
   });
   return render(
     <SessionTerminalPane

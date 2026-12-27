@@ -82,6 +82,8 @@ enum LinkStatus {
     #[default]
     Waiting,
     Open(Arc<LinkShared>),
+    /// A different desktop release. Only lifecycle calls pinned to this socket may run.
+    Restart(Arc<LinkShared>),
     Down(LinkFault),
 }
 
@@ -325,6 +327,11 @@ impl ClientShared {
                 call.answer
                     .fail(ClientError::not_connected(LinkFault::Closed));
             }
+            LinkStatus::Restart(_) => {
+                drop(guard);
+                call.answer
+                    .fail(ClientError::not_connected(LinkFault::Closed));
+            }
             LinkStatus::Open(_) | LinkStatus::Waiting => {
                 state.calls.insert(key, call);
                 state.held.push_back(key);
@@ -495,7 +502,8 @@ impl ClientShared {
         };
         let generation = link.generation();
         let mut failed = state.take_link_calls(generation);
-        if matches!(&state.link, LinkStatus::Open(open) if open.generation() == generation) {
+        if matches!(&state.link, LinkStatus::Open(open) | LinkStatus::Restart(open) if open.generation() == generation)
+        {
             state.link = LinkStatus::Waiting;
             state.slots_in_use = 0;
             state.retire_held_reads(&mut failed);
@@ -519,8 +527,12 @@ impl ClientShared {
         &self,
         link: &Arc<LinkShared>,
         device_id: Option<&DeviceId>,
+        restart_only: bool,
     ) -> Result<(), ClientError> {
-        if let Some(previous) = self.open_link() {
+        if restart_only {
+            // Resolve queued work before making the selected restart socket visible.
+            self.abandon(LinkFault::Closed);
+        } else if let Some(previous) = self.open_link() {
             self.end_link(&previous, LinkFault::Closed);
         }
         let mut state = self.lock();
@@ -531,9 +543,13 @@ impl ClientShared {
         if state.device_id.is_none() {
             state.device_id = device_id.cloned();
         }
-        state.link = LinkStatus::Open(Arc::clone(link));
         state.slots_in_use = 0;
-        state.drain_all(&self.next_id, link);
+        if restart_only {
+            state.link = LinkStatus::Restart(Arc::clone(link));
+        } else {
+            state.link = LinkStatus::Open(Arc::clone(link));
+            state.drain_all(&self.next_id, link);
+        }
         Ok(())
     }
 
@@ -574,10 +590,15 @@ impl ClientShared {
         matches!(self.lock().link, LinkStatus::Waiting)
     }
 
-    /// The open link, if there is one.
+    /// Only an installed application link can invoke a registered daemon request.
+    pub(crate) fn serves_requests(&self, link: &Arc<LinkShared>) -> bool {
+        matches!(&self.lock().link, LinkStatus::Open(open) if Arc::ptr_eq(open, link))
+    }
+
+    /// The open transport for lifecycle calls, including a pending restart.
     pub(crate) fn open_link(&self) -> Option<Arc<LinkShared>> {
         match &self.lock().link {
-            LinkStatus::Open(link) => Some(Arc::clone(link)),
+            LinkStatus::Open(link) | LinkStatus::Restart(link) => Some(Arc::clone(link)),
             LinkStatus::Waiting | LinkStatus::Down(_) => None,
         }
     }
@@ -590,7 +611,7 @@ impl ClientShared {
 impl Drop for ClientShared {
     fn drop(&mut self) {
         let state = get_mut(&mut self.state);
-        if let LinkStatus::Open(link) = &state.link
+        if let LinkStatus::Open(link) | LinkStatus::Restart(link) = &state.link
             && let Some(notify) = link.end(LinkFault::Closed)
         {
             notify();

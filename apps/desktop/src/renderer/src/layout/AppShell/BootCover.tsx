@@ -7,7 +7,7 @@
 
 import "./BootCover.css";
 
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
@@ -17,11 +17,15 @@ import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButt
 import { OpenLoginItems } from "#renderer/components/OpenLoginItems/OpenLoginItems.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { WorkingIndicator } from "#renderer/components/WorkingIndicator/WorkingIndicator.js";
+import { WaitingWork } from "#renderer/components/WaitingWork/WaitingWork.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import type { FigureSentencePart } from "#renderer/lib/figure-sentence.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { describeCannotStart } from "#renderer/store/window/main-process-state.js";
+import {
+  describeCannotStart,
+  WAITING_FOR_WORK,
+} from "#renderer/store/window/main-process-state.js";
 import { NOT_ANSWERING_MESSAGE, type MainProcessState } from "#shared/daemon/status-topic.js";
 import {
   useDaemonStartAction,
@@ -36,6 +40,7 @@ export interface BootCoverProps {
   readonly recovery?: ReactNode;
   /** Asks main to start the service again with a full set of attempts: the card's `Retry`. */
   readonly requestStart: DaemonStartCall;
+  readonly requestRestart: (waitId: string) => Promise<void>;
 }
 
 /** The boot cover, holding the working line or the not-answering card, fading once answered. */
@@ -60,6 +65,13 @@ export function BootCover(props: BootCoverProps): React.JSX.Element {
             <WorkingLine line={cover.content.line} spokenLine={cover.content.spokenLine} />
           ) : null}
         </StandingContent>
+        {cover.content.kind === "waitingForWork" ? (
+          <RestartCard
+            key={cover.content.waitId}
+            wait={cover.content}
+            restart={props.requestRestart}
+          />
+        ) : null}
         {cover.content.kind === "notAnswering" ? (
           <NotAnsweringCard
             cannotStart={cover.content.cannotStart}
@@ -68,6 +80,47 @@ export function BootCover(props: BootCoverProps): React.JSX.Element {
           />
         ) : null}
       </LiveAnnouncerProvider>
+    </div>
+  );
+}
+
+/** The old service's work cannot be opened from this release. A deliberate press
+ * restarts only the process that reported this wait. */
+function RestartCard({
+  wait,
+  restart,
+}: {
+  readonly wait: Extract<DrawnBootCover["content"], { kind: "waitingForWork" }>;
+  readonly restart: BootCoverProps["requestRestart"];
+}): React.JSX.Element {
+  const [request, setRequest] = useState<"ready" | "pending" | "failed">("ready");
+  return (
+    <div className="meridian-boot-cover__card-line">
+      <AnnouncedLine element="div" words={WAITING_FOR_WORK} politeness="polite">
+        {WAITING_FOR_WORK}
+      </AnnouncedLine>
+      {wait.waitingOn ? (
+        <WaitingWork work={wait.waitingOn} className="meridian-boot-cover__line" />
+      ) : (
+        <p className="meridian-boot-cover__line">The service couldn’t say what’s running.</p>
+      )}
+      {request === "failed" ? (
+        <div role="alert">Couldn’t restart the background service.</div>
+      ) : null}
+      <button
+        type="button"
+        className="meridian-clickable-word"
+        disabled={request === "pending"}
+        onClick={() => {
+          setRequest("pending");
+          restart(wait.waitId).catch((failure: unknown) => {
+            recordRejectedRequest("layout/AppShell", "service-restart-not-requested", failure);
+            setRequest("failed");
+          });
+        }}
+      >
+        Restart now
+      </button>
     </div>
   );
 }

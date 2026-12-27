@@ -11,6 +11,7 @@ import { MacInstalledEditors } from "../bridge/native/editors/mac.js";
 import { type MainOperatingSystem, WAKE_HELPER } from "./contract.js";
 import { DAEMON_OPERATING_SYSTEMS } from "./detached.js";
 import { MacLoginAgent } from "./login-agent.js";
+import { macInstallRecovery } from "./mac-update.js";
 import { frontmostWindow } from "./window-order/mac.js";
 
 /**
@@ -23,6 +24,7 @@ export const MAC_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
   hostWords: { device: "Mac", reveal: "Show in Finder" },
   frontmostWindow,
   daemon: DAEMON_OPERATING_SYSTEMS.darwin,
+  installRecovery: macInstallRecovery,
   updateBlock: async () => {
     if (!app.isInApplicationsFolder()) return { kind: "outsideApplications" };
     // ShipIt replaces the bundle by renaming it in its parent folder.

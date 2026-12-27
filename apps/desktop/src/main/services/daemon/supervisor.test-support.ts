@@ -14,7 +14,6 @@ import {
   type JsonRpcError,
 } from "@ai-sidekicks/contracts/jsonrpc/message";
 import {
-  CONNECTION_VERSION_MISMATCH_CODE,
   CURRENT_PROTOCOL_VERSION,
   type ConnectionInitializeResponse,
 } from "@ai-sidekicks/contracts/jsonrpc/negotiation";
@@ -105,7 +104,7 @@ export class ScriptedService {
   /** How a link answers `daemon.flush`. */
   public flushAnswer: CallAnswer = "answered";
   /** How a link answers `daemon.status.read`. */
-  public statusReadAnswer: CallAnswer = "answered";
+  public statusReadAnswer: Exclude<CallAnswer, "refused"> = "answered";
   /** What a probe meets. */
   public connectAnswer: ConnectAnswer = { kind: "absent" };
   /** What the wait for a starting service meets; `undefined` meets what a probe does. */
@@ -135,12 +134,7 @@ export class ScriptedService {
     whileSignedOut: () => Promise.resolve(undefined),
     wasStopped: () => Promise.resolve(false),
     readServiceStatus: () => Promise.resolve(this.statusFile),
-    facts: () =>
-      Promise.resolve({
-        kind: "helper.started",
-        handshakeDeadlineMs: HANDSHAKE_DEADLINE_MS,
-        flushWaitMs: ENDING_MS,
-      }),
+
     endDaemon: (request: DaemonEndingRequest) => this.#ending(request),
     endDaemonProcess: (identity: ProcessIdentity) =>
       this.#ending(`process ${String(identity.processId)}`),
@@ -183,9 +177,13 @@ export class ScriptedService {
   }
 
   /** A new socket answers its own handshake on the same client. */
-  public reopenLink(isCompatible = true): void {
+  public reopenLink(): void {
     this.#listener?.linkStateChanged({
-      reopened: { initializeResponse: initializeResponseOf(isCompatible), verifiedProcess: null },
+      reopened: {
+        initializeResponse: initializeResponseOf(),
+        verifiedProcess: identityOf(this.runningProcessId),
+        restartOnly: false,
+      },
     });
   }
 
@@ -262,9 +260,22 @@ export class ScriptedService {
         };
         this.links.push(current.link);
         this.#current = current;
+        requests.push("daemon.status.read");
+        if (this.statusReadAnswer === "silent") {
+          return new Promise((resolve) => {
+            setTimeout(() => {
+              this.#closeCurrent();
+              resolve({
+                error: { code: JsonRpcErrorCode.InternalError, message: NOT_ANSWERING_MESSAGE },
+                isNotListening: false,
+              });
+            }, HANDSHAKE_DEADLINE_MS);
+          });
+        }
         return Promise.resolve({
-          initializeResponse: initializeResponseOf(answer.isCompatible ?? true, answer.deviceId),
-          verifiedProcess: null,
+          initializeResponse: initializeResponseOf(answer.deviceId),
+          verifiedProcess: identityOf(this.runningProcessId),
+          restartOnly: answer.isCompatible === false,
         });
       }
     }
@@ -286,10 +297,6 @@ export class ScriptedService {
     switch (method) {
       case "daemon.flush":
         return scripted(this.flushAnswer, { flushed: true });
-      case "daemon.status.read":
-        return scripted(this.statusReadAnswer, {
-          processIdentity: identityOf(this.runningProcessId),
-        });
       default:
         return new Promise(() => undefined);
     }
@@ -307,24 +314,13 @@ function identityOf(processId: number): ProcessIdentity {
   return { processId, bootId: "boot-1", processStartTime: `start of ${String(processId)}` };
 }
 
-/** The daemon's handshake answer, refusing this app's version as too old when not compatible. */
-function initializeResponseOf(
-  isCompatible: boolean,
-  deviceId = "device-1",
-): ConnectionInitializeResponse {
-  return isCompatible
-    ? {
-        compatible: true,
-        protocolVersion: CURRENT_PROTOCOL_VERSION,
-        deviceId: deviceId as DeviceId,
-      }
-    : {
-        compatible: false,
-        protocolVersion: "2027-01-01",
-        deviceId: deviceId as DeviceId,
-        reason: "connection.version.floorExceeded",
-        daemonSupportedProtocols: ["2027-01-01"],
-      };
+/** The handshake succeeds before the client checks the release. */
+function initializeResponseOf(deviceId = "device-1"): ConnectionInitializeResponse {
+  return {
+    compatible: true,
+    protocolVersion: CURRENT_PROTOCOL_VERSION,
+    deviceId: deviceId as DeviceId,
+  };
 }
 
 /** A call's answer as the scripted service gives it. */
@@ -336,8 +332,7 @@ function scripted<Response>(answer: CallAnswer, result: unknown): Promise<Respon
     return Promise.reject(
       new DaemonRefusal({
         code: JsonRpcErrorCode.DomainRefusal,
-        message: "protocol version mismatch",
-        data: { type: CONNECTION_VERSION_MISMATCH_CODE, category: "failedPrecondition" },
+        message: "call refused",
       }),
     );
   }

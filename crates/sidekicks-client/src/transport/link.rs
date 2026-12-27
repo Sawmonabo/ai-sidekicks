@@ -517,9 +517,7 @@ fn route_control(
             // The previous link's handlers outlive a disconnect. A socket still
             // proving its identity cannot invoke them.
             if let Some(client) = client.upgrade()
-                && client
-                    .open_link()
-                    .is_some_and(|open| Arc::ptr_eq(&open, link))
+                && client.serves_requests(link)
                 && link.fault().is_none()
             {
                 let request = DaemonRequest {

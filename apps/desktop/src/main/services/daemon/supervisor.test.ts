@@ -6,8 +6,8 @@
 // ends its service at once by the identity it reported, and the next start waits for that ending;
 // a dropped socket stays with the client while main replaces a process known to have exited.
 // The supervisor retries at the backoff's waits and gives up after five failures or a failed
-// repair. Retry starts afresh, and nothing starts once the quit lets go. The handshake's answer
-// and the status file's cannot-start reach the status topic.
+// repair. Retry starts afresh, and nothing starts once the quit lets go. Only a matching
+// release reaches the console. The status topic carries the service's start refusal.
 
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
@@ -57,7 +57,7 @@ describe("starting the service", () => {
     expect(link.state).toMatchObject({
       connection: { kind: "connected" },
       startedByApp: true,
-      negotiation: { compatible: true, deviceId: "device-1", behind: undefined },
+      deviceId: "device-1",
     });
     expect(connections.map((connection) => connection.kind)).toStrictEqual([
       "connecting",
@@ -158,21 +158,14 @@ describe("starting the service", () => {
     expect(service.endings).toStrictEqual([{ at: HANDSHAKE_DEADLINE_MS, ending: "process 4001" }]);
   });
 
-  it("links a service on another version as one that serves reads, naming the side behind", async () => {
+  it("holds the console closed when another release answers the handshake", async () => {
     service.connectAnswer = { kind: "answering", isCompatible: false };
     supervisor.start();
     await vi.advanceTimersByTimeAsync(0);
 
-    expect(link.state).toMatchObject({
-      connection: { kind: "version_incompatible" },
-      negotiation: {
-        compatible: false,
-        daemonProtocolVersion: "2027-01-01",
-        daemonSupportedProtocols: ["2027-01-01"],
-        reason: "connection.version.floorExceeded",
-        behind: "app",
-      },
-    });
+    expect(link.client).toBeUndefined();
+    expect(link.state.deviceId).toBeUndefined();
+    expect(link.state.connection.kind).toBe("connecting");
   });
 
   it("reports an unsuccessful repair and waits for the person to retry", async () => {
@@ -209,11 +202,11 @@ describe("watching the link", () => {
     await vi.advanceTimersByTimeAsync(300);
     expect(service.startTimes).toStrictEqual([0, 200, 500]);
     expect(service.connects).toHaveLength(2);
-    service.reopenLink(false);
+    service.reopenLink();
     await vi.advanceTimersByTimeAsync(0);
     expect(link.state).toMatchObject({
-      connection: { kind: "version_incompatible" },
-      negotiation: { compatible: false, behind: "app", daemonProtocolVersion: "2027-01-01" },
+      connection: { kind: "connected" },
+      deviceId: "device-1",
       startedByApp: true,
     });
 
@@ -225,7 +218,7 @@ describe("watching the link", () => {
     expect(service.endings).toStrictEqual([]);
     expect(service.links[0]?.isClosedByMain()).toBe(false);
     expect(link.state.connection).toStrictEqual({ kind: "connected" });
-    expect(link.state.negotiation).toMatchObject({ compatible: true, behind: undefined });
+    expect(link.state.deviceId).toBe("device-1");
     expect(link.state.startedByApp).toBe(false);
   });
 
@@ -296,7 +289,7 @@ describe("watching the link", () => {
       expect(service.endings).toStrictEqual([]);
       expect(service.connects.map((connect) => connect.at)).toStrictEqual([0, 100]);
       expect(link.state.connection).toStrictEqual({ kind: "connected" });
-      expect(link.state.negotiation?.deviceId).toBe("device-2");
+      expect(link.state.deviceId).toBe("device-2");
     },
   );
 });

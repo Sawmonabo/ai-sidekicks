@@ -23,6 +23,7 @@ use sidekicks_contracts::daemon::lifecycle::{
 use sidekicks_contracts::daemon::status::DaemonStatusRead;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::process_identity::ProcessIdentity;
+use sidekicks_contracts::release_manifest::ReleaseVersion;
 use sidekicks_platforms::service::{SelectedService, scheduled_service};
 use sidekicks_platforms::{ChildEnd, PinnedProcess, pin_identified_process};
 use sidekicks_std::file::{BlockingStepError, run_on_blocking_thread};
@@ -56,6 +57,8 @@ pub enum DaemonEndingVerb {
 /// The bounds the ending waits within and how it ends the daemon's process.
 #[derive(Clone)]
 pub struct DaemonEndingTerms {
+    /// A restart chosen on a particular live process cannot follow a replacement.
+    pub selected: Option<ProcessIdentity>,
     /// How long the flush may take before the ending goes on without its answer.
     pub flush_wait: Duration,
     /// How long after the stop or restart is sent the daemon's own drain may run.
@@ -215,11 +218,7 @@ pub async fn open_idle_restart(
     )
     .await
     .map_err(|error| DaemonEndingError::Wait(io::Error::new(io::ErrorKind::TimedOut, error)))??;
-    if &identity != selected {
-        return Err(DaemonEndingError::Pin(io::Error::other(
-            "The selected service changed before restart.",
-        )));
-    }
+    require_process(&identity, selected)?;
     let request = typed_request::<DaemonIdleRestartSubscribe>(&EmptyPayload {})?;
     Ok(client.subscribe_raw_on(request, Some(&link)).await?)
 }
@@ -246,6 +245,7 @@ pub async fn finish_idle_restart(
 impl Default for DaemonEndingTerms {
     fn default() -> Self {
         Self {
+            selected: None,
             flush_wait: DAEMON_FLUSH_WAIT,
             drain_bound: Duration::from_millis(DAEMON_STOP_DRAIN_BOUND_MS),
             kill_grace: DAEMON_KILL_GRACE,
@@ -284,6 +284,18 @@ async fn require_selected(
     Ok(())
 }
 
+fn require_process(
+    identity: &ProcessIdentity,
+    selected: &ProcessIdentity,
+) -> Result<(), DaemonEndingError> {
+    if identity != selected {
+        return Err(DaemonEndingError::Pin(io::Error::other(
+            "The selected service changed before restart.",
+        )));
+    }
+    Ok(())
+}
+
 /// Ends the daemon `endpoint` reaches with `verb`, within `terms`; answers which end took effect.
 /// Fails as [`end_daemon`] does, the status file aside.
 async fn end_reached_daemon(
@@ -298,6 +310,11 @@ async fn end_reached_daemon(
         // the ending waits for its link to close and its socket to stop answering, within the
         // drain bound, before a start that follows can meet it.
         Ok(OpenedConnection::Repairing(repairing)) => {
+            if terms.selected.is_some() {
+                return Err(DaemonEndingError::Pin(io::Error::other(
+                    "A repairing service cannot confirm the selected restart.",
+                )));
+            }
             if verb == DaemonEndingVerb::Stop {
                 require_selected(endpoint, previous).await?;
             }
@@ -335,6 +352,9 @@ async fn end_reached_daemon(
     )
     .await
     .map_err(|_| ClientError::not_connected(LinkFault::Silent))??;
+    if let Some(selected) = &terms.selected {
+        require_process(&identity, selected)?;
+    }
     // Pinned before the flush, so a daemon that ends meanwhile is still followed and a process
     // given its id afterwards is never signaled.
     let process = pin_identified_process(&identity).map_err(DaemonEndingError::Pin)?;
@@ -421,15 +441,37 @@ pub async fn verify_scheduled_service(
 
 /// Checks the selected registration and answering process. During a reconnect the status
 /// request must use the candidate link alone, before any queued calls can reach it.
-pub(crate) async fn verify_scheduled_service_on(
+pub(crate) async fn verify_responder_on(
     client: &JsonRpcClient,
-    selected: SelectedService,
+    selected: Option<SelectedService>,
+    desktop: Option<&ReleaseVersion>,
     link: &Arc<LinkShared>,
-) -> io::Result<ProcessIdentity> {
-    let responder = read_process_identity(client, Some(link))
-        .await
-        .map_err(io::Error::other)?;
-    verify_scheduled_responder(selected, responder).await
+) -> io::Result<(ProcessIdentity, bool)> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct DesktopStatus {
+        process_identity: ProcessIdentity,
+        version: ReleaseVersion,
+    }
+    let (responder, different_release) = if let Some(expected) = desktop {
+        let status: DesktopStatus = read_status(client, Some(link))
+            .await
+            .map_err(io::Error::other)?;
+        (status.process_identity, &status.version != expected)
+    } else {
+        (
+            read_process_identity(client, Some(link))
+                .await
+                .map_err(io::Error::other)?,
+            false,
+        )
+    };
+    let verified = if let Some(selected) = selected {
+        verify_scheduled_responder(selected, responder).await?
+    } else {
+        responder
+    };
+    Ok((verified, different_release))
 }
 
 async fn verify_scheduled_responder(
@@ -458,15 +500,21 @@ async fn read_process_identity(
     struct StatusProcess {
         process_identity: ProcessIdentity,
     }
+    Ok(read_status::<StatusProcess>(client, link)
+        .await?
+        .process_identity)
+}
 
+async fn read_status<T: serde::de::DeserializeOwned>(
+    client: &JsonRpcClient,
+    link: Option<&Arc<LinkShared>>,
+) -> Result<T, DaemonEndingError> {
     let request = typed_request::<DaemonStatusRead>(&EmptyPayload {})?;
     let reply = match link {
         Some(link) => client.call_raw_on(request, link).await?,
         None => client.call_raw(request, &CancellationToken::new()).await?,
     };
-    let status = serde_json::from_str::<StatusProcess>(reply.json.get())
-        .map_err(DaemonEndingError::Identity)?;
-    Ok(status.process_identity)
+    serde_json::from_str(reply.json.get()).map_err(DaemonEndingError::Identity)
 }
 
 /// Asks the daemon `connector` reaches to make every pending write durable, waiting at most

@@ -80,6 +80,16 @@ export interface LoginAgent {
   onActive(refresh: () => void): () => void;
 }
 
+/** A previous installation, kept privately until the replacement service answers. */
+export interface InstallRecovery {
+  /** Keep a checked copy on the installation's volume when available. */
+  keepPreviousInstall(copyId: string): Promise<boolean>;
+  /** Verify the copy, schedule a launch and swap it back into place. */
+  putBackPreviousInstall(copyId: string, version: string, relaunch: () => void): Promise<void>;
+  /** Discard only the copy made for this attempt. */
+  discardPreviousInstall(copyId: string): Promise<void>;
+}
+
 /** The facts and readers of one operating system that main's windows, menus and files take. */
 export interface MainOperatingSystem
   extends OwnerOnlyFileOperatingSystem, ClipboardOperatingSystem {
@@ -90,6 +100,7 @@ export interface MainOperatingSystem
   readonly daemon: DaemonOperatingSystem;
   /** Check ownership and installation before opening the bundled update feed. */
   readonly updateBlock?: () => Promise<UpdateSelfBlock | undefined>;
+  readonly installRecovery?: InstallRecovery;
   /** Register only the installed desktop, never an isolated service or development run. */
   readonly loginAgent?: (
     helper: Pick<ClientHelperProcess, "loginAgent" | "wasStopped">,

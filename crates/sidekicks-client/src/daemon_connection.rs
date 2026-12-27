@@ -31,6 +31,7 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method::{KEYED_CALL_RESEND_WINDOW, Method};
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::process_identity::ProcessIdentity;
+use sidekicks_contracts::release_manifest::ReleaseVersion;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_platforms::service::{SelectedService, scheduled_service};
 use sidekicks_platforms::{
@@ -47,7 +48,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
-use crate::daemon_ending::verify_scheduled_service_on;
+use crate::daemon_ending::verify_responder_on;
 use crate::error::{ClientError, LinkFault, RemoteError};
 use crate::service_status::observe_manual_stop;
 use crate::transport::json_rpc::calls::ClientShared;
@@ -98,6 +99,7 @@ pub struct DaemonEndpoint {
 /// One app instance's launch, shared with its initial handshake and every reconnect.
 #[derive(Clone, Debug, Default)]
 pub struct ScheduledStart {
+    desktop: Option<ReleaseVersion>,
     selected: Arc<Mutex<Option<SelectedService>>>,
     link: Arc<std::sync::Mutex<AppLink>>,
     last_stop: Option<(DaemonInstance, String)>,
@@ -159,8 +161,12 @@ pub struct ConnectionStatus {
     pub state: ConnectionState,
     /// Replaced only when a new socket opens, never when a quiet socket answers a ping.
     pub initialize_response: Arc<ConnectionInitializeResponse>,
-    /// The process verified during this handshake, absent on ordinary attachments.
+    /// The process verified before replay on the socket that answered the handshake.
     pub verified_process: Option<ProcessIdentity>,
+    /// The desktop can use only lifecycle requests until this process restarts.
+    pub restart_only: bool,
+    /// This handshake consumed a pending scheduled launch after checking its process.
+    pub verified_launch: bool,
 }
 
 enum OpenedLink {
@@ -266,6 +272,14 @@ impl DaemonEndpoint {
 }
 
 impl ScheduledStart {
+    /// Require the desktop release before sending any application traffic on this link.
+    pub fn for_desktop(release: ReleaseVersion) -> Self {
+        Self {
+            desktop: Some(release),
+            ..Self::default()
+        }
+    }
+
     /// Tie this attempt to the last Stop seen when the app opened or the person
     /// chose Start. This copy also guards the native client's reconnects.
     pub fn observe_manual_stop(&mut self, instance: DaemonInstance, last_stop: String) {
@@ -685,7 +699,7 @@ async fn watch_link(
             continue;
         }
         state.send_modify(|status| status.state = ConnectionState::Quiet);
-        let ping = pin!(client.call::<DaemonPing>(&EmptyPayload {}));
+        let ping = pin!(client.call_on::<DaemonPing>(&EmptyPayload {}, link.shared()));
         tokio::select! {
             fault = link.ended() => return fault,
             answer = ping => {
@@ -793,6 +807,7 @@ async fn open_link_with_token<C: DaemonConnector>(
         // Serialize launch with installation, including replay. Refusals, cancellation
         // and lost links leave the selection for the next attempt.
         let mut verified_process = None;
+        let mut restart_only = false;
         let launch = if let HandshakeAnswer::Initialized(response) = &answer
             && let Some(start) = connector.scheduled_start()
         {
@@ -800,13 +815,14 @@ async fn open_link_with_token<C: DaemonConnector>(
             if start.cancellation().is_cancelled() {
                 return Err(ClientError::Canceled);
             }
-            if let Some(selected) = pending.as_ref() {
+            if pending.is_some() || start.desktop.is_some() {
                 let link = opening.for_verification(response)?;
-                verified_process = Some(
-                    verify_scheduled_service_on(client, selected.clone(), link)
+                let (process, mismatch) =
+                    verify_responder_on(client, pending.clone(), start.desktop.as_ref(), link)
                         .await
-                        .map_err(ClientError::ScheduledService)?,
-                );
+                        .map_err(ClientError::ScheduledService)?;
+                verified_process = Some(process);
+                restart_only = start.desktop.is_some() && (mismatch || !response.compatible);
             }
             let check = start.clone();
             if run_blocking(move || check.stopped())
@@ -826,17 +842,21 @@ async fn open_link_with_token<C: DaemonConnector>(
         } else {
             None
         };
-        let (answer, link) = opening.accept(answer)?;
+        let (answer, link) = opening.accept(answer, restart_only)?;
         match answer {
             HandshakeAnswer::Initialized(response) => {
-                if let Some((mut pending, mut current)) = launch {
+                let verified_launch = if let Some((mut pending, mut current)) = launch {
                     current.active = client.downgrade();
-                    *pending = None;
-                }
+                    pending.take().is_some()
+                } else {
+                    false
+                };
                 let status = ConnectionStatus {
                     state: ConnectionState::Open,
                     initialize_response: Arc::new(response),
                     verified_process,
+                    restart_only,
+                    verified_launch,
                 };
                 Ok(OpenedLink::Open(status, link))
             }

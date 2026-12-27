@@ -17,6 +17,6 @@ const addon = await import("@ai-sidekicks/client-sdk").catch((failure: unknown) 
 if (addon !== undefined) {
   serveClientHelper(process.parentPort, {
     ...addon,
-    instance: new addon.DaemonInstance(process.env[ISOLATED_HOME_ENV]),
+    instance: new addon.DaemonInstance(process.env[ISOLATED_HOME_ENV], process.argv.at(-1) ?? ""),
   });
 }

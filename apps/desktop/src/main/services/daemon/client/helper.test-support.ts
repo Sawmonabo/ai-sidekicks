@@ -26,7 +26,6 @@ export function scriptedAddon(
     readProcessIdentity: () => {
       throw new Error(NO_ENDING);
     },
-    HANDSHAKE_DEADLINE_MS: 8_000,
     DAEMON_FLUSH_WAIT_MS: 1_000,
   };
 }

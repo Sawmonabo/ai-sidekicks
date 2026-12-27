@@ -215,7 +215,6 @@ export class ClientHelperProcess implements MainDaemonClient {
   readonly #identityReads = new Map<number, PromiseWithResolvers<ProcessIdentity | undefined>>();
   /** The current helper's bounds. */
   #facts: ClientHelperFacts | undefined;
-  #pendingFacts: PromiseWithResolvers<ClientHelperFacts> | undefined;
   /** Every window that handed main a port, by id, for the file-path asks its calls make. */
   readonly #windows = new Map<number, FilePathRefOwner>();
   /** A window's port held while no helper runs, handed over at the next fork. */
@@ -245,21 +244,6 @@ export class ClientHelperProcess implements MainDaemonClient {
    */
   public get flushWaitMs(): number {
     return this.#facts?.flushWaitMs ?? 0;
-  }
-
-  /**
-   * The client's bounds. Forks the helper when none has reported yet.
-   * Rejects when it exits first, or once disposed.
-   */
-  public facts(): Promise<ClientHelperFacts> {
-    if (this.#facts !== undefined) {
-      return Promise.resolve(this.#facts);
-    }
-    if (this.#runningHelper() === undefined) {
-      return Promise.reject(new Error(HELPER_ENDED_MESSAGE));
-    }
-    this.#pendingFacts ??= Promise.withResolvers<ClientHelperFacts>();
-    return this.#pendingFacts.promise;
   }
 
   /** Remember stops predating this app launch or explicit Start across helper exits. */
@@ -331,12 +315,13 @@ export class ClientHelperProcess implements MainDaemonClient {
    */
   public async endDaemon(
     request: DaemonEndingRequest,
-    purpose?: "restore",
+    purpose?: "restore" | ProcessIdentity,
   ): Promise<DaemonEndingOutcome> {
     const outcome = await this.#askService(this.#endings, (askId) => ({
       kind: "daemon.end",
       askId,
       request,
+      ...(typeof purpose === "object" && { selected: purpose }),
       presentsToken: this.#options.presentsToken,
     }));
     // Only adopt the record captured by this ending. Another Stop may have
@@ -617,9 +602,6 @@ export class ClientHelperProcess implements MainDaemonClient {
         return;
       case "helper.started": {
         this.#facts = message;
-        const pending = this.#pendingFacts;
-        this.#pendingFacts = undefined;
-        pending?.resolve(this.#facts);
         return;
       }
       case "daemon.agentState":
@@ -728,9 +710,6 @@ export class ClientHelperProcess implements MainDaemonClient {
     const pendingConnect = this.#pendingConnect;
     this.#pendingConnect = undefined;
     pendingConnect?.reject(failure ?? new Error("The client helper exited before it connected."));
-    const pendingFacts = this.#pendingFacts;
-    this.#pendingFacts = undefined;
-    pendingFacts?.reject(failure ?? new Error("The client helper exited before it started."));
     const asks = [
       ...this.#agents.values(),
       ...this.#scheduledStarts.values(),

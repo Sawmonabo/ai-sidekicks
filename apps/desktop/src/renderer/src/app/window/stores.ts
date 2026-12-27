@@ -434,8 +434,7 @@ export class WindowStores {
   }
 
   /**
-   * Whether the service has answered since the app opened. Once it has, it stays so for the app's
-   * life, whatever the link does after, so a window opened later never meets the boot cover.
+   * Ordinary reconnects keep the console. A different release needs a fresh matching answer.
    */
   public get hasServiceAnswered(): boolean {
     return this.#hasServiceAnswered;
@@ -447,8 +446,11 @@ export class WindowStores {
     for (const { store } of this.#heldByWindowId.values()) {
       store.publishMainProcessReport(report);
     }
-    if (!this.#hasServiceAnswered && serviceBootStageOf(report.connection) === "answered") {
-      this.#hasServiceAnswered = true;
+    const answered =
+      report.connection.kind !== "waitingForWork" &&
+      (this.#hasServiceAnswered || serviceBootStageOf(report.connection) === "answered");
+    if (answered !== this.#hasServiceAnswered) {
+      this.#hasServiceAnswered = answered;
       this.#publish();
     }
   }

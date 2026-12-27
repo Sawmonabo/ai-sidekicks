@@ -1,6 +1,6 @@
 // What the client helper uses of the daemon client's Node-API addon: its one connect, the wait for
 // a daemon that is starting, the client a connect answers with, the client's ending of the
-// service, a process's identity, the saved service status and the client's bounds.
+// service, a process's identity, the saved service status and the flush bound.
 
 import type {
   DaemonClient,
@@ -40,7 +40,7 @@ export interface ClientHelperConnectAnswer extends Partial<ClientHelperHandshake
 /**
  * What the helper uses of the addon: its one connect, its wait for a daemon that is starting, which
  * hands each answer that the daemon is repairing to `onRepairing`, the client's ending, the read of
- * a process's identity, the saved service status, and the client's two bounds.
+ * a process's identity, the saved service status, and the flush bound.
  */
 export interface ClientHelperAddon {
   readonly instance: {
@@ -57,7 +57,11 @@ export interface ClientHelperAddon {
     ): Promise<ClientHelperConnectAnswer>;
     /** Invalidate this lifetime synchronously, including any pending native wait. */
     cancelLink(): void;
-    endDaemon(request: DaemonEndingRequest, presentsToken: boolean): Promise<DaemonEndingOutcome>;
+    endDaemon(
+      request: DaemonEndingRequest,
+      presentsToken: boolean,
+      selectedJson?: string,
+    ): Promise<DaemonEndingOutcome>;
     startScheduledService(program: string, lastStop?: string): Promise<boolean>;
     readManualStop(previous?: string): Promise<string | null>;
     loginAgent(action: LoginAgentAction, previous?: string): Promise<LoginAgentState | null>;
@@ -75,6 +79,19 @@ export interface ClientHelperAddon {
   waitForDaemonErase(processIdentityJson: string): Promise<DaemonEndingOutcome>;
   /** The identity as JSON, or `null` when no process holds the id; throws the system's error. */
   readProcessIdentity(processId: number): string | null;
-  readonly HANDSHAKE_DEADLINE_MS: number;
   readonly DAEMON_FLUSH_WAIT_MS: number;
+}
+
+/** A client without an identity and release check must never serve the desktop. */
+export function desktopHandshake(answer: ClientHelperConnectAnswer): ClientHelperHandshake {
+  const { initializeResponse, verifiedProcess, restartOnly } = answer;
+  if (!verifiedProcess || !initializeResponse || restartOnly === undefined) {
+    throw new Error("The service did not verify its release.");
+  }
+  return {
+    initializeResponse,
+    verifiedProcess,
+    restartOnly,
+    verifiedLaunch: answer.verifiedLaunch === true,
+  };
 }

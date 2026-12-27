@@ -37,17 +37,16 @@ import {
   mayHaveLostReply,
   type CurrentLink,
   isLinkedProcessRunning,
-  negotiationOf,
   OpeningLink,
   repairProgressOf,
   waitForStartedService,
-  type LinkedService,
 } from "./link/handshake.js";
 import { NOT_CONNECTED_MESSAGE, unlinkedState, type DaemonLink } from "./link/status.js";
 import { flushService } from "./quit-flush.js";
+import { serviceBackupList, restoreListedBackup } from "./service/backups.js";
 import { ServiceStatus, type SupervisorPhase } from "./service/status.js";
 import type { DaemonSupervisorOptions, ServiceEndingMethod } from "./service/supervision.js";
-import { waitForIdle, type IdleRestart } from "./service/idle-restart.js";
+import { waitForIdle, waitForRelease, type IdleRestart } from "./service/idle-restart.js";
 import { describeExit, type StartedService } from "./service/start.js";
 
 const LOG_SOURCE = "main/services/daemon";
@@ -63,6 +62,7 @@ export class DaemonSupervisor implements ClientHelperListener {
   #current: CurrentLink | undefined;
   #startingLink: OpeningLink | undefined;
   #maintenance: "erase" | "restore" | "update" | undefined;
+  #releaseWait: AbortController | undefined;
   #withdrawRestart: AbortController | undefined;
   /** The service this app started last, while it has not been seen to exit. */
   #startedService: StartedService | undefined;
@@ -118,16 +118,10 @@ export class DaemonSupervisor implements ClientHelperListener {
 
   /** Read the configured backups even when the service cannot open its store. */
   public async readBackups(folder?: string, signal?: AbortSignal): Promise<OfflineBackupListing> {
-    if (this.#current !== undefined) {
-      if (signal !== undefined || folder !== undefined) {
-        throw new Error("The background service is running again.");
-      }
-      const { location } = await this.#helper.call("daemon.backup.read", {});
-      if (location.status === "unavailable") throw new Error("Couldn't read the backup folder");
-      const { folder: configured, backups } = location.listing;
-      return { folder: configured, backups };
-    }
-    return this.#options.backups.list(folder, signal);
+    if (!this.#current) return this.#options.backups.list(folder, signal);
+    if (signal !== undefined || folder !== undefined)
+      throw new Error("The background service is running again.");
+    return serviceBackupList(this.#helper);
   }
 
   /** Restore a listed backup. Restart after replacement or a failed restore of a live store. */
@@ -151,32 +145,17 @@ export class DaemonSupervisor implements ClientHelperListener {
     this.#maintenance = "restore";
     let shouldRestart = false;
     try {
-      // An explicit offline restore starts the replacement even after a prior Stop.
-      if (current === undefined) await this.#helper.wasStopped(true);
-      const listing = await this.readBackups(offlineFolder ?? undefined);
-      const matches = listing.backups.filter((entry) => entry.backupId === backup.backupId);
-      if (matches.length !== 1 || matches[0]?.source !== backup.source) {
-        throw new Error("The selected backup changed. Choose it again.");
-      }
-      if (current !== undefined) await this.#options.backups.check(listing.folder, backup);
-      if (
-        (current !== undefined && (await this.#helper.wasStopped())) ||
-        this.#isLettingGo() ||
-        current !== this.#current
-      ) {
-        throw new Error("The background service changed while reading the backup. Try again.");
-      }
-      if (current !== undefined) {
-        await this.#endService("daemon.stop");
-        shouldRestart = true;
-      }
-      if (this.#isLettingGo()) {
-        throw new Error("The app is quitting.");
-      }
-      if ((await this.#helper.wasStopped()) || this.#isLettingGo()) {
-        throw new Error("The background service stopped before the restore.");
-      }
-      const restored = await this.#options.backups.restore(listing.folder, backup);
+      const restored = await restoreListedBackup(this.#options, backup, {
+        list: () => this.readBackups(offlineFolder ?? undefined),
+        isCurrent: () => current === this.#current,
+        quitting: () => this.#isLettingGo(),
+        stop:
+          current &&
+          (async () => {
+            await this.#endService("daemon.stop");
+            shouldRestart = true;
+          }),
+      });
       shouldRestart = true;
       return restored;
     } finally {
@@ -191,28 +170,19 @@ export class DaemonSupervisor implements ClientHelperListener {
     this.#startNow(true);
   }
 
-  #startNow(freshStart: boolean): void {
-    if (this.#maintenance) return;
-    if (this.#phase === "starting" || this.#phase === "linked" || this.#isLettingGo()) {
-      return;
-    }
-    this.#clearRetry();
-    this.#consecutiveFailedStarts = 0;
-    this.#startWaitsInARow = 0;
-    this.#isStopRequested = false;
-    this.#cannotStop = undefined;
-    // A fresh start reads as one, not as the return of a link lost before it.
-    this.#isBringingBack = false;
-    void this.#attemptStart(freshStart);
-  }
-
   /** Keep the client through socket retries and replace a service that exits or stops answering. */
   public linkStateChanged(state: ClientHelperLinkState): void {
     if (this.#phase === "starting") this.#startingLink?.update(state);
     if (this.#phase !== "linked") return;
     if (state !== "quiet" && state !== "open") this.#startingLink?.update("down");
+    if (this.#releaseWait && state !== "open" && state !== "quiet") {
+      this.#helper.closeLink();
+      this.#linkLost();
+      return;
+    }
     if (typeof state === "object") {
-      void this.#reconnected(state.reopened);
+      this.#clearRetry();
+      this.#publishLink(state.reopened);
       return;
     }
     if (state === "reconnecting") {
@@ -255,9 +225,23 @@ export class DaemonSupervisor implements ClientHelperListener {
   }
 
   /** Stop or restart the service. Reject with a DaemonRefusal if the ending fails. */
-  public async endService(method: ServiceEndingMethod): Promise<DaemonEnded> {
+  public async endService(method: ServiceEndingMethod, waitId?: string): Promise<DaemonEnded> {
     if (this.#maintenance) {
       throw new Error("The service is already updating or replacing its data.");
+    }
+    const { connection } = this.#link.state;
+    if (this.#releaseWait || waitId !== undefined) {
+      const selected = this.#current?.identity;
+      if (
+        !selected ||
+        method !== "daemon.restart" ||
+        connection.kind !== "waitingForWork" ||
+        connection.waitId !== waitId ||
+        this.#ending
+      )
+        throw new Error(NOT_CONNECTED_MESSAGE);
+      this.#releaseWait?.abort();
+      return this.#endService(method, selected);
     }
     return this.#endService(method);
   }
@@ -273,13 +257,7 @@ export class DaemonSupervisor implements ClientHelperListener {
       const signal = AbortSignal.any([request.signal, this.#withdrawRestart.signal]);
       if (!(await waitForIdle(this.#helper, this.#link, identity, signal, request.onFrame)))
         return false;
-      this.#helper.closeLink();
-      this.#linkLost();
-      const drained = this.#helper.endDaemonProcess(identity, "idleRestart").then((outcome) => {
-        if (outcome.end === undefined) throw new DaemonRefusal(outcome.error as JsonRpcError);
-      });
-      this.#trackEnding(drained);
-      await drained;
+      await this.#finishIdleRestart(identity);
       if (this.#isLettingGo()) return false;
       await request.install();
       handedOff = true;
@@ -291,6 +269,18 @@ export class DaemonSupervisor implements ClientHelperListener {
         if (!this.#current) this.#startNow(false);
         else if (this.#current.isReconnecting) this.#endingFailed();
       }
+    }
+  }
+
+  /** Exclude retries and data replacement while putting back a failed installation. */
+  public async rollbackInstall(restore: () => Promise<void>): Promise<void> {
+    await this.#ending;
+    if (this.#phase !== "degraded" || !this.#canRefresh()) throw new Error("The service changed.");
+    this.#maintenance = "update";
+    try {
+      await restore();
+    } finally {
+      this.#maintenance = undefined;
     }
   }
 
@@ -358,6 +348,7 @@ export class DaemonSupervisor implements ClientHelperListener {
    */
   public async flushAtQuit(): Promise<void> {
     this.#phase = "quitting";
+    this.#releaseWait?.abort();
     this.#withdrawRestart?.abort();
     this.#clearRetry();
     try {
@@ -379,6 +370,7 @@ export class DaemonSupervisor implements ClientHelperListener {
    */
   public dispose(): Promise<void> {
     this.#phase = "disposed";
+    this.#releaseWait?.abort();
     this.#withdrawRestart?.abort();
     this.#unwatchLogin?.();
     this.#clearRetry();
@@ -387,7 +379,32 @@ export class DaemonSupervisor implements ClientHelperListener {
     return Promise.resolve();
   }
 
-  async #endService(method: ServiceEndingMethod): Promise<DaemonEnded> {
+  #startNow(freshStart: boolean): void {
+    if (this.#maintenance) return;
+    if (this.#phase === "starting" || this.#phase === "linked" || this.#isLettingGo()) {
+      return;
+    }
+    this.#clearRetry();
+    this.#consecutiveFailedStarts = 0;
+    this.#startWaitsInARow = 0;
+    this.#isStopRequested = false;
+    this.#cannotStop = undefined;
+    // A fresh start reads as one, not as the return of a link lost before it.
+    this.#isBringingBack = false;
+    void this.#attemptStart(freshStart);
+  }
+
+  #finishIdleRestart(identity: ProcessIdentity): Promise<void> {
+    this.#helper.closeLink();
+    this.#linkLost();
+    const drained = this.#helper.endDaemonProcess(identity, "idleRestart").then((outcome) => {
+      if (outcome.end === undefined) throw new DaemonRefusal(outcome.error as JsonRpcError);
+    });
+    this.#trackEnding(drained);
+    return drained;
+  }
+
+  async #endService(method: ServiceEndingMethod, selected?: ProcessIdentity): Promise<DaemonEnded> {
     if (this.#current === undefined || this.#isLettingGo()) {
       throw new Error(NOT_CONNECTED_MESSAGE);
     }
@@ -399,7 +416,7 @@ export class DaemonSupervisor implements ClientHelperListener {
     // must still prevent replacement after the ending finishes.
     const ending = isStop
       ? this.#helper.endDaemon("stop", this.#maintenance === "restore" ? "restore" : undefined)
-      : this.#helper.wasStopped(true).then(() => this.#helper.endDaemon("restart"));
+      : this.#helper.wasStopped(true).then(() => this.#helper.endDaemon("restart", selected));
     this.#trackEnding(ending.then(() => undefined));
     let outcome: DaemonEndingOutcome;
     try {
@@ -472,18 +489,8 @@ export class DaemonSupervisor implements ClientHelperListener {
       return;
     }
     await this.#status.readSetting();
-    let linked: LinkedService;
     try {
-      linked = await opening.readIdentity(
-        handshake,
-        this.#helper,
-        this.#logWarning,
-        this.#liveStartedService(),
-        () => {
-          this.#endStartedService();
-        },
-      );
-      if (!opening.isCurrent(linked)) throw new Error(NOT_CONNECTED_MESSAGE);
+      handshake = opening.current(handshake);
     } catch (readFailure) {
       this.#helper.closeLink();
       this.#startFailed(readFailure);
@@ -496,29 +503,43 @@ export class DaemonSupervisor implements ClientHelperListener {
     this.#phase = "linked";
     this.#isBringingBack = false;
     this.#cannotStop = undefined;
-    this.#publishLink(linked);
+    this.#publishLink(handshake);
     this.#startingLink = undefined;
   }
 
-  #publishLink({ handshake, identity }: LinkedService): void {
+  #publishLink(handshake: ClientHelperHandshake): void {
+    const { verifiedProcess: identity, initializeResponse, restartOnly } = handshake;
     this.#current = { identity };
+    this.#cannotStart = undefined;
+    const startedByApp = this.#startedByApp(identity);
+    if (restartOnly || !initializeResponse.compatible) {
+      if (startedByApp || handshake.verifiedLaunch) {
+        this.#helper.closeLink();
+        this.#current = undefined;
+        this.#phase = "starting";
+        this.#link.detach(this.#stateOf({ kind: "starting" }));
+        this.#endProcess(identity);
+        void this.#ending?.then(() =>
+          this.#startFailed(new Error("The installed service answered with a different version.")),
+        );
+        return;
+      }
+      this.#releaseWait = waitForRelease(this.#options, handshake, this.#logWarning, () =>
+        this.#finishIdleRestart(identity),
+      );
+      return;
+    }
     this.#consecutiveFailedStarts = 0;
     this.#startWaitsInARow = 0;
-    this.#cannotStart = undefined;
-    const negotiation = negotiationOf(handshake.initializeResponse);
     this.#log.write({
       level: "notice",
       source: LOG_SOURCE,
-      message: negotiation.compatible
-        ? "The link to the background service is up."
-        : `The link to the background service is up and serves reads alone: ${String(negotiation.reason)}.`,
+      message: "The link to the background service is up.",
     });
     this.#link.attach(this.#helper, {
-      ...this.#stateOf(
-        negotiation.compatible ? { kind: "connected" } : { kind: "version_incompatible" },
-      ),
-      negotiation,
-      startedByApp: this.#startedByApp(identity),
+      ...this.#stateOf({ kind: "connected" }),
+      deviceId: initializeResponse.deviceId,
+      startedByApp,
     });
   }
 
@@ -675,28 +696,6 @@ export class DaemonSupervisor implements ClientHelperListener {
     this.#startFailed(failure, replacing);
   }
 
-  // A reopened socket can reach a different process. Ignore answers from an earlier socket.
-  async #reconnected(handshake: ClientHelperHandshake): Promise<void> {
-    if (!this.#current?.isReconnecting) this.#reconnecting();
-    this.#clearRetry();
-    const current = { identity: undefined };
-    this.#current = current;
-    const opening = new OpeningLink();
-    this.#startingLink = opening;
-    let linked: LinkedService;
-    try {
-      linked = await opening.readIdentity(handshake, this.#helper, this.#logWarning);
-    } catch (failure) {
-      if (this.#current !== current || this.#isLettingGo()) return;
-      this.#helper.closeLink();
-      this.#linkLost(describeFailure(failure));
-      return;
-    }
-    if (this.#current !== current || this.#isLettingGo()) return;
-    this.#startingLink = undefined;
-    this.#publishLink(linked);
-  }
-
   #manualStop(): void {
     this.#isStopRequested = true;
     this.#cannotStart = undefined;
@@ -705,6 +704,8 @@ export class DaemonSupervisor implements ClientHelperListener {
   }
 
   #linkLost(cause?: string): void {
+    this.#releaseWait?.abort();
+    this.#releaseWait = undefined;
     this.#startingLink?.update("down");
     this.#startingLink = undefined;
     this.#clearRetry();

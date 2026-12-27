@@ -7,7 +7,7 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { WirePercentFigure } from "#renderer/components/WireFigure/WirePercentFigure.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import type { RouteNavigation } from "#renderer/components/RouteLink/RouteLink.js";
-import { WaitingWork } from "./WaitingWork.js";
+import { WaitingWork } from "#renderer/components/WaitingWork/WaitingWork.js";
 import { useRelativeTimesNow } from "#renderer/hooks/useRelativeTimesNow.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
@@ -125,7 +125,11 @@ export function UpdateReadOut(props: {
         {line}
       </p>
       {state.status === "waiting" && (
-        <WaitingWork work={state.waitingOn} navigation={props.navigation} />
+        <WaitingWork
+          className="meridian-settings-page__aside"
+          work={state.waitingOn}
+          navigation={props.navigation}
+        />
       )}
       {state.status === "rolledBack" && (
         <p className="meridian-settings-page__aside">

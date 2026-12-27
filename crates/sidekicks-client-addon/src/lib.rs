@@ -21,7 +21,7 @@ use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
 use serde_json::Value;
 use sidekicks_client::DAEMON_FLUSH_WAIT;
-use sidekicks_client::daemon_connection::{ConnectionState, DaemonConnection, HANDSHAKE_DEADLINE};
+use sidekicks_client::daemon_connection::{ConnectionState, DaemonConnection};
 use sidekicks_client::daemon_ending::{
     DaemonEndingError, DaemonEndingTerms, end_unanswered_process, finish_idle_restart,
     open_idle_restart,
@@ -51,11 +51,6 @@ mod daemon_requests;
 mod instance;
 
 pub use instance::{DaemonInstance, LoginAgentAction};
-
-/// How long a connect waits for the daemon's answer to its handshake, in milliseconds; a start
-/// waits this long for a daemon it started.
-#[napi]
-pub const HANDSHAKE_DEADLINE_MS: u32 = millis(HANDSHAKE_DEADLINE);
 
 /// How long a quit, a stop or a restart waits for the daemon's answer to `daemon.flush`, in
 /// milliseconds, before it goes ahead without it.
@@ -94,8 +89,12 @@ pub struct ConnectOutcome {
     /// The daemon's `ConnectionInitializeResponse`, when the handshake completed; a connection
     /// whose answer is not `compatible` serves reads alone.
     pub initialize_response: Option<Value>,
-    /// The answering process when this handshake verified a scheduled launch.
+    /// The process verified on this link before replay.
     pub verified_process: Option<Value>,
+    /// A desktop observing another release cannot use ordinary calls on this link.
+    pub restart_only: bool,
+    /// The scheduler and answering process agreed on an app launch.
+    pub verified_launch: bool,
     /// The error, when it failed.
     pub error: Option<Value>,
     /// Only the local client's socket lookup can establish that no listener exists.
@@ -648,6 +647,8 @@ fn connected(
                     serde_json::json!({ "reopened": {
                         "initializeResponse": last.as_ref(),
                         "verifiedProcess": status.verified_process,
+                        "restartOnly":status.restart_only,
+                        "verifiedLaunch":status.verified_launch,
                     } })
                 }
                 ConnectionState::Open => Value::from("open"),
@@ -673,6 +674,8 @@ fn connected(
         }),
         initialize_response: Some(initialize_response),
         verified_process,
+        restart_only: initial.restart_only,
+        verified_launch: initial.verified_launch,
         error: None,
         is_not_listening: false,
         cannot_start: None,
@@ -685,6 +688,8 @@ fn connect_refused(error: Value) -> ConnectOutcome {
         client: None,
         initialize_response: None,
         verified_process: None,
+        restart_only: false,
+        verified_launch: false,
         error: Some(error),
         is_not_listening: false,
         cannot_start: None,

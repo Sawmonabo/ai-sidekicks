@@ -60,6 +60,8 @@ function servedHelper() {
   const connected = {
     isNotListening: false,
     client: daemon.client,
+    verifiedProcess: { processId: 12, bootId: "boot-1", processStartTime: "start" },
+    restartOnly: false,
     initializeResponse: {
       compatible: true,
       protocolVersion: CURRENT_PROTOCOL_VERSION,
