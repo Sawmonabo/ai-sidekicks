@@ -16,7 +16,7 @@ allow-wildcard-paths = true
 [sources]
 # crates.io only, plus the git sources the JavaScript engines' web APIs, the bash grammar's scanner
 # fix, the markdown parser's indented-code-block fix, the expression engine's fixes and the
-# direct channel's secure randomness and Apple source address fixes come from.
+# direct channel’s ICE randomness, SCTP retransmission cap and Apple source address fixes come from.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-git = [
@@ -24,6 +24,6 @@ allow-git = [
   "https://github.com/tree-sitter/tree-sitter-bash",
   "https://github.com/Sawmonabo/satteri",
   "https://github.com/Sawmonabo/jsonata-core",
-  "https://github.com/algesten/str0m",
+  "https://github.com/Sawmonabo/str0m",
   "https://github.com/quinn-rs/quinn",
 ]

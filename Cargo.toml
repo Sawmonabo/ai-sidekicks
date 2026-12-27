@@ -183,8 +183,8 @@ quinn-udp.version = "0.6"
 socket2 = "0.6.5"
 # Use the crypto provider's entropy for ICE and SCTP, with no fallback. Return to crates.io
 # when it ships that initialization and the 3 s WebRTC retransmission cap.
-str0m.git = "https://github.com/algesten/str0m"
-str0m.rev = "032f8335ac6773f607c7dd83880f67305791b495"
+str0m.git = "https://github.com/Sawmonabo/str0m"
+str0m.rev = "688924f9cfdbe559d935234433777f358dc1c3ba"
 str0m.default-features = false
 str0m.features = ["aws-lc-rs", "pii"]
 # The same typed codec handles public-address discovery and the self-hosted STUN responder.
