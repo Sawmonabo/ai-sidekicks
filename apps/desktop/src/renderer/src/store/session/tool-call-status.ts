@@ -1,3 +1,4 @@
+import type { ToolActivityPayload } from "@ai-sidekicks/contracts/event/declared-variants";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { ToolCallStatusUpdate } from "@ai-sidekicks/contracts/tool-call-status";
 import { transcriptToolCallIdOf } from "@ai-sidekicks/contracts/transcript/turn-attribution";
@@ -47,21 +48,25 @@ export class SessionToolStatuses {
     if (id === undefined) return undefined;
     const tasks = this.#lines.get(structuralKey([row.runId, id]));
     if (!tasks) return undefined;
-    const server = readWireString(row.payload["mcpServerLabel"]);
+    const server = row.toolHandoff?.mcpServerLabel ?? readWireString(row.payload["mcpServerLabel"]);
     if (row.toolHandoff) {
       const task = tasks.get(row.toolHandoff.taskId);
-      if (server && task?.call.openingServer) {
-        return task.call.openingServer === server ? task : undefined;
-      }
-      return row.toolStatusNeedsServer === "always" ? undefined : task;
+      if (server && task?.call.openingServer && task.call.openingServer !== server)
+        return undefined;
+      return row.toolStatusAmbiguous === "always" ? undefined : task;
     }
-    // Some drivers learn the name only at handoff. Keep ordinary early progress,
-    // but never guess between servers, even if only one has reported so far.
+    if (row.toolStatusAmbiguous) return undefined;
+    // A driver may first learn the server after a generic tool invocation.
+    // Commands and the app's own tools cannot own another server's line.
+    if (!server) {
+      const { action } = row.payload as unknown as ToolActivityPayload;
+      if (action?.kind !== "tool" || action.appToolFamily) return undefined;
+    }
+    // A native task line names only its handoff. Keep it until that event arrives.
+    // A fresh transcript page may contain only a newer opening with the same id.
     let match: ToolCallStatusUpdate | undefined;
     for (const line of tasks.values()) {
-      if (server && line.call.openingServer) {
-        if (server !== line.call.openingServer) continue;
-      } else if (row.toolStatusNeedsServer) continue;
+      if (!line.call.openingServer || (server && server !== line.call.openingServer)) continue;
       if (match) return undefined;
       match = line;
     }

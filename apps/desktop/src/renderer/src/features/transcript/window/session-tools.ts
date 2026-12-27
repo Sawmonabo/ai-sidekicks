@@ -2,6 +2,7 @@ import { TOOL_CALL_OPENING_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript
 import type { SessionMessageUpdatedPayload } from "@ai-sidekicks/contracts/session/messaging";
 import type { SessionToolUpdate } from "@ai-sidekicks/contracts/session/tool";
 import type { ToolCallBackgroundedPayload } from "@ai-sidekicks/contracts/event/declared-variants";
+import { readWireString } from "#renderer/lib/wire/strings.js";
 import { structuralKey } from "#renderer/lib/structural-key.js";
 import type {
   ProjectedTranscriptRow,
@@ -12,7 +13,7 @@ import type { PublishedKeyedList } from "./published-keyed-list.js";
 
 /** Join the provider's timing, the tool's answer and delivery changes on one transcript row. */
 export class SessionToolRows {
-  readonly #calls = new Map<string, number>();
+  readonly #calls = new Map<string, Map<string | undefined, number>>();
   readonly #invocations = new Map<number, number>();
   readonly #tasks = new Map<string, number>();
   readonly #messages = new Map<string, number>();
@@ -45,34 +46,60 @@ export class SessionToolRows {
     if (typeof run !== "string" || typeof id !== "string") return row;
     const key = callKey(row, run, id);
     if (row.type === TOOL_CALL_OPENING_EVENT_TYPE) {
-      // The provider can reuse an id within the same run. Only a new opening starts a new call.
-      const prior = this.#calls.get(key);
-      this.#calls.set(key, this.#rows.length);
+      const calls = this.#openings(key);
+      const server = readWireString(payload["mcpServerLabel"]);
+      const prior = calls.get(server);
+      const unnamed = calls.get(undefined);
+      calls.set(server, this.#rows.length);
       this.#invocations.set(row.sequence, this.#rows.length);
-      if (prior === undefined) return row;
+      if (server && unnamed !== undefined) {
+        const other = this.#rows.at(unnamed)!;
+        if (!other.toolResult && !other.toolHandoff && !other.toolStatusAmbiguous)
+          this.#rows.set(unnamed, { ...other, toolStatusAmbiguous: "beforeHandoff" });
+      }
+      if (prior === undefined)
+        return !server && calls.size > 1 ? { ...row, toolStatusAmbiguous: "beforeHandoff" } : row;
       const previous = this.#rows.at(prior)!;
       if (!previous.toolResult && !previous.toolHandoff) {
-        // With two openings before either handoff, even the order of the
-        // handoffs cannot establish which server supplied which task.
-        this.#rows.set(prior, { ...previous, toolStatusNeedsServer: "always" });
-        return { ...row, toolStatusNeedsServer: "always" };
+        // Two unresolved openings with the same id and no distinguishing
+        // server cannot be paired by the order of their handoffs.
+        this.#rows.set(prior, { ...previous, toolStatusAmbiguous: "always" });
+        return { ...row, toolStatusAmbiguous: "always" };
       }
-      return { ...row, toolStatusNeedsServer: "beforeHandoff" };
+      return { ...row, toolStatusAmbiguous: "beforeHandoff" };
     }
-    const position = this.#calls.get(key);
+    const toolHandoff = payload as unknown as ToolCallBackgroundedPayload;
+    const position = this.positionOf(key, undefined, toolHandoff.mcpServerLabel);
     if (position === undefined) return row;
     const opening = this.#rows.at(position)!;
-    const toolHandoff = payload as unknown as ToolCallBackgroundedPayload;
     this.#tasks.set(structuralKey([key, toolHandoff.taskId]), position);
     this.#updateCall(position, { ...opening, toolHandoff }, row);
     return { ...row, hasToolOpening: true };
   }
 
   /** A named background result belongs to its handoff even after the call ID is reused. */
-  public positionOf(key: string, taskId?: string): number | undefined {
-    return taskId === undefined
-      ? this.#calls.get(key)
-      : this.#tasks.get(structuralKey([key, taskId]));
+  public positionOf(key: string, taskId?: string, server?: string): number | undefined {
+    if (taskId !== undefined) return this.#tasks.get(structuralKey([key, taskId]));
+    const calls = this.#calls.get(key);
+    if (!calls) return undefined;
+    if (server !== undefined) {
+      const exact = calls.get(server);
+      if (exact !== undefined) return exact;
+      const unnamed = calls.get(undefined);
+      if (unnamed === undefined) return undefined;
+      const opening = this.#rows.at(unnamed)!;
+      return opening.toolResult || opening.toolHandoff ? undefined : unnamed;
+    }
+    if (calls.size === 1) return calls.values().next().value;
+    // A completion can omit its server. Never choose between live calls by order.
+    let only: number | undefined;
+    for (const position of calls.values()) {
+      const opening = this.#rows.at(position)!;
+      if (opening.toolResult || opening.toolHandoff) continue;
+      if (only !== undefined) return undefined;
+      only = position;
+    }
+    return only;
   }
 
   /** An ending can arrive after another invocation with the same provider id. */
@@ -82,16 +109,32 @@ export class SessionToolRows {
 
   /** Release only this command's invocation after the provider result and ending arrive. */
   public forget(key: string, position: number): void {
-    this.#invocations.delete(this.#rows.at(position)!.sequence);
-    if (this.#calls.get(key) === position) this.#calls.delete(key);
+    const opening = this.#rows.at(position)!;
+    this.#invocations.delete(opening.sequence);
+    const calls = this.#calls.get(key);
+    const server = readWireString(projectedPayload(opening)["mcpServerLabel"]);
+    if (calls?.get(server) === position) {
+      calls.delete(server);
+      if (!calls.size) this.#calls.delete(key);
+    }
   }
 
   #callPosition(row: Row, call: { readonly runId?: string; readonly toolCallId?: string }): number {
     if (call.runId === undefined || call.toolCallId === undefined) return this.#rows.length;
     const key = callKey(row, call.runId, call.toolCallId);
-    const position = this.#calls.get(key) ?? this.#rows.length;
-    this.#calls.set(key, position);
+    const calls = this.#openings(key);
+    const position = calls.get(undefined) ?? this.#rows.length;
+    calls.set(undefined, position);
     return position;
+  }
+
+  #openings(key: string): Map<string | undefined, number> {
+    let calls = this.#calls.get(key);
+    if (!calls) {
+      calls = new Map();
+      this.#calls.set(key, calls);
+    }
+    return calls;
   }
 
   #merge(row: Row, change: SessionToolActivity, position: number): Row {

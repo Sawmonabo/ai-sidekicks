@@ -21,6 +21,7 @@ import type {
 import type { ToolActivityPayload } from "@ai-sidekicks/contracts/event/declared-variants";
 import type { AgentCommandEndedPayload } from "@ai-sidekicks/contracts/command";
 import type {
+  ApprovalAction,
   ApprovalDenialOverriddenPayload,
   ApprovalRequestedPayload,
   ApprovalResolvedPayload,
@@ -341,6 +342,8 @@ class WindowAccumulation {
     // Parallel calls can finish after the first opening the window still holds. Its released
     // neighbor already counts once at the edge, so its retained result must not draw again.
     if (previous?.hasToolOpening && !row.hasToolOpening) row = { ...row, hasToolOpening: true };
+    if (previous?.toolStatusAmbiguous && row.toolStatusAmbiguous !== "always")
+      row = { ...row, toolStatusAmbiguous: previous.toolStatusAmbiguous };
     if (previous?.hasSessionOpening && !row.hasSessionOpening)
       row = { ...row, hasSessionOpening: true };
     const systemMessage = this.#classifier.classify(row, messageContext);
@@ -453,13 +456,14 @@ class WindowAccumulation {
   ): ProjectedTranscriptRow {
     if (row.type === "approval.requested" && row.kind === "run") {
       const request = row.payload as unknown as ApprovalRequestedPayload;
-      const action = request.resourceDescriptor?.["action"];
-      if (
-        request.toolCallId === undefined ||
-        (action && typeof action === "object" && "kind" in action && action.kind === "commandInput")
-      )
-        return row;
-      const position = this.#sessionTools.positionOf(callKey(row, row.runId, request.toolCallId));
+      const action = request.resourceDescriptor?.["action"] as ApprovalAction | undefined;
+      if (request.toolCallId === undefined || action?.kind === "commandInput") return row;
+      const binding = action?.toolServer;
+      const position = this.#sessionTools.positionOf(
+        callKey(row, row.runId, request.toolCallId),
+        undefined,
+        binding?.scope === "connector" ? undefined : binding?.serverName,
+      );
       if (position !== undefined)
         this.#callByApproval.set(request.approvalRequestId, {
           position,
@@ -596,7 +600,7 @@ class WindowAccumulation {
     const commandEnd = command ? (row.payload as unknown as AgentCommandEndedPayload) : undefined;
     const position = command
       ? this.#sessionTools.commandPosition(commandEnd?.openingSequence)
-      : this.#sessionTools.positionOf(key, result?.taskId);
+      : this.#sessionTools.positionOf(key, result?.taskId, result?.mcpServerLabel);
     if (position === undefined) return row;
     const opening = this.#rows.at(position)!;
     if (

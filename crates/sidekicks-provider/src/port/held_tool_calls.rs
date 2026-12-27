@@ -71,6 +71,11 @@ impl HeldToolCall {
                 && call.run_id == moved.run_id
                 && call.tool_call_id.as_ref() == Some(&moved.tool_call_id)
                 && call.tool_name == moved.tool_name
+                && call
+                    .mcp_server_label
+                    .as_ref()
+                    .zip(moved.mcp_server_label.as_ref())
+                    .is_none_or(|(opened, handed)| opened == handed)
         });
         let invoked_at = opening.as_ref().and(invoked_at);
         let mut heading = HeldToolHeading {

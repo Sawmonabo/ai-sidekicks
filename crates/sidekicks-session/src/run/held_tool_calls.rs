@@ -57,7 +57,9 @@ fn closes_held_call_sql() -> String {
                     AND json_extract(other.payload, '$.taskId')
                       <> json_extract(held.payload, '$.taskId'))))))",
         same_call = same_call_sql("close", "held"),
-        same_id = same_call_sql("other", "held"),
+        // An unnamed close can match several servers. Compare competitors
+        // against what that close actually identifies.
+        same_id = same_call_sql("other", "close"),
         invoked = SessionEventType::AgentToolCallInvoked.as_str(),
         backgrounded = SessionEventType::AgentToolCallBackgrounded.as_str(),
         completed = SessionEventType::AgentToolCallCompleted.as_str(),

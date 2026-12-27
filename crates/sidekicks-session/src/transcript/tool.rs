@@ -59,13 +59,18 @@ pub(crate) fn changes_sql(alias: &str) -> String {
     )
 }
 
-/// An unstamped after-run row may join a stamped opening, but two stamped rows must agree.
+/// Later rows can supply a missing epoch or server. When both rows name
+/// either one, they must agree even if another tool used the same call id.
 pub(crate) fn same_call_sql(row: &str, held: &str) -> String {
     format!(
         "{row}.session_id = {held}.session_id
         AND {row}.run_id = {held}.run_id
         AND json_extract({row}.payload, '$.{TOOL_CALL_ID_PAYLOAD_KEY}')
           = json_extract({held}.payload, '$.{TOOL_CALL_ID_PAYLOAD_KEY}')
+        AND (json_extract({row}.payload, '$.mcpServerLabel') IS NULL
+          OR json_extract({held}.payload, '$.mcpServerLabel') IS NULL
+          OR json_extract({row}.payload, '$.mcpServerLabel')
+            = json_extract({held}.payload, '$.mcpServerLabel'))
         AND (json_extract({row}.payload, '$.{SOURCE_EPOCH_PAYLOAD_KEY}') IS NULL
           OR json_extract({held}.payload, '$.{SOURCE_EPOCH_PAYLOAD_KEY}') IS NULL
           OR json_extract({row}.payload, '$.{SOURCE_EPOCH_PAYLOAD_KEY}')
@@ -121,7 +126,7 @@ pub(crate) fn opening_sql(update: &str) -> String {
                      AND json_extract({update}.payload, '$.taskId') IS NOT NULL THEN (
                 SELECT held.sequence FROM session_events AS held INDEXED BY {LABEL_INDEX}
                  WHERE {held_index} AND held.type = '{MOVED}' AND {held_identity}
-                   AND held.sequence < {update}.sequence AND {held_readable}
+                   AND {anchor_identity} AND held.sequence < {update}.sequence AND {held_readable}
                    AND json_extract(held.payload, '$.taskId')
                      = json_extract({update}.payload, '$.taskId')
                  ORDER BY held.sequence DESC LIMIT 1) ELSE {update}.sequence END
@@ -131,6 +136,7 @@ pub(crate) fn opening_sql(update: &str) -> String {
         readable = outside_skipped_ranges_sql("anchor"),
         held_index = indexed("held"),
         held_identity = same_call_sql("held", update),
+        anchor_identity = same_call_sql("anchor", "held"),
         held_readable = outside_skipped_ranges_sql("held"),
     )
 }
