@@ -84,10 +84,10 @@ impl QueueDelivery {
             return Ok(ContinuedRead::Held);
         }
         // Waiting here would deadlock an interrupt behind the continuing run.
-        // The reservation stays until the interrupt or priority receipt settles.
+        // The reservation stays until the interrupt or earlier write settles.
         {
             let mut state = self.lock_state();
-            if state.interrupt_holds.contains_key(&run_id) || state.awaits_priority(run_id) {
+            if state.interrupt_holds.contains_key(&run_id) || state.holds_followers(run_id) {
                 state
                     .deferred_resumes
                     .insert(run_id, (session_id, run_version));
@@ -282,7 +282,7 @@ impl QueueDelivery {
                     state.report(id, HandReply::GivenBack);
                     confirmed.push(id);
                 } else {
-                    if hand.blocks_followers {
+                    if hand.order.is_some() {
                         freed = Some(hand.session_id);
                     }
                     state.forget_hand(&id);

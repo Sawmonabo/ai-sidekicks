@@ -271,7 +271,7 @@ impl QueueDelivery {
                 payload.rank = SteerRank::AfterTurn;
             }
             if !allowed
-                || state.awaits_priority(run_id)
+                || state.holds_followers(run_id)
                 || (behind_hold.is_none() && !accepts_steer(run.state))
                 || state.is_hand_stopped_by_interrupt(run_id, payload.rank)
                 || (item.goes_to_lead() && state.is_lead_held_beyond(session_id, behind_hold))
@@ -356,7 +356,7 @@ impl QueueDelivery {
             let mut sent = Vec::new();
             for (number, hand) in (first..).zip(hands) {
                 if !allowed
-                    || state.awaits_priority(run_id)
+                    || state.holds_followers(run_id)
                     || (is_lead_held && hand.item.goes_to_lead())
                     || !accepts_steer(run.state)
                     || state.is_hand_stopped_by_interrupt(run_id, hand.payload.rank)
@@ -679,8 +679,11 @@ impl QueueDelivery {
         Ok(())
     }
 
-    /// A give-back or a settled priority write may have freed waiting messages.
+    /// Reread in queue order once the last hand holding a place has settled.
     pub(super) fn hand_followers(&self, session_id: SessionId, run_id: RunId) {
+        if self.lock_state().holds_followers(run_id) {
+            return;
+        }
         let delivery = self.clone();
         self.shared.tasks.spawn(
             async move {

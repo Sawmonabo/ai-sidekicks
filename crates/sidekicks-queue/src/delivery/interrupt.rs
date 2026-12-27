@@ -226,7 +226,7 @@ impl QueueDelivery {
         self.lock_state().interrupt_holds.contains_key(&run_id)
     }
 
-    /// A priority receipt can settle independently of an interrupt's release.
+    /// A receipt can settle independently of an interrupt's release.
     pub(crate) fn deferred_resumes(&self, session_id: SessionId) -> Vec<RunId> {
         let state = self.lock_state();
         state
@@ -239,7 +239,7 @@ impl QueueDelivery {
     /// The version a deferred resume is owed to, once the last hold leaves.
     pub(crate) fn take_deferred_resume(&self, run_id: RunId) -> Option<i64> {
         let mut state = self.lock_state();
-        if state.interrupt_holds.contains_key(&run_id) || state.awaits_priority(run_id) {
+        if state.interrupt_holds.contains_key(&run_id) || state.holds_followers(run_id) {
             return None;
         }
         state

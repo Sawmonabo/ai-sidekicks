@@ -100,6 +100,15 @@ pub(super) enum PendingReceipt {
     Confirmed(HandReply),
 }
 
+/// The reason to preserve this hand's place through the queue write.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum HandOrder {
+    /// A priority write also reserves the person's Send now selection.
+    Priority,
+    /// A hook may return the whole batch, including the first waiting message.
+    HelperHook,
+}
+
 /// A message the provider has been handed and the queue has not settled.
 #[derive(Clone, Debug)]
 pub(super) struct HandedMessage {
@@ -121,8 +130,8 @@ pub(super) struct HandedMessage {
     pub(super) provider_id: Option<QueueItemId>,
     /// The first message in the provider write. A steer is its own write.
     pub(super) write_key: QueueItemId,
-    /// An unanswered priority write keeps later steers behind it through admission.
-    pub(super) blocks_followers: bool,
+    /// Later messages wait until this hand settles.
+    pub(super) order: Option<HandOrder>,
     /// The reply still owed by the provider or by the queue writer.
     pub(super) receipt: Option<PendingReceipt>,
 }
@@ -309,6 +318,7 @@ impl DeliveryState {
         if hand.hand_number != number || self.receipts_closed || hand.receipt.is_some() {
             return None;
         }
+        hand.order = Some(HandOrder::HelperHook);
         hand.receipt = Some(PendingReceipt::HelperHook);
         Some(self.follow_hand_end(item))
     }
@@ -329,7 +339,9 @@ impl DeliveryState {
             {
                 *is_kept = true;
             }
-            hand.blocks_followers |= priority;
+            if priority {
+                hand.order = Some(HandOrder::Priority);
+            }
             if let PendingReceipt::Checking { was_unanswered, .. } =
                 hand.receipt.get_or_insert(PendingReceipt::Unanswered)
             {
@@ -338,11 +350,18 @@ impl DeliveryState {
         }
     }
 
-    /// Whether a steer or resume would overtake a priority message.
+    /// A later steer or resume cannot pass any member of a claimed batch.
+    pub(super) fn holds_followers(&self, run_id: RunId) -> bool {
+        self.handed
+            .values()
+            .any(|hand| hand.run_id == run_id && hand.order.is_some())
+    }
+
+    /// Only another priority write reserves the person's next selection.
     pub(super) fn awaits_priority(&self, run_id: RunId) -> bool {
         self.handed
             .values()
-            .any(|hand| hand.run_id == run_id && hand.blocks_followers)
+            .any(|hand| hand.run_id == run_id && matches!(hand.order, Some(HandOrder::Priority)))
     }
 
     /// Keep replies in call order until the first valid one is known. A direct
@@ -546,7 +565,7 @@ impl DeliveryState {
                         HandRoute::Driver(_) => item.id,
                         HandRoute::Continue { .. } => first,
                     },
-                    blocks_followers: false,
+                    order: None,
                     receipt: None,
                 },
             );

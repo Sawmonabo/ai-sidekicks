@@ -488,6 +488,11 @@ impl MessageTakenListener for QueueDelivery {
         item_id: QueueItemId,
     ) -> Result<HelperHand, DriverError> {
         let state = self.lock_state();
+        // A hook can claim earlier messages while a dispatched steer reads its files.
+        // Leave this row queued for the same run's next hand.
+        if state.holds_followers(run_id) {
+            return Err(SteerTurnEndedError { run_id }.into());
+        }
         let hand = state
             .hand_of(&item_id)
             .filter(|hand| {

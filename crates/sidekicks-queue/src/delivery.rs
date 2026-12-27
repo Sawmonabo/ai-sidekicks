@@ -335,6 +335,7 @@ impl QueueDelivery {
         // steer whose turn ended among them, cannot free the message for the rest's hand to send.
         let (waiting, mut state) = self.waiting_to_hand(run.as_ref(), run_id, handing).await?;
         if !run.is_some_and(|run| accepts_steer(run.state))
+            || state.holds_followers(run_id)
             || state.hand_of(&first.item.id).is_some()
             || state.is_hand_stopped_by_interrupt(run_id, SteerRank::Priority)
         {
@@ -403,6 +404,9 @@ impl QueueDelivery {
             HandMoment::AtToolBoundary,
             &state,
         );
+        if state.holds_followers(run_id) {
+            return Ok(());
+        }
         let items = state.unhanded_of(hands, false);
         if items.is_empty() {
             return Ok(());
@@ -659,7 +663,7 @@ impl QueueDelivery {
         let mut state = self.lock_state();
         let released = state
             .hand_of(&item_id)
-            .filter(|hand| hand.blocks_followers)
+            .filter(|hand| hand.order.is_some())
             .map(|hand| (hand.session_id, hand.run_id));
         state.forget_hand(&item_id);
         drop(state);
@@ -747,6 +751,11 @@ impl QueueDelivery {
         process: Option<ProviderProcessIdentity>,
     ) {
         let handing = driver.message_handing();
+        // A hook can return its messages after this job would have joined the chain.
+        // Leave followers unhanded so the release reads the whole queue in one order.
+        if state.holds_followers(run_id) {
+            return;
+        }
         let (mut sent_now, rest): (Vec<_>, Vec<_>) = state
             .unhanded_of(waiting, false)
             .into_iter()

@@ -187,34 +187,34 @@ impl ClaudeInterventions {
             .message_taken
             .require_port()
             .map_err(|error| DriverError::Internal(Box::new(error)))?;
-        let hands = messages
-            .iter()
-            .map(|message| Arc::clone(queue).helper_hand(session_id, run_id, message.id))
-            .collect::<Result<Vec<_>, _>>()?;
-        let recipient = hands
-            .iter()
-            .any(|hand| hand.grant.is_some())
-            .then(|| Arc::new(live.bridge_recipient()));
+        // Snapshot the original registration before resolving attachments.
+        let recipient = Arc::new(live.bridge_recipient());
         let order = self.steer_order_for(session_id);
-        let (_place, messages) = futures::join!(
+        let (_place, resolved) = futures::join!(
             order.lock_owned(),
-            try_join_all(messages.into_iter().map(|message| {
+            try_join_all(messages.into_iter().map(|message| async move {
+                let id = message.id;
                 HelperMessage::resolve(&*start.attachments, &session_id, message)
+                    .await
+                    .map(|message| (id, message))
             }))
         );
-        let mut messages = messages?;
-        for (message, hand) in messages.iter_mut().zip(hands) {
-            let recipient = recipient.clone();
-            let current = Arc::clone(&current);
-            message.bind_hand(hand, move |grant| {
-                current() && recipient.as_ref().is_some_and(|check| check(grant))
-            });
-        }
+        let resolved = resolved?;
         let (resumed, waiting) = {
             let mut pauses = lock(&self.pauses);
             let mut steers = lock(&self.helper_steers);
             if !current() || pauses.helper_stop_reason(&session_id, agent_id).is_some() {
                 return Err(SteerTurnEndedError { run_id }.into());
+            }
+            // Check the queue order under the same lock as a competing hook claim.
+            // An earlier batch may have left the waiting list during attachment reads.
+            let mut messages = Vec::with_capacity(resolved.len());
+            for (id, mut message) in resolved {
+                let hand = Arc::clone(queue).helper_hand(session_id, run_id, id)?;
+                let recipient = Arc::clone(&recipient);
+                let current = Arc::clone(&current);
+                message.bind_hand(hand, move |grant| current() && recipient(grant));
+                messages.push(message);
             }
             let words = steers.push(route, run_id, messages, rank).words();
             let resumed = pauses.resume_helper(&session_id, agent_id, words.as_deref());
