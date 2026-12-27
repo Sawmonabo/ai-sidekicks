@@ -92,7 +92,7 @@ impl ClaudeDeliveryStream {
             .map(|(_, admission)| admission);
         let lead = lead.or_else(|| self.dependencies.routes.lead_run_on(session.session_id));
         let is_tracing = is_recording_tool_traces(&self.dependencies.tool_traces);
-        let (fact, ends, progress, trace) = {
+        let (fact, ends, trace) = {
             let mut guard = session.lock();
             let readings = &mut *guard;
             let fact =
@@ -190,7 +190,29 @@ impl ClaudeDeliveryStream {
                 }
                 _ => (Vec::new(), None, None),
             };
-            (fact, ends, progress, trace)
+            // Undo takes a held task under this same lock. Publish before it can
+            // clear the line, without waiting on delivery or trace storage.
+            if let (Some((run_id, tool_use_id, summary)), Some(statuses)) =
+                (progress, self.dependencies.tool_call_statuses.port())
+            {
+                if let (Some(call), Ok(status)) = (
+                    task.task_id()
+                        .and_then(|id| status_key(run_id, &tool_use_id, id)),
+                    FreeFormText::<TOOL_CALL_STATUS_MAX_LEN>::new(
+                        cut_to_code_points(&summary, TOOL_CALL_STATUS_MAX_LEN).to_owned(),
+                    ),
+                ) {
+                    statuses.publish_tool_call_status(session.session_id, call, status);
+                } else {
+                    tracing::warn!(
+                        session_id = %session.session_id,
+                        tool_use_id = %tool_use_id,
+                        "a Claude Code background call's id or progress line is not one a status \
+                         line can carry, so the line is not published"
+                    );
+                }
+            }
+            (fact, ends, trace)
         };
         if let Some(fact) = &fact {
             fact.close_windows(&self.dependencies.command_windows, Some(process));
@@ -200,26 +222,6 @@ impl ClaudeDeliveryStream {
         }
         self.close_held_calls(session, ends, frame_kind).await;
         record_claude_traces(&self.dependencies.tool_traces, trace).await;
-        if let (Some((run_id, tool_use_id, summary)), Some(statuses)) =
-            (progress, self.dependencies.tool_call_statuses.port())
-        {
-            if let (Some(call), Ok(status)) = (
-                task.task_id()
-                    .and_then(|id| status_key(run_id, &tool_use_id, id)),
-                FreeFormText::<TOOL_CALL_STATUS_MAX_LEN>::new(
-                    cut_to_code_points(&summary, TOOL_CALL_STATUS_MAX_LEN).to_owned(),
-                ),
-            ) {
-                statuses.publish_tool_call_status(session.session_id, call, status);
-            } else {
-                tracing::warn!(
-                    session_id = %session.session_id,
-                    tool_use_id = %tool_use_id,
-                    "a Claude Code background call's id or progress line is not one a status \
-                     line can carry, so the line is not published"
-                );
-            }
-        }
         if let (Some(fact), Some(sets)) = (fact, self.dependencies.command_output.port()) {
             fact.publish(&**sets);
         }

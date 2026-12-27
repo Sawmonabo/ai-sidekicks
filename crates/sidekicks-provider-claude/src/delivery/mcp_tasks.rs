@@ -327,7 +327,9 @@ impl<'a> ClaudeHeldCalls<'a> {
         run: &ClaudeBoundRun,
     ) -> Option<(&'a str, &'a mut ClaudeOpenToolCall)> {
         let mut candidates = self.held.iter_mut().filter(|(_, held)| {
-            held.tool_use_id == tool_use_id && held.owner.is_caller(self.helper_id)
+            !held.backgrounded
+                && held.tool_use_id == tool_use_id
+                && held.owner.is_caller(self.helper_id)
         });
         let first = candidates.next()?;
         let (task_id, held) = if let Some(second) = candidates.next() {
@@ -343,9 +345,6 @@ impl<'a> ClaudeHeldCalls<'a> {
         } else {
             first
         };
-        if held.backgrounded {
-            return None;
-        }
         held.backgrounded = true;
         Some((task_id.as_str(), &mut held.opened))
     }
