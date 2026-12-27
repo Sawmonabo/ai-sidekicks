@@ -266,6 +266,7 @@ async fn hold(lease: &ShellControlLease, transports: &[u64]) {
 /// A call of `method` carrying `params`.
 fn call(method: &str, params: &Value) -> Request {
     Request {
+        machine_route: None,
         method: method.to_owned(),
         params: Some(RawValue::from_string(params.to_string()).expect("params are JSON")),
         attachments: Vec::new(),
@@ -312,7 +313,8 @@ fn answer(reply: Result<Reply, DispatchError>) -> Result<Value, RefusalCode> {
         Ok(Reply::Subscription { method, .. }) => panic!("{method} was answered a subscription"),
         Err(DispatchError::Refused(refusal)) => Err(refusal.code),
         Err(
-            other @ (DispatchError::MethodNotFound
+            other @ (DispatchError::Remote(_)
+            | DispatchError::MethodNotFound
             | DispatchError::ParamsInvalid(_)
             | DispatchError::Canceled
             | DispatchError::Internal(_)

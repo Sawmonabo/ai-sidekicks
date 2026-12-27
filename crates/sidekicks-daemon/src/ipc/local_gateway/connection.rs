@@ -363,11 +363,12 @@ impl ConnectionReader {
         let MessageBody { json, attachments } = body;
         let parsed = match JsonRpcMessage::from_slice(&json) {
             Ok(JsonRpcMessage::Request {
+                machine_route,
                 id,
                 method,
                 params,
                 protocol_version,
-            }) if is_counted(&method) => {
+            }) if is_counted(&method, machine_route.is_some()) => {
                 match envelope_refusal(&id, &method, protocol_version.as_ref()) {
                     Some((failure, reply_id)) => {
                         self.return_credit(lane, credit_due);
@@ -378,6 +379,7 @@ impl ConnectionReader {
                         credit_due,
                         id,
                         request: Request {
+                            machine_route,
                             method,
                             params,
                             attachments,
@@ -396,6 +398,7 @@ impl ConnectionReader {
                 reserve.place.take(),
             ),
             Ok(JsonRpcMessage::Request {
+                machine_route,
                 id,
                 method,
                 params,
@@ -403,6 +406,7 @@ impl ConnectionReader {
             }) => self.admit(
                 id,
                 Request {
+                    machine_route,
                     method,
                     params,
                     attachments,
@@ -512,6 +516,19 @@ impl ConnectionReader {
             return;
         };
         // Reserve the role before dispatch. Release it if every claim on this connection fails.
+        if request.machine_route.is_some()
+            && (!self.origin.is_local() || is_page_host_claim(&request.method))
+        {
+            self.reply(
+                refused(DomainError::new(
+                    "This request cannot be forwarded",
+                    RefusalCode::MachinePermissionDenied,
+                )),
+                id,
+                permit.or_else(|| reserve.place.take()),
+            );
+            return;
+        }
         let claims_page_host = is_page_host_claim(&request.method);
         if claims_page_host {
             let claim = self
@@ -725,11 +742,10 @@ fn is_slotless(method: &str) -> bool {
     method_contract(method).is_some_and(|descriptor| !descriptor.takes_call_slot)
 }
 
-/// Whether `method` is a slotless method whose running calls are counted: every one but
-/// `terminal.write`, which is bounded instead by its handler's per-shell window, past which it
-/// answers [`RefusalCode::TerminalWriteLimitReached`].
-fn is_counted(method: &str) -> bool {
-    is_slotless(method) && method != <TerminalWrite as Method>::DESCRIPTOR.method
+/// Count routed writes until the selected machine admits them to its per-shell
+/// window. Local terminal writes enter that bounded window immediately.
+fn is_counted(method: &str, routed: bool) -> bool {
+    is_slotless(method) && (routed || method != <TerminalWrite as Method>::DESCRIPTOR.method)
 }
 
 /// Queues the error response `failure` maps to under `id`; a response past its cap closes the

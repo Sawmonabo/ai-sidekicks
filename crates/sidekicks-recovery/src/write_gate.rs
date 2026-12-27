@@ -103,7 +103,9 @@ impl RecoveryWriteGate {
         if let Some(recovery) = self.status.read_daemon_write_refusal(session_id.is_some()) {
             return Some(daemon_write_refused(method, recovery));
         }
-        if METHODS_TAKEN_BY_A_DAMAGED_SESSION.contains(&method) {
+        // Only the destination owns the named session. This service still
+        // applies its health gate above to every routed mutation.
+        if request.machine_route.is_some() || METHODS_TAKEN_BY_A_DAMAGED_SESSION.contains(&method) {
             return None;
         }
         refuse_call_naming_session(&self.status, &session_id?, method).err()

@@ -522,11 +522,16 @@ fn route_control(
         ),
         JsonRpcMessage::ErrorResponse { id, error } => (id, Err(RemoteError::from(error))),
         JsonRpcMessage::Request {
-            id, method, params, ..
+            id,
+            method,
+            params,
+            machine_route,
+            ..
         } => {
             // The previous link's handlers outlive a disconnect. A socket still
             // proving its identity cannot invoke them.
-            if let Some(client) = client.upgrade()
+            if machine_route.is_none()
+                && let Some(client) = client.upgrade()
                 && client.serves_requests(link)
                 && link.fault().is_none()
             {

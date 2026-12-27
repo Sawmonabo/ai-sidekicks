@@ -35,6 +35,7 @@ use crate::hosted_account::{DeviceFollower, HostedSignIn, RemoteGrant};
 use crate::ipc::local_gateway::GatewayServices;
 
 mod clients;
+mod selection;
 
 enum SessionChange {
     Stop,
@@ -150,6 +151,7 @@ impl RemoteControl {
             }
             .boxed()
         })?;
+        selection::register(registry, &service)?;
         Ok(service)
     }
 
@@ -709,7 +711,15 @@ impl RemoteControl {
                 retry = 0;
                 network.mark_unchanged();
             }
-            Self::wait(&mut retry, Some(&mut network), wake).await;
+            let wait = Self::wait(&mut retry, Some(&mut network), wake);
+            if let relay::Target::Machine(destination) = target {
+                tokio::select! {
+                    () = destination.retry.notified() => retry=0,
+                    () = wait => {}
+                }
+            } else {
+                wait.await;
+            }
         }
     }
 

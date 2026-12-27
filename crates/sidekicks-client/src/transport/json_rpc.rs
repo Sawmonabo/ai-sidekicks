@@ -38,6 +38,8 @@ use crate::error::{ClientError, LinkFault, RemoteError, ReplyError, RequestError
 use crate::terminal_write::ShellQueues;
 
 pub(crate) mod calls;
+mod machine;
+pub use machine::MachineSelection;
 
 /// The destination proven by the channel handshake. The service's initialization response
 /// names the caller, so it cannot identify the machine that should receive held calls.
@@ -90,6 +92,7 @@ pub enum HandshakeAnswer {
 /// is dropped the open link ends and its socket closes.
 #[derive(Clone, Default)]
 pub struct JsonRpcClient {
+    selected: Option<Arc<machine::Selection>>,
     shared: Arc<ClientShared>,
 }
 
@@ -114,7 +117,10 @@ impl JsonRpcClient {
 
     /// The handle over `shared`.
     pub(crate) fn from_shared(shared: Arc<ClientShared>) -> Self {
-        Self { shared }
+        Self {
+            shared,
+            selected: None,
+        }
     }
 
     /// Tracks this client's reconnect lifetime without keeping its calls or socket alive.
@@ -124,7 +130,9 @@ impl JsonRpcClient {
 
     /// The shells' write queues every clone of this client shares.
     pub(crate) fn shell_queues(&self) -> &ShellQueues {
-        &self.shared.shell_queues
+        self.selected
+            .as_ref()
+            .map_or(&self.shared.shell_queues, |s| &s.shells)
     }
 
     /// Opens a link over `stream`: sends `connection.initialize` first (no envelope
@@ -417,6 +425,18 @@ impl JsonRpcClient {
         self.subscribe_raw_on(request, None)
     }
 
+    /// Open a routed stream on the selected machine's current channel only.
+    pub fn subscribe_raw_current(
+        &self,
+        request: RawRequest,
+    ) -> impl Future<Output = Result<(RawReply, Subscription<RawReply>), ClientError>>
+    + Send
+    + 'static
+    + use<> {
+        let opening = self.issue(Ok(request), Answer::CurrentSubscribe, None, None);
+        async move { Ok(opening.await?.into_stream(read_raw_value)) }
+    }
+
     /// Subscribe on the same link that verified a lifecycle request's responder.
     /// A lost link fails a pinned opening instead of moving it to a new responder.
     pub(crate) fn subscribe_raw_on(
@@ -434,7 +454,9 @@ impl JsonRpcClient {
     /// Makes `answer` this client's answer to the daemon's `method` requests, replacing any before
     /// it; a request for a method with no answer is answered with method-not-found.
     pub fn answer_daemon_requests_raw(&self, method: &str, answer: DaemonRequestAnswer) {
-        self.shared.daemon_requests.register(method, answer);
+        if self.selected.is_none() {
+            self.shared.daemon_requests.register(method, answer);
+        }
     }
 
     /// The typed `answer_daemon_requests_raw` for `M`: the params are read with their
@@ -526,14 +548,16 @@ impl JsonRpcClient {
     where
         T: Send + 'static,
     {
-        let registered = request.map(|request| {
+        let registered = request.and_then(|request| {
             let (sender, receiver) = oneshot::channel();
-            let key = self.shared.register(request, answer(sender), pinned);
+            let key =
+                self.shared
+                    .register(request, answer(sender), pinned, self.selected.as_deref())?;
             let pending = PendingCall {
                 client: Arc::clone(&self.shared),
                 key,
             };
-            (pending, receiver)
+            Ok((pending, receiver))
         });
         async move {
             let (pending, receiver) = registered?;

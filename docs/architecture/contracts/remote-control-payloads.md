@@ -83,6 +83,14 @@ The desktop and CLI follow `controlPlane.subscribe` with `{procedure: "device.su
 
 Each reading carries `displaced` for this signed-in computer's approved connection. It is true only while the relay holds this copy of its enrolled key for an explicit reconnect. It is independent of a device card's `seenInTwoPlaces`. The `live` and `held` readings also carry `keyReplacements`. Each entry is `{machineId, statement}` for another computer's latest active key if a passkey replaced its previous active key after this computer joined. The statement hash identifies that change across renames and reconnects. Removing a machine and enrolling it again starts a new link.
 
+### Desktop machine selection
+
+On its authenticated local connection the desktop opens `machine.connection.subscribe` with `{machineId, account, statementHead}`. The `AccountSelection` and verified head must match the current device list. The service checks the peer and shares one authenticated client for that machine under this sign-in. The subscription acknowledgment names the [local route](./local-ipc-payloads.md#selected-machine-requests).
+
+Each `MachineConnectionState` replaces the preceding state. `connecting` includes reconnects. `connected` carries a fresh `generation` and the selected machine's `initializeResponse`, including any read-only version mismatch. `refused` carries a refusal `code` and ends the selection. On the same local connection, `machine.connection.reconnect` with `{subscriptionId}` wakes a pending retry and returns `{}`. It cannot restore a withdrawn permission. Closing the subscription or losing the local connection releases the selection and its streams.
+
+Account and device actions, local host callbacks, notification settlement, connection and service lifecycle controls stay local. Only authenticated machine channels may carry internal `session.peer.*` methods. They are unavailable to desktop routing and web callers.
+
 ### Local device actions
 
 `controlPlane.call` uses the signed-in account on this computer. The service supplies the DPoP proof for each request. Only a local caller can select one of these actions. No signing key or account token reaches the window or CLI.

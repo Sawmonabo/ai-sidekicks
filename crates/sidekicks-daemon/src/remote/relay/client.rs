@@ -17,7 +17,7 @@ use sidekicks_contracts::relay::forwarding::Body;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::NetworkReading;
 use sidekicks_store::machine::identity_key::MachineIdentity;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tokio_util::sync::CancellationToken;
 
@@ -33,6 +33,8 @@ pub(crate) struct RemoteClient {
     pub(crate) rpc: JsonRpcClient,
     /// Each successful initialization, including incompatible read-only connections.
     pub(crate) status: watch::Receiver<ConnectionStatus>,
+    pub(in crate::remote) peer: Peer,
+    pub(in crate::remote) retry: Arc<Notify>,
     end: CancellationToken,
 }
 
@@ -59,6 +61,7 @@ pub(crate) enum State {
 /// Owned by the grant's active connection set, independently of consumer handles.
 pub(in crate::remote) struct Destination {
     pub(in crate::remote) peer: Peer,
+    pub(in crate::remote) retry: Arc<Notify>,
     legs: mpsc::Sender<Leg>,
     rpc: JsonRpcClient,
     status: watch::Sender<ConnectionStatus>,
@@ -110,7 +113,10 @@ impl Destination {
         });
         let rpc = JsonRpcClient::new();
         let end = CancellationToken::new();
+        let retry = Arc::new(Notify::new());
         let handle = Arc::new(RemoteClient {
+            retry: Arc::clone(&retry),
+            peer: peer.clone(),
             rpc: rpc.clone(),
             status: reading,
             end: end.clone(),
@@ -118,6 +124,7 @@ impl Destination {
         (
             Self {
                 peer,
+                retry,
                 legs,
                 rpc,
                 status,

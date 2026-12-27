@@ -33,6 +33,26 @@ pub(super) struct Call<'a> {
 }
 
 impl HostedSignIn {
+    /// Match the account and verified head that supplied a local selection.
+    /// A cloned grant's copy of the head can lag the live account.
+    pub(crate) async fn check_selection(
+        &self,
+        grant: &RemoteGrant,
+        head: &TrustStatementHash,
+    ) -> Result<(), HandlerError> {
+        let session = self.session.lock().await;
+        grant.check(&session)?;
+        if session
+            .remote
+            .as_ref()
+            .and_then(|remote| remote.head.as_ref())
+            != Some(head)
+        {
+            return Err(refused());
+        }
+        Ok(())
+    }
+
     /// No remote channel may use the installation's authority. Respect cancellation until
     /// submission. Finish a submitted statement even if the requesting window goes away.
     pub(crate) async fn forward(
@@ -142,16 +162,7 @@ impl Call<'_> {
     }
 
     pub(super) async fn selected(&self, head: &TrustStatementHash) -> Result<(), HandlerError> {
-        let session = self.service.session.lock().await;
-        self.grant.check(&session)?;
-        if session
-            .remote
-            .as_ref()
-            .and_then(|remote| remote.head.as_ref())
-            != Some(head)
-        {
-            return Err(refused());
-        }
+        self.service.check_selection(&self.grant, head).await?;
         self.check()
     }
 

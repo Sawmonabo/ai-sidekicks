@@ -13,7 +13,7 @@ use sidekicks_contracts::device::ControlPlaneCall;
 use sidekicks_contracts::jsonrpc::framing::MessageBody;
 use sidekicks_contracts::jsonrpc::message::{
     CANCEL_REQUEST_METHOD, CancelRequestParams, ENVELOPE_PROTOCOL_VERSION_EXEMPT_METHODS,
-    JsonRpcId, JsonRpcMessage, MAX_CALLS_IN_FLIGHT, MAX_CONTROL_PLANE_CALLS,
+    JsonRpcId, JsonRpcMessage, MAX_CALLS_IN_FLIGHT, MAX_CONTROL_PLANE_CALLS, MachineRoute,
 };
 use sidekicks_contracts::jsonrpc::negotiation::CURRENT_PROTOCOL_VERSION;
 use sidekicks_contracts::jsonrpc::streaming::{
@@ -203,7 +203,7 @@ impl ClientState {
                 .clone()
                 .expect("a call sent again keeps its request");
             call.id = take_id(ids);
-            match encode_request(call.id, request) {
+            match encode_request(call.id, request, None) {
                 Ok(message) => message,
                 Err(error) => {
                     if let Some(call) = self.calls.remove(&key) {
@@ -338,23 +338,37 @@ impl ClientShared {
     /// Registers a call now, so calls go out in the order they were made: it is sent on the open
     /// link, or on `pinned` past the cap, or held; one that cannot be written, one made while the
     /// client is down and one pinned to a link that ended settle at once.
-    pub(crate) fn register(
+    pub(super) fn register(
         &self,
         request: RawRequest,
         answer: Answer,
         pinned: Option<&Arc<LinkShared>>,
-    ) -> CallKey {
+        selected: Option<&super::machine::Selection>,
+    ) -> Result<CallKey, ClientError> {
+        let (answer, pinned, route) = if let Some(selection) = selected {
+            let route = selection.route(answer.current_only())?;
+            // Only the remote leg may replay a keyed call. The local leg
+            // always belongs to the transport that opened the selection.
+            let answer = match answer {
+                Answer::Call(reply) => Answer::Current(reply),
+                Answer::Subscribe(reply) => Answer::CurrentSubscribe(reply),
+                other => other,
+            };
+            (answer, Some(&selection.link), Some(route))
+        } else {
+            (answer, pinned, None)
+        };
         let id = take_id(&self.next_id);
         let key = CallKey(id);
         let method = request.descriptor.method;
         let current = answer.current_only();
         let takes_slot = (pinned.is_none() || current) && request.descriptor.takes_call_slot;
         let resend = (request.descriptor.keyed && !current).then(|| request.clone());
-        let message = match encode_request(id, request) {
+        let message = match encode_request(id, request, route) {
             Ok(message) => message,
             Err(error) => {
                 answer.fail(error);
-                return key;
+                return Ok(key);
             }
         };
         let call = Call {
@@ -377,12 +391,12 @@ impl ClientShared {
             if let Some(fault) = link.fault() {
                 drop(guard);
                 call.answer.fail(ClientError::not_connected(fault));
-                return key;
+                return Ok(key);
             }
             if !current {
                 state.calls.insert(key, call);
                 state.send(&self.next_id, key, link);
-                return key;
+                return Ok(key);
             }
             // A stream's follow-up can wait for a slot on its own link only. A drop
             // retires it with the other current calls, including one still held.
@@ -390,7 +404,7 @@ impl ClientShared {
                 drop(guard);
                 call.answer
                     .fail(ClientError::not_connected(LinkFault::Closed));
-                return key;
+                return Ok(key);
             }
         }
         match &state.link {
@@ -419,7 +433,7 @@ impl ClientShared {
                 state.held.push_back(key);
             }
         }
-        key
+        Ok(key)
     }
 
     /// Cancels the call `key`: a held one leaves the client with nothing sent, answering true; one
@@ -569,7 +583,8 @@ impl ClientShared {
     ) {
         match typed_request::<SubscriptionCancel>(&SubscriptionCancelRequest { subscription_id }) {
             Ok(request) => {
-                self.register(request, Answer::Detached(subscription_id), Some(link));
+                self.register(request, Answer::Detached(subscription_id), Some(link), None)
+                    .expect("a detached cancellation has no selection");
             }
             Err(error) => Answer::Detached(subscription_id).fail(error),
         }
@@ -715,7 +730,11 @@ fn take_id(ids: &AtomicU64) -> u64 {
 
 /// `request` as one frame-codec message under `id`, carrying this build's protocol version unless
 /// its method is exempt; fails as `ClientError::Request` past a cap or where the JSON fails.
-fn encode_request(id: u64, request: RawRequest) -> Result<Bytes, ClientError> {
+fn encode_request(
+    id: u64,
+    request: RawRequest,
+    machine_route: Option<MachineRoute>,
+) -> Result<Bytes, ClientError> {
     let RawRequest {
         descriptor,
         params,
@@ -725,6 +744,7 @@ fn encode_request(id: u64, request: RawRequest) -> Result<Bytes, ClientError> {
     let protocol_version = (!ENVELOPE_PROTOCOL_VERSION_EXEMPT_METHODS.contains(&method))
         .then(|| Value::String(CURRENT_PROTOCOL_VERSION.to_owned()));
     let message = JsonRpcMessage::Request {
+        machine_route,
         id: JsonRpcId::Number(id.into()),
         method: method.to_owned(),
         params,

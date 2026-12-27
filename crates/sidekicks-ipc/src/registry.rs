@@ -16,6 +16,7 @@ use futures::future::BoxFuture;
 use serde::Serialize;
 use serde_json::value::RawValue;
 use sidekicks_contracts::channel::PeerId;
+use sidekicks_contracts::jsonrpc::message::{JsonRpcError, MachineRoute};
 use sidekicks_contracts::jsonrpc::streaming::SubscriptionId;
 use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::method::{Method, MethodDescriptor, ProcedureType, SubscriptionMethod};
@@ -119,6 +120,9 @@ pub enum HandlerError {
 /// Why a dispatch produced no reply. No arm's message names the method or quotes the call.
 #[derive(Debug, thiserror::Error)]
 pub enum DispatchError {
+    /// The selected machine's wire refusal, already checked by the client.
+    #[error("the selected machine refused the request")]
+    Remote(Box<JsonRpcError>),
     /// No method is registered under the call's name.
     #[error("the method is not served")]
     MethodNotFound,
@@ -150,6 +154,8 @@ pub enum DispatchError {
 /// One call as the gateway hands it over: the method's wire name, its params as received (absent
 /// when the request carried none) and the attachments that came with the message.
 pub struct Request {
+    /// Only a local connection may name its selected-machine subscription.
+    pub machine_route: Option<MachineRoute>,
     /// The method's wire name.
     pub method: String,
     /// The params as received; `None` when the request carried none.
@@ -244,14 +250,28 @@ struct RegisteredMethod {
     call: Call,
 }
 
+/// Selected calls use the same descriptors and gates as ordinary local calls.
+pub type MachineDispatch = Box<
+    dyn Fn(
+            MachineRoute,
+            &'static MethodDescriptor,
+            Request,
+            HandlerContext,
+        ) -> BoxFuture<'static, Result<Reply, DispatchError>>
+        + Send
+        + Sync,
+>;
+
 /// The registry while the daemon starts: each method's handler registered once, then frozen.
 #[derive(Default)]
 pub struct MethodRegistryBuilder {
+    selected: Option<MachineDispatch>,
     methods: HashMap<&'static str, RegisteredMethod>,
 }
 
 /// The registry frozen at start: no lock, read by every gate.
 pub struct MethodRegistry {
+    selected: Option<MachineDispatch>,
     methods: HashMap<&'static str, RegisteredMethod>,
 }
 
@@ -495,10 +515,16 @@ impl MethodRegistryBuilder {
         self.insert(const { &M::DESCRIPTOR }, call)
     }
 
+    /// Set the dispatcher for requests addressed to a local machine selection.
+    pub fn route_machines(&mut self, dispatch: MachineDispatch) {
+        assert!(self.selected.replace(dispatch).is_none());
+    }
+
     /// Freezes the registry for dispatch; nothing registers after.
     pub fn freeze(self) -> MethodRegistry {
         MethodRegistry {
             methods: self.methods,
+            selected: self.selected,
         }
     }
 
@@ -560,11 +586,21 @@ impl fmt::Debug for MethodRegistry {
 impl Dispatch for MethodRegistry {
     fn dispatch(
         &self,
-        request: Request,
+        mut request: Request,
         mut context: HandlerContext,
     ) -> BoxFuture<'static, Result<Reply, DispatchError>> {
         let channel = context.channel_methods.take();
         match self.lookup(&request.method, &context.origin, channel.as_deref()) {
+            Some(registered) if request.machine_route.is_some() => {
+                if let (Some(dispatch), Some(route), true) = (
+                    &self.selected,
+                    request.machine_route.take(),
+                    context.origin.is_local(),
+                ) {
+                    return dispatch(route, registered.descriptor, request, context);
+                }
+                futures::future::ready(Err(DispatchError::MethodNotFound)).boxed()
+            }
             Some(registered) => (registered.call)(request.params, request.attachments, context),
             None => futures::future::ready(Err(DispatchError::MethodNotFound)).boxed(),
         }

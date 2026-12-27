@@ -49,6 +49,7 @@ use self::daemon_requests::DaemonRequestOutcome;
 
 mod daemon_requests;
 mod instance;
+mod machine;
 
 pub use instance::{DaemonInstance, LoginAgentAction};
 
@@ -161,6 +162,8 @@ pub struct UnsentPastePart {
 /// The connection to the daemon the client helper holds.
 #[napi]
 pub struct DaemonClient {
+    /// Stops a machine view independently of the local socket.
+    selection: tokio::sync::Mutex<Option<tokio_util::sync::DropGuard>>,
     /// The typed client over the connection's link.
     client: JsonRpcClient,
     /// The connection, taken out once by `close`.
@@ -428,6 +431,7 @@ impl DaemonClient {
     /// stream ends.
     #[napi]
     pub async fn close(&self) {
+        drop(self.selection.lock().await.take());
         if let Some(connection) = self.connection.lock().await.take() {
             connection.close().await;
         }
@@ -665,13 +669,11 @@ fn connected(
         }
     });
     ConnectOutcome {
-        client: Some(DaemonClient {
-            client: connection.client().clone(),
-            connection: tokio::sync::Mutex::new(Some(connection)),
-            calls: Arc::new(Mutex::new(HashMap::new())),
-            streams: Arc::new(Mutex::new(HashMap::new())),
-            next_stream_id: AtomicU32::new(0),
-        }),
+        client: Some(DaemonClient::new(
+            connection.client().clone(),
+            Some(connection),
+            None,
+        )),
         initialize_response: Some(initialize_response),
         verified_process,
         restart_only: initial.restart_only,

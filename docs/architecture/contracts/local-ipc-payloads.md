@@ -57,6 +57,12 @@ Each domain's methods are documented in the section of the plan that owns them, 
 
 **Cross-transport consistency**: the control plane's HTTP procedures ([Remote Control Payload Contracts §Plan-025 — Remote Control Bootstrap](./remote-control-payloads.md#plan-025--remote-control-bootstrap-control-plane-http-routes)) take their names from the same grammar, so a client's call sites read alike over local IPC and the control plane.
 
+### Selected-machine requests
+
+A desktop selecting another computer uses the [machine connection subscription](./remote-control-payloads.md#desktop-machine-selection). Its requests to the local service carry one additional member, `machineRoute: {subscriptionId, generation, currentLinkOnly}`. The id belongs to that local connection. The positive safe integer names the initialization the desktop observed. The boolean restricts a call to that remote link when true. A keyed request otherwise retains the ordinary single replay on the same destination. The local leg never replays across desktop connections.
+
+Only a request may carry this object. An invalid, unavailable or expired route fails the request. The service removes the route before sending the method, original parameters and binary attachments to the selected machine. Each leg has its own request ids, credits and cancellation. A forwarded connection cannot select another machine.
+
 ### JSON-RPC Handshake `protocolVersion` Field
 
 The field is carried across the [Plan-005](../../plans/005-local-ipc-and-daemon-control.md) JSON-RPC handshake substrate (`crates/sidekicks-contracts/src/jsonrpc/message.rs`, `crates/sidekicks-contracts/src/jsonrpc/negotiation.rs`, `crates/sidekicks-ipc/src/protocol_negotiation.rs`, and `crates/sidekicks-client`'s transport).

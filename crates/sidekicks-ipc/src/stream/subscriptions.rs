@@ -165,6 +165,14 @@ impl Subscriptions {
         {
             let mut guard = self.lock();
             let table = &mut *guard;
+            // A selected machine supplies its own id. Never replace an active
+            // lane or transfer another transport's cancellation authority.
+            if table.by_id.contains_key(&subscription_id) {
+                return Err(DomainError::new(
+                    "The subscription ID is in use",
+                    RefusalCode::MachinePermissionDenied,
+                ));
+            }
             let ids = table.by_transport.entry(transport).or_default();
             if ids.len() >= MAX_OPEN_LANES {
                 return Err(subscription_limit_reached());

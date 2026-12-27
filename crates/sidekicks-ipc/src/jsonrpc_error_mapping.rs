@@ -138,6 +138,7 @@ fn envelope_invalid() -> JsonRpcError {
 fn map_dispatch_error(error: DispatchError) -> JsonRpcError {
     let message = error.to_string();
     match error {
+        DispatchError::Remote(error) => *error,
         DispatchError::MethodNotFound => json_rpc_error(
             RefusalCode::RequestMethodNotFound.json_rpc_code(),
             &message,

@@ -140,6 +140,7 @@ pub fn subscription_id(number: u128) -> SubscriptionId {
 /// A call to `method` with `params`, or with none, as the gateway hands it over.
 pub fn request(method: &str, params: Option<&Value>) -> Request {
     Request {
+        machine_route: None,
         method: method.to_owned(),
         params: params
             .map(|params| RawValue::from_string(params.to_string()).expect("the params are JSON")),

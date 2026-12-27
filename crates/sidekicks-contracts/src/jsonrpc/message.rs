@@ -15,10 +15,11 @@ use crate::jsonrpc::error_code::JsonRpcErrorCode;
 use crate::jsonrpc::negotiation::CONNECTION_INITIALIZE_METHOD;
 use crate::jsonrpc::refusal::RefusalCode;
 use crate::jsonrpc::refusal::category::RefusalCategory;
+use crate::jsonrpc::streaming::SubscriptionId;
 use crate::schema::doc_description;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire;
-use crate::wire::integer::SafeSignedInt;
+use crate::wire::integer::{SafeInt, SafeSignedInt};
 use crate::wire::name::is_protocol_method_name;
 use crate::wire::record::JsonRecord;
 
@@ -185,6 +186,18 @@ impl JsonRpcError {
     }
 }
 
+/// A request on the local link for one selection and its initialized generation.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MachineRoute {
+    /// Owned by the same local transport as this request.
+    pub subscription_id: SubscriptionId,
+    /// The target handshake the view observed.
+    pub generation: SafeInt<1>,
+    /// Restrict even an ordinarily replayable request to the current link.
+    pub current_link_only: bool,
+}
+
 /// One JSON-RPC 2.0 message.
 #[derive(Debug)]
 pub enum JsonRpcMessage {
@@ -196,6 +209,8 @@ pub enum JsonRpcMessage {
         method: String,
         /// The params, read later by the method's contract.
         params: Option<Box<RawValue>>,
+        /// Present only on the local leg of a selected-machine request.
+        machine_route: Option<MachineRoute>,
         /// The protocol version the client negotiated, absent only on `connection.initialize`; any
         /// JSON value as sent, so a wrong type is refused with the request's own id.
         protocol_version: Option<Value>,
@@ -232,6 +247,8 @@ struct Envelope {
     id: Option<JsonRpcId>,
     #[serde(default, deserialize_with = "wire::present")]
     method: Option<String>,
+    #[serde(default, deserialize_with = "read_route")]
+    machine_route: Option<MachineRoute>,
     #[serde(default, deserialize_with = "wire::present")]
     params: Option<Box<RawValue>>,
     #[serde(default, deserialize_with = "wire::present")]
@@ -240,6 +257,18 @@ struct Envelope {
     error: Option<JsonRpcError>,
     #[serde(default, deserialize_with = "wire::present")]
     protocol_version: Option<Value>,
+}
+
+// Struct deserialization also accepts a positional array. A local routing
+// instruction must be an explicit object with the named members.
+fn read_route<'de, D: Deserializer<'de>>(reader: D) -> Result<Option<MachineRoute>, D::Error> {
+    let raw = <&RawValue>::deserialize(reader)?;
+    if !raw.get().starts_with('{') {
+        return Err(D::Error::custom("machineRoute is not an object"));
+    }
+    serde_json::from_str(raw.get())
+        .map(Some)
+        .map_err(D::Error::custom)
 }
 
 /// Why a message's JSON is not a JSON-RPC 2.0 message.
@@ -264,6 +293,8 @@ struct OutgoingEnvelope<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     method: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    machine_route: Option<&'a MachineRoute>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     params: Option<&'a RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     result: Option<&'a RawValue>,
@@ -284,7 +315,10 @@ impl JsonRpcMessage {
             return Err(MessageError::NotAMessage);
         }
         let envelope: Envelope = serde_json::from_slice(json)?;
-        if envelope.jsonrpc != JSONRPC_VERSION {
+        if envelope.jsonrpc != JSONRPC_VERSION
+            || (envelope.machine_route.is_some()
+                && (envelope.id.is_none() || envelope.method.is_none()))
+        {
             return Err(MessageError::NotAMessage);
         }
         match envelope {
@@ -300,6 +334,7 @@ impl JsonRpcMessage {
                 Some(id) => Self::Request {
                     id,
                     method,
+                    machine_route: envelope.machine_route,
                     params,
                     protocol_version,
                 },
@@ -338,11 +373,13 @@ impl JsonRpcMessage {
             Self::Request {
                 id,
                 method,
+                machine_route,
                 params,
                 protocol_version,
             } => {
                 envelope.id = Some(id);
                 envelope.method = Some(method.as_str());
+                envelope.machine_route = machine_route.as_ref();
                 envelope.params = params.as_deref();
                 envelope.protocol_version = protocol_version.as_ref();
             }
@@ -401,6 +438,7 @@ message_kind_schemas! {
             "method": { "type": "string" },
             "params": true,
             "protocolVersion": { "type": "string" },
+            "machineRoute": generator.subschema_for::<MachineRoute>(),
         },
         "required": ["jsonrpc", "id", "method"],
         "additionalProperties": false,
@@ -570,6 +608,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<JsonRpcId>(),
         Definition::read::<JsonRpcErrorData>(),
         Definition::read::<JsonRpcError>(),
+        Definition::read::<MachineRoute>(),
         Definition::read::<JsonRpcRequestSchema>(),
         Definition::read::<JsonRpcNotificationSchema>(),
         Definition::read::<JsonRpcResponseSchema>(),
