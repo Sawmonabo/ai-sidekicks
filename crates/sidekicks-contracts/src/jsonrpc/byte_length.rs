@@ -137,11 +137,14 @@ impl Formatter for EcmaScriptNumbers {
         writer: &mut W,
         value: &str,
     ) -> io::Result<()> {
-        // A number kept as its text is the double `JSON.parse` reads from it; a text `serde_json`
-        // kept is a JSON number, which always parses.
+        // A valid number such as 1e309 can overflow the double JSON.parse reads.
+        // JSON.stringify writes null for either infinity.
         let parsed: f64 = value
             .parse()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if !parsed.is_finite() {
+            return self.write_null(writer);
+        }
         self.write_f64(writer, parsed)
     }
 
