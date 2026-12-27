@@ -4,6 +4,7 @@ use sidekicks_contracts::machine::settings::LastLeadModel;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::contract::ObservedBinding;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::{PermissionCheck, ResolvedModel};
 use sidekicks_provider::runtime_binding::store::{
@@ -11,7 +12,7 @@ use sidekicks_provider::runtime_binding::store::{
     mint_runtime_binding_id,
 };
 use sidekicks_session::directory::provider_port::{OpeningSource, SessionProviderOpening};
-use sidekicks_session::run::agent::{SessionLead, resolve_provider_model, uses_provider_model};
+use sidekicks_session::run::agent::{SessionLead, record_opening, uses_provider_model};
 use sidekicks_session::run::binding_cursors::RunBindingCursorError;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
@@ -134,7 +135,12 @@ impl ProviderSessions {
             runtime_metadata: handle.runtime_metadata,
         };
         let recorded = if let Some(target) = admitted {
-            self.record_first_binding(session_id, target, unpicked, handle.resolved_model, input)
+            let resolved = handle.resolved_model.filter(|_| unpicked);
+            let model = resolved
+                .as_ref()
+                .map_or(&target.lead.binding.model_id, |model| &model.model_id);
+            let observed = driver.observed_binding_for(&session_id, model.as_str());
+            self.record_first_binding(session_id, target, unpicked, resolved, observed, input)
                 .await
                 .inspect_err(|_| self.deps.binding_cursors.forget_binding(&binding_id))
         } else {
@@ -174,6 +180,7 @@ impl ProviderSessions {
         target: PermissionTarget,
         unpicked: bool,
         resolved: Option<ResolvedModel>,
+        observed: ObservedBinding,
         input: CreateRuntimeBindingInput,
     ) -> Result<Option<LastLeadModel>, ProviderSessionError> {
         self.verify_scope(session_id, Some(&target)).await?;
@@ -181,6 +188,12 @@ impl ProviderSessions {
         let mut changes = Vec::new();
         target.guard(self, session_id, &mut changes);
         changes.push(insert);
+        changes.extend(record_opening(
+            &session_id,
+            &target.lead,
+            resolved.as_ref(),
+            observed,
+        ));
         if !unpicked {
             self.deps
                 .writer
@@ -193,7 +206,6 @@ impl ProviderSessions {
         let resolved = resolved.ok_or_else(|| {
             DriverError::Internal("the provider did not report its initial model".into())
         })?;
-        changes.push(resolve_provider_model(&session_id, &target.lead.agent_id));
         let effort = target.lead.binding.effort.as_ref().map(|_| LastLeadModel {
             model_id: resolved.model_id.clone(),
             larger_window: resolved.larger_window,

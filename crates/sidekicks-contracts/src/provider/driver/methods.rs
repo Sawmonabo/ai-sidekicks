@@ -16,6 +16,7 @@ use crate::provider::driver::commands::{ProviderCommandBinding, ProviderCommandL
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use crate::provider::id::ProviderId;
 use crate::session::controls::methods::{PermissionLevel, SessionMode};
+use crate::session::directory::SessionLead;
 use crate::session::id::SessionId;
 use crate::session::inspector::SessionCompactionBound;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
@@ -99,11 +100,33 @@ pub struct ProviderLeadReadRequest {
     pub larger_window: Option<SafeInt<1>>,
 }
 
+/// The controls the session opened with, independent of later changes and current defaults.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionComposerStart {
+    /// The original choices, including defaults reported when the provider opened.
+    pub lead: SessionLead,
+    /// False if the model and window were a preview the provider never confirmed.
+    pub model_confirmed: bool,
+    /// The level the session actually started at.
+    pub permission_level: PermissionLevel,
+    /// The mode in effect on activation.
+    pub session_mode: SessionMode,
+}
+
 /// The lead's settings, resolved by its provider without sending a turn.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct ProviderLeadReadResponse {
+    /// Available on the current session's lead read when its opening is known.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionComposerStart")]
+    pub session_start: Option<SessionComposerStart>,
     /// The account and conversation to which a session effort command applies.
     #[serde(
         default,
@@ -412,6 +435,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     doc: "The draft lead read and the model, mode and command lists grouped by provider.",
     definitions: &[
         Definition::read::<ProviderLeadReadRequest>(),
+        Definition::read::<SessionComposerStart>(),
         Definition::read::<ProviderLeadReadResponse>(),
         Definition::read::<ProviderModelListRequest>(),
         Definition::read::<ProviderModeListRequest>(),

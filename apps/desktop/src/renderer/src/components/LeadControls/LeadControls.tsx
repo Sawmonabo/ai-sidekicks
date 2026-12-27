@@ -77,6 +77,7 @@ export interface LeadControlsProps {
     readonly choose: (setting: ProviderOptionSetting) => SelectionResult;
   };
   readonly isDraft: boolean;
+  readonly isSessionModel?: boolean | undefined;
   readonly modelMenu?: LeadMenuBinding;
   readonly isLevelWaiting?: boolean | undefined;
   readonly provider: ProviderId | undefined;
@@ -112,6 +113,22 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
   const standard = speeds?.find(({ kind }) => kind === "standard");
   const fast = speeds?.find(({ kind }) => kind === "fast");
   const speed = props.outputSpeed ?? standard?.id;
+  const start = props.isDraft ? undefined : resolved?.sessionStart;
+  const initial = start?.lead.providerName === props.provider ? start?.lead : undefined;
+  const isSessionEffort =
+    (initial !== undefined &&
+      initial.effort !== null &&
+      props.effort !== null &&
+      initial.effort !== props.effort) ||
+    available.some(({ observed }) => {
+      const original = initial?.options?.find(({ id }) => id === observed.id);
+      return original !== undefined && original.value !== observed.value;
+    });
+  const isSessionSpeed =
+    initial?.outputSpeed !== undefined &&
+    props.outputSpeed !== undefined &&
+    initial.outputSpeed !== props.outputSpeed;
+  const isSessionMode = start !== undefined && start.sessionMode !== sessionMode;
   const selectedSpeed = speeds?.find(({ id }) => id === speed);
   const speedWord = selectedSpeed?.name ?? props.outputSpeedName ?? speed ?? "Standard";
   const clearSpeed = selectedSpeed === undefined ? props.onClearSpeed : undefined;
@@ -218,6 +235,7 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
           menu={menu("effort")}
           icon="gauge"
           word={effortLabel}
+          isSessionValue={isSessionEffort}
           disabled={disabled}
           value={effort}
           after={
@@ -253,6 +271,7 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
           isToggle={!speedList}
           icon="bolt"
           word={speedWord}
+          isSessionValue={isSessionSpeed}
           value={speed}
           disabled={disabled || !canOpen.fast}
           after={
@@ -275,6 +294,7 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
         </ChoiceMenu>
       ) : (
         <SpeedChip
+          isSessionValue={isSessionSpeed}
           model={model}
           word={speedWord}
           disabled={disabled || (onSpeed === undefined && clearSpeed === undefined)}
@@ -288,6 +308,7 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
         <ChoiceMenu
           name={LEAD_CONTROL_NAMES.plan}
           menu={modeMenu}
+          isSessionValue={isSessionMode}
           isToggle
           icon={isPlan ? "checklist" : "hammer"}
           word={isPlan ? "Plan" : "Build"}
@@ -302,6 +323,7 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
           name={LEAD_CONTROL_NAMES.plan}
           icon={isPlan ? "checklist" : "hammer"}
           value={isPlan ? "Plan" : "Build"}
+          isSessionValue={isSessionMode}
         >
           {(content) => (
             <button
@@ -319,6 +341,11 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
         <ChoiceMenu
           name={LEAD_CONTROL_NAMES.level}
           menu={menu("level")}
+          isSessionValue={
+            start !== undefined &&
+            permissionLevel !== undefined &&
+            start.permissionLevel !== permissionLevel
+          }
           icon="lock"
           word={permissionLevel === undefined ? "Choose level" : LEVEL_WORDS[permissionLevel]}
           value={permissionLevel}
@@ -573,6 +600,7 @@ function ModelControl(
     return (
       <ChoiceMenu
         key="persistent"
+        isSessionValue={props.isSessionModel}
         name={LEAD_CONTROL_NAMES.model}
         menu={{
           open: true,
@@ -605,6 +633,7 @@ function ModelControl(
     <ChoiceMenu
       name={LEAD_CONTROL_NAMES.model}
       menu={props.modelMenu}
+      isSessionValue={props.isSessionModel}
       icon="star"
       word={[word, ...pendingWords(props.pending, nextName)].join(" · ")}
       disabled={props.disabled || (props.hasFailed && groups === undefined)}
@@ -692,6 +721,7 @@ function ModelReadFailure(props: {
 function ChoiceMenu(props: {
   readonly name: string;
   readonly isToggle?: boolean;
+  readonly isSessionValue?: boolean | undefined;
   readonly menu?: LeadControlsProps["modelMenu"];
   readonly icon: GlyphName;
   readonly word: string;
@@ -708,11 +738,12 @@ function ChoiceMenu(props: {
         value={props.word}
         icon={props.icon}
         hasMenu={!props.isToggle}
+        isSessionValue={props.isSessionValue}
       >
         {(content) => (
           <Menu.Trigger
             className="meridian-composer-chip"
-            aria-label={`${props.name} · ${props.word}`}
+            aria-label={`${props.name} · ${props.word}${props.isSessionValue ? " · session" : ""}`}
             disabled={props.disabled}
           >
             {content}

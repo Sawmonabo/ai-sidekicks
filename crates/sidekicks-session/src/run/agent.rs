@@ -37,6 +37,10 @@ use crate::agent_tree::store::read_child_handle;
 use crate::agents::projection::{AgentRow, read_agent_row};
 use crate::run::stored_leg::read_agent_runtime_binding;
 
+mod opening;
+
+pub use opening::{read_composer_start, record_opening};
+
 /// The agent of the run whose `agent.run.queued` row is aliased `queued`, as SQL: the agent the row
 /// names, the one minted from a saved definition with it, else the session's lead.
 pub(crate) fn queued_run_agent_sql(queued: &str) -> String {
@@ -291,31 +295,15 @@ pub fn lead_model_origin(
         .optional()
 }
 
-/// Accept the provider's answer only once, in the first conversation's guarded write.
-pub fn resolve_provider_model(session_id: &SessionId, agent_id: &AgentId) -> WriteStatement {
-    static SQL: LazyLock<String> = LazyLock::new(|| {
-        format!(
-            "UPDATE session_create_requests SET provider_model_pending = 0
-              WHERE session_id = ?1 AND provider_model_pending = 1 AND ?2 = ({})",
-            *SELECT_LEAD_AGENT_SQL
-        )
-    });
-    WriteStatement {
-        sql: std::borrow::Cow::Borrowed(&SQL),
-        bindings: StatementBindings::Positional(vec![
-            session_id.to_string().into(),
-            agent_id.to_string().into(),
-        ]),
-        expected_row_count: Some(1),
-    }
-}
-
 /// A successful model choice supersedes either a preview or a provider-selected model.
 /// The caller commits this with the binding change, never on a failed switch.
 pub fn replace_provider_model(session_id: &SessionId, agent_id: &AgentId) -> WriteStatement {
     static SQL: LazyLock<String> = LazyLock::new(|| {
         format!(
-            "UPDATE session_create_requests SET provider_model_pending = NULL
+            "UPDATE session_create_requests
+                SET opening_controls = CASE WHEN provider_model_pending = 1
+                        THEN json_object('preview', json('true')) ELSE opening_controls END,
+                    provider_model_pending = NULL
               WHERE session_id = ?1 AND provider_model_pending IS NOT NULL AND ?2 = ({})",
             *SELECT_LEAD_AGENT_SQL
         )

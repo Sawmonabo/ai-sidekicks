@@ -8,6 +8,7 @@ import type {
 } from "@ai-sidekicks/contracts/session/inspector";
 
 import { CompactionSlider } from "#renderer/components/CompactionSlider/CompactionSlider.js";
+import { SessionMark } from "#renderer/components/ComposerChip/SessionMark.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { OverlayPopoverPopup } from "#renderer/components/OverlayPopups/OverlayPopoverPopup.js";
 import {
@@ -116,9 +117,7 @@ function CompactionControl({
             }}
           />
           <span>{formatExactPercent(maximum)}</span>
-          {bound.sessionOverride ? (
-            <span className="meridian-composer-compaction__own">session</span>
-          ) : null}
+          {bound.sessionOverride ? <SessionMark /> : null}
         </div>
         {bottom === null ? (
           <Popover.Description className="meridian-composer-compaction__wait">

@@ -1,0 +1,4 @@
+.meridian-session-mark {
+  font-size: var(--meridian-text-xs);
+  color: var(--meridian-accent-text);
+}

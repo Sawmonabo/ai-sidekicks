@@ -81,7 +81,3 @@ button.meridian-context-ring:is(:hover, [aria-expanded="true"]) .meridian-contex
   align-items: center;
   gap: var(--meridian-space-2);
 }
-
-.meridian-composer-compaction__own {
-  color: var(--meridian-accent-text);
-}

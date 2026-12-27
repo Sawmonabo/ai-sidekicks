@@ -207,6 +207,7 @@ impl CodexDriver {
                 Ok::<_, DriverError>((
                     login,
                     ProviderLeadReadResponse {
+                        session_start: None,
                         effort_scope: None,
                         model_id,
                         larger_window,

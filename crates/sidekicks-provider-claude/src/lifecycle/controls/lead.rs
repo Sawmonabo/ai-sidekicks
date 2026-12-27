@@ -138,6 +138,7 @@ impl ClaudeDriver {
             model_offered: None,
             requested_level: starting.requested_level,
             response: ProviderLeadReadResponse {
+                session_start: None,
                 effort_scope: None,
                 model_id: model.model_id,
                 larger_window: model.larger_window,

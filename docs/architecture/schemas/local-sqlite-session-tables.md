@@ -136,7 +136,14 @@ CREATE TABLE session_create_requests (
     CHECK (execution_mode IN ('boundRoot', 'provisionedWorktree')),
   group_id                TEXT,
   provider_account_id     TEXT NOT NULL,
+  fork_result             TEXT CHECK (fork_result IS NULL OR json_valid(fork_result)),
   directory               TEXT,
+  directory_required      INTEGER NOT NULL DEFAULT 0 CHECK (directory_required IN (0, 1)),
+  provider_model_pending  INTEGER CHECK (provider_model_pending IN (0, 1)),
+  -- The effective opening level only where the request differed, and the provider's
+  -- opening choices absent from session.created. A superseded preview is unconfirmed.
+  opening_level           TEXT CHECK (opening_level IN ('readonly', 'ask', 'reviewed', 'sandboxed', 'yolo')),
+  opening_controls        TEXT CHECK (opening_controls IS NULL OR json_valid(opening_controls)),
   permission_level        TEXT CHECK (permission_level IN ('readonly', 'ask', 'reviewed', 'sandboxed', 'yolo')),
   session_mode            TEXT CHECK (session_mode IN ('build', 'plan'))
 ) STRICT;

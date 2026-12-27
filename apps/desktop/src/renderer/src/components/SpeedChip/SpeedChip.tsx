@@ -7,7 +7,7 @@ import { HoverLabel } from "../HoverLabel/HoverLabel.js";
 export function SpeedChip(props: SpeedChipProps): React.JSX.Element {
   const { model, onToggle } = props;
   return (
-    <ComposerChip name="Speed" icon="bolt" value={props.word}>
+    <ComposerChip name="Speed" icon="bolt" value={props.word} isSessionValue={props.isSessionValue}>
       {(content) => (
         <HoverLabel
           text={
@@ -38,6 +38,7 @@ interface SpeedChipProps {
   readonly model: ProviderModel | undefined;
   readonly word: string;
   readonly reset: boolean;
+  readonly isSessionValue?: boolean | undefined;
   readonly disabled?: boolean;
   readonly onToggle: (() => void) | undefined;
 }

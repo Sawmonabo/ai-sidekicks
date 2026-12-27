@@ -192,9 +192,18 @@ export function SessionLeadChips(props: SessionLeadChipsProps): React.JSX.Elemen
     }
     return accepted;
   };
+  // Compare the selected window, even if the catalog only lists one variant.
+  const start = controls.resolved?.sessionStart;
   const chips = (
     <LeadControls
       isDraft={false}
+      isSessionModel={
+        start?.modelConfirmed &&
+        binding !== undefined &&
+        (binding.providerName !== start.lead.providerName ||
+          binding.modelId !== start.lead.modelId ||
+          binding.largerWindow !== start.lead.largerWindow)
+      }
       pending={
         lead?.pendingSwitch?.pendingAxes.providerName === undefined ||
         lead.pendingSwitch.pendingAxes.providerName === provider

@@ -14,6 +14,7 @@ use sidekicks_contracts::provider::driver::methods::{
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
+use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::{
@@ -27,7 +28,7 @@ use sidekicks_queue::provider_session::ProviderSessions;
 use sidekicks_session::create::SessionCreation;
 use sidekicks_session::permission_level::read_session_permission;
 use sidekicks_session::readings::context::ContextReadings;
-use sidekicks_session::run::agent::uses_provider_model;
+use sidekicks_session::run::agent::{read_composer_start, uses_provider_model};
 use sidekicks_session::service::read_session_record;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::session_read_bound;
@@ -246,13 +247,20 @@ async fn read_lead(
         // A choice may have landed while the provider was reading the model's settings.
         let agent_id = scope.lead.agent_id;
         let context = readings.clone();
-        let (record, kept) = sources
+        let bound = session_read_bound(sources.read_damaged_from_sequence.as_ref(), &id, None);
+        let (record, kept, start) = sources
             .pool
             .read(ReadLength::Short, move |reader| {
                 let snapshot = reader.unchecked_transaction()?;
                 let record =
                     read_session_record(&snapshot, &id)?.ok_or_else(|| session_not_found(&id))?;
-                if uses_provider_model(&snapshot, &id, &agent_id)? != preview {
+                let (pending, start) =
+                    if reads_current_model && record.state != SessionState::Provisioning {
+                        read_composer_start(&snapshot, &id, &agent_id, bound)?
+                    } else {
+                        (uses_provider_model(&snapshot, &id, &agent_id)?, None)
+                    };
+                if pending != preview {
                     return Err(DriverMethodReadError::from(DomainError::new(
                         "Session settings changed",
                         RefusalCode::SessionChangeRefused,
@@ -263,7 +271,7 @@ async fn read_lead(
                 } else {
                     None
                 };
-                Ok((record, kept))
+                Ok((record, kept, start))
             })
             .await?;
         super::verify_permission_scope(sources, id, &scope).await?;
@@ -272,6 +280,7 @@ async fn read_lead(
                 .retain(|level| *level != PermissionLevel::Reviewed);
         }
         let binding = scope.lead.binding;
+        lead.session_start = start;
         lead.permission_level = record.permission_level;
         lead.session_mode = record.session_mode;
         if reads_current_model {

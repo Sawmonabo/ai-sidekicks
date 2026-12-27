@@ -305,6 +305,9 @@ CREATE TABLE session_create_requests (
   -- NULL for a chosen model. A provider choice is pending until the first opening
   -- records its answer. Zero keeps a resolved choice recognizable on a create retry.
   provider_model_pending  INTEGER CHECK(provider_model_pending IN (0, 1)),
+  -- Only opening values not already recorded in the request or session.created.
+  opening_level           TEXT CHECK(opening_level IN ({permission_levels})),
+  opening_controls        TEXT CHECK(opening_controls IS NULL OR json_valid(opening_controls)),
   permission_level        TEXT CHECK(permission_level IN ({permission_levels})),
   session_mode            TEXT CHECK(session_mode IN ({session_modes}))
 ) STRICT;
