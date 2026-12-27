@@ -11,8 +11,9 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::jsonrpc::streaming::SubscriptionId;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::preview::port::{
-    PortTunnelId, PreviewPortTunnelClose, PreviewPortTunnelFrame, PreviewPortTunnelOpen,
-    PreviewPortTunnelOpened, PreviewPortTunnelResume, PreviewPortTunnelWrite,
+    PortTunnelId, PreviewPortTicketIssue, PreviewPortTunnelClose, PreviewPortTunnelFrame,
+    PreviewPortTunnelOpen, PreviewPortTunnelOpened, PreviewPortTunnelResume,
+    PreviewPortTunnelWrite,
 };
 use sidekicks_contracts::wire::integer::Port;
 use sidekicks_ipc::domain_error::DomainError;
@@ -29,10 +30,11 @@ use uuid::Uuid;
 use super::SharedPorts;
 use super::loopback::SharedPortConnectError;
 use super::methods::port_not_shared;
-use crate::hosted_account::RemoteGrant;
+use crate::hosted_account::{PortCertificate, RemoteGrant};
 use crate::remote::channel::Peer;
 
 mod connection;
+mod web;
 
 use connection::Connection;
 
@@ -50,10 +52,13 @@ pub(super) struct Tunnels {
 
 struct Registration {
     grant: RemoteGrant,
+    certificate: watch::Receiver<Option<PortCertificate>>,
+    tickets: web::Tickets,
     capacity: Mutex<HashMap<PeerId, Weak<Semaphore>>>,
     stop: CancellationToken,
 }
 
+#[derive(Clone)]
 struct Authority {
     peer: Peer,
     peers: watch::Receiver<Arc<HashMap<PeerId, Peer>>>,
@@ -68,9 +73,12 @@ impl SharedPorts {
         &self,
         grant: &RemoteGrant,
         stop: &CancellationToken,
+        certificate: watch::Receiver<Option<PortCertificate>>,
     ) -> impl Drop + Send + use<> {
         let registration = Arc::new(Registration {
             grant: grant.clone(),
+            certificate,
+            tickets: web::Tickets::default(),
             capacity: Mutex::default(),
             stop: stop.clone(),
         });
@@ -202,12 +210,17 @@ impl Tunnels {
     }
 }
 
-/// Register both subscription openings and the current transport's writes and close.
+/// Register both subscription openings, writes, close and web ticket issuance.
 /// Fails if any method already has a handler.
 pub(super) fn register(
     registry: &mut MethodRegistryBuilder,
     ports: &Arc<SharedPorts>,
 ) -> Result<(), RegistrationError> {
+    let issuing = Arc::clone(ports);
+    registry.register::<PreviewPortTicketIssue, _>(move |request, context| {
+        let ports = Arc::clone(&issuing);
+        async move { ports.issue_ticket(request.port, &context.origin) }.boxed()
+    })?;
     let opening = Arc::clone(ports);
     registry.register_subscription::<PreviewPortTunnelOpen, _>(
         move |request, context, subscription| {

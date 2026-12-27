@@ -46,7 +46,7 @@ use self::token_trade::Credentials;
 
 pub(crate) use self::owed_revoke::revoke_before_erase;
 pub(crate) use self::relay_tls::connect_relay;
-pub(crate) use self::remote::{DeviceFollower, RemoteGrant};
+pub(crate) use self::remote::{DeviceFollower, PortCertificate, RemoteGrant};
 
 /// Services used to verify a sign-in and keep it across restarts.
 pub(crate) struct HostedSignInStart {

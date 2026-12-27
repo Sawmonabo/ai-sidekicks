@@ -41,11 +41,13 @@ use crate::remote::channel::Peer;
 
 mod actions;
 mod call;
+mod certificate;
 mod feed;
 mod link;
 mod push;
 mod stream;
 
+pub(crate) use self::certificate::PortCertificate;
 pub(crate) use self::feed::DeviceFollower;
 
 /// One sign-in, including its token renewals. Signing back in starts another

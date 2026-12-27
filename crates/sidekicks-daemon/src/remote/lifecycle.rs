@@ -631,7 +631,12 @@ impl RemoteControl {
     ) -> Result<(), HandlerError> {
         let scope = grant.stop.child_token();
         let _cancel = scope.clone().drop_guard();
-        let _tunnels = self.shared_ports.allow_tunnels(grant, &scope);
+        let (web_zone, zone) = watch::channel(None);
+        let (publisher, certificate) = watch::channel(None);
+        let _tunnels = self.shared_ports.allow_tunnels(grant, &scope, certificate);
+        let certificates =
+            self.account
+                .serve_certificates(grant, self.shared_ports.listed(), zone, publisher);
         let pushes = self.attention.follow_push(&grant.identity, async |push| {
             self.account.send_push(grant, push).await
         });
@@ -643,6 +648,8 @@ impl RemoteControl {
         };
         let (send, incoming) = mpsc::channel(1);
         let listener = relay::Target::Listener {
+            ports: &self.shared_ports,
+            web_zone: &web_zone,
             legs: &send,
             connected,
         };
@@ -651,6 +658,7 @@ impl RemoteControl {
             () = connections.listen(services, incoming) => Err(HandlerError::Canceled),
             () = self.serve_clients(&connections, network) => Ok(()),
             () = pushes => Err(HandlerError::Canceled),
+            () = certificates => Err(HandlerError::Canceled),
         }
     }
 

@@ -16,6 +16,9 @@ use crate::account_store::SharedAccountStore;
 use crate::server::log_internal_failure;
 use crate::server::router::ControlPlaneRefusal;
 
+#[cfg(feature = "self-host")]
+mod ports;
+
 const MAX_SILENCE: Duration = Duration::from_secs(SILENCE_SECONDS);
 
 /// Bounded per-socket queue plus a separate stop signal that cuts through queued data.
@@ -23,6 +26,8 @@ const MAX_SILENCE: Duration = Duration::from_secs(SILENCE_SECONDS);
 pub(crate) struct Outlet {
     messages: mpsc::Sender<Message>,
     end: watch::Sender<Option<End>>,
+    #[cfg(feature = "self-host")]
+    ports: ports::Ports,
 }
 
 impl Outlet {
@@ -62,7 +67,12 @@ pub(crate) async fn serve<S: SharedAccountStore>(
     // Even a queue of maximum-sized envelopes is bounded to just over 512 KiB.
     let (messages, mut output) = mpsc::channel(8);
     let (end, mut closed) = watch::channel(None);
-    let outlet = Outlet { messages, end };
+    let outlet = Outlet {
+        messages,
+        end,
+        #[cfg(feature = "self-host")]
+        ports: ports::Ports::default(),
+    };
     let socket = match sockets.connect(admission, outlet.clone()).await {
         Ok(socket) => socket,
         Err(error) => {
@@ -84,7 +94,9 @@ pub(crate) async fn serve<S: SharedAccountStore>(
             loop {
                 let result = timeout(MAX_SILENCE, async {
                     match input.next().await {
-                        Some(Ok(Message::Binary(bytes))) => forward(&sockets, &socket, bytes).await,
+                        Some(Ok(Message::Binary(bytes))) => {
+                            forward(&sockets, &socket, &outlet, bytes).await
+                        }
                         Some(Ok(Message::Text(text))) if text.as_str() == PING => outlet
                             .messages
                             .send(Message::Text(PONG.into()))
@@ -135,8 +147,12 @@ fn close_message(end: End) -> Message {
 async fn forward<S: SharedAccountStore>(
     sockets: &Sockets<S>,
     socket: &Connection,
+    source: &Outlet,
     bytes: Bytes,
 ) -> Result<(), End> {
+    if source.end.borrow().is_some() {
+        return Err(End::Closed);
+    }
     let (device, bytes) = match socket.transfer(bytes).map_err(|_error| End::Closed)? {
         Transfer::ToDevice(route, bytes) => (Some(route), bytes),
         Transfer::ToMachine(bytes) => (None, bytes),
@@ -144,16 +160,21 @@ async fn forward<S: SharedAccountStore>(
             if let Some(device) = sockets.destination(socket, Some(route)) {
                 device.stop(reason);
             }
+            #[cfg(feature = "self-host")]
+            source.ports.close(route);
             return Ok(());
         }
     };
     // Replies for a displaced device can race its Close. They never reach the new socket.
     let Some(recipient) = sockets.destination(socket, device) else {
-        return if device.is_some() {
-            Ok(())
-        } else {
-            Err(End::Closed)
-        };
+        if device.is_none() {
+            return Err(End::Closed);
+        }
+        #[cfg(feature = "self-host")]
+        if let Some(route) = device {
+            source.ports.deliver(route, bytes);
+        }
+        return Ok(());
     };
     let frame = Message::Binary(bytes);
     if device.is_some() {

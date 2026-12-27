@@ -56,6 +56,8 @@ use crate::server::router::{ControlPlaneRefusal, RequestId};
 pub mod aasa;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use devices::connections::Sockets;
+#[cfg(all(feature = "self-host", not(target_arch = "wasm32")))]
+pub(crate) mod challenge;
 pub(crate) mod client_metadata;
 mod delete;
 mod devices;
@@ -65,6 +67,8 @@ mod machine;
 mod oauth;
 mod push;
 mod records;
+#[cfg(all(feature = "self-host", not(target_arch = "wasm32")))]
+pub(crate) mod recovery;
 pub(crate) mod relay;
 pub mod settings;
 mod statement_chain;
@@ -84,6 +88,8 @@ pub struct AccountRoutes<S, V, L> {
     clock: Clock,
     devices: devices::DeviceUpdates,
     pairings: link::Waits,
+    #[cfg(all(feature = "self-host", not(target_arch = "wasm32")))]
+    delegated_zone: bool,
 }
 
 /// A failure inside an account route, which its caller reads only as the logged 500.
@@ -126,9 +132,18 @@ impl<S, V, L> AccountRoutes<S, V, L> {
             authenticator_list,
             devices: devices::DeviceUpdates::default(),
             pairings: link::Waits::default(),
+            #[cfg(all(feature = "self-host", not(target_arch = "wasm32")))]
+            delegated_zone: false,
             settings: settings.map(Arc::new).map_err(Arc::new),
             clock,
         }
+    }
+
+    /// Enable machine proofs only when this relay serves the delegated zone.
+    #[cfg(all(feature = "self-host", not(target_arch = "wasm32")))]
+    pub(crate) fn with_delegated_zone(mut self, enabled: bool) -> Self {
+        self.delegated_zone = enabled;
+        self
     }
 
     // The settings, or the logged 500 when they did not read.
@@ -295,6 +310,16 @@ where
         &format!("{RELAY_CONNECT_PATH}{{pair}}"),
         get(relay::upgrade::<S, V, L>),
     );
+    #[cfg(all(feature = "self-host", not(target_arch = "wasm32")))]
+    let router = if routes.delegated_zone {
+        use sidekicks_contracts::machine::registration::MachineCertificateChallengeUpdate;
+        router.route(
+            &route_path::<MachineCertificateChallengeUpdate>(),
+            post(challenge::update::<S, V, L>),
+        )
+    } else {
+        router
+    };
     router.with_state(routes)
 }
 

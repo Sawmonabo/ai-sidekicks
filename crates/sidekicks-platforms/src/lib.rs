@@ -525,7 +525,7 @@ pub use posix::socket::path::{
     short_socket_folder, short_socket_parent,
 };
 #[cfg(unix)]
-pub use posix::stop_request::StopRequest;
+pub use posix::stop_request::{BackupRequest, StopRequest};
 #[cfg(unix)]
 pub use posix::system_locale::{system_hour_field, system_locale};
 #[cfg(all(unix, any(test, feature = "test-support")))]
@@ -827,7 +827,7 @@ pub use windows::socket::unix_domain::{
     UnixDomainStream, connect_unix_domain_socket, read_unix_domain_socket_path_entry,
 };
 #[cfg(target_os = "windows")]
-pub use windows::stop_request::StopRequest;
+pub use windows::stop_request::{BackupRequest, StopRequest};
 #[cfg(target_os = "windows")]
 pub use windows::system_locale::{system_hour_field, system_locale};
 #[cfg(all(target_os = "windows", any(test, feature = "test-support")))]

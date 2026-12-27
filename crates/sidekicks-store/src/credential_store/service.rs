@@ -30,6 +30,8 @@ pub enum KeychainService {
     ToolServerKey,
     /// The hosted sign-in's secrets: its proof key under `dpop-key`, its refresh token under
     /// `refresh-token`, and each revoke still owed to the relay under `owed-revoke-<uuid>`.
+    /// Shared-port ACME credentials and the current certificate and key use `acme-`
+    /// accounts scoped to this registration's issuer, user and machine key.
     HostedAccount,
 }
 

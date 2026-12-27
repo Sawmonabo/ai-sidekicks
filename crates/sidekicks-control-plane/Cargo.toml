@@ -9,16 +9,18 @@ publish.workspace = true
 
 [package.metadata.cargo-shear]
 ignored = [
-  # The Compose relay's program: its push sign-in, its DNS server for machine certificates and its
-  # server-name router.
+  # The Compose relay's program: its push sign-in.
   "gcp_auth",
-  "hickory-server",
-  "rustls",
 ]
 
 [lib]
 # The Worker's entry, built to WebAssembly by `worker-build`.
 crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "sidekicks-control-plane"
+path = "src/main.rs"
+required-features = ["self-host"]
 
 [dependencies]
 axum = { workspace = true, features = ["form", "query"] }
@@ -43,20 +45,26 @@ thiserror.workspace = true
 time.workspace = true
 url.workspace = true
 
-# Resolve dependencies for the relay's planned push sign-in, certificate DNS and TLS routing.
+# Resolve dependencies for the relay's planned push sign-in.
 [target."cfg(false)".dependencies]
 gcp_auth.workspace = true
-hickory-server.workspace = true
-rustls.workspace = true
 
 # The Compose relay's native program.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 axum = { workspace = true, features = ["http1", "tokio", "ws"] }
+clap = { workspace = true, optional = true }
+ed25519-dalek = { workspace = true, optional = true }
+hickory-server = { workspace = true, optional = true }
 reqwest.workspace = true
 rusqlite.workspace = true
+rustls = { workspace = true, optional = true }
+sidekicks-platforms = { workspace = true, optional = true }
 sidekicks-std = { workspace = true, features = ["outbound-http"] }
+stun-types = { workspace = true, optional = true }
 tokio.workspace = true
+tokio-util = { workspace = true, optional = true }
 tracing.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 rstest.workspace = true
@@ -75,6 +83,17 @@ wasm-bindgen.workspace = true
 worker.workspace = true
 
 [features]
+self-host = [
+  "dep:clap",
+  "dep:ed25519-dalek",
+  "dep:hickory-server",
+  "dep:rustls",
+  "dep:sidekicks-platforms",
+  "dep:stun-types",
+  "dep:tokio-util",
+  "dep:tracing-subscriber",
+  "sidekicks-contracts/native-passkey"
+]
 # Key generation for this crate's own integration tests.
 test-support = []
 

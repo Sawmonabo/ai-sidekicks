@@ -5,6 +5,7 @@ use crate::typescript::TypeScriptModule;
 pub mod id;
 pub mod registration;
 pub mod settings;
+pub mod zone;
 
 /// The topic's TypeScript modules.
 pub(crate) const TYPESCRIPT_MODULES: &[&TypeScriptModule] = &[

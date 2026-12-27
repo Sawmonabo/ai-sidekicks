@@ -202,3 +202,18 @@ fn hold_for_the_stop() {
         }
     }
 }
+
+/// The console's backup request, independent of Ctrl-C and session shutdown.
+pub struct BackupRequest(tokio::signal::windows::CtrlBreak);
+
+impl BackupRequest {
+    /// Subscribe to Ctrl-Break. Fail when the console handler cannot be installed.
+    pub fn listen() -> io::Result<Self> {
+        tokio::signal::windows::ctrl_break().map(Self)
+    }
+
+    /// Wait for a request. A closed runtime ends the listener.
+    pub async fn requested(&mut self) -> Option<()> {
+        self.0.recv().await
+    }
+}

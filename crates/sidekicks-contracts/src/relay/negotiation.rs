@@ -4,7 +4,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::forwarding;
+use super::{Hostname, forwarding};
 use crate::machine::id::MachineId;
 use crate::method::methods;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
@@ -80,6 +80,14 @@ pub struct RelayNegotiationResponse {
     )]
     #[schemars(with = "FreeFormText<512>")]
     pub forwarding_object: Option<FreeFormText<512>>,
+    /// The exact shared-port DNS zone, only for an enabled machine on a delegated relay.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    #[schemars(with = "Hostname")]
+    pub web_port_zone: Option<Hostname>,
     /// The direct path's STUN server, as host:port.
     pub stun_address: FreeFormText<512>,
     /// The ordered transport selected from the offer.

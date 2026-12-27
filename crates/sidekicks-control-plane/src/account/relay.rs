@@ -100,6 +100,8 @@ pub(super) async fn negotiate<S: SharedAccountStore, V, L>(
     let clock = routes.clock;
     #[cfg(target_arch = "wasm32")]
     let continent = edge.and_then(|edge| edge.continent());
+    #[cfg(all(feature = "self-host", not(target_arch = "wasm32")))]
+    let delegated = routes.delegated_zone;
     let outcome = caller
         .run_step(&routes.store, move |store, caller| {
             let pair = match permitted_pair(store, caller, request.machine_id)? {
@@ -116,6 +118,20 @@ pub(super) async fn negotiate<S: SharedAccountStore, V, L>(
             #[cfg(not(target_arch = "wasm32"))]
             let (forwarding_object, stun) =
                 (None, format!("{}:3478", settings.relying_party_id.as_str()));
+            // The same transaction already verified the target's current enrollment
+            // and permission. A LAN relay or an undelegated host advertises no zone.
+            #[cfg(all(feature = "self-host", not(target_arch = "wasm32")))]
+            let web_port_zone = if delegated {
+                sidekicks_contracts::machine::zone::MachineZone::new(
+                    &pair.machine_id,
+                    settings.relying_party_id.as_str(),
+                )
+                .and_then(|zone| sidekicks_contracts::relay::Hostname::new(zone.name().to_owned()))
+            } else {
+                None
+            };
+            #[cfg(any(not(feature = "self-host"), target_arch = "wasm32"))]
+            let web_port_zone = None;
             let (assertion, connection_token) =
                 settings
                     .token_keys
@@ -130,6 +146,7 @@ pub(super) async fn negotiate<S: SharedAccountStore, V, L>(
                 relay_endpoint: FreeFormText::new(endpoint.into())
                     .map_err(|_error| TokenIssueError::Form)?,
                 forwarding_object,
+                web_port_zone,
                 stun_address: FreeFormText::new(stun).map_err(|_error| TokenIssueError::Form)?,
                 transport_protocol: RelayTransport::Value,
                 connection_token,

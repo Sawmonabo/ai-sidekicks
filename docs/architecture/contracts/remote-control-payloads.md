@@ -67,13 +67,15 @@ interface MachineRemoveRequest {
   statement: MachineRemovedStatement;
 }
 
-// The TXT record an ACME DNS challenge asks for. The relay writes it only for a machine that proves
-// its key, and only for the minutes of the challenge.
+// Only the enabled machine's own live sign-in may install its DNS-01 proof.
 interface MachineCertificateChallengeUpdateRequest {
-  name: string; // `_acme-challenge.<domain>`, at most 253 chars, so the request can never write any other record
-  value: string; // the 43-character base64url SHA-256 digest
+  machineId: MachineId;
+  challengeValue: string; // the 43-character unpadded base64url SHA-256 digest
+  machineSignature: string; // standard base64 of the Ed25519 signature over canonical {machineId, challengeValue}
 }
 ```
+
+The native relay verifies the signature against the current enrollment in the same account transaction as the update. The machine label is the lowercase hex encoding of the first 16 bytes of SHA-256 over the UTF-8 machine ID. The relay derives `_acme-challenge.<machine label>.<relay domain>` itself. One TXT value per machine stands for five minutes. Disabling Remote Control, replacing the machine key, removing the machine or restoring the database withdraws the proof.
 
 ### This Computer's Device List
 
@@ -214,6 +216,8 @@ interface RelayNegotiationResponse {
   // the forwarding object's name on the Workers relay, the machine id and its continent key; absent
   // on the Compose relay, whose one process forwards every channel
   forwardingObject?: string;
+  // Only when the native relay serves delegated DNS for this machine.
+  webPortZone?: Hostname; // <machine label>.<relay domain>, without a trailing root dot
   // where each end asks its public address for the direct path, as host:port:
   // `stun.cloudflare.com:3478` on the Workers relay, the relay's own UDP 3478 on the Compose relay
   stunAddress: string;
@@ -232,6 +236,8 @@ interface RelayNegotiationResponse {
 **Relay negotiation.** The signed `relay.negotiate` call uses the live sign-in’s enrolled computer or confirmed device link. A computer must have Remote Control on at both ends when reaching another computer. A target without a known forwarding object on Workers answers `relay.connectionFailed` with `reason: "unreachable"`.
 
 The client dials `relayEndpoint` unchanged on the issuer’s WSS origin. The last segment of `/relay.connect/{pair}` is the unpadded base64url encoding of the UTF-8 JSON object `{peer, machineId}` in that order, with the typed `PeerId` including its kind. The issuer signs the exact segment as the PASETO v4.public implicit assertion for audience `relay-connect`. The handshake offers `paseto-v4` and the unpadded base64url encoding of the token in `Sec-WebSocket-Protocol`. The relay echoes only `paseto-v4`.
+
+**Shared-port forwarding.** Only the native relay may send kind 4 (`PortOpen`) to a listening machine. It assigns a fresh route and carries one nonzero unsigned 16-bit port in network byte order, with no device identity. The same socket carries opaque TLS in `Data` and an empty `Close` for that route. Workers and device callers cannot open a port route.
 
 **The channel.** Each channel is the Noise Protocol Framework's KK handshake and transport in one of two profiles, run afresh on every connection and every 10 minutes on a long one ([Spec-027 §The encryption envelope](../../specs/027-remote-control.md#the-encryption-envelope)). The connection's first frame, before any handshake message, is `{channelVersion, profiles}`: the channel version and the profiles the connecting device runs, in its order of preference. The machine answers `{profile}`, the first of them it also runs, or closes the connection with `channel.noCommonProfile` ([Error Contracts §Relay](./error-contracts.md#relay)), with nothing to fall back to. Both ends bind the offer and the answer into the handshake's prologue. A profile is one full Noise protocol name, and there are two, `Noise_KK_25519_AESGCM_SHA256` offered first and `Noise_KK_25519_ChaChaPoly_SHA256` second, on `snow` (built with `ring-accelerated`) on the machine. The first frame's shape, the profile names and `channel.noCommonProfile` are wire, so they live in `crates/sidekicks-contracts`, and the web client and the iPhone app share `@ai-sidekicks/channel` in `crates/sidekicks-client/js/`, which imports their generated TypeScript.
 

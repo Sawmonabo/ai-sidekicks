@@ -4,11 +4,22 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+#[cfg(any(target_arch = "wasm32", feature = "self-host"))]
+use std::time::Duration;
 
 use serde::Deserialize;
 use sidekicks_contracts::trust_statement::PlatformDescription;
 use sidekicks_contracts::webauthn::ceremony::Aaguid;
 use sidekicks_contracts::wire::text::TextError;
+
+/// The community list of authenticator AAGUIDs and their names.
+#[cfg(any(target_arch = "wasm32", feature = "self-host"))]
+pub(crate) const LIST_URL: &str = "https://raw.githubusercontent.com/passkeydeveloper/\
+                                   passkey-authenticator-aaguids/main/aaguid.json";
+
+/// How long a registration waits for the optional list.
+#[cfg(any(target_arch = "wasm32", feature = "self-host"))]
+pub(crate) const LIST_WAIT: Duration = Duration::from_secs(3);
 
 /// The AAGUID an authenticator that names none sends.
 const NAMELESS_AAGUID: &str = "00000000-0000-0000-0000-000000000000";
@@ -97,23 +108,15 @@ mod worker_list {
 
     use std::future::Future;
     use std::pin::pin;
-    use std::time::Duration;
 
     use futures::future::{Either, select};
     use worker::send::SendFuture;
     use worker::{CfProperties, Delay, Fetch, Method, Request, RequestInit};
 
-    use super::{AuthenticatorList, AuthenticatorListError};
-
-    /// The community list of authenticator AAGUIDs and their names.
-    const LIST_URL: &str = "https://raw.githubusercontent.com/passkeydeveloper/\
-                            passkey-authenticator-aaguids/main/aaguid.json";
+    use super::{AuthenticatorList, AuthenticatorListError, LIST_URL, LIST_WAIT};
 
     /// How long the edge keeps a fetched copy, in seconds.
     const LIST_CACHE_SECONDS: i32 = 86_400;
-
-    /// How long a registration waits for the list.
-    const LIST_WAIT: Duration = Duration::from_secs(3);
 
     /// The Worker's fetch of the AAGUID list.
     #[derive(Clone, Copy, Debug)]

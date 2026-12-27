@@ -98,12 +98,20 @@ pub struct PreviewPortShareRemoveResponse {
 
 /// The shared port's own web address for a browser tab, carrying a one-time ticket good for 60
 /// seconds that the machine trades for a cookie scoped to the address.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct PreviewPortTicketIssueResponse {
     /// The address, always `https:`.
     pub address: HttpsAddress<{ usize::MAX }>,
+}
+
+impl std::fmt::Debug for PreviewPortTicketIssueResponse {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PreviewPortTicketIssueResponse")
+            .finish_non_exhaustive()
+    }
 }
 
 branded_uuid_id! {
@@ -257,7 +265,10 @@ methods! {
             mutating: true,
             params: PreviewPortRequest,
             result: PreviewPortTicketIssueResponse,
-            refusals: [PreviewPortNotShared],
+            refusals: [
+                AuthCallerRefused, PreviewPortNotShared, PreviewPortUnreachable,
+                PreviewPortTunnelClosed, ConnectionSubscriptionLimitReached,
+            ],
         },
     ];
 }

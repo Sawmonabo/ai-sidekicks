@@ -33,3 +33,18 @@ impl StopRequest {
         }
     }
 }
+
+/// The local operator's request to back up a running server without stopping it.
+pub struct BackupRequest(Signal);
+
+impl BackupRequest {
+    /// Subscribe to SIGUSR1 in a tokio runtime. Fail if the handler cannot be installed.
+    pub fn listen() -> io::Result<Self> {
+        signal(SignalKind::user_defined1()).map(Self)
+    }
+
+    /// Wait for a request. A closed runtime ends the listener.
+    pub async fn requested(&mut self) -> Option<()> {
+        self.0.recv().await
+    }
+}

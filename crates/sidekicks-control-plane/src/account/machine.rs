@@ -12,6 +12,7 @@ use sidekicks_contracts::machine::registration::{
     MachineRemoteControlUpdateRequest, MachineRemoveRequest, MachineRenameRequest,
     MachineStatementAcknowledgeRequest,
 };
+use sidekicks_contracts::machine::zone::machine_label;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::trust_statement::{MachineIdentityKey, TrustStatementHash};
 
@@ -87,7 +88,8 @@ pub(super) fn enroll(
          VALUES (?1, ?2, ?3, 'ed25519', ?4, ?5, ?6, ?7) \
          ON CONFLICT(machine_id) DO UPDATE SET public_key = excluded.public_key, \
          platform = excluded.platform, service_version = excluded.service_version, \
-         remote_control = 0, applied_statement_head = NULL, forwarding_region = NULL",
+         remote_control = 0, applied_statement_head = NULL, forwarding_region = NULL, \
+         zone_label = NULL, challenge_value = NULL, challenge_expires_at = NULL",
         &[
             SqlValue::Text(id.to_owned()),
             SqlValue::Text(user.to_owned()),
@@ -148,12 +150,18 @@ pub(super) async fn update_permission<S: SharedAccountStore, V, L>(
             }
             if request.enabled != machine.enabled {
                 store.execute(
-                    "UPDATE machines SET remote_control = ?3 \
+                    "UPDATE machines SET remote_control = ?3, zone_label = ?4, \
+                     challenge_value = NULL, challenge_expires_at = NULL \
                      WHERE user_id = ?1 AND machine_id = ?2",
                     &[
                         SqlValue::Text(user.clone()),
                         SqlValue::Text(request.machine_id.as_str().to_owned()),
                         SqlValue::Integer(i64::from(request.enabled)),
+                        if request.enabled {
+                            SqlValue::Text(machine_label(&request.machine_id))
+                        } else {
+                            SqlValue::Null
+                        },
                     ],
                 )?;
                 let change = if request.enabled {

@@ -49,6 +49,11 @@ pub(super) struct Input {
 }
 
 pub(super) enum Outgoing {
+    /// TLS bytes for the browser on this machine route only. None closes it.
+    Web {
+        route: Route,
+        bytes: Option<bytes::Bytes>,
+    },
     Write {
         route: Option<Route>,
         frame: ChannelFrame,

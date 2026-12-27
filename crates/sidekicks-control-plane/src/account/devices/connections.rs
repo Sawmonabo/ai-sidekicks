@@ -26,6 +26,8 @@ pub(crate) struct Sockets<S> {
     store: S,
     devices: DeviceUpdates,
     clock: Clock,
+    #[cfg(all(feature = "self-host", not(target_arch = "wasm32")))]
+    delegated_zone: bool,
 }
 
 struct Slot {
@@ -160,11 +162,41 @@ impl<S: SharedAccountStore, V, L> AccountRoutes<S, V, L> {
             store: self.store.clone(),
             devices: self.devices.clone(),
             clock: self.clock,
+            #[cfg(all(feature = "self-host", not(target_arch = "wasm32")))]
+            delegated_zone: self.delegated_zone,
         }
     }
 }
 
 impl<S: SharedAccountStore> Sockets<S> {
+    /// Resolve the machine's signed DNS label and its one active socket under the
+    /// same account writer. Revocation or replacement ends this exact outlet.
+    #[cfg(all(feature = "self-host", not(target_arch = "wasm32")))]
+    pub(crate) async fn port_listener(
+        &self,
+        label: String,
+    ) -> Result<Option<Outlet>, AccountStoreError> {
+        if !self.delegated_zone {
+            return Ok(None);
+        }
+        let devices = self.devices.clone();
+        self.store
+            .run_step(move |store| {
+                let Some((user, machine)) =
+                    crate::account::challenge::enabled_machine(store, &label)?
+                else {
+                    return Ok(None);
+                };
+                Ok(devices.with_account(&user, |account| {
+                    account
+                        .connections
+                        .listener(&machine)
+                        .map(|slot| slot.outlet.clone())
+                }))
+            })
+            .await
+    }
+
     /// Return the exact current outlet only while this socket remains active.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn destination(&self, socket: &Connection, target: Option<Route>) -> Option<Outlet> {

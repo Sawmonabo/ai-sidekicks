@@ -9,6 +9,7 @@ use std::time::Duration;
 use futures::{SinkExt as _, StreamExt as _};
 use sidekicks_contracts::channel::PeerId;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::machine::zone::MachineZone;
 use sidekicks_contracts::relay::forwarding::{
     self, Body, Envelope, EnvelopeError, IDLE_SECONDS, Route, SILENCE_SECONDS,
 };
@@ -26,6 +27,7 @@ use self::routes::Routes;
 use self::socket::Socket;
 use super::channel::{ChannelError, Peer};
 use super::lifecycle::remote_off;
+use super::shared_ports::SharedPorts;
 use crate::hosted_account::{HostedSignIn, RemoteGrant};
 
 pub(crate) mod client;
@@ -49,6 +51,8 @@ type Peers = watch::Receiver<Arc<HashMap<PeerId, Peer>>>;
 #[derive(Clone, Copy)]
 pub(super) enum Target<'a> {
     Listener {
+        ports: &'a Arc<SharedPorts>,
+        web_zone: &'a watch::Sender<Option<Arc<MachineZone>>>,
         legs: &'a mpsc::Sender<Leg>,
         connected: &'a watch::Sender<u64>,
     },
@@ -152,15 +156,42 @@ pub(super) async fn connect(
         .await
         .map_err(handler_error)?;
         let stun = answer.stun_address.as_str().to_owned();
+        // A forwarding object cannot pass TLS through. Never accept a zone
+        // belonging to another issuer or machine, even from the signed-in service.
+        let web_port_zone = answer
+            .web_port_zone
+            .as_ref()
+            .filter(|_| answer.forwarding_object.is_none())
+            .and_then(|name| {
+                let issuer =
+                    url::Url::parse(grant.identity.account.expected_relay_origin.as_str()).ok()?;
+                MachineZone::new(machine, issuer.domain()?)
+                    .filter(|zone| zone.name() == name.as_str())
+            });
         drop(answer);
         let (writes, pending) = mpsc::channel(1);
         let end = match target {
-            Target::Listener { legs, connected } => {
-                let routes = Routes::new(account, grant, legs.clone(), writes, stun);
+            Target::Listener {
+                ports,
+                web_zone,
+                legs,
+                connected,
+            } => {
+                let routes = Routes::new(
+                    account,
+                    grant,
+                    legs.clone(),
+                    writes,
+                    stun,
+                    web_port_zone.as_ref().map(|_| Arc::clone(ports)),
+                );
+                web_zone.send_replace(web_port_zone.map(Arc::new));
                 connected.send_modify(|count| *count = count.wrapping_add(1));
-                Relay::new(socket, Channels::Listener(routes), pending)
+                let result = Relay::new(socket, Channels::Listener(routes), pending)
                     .run(network)
-                    .await
+                    .await;
+                web_zone.send_replace(None);
+                result
             }
             Target::Machine(destination) => {
                 destination
@@ -367,6 +398,13 @@ impl Relay {
 
     async fn write(&mut self, write: Outgoing) -> Result<(), RelayError> {
         match write {
+            Outgoing::Web { route, bytes } => {
+                if let Channels::Listener(routes) = &mut self.channels
+                    && let Some(body) = routes.web_reply(route, bytes)
+                {
+                    self.forward(Some(route), body).await?;
+                }
+            }
             Outgoing::Closed(None) => return Err(RelayError::Protocol),
             Outgoing::Closed(Some(route)) => {
                 if let Channels::Listener(routes) = &mut self.channels

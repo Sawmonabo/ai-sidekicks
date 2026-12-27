@@ -280,7 +280,7 @@ CREATE TABLE devices (
 
 CREATE INDEX idx_devices_user ON devices(user_id);
 
--- Owner: Plan-025 (Phase 3: the executing machine's registration, keyed by machine and owning user)
+-- Plan-025 covers machine registration in Phase 3 and delegated DNS proofs in Phase 8.
 -- Sign-in writes the initial name. Replacing a key resets Remote Control to off.
 -- Only the machine's live family can enable it. Any device signed in to that
 -- account can disable it, including while the machine is offline.
@@ -288,12 +288,15 @@ CREATE INDEX idx_devices_user ON devices(user_id);
 CREATE TABLE machines (
   machine_id         TEXT PRIMARY KEY,            -- the machine's id
   user_id            TEXT NOT NULL REFERENCES users(id),
-  public_key         BLOB NOT NULL,               -- the service's identity key, PUBLIC half only; replaced only by a new machine.added when a removed machine is linked again
+  public_key         BLOB NOT NULL,               -- the enrolled Ed25519 public key, checked against the signed account chain
   key_algorithm      TEXT NOT NULL CHECK(key_algorithm = 'ed25519'), -- a machine's key is the service's Ed25519 key
   name               TEXT NOT NULL,               -- the machine's friendly name
   platform           TEXT NOT NULL,               -- the operating system the service runs on, as registered
   service_version    TEXT NOT NULL,               -- the service's semver version, as registered
   remote_control     INTEGER NOT NULL DEFAULT 0 CHECK(remote_control IN (0, 1)),
+  zone_label         TEXT UNIQUE,                 -- machine label assigned on enabling Remote Control
+  challenge_value    TEXT,                        -- current DNS-01 TXT value for the machine's wildcard
+  challenge_expires_at INTEGER,                   -- exclusive expiry in Unix seconds
   applied_statement_head TEXT,                    -- last head this enrollment acknowledged after local verification
   forwarding_region TEXT,                         -- continent of the last authenticated Worker listener, cleared on key replacement
   registered_at      INTEGER NOT NULL DEFAULT (unixepoch()),
@@ -320,6 +323,8 @@ CREATE TABLE trust_statements (
 CREATE UNIQUE INDEX idx_trust_statements_opening ON trust_statements(user_id)
   WHERE previous_hash IS NULL;
 ```
+
+**Delegated DNS.** Enabling Remote Control records the [machine label](../contracts/remote-control-payloads.md). Only a native relay serving the delegated zone accepts `machine.certificateChallenge.update`. Its account writer checks the machine’s own live sign-in, enabled enrollment and signature over the machine ID and challenge value before replacing the proof in the same transaction. DNS rechecks enrollment and excludes the proof at its five-minute expiry, even if the expired value remains in the row. Disabling Remote Control, replacing the key or restoring a backup clears all three fields. Removing the machine deletes the row.
 
 **Revocation progress.** The machine's signed `machine.statement.acknowledge` advances only its own enrollment in chain order. A revoked device lists the machines enrolled at revocation whose acknowledgements have yet to reach that statement. Neither registration nor a successful read clears it. Replacing the machine key clears the prior acknowledgement.
 

@@ -185,6 +185,9 @@ CREATE TABLE machines (
   platform           TEXT NOT NULL,
   service_version    TEXT NOT NULL,
   remote_control     INTEGER NOT NULL DEFAULT 0 CHECK(remote_control IN (0, 1)),
+  zone_label         TEXT UNIQUE,
+  challenge_value    TEXT,
+  challenge_expires_at INTEGER,
   applied_statement_head TEXT,
   forwarding_region TEXT,
   registered_at      INTEGER NOT NULL DEFAULT (unixepoch()),
@@ -504,7 +507,7 @@ mod file {
     use std::sync::{Arc, Mutex, PoisonError};
 
     use rusqlite::types::{ToSqlOutput, Value, ValueRef};
-    use rusqlite::{Connection, ToSql, params_from_iter};
+    use rusqlite::{Connection, OpenFlags, ToSql, params_from_iter};
     use serde::de::DeserializeOwned;
 
     use super::{AccountStore, AccountStoreError, SharedAccountStore, SqlValue, apply_schema};
@@ -515,10 +518,21 @@ mod file {
     /// Opens the account's SQLite file, creating it when absent, with every `REFERENCES` enforced,
     /// and builds the schema when the file holds none.
     pub fn open_account_file(path: &Path) -> Result<Connection, AccountStoreError> {
-        let connection = Connection::open(path)?;
+        let connection = open_file(path, OpenFlags::default())?;
+        apply_schema(&connection)?;
+        Ok(connection)
+    }
+
+    /// Open an account file with the same settings for the writer and online backup.
+    /// Only the writer can create a database or apply the schema.
+    pub(crate) fn open_file(
+        path: &Path,
+        flags: OpenFlags,
+    ) -> Result<Connection, AccountStoreError> {
+        let connection =
+            Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.pragma_update(None, "cache_size", -CACHE_KIB)?;
-        apply_schema(&connection)?;
         Ok(connection)
     }
 
@@ -773,6 +787,8 @@ mod object {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use file::open_account_file;
+#[cfg(all(feature = "self-host", not(target_arch = "wasm32")))]
+pub(crate) use file::open_file;
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) use object::AccountObjectStore;

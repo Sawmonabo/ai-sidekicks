@@ -4,6 +4,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::canonical_json::{CanonicalBytes, CanonicalizationRefusal, canonicalize_json};
 use crate::device::AppVersion;
 use crate::machine::id::MachineId;
 use crate::method::methods;
@@ -13,11 +14,9 @@ use crate::trust_statement::{
     TrustStatementHash,
 };
 use crate::typescript::{Definition, TypeScriptModule};
+use crate::wire::base64::Base64Array;
 use crate::wire::text::pattern_text;
 use crate::wire::{NullableSchema, nullable};
-
-/// The longest DNS name, per RFC 1035.
-const DNS_NAME_MAX_LEN: usize = 253;
 
 /// The service registers only while signed in and permitted to connect. Sign-in supplies the
 /// initial name and only a signed rename can change it.
@@ -99,29 +98,32 @@ pub struct MachineRemoveRequest {
 }
 
 pattern_text! {
-    /// A challenge record's name: `_acme-challenge.` and then a lower-case domain of two labels or
-    /// more, within the DNS name bound, so the request can never write any other record.
-    pub struct CertificateChallengeName(
-        "^_acme-challenge\\.(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+\
-         [a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
-        max = DNS_NAME_MAX_LEN
-    );
-
     /// A challenge record's value: the 43 base64url characters of a SHA-256 digest.
     pub struct CertificateChallengeValue("^[A-Za-z0-9_-]{43}$");
 }
 
-/// The TXT record an ACME DNS challenge asks for: its name, under `_acme-challenge.`, and its
-/// value. The relay writes it only for a machine that proves its key, and only for the minutes of
-/// the challenge.
+/// A machine's short-lived DNS-01 proof. Only the relay derives its record name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct MachineCertificateChallengeUpdateRequest {
-    /// The record's name.
-    pub name: CertificateChallengeName,
-    /// The record's value.
-    pub value: CertificateChallengeValue,
+    /// The machine on whose behalf the daemon calls.
+    pub machine_id: MachineId,
+    /// The TXT value supplied by the ACME client.
+    pub challenge_value: CertificateChallengeValue,
+    /// The enrolled identity key's Ed25519 signature over [`challenge_bytes`].
+    pub machine_signature: Base64Array<64>,
+}
+
+/// The exact unsigned members covered by the machine and verified by the relay.
+pub fn challenge_bytes(
+    machine_id: &MachineId,
+    challenge_value: &CertificateChallengeValue,
+) -> Result<CanonicalBytes, CanonicalizationRefusal> {
+    canonicalize_json(&serde_json::json!({
+        "machineId": machine_id,
+        "challengeValue": challenge_value,
+    }))
 }
 
 methods! {
@@ -192,7 +194,6 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<MachineStatementAcknowledgeRequest>(),
         Definition::read::<MachineRenameRequest>(),
         Definition::read::<MachineRemoveRequest>(),
-        Definition::read::<CertificateChallengeName>(),
         Definition::read::<CertificateChallengeValue>(),
         Definition::read::<MachineCertificateChallengeUpdateRequest>(),
     ],
@@ -205,19 +206,21 @@ mod tests {
     use rstest::rstest;
 
     use super::MachineCertificateChallengeUpdateRequest;
+    use crate::machine::zone::MachineZone;
+    use crate::wire::base64::Base64Array;
 
     const DIGEST: &str = "n4bQgYhMfWWaL-qgxVrQFaO_TxsrC4Is0V1sFbDwCgg";
-    const NAME: &str = "_acme-challenge.machine.example.com";
+    const NAME: &str = "machine.example.com";
 
-    /// Three labels of 63 and one of 45 make a name of exactly 253 code points.
+    /// Three full labels and one of 12 just fit alongside the machine and challenge labels.
     fn name_of_last_label(last_label_len: usize) -> String {
         let labels = ["a".repeat(63), "b".repeat(63), "c".repeat(63)].join(".");
-        format!("_acme-challenge.{labels}.{}", "d".repeat(last_label_len))
+        format!("{labels}.{}", "d".repeat(last_label_len))
     }
 
     #[rstest]
     #[case::challenge_record(NAME.to_owned(), DIGEST.to_owned(), true)]
-    #[case::past_the_dns_bound(name_of_last_label(46), DIGEST.to_owned(), false)]
+    #[case::past_the_dns_bound(name_of_last_label(13), DIGEST.to_owned(), false)]
     #[case::other_record("_dmarc.example.com".to_owned(), DIGEST.to_owned(), false)]
     #[case::trailing_line(format!("{NAME}\n"), DIGEST.to_owned(), false)]
     #[case::label_over_63(NAME.replace("machine", &"a".repeat(64)), DIGEST.to_owned(), false)]
@@ -228,8 +231,15 @@ mod tests {
         #[case] value: String,
         #[case] is_accepted: bool,
     ) {
-        let request = serde_json::json!({ "name": name, "value": value });
+        let request = serde_json::json!({
+            "machineId": "machine",
+            "challengeValue": value,
+            "machineSignature": Base64Array::new([0; 64])
+        });
         let parsed = serde_json::from_value::<MachineCertificateChallengeUpdateRequest>(request);
-        assert_eq!(parsed.is_ok(), is_accepted);
+        assert_eq!(
+            parsed.is_ok_and(|request| MachineZone::new(&request.machine_id, &name).is_some()),
+            is_accepted
+        );
     }
 }

@@ -1,7 +1,6 @@
 //! Compose uses the shared no-redirect, single-attempt client. The addresses
 //! approved by this lookup are the exact addresses handed to the connector.
 
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,6 +10,7 @@ use sidekicks_std::outbound_http::{KeptOutboundClient, read_capped_body};
 use url::{Host, Url};
 
 use super::delivery::{Delivery, Reply};
+use crate::server::public_destination;
 
 /// HTTP/2 connections can be reused across sends, with no automatic retries.
 static CLIENT: KeptOutboundClient =
@@ -60,34 +60,6 @@ impl Resolve for PublicLookup {
             }
             Ok(Box::new(public) as Addrs)
         })
-    }
-}
-
-/// Only ordinary public unicast addresses. In particular, reject transition
-/// prefixes carrying embedded destinations, local metadata and test networks.
-fn public_destination(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            let [a, b, c, _] = ip.octets();
-            !ip.is_private()
-                && !ip.is_loopback()
-                && !ip.is_link_local()
-                && !ip.is_documentation()
-                && !matches!(a, 0 | 224..=255)
-                && !matches!(
-                    (a, b, c),
-                    (100, 64..=127, _) | (192, 0, 0) | (192, 88, 99) | (198, 18..=19, _)
-                )
-                && ip.octets() != [168, 63, 129, 16]
-        }
-        IpAddr::V6(ip) => {
-            let [a, b, ..] = ip.segments();
-            matches!(a, 0x2000..=0x3fff)
-                && !matches!(
-                    (a, b),
-                    (0x2001, 0..=0x1ff | 0xdb8) | (0x2002, _) | (0x3fff, 0..=0xfff)
-                )
-        }
     }
 }
 

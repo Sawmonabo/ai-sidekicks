@@ -5,7 +5,10 @@
 //! Each machine binary WebSocket message is kind (one byte), route (16 UUID bytes in network
 //! order), then its entire body. An Open carries the authenticated PeerId as UTF-8 JSON, a Data
 //! carries a single opaque channel message and a Close carries no bytes or one wire refusal.
-//! The route ends at Close or displacement. Replies for an ended route go nowhere.
+//! The native server-name router instead opens a TLS stream with a two-byte port in network
+//! order. The route ends at Close or displacement. Replies for an ended route go nowhere.
+
+use std::num::NonZeroU16;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -38,6 +41,10 @@ pub const CHANNEL_REFUSED: u16 = 4003;
 const OPEN: u8 = 1;
 const DATA: u8 = 2;
 const CLOSE: u8 = 3;
+const PORT_OPEN: u8 = 4;
+
+/// Cap the outstanding browser connections multiplexed by one listener.
+pub const PORT_ROUTE_LIMIT: usize = 128;
 const HEADER_BYTES: usize = 1 + 16;
 // Accommodates 256 code points, including JSON escape sequences, plus the tagged object.
 const MAX_OPEN_BYTES: usize = 4096;
@@ -56,17 +63,19 @@ pub struct Route(Uuid);
 
 /// One frame on the machine's connection.
 pub struct Envelope {
-    /// The device socket for this message.
+    /// The socket for this message.
     pub route: Route,
     /// What the sender is forwarding.
     pub body: Body,
 }
 
-/// Only the forwarding service can send Open. Other messages travel in both directions.
+/// Only the forwarding service can open a route. Other messages travel in both directions.
 pub enum Body {
     /// Select the authenticated peer once, for this route only.
     Open(PeerId),
-    /// One whole channel message.
+    /// A native TLS stream with no peer identity. The machine authenticates the browser.
+    PortOpen(NonZeroU16),
+    /// One whole channel message or a fragment of the browser's TLS stream.
     Data(Bytes),
     /// Retire this route, optionally carrying a public channel refusal.
     Close(Option<RefusalCode>),
@@ -119,6 +128,14 @@ impl Envelope {
         }
     }
 
+    /// Give an incoming browser stream its own route on the machine socket.
+    pub fn open_port(port: NonZeroU16) -> Self {
+        Self {
+            route: Route(mint_uuid_v7()),
+            body: Body::PortOpen(port),
+        }
+    }
+
     /// Read a whole machine message, refusing malformed routes, bodies and unknown controls.
     pub fn decode(mut bytes: Bytes) -> Result<Self, EnvelopeError> {
         if !(HEADER_BYTES..=MAX_ENVELOPE_BYTES).contains(&bytes.len()) {
@@ -131,6 +148,9 @@ impl Envelope {
                 let peer = parse_received(&bytes, vec![])
                     .map_err(|error| EnvelopeError::Peer(Box::new(error)))?;
                 Body::Open(peer)
+            }
+            PORT_OPEN if bytes.len() == 2 => {
+                Body::PortOpen(NonZeroU16::new(bytes.get_u16()).ok_or(EnvelopeError::Invalid)?)
             }
             DATA if !bytes.is_empty() => Body::Data(bytes),
             CLOSE if bytes.is_empty() => Body::Close(None),
@@ -156,6 +176,7 @@ impl Envelope {
                 }
                 (OPEN, bytes)
             }
+            Body::PortOpen(port) => (PORT_OPEN, Bytes::copy_from_slice(&port.get().to_be_bytes())),
             Body::Data(bytes) => {
                 if bytes.is_empty() || bytes.len() > CHANNEL_MESSAGE_BYTES {
                     return Err(EnvelopeError::Invalid);

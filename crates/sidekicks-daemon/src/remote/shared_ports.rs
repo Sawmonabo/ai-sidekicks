@@ -198,6 +198,19 @@ impl SharedPorts {
         Ok(())
     }
 
+    /// A list change only. Watching for certificate demand starts no listener discovery.
+    pub(crate) fn listed(&self) -> watch::Receiver<Arc<[Port]>> {
+        lock(&self.list).listed.subscribe()
+    }
+
+    // Keep this exact share through authorization and connect. Removing and re-adding
+    // the same number makes a new grant, even on the same loopback address.
+    fn share(&self, port: Port) -> Option<Arc<SharedPort>> {
+        let list = lock(&self.list);
+        list.position(port)
+            .map(|index| Arc::clone(&list.ports[index]))
+    }
+
     /// Opens a connection to `port`'s server on this machine's loopback, when the port is shared;
     /// its close signal fires when the port stops being shared, a stop that lands during the dial
     /// included. Fails with [`SharedPortConnectError::NotShared`] for an unlisted port, which is
@@ -206,12 +219,7 @@ impl SharedPorts {
         &self,
         port: Port,
     ) -> Result<SharedPortConnection, SharedPortConnectError> {
-        let shared = {
-            let list = lock(&self.list);
-            list.position(port)
-                .map(|index| Arc::clone(&list.ports[index]))
-        };
-        let Some(shared) = shared else {
+        let Some(shared) = self.share(port) else {
             tracing::info!(
                 port = port.get(),
                 "a connection to a port that is not shared was refused"

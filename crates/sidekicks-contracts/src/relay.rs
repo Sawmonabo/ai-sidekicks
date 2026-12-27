@@ -33,7 +33,7 @@ static HOSTNAME_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(HOSTNAME_PATTERN).expect("the host name pattern is a valid regex"));
 
 /// The longest host name, its optional final dot aside.
-const HOSTNAME_MAX_LEN: usize = 253;
+pub(crate) const HOSTNAME_MAX_LEN: usize = 253;
 
 /// A DNS host name: labels of letters, digits and inner hyphens, at most 253 characters before an
 /// optional final dot.

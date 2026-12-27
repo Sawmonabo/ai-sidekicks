@@ -140,7 +140,7 @@ impl Connection {
         if self.pair.listener() {
             let Envelope { route, body } = Envelope::decode(bytes)?;
             match body {
-                Body::Open(_) => Err(EnvelopeError::Invalid),
+                Body::Open(_) | Body::PortOpen(_) => Err(EnvelopeError::Invalid),
                 Body::Close(reason) => Ok(Transfer::Close(
                     route,
                     reason.map_or(End::Closed, End::Refused),

@@ -90,11 +90,16 @@ pub async fn rate_limit<A: AdmissionCheck>(
 /// IPv6 address as its IPv4 address, and any other IPv6 address by its /64, so a host cannot step
 /// around its count across the addresses one network hands it; `None` when it is no address.
 pub(crate) fn canonicalize_identity(source_address: &str) -> Option<String> {
-    match IpAddr::from_str(source_address).ok()?.to_canonical() {
-        IpAddr::V4(address) => Some(address.to_string()),
+    IpAddr::from_str(source_address).ok().map(source_group)
+}
+
+/// HTTP, DNS and STUN group mapped IPv4 and each IPv6 /64 identically.
+pub(crate) fn source_group(ip: IpAddr) -> String {
+    match ip.to_canonical() {
+        IpAddr::V4(address) => address.to_string(),
         IpAddr::V6(address) => {
             let network = Ipv6Addr::from_bits(address.to_bits() & !u128::from(u64::MAX));
-            Some(format!("{network}/64"))
+            format!("{network}/64")
         }
     }
 }
