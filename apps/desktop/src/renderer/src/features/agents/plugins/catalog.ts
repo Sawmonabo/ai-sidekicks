@@ -28,25 +28,6 @@ export interface ListedPlugin extends PluginSummary {
   readonly carries?: PluginCatalogEntry["carries"];
 }
 
-/** A terminal refresh wins over installation flags in older catalog pages. */
-export function listedPlugin(
-  entry: PluginCatalogEntry,
-  installed: ReadonlyMap<string, PluginSummary> | undefined,
-): ListedPlugin {
-  if (!installed) return entry;
-  const current = installed.get(entry.id);
-  if (current)
-    return {
-      ...current,
-      section: entry.section,
-      carries: entry.carries,
-      description: current.description || entry.description,
-    };
-  if (!entry.installed) return entry;
-  const { loadError: _error, ...available } = entry;
-  return { ...available, installed: false };
-}
-
 /** The counts a row carries even while closed. A provider may supply none. */
 export function carriedCounts(carries: ListedPlugin["carries"]): string {
   if (!carries) return "";

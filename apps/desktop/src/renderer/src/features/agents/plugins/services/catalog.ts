@@ -1,30 +1,85 @@
-import type { PluginCatalogListResponse } from "@ai-sidekicks/contracts/plugin";
+import type {
+  PluginCatalogListResponse,
+  PluginInstalledListResponse,
+} from "@ai-sidekicks/contracts/plugin";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
+import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 
 /** A short stretch of cards. Tall windows request several stretches at once. */
 export const PLUGINS_PER_PAGE = 8;
 
-/** A query applies to the whole provider catalog, including pages outside the window. */
-export function readPluginCatalog(
+/** Even when one list fails, show the other and identify the failed read. */
+export interface Listing {
+  readonly first: PluginCatalogListResponse | undefined;
+  readonly catalogFailure: ExtendedRefusal | undefined;
+  readonly installedFailure: ExtendedRefusal | undefined;
+}
+
+/** Read the terminal first, so every page uses the same installation state. */
+export async function readListing(
+  bridge: PlatformBridge,
+  provider: ProviderId,
+  signal: AbortSignal,
+  forceRefetch: boolean,
+): Promise<DaemonReply<Listing>> {
+  const installed = await callDaemon(
+    bridge,
+    "plugin.installed.list",
+    { provider, limit: PLUGINS_PER_PAGE },
+    { signal },
+  );
+  const catalog = await callDaemon(
+    bridge,
+    "plugin.catalog.list",
+    { provider, limit: PLUGINS_PER_PAGE, ...(forceRefetch && { forceRefetch: true }) },
+    { signal },
+  );
+  return {
+    status: "served",
+    value: {
+      first:
+        catalog.status === "served"
+          ? catalog.value
+          : installed.status === "served"
+            ? installedPage(installed.value)
+            : undefined,
+      catalogFailure: catalog.status === "refused" ? catalog.refusal : undefined,
+      installedFailure: installed.status === "refused" ? installed.refusal : undefined,
+    },
+  };
+}
+
+/** Apply a query to the same listing, even on the installed-only fallback. */
+export async function readPluginCatalog(
   bridge: PlatformBridge,
   provider: ProviderId,
   query: string,
   offset: number,
   signal: AbortSignal,
-  forceRefetch = false,
+  listing: Listing,
 ): Promise<DaemonReply<PluginCatalogListResponse>> {
-  return callDaemon(
+  const page = { provider, offset, limit: PLUGINS_PER_PAGE, ...(query && { query }) };
+  if (!listing.catalogFailure) return callDaemon(bridge, "plugin.catalog.list", page, { signal });
+  const result = await callDaemon(
     bridge,
-    "plugin.catalog.list",
-    {
-      provider,
-      offset,
-      limit: PLUGINS_PER_PAGE,
-      ...(query && { query }),
-      ...(forceRefetch && { forceRefetch: true }),
-    },
+    "plugin.installed.list",
+    { ...page, reuse: true },
     { signal },
   );
+  return result.status === "refused"
+    ? result
+    : { status: "served", value: installedPage(result.value) };
+}
+
+function installedPage({ plugins, total }: PluginInstalledListResponse): PluginCatalogListResponse {
+  return {
+    plugins: plugins.map((row) => ({ ...row, section: "catalog" })),
+    total,
+    marketplaces: [],
+    marketplaceTotal: 0,
+    sharedWithMeTotal: 0,
+    workspaceTotal: 0,
+  };
 }

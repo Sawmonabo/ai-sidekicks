@@ -120,11 +120,6 @@ export function PluginRow({
       </div>
       {plugin.loadError && <LoadError reason={plugin.loadError} />}
       {pending && !change && <span className="meridian-plugins__note">Applying changes…</span>}
-      {checking && (
-        <span className="meridian-plugins__note">
-          Changes are paused until the installed plugins load.
-        </span>
-      )}
       {receipt && (
         <AnnouncedLine
           element="div"

@@ -1,6 +1,5 @@
-import { memo, useCallback, useMemo, useRef, useState } from "react";
-import { foldName } from "@ai-sidekicks/contracts/name-fold";
-import type { PluginCatalogListResponse, PluginSummary } from "@ai-sidekicks/contracts/plugin";
+import { memo, useCallback, useRef, useState } from "react";
+import type { PluginSummary } from "@ai-sidekicks/contracts/plugin";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
@@ -9,21 +8,20 @@ import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { useGenerationLatch } from "#renderer/hooks/useGenerationLatch.js";
 import { useRowVisibility } from "#renderer/hooks/useRowVisibility.js";
-import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { structuralKey } from "#renderer/lib/structural-key.js";
-import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { type ListedPlugin, type PluginChangeReply } from "./catalog.js";
 import { PluginRefusal } from "./components/PluginRefusal.js";
 import { PluginRow } from "./PluginRow.js";
 import { CatalogPage, PluginPages } from "./CatalogPage.js";
+import { useCatalogPage } from "./hooks/useCatalogPage.js";
 import { PluginVisibility, PageVisibility } from "./hooks/usePluginDetails.js";
 import { usePluginList } from "./hooks/usePluginList.js";
 import { MarketplaceList } from "./marketplaces/MarketplaceList.js";
-import { readPluginCatalog } from "./services/catalog.js";
+import { type Listing, readListing } from "./services/catalog.js";
 
 interface ProviderCatalogProps {
   readonly provider: ProviderId;
@@ -32,8 +30,6 @@ interface ProviderCatalogProps {
   readonly revision: number;
   readonly onRefresh: (provider: ProviderId) => void;
 }
-
-type CatalogReply = DaemonReply<PluginCatalogListResponse>;
 
 /** Keep the installed list usable even if the catalog fails. */
 export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> = memo(
@@ -50,38 +46,28 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
     const observe = useRowVisibility(".meridian-plugins__scroll");
     const observePages = useRowVisibility(".meridian-plugins__scroll", true);
     const [installRevision, setInstallRevision] = useState(0);
-    const catalogRevision = revision + installRevision;
     const requestedRefresh = useRef(0);
-    const { value: catalog } = useSubjectRead<
-      CatalogReply,
-      { reply: CatalogReply; revision: number } | undefined
-    >(
-      bridge,
-      structuralKey([provider, search]),
-      (_key, signal) => {
-        // Only the first read after an explicit refresh should contact the marketplace.
-        const force = requestedRefresh.current !== revision;
-        requestedRefresh.current = revision;
-        return readPluginCatalog(bridge, provider, search, 0, signal, force);
-      },
-      { unsettled: () => undefined, settled: (reply) => ({ reply, revision: catalogRevision }) },
-      catalogRevision,
-    );
-    const reply = catalog?.reply;
-    const first = reply?.status === "served" ? reply.value : undefined;
-    const refreshing = catalog?.revision !== catalogRevision;
     const [marketplaceFailure, setMarketplaceFailure] = useState<ExtendedRefusal>();
     const { state, read } = usePluginList(
       structuralKey([provider, String(revision), String(installRevision)]),
-      (signal) => callDaemon(bridge, "plugin.installed.list", { provider }, { signal }),
+      (signal) => {
+        const force = requestedRefresh.current !== revision;
+        requestedRefresh.current = revision;
+        return readListing(bridge, provider, signal, force);
+      },
     );
-    // A failed refresh cannot undo a confirmed change or restore a stale catalog flag.
-    const [installed, setInstalled] = useState<PluginSummary[]>();
-    if (state.kind === "loaded" && state.value.plugins !== installed) {
-      setInstalled(state.value.plugins);
-    }
+    // Keep rows mounted while the refresh confirms the effect of a change.
+    const [listing, setListing] = useState<Listing>();
+    if (state.kind === "loaded" && state.value !== listing) setListing(state.value);
+    const { reply, retry } = useCatalogPage(provider, search, 0, search ? listing : undefined);
+    const first = search ? (reply?.status === "served" ? reply.value : undefined) : listing?.first;
+    const refreshing = state.kind === "not-loaded" || Boolean(search && listing?.first && !reply);
+    const known = state.kind === "loaded" && !state.value.installedFailure;
+    // A failed refresh cannot undo a confirmed installation or removal.
+    const [confirmed, setConfirmed] = useState<Listing>();
+    if (known && state.value !== confirmed) setConfirmed(state.value);
     const changes = useSubjectScopedState<ReadonlyMap<string, PluginSummary | undefined>>(
-      installed ?? bridge,
+      confirmed ?? bridge,
       undefined,
       () => new Map(),
     );
@@ -94,29 +80,7 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
     const [attempts, setAttempts] = useState<
       ReadonlyMap<string, { name: string; refusal?: ExtendedRefusal }>
     >(() => new Map());
-    const inventory = useMemo(() => {
-      if (!installed && !changes.value.size) return undefined;
-      const rows = new Map(installed?.map((row) => [row.id, row]));
-      for (const [id, row] of changes.value) {
-        if (row) rows.set(id, row);
-        else rows.delete(id);
-      }
-      return rows;
-    }, [installed, changes.value]);
-    const outside = useMemo(() => {
-      if (!inventory || !reply || refreshing) return [];
-      const needle = foldName(search);
-      const catalogIds = new Set(first?.catalogIds);
-      return Array.from(inventory.values()).filter(
-        (row) =>
-          !catalogIds.has(row.id) &&
-          (!search ||
-            [row.displayName, row.name, row.description, row.marketplace].some((word) =>
-              foldName(word).includes(needle),
-            )),
-      );
-    }, [inventory, reply, first, search, refreshing]);
-    const total = (first?.total ?? 0) + outside.length;
+    const total = first?.total ?? 0;
     const refreshInstalled = (): void => read.refresh("user-request");
     function dismiss(id: string): void {
       setAttempts((previous) => {
@@ -155,20 +119,26 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
       // Only an inventory requested after this reply can decide whether to offer it again.
       setInstallRevision((current) => current + 1);
     }
-    function renderRow(plugin: ListedPlugin, position: number): React.JSX.Element {
+    function renderRow(entry: ListedPlugin, position: number): React.JSX.Element {
+      const confirmedRow = changes.value.get(entry.id);
+      const plugin = !changes.value.has(entry.id)
+        ? entry
+        : confirmedRow
+          ? { ...entry, ...confirmedRow }
+          : removed(entry);
       const attempt = attempts.get(plugin.id);
       return (
         <PluginRow
           key={structuralKey([plugin.id, String(plugin.accountScoped)])}
           plugin={plugin}
-          revision={revision}
+          revision={revision + installRevision}
           position={position}
           total={total}
           submission={{
             registerQuestion,
             refusal: attempt?.refusal,
             pending: attempt !== undefined && !attempt.refusal,
-            checking: attempt?.refusal !== undefined && state.kind !== "loaded",
+            checking: !known,
             submit: (send) => submit(plugin, send),
           }}
           onDismiss={() => dismiss(plugin.id)}
@@ -182,24 +152,33 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
           {total > 0 && !refreshing && (
             <span className="meridian-plugins__note">{formatCount(total)}</span>
           )}
-          {refreshing || state.kind === "not-loaded" ? (
+          {refreshing ? (
             <LoadingNotice placement="inline" clock={clock} title={`Loading ${name} plugins…`} />
           ) : null}
           <button
             type="button"
             className="meridian-clickable-word"
             aria-label={`Refresh ${name} catalog`}
-            disabled={refreshing || state.kind === "not-loaded"}
+            disabled={refreshing}
             onClick={() => onRefresh(provider)}
           >
             Refresh catalog
           </button>
         </div>
-        {!refreshing && reply?.status === "refused" && (
-          <PluginRefusal refusal={reply.refusal} retry={() => onRefresh(provider)} />
+        {state.kind === "loaded" && state.value.catalogFailure && (
+          <PluginRefusal refusal={state.value.catalogFailure} retry={() => onRefresh(provider)} />
+        )}
+        {state.kind === "loaded" && state.value.installedFailure && (
+          <PluginRefusal refusal={state.value.installedFailure} retry={refreshInstalled} />
         )}
         {state.kind === "failed" && (
           <PluginRefusal refusal={state.refusal} retry={refreshInstalled} />
+        )}
+        {reply?.status === "refused" && <PluginRefusal refusal={reply.refusal} retry={retry} />}
+        {state.kind === "loaded" && state.value.installedFailure && first && (
+          <p className="meridian-plugins__note">
+            Changes are paused until the installed plugins load.
+          </p>
         )}
         {marketplaceFailure && (
           <PluginRefusal
@@ -207,10 +186,13 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
             onDismiss={() => setMarketplaceFailure(undefined)}
           />
         )}
-        {!refreshing && reply?.status === "served" && (
+        {first && listing && first.marketplaceTotal > 0 && (
           <MarketplaceList
             provider={provider}
-            marketplaces={reply.value.marketplaces}
+            key={search}
+            first={first}
+            listing={listing}
+            search={search}
             onSettled={(failure) => {
               setMarketplaceFailure(failure);
               onRefresh(provider);
@@ -223,20 +205,26 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
               <strong>{failure.name}</strong>
               <PluginRefusal
                 refusal={failure.refusal}
-                onDismiss={state.kind === "loaded" ? () => dismiss(id) : undefined}
+                onDismiss={known ? () => dismiss(id) : undefined}
               />
             </div>
           ),
         )}
-        {!refreshing && total === 0 && reply?.status === "served" && state.kind === "loaded" && (
+        {!refreshing && first && total === 0 && first.marketplaceTotal === 0 && known && (
           <p className="meridian-plugins__note">
-            {search ? "Nothing in this catalog matches." : "No plugins in this catalog."}
+            {listing?.catalogFailure
+              ? search
+                ? "No installed plugins match."
+                : "No plugins installed."
+              : search
+                ? "Nothing in this catalog matches."
+                : "No plugins in this catalog."}
           </p>
         )}
         <PluginVisibility value={observe}>
-          <StandingContent isOpening={!reply || state.kind === "not-loaded"}>
+          <StandingContent isOpening={refreshing}>
             <PageVisibility value={observePages}>
-              {catalog && first && (
+              {listing && first && (
                 <PluginPages count={first.total}>
                   {(offset, blockSize) => (
                     <CatalogPage
@@ -245,27 +233,12 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
                       offset={offset}
                       blockSize={blockSize}
                       search={search}
-                      revision={catalog.revision}
-                      installed={inventory}
+                      listing={listing}
                       renderRow={renderRow}
                     />
                   )}
                 </PluginPages>
               )}
-              <PluginPages count={outside.length}>
-                {(offset, _blockSize, end) => (
-                  <ul className="meridian-plugins__rows">
-                    {outside
-                      .slice(offset, end)
-                      .map((row, index) =>
-                        renderRow(
-                          { ...row, section: "catalog" },
-                          (first?.total ?? 0) + offset + index,
-                        ),
-                      )}
-                  </ul>
-                )}
-              </PluginPages>
             </PageVisibility>
           </StandingContent>
         </PluginVisibility>
@@ -273,3 +246,8 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
     );
   },
 );
+
+function removed(entry: ListedPlugin): ListedPlugin {
+  const { loadError: _error, ...row } = entry;
+  return { ...row, installed: false };
+}

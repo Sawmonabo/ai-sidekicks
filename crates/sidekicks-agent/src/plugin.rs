@@ -8,10 +8,10 @@ use std::sync::Arc;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::plugin::{
     PluginAppListRequest, PluginAppListResponse, PluginInstallRequest, PluginInstallResponse,
-    PluginInstalledListRequest, PluginInstalledListResponse, PluginMarketplaceAddRequest,
-    PluginMarketplaceAddResponse, PluginMarketplaceRemoveRequest, PluginMarketplaceRemoveResponse,
-    PluginOptionValues, PluginOptionsResponse, PluginOptionsUpdateRequest, PluginReadResponse,
-    PluginRef, PluginSummary, PluginToken, PluginUninstallResponse,
+    PluginMarketplaceAddRequest, PluginMarketplaceAddResponse, PluginMarketplaceRemoveRequest,
+    PluginMarketplaceRemoveResponse, PluginOptionValues, PluginOptionsResponse,
+    PluginOptionsUpdateRequest, PluginReadResponse, PluginRef, PluginSummary, PluginToken,
+    PluginUninstallResponse,
 };
 use sidekicks_contracts::provider::account::record::{
     ProviderAccount, ProviderAccountNotification as Notification, ProviderSignInOutcome,
@@ -304,32 +304,6 @@ impl PluginLibrary {
         let driver = self.providers.lookup(&request.provider)?;
         let _hold = self.operations.acquire(request.provider).await;
         Ok(plugins(&driver)?.read(request.id).await?)
-    }
-
-    /// Reads the provider's installed state, including changes made in a terminal.
-    pub async fn installed(
-        &self,
-        request: PluginInstalledListRequest,
-    ) -> Result<PluginInstalledListResponse, HandlerError> {
-        let mut rows = Vec::new();
-        let ids = request.provider.map_or_else(
-            || {
-                self.providers
-                    .drivers()
-                    .filter(|(_, driver)| driver.plugins().is_some())
-                    .map(|(id, _)| id.clone())
-                    .collect()
-            },
-            |id| vec![id],
-        );
-        for id in ids {
-            let driver = self.providers.lookup(&id)?;
-            let _hold = self.operations.acquire(id.clone()).await;
-            let provider = plugins(&driver)?;
-            let inventory = PluginInventory::Browser(provider.browser_guest().await?);
-            rows.extend(self.publish(&id, provider, inventory, false, None).await?);
-        }
-        Ok(PluginInstalledListResponse { plugins: rows })
     }
 
     /// Configures and publishes an installation under the same hold, then returns the actual row.

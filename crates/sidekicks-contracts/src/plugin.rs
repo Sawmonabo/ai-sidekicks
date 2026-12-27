@@ -175,7 +175,7 @@ pub struct PluginCatalogListRequest {
 pub struct PluginCatalogListResponse {
     /// The page.
     pub plugins: Vec<PluginCatalogEntry>,
-    /// The provider's marketplaces, even when no rows match the query.
+    /// The same page range in the provider's matching marketplaces, including empty ones.
     pub marketplaces: Vec<PluginMarketplace>,
     /// Matches across all sections, including those outside this page.
     pub total: SafeInt<0>,
@@ -183,15 +183,8 @@ pub struct PluginCatalogListResponse {
     pub workspace_total: SafeInt<0>,
     /// Matches in Shared with me, after Workspace.
     pub shared_with_me_total: SafeInt<0>,
-    /// Installed ids in the unfiltered catalog, so the first page can distinguish installations
-    /// missing from the catalog from those on later pages. Omitted at nonzero offsets.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "Vec<PluginToken>")]
-    pub catalog_ids: Option<Vec<PluginToken>>,
+    /// Matching marketplaces, including those outside this page.
+    pub marketplace_total: SafeInt<0>,
 }
 
 /// One plugin, named by its provider and that provider's id for it: what `plugin.read` and
@@ -382,6 +375,38 @@ pub struct PluginInstalledListRequest {
     )]
     #[schemars(with = "ProviderId")]
     pub provider: Option<ProviderId>,
+    /// The typed filter.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "BoundedText<0, PROVIDER_WIRE_TOKEN_MAX_LEN>")]
+    pub query: Option<BoundedText<0, PROVIDER_WIRE_TOKEN_MAX_LEN>>,
+    /// How many matching plugins to skip. Defaults to zero.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<0>")]
+    pub offset: Option<SafeInt<0>>,
+    /// The maximum number of matching plugins to return.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "PluginCatalogLimit")]
+    pub limit: Option<PluginCatalogLimit>,
+    /// Reuse the current terminal read for paging and filtering an installed-only view.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "True")]
+    pub reuse: Option<True>,
 }
 
 /// The provider's installed plugins, including those installed in the terminal.
@@ -391,6 +416,8 @@ pub struct PluginInstalledListRequest {
 pub struct PluginInstalledListResponse {
     /// The plugins.
     pub plugins: Vec<PluginSummary>,
+    /// Matching installations before paging.
+    pub total: SafeInt<0>,
 }
 
 /// The two ways a person can name a marketplace. Only the folder goes through the chooser.

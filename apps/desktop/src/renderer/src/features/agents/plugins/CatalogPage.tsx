@@ -1,14 +1,13 @@
 import { useCallback, useContext, useState, type ReactNode } from "react";
-import type { PluginCatalogListResponse, PluginSummary } from "@ai-sidekicks/contracts/plugin";
+import type { PluginCatalogListResponse } from "@ai-sidekicks/contracts/plugin";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
-import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
-import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { listedPlugin, type ListedPlugin } from "./catalog.js";
+import type { ListedPlugin } from "./catalog.js";
 import { PluginRefusal } from "./components/PluginRefusal.js";
+import { useCatalogPage } from "./hooks/useCatalogPage.js";
 import { PageVisibility } from "./hooks/usePluginDetails.js";
-import { PLUGINS_PER_PAGE, readPluginCatalog } from "./services/catalog.js";
+import { type Listing, PLUGINS_PER_PAGE } from "./services/catalog.js";
 
 /** Reserve a scroll range for both marketplace and installed-only pages without mounting their rows. */
 export function PluginPages({
@@ -35,21 +34,15 @@ export function PluginPages({
 /** Page zero holds the section boundaries for every page in this search. */
 export function CatalogPage({
   blockSize,
-  revision,
   provider,
   first,
   search,
   offset,
-  installed,
+  listing,
   renderRow,
 }: PageProps): React.JSX.Element {
   const clock = useClock();
-  const bridge = usePlatformBridge();
-  const fetchPage = useCallback(
-    (signal: AbortSignal) => readPluginCatalog(bridge, provider, search, offset, signal),
-    [bridge, provider, search, offset],
-  );
-  const { reply, retry } = useDaemonRead(offset ? fetchPage : undefined, revision);
+  const { reply, retry } = useCatalogPage(provider, search, offset, offset ? listing : undefined);
   if (reply?.status === "refused") return <PluginRefusal refusal={reply.refusal} retry={retry} />;
   const page = offset === 0 ? first : reply?.value;
   if (!page) {
@@ -71,7 +64,7 @@ export function CatalogPage({
             : entry.section === "sharedWithMe" && position === sharedStart
               ? "Shared with me"
               : undefined;
-        const row = renderRow(listedPlugin(entry, installed), position);
+        const row = renderRow(entry, position);
         return heading === undefined
           ? row
           : [
@@ -85,16 +78,15 @@ export function CatalogPage({
   );
 }
 
-type RenderPage = (offset: number, blockSize: string | number, end: number) => ReactNode;
+type RenderPage = (offset: number, blockSize: string | number) => ReactNode;
 
 interface PageProps {
   readonly blockSize: number | string;
-  readonly revision: number;
   readonly provider: ProviderId;
   readonly first: PluginCatalogListResponse;
   readonly search: string;
   readonly offset: number;
-  readonly installed: ReadonlyMap<string, PluginSummary> | undefined;
+  readonly listing: Listing;
   readonly renderRow: (plugin: ListedPlugin, position: number) => ReactNode;
 }
 
@@ -133,7 +125,7 @@ function PageWindow({
       }}
     >
       {nearby || focused ? (
-        children(offset, blockSize, end)
+        children(offset, blockSize)
       ) : (
         <div aria-hidden="true" style={{ blockSize }} />
       )}

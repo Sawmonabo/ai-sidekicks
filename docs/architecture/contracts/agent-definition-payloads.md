@@ -451,7 +451,7 @@ interface PluginCatalogListResponse {
   total: number;
   workspaceTotal: number;
   sharedWithMeTotal: number;
-  catalogIds?: string[]; // installed entries in the full listing, returned with the first page
+  marketplaceTotal: number; // same offset and limit, counted separately from plugins
 }
 interface PluginRef {
   provider: ProviderId;
@@ -498,9 +498,14 @@ interface PluginUninstallResponse {
 }
 interface PluginInstalledListRequest {
   provider?: ProviderId;
+  query?: string;
+  offset?: number;
+  limit?: number;
+  reuse?: true; // page through the last inventory when the catalog is unavailable
 }
 interface PluginInstalledListResponse {
   plugins: PluginSummary[];
+  total: number;
 }
 // Only the host's native picker supplies a folder path.
 interface PluginMarketplaceAddRequest {

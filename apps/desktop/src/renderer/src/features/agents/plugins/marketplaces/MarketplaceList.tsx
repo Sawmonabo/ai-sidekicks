@@ -1,30 +1,78 @@
 import { useRef, useState } from "react";
-import type { PluginMarketplace } from "@ai-sidekicks/contracts/plugin";
+import type { PluginCatalogListResponse } from "@ai-sidekicks/contracts/plugin";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 
+import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { useInlineConfirm } from "#renderer/hooks/useInlineConfirm.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { useProviderName } from "#renderer/store/providers/hooks/useProviderName.js";
 
+import { PluginRefusal } from "../components/PluginRefusal.js";
+import { useCatalogPage } from "../hooks/useCatalogPage.js";
+import { type Listing, PLUGINS_PER_PAGE } from "../services/catalog.js";
+
 /** Include empty marketplaces. Only those the provider allows can be removed. */
 export function MarketplaceList({
   provider,
-  marketplaces,
+  first,
+  listing,
+  search,
   onSettled,
 }: {
   readonly provider: ProviderId;
-  readonly marketplaces: readonly PluginMarketplace[];
+  readonly first: PluginCatalogListResponse;
+  readonly listing: Listing;
+  readonly search: string;
   readonly onSettled: (failure: ExtendedRefusal | undefined) => void;
 }): React.JSX.Element | null {
   const [removing, setRemoving] = useState<string>();
   const trigger = useRef<HTMLButtonElement>(null);
-  if (!marketplaces.length) return null;
+  const clock = useClock();
+  const [start, setStart] = useState(0);
+  const offset = start < first.marketplaceTotal ? start : 0;
+  const { reply, retry } = useCatalogPage(provider, search, offset, offset ? listing : undefined);
+  const marketplaces =
+    offset === 0
+      ? first.marketplaces
+      : reply?.status === "served"
+        ? reply.value.marketplaces
+        : undefined;
   return (
     <div className="meridian-plugins__markets">
       <span>Marketplaces</span>
-      {marketplaces.map(({ name, removable }) => (
+      {first.marketplaceTotal > PLUGINS_PER_PAGE && (
+        <>
+          <button
+            type="button"
+            className="meridian-clickable-word"
+            aria-label="Previous marketplaces"
+            disabled={removing !== undefined || !offset}
+            onClick={() => setStart(offset - PLUGINS_PER_PAGE)}
+          >
+            Previous
+          </button>
+          <button
+            type="button"
+            className="meridian-clickable-word"
+            aria-label="Next marketplaces"
+            disabled={removing !== undefined || offset + PLUGINS_PER_PAGE >= first.marketplaceTotal}
+            onClick={() => setStart(offset + PLUGINS_PER_PAGE)}
+          >
+            Next
+          </button>
+        </>
+      )}
+      {reply?.status === "refused" ? (
+        <PluginRefusal refusal={reply.refusal} retry={retry} />
+      ) : (
+        !marketplaces && (
+          <LoadingNotice placement="inline" clock={clock} title="Loading marketplaces…" />
+        )
+      )}
+      {marketplaces?.map(({ name, removable }) => (
         <div key={name} className="meridian-plugins__market">
           <code>{name}</code>
           {removable && (
