@@ -7,10 +7,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::wire::text::NonEmptyText;
-use sidekicks_provider::driver::read_current_account;
 use sidekicks_provider::record_readers::{read_non_empty_string, read_non_empty_text};
 
-use crate::DESCRIPTOR;
 use crate::app_server_protocol::{
     ACCOUNT_VOICE_SETTINGS_READ_METHOD, AccountVoiceSettingsReadParams,
 };
@@ -18,6 +16,7 @@ use crate::auth_status::CODEX_ACCOUNT_READ_TIMEOUT;
 use crate::compaction::bound::project_may_override;
 use crate::config_read::{CodexConfigRead, read_codex_config};
 use crate::lifecycle::CodexDriver;
+use crate::service::command::catalog::CatalogLogin;
 use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
 
 #[derive(Deserialize)]
@@ -32,16 +31,18 @@ pub(super) async fn selected_name(
     driver: &CodexDriver,
     account: &ProviderAccountId,
 ) -> Option<NonEmptyText> {
-    let accounts = &driver.parts().ok()?.ports.provider_accounts;
-    let current = || read_current_account(accounts, DESCRIPTOR.provider_id());
-    if current().await.ok()? != *account {
-        return None;
-    }
     let service = driver.registry.live_account_service(account).await.ok()??;
     let connection = service.connection().ok()?;
-    // Keep the same login through the final account and service checks.
-    let _read = service.hold_payer(account, &connection).ok()?;
-    if service.is_coming_back() || service.dependencies().switching.held_login().is_some() {
+    // A display read must decline a changed home without requesting a restart.
+    let _read = service.hold_existing_payer(account, &connection).ok()?;
+    let unavailable = || {
+        service.personal_home_changed()
+            || service.is_coming_back()
+            || service.dependencies().switching.held_login().is_some()
+    };
+    // A pinned payer can differ from the default. A fresh sign-in can reuse the same ID.
+    let login = CatalogLogin::capture(&service, &connection).ok()?;
+    if unavailable() {
         return None;
     }
     let reply = connection
@@ -55,11 +56,10 @@ pub(super) async fn selected_name(
         .await
         .ok()?;
     let registered = driver.registry.live_account_service(account).await.ok()??;
-    if current().await.ok()? != *account
-        || !Arc::ptr_eq(&service, &registered)
+    if !Arc::ptr_eq(&service, &registered)
+        || login.verify(&service).is_err()
         || !service.serves_account_on(account, &connection)
-        || service.is_coming_back()
-        || service.dependencies().switching.held_login().is_some()
+        || unavailable()
     {
         return None;
     }

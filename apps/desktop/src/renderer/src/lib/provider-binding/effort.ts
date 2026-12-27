@@ -28,10 +28,11 @@ export class EffortHistory {
   }
 
   #for(scope: EffortScope): Partial<Record<SessionMode, string>> {
-    const key = JSON.stringify([scope.account, scope.conversation]);
+    // Only a draft needs the account to identify it. A conversation can change payers.
+    const draft = `draft:${scope.account}`;
+    const key = scope.conversation === undefined ? draft : `conversation:${scope.conversation}`;
     const held = this.#levels.get(key);
     if (held !== undefined) return held;
-    const draft = JSON.stringify([scope.account, undefined]);
     const levels = this.#levels.get(draft) ?? {};
     this.#levels.delete(draft);
     this.#levels.set(key, levels);
