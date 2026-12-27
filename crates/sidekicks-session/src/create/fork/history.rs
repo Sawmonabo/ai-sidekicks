@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::agent::tree::ChildHandle;
+use sidekicks_contracts::cloud::CloudTaskLink;
 use sidekicks_contracts::event::envelope::{HydratedSessionEvent, HydratedSessionEventContent};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
@@ -21,7 +22,9 @@ use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::restore::SnapshotId;
+use sidekicks_contracts::session::restore::{
+    SessionRestoreCompletedPayload, SessionRestoreTarget, SnapshotId,
+};
 use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -210,6 +213,12 @@ impl Prefix {
                 | SessionEvent::SessionPendingWorkingFolderChanged(_)
                 | SessionEvent::SessionWaitingChangesChanged(_)
                 | SessionEvent::SessionDamagedEventsSkipped(_)
+                | SessionEvent::CloudTaskCheckpointed(_)
+                | SessionEvent::CloudTaskUpdated(_)
+                | SessionEvent::SessionRestoreCompleted(SessionRestoreCompletedPayload {
+                    target: SessionRestoreTarget::BringBack { .. },
+                    ..
+                })
         ) {
             return Ok(());
         }
@@ -247,6 +256,15 @@ impl Prefix {
         )) = &mut event
         {
             *inherited_from_parent = Some(True::default());
+        }
+        // Keep the prompt out of the local conversation without copying the
+        // original session's task, account, provider URL or polling instructions.
+        if let SessionEvent::UserMessageSent(sent) = &mut event
+            && let Some(cloud) = &mut sent.cloud_task
+        {
+            *cloud = CloudTaskLink::Inherited {
+                inherited_from_parent: True::default(),
+            };
         }
         if let SessionEvent::PlanProposed(plan) = &mut event {
             // The copy inherits the plan and its artifact. Only the parent

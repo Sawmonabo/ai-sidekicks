@@ -212,24 +212,31 @@ pub enum CloudWork {
     Session(CloudSession),
 }
 
-/// The mark on a message sent to the provider's cloud, the one link between the message and its
-/// work: the work it started and the start's one record of the account every later read and
-/// bring-back of that work runs under.
+/// A cloud prompt belongs to its submitting session. Forks keep the prompt
+/// and its origin without the task id, account or permission to act on it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CloudTaskLink {
-    /// The work.
-    pub task_id: CloudTaskId,
-    /// The account it runs under.
-    pub provider_account_id: ProviderAccountId,
-    /// What to follow until a task first appears in its provider's list. Sessions need no poll.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "CloudTaskSubmission")]
-    pub submission: Option<CloudTaskSubmission>,
+#[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum CloudTaskLink {
+    /// The original submission. Later reads and applications use this account.
+    Submitted {
+        /// The work.
+        task_id: CloudTaskId,
+        /// The account it runs under.
+        provider_account_id: ProviderAccountId,
+        /// What to follow until the task first appears. Sessions need no poll.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "CloudTaskSubmission")]
+        submission: Option<CloudTaskSubmission>,
+    },
+    /// Historical context, including in a fork of a fork.
+    Inherited {
+        /// The agent never received this prompt as a local message.
+        inherited_from_parent: crate::wire::True,
+    },
 }
 
 /// A submitted task's launch details, so polling can resume even before its first report.

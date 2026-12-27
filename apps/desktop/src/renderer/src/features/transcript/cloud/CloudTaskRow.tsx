@@ -29,7 +29,7 @@ export function CloudTaskRow({
   session,
   messageCursor,
 }: {
-  readonly link: CloudTaskLink;
+  readonly link: Extract<CloudTaskLink, { readonly taskId: string }>;
   readonly messageCursor: string;
   readonly session: SessionStore;
 }): React.JSX.Element {

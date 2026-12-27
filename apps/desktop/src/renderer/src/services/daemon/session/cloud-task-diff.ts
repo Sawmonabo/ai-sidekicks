@@ -34,7 +34,7 @@ export async function readCloudTaskDiff(
     if (row && row.kind !== "rollbackBoundary" && row.type === USER_MESSAGE_EVENT_TYPE)
       link = cloudTaskLinkOf(row.payload);
   }
-  if (!link) return undefined;
+  if (!link || !("taskId" in link)) return undefined;
   return callDaemon(
     bridge,
     "cloud.task.diff.read",

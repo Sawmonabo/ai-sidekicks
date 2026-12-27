@@ -584,7 +584,8 @@ interface TurnTasksUpdate {
 // answers: the message `question.resolve` writes for a held question, and the taken message for a
 // non-waiting one. A question no message names is unanswered. Beside `answersQuestionId?` the same
 // row carries `cloudTask?`, which marks a message sent to the provider's cloud with
-// `cloud.task.start`: the agent never received it.
+// `cloud.task.start`. The agent never received it. A fork preserves this distinction with
+// `cloudTask: { inheritedFromParent: true }` without copying task identifiers or actions.
 
 // question.asked — the record the screen renders, registered in Spec-005's `interactiveRequest`
 // category, which owns the name and the census. A tool server's question and a workflow step

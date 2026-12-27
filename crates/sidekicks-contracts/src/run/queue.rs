@@ -571,8 +571,8 @@ pub struct UserMessageSentPayload {
     )]
     #[schemars(with = "PlanMessage")]
     pub plan_message: Option<PlanMessage>,
-    /// The cloud work it started and the account that runs it, on a message sent to the provider's
-    /// cloud, which the agent never received; absent on every other message.
+    /// A cloud prompt the agent never received. Only the submitting session
+    /// retains the work and its account. A fork retains just the origin.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

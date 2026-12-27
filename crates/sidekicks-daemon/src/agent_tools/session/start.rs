@@ -24,7 +24,6 @@ use sidekicks_contracts::session::directory::{
 };
 use sidekicks_contracts::session::event_cursor::{EventCursor, encode_event_cursor};
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::links::SessionLinkKind;
 use sidekicks_contracts::session::restore::SessionRestoreSkipReason;
 use sidekicks_contracts::session::tool::SessionToolUpdatedPayload;
 use sidekicks_contracts::wire::True;
@@ -156,11 +155,6 @@ impl SessionToolExecutor {
                     name: source.label(),
                 };
             }
-            links.push(CallbackToolSessionLink {
-                source_session_id: id,
-                target_session_id: session_id,
-                kind: SessionLinkKind::CopiedFrom,
-            });
             // Keep the fork's tree unless the caller expressly chooses another checkout.
             let tree = tree.filter(|_| {
                 request.worktree.is_none()

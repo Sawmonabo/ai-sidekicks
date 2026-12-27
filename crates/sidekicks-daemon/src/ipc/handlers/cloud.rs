@@ -531,7 +531,7 @@ impl CloudMethods {
                 answers_question_id: None,
                 answer_pages: None,
                 plan_message: None,
-                cloud_task: Some(CloudTaskLink {
+                cloud_task: Some(CloudTaskLink::Submitted {
                     task_id: task_id.clone(),
                     provider_account_id: account,
                     submission,

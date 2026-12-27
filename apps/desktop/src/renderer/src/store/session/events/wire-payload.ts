@@ -26,7 +26,7 @@ export function projectedPayload(row: ProjectedTranscriptRow): Readonly<Record<s
   return row.kind === "rollbackBoundary" ? NO_PAYLOAD : row.payload;
 }
 
-/** The service's durable link on a message sent to the provider's cloud. */
+/** The original task link or a fork’s history-only marker for a cloud prompt. */
 export function cloudTaskLinkOf(
   payload: Readonly<Record<string, unknown>>,
 ): CloudTaskLink | undefined {

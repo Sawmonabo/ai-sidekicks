@@ -63,7 +63,8 @@ interface AgentQueueItemCreateRequest {
   // A message sent to the provider's cloud is no send here: `cloud.task.start` writes its
   // `user.message.sent` row carrying `cloudTask` (`{taskId, providerAccountId, submission?}`), the one link
   // between the message and its task and the start's one record of the account the task runs
-  // under, and the agent never receives that message.
+  // under. The agent never receives the message. A fork retains the prompt with
+  // `cloudTask: { inheritedFromParent: true }` and no task, submission or account.
   // A draft speed applies only to this send's turn. Omission uses the agent's own level.
   // Codex also uses this field for Use standard after a flex-capacity failure. It sends the
   // level as turn/start.serviceTierForTurn. Claude Code applies a process override and restores

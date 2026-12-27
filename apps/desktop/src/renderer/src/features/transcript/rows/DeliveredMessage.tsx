@@ -105,7 +105,11 @@ export function DeliveredMessage({
           question
         ) : (
           <>
-            <CloudTaskRow session={session} link={cloud} messageCursor={row.cursor} />
+            {"taskId" in cloud ? (
+              <CloudTaskRow session={session} link={cloud} messageCursor={row.cursor} />
+            ) : (
+              <span className="meridian-cloud-task">Cloud task in the original session</span>
+            )}
             {question}
           </>
         )

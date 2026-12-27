@@ -22,6 +22,7 @@ use sidekicks_contracts::session::events::{
     SessionCreatedParent, SessionCreatedPayload, SessionRenameOrigin,
 };
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::links::SessionLinkKind;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::domain_error::DomainError;
@@ -57,6 +58,7 @@ use crate::changes::renamed_event;
 use crate::checkpoints::put_back::{CheckpointFiles, HeldFilePlan, PutBackError};
 use crate::checkpoints::restore_cuts::FilesPutBack;
 use crate::console_state::auto_memory_change_statement;
+use crate::links::recorded::{RecordedSessionLink, recorded_session_link_statement};
 use crate::run::agent::SessionLead as StoredLead;
 use crate::tool_server_switch_offs::inherit_switch_offs;
 
@@ -510,6 +512,13 @@ impl SessionForks {
             ]),
             expected_row_count: Some(1),
         });
+        // The fork exists even if its first prompt fails or the caller loses the reply.
+        prelude.push(recorded_session_link_statement(&RecordedSessionLink {
+            source_session_id: session_id,
+            target_session_id: request.session_id,
+            kind: SessionLinkKind::CopiedFrom,
+            occurred_at: created_at.as_str().to_owned(),
+        }));
         prelude.push(inherit_switch_offs(request.session_id, session_id));
         prelude.append(&mut history.statements);
         let (binding_row, _) = compose_binding_insert(CreateRuntimeBindingInput {

@@ -98,7 +98,7 @@ impl SessionProjectionFold for CloudTasksProjection {
     ) -> Result<(), ProjectionContradiction> {
         if let SessionEvent::UserMessageSent(sent) = event {
             if let Some(link) = &sent.cloud_task {
-                statements.push(start(
+                statements.extend(start(
                     envelope.session_id,
                     envelope.id.as_str(),
                     envelope.occurred_at.as_str(),
@@ -124,12 +124,12 @@ pub fn cloud_statement(
     let kind = envelope.event_type();
     if kind == SessionEventType::UserMessageSent {
         if let Some(link) = envelope.payload().get("cloudTask") {
-            return Ok(Some(start(
+            return Ok(start(
                 envelope.session_id(),
                 envelope.id.as_str(),
                 envelope.occurred_at.as_str(),
                 &CloudTaskLink::deserialize(link)?,
-            )));
+            ));
         }
     } else if kind == SessionEventType::CloudTaskCheckpointed {
         return Ok(Some(claim(
@@ -151,26 +151,39 @@ pub fn cloud_statement(
     Ok(None)
 }
 
-fn start(session_id: SessionId, id: &str, at: &str, link: &CloudTaskLink) -> WriteStatement {
-    let submission = link.submission.as_ref().map(|submission| {
+fn start(
+    session_id: SessionId,
+    id: &str,
+    at: &str,
+    link: &CloudTaskLink,
+) -> Option<WriteStatement> {
+    let CloudTaskLink::Submitted {
+        task_id,
+        provider_account_id,
+        submission,
+    } = link
+    else {
+        return None;
+    };
+    let submission = submission.as_ref().map(|submission| {
         serde_json::to_string(submission).expect("the submitted task was serialized in the message")
     });
-    WriteStatement {
+    Some(WriteStatement {
         sql: Cow::Borrowed(
             "INSERT INTO cloud_tasks
           (task_id, session_id, account_id, message_id, submitted_at, submission, revision)
           VALUES (@task, @session, @account, @message, @at, @submission, @message)",
         ),
         bindings: StatementBindings::Named(vec![
-            text_binding("@task", link.task_id.as_str()),
+            text_binding("@task", task_id.as_str()),
             text_binding("@session", session_id.text().as_str()),
-            text_binding("@account", link.provider_account_id.as_str()),
+            text_binding("@account", provider_account_id.as_str()),
             text_binding("@message", id),
             text_binding("@at", at),
             nullable_text_binding("@submission", submission.as_deref()),
         ]),
         expected_row_count: Some(1),
-    }
+    })
 }
 
 // The event id outlives release and Undo. A delayed apply must not accept an identical
