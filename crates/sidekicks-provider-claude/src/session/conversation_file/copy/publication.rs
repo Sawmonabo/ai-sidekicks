@@ -33,7 +33,7 @@ struct Receipt {
     source: String,
     original: FileFacts,
     copy: EntryIdentity,
-    created: Option<SystemTime>,
+    created: SystemTime,
     proof: Proof,
     temporary: PathBuf,
     stage: Option<DirectoryIdentity>,
@@ -172,7 +172,7 @@ pub(super) async fn publish(
             source: source.native.clone(),
             original,
             copy: file_facts_of(output)?.identity,
-            created: output.metadata()?.created().ok(),
+            created: output.metadata()?.created()?,
             proof: Proof::Pending,
             temporary,
             stage,
@@ -290,6 +290,14 @@ async fn published_prompts(
 }
 
 impl Receipt {
+    fn check_generations(&self) -> io::Result<()> {
+        check(
+            !self.root.is_ambiguous()
+                && !self.directory.is_ambiguous()
+                && !self.stage.is_some_and(DirectoryIdentity::is_ambiguous),
+        )
+    }
+
     fn save(
         &self,
         source: &Source,
@@ -297,6 +305,8 @@ impl Receipt {
         parent: &HeldFolder,
         previous: Option<&Settlement>,
     ) -> io::Result<Settlement> {
+        // A pending claim must be recoverable before the empty copy gives up cleanup.
+        self.check_generations()?;
         let bytes = serde_json::to_vec(self)?;
         check(bytes.len() as u64 <= MAX_RECEIPT_BYTES)?;
         let identity = write_file_atomically_while(
@@ -333,7 +343,7 @@ impl Receipt {
         check(
             facts.identity == self.copy
                 && facts.link_count == 1
-                && self.created == file.metadata()?.created().ok(),
+                && self.created == file.metadata()?.created()?,
         )
     }
 
@@ -344,9 +354,7 @@ impl Receipt {
 
     // A content or generation change is not permission to discard user work.
     fn select(&self, marker: &Settlement) -> io::Result<Option<(HeldFolder, File, FileFacts)>> {
-        check(
-            !self.root.is_ambiguous() && !self.directory.is_ambiguous() && self.created.is_some(),
-        )?;
+        self.check_generations()?;
         let project = &self.project;
         let parent = HeldFolder::open_stored(&self.home, project)?;
         parent.require_identity(project, self.directory)?;
