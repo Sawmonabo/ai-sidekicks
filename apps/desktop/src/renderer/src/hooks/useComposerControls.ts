@@ -1,4 +1,12 @@
-import { createContext, useContext, useLayoutEffect, useMemo, useSyncExternalStore } from "react";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useSyncExternalStore,
+} from "react";
 
 /** One value a composer control currently offers. */
 export interface ControlChoice {
@@ -34,6 +42,7 @@ export class ComposerControls {
   readonly #listeners = new Set<() => void>();
   #revision = 0;
   #completing: string | undefined;
+  #dismissCompletion: (() => void) | undefined;
 
   /** Which control is currently offering values. */
   public completing = (): string | undefined => this.#completing;
@@ -48,6 +57,19 @@ export class ComposerControls {
 
   /** The latest set of rendered values. */
   public revision = (): number => this.#revision;
+
+  /** Only the open list on this line receives a card arrival. */
+  public onCardOpen(dismiss: () => void): () => void {
+    this.#dismissCompletion = dismiss;
+    return () => {
+      if (this.#dismissCompletion === dismiss) this.#dismissCompletion = undefined;
+    };
+  }
+
+  /** The card leaves both the caret and the line's text alone. */
+  public cardOpened(): void {
+    this.#dismissCompletion?.();
+  }
 
   /** Open a control’s data source only while the person completes that word. */
   public complete(name: string): () => void {
@@ -122,6 +144,17 @@ export function useBindComposerControls(controls: Readonly<Record<string, Compos
 /** The composer owns the registry for as long as this draft is mounted. */
 export function useComposerControls(): ComposerControls {
   return useMemo(() => new ComposerControls(), []);
+}
+
+/** A new card closes this line's list once. The person can keep typing while it waits. */
+export function useDismissCompletionOnCard(...cards: readonly (string | undefined)[]): void {
+  const controls = useContext(ComposerControlsContext);
+  const previous = useRef(new Set<string | undefined>());
+  useEffect(() => {
+    const arrived = cards.some((id) => id !== undefined && !previous.current.has(id));
+    previous.current = new Set(cards);
+    if (arrived) controls?.cardOpened();
+  });
 }
 
 /** Follow this line's choices only while it can display arguments. */

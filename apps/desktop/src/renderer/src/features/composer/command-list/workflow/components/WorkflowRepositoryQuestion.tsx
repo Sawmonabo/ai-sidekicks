@@ -6,6 +6,7 @@ import type { SessionStore } from "#renderer/store/session/store.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import { repositoryChoiceFor } from "../repository.js";
+import { useDismissCompletionOnCard } from "#renderer/hooks/useComposerControls.js";
 import "./WorkflowStartPrefillQuestion.css";
 
 /** Resolve a workflow start that needs a checkout in addition to the asking chat. */
@@ -15,6 +16,7 @@ export function WorkflowRepositoryQuestion(props: {
 }): React.JSX.Element | null {
   const choice = repositoryChoiceFor(props.session);
   const question = useSyncExternalStore(choice.subscribe, choice.question);
+  useDismissCompletionOnCard(question && "repository");
   const repositories = useRepositoryChoices(props.bridge, question !== undefined);
   const [project, setProject] = useState("");
   if (question === undefined) return null;

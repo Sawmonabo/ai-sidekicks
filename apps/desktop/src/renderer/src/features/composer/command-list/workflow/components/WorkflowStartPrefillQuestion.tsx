@@ -4,12 +4,14 @@
 import "./WorkflowStartPrefillQuestion.css";
 
 import type { WorkflowStartPrefillPrompt } from "../hooks/useWorkflowStartPrefill.js";
+import { useDismissCompletionOnCard } from "#renderer/hooks/useComposerControls.js";
 
 /** The question while a prefill waits on the unsent words it would replace, otherwise nothing. */
 export function WorkflowStartPrefillQuestion(props: {
   readonly prompt: WorkflowStartPrefillPrompt;
 }): React.JSX.Element | null {
   const { prompt } = props;
+  useDismissCompletionOnCard(prompt.displacedText);
   if (prompt.displacedText === undefined) {
     return null;
   }

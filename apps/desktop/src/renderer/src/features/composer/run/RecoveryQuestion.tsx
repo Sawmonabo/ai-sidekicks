@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
+import { useDismissCompletionOnCard } from "#renderer/hooks/useComposerControls.js";
 import type {
   AgentRunRecoveryRequestedPayload,
   RunRecoveryChoice,
@@ -52,6 +53,7 @@ function RecoveryChoice({
   const [failure, setFailure] = useState<string>();
   const provider = providerNameOf(useProviderSections(), request.provider);
   const { question, runId } = request;
+  useDismissCompletionOnCard(runId);
   const lock = useConversationLock();
   const blocked =
     lock !== undefined && !(lock.writer === "diverged" && question.kind === "terminalChanged");

@@ -4,6 +4,7 @@ import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
+import { useDismissCompletionOnCard } from "#renderer/hooks/useComposerControls.js";
 import { workflowSession } from "#renderer/registries/workflows.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
@@ -130,6 +131,7 @@ export function SessionPrompts(
       ? state.value.questions.filter((question) => question.isAgentWaiting)
       : [];
   const receipt = state?.kind === "loaded" ? state.value.receipt : undefined;
+  useDismissCompletionOnCard(...pending.map((asked) => asked.questionId));
   return (
     <>
       <PendingApprovals mayFocus={props.mayFocusApproval} />

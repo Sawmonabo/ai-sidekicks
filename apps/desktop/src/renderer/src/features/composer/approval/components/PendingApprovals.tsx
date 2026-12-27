@@ -15,6 +15,7 @@ import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
 import type { AgentId } from "@ai-sidekicks/contracts/agent/definition";
 import { agentListFeedFor } from "#renderer/services/daemon/agent-list.js";
+import { useDismissCompletionOnCard } from "#renderer/hooks/useComposerControls.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import { useSessionAgentList } from "#renderer/store/agents/hooks/useSessionAgentList.js";
@@ -193,6 +194,7 @@ export function PendingApprovals(props: {
 }): React.JSX.Element | null {
   const reading = useContext(Approvals);
   const pending = reading?.pending ?? NO_APPROVALS;
+  useDismissCompletionOnCard(props.runId === undefined ? pending[0]?.id : undefined);
   const cardRoot = useRef<HTMLDivElement>(null);
   useApprovalArrivalAnnouncement(
     props.runId === undefined ? pending : NO_APPROVALS,

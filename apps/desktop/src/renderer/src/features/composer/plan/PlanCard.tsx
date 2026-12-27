@@ -6,6 +6,7 @@ import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { useDismissCompletionOnCard } from "#renderer/hooks/useComposerControls.js";
 import { refusedActCause, refusedActWords, refusalCause } from "#renderer/lib/code-words.js";
 import { formatWireString, quantity } from "#renderer/lib/wire/figures.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
@@ -33,6 +34,7 @@ export function PlanCard(props: PlanCardProps): React.JSX.Element {
       ? undefined
       : pending?.waiting;
   const failures = pending?.failures ?? [];
+  useDismissCompletionOnCard(waiting?.planId);
   const isHandingOff = sending?.verdict === "fresh" || (!waiting && pending?.isHandingOff);
   const directory = useSessionDirectory(
     sessionDirectoryFeedFor(bridge),
