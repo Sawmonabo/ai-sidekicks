@@ -1,9 +1,14 @@
+.meridian-transcript-session-tool__result,
 .meridian-transcript-session-tool__body {
   margin: 0;
-  font: var(--meridian-text-sm) / var(--meridian-reading-line-height) var(--meridian-font-sans);
-  color: var(--meridian-text);
+  font: inherit;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.meridian-transcript-session-tool__body {
+  font: var(--meridian-text-sm) / var(--meridian-reading-line-height) var(--meridian-font-sans);
+  color: var(--meridian-text);
 }
 
 .meridian-transcript-session-tool__files {

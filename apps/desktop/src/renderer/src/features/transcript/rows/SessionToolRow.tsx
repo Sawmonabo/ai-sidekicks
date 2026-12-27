@@ -26,7 +26,7 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
   const clockLocale = useClockLocale();
   const directory = useSessionDirectory(
     sessionDirectoryFeedFor(usePlatformBridge()),
-    message !== undefined && message.content?.kind !== "reminder",
+    waiting !== undefined || (message !== undefined && message.content?.kind !== "reminder"),
   );
   const { word, subject, result, body, failed, files, reply } = sessionToolReading(
     row,
@@ -52,10 +52,12 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
     fullRequest !== "" ||
     (body !== "" && (reply !== undefined || !inlineMessage || clipped || body.includes("\n")));
   // A one-line answer has no disclosure. It still owns a copy action.
-  const singleAnswer = word === "SessionAsk" && canCopy && result !== "" && !expandable;
+  const answer = word === "SessionAsk" || (word === "SessionWait" && result !== "Waiting");
+  const singleAnswer = answer && canCopy && result !== "" && !expandable;
   const open =
     singleAnswer ||
     ((expandable || !!reply) && sessionToolOpen(row, props.density === "collapsed"));
+  const resultWithBody = result !== "" && (answer || word === "SessionRead" || reply !== undefined);
   const copy = useClipboardCopy(() => {
     if (start !== undefined && row.toolResult) {
       if (row.content?.status === "available" && row.content.body.length > start) {
@@ -70,9 +72,9 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
       }
     }
     if (reply) return { text: [reply.firstLine, body].filter(Boolean).join("\n") };
-    const includesFirstLine =
-      failed || word === "SessionRead" || word === "SessionAsk" || word === "SessionWait";
-    return { text: [includesFirstLine ? result : "", body, ...files].filter(Boolean).join("\n") };
+    return {
+      text: [failed || resultWithBody ? result : "", body, ...files].filter(Boolean).join("\n"),
+    };
   });
   return (
     <ToolLine
@@ -92,7 +94,21 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
       failed={failed}
       open={open}
       onToggle={expandable ? props.onDensityToggle : undefined}
-      result={result}
+      result={
+        resultWithBody ? (
+          <OutputHeightCut
+            opening={props.outputOpening}
+            rowKey={row.id}
+            className="meridian-transcript-session-tool__result"
+          >
+            {result}
+            {open && body !== "" ? "\n" : null}
+            {open ? body : null}
+          </OutputHeightCut>
+        ) : (
+          result
+        )
+      }
     >
       {large || unavailable ? (
         <ToolOutput
@@ -103,7 +119,7 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
           label="Answer"
           opening={props.outputOpening}
         />
-      ) : body === "" ? null : (
+      ) : resultWithBody || body === "" ? null : (
         <OutputHeightCut
           opening={props.outputOpening}
           rowKey={row.id}

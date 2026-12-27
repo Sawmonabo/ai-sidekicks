@@ -89,13 +89,17 @@ function deliveryOf(
 ): SessionToolReading {
   const { message, waiting, call } = row.sessionTool!;
   if (waiting !== undefined) {
+    const senders = peerLabels(
+      waiting.map(({ sourceName: name, sourceSessionId: sessionId }) => ({ name, sessionId })),
+      directory,
+    );
     return {
       word: `${formatCount(waiting.length)} ${waiting.length === 1 ? "message" : "messages"} waiting · paused`,
       subject: "",
       result: "",
       body: waiting
-        .map((item) => {
-          const peer = "@" + item.sourceName;
+        .map((item, index) => {
+          const peer = senders[index]!;
           const words = wordsOf(item.content, peer);
           return item.content?.kind === "wakeUp" ? words : `${peer} · ${words}`;
         })
@@ -117,12 +121,7 @@ function deliveryOf(
   const receiving = message.sourceSessionId !== row.sessionId;
   const name = receiving ? message.sourceName : message.targetName;
   const id = receiving ? message.sourceSessionId : message.targetSessionId;
-  const sharedName =
-    directory &&
-    lastSessionListing(directory)?.sessions.some(
-      (entry) => entry.name === name && entry.sessionId !== id,
-    );
-  const peer = "@" + name + (sharedName ? " · " + id : "");
+  const peer = peerLabels([{ name, sessionId: id }], directory)[0]!;
   const body = wordsOf(message.content, peer);
   const files = message.attachments;
   const count =
@@ -160,13 +159,34 @@ function deliveryOf(
   return {
     word: sessionCallWord(row) ?? "SessionSend",
     subject: (receiving ? "from " : "") + peer + (body === "" ? "" : " · " + body),
-    result: (outcome?.result ?? stateWords(message, peer, receiving)) + count,
+    result: (outcome?.result ?? stateWords(message, peer)) + count,
     failed:
       outcome?.failed === true || message.state === "refused" || message.state === "notDelivered",
     body: firstLine !== undefined ? (outcome?.body ?? "") : body,
     files,
     reply: firstLine === undefined ? undefined : { firstLine, request: body },
   };
+}
+
+// Messages remember names at send time. Two distinct senders can share one even before
+// the directory arrives or after one of them has left it. Repeated sends alone are unique.
+function peerLabels(
+  peers: readonly { readonly name: string; readonly sessionId: string }[],
+  directory: SessionDirectoryState | undefined,
+): string[] {
+  const onlyId = new Map<string, string | undefined>();
+  for (const { name, sessionId } of peers) {
+    if (!onlyId.has(name)) onlyId.set(name, sessionId);
+    else if (onlyId.get(name) !== sessionId) onlyId.set(name, undefined);
+  }
+  const listed = directory && lastSessionListing(directory);
+  for (const { name, sessionId } of listed?.sessions ?? []) {
+    if (name !== undefined && onlyId.has(name) && onlyId.get(name) !== sessionId)
+      onlyId.set(name, undefined);
+  }
+  return peers.map(({ name, sessionId }) =>
+    onlyId.get(name) === undefined ? `@${name} · ${sessionId}` : `@${name}`,
+  );
 }
 
 function sentCallOutcome(row: ProjectedTranscriptRow):
@@ -189,11 +209,7 @@ function sentCallOutcome(row: ProjectedTranscriptRow):
   };
 }
 
-function stateWords(
-  message: SessionMessageUpdatedPayload,
-  peer: string,
-  receiving: boolean,
-): string {
+function stateWords(message: SessionMessageUpdatedPayload, peer: string): string {
   switch (message.state) {
     case "queued":
       return `Queued · ${peer} is paused`;
@@ -206,9 +222,8 @@ function stateWords(
     case "notDelivered":
       return "Not delivered";
     case "delivered":
-      return "Delivered";
     case "replied":
-      return receiving ? "Replied" : "Delivered";
+      return "Delivered";
   }
 }
 
