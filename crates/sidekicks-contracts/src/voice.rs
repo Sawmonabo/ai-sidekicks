@@ -428,15 +428,25 @@ pub enum VoiceCallFrame {
     Error(VoiceCallErrorFrame),
 }
 
-/// `voice.list` reads the provider's selection for the next call on the current account.
+/// A provider setting follows the displayed account. A conversation follows its own service.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum VoiceListTarget {
+    /// The provider's current sign-in when global Settings opened.
+    Account(ProviderAccountId),
+    /// The session whose existing conversation must supply the reading.
+    Session(SessionId),
+}
+
+/// `voice.list` reads the provider's selection for the next call.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct VoiceListRequest {
     /// The provider.
     pub provider: ProviderId,
-    /// The account shown when the settings opened.
-    pub account_id: ProviderAccountId,
+    /// The setting the person opened.
+    pub target: VoiceListTarget,
 }
 
 /// The provider's display name for the next call, when known.
@@ -576,6 +586,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<VoiceCallStartRequest>(),
         Definition::read::<VoiceCallStartResponse>(),
         Definition::read::<VoiceCallFrame>(),
+        Definition::read::<VoiceListTarget>(),
         Definition::read::<VoiceListRequest>(),
         Definition::read::<VoiceListResponse>(),
     ],

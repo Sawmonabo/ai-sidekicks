@@ -6,6 +6,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::Value;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::record_readers::{read_non_empty_string, read_non_empty_text};
 use tokio::time::{Instant, timeout_at};
@@ -27,14 +28,31 @@ struct Reply {
     voices: Vec<Value>,
 }
 
-/// Use an existing shared connection, or an existing pinned one on the same account.
+/// A session must use its live thread, even when another service shares its payer.
 /// Looking at settings must never prepare a home, start a server or write a selection.
 pub(super) async fn selected_name(
     driver: &CodexDriver,
     account: &ProviderAccountId,
+    conversation: Option<(SessionId, String)>,
 ) -> Option<NonEmptyText> {
-    let service = driver.registry.live_account_service(account).await.ok()??;
-    let connection = service.connection().ok()?;
+    let (service, connection, registration) = match conversation {
+        Some((session, thread)) => {
+            let view = driver.sessions.views.conversation(session)?;
+            if view.provider_account_id != *account || view.thread_id != thread {
+                return None;
+            }
+            (
+                view.service,
+                view.connection.upgrade()?,
+                Some(view.registration),
+            )
+        }
+        None => {
+            let service = driver.registry.live_account_service(account).await.ok()??;
+            let connection = service.connection().ok()?;
+            (service, connection, None)
+        }
+    };
     let login = CatalogLogin::capture(&service, &connection).ok()?;
     let deadline = Instant::now() + CODEX_ACCOUNT_READ_TIMEOUT;
     // A fresh sign-in can reuse the account ID while this service still carries the old login.
@@ -47,7 +65,10 @@ pub(super) async fn selected_name(
     // A display read must decline a changed home without requesting a restart.
     let _read = service.hold_existing_payer(account, &connection).ok()?;
     let verify = || {
-        if service.personal_home_changed()
+        if registration
+            .as_ref()
+            .is_some_and(|watch| !matches!(watch.has_changed(), Ok(false)))
+            || service.personal_home_changed()
             || service.is_coming_back()
             || service.dependencies().switching.held_login().is_some()
             || !service.serves_account_on(account, &connection)
@@ -66,10 +87,13 @@ pub(super) async fn selected_name(
         )
         .await
         .ok()?;
-    let registered = driver.registry.live_account_service(account).await.ok()??;
-    if !Arc::ptr_eq(&service, &registered) || verify().is_err() {
-        return None;
+    if registration.is_none() {
+        let registered = driver.registry.live_account_service(account).await.ok()??;
+        if !Arc::ptr_eq(&service, &registered) {
+            return None;
+        }
     }
+    verify().ok()?;
     let Reply { selected, voices } = read_codex_object(reply.get())?;
     let voice = voices
         .iter()

@@ -1,13 +1,14 @@
 import type { VoiceMode } from "@ai-sidekicks/contracts/machine/settings";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
-import type { VoiceBinding, VoiceDictationFailure } from "@ai-sidekicks/contracts/voice";
+import type { VoiceBinding, VoiceDictationFailure, VoiceKind } from "@ai-sidekicks/contracts/voice";
 import type { Clock } from "#renderer/lib/clock.js";
 import type { PlatformBridge } from "../platform/bridge.js";
 
 /** A recording's service failure or the window's local capture or permission failure. */
 export type VoiceFailure =
   | VoiceDictationFailure
-  | { reason: "microphone" | "notEntitled" | "notOn" | "unavailable" }
+  | { reason: "microphone" | "notOn" }
+  | { reason: "notEntitled" | "unavailable"; kind: VoiceKind }
   | { reason: "callFailed"; wasConnected: boolean };
 
 /** A voice operation is tied to its originating conversation through every asynchronous step. */
@@ -23,14 +24,14 @@ export interface RecordingTarget {
 }
 
 /** How the service declined to start. All other failures have the same retry control. */
-export function startFailure(code: string): VoiceFailure {
+export function startFailure(code: string, kind: VoiceKind): VoiceFailure {
   switch (code) {
     case "voice.accountNotEntitled":
-      return { reason: "notEntitled" };
+      return { reason: "notEntitled", kind };
     case "voice.notOn":
       return { reason: "notOn" };
     case "provider.capability.unsupported":
-      return { reason: "unavailable" };
+      return { reason: "unavailable", kind };
     case "provider.account.signInInFlight":
     case "provider.account.notAuthenticated":
       return { reason: "signInRefused" };

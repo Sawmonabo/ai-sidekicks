@@ -12,10 +12,10 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 The mode, the call voice and the dictation language are keys in the machine's settings file, read and written through the preload bridge's `machineSettings.read()` / `machineSettings.write(change)` ([§Settings Surface Reads And Writes](./settings-payloads.md#settings-surface-reads-and-writes)):
 
 - `voice.mode` is `hold` or `tap`, one for every provider, default `hold`. Saving a gesture or language updates only that field and preserves the other choices. Both gestures insert dictation into the draft for review. Only Send or Enter submits it.
-- `voice.callVoice` holds the app-wide speaking voice preference across sign-ins. Preserve it and any session override while Codex lacks independent selection. Never apply either by writing account settings or sending an unsupported field. Once independent selection works, resolve the session override or global choice at call start.
+- `voice.callVoice` holds the app-wide speaking voice preference across sign-ins. The optional `session.read` field `session.callVoice` is a separate override stored with the session’s console settings. Absence means “Use global”. Preserve both values across account and provider changes. While Codex lacks independent selection, neither value is editable. Never apply either by writing account settings or sending an unsupported field. Once independent selection works, resolve the session override or global choice at call start.
 - `voice.dictationLanguage`: the language dictation sends, picked on the `Dictation language` row of Settings › Providers › Claude Code, under the line `Also the language Claude Code replies in. Applies to sessions started later.`. Missing, it follows Claude Code's own `language` as the person's Claude Code settings give it; a pick is passed to the app's Claude Code sessions as `language` in `--settings`, so it also sets the language Claude Code replies in there.
 
-`/voice settings` in a session opens Settings › Providers at the selected action’s row, using the session’s sign-in. No method here carries the mode, and nothing is written into any provider's own configuration. From another device the device in hand is the microphone: dictation's frames reach the machine over the encrypted relay, and a call's offer and answer pass through the machine. The speech socket and `thread/realtime/appendSpeech` are the daemon's own, and no client calls them.
+`/voice settings` in a session opens Settings › Providers at the selected action’s row, using the session’s sign-in. Before a session exists it opens the global row without creating a session. No method here carries the mode, and nothing is written into any provider's own configuration. From another device the device in hand is the microphone: dictation's frames reach the machine over the encrypted relay, and a call's offer and answer pass through the machine. The speech socket and `thread/realtime/appendSpeech` are the daemon's own, and no client calls them.
 
 The window mints a private UUID for each start. Only the issuing connection and that operation id can write audio, subscribe or stop. A reconnecting recorder on the same device may resume with its id after its old connection closes. A disconnected call ends with its peer. Late writes and stops are harmless, and subscribing to an operation the caller no longer owns returns `voice.notOn`. The shared state and transcript never contain this id.
 
@@ -36,7 +36,7 @@ Preparing or starting dictation on an ineligible account refuses `voice.accountN
 
 A call requires the admitted account and a ready session. An unavailable service or connection refuses `provider.unavailable`. A signed-out account refuses `provider.account.notAuthenticated`. A confirmed spent allowance refuses `provider.account.allowanceExhausted` (429). An unanswered request can return `provider.timeout`. A failed start, including an unreadable sign-in, returns `voice.call.startFailed` (503). No voice display read is required.
 
-`voice.list` reads the [speaking voice](../../reference/provider-wire/codex.md#threadrealtime--realtime-voice-gated) for the selected account on an existing connection. An unknown provider refuses `provider.notFound`, and a provider without a call leg refuses `provider.capability.unsupported` with `leg` set to `voiceCall`. A failed lookup, stale target, missing connection or unmatched selection yields `selectedName: null`. On opening or changing sign-in, clear the old name and discard stale replies. Show the next-call name read-only with `Follows Codex` beneath it. When unknown, show just `Follows Codex`. Never infer the voice of an ongoing call.
+`voice.list` reads the [speaking voice](../../reference/provider-wire/codex.md#threadrealtime--realtime-voice-gated) on an existing connection. An account target checks the current sign-in shown by global Settings. A session target requires the actual payer, live thread and connection of that session, including a pinned account or a WSL distribution. Never substitute another service or start one. Match the `selected` ID from `account/voiceSettings/read` to `voices[].voice` and show that entry’s `name`. An unknown provider refuses `provider.notFound`, and a provider without a call leg refuses `provider.capability.unsupported` with `leg` set to `voiceCall`. A failed lookup, stale target, missing connection or unmatched selection yields `selectedName: null`. On opening or changing sign-in, clear the old name and discard stale replies. Show the next-call name read-only with `Follows Codex` beneath it. When unknown, show just `Follows Codex`. Never infer the voice of an ongoing call.
 
 ```ts
 type VoiceAction = "prepare" | "clear";
@@ -102,7 +102,7 @@ type VoiceDictationFailure =
   // `Couldn't send dictation.` with `Try again`: the connection failed after the one retry, or
   // the service refused with a 4xx other than 401 or 403.
   | { reason: "notSent" }
-  // `Dictation couldn't sign in to <account>.` with `Sign in again`: the service refused the
+  // `Couldn’t sign in to <account>.` with `Sign in again`: the service refused the
   // account's sign-in (401 or 403).
   | { reason: "signInRefused" }
   // The speech service's own error, in its own words.
@@ -136,10 +136,10 @@ type VoiceCallEndCause =
   | { cause: "closed"; reason: string | null }
   | { cause: "error"; message: string }; // non-empty
 
-// The current account shown when the provider's settings opened.
+type VoiceListTarget = { account: ProviderAccountId } | { session: SessionId };
 interface VoiceListRequest {
   provider: ProviderId;
-  accountId: ProviderAccountId;
+  target: VoiceListTarget;
 }
 // Read-only display for the next call. An unavailable selection yields null.
 interface VoiceListResponse {

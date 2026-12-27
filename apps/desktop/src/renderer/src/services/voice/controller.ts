@@ -7,7 +7,7 @@ import type { Clock } from "#renderer/lib/clock.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import { KeyBoundHolder } from "#renderer/lib/key-bound-holder.js";
-import { VOICE_ACTIONS, voiceKindForWord } from "#renderer/lib/voice.js";
+import { voiceKindForWord } from "#renderer/lib/voice.js";
 import { callDaemon } from "../daemon/reply.js";
 import { machineSettingsHolder } from "../machine-settings/holder.js";
 import type { PlatformBridge } from "../platform/bridge.js";
@@ -171,16 +171,13 @@ export class VoiceController {
         if (before === this.#reading.selection) this.#move(answer.value);
         return answer.value;
       }
-      const failure = startFailure(answer.refusal.code);
+      const failure = startFailure(answer.refusal.code, kind);
       this.report(
         sessionId,
-        failure.reason === "notSent" || failure.reason === "unavailable"
+        failure.reason === "notSent"
           ? {
               reason: "notice",
-              words:
-                failure.reason === "unavailable"
-                  ? `${VOICE_ACTIONS[kind].label} isn’t available in this session`
-                  : refusedActWords(off ? "turn off voice" : "prepare voice", answer.refusal),
+              words: refusedActWords(off ? "turn off voice" : "prepare voice", answer.refusal),
             }
           : failure,
       );

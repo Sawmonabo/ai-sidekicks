@@ -1,7 +1,10 @@
 import { useId, useMemo } from "react";
-import type { ProviderAccountId } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
-import { VOICE_DICTATION_LANGUAGES, type VoiceKind } from "@ai-sidekicks/contracts/voice";
+import {
+  VOICE_DICTATION_LANGUAGES,
+  type VoiceKind,
+  type VoiceListTarget,
+} from "@ai-sidekicks/contracts/voice";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useMachineSettings } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
@@ -22,7 +25,7 @@ const languages = VOICE_DICTATION_LANGUAGES.map((code) => names.of(code) ?? code
 export function VoiceChoice({
   kind,
   section,
-  accountId,
+  target,
   destination,
 }: VoiceSettings & {
   readonly kind: VoiceKind;
@@ -31,7 +34,7 @@ export function VoiceChoice({
   const row = voiceControl(section, kind);
   const control = destination === undefined ? row : { ...row, id: destination };
   return kind === "call" ? (
-    <SpeakingVoice section={section} accountId={accountId} control={control} />
+    <SpeakingVoice section={section} target={target} control={control} />
   ) : (
     <DictationLanguage section={section} control={control} />
   );
@@ -39,23 +42,23 @@ export function VoiceChoice({
 
 interface VoiceSettings {
   readonly section: ProviderSection;
-  readonly accountId: ProviderAccountId | undefined;
+  readonly target: VoiceListTarget | undefined;
 }
 
 function SpeakingVoice({
   section,
-  accountId,
+  target,
   control,
 }: VoiceSettings & { readonly control: ReturnType<typeof voiceControl> }): React.JSX.Element {
   const bridge = usePlatformBridge();
   const id = useId();
   const read = useMemo(
     () =>
-      accountId === undefined
+      target === undefined
         ? undefined
         : (signal: AbortSignal) =>
-            callDaemon(bridge, "voice.list", { provider: section.provider, accountId }, { signal }),
-    [accountId, bridge, section.provider],
+            callDaemon(bridge, "voice.list", { provider: section.provider, target }, { signal }),
+    [target, bridge, section.provider],
   );
   const { reply } = useDaemonRead(read);
   const name = reply?.status === "served" ? reply.value.selectedName : null;

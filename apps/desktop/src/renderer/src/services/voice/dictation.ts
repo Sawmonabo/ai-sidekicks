@@ -93,7 +93,7 @@ export class Dictation {
       operationId: this.#operationId,
     });
     if (reply.status === "refused") {
-      this.#end(startFailure(reply.refusal.code));
+      this.#end(startFailure(reply.refusal.code, "dictation"));
       return;
     }
     if (this.#ended) {
@@ -242,7 +242,7 @@ export class Dictation {
           this.#reconnect();
           return;
         }
-        this.#end(startFailure(result.refusal.code));
+        this.#end(startFailure(result.refusal.code, "dictation"));
         return;
       }
     }

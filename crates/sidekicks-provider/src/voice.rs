@@ -44,7 +44,11 @@ pub trait VoiceCallLeg: Send + Sync {
     /// The published duration price in micro-dollars per minute, absent on token-only models.
     fn minute_rate(&self, model: &str) -> Option<u64>;
     /// Reads the next call's speaking voice from this account's live service, if known.
-    fn speaking_voice(&self, account: ProviderAccountId) -> BoxFuture<'_, Option<NonEmptyText>>;
+    fn speaking_voice(
+        &self,
+        account: ProviderAccountId,
+        conversation: Option<(SessionId, String)>,
+    ) -> BoxFuture<'_, Option<NonEmptyText>>;
     /// Opens the call, returning the service's answer or the refusal before it.
     fn start_call(
         &self,

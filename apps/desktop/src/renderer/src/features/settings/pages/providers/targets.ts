@@ -10,13 +10,12 @@ import type { ProviderRow } from "@ai-sidekicks/contracts/provider/declaration";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import { listedAccountRegistry } from "#renderer/store/provider-accounts/fold.js";
-import { commandControlId, renewalControlId } from "#renderer/routing/readers.js";
+import { commandControlId, renewalControlId, voiceControlId } from "#renderer/routing/readers.js";
 import type { SettingsControl } from "../../types.js";
 import { hasPastedCredential } from "./account-readout.js";
 import { installationState, installationWords, placeName } from "./command/place.js";
 import type { VoiceKind } from "@ai-sidekicks/contracts/voice";
 import { readinessForProvider } from "./quota-rows.js";
-import { VOICE_CONTROLS } from "./controls.js";
 
 /** Settings shared by the section's controls and the search index. */
 export function sectionControls(section: ProviderSection) {
@@ -112,7 +111,8 @@ export function declaredControl(
 /** The language and voice choices explain which provider uses each setting. */
 export function voiceControl(section: ProviderSection, kind: VoiceKind) {
   return {
-    ...VOICE_CONTROLS[kind],
+    id: voiceControlId(kind, section.provider),
+    label: kind === "call" ? "Speaking voice" : "Dictation language",
     heading: section.name,
     hint:
       kind === "call"

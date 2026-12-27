@@ -139,11 +139,13 @@ function describeNotice(notice: VoiceNotice, account: string): string {
     case "callFailed":
       return notice.wasConnected ? "Call disconnected" : "Couldn't start the call";
     case "unavailable":
-      return "This voice action isn’t available";
+      return `${VOICE_ACTIONS[notice.kind].label} isn’t available in this session`;
     case "notOn":
       return "Voice is off";
     case "notEntitled":
-      return `Voice isn't available on ${account}`;
+      return notice.kind === "dictation"
+        ? `Dictation isn't available on ${account}`
+        : `Live calls aren't available on ${account}`;
     case "microphone":
       return "Microphone access is off for this app";
     case "signInRefused":

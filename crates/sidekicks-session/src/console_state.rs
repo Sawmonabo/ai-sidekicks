@@ -14,16 +14,18 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use rusqlite::types::{Type, Value};
 use rusqlite::{Connection, OptionalExtension};
+use sidekicks_contracts::machine::settings::MACHINE_SETTINGS_NAME_MAX_LEN;
 use sidekicks_contracts::session::controls::methods::{AutoCompactPercent, SessionMode};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::port::session_advisor_store::SessionAdvisorStore;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
 use sidekicks_store::database::stored_column::{
-    closed_word, optional_real_column, safe_int_column, text_column,
+    closed_word, optional_real_column, optional_text_column, safe_int_column, text_column,
 };
 use sidekicks_store::database::writer::DatabaseWriter;
 
@@ -227,6 +229,21 @@ pub(crate) fn auto_compact_change_statement(
         ]),
         expected_row_count: None,
     }
+}
+
+/// A saved local override survives account and provider changes, even when calls currently
+/// follow the provider. Fails on a database error or malformed preference.
+pub(crate) fn read_session_call_voice(
+    reader: &Connection,
+    session_id: &SessionId,
+) -> rusqlite::Result<Option<FreeFormText<MACHINE_SETTINGS_NAME_MAX_LEN>>> {
+    let value = reader
+        .prepare_cached("SELECT call_voice FROM session_console_state WHERE session_id = ?")?
+        .query_row([session_id.text().as_str()], |row| {
+            optional_text_column(row, 0, FreeFormText::new)
+        })
+        .optional()?;
+    Ok(value.flatten())
 }
 
 /// The mode the session was last moved to, Build for a session never moved. Fails when the read

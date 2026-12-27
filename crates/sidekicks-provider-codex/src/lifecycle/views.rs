@@ -76,6 +76,8 @@ pub(super) struct WriterView {
 /// service it is loaded on, the conversation, the account it runs on, the folder it runs in, the
 /// folder Codex reported for it and the model it runs.
 pub(crate) struct CodexConversationView {
+    /// The connection that supplied this view. A replacement needs its own live registration.
+    pub(crate) connection: Weak<CodexAppServerConnection>,
     /// Closes when this caller leaves, even if a replacement opens the same thread.
     pub(crate) registration: tokio::sync::watch::Receiver<()>,
     /// The service.
@@ -373,6 +375,7 @@ impl CodexSessionViews {
         self.lock()
             .get(&session_id)
             .map(|view| CodexConversationView {
+                connection: view.connection.clone(),
                 registration: view.tools.subscribe(),
                 service: Arc::clone(&view.service),
                 thread_id: view.thread_id.clone(),

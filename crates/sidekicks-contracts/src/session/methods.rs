@@ -9,6 +9,7 @@ use crate::event::envelope::EventEnvelope;
 use crate::event::version::EVENT_FIELD_MAX_LEN;
 use crate::free_form_string::FilesystemPath;
 use crate::jsonrpc::page::{PAGE_MAX_BYTES, fits_one_page};
+use crate::machine::settings::MACHINE_SETTINGS_NAME_MAX_LEN;
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::place::Place;
@@ -171,6 +172,14 @@ pub struct SessionRecord {
     )]
     #[schemars(with = "SafeInt<1>")]
     pub max_steps_per_turn: Option<SafeInt<1>>,
+    /// Local speaking voice preference. Absent when following the app default.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<MACHINE_SETTINGS_NAME_MAX_LEN>")]
+    pub call_voice: Option<FreeFormText<MACHINE_SETTINGS_NAME_MAX_LEN>>,
     /// The level it runs at, as the level control reads it.
     pub permission_level: PermissionLevel,
     /// Whether its next turns plan or build, as the mode control reads it.

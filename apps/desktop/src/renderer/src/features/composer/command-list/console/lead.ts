@@ -26,6 +26,8 @@ export function applyComposerControl(
       accepted ? { status: "applied" } : { status: "not-run" },
     );
   }
+  if (name === "voice" && argument.toLowerCase() === "settings")
+    return Promise.resolve(commandUnavailable(name, "Voice settings aren’t available here"));
   if (name === "fast" || name === "level" || name === "plan")
     return Promise.resolve(commandUnavailable(name));
   if (name !== "model" && name !== "effort" && name !== "persistent") return undefined;

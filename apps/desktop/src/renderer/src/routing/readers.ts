@@ -256,17 +256,19 @@ export function providerAccountTarget(
 }
 
 /** The Providers row that configures this kind of speech. */
-export function voiceControlId(kind: VoiceKind): string {
-  return kind === "call" ? "call-voice" : "dictation-language";
+export function voiceControlId(kind: VoiceKind, provider: ProviderId): string {
+  const control = kind === "call" ? "call-voice" : "dictation-language";
+  return `${control}:${provider}`;
 }
 
-/** Carry the conversation to Settings so it can follow that lead’s current sign-in. */
-export function sessionVoiceRoute(
+/** A draft opens the global row. A session follows its own conversation’s sign-in. */
+export function voiceSettingsRoute(
   kind: VoiceKind,
   provider: ProviderId,
-  sessionId: string,
+  sessionId: string | undefined,
 ): AppRoute {
-  return settingsRoute("providers", `${voiceControlId(kind)}:${provider}:${sessionId}`);
+  const control = voiceControlId(kind, provider);
+  return settingsRoute("providers", sessionId === undefined ? control : `${control}:${sessionId}`);
 }
 
 /** Read only a voice control declared by the addressed provider. */
@@ -276,7 +278,7 @@ export function voiceSettingsTarget(
 ): { kind: VoiceKind; sessionId: string; id: string } | undefined {
   if (!selection) return undefined;
   for (const kind of section.voiceKinds) {
-    const prefix = `${voiceControlId(kind)}:${section.provider}:`;
+    const prefix = `${voiceControlId(kind, section.provider)}:`;
     if (selection.startsWith(prefix))
       return { kind, sessionId: selection.slice(prefix.length), id: selection };
   }

@@ -13,7 +13,9 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::voice::{
     VoiceAccountNotEntitledDetails, VoiceAccountNotEntitledReason, VoiceBinding, VoiceKind,
+    VoiceListTarget,
 };
+use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::{HandlerContext, HandlerError};
@@ -25,10 +27,11 @@ use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::binding_switch::target_binding;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::registry::provider_leg_unsupported;
+use sidekicks_provider::voice::VoiceCallLeg;
 use sidekicks_provider::voice::state::VoiceWork;
 use sidekicks_session::agents::projection::read_agent_row;
 use sidekicks_session::idle_sleep::SleepHold;
-use sidekicks_session::run::stored_leg::read_lead_binding_on;
+use sidekicks_session::run::stored_leg::{LeadBinding, read_lead_binding_on};
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::keyed_lock::read_write::KeyReadHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -66,7 +69,103 @@ pub(super) struct Admission<'a> {
     _credential: Arc<InFlightGuard>,
 }
 
+fn active_lead(
+    snapshot: &rusqlite::Connection,
+    session: &SessionId,
+    bound: i64,
+) -> rusqlite::Result<Option<LeadBinding>> {
+    if matches!(
+        read_session_state(snapshot, session)?,
+        None | Some(SessionState::Closed | SessionState::PurgeRequested)
+    ) {
+        return Ok(None);
+    }
+    read_lead_binding_on(snapshot, session, bound, None, true)
+}
+
+struct SpeakingVoice {
+    payer: RegisteredAccount,
+    conversation: Option<(SessionId, String)>,
+}
+
 impl VoiceMethods {
+    /// A session address never falls back to an account-wide connection. Recheck the
+    /// stored conversation and sign-in after the driver's bounded read.
+    pub(super) async fn speaking_voice(
+        &self,
+        provider: &ProviderId,
+        target: &VoiceListTarget,
+        leg: &dyn VoiceCallLeg,
+    ) -> Result<Option<NonEmptyText>, HandlerError> {
+        let Some(before) = self.speaking_target(provider, target).await? else {
+            return Ok(None);
+        };
+        let name = leg
+            .speaking_voice(before.payer.account_id.clone(), before.conversation.clone())
+            .await;
+        if name.is_some()
+            && self
+                .speaking_target(provider, target)
+                .await?
+                .is_some_and(|after| {
+                    before.payer.same_payer_as(&after.payer)
+                        && before.conversation == after.conversation
+                })
+        {
+            return Ok(name);
+        }
+        Ok(None)
+    }
+
+    async fn speaking_target(
+        &self,
+        provider: &ProviderId,
+        target: &VoiceListTarget,
+    ) -> Result<Option<SpeakingVoice>, HandlerError> {
+        let provider = provider.clone();
+        let target = target.clone();
+        let damage = Arc::clone(&self.sources.read_damaged_from_sequence);
+        Ok(self
+            .sources
+            .pool
+            .read(
+                ReadLength::Short,
+                move |reader| -> Result<_, DriverMethodReadError> {
+                    let snapshot = reader.unchecked_transaction()?;
+                    let (id, conversation) = match target {
+                        VoiceListTarget::Account(id) => (id, None),
+                        VoiceListTarget::Session(session) => {
+                            let bound = session_read_bound(&*damage, &session, None);
+                            let Some(lead) = active_lead(&snapshot, &session, bound)? else {
+                                return Ok(None);
+                            };
+                            if lead.lead.binding.provider_name != provider {
+                                return Ok(None);
+                            }
+                            let Some(account) = lead.payer().cloned() else {
+                                return Ok(None);
+                            };
+                            let Some(thread) = lead.binding.and_then(|leg| leg.resume_handle)
+                            else {
+                                return Ok(None);
+                            };
+                            (account, Some((session, thread)))
+                        }
+                    };
+                    Ok(query_registered_account(&snapshot, &id)?
+                        .filter(|payer| {
+                            payer.provider == provider
+                                && (conversation.is_some() || payer.is_default)
+                        })
+                        .map(|payer| SpeakingVoice {
+                            payer,
+                            conversation,
+                        }))
+                },
+            )
+            .await?)
+    }
+
     /// Reconcile the payment and conversation in one snapshot. A switch in flight can
     /// leave the actual payer different from the provider's new default.
     pub(super) async fn selected(
@@ -83,13 +182,7 @@ impl VoiceMethods {
                 ReadLength::Short,
                 move |reader| -> Result<_, DriverMethodReadError> {
                     let snapshot = reader.unchecked_transaction()?;
-                    if matches!(
-                        read_session_state(&snapshot, &session)?,
-                        None | Some(SessionState::Closed | SessionState::PurgeRequested)
-                    ) {
-                        return Err(session_not_found(&session).into());
-                    }
-                    let lead = read_lead_binding_on(&snapshot, &session, bound, None, true)?
+                    let lead = active_lead(&snapshot, &session, bound)?
                         .ok_or_else(|| session_not_found(&session))?;
                     let binding = &lead.lead.binding;
                     let row = read_agent_row(&snapshot, &lead.lead.agent_id)?

@@ -443,7 +443,9 @@ pub(crate) fn register(
                 provider_leg_unsupported(&request.provider, ProviderLeg::VoiceCall)
             })?;
             Ok(VoiceListResponse {
-                selected_name: leg.speaking_voice(request.account_id).await,
+                selected_name: methods
+                    .speaking_voice(&request.provider, &request.target, leg)
+                    .await?,
             })
         }
         .boxed()

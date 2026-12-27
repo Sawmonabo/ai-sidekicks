@@ -15,7 +15,7 @@ import {
 } from "#renderer/hooks/useComposerControls.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { VOICE_ACTIONS } from "#renderer/lib/voice.js";
-import { sessionVoiceRoute } from "#renderer/routing/readers.js";
+import { voiceSettingsRoute } from "#renderer/routing/readers.js";
 import { voices } from "#renderer/services/voice/controller.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { commandScope, resolveCommand } from "../console/recognizer.js";
@@ -92,13 +92,13 @@ export function CommandChoices(props: CommandChoicesProps): React.JSX.Element {
     voice: {
       press: (argument) => {
         if (argument === "") return show("/voice ").press("");
-        if (argument !== "settings" || !props.target || !section?.voiceKinds.length) return false;
-        const { sessionId } = props.target;
-        const active = voices.valueIfCurrent(props.bridge)?.kindFor(sessionId);
+        if (argument.toLowerCase() !== "settings" || !section?.voiceKinds.length) return false;
+        const sessionId = props.target?.sessionId;
+        const active = sessionId && voices.valueIfCurrent(props.bridge)?.kindFor(sessionId);
         if (!active && section.voiceKinds.length > 1) return show("/voice settings ").press("");
         const kind = section.voiceKinds.find((entry) => !active || entry === active);
         if (!kind) return false;
-        props.frameStore.navigate(sessionVoiceRoute(kind, section.provider, sessionId));
+        props.frameStore.navigate(voiceSettingsRoute(kind, section.provider, sessionId));
         return true;
       },
     },
@@ -410,9 +410,11 @@ function CommandPicker(
             const kind = section?.voiceKinds.find(
               (choice) => VOICE_ACTIONS[choice].word === entry.key,
             );
-            if (completeOnly || !kind || !section || !target) return;
+            if (completeOnly || !kind || !section) return;
             insert("");
-            props.frameStore.navigate(sessionVoiceRoute(kind, section.provider, target.sessionId));
+            props.frameStore.navigate(
+              voiceSettingsRoute(kind, section.provider, target?.sessionId),
+            );
             return;
           }
           insert(entry.text);

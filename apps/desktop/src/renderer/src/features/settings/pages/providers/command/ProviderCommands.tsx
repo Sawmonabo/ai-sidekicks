@@ -1,6 +1,6 @@
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { pendingSaves } from "#renderer/store/persistence/flush.js";
-import { useContext, useId, useState, type ReactNode } from "react";
+import { useContext, useId, useMemo, useState, type ReactNode } from "react";
 import type {
   ProviderSection,
   ProviderUpdateRequest,
@@ -10,6 +10,7 @@ import type {
   ProviderReadiness,
 } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderRow } from "@ai-sidekicks/contracts/provider/declaration";
+import type { VoiceListTarget } from "@ai-sidekicks/contracts/voice";
 import type { Place } from "@ai-sidekicks/contracts/place";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
@@ -66,20 +67,17 @@ export function ProviderCommands({
   const controls = sectionControls(section);
   const route = useContext(SettingsRouteContext);
   const voice = voiceSettingsTarget(route && settingsSelection(route), section);
-  const agents = useSessionAgentList(
-    agentListFeedFor(bridge),
-    settingsOpen && voice ? readSessionId(voice.sessionId) : undefined,
-  );
-  const lead = findSessionLead(agents)?.binding;
-  // Never show another account’s voice while the addressed lead is unknown or has moved.
-  const current =
-    voice && lead?.providerName !== provider
-      ? undefined
-      : accounts.find((account) =>
-          voice && lead?.providerAccountId != null
-            ? account.accountId === lead.providerAccountId
-            : account.isDefault,
-        );
+  const scoped = voice?.kind === "call";
+  const session = settingsOpen && scoped ? readSessionId(voice.sessionId) : undefined;
+  const agents = useSessionAgentList(agentListFeedFor(bridge), session);
+  const lead = findSessionLead(agents);
+  const account = accounts.find((row) => row.isDefault)?.accountId;
+  // The daemon resolves a conversation's actual payer, which can differ from the default.
+  const target = useMemo<VoiceListTarget | undefined>(() => {
+    if (!settingsOpen) return undefined;
+    if (scoped) return session && lead?.binding.providerName === provider ? { session } : undefined;
+    return account ? { account } : undefined;
+  }, [settingsOpen, scoped, session, lead?.binding.providerName, provider, account]);
   // A quota update or a change of compaction bound leaves the rule files untouched.
   const ruleSources = JSON.stringify([
     places.map(({ place, commandPath, installation, checkedAt }) => [
@@ -219,13 +217,22 @@ export function ProviderCommands({
             <VoiceChoice
               key={
                 kind === "call"
-                  ? JSON.stringify([kind, current?.accountId, current?.credentialGeneration])
+                  ? JSON.stringify([
+                      voice?.id,
+                      lead?.binding.providerAccountId,
+                      lead?.pendingSwitch,
+                      accounts.map(({ accountId, credentialGeneration, isDefault }) => [
+                        accountId,
+                        credentialGeneration,
+                        isDefault,
+                      ]),
+                    ])
                   : kind
               }
               section={section}
               kind={kind}
               destination={voice?.kind === kind ? voice.id : undefined}
-              accountId={settingsOpen ? current?.accountId : undefined}
+              target={target}
             />
           ))}
         </ProviderDisclosure>

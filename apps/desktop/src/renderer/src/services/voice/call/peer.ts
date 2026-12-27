@@ -97,7 +97,7 @@ export class CallPeer {
       if (reply.status === "refused") {
         const { code } = reply.refusal;
         this.#failed(
-          startFailure(code),
+          startFailure(code, "call"),
           code === "provider.timeout" || code === "voice.call.startFailed",
         );
         return;

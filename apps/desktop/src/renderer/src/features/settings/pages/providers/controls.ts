@@ -2,21 +2,13 @@ import type {
   CommandApprovalSettings,
   GitApprovalSettings,
 } from "@ai-sidekicks/contracts/machine/settings";
-import type { VoiceKind } from "@ai-sidekicks/contracts/voice";
 import type { SettingsControl } from "../../types.js";
-import { voiceControlId } from "#renderer/routing/readers.js";
 
 type YoloApproval = Exclude<keyof CommandApprovalSettings, "git" | "sharedShell">;
 
 interface ApprovalSwitch<Member extends string> extends SettingsControl {
   readonly member: Member;
 }
-
-/** The provider settings that can be reached from an active conversation. */
-export const VOICE_CONTROLS: Readonly<Record<VoiceKind, SettingsControl>> = {
-  dictation: { id: voiceControlId("dictation"), label: "Dictation language" },
-  call: { id: voiceControlId("call"), label: "Speaking voice" },
-};
 
 /** These machine settings appear once even when there are no saved accounts. */
 export const ACCOUNT_MAINTENANCE = {

@@ -409,6 +409,8 @@ CREATE TABLE session_console_state (
   -- The session's own Auto memory switch, 1 on and 0 off; NULL until the person first sets it,
   -- while the provider's own settings decide.
   auto_memory         INTEGER CHECK (auto_memory IS NULL OR auto_memory IN (0, 1)),
+  -- A local speaking voice override. NULL follows the app-wide preference.
+  call_voice          TEXT,
   -- The session's compaction threshold. NULL follows the provider's setting.
   auto_compact_percent REAL CHECK (auto_compact_percent > 0 AND auto_compact_percent <= 100),
   -- The composer's mode the provider last took; a restart resumes in it.

@@ -95,8 +95,12 @@ impl VoiceCallLeg for CodexDriver {
         voices::minute_rate(model)
     }
 
-    fn speaking_voice(&self, account: ProviderAccountId) -> BoxFuture<'_, Option<NonEmptyText>> {
-        Box::pin(async move { voices::selected_name(self, &account).await })
+    fn speaking_voice(
+        &self,
+        account: ProviderAccountId,
+        conversation: Option<(SessionId, String)>,
+    ) -> BoxFuture<'_, Option<NonEmptyText>> {
+        Box::pin(async move { voices::selected_name(self, &account, conversation).await })
     }
 
     fn start_call(&self, request: CallRequest) -> BoxFuture<'_, Answer> {

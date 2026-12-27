@@ -14,6 +14,7 @@ use rusqlite::{Connection, OptionalExtension, Row, named_params};
 use sidekicks_contracts::event::envelope::EventEnvelope;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::machine::settings::MACHINE_SETTINGS_NAME_MAX_LEN;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::events::{SessionAddedFolder, SessionWaitingChange};
@@ -52,7 +53,9 @@ use sidekicks_store::events::session::read::{
     readable_event_sql, session_read_bound,
 };
 
-use crate::console_state::{read_session_max_steps_per_turn, read_session_mode};
+use crate::console_state::{
+    read_session_call_voice, read_session_max_steps_per_turn, read_session_mode,
+};
 use crate::directory::lookups::session_exists;
 use crate::permission_level::{SessionPermission, read_session_permission};
 use crate::projector::{SessionRebuildError, rebuild_session};
@@ -68,13 +71,13 @@ use crate::transcript::reasoning::read_reasoning;
 use crate::transcript::run_facts::TranscriptRunFactsReader;
 use crate::transcript::window::{TranscriptReadError, read_transcript_window};
 
-/// The statements the service's reads run: its own eight (the row, its existence, the tags, the live runs, the
-/// standing sequences, the level and the console's two reads), the run facts' three, the five
+/// The statements the service's reads run: its own nine (the row, its existence, the tags, the live runs, the
+/// standing sequences, the level and the console's three reads), the run facts' three, the five
 /// shared event reads (the head, the rows after a position of every type and of named types, a
 /// sequence window and the rows at named sequences), and the transcript reads' eight (the rows
 /// before a position, a stored row, a window's bodies, the turn attribution's three seeds and its
 /// read of a sent message's move, and a hand-over brief page).
-pub const SESSION_SERVICE_STATEMENT_CAPACITY: usize = 8 + 3 + 5 + 8;
+pub const SESSION_SERVICE_STATEMENT_CAPACITY: usize = 9 + 3 + 5 + 8;
 
 /// A negative limit reads every event.
 pub(crate) const NO_LIMIT: i64 = -1;
@@ -183,6 +186,8 @@ pub struct SessionReadRecord {
     pub updated_at: WireInstant,
     /// Its own bound on the steps one turn may take, `None` where the person set none.
     pub max_steps_per_turn: Option<SafeInt<1>>,
+    /// Its own speaking voice preference, absent when following the app default.
+    pub call_voice: Option<FreeFormText<MACHINE_SETTINGS_NAME_MAX_LEN>>,
     /// The level it runs at.
     pub permission_level: PermissionLevel,
     /// Whether its next turns plan or build.
@@ -587,6 +592,7 @@ pub(crate) fn read_session_record_and_permission(
         created_at: row.created_at,
         updated_at: row.updated_at,
         max_steps_per_turn: read_session_max_steps_per_turn(reader, session_id)?,
+        call_voice: read_session_call_voice(reader, session_id)?,
         permission_level: permission.effective,
         session_mode: read_session_mode(reader, session_id)?,
         waiting_changes: row.waiting_changes,
