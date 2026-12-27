@@ -10,6 +10,7 @@ use sidekicks_contracts::attention::{
 };
 use sidekicks_contracts::machine::settings::{EmailDigestSettings, MailboxChange};
 use sidekicks_contracts::wire::integer::Port;
+use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
 
 static SERVERS: LazyLock<BTreeMap<MailDomain, Server>> = LazyLock::new(|| {
     let directory: serde_json::Map<String, serde_json::Value> =
@@ -109,11 +110,7 @@ pub fn apply_mailbox_change(settings: &mut EmailDigestSettings, change: MailboxC
         settings.mail_server = None;
         settings.port = None;
         settings.user_name = None;
-    } else if settings
-        .mail_server
-        .as_ref()
-        .is_some_and(|host| is_microsoft(host.as_str().trim()))
-    {
+    } else if custom_host(settings).is_some_and(is_microsoft) {
         settings.port = None;
         settings.user_name = None;
     }
@@ -121,6 +118,14 @@ pub fn apply_mailbox_change(settings: &mut EmailDigestSettings, change: MailboxC
 
 fn directory_server(address: &str) -> Option<&'static Server> {
     domain_key(address).and_then(|key| SERVERS.get(&key))
+}
+
+fn custom_host(settings: &EmailDigestSettings) -> Option<&str> {
+    settings
+        .mail_server
+        .as_ref()
+        .map(|host| host.as_str().trim_matches(is_ecmascript_whitespace))
+        .filter(|host| !host.is_empty())
 }
 
 /// Selects the outgoing service or names the missing field.
@@ -141,12 +146,7 @@ pub(super) fn resolve(
             login_first: server.login_first,
         });
     }
-    let host = settings
-        .mail_server
-        .as_ref()
-        .map(|host| host.as_str().trim())
-        .filter(|host| !host.is_empty())
-        .ok_or(AttentionDeliveryMissing::MailServer)?;
+    let host = custom_host(settings).ok_or(AttentionDeliveryMissing::MailServer)?;
     Ok(MailServer {
         send_to,
         host,
