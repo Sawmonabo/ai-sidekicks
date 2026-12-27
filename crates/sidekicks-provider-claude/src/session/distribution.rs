@@ -131,6 +131,11 @@ pub(crate) enum Request {
         /// The conversation to read.
         handle: String,
     },
+    /// Check a cloud pull against its exact account and requested session.
+    PullSnapshot {
+        account: ProviderAccountId,
+        handle: String,
+    },
     /// Stage or settle the reserved copy on this disk.
     Copy(Source, Operation),
     /// Delete the session's conversations and their side files, including saved plan paths.
@@ -149,6 +154,7 @@ impl Request {
             Self::NamesSocket { .. }
                 | Self::Copy(..)
                 | Self::Outline { .. }
+                | Self::PullSnapshot { .. }
                 | Self::Purge(_)
                 | Self::PeerSend { .. }
                 | Self::Mcp(_)
@@ -303,6 +309,15 @@ impl Request {
             Self::Outline { home, handle } => {
                 let outline = read_local_outline(home, &handle).await.map_err(described)?;
                 Ok(serde_json::to_value(outline)?)
+            }
+            Self::PullSnapshot { account, handle } => {
+                let home = home_path(data, &account);
+                if !super::conversation_home::check_local_home(data, &home).await? {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                Ok(serde_json::to_value(
+                    super::conversation_file::pull_snapshot(&home, &handle).await?,
+                )?)
             }
             Self::Copy(source, operation) => {
                 Ok(serde_json::to_value(source.apply(data, operation).await?)?)

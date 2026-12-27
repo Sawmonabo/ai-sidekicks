@@ -206,6 +206,32 @@ pub(crate) async fn find_claude_conversation_file(
     find_conversation_file_in(&project_folders, provider_session_id).await
 }
 
+/// Evidence from one complete read in the home where a pull was launched.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum PullSnapshot {
+    /// No file yet. Required before starting the command.
+    Missing,
+    /// A new file with incomplete lines, unresolved links or no turn yet.
+    Writing,
+    /// The complete file digest, including entries outside the active branch.
+    Saved([u8; 32]),
+}
+
+/// A waiting prompt is a valid local conversation. A parseable prefix alone is not.
+pub(crate) async fn pull_snapshot(folder: &Path, handle: &str) -> io::Result<PullSnapshot> {
+    let Some(file) = find_claude_conversation_file(folder, handle).await? else {
+        return Ok(PullSnapshot::Missing);
+    };
+    match chain::active_chain(&file, None).await {
+        Ok(chain) if !chain.outline().prompt_uuids.is_empty() => {
+            Ok(PullSnapshot::Saved(*chain.hash.as_bytes()))
+        }
+        Ok(_) => Ok(PullSnapshot::Writing),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(PullSnapshot::Writing),
+        Err(error) => Err(error),
+    }
+}
+
 /// Read only the active turns in the selected profile, on its original disk.
 pub(crate) async fn read_claude_conversation_outline(
     spawner: &Spawner,

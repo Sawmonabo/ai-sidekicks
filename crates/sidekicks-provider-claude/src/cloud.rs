@@ -15,6 +15,7 @@ use sidekicks_contracts::cloud::{
 use sidekicks_contracts::provider::account::record::ProviderAuthMode;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_platforms::PathRules;
 use sidekicks_provider::account::credential_home::is_account_home;
 use sidekicks_provider::cloud::terminal::{CloudCommand, CloudTerminal};
 use sidekicks_provider::cloud::{
@@ -27,10 +28,11 @@ use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::output_tail::NO_OUTPUT;
 
 use crate::DESCRIPTOR;
-use crate::live_sessions::read_live_sessions;
-use crate::session::conversation_file::read_resume_state;
+use crate::live_sessions::ClaudeRegistryHome;
+use crate::session::conversation_file::{PullSnapshot, pull_snapshot};
 use crate::session::conversation_home::host_config_folder;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
+use crate::spawn::environment::claude_config_folder;
 use crate::spawn::launch::installed_build::{resolve_claude_build, resolve_guest_build};
 use crate::spawn::one_shot_command::{
     compose_claude_subcommand_arguments, compose_claude_subcommand_settings,
@@ -70,9 +72,14 @@ impl CloudSessions for ClaudeSpawnSources {
         prompt: CloudPrompt,
     ) -> BoxFuture<'_, Result<CloudSession, DriverError>> {
         async move {
-            let (mut command, _, _) = self.cloud_command(terminal, &prompt.target, CloudOperation::Submit(CloudWorkKind::Session), prompt.folder, &[
-                &format!("--cloud={}", prompt.prompt.as_str()),
-            ]).await?;
+            let (executable, arguments) = self
+                .cloud_command(
+                    &prompt.target,
+                    CloudOperation::Submit(CloudWorkKind::Session),
+                    &[&format!("--cloud={}", prompt.prompt.as_str())],
+                )
+                .await?;
+            let mut command = terminal.open(executable, arguments, prompt.folder).await?;
             // A registration or trust prompt must never be answered on the person's behalf.
             let deadline = tokio::time::sleep(COMMAND_DEADLINE);
             tokio::pin!(deadline);
@@ -108,12 +115,10 @@ impl CloudSessions for ClaudeSpawnSources {
     ) -> BoxFuture<'_, Result<String, DriverError>> {
         async move {
             let requested = mint_uuid_v7().to_string();
-            let (mut command, guest, environment) = self
+            let (executable, arguments) = self
                 .cloud_command(
-                    terminal,
                     &target,
                     CloudOperation::Pull,
-                    worktree,
                     &[
                         &format!("--teleport={}", task.as_str()),
                         "--session-id",
@@ -121,20 +126,46 @@ impl CloudSessions for ClaudeSpawnSources {
                     ],
                 )
                 .await?;
-            let pulled = tokio::time::timeout(
-                COMMAND_DEADLINE,
-                read_pulled_id(&mut command, &environment, guest.as_deref(), &requested),
-            )
-            .await;
-            let output = command.finish().await?;
-            match pulled {
-                Ok(Ok(Some(id))) => Ok(id),
-                Ok(Err(error)) => Err(error),
-                Ok(Ok(None)) | Err(_) => Err(command_failure(
-                    &output,
-                    "Claude Code did not save a local copy of this session.",
-                )),
+            let home = if let Some(guest) = executable.guest.clone() {
+                let folder = guest
+                    .account
+                    .as_ref()
+                    .expect("account selected")
+                    .local
+                    .clone();
+                ClaudeRegistryHome::Distribution { guest, folder }
+            } else {
+                ClaudeRegistryHome::Account(self.account_folders(&target.account).await?)
+            };
+            let rules = home.place().map_or(PathRules::NATIVE, |_| PathRules::Posix);
+            let pull = Pull {
+                sources: self,
+                target: &target,
+                home: &home,
+                requested: &requested,
+            };
+            if claude_config_folder(&executable.environment, rules).as_deref()
+                != Some(home.config_folder())
+                || pull.read().await? != PullSnapshot::Missing
+            {
+                return Err(DriverError::Internal(
+                    "Claude Code could not reserve a new local conversation in this account."
+                        .into(),
+                ));
             }
+            let mut command = terminal.open(executable, arguments, worktree).await?;
+            let pulled = tokio::time::timeout(COMMAND_DEADLINE, pull.settle(&mut command)).await;
+            let output = command.finish().await?;
+            if let Ok(saved) = pulled
+                && let Some(snapshot) = saved?
+                && pull.read().await? == snapshot
+            {
+                return Ok(requested);
+            }
+            Err(command_failure(
+                &output,
+                "Claude Code did not save a complete local copy of this session.",
+            ))
         }
         .boxed()
     }
@@ -143,30 +174,22 @@ impl CloudSessions for ClaudeSpawnSources {
 impl ClaudeSpawnSources {
     async fn cloud_command(
         &self,
-        terminal: CloudTerminal,
         target: &CloudTarget,
         operation: CloudOperation,
-        folder: PathBuf,
         arguments: &[&str],
-    ) -> Result<(CloudCommand, Option<Arc<GuestHome>>, Vec<(String, String)>), DriverError> {
+    ) -> Result<(ResolvedProviderExecutable, Vec<String>), DriverError> {
         let guest = self
             .read_guest(Some(target.session_id), Some(&target.account))
             .await?;
         let environment = self
             .account_read_environment(&target.account, guest.as_deref())
             .await?;
-        let (executable, settings) = self
-            .terminal_command(guest.as_ref(), environment.clone())
-            .await?;
+        let (executable, settings) = self.terminal_command(guest.as_ref(), environment).await?;
         target.verify(&executable, operation)?;
-        let command = terminal
-            .open(
-                executable,
-                compose_claude_subcommand_arguments(&settings, arguments),
-                folder,
-            )
-            .await?;
-        Ok((command, guest, environment))
+        Ok((
+            executable,
+            compose_claude_subcommand_arguments(&settings, arguments),
+        ))
     }
 
     /// Resolve the installed program and account settings for a provider-owned terminal.
@@ -235,40 +258,78 @@ fn read_receipt(output: &str) -> Option<(NonEmptyText, CloudSubmission)> {
         .then_some((title, receipt))
 }
 
-// The terminal stays attached after the pull. Only a saved turn under the requested id or
-// this process's registered id is evidence that the conversation reached the account.
-async fn read_pulled_id(
-    command: &mut CloudCommand,
-    environment: &[(String, String)],
-    guest: Option<&GuestHome>,
-    requested: &str,
-) -> Result<Option<String>, DriverError> {
-    let folders = [host_config_folder(environment, guest)
-        .expect("every Claude Code home names its config folder")];
-    loop {
-        let check = tokio::time::sleep(Duration::from_secs(1));
-        tokio::pin!(check);
-        let exited = loop {
-            tokio::select! {
-                more = command.next() => if !more { break true; },
-                () = &mut check => break false,
+struct Pull<'a> {
+    sources: &'a ClaudeSpawnSources,
+    target: &'a CloudTarget,
+    home: &'a ClaudeRegistryHome,
+    requested: &'a str,
+}
+
+impl Pull<'_> {
+    async fn read(&self) -> Result<PullSnapshot, DriverError> {
+        if let ClaudeRegistryHome::Distribution { guest, .. } = self.home {
+            return crate::session::distribution::Request::PullSnapshot {
+                account: self.target.account.clone(),
+                handle: self.requested.to_owned(),
             }
-        };
-        let assigned = read_live_sessions(&folders)
-            .await
-            .into_iter()
-            .find(|entry| Some(entry.process_id) == command.process_id)
-            .and_then(|entry| entry.session_id);
-        for id in std::iter::once(requested).chain(assigned.as_deref()) {
-            let state = read_resume_state(environment, guest, id)
-                .await
-                .map_err(|error| DriverError::Internal(Box::new(error)))?;
-            if state.has_turns {
-                return Ok(Some(id.to_owned()));
-            }
+            .send(&self.sources.spawner, guest)
+            .await;
         }
-        if exited {
-            return Ok(None);
+        pull_snapshot(self.home.config_folder(), self.requested)
+            .await
+            .map_err(crate::lifecycle::internal)
+    }
+
+    // Claude stays attached after restoring a conversation. Require unchanged,
+    // complete reads on both sides of shutdown, even when it reports being idle.
+    async fn settle(
+        &self,
+        command: &mut CloudCommand,
+    ) -> Result<Option<PullSnapshot>, DriverError> {
+        let mut previous = None;
+        let mut checked = false;
+        let mut ready = false;
+        let mut stable = 0;
+        let mut ended = false;
+        loop {
+            let check = tokio::time::sleep(Duration::from_secs(1));
+            tokio::pin!(check);
+            loop {
+                tokio::select! {
+                    more = command.next(), if !ended => if !more { ended = true; },
+                    () = &mut check => break,
+                }
+            }
+            let snapshot = self.read().await?;
+            if !matches!(snapshot, PullSnapshot::Saved(_)) {
+                if ended {
+                    return Ok(None);
+                }
+                previous = None;
+                continue;
+            }
+            if previous == Some(snapshot) {
+                stable += 1;
+                if ready || ended || stable >= 2 {
+                    return Ok(Some(snapshot));
+                }
+            } else {
+                stable = 0;
+            }
+            if !checked
+                && !ended
+                && let Some(pid) = command.process_id
+            {
+                checked = true;
+                ready = crate::standalone_sessions::pull_ready(
+                    self.sources,
+                    self.home,
+                    pid,
+                    self.requested,
+                )
+                .await?;
+            }
+            previous = Some(snapshot);
         }
     }
 }
