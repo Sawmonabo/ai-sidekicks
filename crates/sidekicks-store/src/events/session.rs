@@ -9,4 +9,5 @@ pub mod insert;
 pub mod pending;
 pub mod read;
 pub mod skipped_ranges;
+pub mod usage;
 pub mod version;

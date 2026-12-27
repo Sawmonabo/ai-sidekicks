@@ -25,10 +25,10 @@ use sidekicks_store::database::stored_column::{
 };
 use sidekicks_store::events::session::read::readable_event_sql;
 use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
+use sidekicks_store::events::session::usage::request_charges_sql;
 
 use crate::agent_tree::store::read_child_handle;
 use crate::run::agent::queued_run_agent_sql;
-use crate::usage_record::reads::TOKEN_COUNT_SUM_SQL;
 
 /// The spend fold reads the session's prices, runs and permission check notice.
 pub const SESSION_SPEND_STATEMENT_CAPACITY: usize = 3;
@@ -62,41 +62,19 @@ pub fn unpriced_permission_checks(
         .optional()
 }
 
-// Each token row's first pair, by its `usage.cost.updated` row's place in the log, with the run of
-// the token row it names: a row is priced once, so a later pair naming it again counts nothing.
-// The run is `NULL` for a row no run owns, whose figure counts toward the session alone. Rows in a
-// range the session skipped are left out.
+// Session-only rows and voice calls contribute to spend without charging a run.
 static SELECT_SPEND_SQL: LazyLock<String> = LazyLock::new(|| {
-    let cost_updated = SessionEventType::UsageCostUpdated.as_str();
-    let recorded = SessionEventType::UsageTokenCountRecorded.as_str();
     format!(
-        "WITH priced AS (
-        SELECT json_extract(pair.value, '$.eventId') AS event_id,
-               json_extract(pair.value, '$.costUsdMicros') AS figure,
-               ROW_NUMBER() OVER (PARTITION BY json_extract(pair.value, '$.eventId')
-                                  ORDER BY cost.sequence, pair.key) AS place
-          FROM session_events AS cost
-          JOIN json_each(cost.payload, '$.pricedEvents') AS pair
-         WHERE cost.session_id = @session_id AND cost.type = '{cost_updated}'
-           AND {outside_cost})
-SELECT token.run_id, SUM(priced.figure),
-       json_extract(token.payload, '$.providerName') AS provider_name,
-       json_extract(token.payload, '$.providerAccountId') AS charged_account,
-       account.billing_mode, {TOKEN_COUNT_SUM_SQL}, NULL AS seconds,
-       MIN(token.sequence) AS first_sequence
-  FROM session_events AS token
-  LEFT JOIN priced ON token.id = priced.event_id AND priced.place = 1
-  LEFT JOIN provider_accounts AS account
-    ON account.account_id = json_extract(token.payload, '$.providerAccountId')
- WHERE token.session_id = @session_id AND token.type = '{recorded}' AND {outside_token}
- GROUP BY token.run_id, provider_name, charged_account
- UNION ALL
-SELECT NULL, SUM(usd_micros), provider_name, NULL, NULL, NULL, SUM(elapsed_ms) / 1000,
-       MIN(after_sequence)
-  FROM session_voice_calls WHERE session_id = @session_id GROUP BY provider_name
- ORDER BY first_sequence",
-        outside_cost = outside_skipped_ranges_sql("cost"),
-        outside_token = outside_skipped_ranges_sql("token"),
+        "SELECT run_id, SUM(figure), provider_name, charged_account, billing_mode,
+                SUM(tokens), NULL AS seconds, MIN(sequence) AS first_sequence
+           FROM ({charges})
+          GROUP BY run_id, provider_name, charged_account
+          UNION ALL
+         SELECT NULL, SUM(usd_micros), provider_name, NULL, NULL, NULL, SUM(elapsed_ms) / 1000,
+                MIN(after_sequence)
+           FROM session_voice_calls WHERE session_id = @session_id GROUP BY provider_name
+          ORDER BY first_sequence",
+        charges = request_charges_sql("@session_id"),
     )
 });
 

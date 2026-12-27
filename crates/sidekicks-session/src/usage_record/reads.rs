@@ -1,8 +1,7 @@
 //! The usage record's reads of the log and the accounts: where a reading's row goes, an account's
 //! generation and the quota windows kept for it, a run's tally seeded once per run, the turn a
 //! provider's turn id opened, a thread's prior counts, whether a request's rows are held, the
-//! thread tier live at an instant and the tokens of a sighting record's row; and the one expression
-//! of a token count, which the agent tree's heads read too.
+//! thread tier live at an instant and the tokens of a sighting record's row.
 
 use std::sync::LazyLock;
 
@@ -27,6 +26,7 @@ use sidekicks_store::database::stored_column::{
 use sidekicks_store::events::session::read::{
     DamagedFromSequenceReader, readable_event_sql, session_read_bound,
 };
+use sidekicks_store::events::session::usage::token_count_sum_sql;
 
 use crate::run::engine::usage_tallies::{RunUsageTally, TokenLimitStop};
 use crate::run::read::{RunStateReader, provider_lineage_sql};
@@ -82,12 +82,6 @@ static SELECT_ADMITTED_TOKEN_LIMIT_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// The token count over the `usage.tokenCount.recorded` rows a statement aggregates, read from
-/// their unqualified `payload`: input plus output, never cache or reasoning, and 0 over no row.
-pub(crate) const TOKEN_COUNT_SUM_SQL: &str = "COALESCE(SUM(
-    COALESCE(json_extract(payload, '$.inputTokens'), 0)
-      + COALESCE(json_extract(payload, '$.outputTokens'), 0)), 0)";
-
 // A run's token count: its own rows, the session's rows whose sighting records a later sighting
 // counted toward the run, each through the record's link to its row, and the tokens of each row
 // no session owns whose record a later sighting counted toward the run, kept on its record.
@@ -95,12 +89,12 @@ static SELECT_TOKEN_COUNT_SQL: LazyLock<String> = LazyLock::new(|| {
     let recorded = SessionEventType::UsageTokenCountRecorded;
     format!(
         "SELECT
-  (SELECT {TOKEN_COUNT_SUM_SQL}
+  (SELECT {tokens}
      FROM session_events
      WHERE session_id = @session_id
        AND type = '{recorded}'
        AND run_id = @run_id)
-  + (SELECT {TOKEN_COUNT_SUM_SQL}
+  + (SELECT {tokens}
        FROM session_events
        WHERE id IN (SELECT opener.usage_row_id
                       FROM usage_sightings AS counted
@@ -111,6 +105,7 @@ static SELECT_TOKEN_COUNT_SQL: LazyLock<String> = LazyLock::new(|| {
        JOIN usage_sightings AS opener ON opener.record_id = counted.record_id
       WHERE counted.run_id = @run_id AND opener.token_count IS NOT NULL)",
         recorded = recorded.as_str(),
+        tokens = token_count_sum_sql(),
     )
 });
 
@@ -119,12 +114,13 @@ static SELECT_TOKEN_COUNT_SQL: LazyLock<String> = LazyLock::new(|| {
 static SELECT_RECORD_TOKEN_COUNT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT
-  (SELECT {TOKEN_COUNT_SUM_SQL}
+  (SELECT {tokens}
      FROM session_events
      WHERE id IN (SELECT usage_row_id FROM usage_sightings
                    WHERE record_id = @record_id AND session_id IS NOT NULL))
   + (SELECT COALESCE(SUM(token_count), 0) FROM usage_sightings
-      WHERE record_id = @record_id AND token_count IS NOT NULL)"
+      WHERE record_id = @record_id AND token_count IS NOT NULL)",
+        tokens = token_count_sum_sql()
     )
 });
 

@@ -26,6 +26,7 @@ use sidekicks_store::database::stored_column::{
     StoredJsonFault, closed_word, optional_text_column, safe_int_column, text_column,
 };
 use sidekicks_store::events::session::read::readable_event_sql;
+use sidekicks_store::events::session::usage::token_count_sum_sql;
 
 use crate::agent_tree::read::ancestry::AncestryWalk;
 use crate::agent_tree::read::head::{HEAD_LOG_STATEMENT_CAPACITY, HeadLog, run_ids_json};
@@ -33,7 +34,6 @@ use crate::agent_tree::store::{AgentTreeNode, read_node, read_session_nodes};
 use crate::agents::projection::read_agent_row;
 use crate::run::agent::{RUN_AGENT_STATEMENT_CAPACITY, RunAgentReadError, RunAgentReader};
 use crate::run::read::RunStateReader;
-use crate::usage_record::reads::TOKEN_COUNT_SUM_SQL;
 
 use super::{agent_queue_handle, can_steer_native};
 
@@ -126,12 +126,13 @@ static SELECT_REPORTED_EFFORTS_SQL: LazyLock<String> = LazyLock::new(|| {
 // Each listed run's token count, as the run's tally seed counts it.
 static SELECT_TOKEN_COUNTS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT run_id, {TOKEN_COUNT_SUM_SQL}
+        "SELECT run_id, {tokens}
   FROM session_events
   WHERE session_id = @session_id
     AND type = '{usage}'
     AND run_id IN (SELECT value FROM json_each(@run_ids))
   GROUP BY run_id",
+        tokens = token_count_sum_sql(),
         usage = SessionEventType::UsageTokenCountRecorded.as_str(),
     )
 });
