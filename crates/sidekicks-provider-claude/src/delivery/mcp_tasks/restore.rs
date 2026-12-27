@@ -233,6 +233,9 @@ impl ClaudeKeptCalls {
         {
             return (ending.clone(), Some(identity));
         }
+        if self.unreadable_task_ids.contains(task_id) {
+            return (ClaudeKeptCall::Unconfirmed, None);
+        }
         if let Some(identity) = self.recorded.get(task_id)
             && identity.tool_use_id == tool_use_id
         {
@@ -240,9 +243,6 @@ impl ClaudeKeptCalls {
                 return (ClaudeKeptCall::Unconfirmed, None);
             }
             return (ClaudeKeptCall::Recorded, Some(identity));
-        }
-        if self.unreadable_task_ids.contains(task_id) {
-            return (ClaudeKeptCall::Unconfirmed, None);
         }
         (ClaudeKeptCall::Unkept, None)
     }
@@ -355,10 +355,9 @@ impl ClaudeToolServerTasks {
 }
 
 /// Reads what Claude Code keeps of the conversation `provider_session_id`'s background calls
-/// under `config_folder`; nothing for a conversation or folder that is missing. A file gone
-/// before its read is passed over; one that is no JSON object naming its call is logged and its
-/// task, named in the file's name, read as recorded. Fails with `InvalidData` for a file past the
-/// output line ceiling, and with any other read failure.
+/// under `config_folder`. Missing files are skipped. A malformed file keeps its task
+/// available for recovery without confirming ownership. Fails with `InvalidData` for a file
+/// past the output line ceiling, and with any other read failure.
 pub(crate) async fn read_claude_kept_calls(
     config_folder: &Path,
     provider_session_id: &str,
@@ -413,14 +412,10 @@ pub(crate) async fn read_claude_kept_calls(
             kept.unreadable_task_ids.insert(task_id.to_owned());
             continue;
         };
-        let ending = if is_saved_ending {
-            let Some(ending) = file.ending(text) else {
-                continue;
-            };
-            Some(ending)
-        } else {
-            None
-        };
+        // An incomplete outcome still names its owner. It cannot prove a running
+        // task or let an older record authorize a stop under the same filename.
+        let ending =
+            is_saved_ending.then(|| file.ending(text).unwrap_or(ClaudeKeptCall::Unconfirmed));
         let identity = KeptIdentity {
             tool_use_id,
             names: file
@@ -463,9 +458,10 @@ async fn read_kept_file(path: &Path) -> io::Result<Option<(Arc<str>, Option<Clau
         ));
     }
     let text: Arc<str> = Arc::from(decode_inbound_json(&bytes));
-    let file =
-        <ClaudeKeptCallFile as Lenient>::read(&mut serde_json::Deserializer::from_str(&text))
-            .ok()
-            .flatten();
+    let mut reader = serde_json::Deserializer::from_str(&text);
+    let file = ClaudeKeptCallFile::read(&mut reader)
+        .ok()
+        .flatten()
+        .filter(|_| reader.end().is_ok());
     Ok(Some((text, file)))
 }
