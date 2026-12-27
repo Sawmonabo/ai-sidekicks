@@ -204,8 +204,15 @@ impl ClaudeDeliveryStream {
         // A command or tool-server task, the lead's or a helper's, may end after its turn did.
         if kind.is_task() {
             let run_id = turn_at_read.lead.as_ref().map(|lead| lead.run_id);
-            self.take_task_frame(session, &kind, frame_kind, &frame.text, turn_at_read.lead)
-                .await;
+            self.take_task_frame(
+                session,
+                &kind,
+                frame_kind,
+                &frame.text,
+                turn_at_read.lead,
+                live.process_identity,
+            )
+            .await;
             if session.is_independent_agent
                 && kind == ClaudeWireFrameKind::SystemBackgroundTasksChanged
                 && let Some(run_id) = run_id

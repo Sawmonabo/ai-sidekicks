@@ -62,7 +62,7 @@ impl ClaudeDeliveryStream {
                 session
                     .file_tool_writes
                     .open_calls(frame, session.session_id, Some(lead.run_id));
-            readings.command_tasks.observe_calls(frame);
+            readings.command_tasks.observe_calls(frame, lead.run_id);
             // As Claude Code reads a turn, its last refused message is the turn's refusal.
             if let Some(refusal) = frame.refusal() {
                 readings.refusal = Some(refusal);

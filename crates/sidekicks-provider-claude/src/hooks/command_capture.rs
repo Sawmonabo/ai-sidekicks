@@ -102,6 +102,7 @@ pub(crate) enum ClaudeCommandEnd {
 struct ClaudeCommandWindow {
     process: ProviderProcessIdentity,
     agent_id: Option<String>,
+    executing_run_id: Option<RunId>,
     state: ClaudeCommandWindowState,
     // An unknown ending while the answer is in flight waits for the write's actual outcome.
     refusal: Option<PendingRefusal>,
@@ -283,6 +284,7 @@ impl ClaudeCommandWindows {
             ClaudeCommandWindow {
                 process,
                 agent_id: target.agent_id.clone(),
+                executing_run_id: target.executing_run_id,
                 state,
                 refusal: None,
             },
@@ -462,7 +464,7 @@ impl ClaudeCommandWindows {
             session_id,
             tool_use_id,
             CommandWindowEnd::Untold,
-            |state| match state {
+            |window| match &window.state {
                 ClaudeCommandWindowState::Open { has_post_hook, .. } => !has_post_hook,
                 ClaudeCommandWindowState::Noted { is_background, .. } => is_error || !is_background,
                 ClaudeCommandWindowState::Opening(_) | ClaudeCommandWindowState::Refused => true,
@@ -478,16 +480,28 @@ impl ClaudeCommandWindows {
         &self,
         session_id: SessionId,
         tool_use_id: &str,
+        process: Option<ProviderProcessIdentity>,
+        run: RunId,
+        parent: Option<&str>,
     ) -> Option<ClaudeCommandClosing> {
         self.take_one(
             session_id,
             tool_use_id,
             CommandWindowEnd::Untold,
-            |state| match state {
-                ClaudeCommandWindowState::Open { is_background, .. }
-                | ClaudeCommandWindowState::Noted { is_background, .. } => *is_background,
-                ClaudeCommandWindowState::Opening(_) => true,
-                ClaudeCommandWindowState::Refused => false,
+            |window| {
+                // A dedicated channel already scopes its windows to one process and run.
+                if !process.map_or(self.apart_run == Some(run), |id| window.process == id)
+                    || window.agent_id.as_deref() != parent
+                    || window.executing_run_id.is_some_and(|id| id != run)
+                {
+                    return false;
+                }
+                match &window.state {
+                    ClaudeCommandWindowState::Open { is_background, .. }
+                    | ClaudeCommandWindowState::Noted { is_background, .. } => *is_background,
+                    ClaudeCommandWindowState::Opening(_) => true,
+                    ClaudeCommandWindowState::Refused => false,
+                }
             },
         )
     }
@@ -527,6 +541,7 @@ impl ClaudeCommandWindows {
                 entry.insert(ClaudeCommandWindow {
                     process,
                     agent_id,
+                    executing_run_id: None,
                     state: ClaudeCommandWindowState::Refused,
                     refusal: None,
                 });
@@ -567,13 +582,13 @@ impl ClaudeCommandWindows {
         session_id: SessionId,
         tool_use_id: &str,
         end: CommandWindowEnd,
-        takes: impl FnOnce(&ClaudeCommandWindowState) -> bool,
+        takes: impl FnOnce(&ClaudeCommandWindow) -> bool,
     ) -> Option<ClaudeCommandClosing> {
         let mut windows = lock(&self.windows);
         let Entry::Occupied(mut entry) = windows.entry((session_id, tool_use_id.to_owned())) else {
             return None;
         };
-        if !takes(&entry.get().state) || entry.get_mut().defer_unknown_end(end) {
+        if !takes(entry.get()) || entry.get_mut().defer_unknown_end(end) {
             return None;
         }
         let (key, entry) = entry.remove_entry();

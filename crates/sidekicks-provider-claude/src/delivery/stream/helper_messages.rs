@@ -56,7 +56,9 @@ impl ClaudeDeliveryStream {
                     session
                         .file_tool_writes
                         .open_calls(&message, session.session_id, run_id);
-                readings.command_tasks.observe_calls(&message);
+                if let Some(id) = run_id {
+                    readings.command_tasks.observe_calls(&message, id);
+                }
                 let calls = &mut readings.helper_tool_calls;
                 if let Some(run) = &run
                     && let Some(open) = calls.bound(helper_id)

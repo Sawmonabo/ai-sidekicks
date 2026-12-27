@@ -81,31 +81,49 @@ impl ClaudeDeliveryStream {
         frame_kind: &str,
         text: &str,
         lead: Option<ClaudeBoundRun>,
+        process: sidekicks_provider::process_identity::ProviderProcessIdentity,
     ) {
         let Some(task) = ClaudeTaskFrame::read(text) else {
             return;
         };
-        if *kind == ClaudeWireFrameKind::SystemTaskNotification {
-            self.end_helper(session, &task).await;
-            let windows = &self.dependencies.command_windows;
-            if let Some(closing) = task
-                .tool_use_id()
-                .and_then(|tool_use_id| windows.take_task_end(session.session_id, tool_use_id))
-            {
-                windows.close(closing);
-            }
-        }
         let account = session
             .account()
             .admission()
             .map(|(_, admission)| admission);
         let lead = lead.or_else(|| self.dependencies.routes.lead_run_on(session.session_id));
         let is_tracing = is_recording_tool_traces(&self.dependencies.tool_traces);
-        let (ends, progress, trace) = {
+        let (fact, ends, progress, trace) = {
             let mut guard = session.lock();
             let readings = &mut *guard;
+            let fact =
+                readings
+                    .command_tasks
+                    .read_frame(kind, &task, session.session_id, |parent| {
+                        let account = account.clone().unwrap_or_default();
+                        let Some(parent) = parent else {
+                            return Some((lead.clone()?, ClaudeTaskOwner::Lead(account)));
+                        };
+                        let (run_id, route) = session.bound_helper(parent)?;
+                        Some((
+                            ClaudeBoundRun {
+                                run_id,
+                                binding_id: route.binding_id,
+                            },
+                            ClaudeTaskOwner::Helper(account, Arc::downgrade(&route.backgrounded)),
+                        ))
+                    });
+
+            // A validated background notification may start a turn after the list
+            // empties. Keep only its original independent run open until then.
+            if session.is_independent_agent
+                && readings.turn.is_none()
+                && let Some(run) = fact.as_ref().and_then(|fact| fact.waking_run())
+                && readings.carried_ends.contains_key(&run)
+            {
+                readings.pending_command_notification = Some(run);
+            }
             let held = &mut readings.tool_server_tasks;
-            match kind {
+            let (ends, progress, trace) = match kind {
                 ClaudeWireFrameKind::SystemTaskStarted => {
                     held.check_stop_target(&task);
                     let helpers = &mut readings.helper_tool_calls;
@@ -138,18 +156,6 @@ impl ClaudeDeliveryStream {
                     (Vec::new(), None, None)
                 }
                 ClaudeWireFrameKind::SystemTaskNotification => {
-                    // A background shell can outlive idle. Its notification starts a turn after
-                    // the task disappears from the list, so that empty list cannot finish it.
-                    if session.is_independent_agent
-                        && readings.turn.is_none()
-                        && let Some(command) = task
-                            .task_id()
-                            .and_then(|id| readings.command_tasks.held_command(id))
-                        && command.start.is_backgrounded
-                        && readings.carried_ends.contains_key(&command.start.run_id)
-                    {
-                        readings.pending_command_notification = Some(command.start.run_id);
-                    }
                     // Capture the original result even if an undo must defer the close.
                     let mut trace = None;
                     let end = held.release(&task, |call| {
@@ -183,26 +189,15 @@ impl ClaudeDeliveryStream {
                     (Vec::new(), progress, None)
                 }
                 _ => (Vec::new(), None, None),
-            }
+            };
+            (fact, ends, progress, trace)
         };
-        let fact =
-            session
-                .lock()
-                .command_tasks
-                .read_frame(kind, &task, session.session_id, |parent| {
-                    let account = account.clone().unwrap_or_default();
-                    let Some(parent) = parent else {
-                        return Some((lead.clone()?, ClaudeTaskOwner::Lead(account)));
-                    };
-                    let (run_id, route) = session.bound_helper(parent)?;
-                    Some((
-                        ClaudeBoundRun {
-                            run_id,
-                            binding_id: route.binding_id,
-                        },
-                        ClaudeTaskOwner::Helper(account, Arc::downgrade(&route.backgrounded)),
-                    ))
-                });
+        if let Some(fact) = &fact {
+            fact.close_windows(&self.dependencies.command_windows, Some(process));
+        }
+        if *kind == ClaudeWireFrameKind::SystemTaskNotification {
+            self.end_helper(session, &task).await;
+        }
         self.close_held_calls(session, ends, frame_kind).await;
         record_claude_traces(&self.dependencies.tool_traces, trace).await;
         if let (Some((run_id, tool_use_id, summary)), Some(statuses)) =

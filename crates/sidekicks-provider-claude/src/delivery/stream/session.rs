@@ -744,12 +744,16 @@ impl ClaudeSessionStream {
         if !self.is_independent_agent {
             return false;
         }
-        let is_idle = {
-            let readings = self.lock();
-            readings.idle_agent_run == Some(run_id)
-                && readings.pending_command_notification != Some(run_id)
-        };
-        !is_idle || self.has_background_work()
+        let readings = self.lock();
+        readings.idle_agent_run != Some(run_id)
+            || readings.pending_command_notification == Some(run_id)
+            || readings.command_tasks.has_activity()
+            || readings.tool_server_tasks.held_count()
+                > readings
+                    .command_tasks
+                    .listed_other_tasks()
+                    .filter(|id| readings.tool_server_tasks.holds_task(id))
+                    .count()
     }
 
     /// The session's turn now, which the reader stamps on each frame as it reads it.

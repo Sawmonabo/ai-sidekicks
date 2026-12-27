@@ -80,9 +80,7 @@ impl ClaudeDeliveryStream {
                     .and_then(Value::as_str)
                     .is_none_or(str::is_empty),
                 has_record,
-                has_live_work: has_child_run
-                    || readings.command_tasks.has_running_task()
-                    || readings.command_tasks.listed_other_tasks().next().is_some(),
+                has_live_work: has_child_run || readings.command_tasks.has_activity(),
             }
         };
         self.dependencies.goal_endings.classify(

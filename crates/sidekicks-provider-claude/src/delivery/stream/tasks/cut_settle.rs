@@ -39,7 +39,7 @@ impl ClaudeDeliveryStream {
             let task_id = call.task_id.as_str();
             if let Some(live) = readings.as_mut()
                 && !live.restored_calls.is_awaiting(task_id)
-                && live.command_tasks.held_command(task_id).is_none()
+                && !live.command_tasks.has_task(task_id)
                 && live.tool_server_tasks.begin_stop(&call)
             {
                 selected.push(call);
@@ -119,7 +119,7 @@ impl ClaudeSessionStream {
             .filter(|&(task_id, call_id)| {
                 held.get(task_id).is_some_and(|saved| saved == call_id)
                     && !live.restored_calls.is_awaiting(task_id)
-                    && live.command_tasks.held_command(task_id).is_none()
+                    && !live.command_tasks.has_task(task_id)
                     && kept.call(call_id, task_id) == ClaudeKeptCall::Recorded
             })
             .map(|(task_id, call_id)| {
@@ -144,7 +144,7 @@ impl ClaudeSessionStream {
             };
             let live = stream.lock();
             !live.restored_calls.is_awaiting(&task)
-                && live.command_tasks.held_command(&task).is_none()
+                && !live.command_tasks.has_task(&task)
                 && live.tool_server_tasks.owns_stop(&task, &tool, reserved)
         })
     }

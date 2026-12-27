@@ -97,7 +97,7 @@ impl ClaudeApartRunCommands {
         let mut tasks = lock(&self.tasks);
         if kind == ClaudeWireFrameKind::Assistant {
             if let Ok(message) = serde_json::from_str::<ClaudeMessageFrame>(text) {
-                tasks.observe_calls(&message);
+                tasks.observe_calls(&message, self.run.run_id);
             }
             return;
         }
@@ -127,20 +127,19 @@ impl ClaudeApartRunCommands {
         let Some(frame) = ClaudeTaskFrame::read(text) else {
             return;
         };
-        if kind == ClaudeWireFrameKind::SystemTaskNotification
-            && let Some(id) = frame.tool_use_id()
-            && let Some(closing) = self.windows.take_task_end(self.session_id, id)
-        {
-            self.windows.close(closing);
-        }
-        match tasks.read_frame(&kind, &frame, self.session_id, |parent| {
+        let fact = tasks.read_frame(&kind, &frame, self.session_id, |parent| {
             let owner = if parent.is_some() {
                 super::ClaudeTaskOwner::ApartHelper
             } else {
                 super::ClaudeTaskOwner::Apart
             };
             Some((self.run.clone(), owner))
-        }) {
+        });
+        if let Some(fact) = &fact {
+            // This channel owns one dedicated process and its own windows.
+            fact.close_windows(&self.windows, None);
+        }
+        match fact {
             // The set's own reseed would end the session process's background rows too, so the
             // list's changes are told row by row.
             Some(ClaudeCommandFact::Listed {
@@ -152,7 +151,7 @@ impl ClaudeApartRunCommands {
                     }
                 }
                 for start in listed {
-                    self.sets.command_moved_to_background(start);
+                    self.sets.command_started(start);
                 }
             }
             Some(fact) => fact.publish(&*self.sets),

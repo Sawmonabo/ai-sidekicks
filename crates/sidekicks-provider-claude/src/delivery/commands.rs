@@ -28,6 +28,7 @@ use sidekicks_provider::port::running_command_publisher::{
 use sidekicks_provider::record_readers::filter_non_empty;
 
 use crate::command_shape::bash_line_text;
+use crate::delivery::mcp_tasks::ClaudeCallEvidence;
 use crate::delivery::messages::ClaudeMessageFrame;
 use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::hooks::command_capture::CLAUDE_BASH_TOOLS;
@@ -47,8 +48,8 @@ pub(crate) const CLAUDE_HELPER_TASK_TYPE: &str = "local_agent";
 /// The `task_type` of a tool server's call Claude Code runs in the background.
 pub(crate) const CLAUDE_TOOL_SERVER_TASK_TYPE: &str = "mcp_task";
 
-/// The `task_type` of a workflow's task.
-const CLAUDE_WORKFLOW_TASK_TYPE: &str = "local_workflow";
+// Bash commands and Monitor watches both use this native task type.
+const COMMAND_TASK: &str = "local_bash";
 
 /// The members of a `task_*` or `background_tasks_changed` frame the rows read.
 #[derive(Deserialize)]
@@ -80,6 +81,10 @@ pub(crate) struct ClaudeTaskFrame {
     resource_links: Option<Box<RawValue>>,
     #[serde(default, deserialize_with = "read_lenient")]
     tasks: Option<LenientList<ClaudeListedTask>>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    ambient: Option<bool>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    skip_transcript: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -103,6 +108,10 @@ pub(crate) struct ClaudeListedTask {
     run_id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     description: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    ambient: Option<bool>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    skip_transcript: Option<bool>,
 }
 
 impl ClaudeListedTask {
@@ -138,9 +147,8 @@ impl ClaudeListedTask {
         ))
     }
 
-    // Whether the listed task is one of the session's running commands.
-    fn is_command(&self) -> bool {
-        is_command_task(filter_non_empty(self.task_type.as_deref()))
+    fn is_ambient(&self) -> bool {
+        self.ambient == Some(true) || self.skip_transcript == Some(true)
     }
 }
 
@@ -164,6 +172,10 @@ impl ClaudeTaskFrame {
         <Self as Lenient>::read(&mut serde_json::Deserializer::from_str(text))
             .ok()
             .flatten()
+    }
+
+    fn is_ambient(&self) -> bool {
+        self.ambient == Some(true) || self.skip_transcript == Some(true)
     }
 
     /// The task, where the frame names one.
@@ -240,7 +252,9 @@ pub(crate) enum ClaudeCommandFact {
     /// A command ended.
     Ended {
         /// The original command.
-        start: RunningCommandStart,
+        command: ClaudeHeldCommand,
+        /// A listing may first identify its tool at the terminal notification.
+        closing_call: Option<ToolCallId>,
         /// How Claude Code reported it ended.
         end: ProviderCommandEnd,
     },
@@ -252,20 +266,64 @@ pub(crate) enum ClaudeCommandFact {
         previous: Vec<RunningCommandStart>,
         /// The commands.
         listed: Vec<CommandStart>,
+        /// The background commands whose absence closed their windows.
+        removed: Vec<ClaudeHeldCommand>,
     },
 }
 
 impl ClaudeCommandFact {
+    /// Only validated native endings and omissions can close a command's capture.
+    pub(crate) fn close_windows(
+        &self,
+        windows: &crate::hooks::command_capture::ClaudeCommandWindows,
+        process: Option<sidekicks_provider::process_identity::ProviderProcessIdentity>,
+    ) {
+        let (closed, closing_call) = match self {
+            Self::Ended {
+                command,
+                closing_call,
+                ..
+            } => (std::slice::from_ref(command), closing_call.as_ref()),
+            Self::Listed { removed, .. } => (removed.as_slice(), None),
+            Self::Started(_) | Self::MovedToBackground(_) => return,
+        };
+        for task in closed {
+            if task.evidence.matches()
+                && let Some(call) = task.start.tool_call_id.as_ref().or(closing_call)
+                && let Some(closing) = windows.take_task_end(
+                    task.start.session_id,
+                    call.as_str(),
+                    process,
+                    task.start.run_id,
+                    task.parent.as_deref(),
+                )
+            {
+                windows.close(closing);
+            }
+        }
+    }
+
+    /// An active shell's notification can wake the original independent run.
+    pub(crate) fn waking_run(&self) -> Option<RunId> {
+        let Self::Ended { command, .. } = self else {
+            return None;
+        };
+        (command.start.is_backgrounded && !command.ambient).then_some(command.start.run_id)
+    }
+
     /// Hands the fact to the session's running commands.
     pub(crate) fn publish(self, publisher: &dyn RunningCommandPublisher) {
         match self {
             Self::Started(start) => publisher.command_started(start),
             Self::MovedToBackground(start) => publisher.command_moved_to_background(start),
-            Self::Ended { start, end } => publisher.command_ended(&start, end),
+            Self::Ended { command, end, .. } => {
+                publisher.command_ended(&RunningCommandStart::from(&command.start), end)
+            }
             Self::Listed {
                 session_id,
                 previous,
                 listed,
+                ..
             } => {
                 publisher.commands_listed(
                     session_id,
@@ -302,15 +360,31 @@ pub(crate) struct ClaudeHeldCommand {
     pub(crate) owner: ClaudeTaskOwner,
     // A later task with a reused provider id is a different command.
     identity: Arc<()>,
+    parent: Option<String>,
+    evidence: ClaudeCallEvidence,
+    ambient: bool,
 }
 
 impl ClaudeHeldCommand {
-    fn new(start: CommandStart, owner: ClaudeTaskOwner) -> Self {
-        Self {
-            start,
-            owner,
-            identity: Arc::new(()),
+    fn observe(&mut self, report: &CommandReport<'_>) -> bool {
+        let agrees = report.command
+            && report
+                .parent
+                .is_none_or(|id| self.parent.as_deref() == Some(id))
+            && report.tool.is_none_or(|id| {
+                self.start
+                    .tool_call_id
+                    .as_ref()
+                    .is_none_or(|call| id == call.as_str())
+            });
+        if !self
+            .evidence
+            .observe(report.run, agrees, report.tool.is_some())
+        {
+            return false;
         }
+        self.ambient |= report.ambient;
+        true
     }
 
     /// A reused native task id can refer to a different command, even in the same run.
@@ -324,19 +398,65 @@ impl ClaudeHeldCommand {
     }
 }
 
+// A single task's evidence from an event or one complete list.
+struct CommandReport<'a> {
+    task: &'a str,
+    command: bool,
+    parent: Option<&'a str>,
+    run: Option<&'a str>,
+    tool: Option<&'a str>,
+    description: Option<&'a str>,
+    ambient: bool,
+    background: bool,
+}
+
+impl<'a> CommandReport<'a> {
+    fn listed(task: &'a str, entry: &'a ClaudeListedTask) -> Self {
+        Self {
+            task,
+            command: entry.task_type.as_deref() == Some(COMMAND_TASK),
+            parent: entry.parent_task_id(),
+            run: entry.run_id(),
+            tool: filter_non_empty(entry.tool_use_id.as_deref()),
+            description: entry.description.as_deref(),
+            ambient: entry.is_ambient(),
+            background: true,
+        }
+    }
+
+    // Compare only runs of this same task in the process's single list.
+    fn merge(&mut self, other: Self) {
+        if let (Some(current), Some(next)) = (self.run, other.run)
+            && current != next
+        {
+            if next > current {
+                *self = other;
+            }
+            return;
+        }
+        self.command &= other.command
+            && self.parent.zip(other.parent).is_none_or(|(a, b)| a == b)
+            && self.tool.zip(other.tool).is_none_or(|(a, b)| a == b);
+        self.run = self.run.or(other.run);
+        self.parent = self.parent.or(other.parent);
+        self.tool = self.tool.or(other.tool);
+        self.ambient |= other.ambient;
+    }
+}
+
 /// One session's command tasks: the lines of the Bash and Monitor calls its agents started, each
 /// command task by its id while it runs, and the ids of the tasks running no command the latest
 /// background set listed.
 #[derive(Default)]
 pub(crate) struct ClaudeCommandTasks {
-    calls: VecDeque<(String, String)>,
+    calls: VecDeque<(RunId, String, String)>,
     tasks: HashMap<String, ClaudeHeldCommand>,
-    listed_other_task_ids: Vec<String>,
+    listed_other_task_ids: Vec<(String, bool)>,
 }
 
 impl ClaudeCommandTasks {
     /// Keeps the line of each Bash or Monitor call `frame` starts, the lead's or a helper's.
-    pub(crate) fn observe_calls(&mut self, frame: &ClaudeMessageFrame) {
+    pub(crate) fn observe_calls(&mut self, frame: &ClaudeMessageFrame, run: RunId) {
         for (call_id, tool_name, input) in frame.tool_uses() {
             if !CLAUDE_BASH_TOOLS.contains(&tool_name) {
                 continue;
@@ -355,7 +475,7 @@ impl ClaudeCommandTasks {
                 if self.calls.len() == COMMAND_CALLS_KEPT {
                     self.calls.pop_front();
                 }
-                self.calls.push_back((call_id.to_owned(), command));
+                self.calls.push_back((run, call_id.to_owned(), command));
             }
         }
     }
@@ -363,7 +483,15 @@ impl ClaudeCommandTasks {
     /// The running command `task_id`: its row's start, and the tool call that started it where
     /// Claude Code named it.
     pub(crate) fn held_command(&self, task_id: &str) -> Option<ClaudeHeldCommand> {
-        self.tasks.get(task_id).cloned()
+        self.tasks
+            .get(task_id)
+            .filter(|task| task.evidence.matches())
+            .cloned()
+    }
+
+    /// Even a disputed command prevents stopping an MCP call under its id.
+    pub(crate) fn has_task(&self, task_id: &str) -> bool {
+        self.tasks.contains_key(task_id)
     }
 
     /// The ids of the running command tasks that belong to `run_id`.
@@ -377,7 +505,7 @@ impl ClaudeCommandTasks {
 
     /// What `frame`, of `kind`, changes in `session_id`'s running commands; `owner` resolves the run a
     /// task it starts belongs to, and the binding its ending is appended on. A task of a helper, a
-    /// workflow or a tool server, or one of no kind, is no command; a later start of a task the
+    /// workflow or a tool server is no command. A later start of a task the
     /// background set already listed gives that task the line of the call that started it, and its
     /// start again.
     #[expect(
@@ -391,30 +519,45 @@ impl ClaudeCommandTasks {
         session_id: SessionId,
         owner: impl Fn(Option<&str>) -> Option<(ClaudeBoundRun, ClaudeTaskOwner)>,
     ) -> Option<ClaudeCommandFact> {
-        if let Some(task) = frame.task_id().and_then(|id| self.tasks.get(id))
-            && let Some(expected) = &task.start.tool_call_id
-            && frame
-                .tool_use_id()
-                .is_some_and(|id| id != expected.as_str())
-        {
+        if *kind == ClaudeWireFrameKind::SystemBackgroundTasksChanged {
+            frame.tasks.as_ref()?;
+            return Some(self.list(frame, session_id, owner));
+        }
+        let task = frame.task_id()?;
+        let report = CommandReport {
+            task,
+            command: frame
+                .task_type
+                .as_deref()
+                .is_none_or(|kind| kind == COMMAND_TASK),
+            parent: frame.parent_task_id(),
+            run: frame.run_id(),
+            tool: frame.tool_use_id(),
+            description: frame.description.as_deref(),
+            ambient: frame.is_ambient(),
+            background: frame.is_backgrounded == Some(true),
+        };
+        if *kind == ClaudeWireFrameKind::SystemTaskStarted {
+            return self
+                .start(&report, session_id, owner, frame.task_type.is_some())
+                .map(ClaudeCommandFact::Started);
+        }
+        let current = self.tasks.get_mut(task)?;
+        if !current.observe(&report) {
             return None;
         }
         match kind {
-            ClaudeWireFrameKind::SystemTaskStarted => self
-                .start(frame, session_id, owner(frame.parent_task_id.as_deref()))
-                .map(ClaudeCommandFact::Started),
             ClaudeWireFrameKind::SystemTaskUpdated => {
                 let patch = frame.patch.as_ref()?;
                 if patch.is_backgrounded != Some(true) {
                     return None;
                 }
-                let task = self.tasks.get_mut(frame.task_id()?)?;
-                task.start.is_backgrounded = true;
-                task.start.can_move_to_background = false;
-                Some(ClaudeCommandFact::MovedToBackground(task.start.clone()))
+                current.start.is_backgrounded = true;
+                current.start.can_move_to_background = false;
+                Some(ClaudeCommandFact::MovedToBackground(current.start.clone()))
             }
             ClaudeWireFrameKind::SystemTaskNotification => {
-                let task = self.tasks.remove(frame.task_id()?)?;
+                let task = self.tasks.remove(task)?;
                 // Claude Code stops a task itself at its time limit, at the agent's `TaskStop`
                 // and when its process restarted; each ends the command failed, with the summary.
                 let outcome = match frame.status() {
@@ -424,7 +567,8 @@ impl ClaudeCommandTasks {
                     _ => None,
                 };
                 Some(ClaudeCommandFact::Ended {
-                    start: RunningCommandStart::from(&task.start),
+                    command: task,
+                    closing_call: tool_call_id_of(report.tool, session_id),
                     end: ProviderCommandEnd {
                         exit_code: None,
                         outcome,
@@ -436,16 +580,6 @@ impl ClaudeCommandTasks {
                     },
                 })
             }
-            ClaudeWireFrameKind::SystemBackgroundTasksChanged => {
-                frame.tasks.as_ref()?;
-                let previous = self.starts();
-                let listed = self.list(frame, session_id, owner);
-                Some(ClaudeCommandFact::Listed {
-                    session_id,
-                    previous,
-                    listed,
-                })
-            }
             _ => None,
         }
     }
@@ -453,7 +587,16 @@ impl ClaudeCommandTasks {
     /// The ids of the tasks running no command, a helper's, a workflow's or a tool server's, the
     /// latest background set listed.
     pub(crate) fn listed_other_tasks(&self) -> impl Iterator<Item = &str> {
-        self.listed_other_task_ids.iter().map(String::as_str)
+        self.listed_other_task_ids.iter().map(|(id, _)| id.as_str())
+    }
+
+    /// Watchers still hold the process but are not activity.
+    pub(crate) fn has_activity(&self) -> bool {
+        self.tasks.values().any(|command| !command.ambient)
+            || self
+                .listed_other_task_ids
+                .iter()
+                .any(|(_, ambient)| !ambient)
     }
 
     /// Whether any command task still runs.
@@ -479,142 +622,137 @@ impl ClaudeCommandTasks {
 
     fn start(
         &mut self,
-        frame: &ClaudeTaskFrame,
+        report: &CommandReport<'_>,
         session_id: SessionId,
-        origin: Option<(ClaudeBoundRun, ClaudeTaskOwner)>,
+        resolve: impl Fn(Option<&str>) -> Option<(ClaudeBoundRun, ClaudeTaskOwner)>,
+        declared: bool,
     ) -> Option<CommandStart> {
-        let task_id = frame.task_id()?;
-        if !is_command_task(frame.task_type()) {
-            return None;
-        }
-        let command = frame.tool_use_id().and_then(|tool_use_id| {
-            let index = self.calls.iter().position(|(id, _)| id == tool_use_id)?;
-            self.calls.remove(index).map(|(_, command)| command)
-        });
-        let tool_call_id = tool_call_id_of(frame, session_id);
-        // A listing or an incomplete start can precede the tool call id.
-        if let Some(task) = self.tasks.get_mut(task_id) {
-            if task.start.tool_call_id.is_some() {
+        let existing = self.tasks.get_mut(report.task);
+        let (run_id, origin) = if let Some(task) = existing {
+            if !task.observe(report) {
                 return None;
             }
-            task.start.tool_call_id = Some(tool_call_id?);
-            task.start.is_backgrounded |= frame.is_backgrounded == Some(true);
-            task.start.can_move_to_background = !task.start.is_backgrounded;
-            task.start.line = command.as_deref().map(bash_line_text);
+            (task.start.run_id, None)
+        } else {
+            if !report.command {
+                return None;
+            }
+            let origin = resolve(report.parent)?;
+            (origin.0.run_id, Some(origin))
+        };
+        let command = report.tool.and_then(|id| {
+            let index = self
+                .calls
+                .iter()
+                .position(|(run, call, _)| *run == run_id && call == id)?;
+            self.calls.remove(index).map(|(_, _, command)| command)
+        });
+        let call = tool_call_id_of(report.tool, session_id);
+        if let Some(task) = self.tasks.get_mut(report.task) {
+            // A listing or an incomplete start can precede the call id or line.
+            if task.start.tool_call_id.is_none() {
+                task.start.tool_call_id = call;
+            }
+            if task.start.line.is_none() {
+                task.start.line = command.as_deref().map(bash_line_text);
+            }
+            task.start.is_backgrounded |= report.background;
+            task.start.can_move_to_background =
+                !task.start.is_backgrounded && task.start.tool_call_id.is_some();
             return Some(task.start.clone());
         }
+        // Only a known Bash or Monitor opening can disambiguate an untyped start.
+        if !declared && command.is_none() {
+            return None;
+        }
         let (run, owner) = origin?;
-        let is_backgrounded = frame.is_backgrounded == Some(true);
         let start = CommandStart {
             provider: crate::DESCRIPTOR.provider_id(),
             session_id,
-            command_id: CommandId::new(task_id.to_owned())?,
-            run_id: run.run_id,
-            can_move_to_background: !is_backgrounded && tool_call_id.is_some(),
-            tool_call_id,
+            command_id: CommandId::new(report.task.to_owned())?,
+            run_id,
+            can_move_to_background: !report.background && call.is_some(),
+            tool_call_id: call,
             expected_invocation: None,
             binding_id: run.binding_id,
-            name: command_name(frame.description.as_deref(), command.as_deref(), task_id)?,
+            name: command_name(report.description, command.as_deref(), report.task)?,
             started_at: WireInstant::now(),
             line: command.as_deref().map(bash_line_text),
             process_id: None,
-            is_backgrounded,
+            is_backgrounded: report.background,
             holds_output_while_waiting: true,
             accepts_input: false,
         };
+        let mut evidence = ClaudeCallEvidence::default();
+        evidence.observe(report.run, true, report.tool.is_some());
         self.tasks.insert(
-            task_id.to_owned(),
-            ClaudeHeldCommand::new(start.clone(), owner),
+            report.task.to_owned(),
+            ClaudeHeldCommand {
+                start: start.clone(),
+                owner,
+                identity: Arc::new(()),
+                parent: report.parent.map(str::to_owned),
+                evidence,
+                ambient: report.ambient,
+            },
         );
         Some(start)
     }
 
-    // The command tasks of a whole background set: a task held keeps its start, and one first
-    // seen here is added on its listed parent's run. A background task
-    // held but no longer listed ends with the reseed.
+    // A complete list replaces the background set. A late or contradictory entry cannot
+    // turn the original task into a different command or close it by omission.
     fn list(
         &mut self,
         frame: &ClaudeTaskFrame,
         session_id: SessionId,
         resolve: impl Fn(Option<&str>) -> Option<(ClaudeBoundRun, ClaudeTaskOwner)>,
-    ) -> Vec<CommandStart> {
-        self.listed_other_task_ids = frame
-            .listed_entries()
-            .filter(|(_, entry)| !entry.is_command())
-            .map(|(task_id, _)| task_id.to_owned())
-            .collect();
-        let listed_commands: Vec<(&str, &ClaudeListedTask)> = frame
-            .listed_entries()
-            .filter(|(_, entry)| entry.is_command())
-            .collect();
-        self.tasks.retain(|task_id, task| {
-            !task.start.is_backgrounded
-                || listed_commands
-                    .iter()
-                    .any(|(listed_id, _)| *listed_id == task_id.as_str())
-        });
-        let mut listed = Vec::new();
-        for (task_id, entry) in listed_commands {
-            if let Some(task) = self.tasks.get_mut(task_id) {
-                task.start.is_backgrounded = true;
-                task.start.can_move_to_background = false;
-                listed.push(task.start.clone());
-                continue;
+    ) -> ClaudeCommandFact {
+        let previous = self.starts();
+        let mut reports = HashMap::<_, CommandReport<'_>>::new();
+        for (id, entry) in frame.listed_entries() {
+            let report = CommandReport::listed(id, entry);
+            if let Some(known) = reports.get_mut(id) {
+                known.merge(report);
+            } else {
+                reports.insert(id, report);
             }
-            let Some((run, owner)) = resolve(entry.parent_task_id.as_deref()) else {
-                continue;
-            };
-            let Some((command_id, name)) = CommandId::new(task_id.to_owned()).zip(command_name(
-                entry.description.as_deref(),
-                None,
-                task_id,
-            )) else {
-                continue;
-            };
-            let start = CommandStart {
-                provider: crate::DESCRIPTOR.provider_id(),
-                session_id,
-                command_id,
-                run_id: run.run_id,
-                tool_call_id: None,
-                expected_invocation: None,
-                binding_id: run.binding_id,
-                name,
-                started_at: WireInstant::now(),
-                line: None,
-                process_id: None,
-                is_backgrounded: true,
-                can_move_to_background: false,
-                holds_output_while_waiting: true,
-                accepts_input: false,
-            };
-            self.tasks.insert(
-                task_id.to_owned(),
-                ClaudeHeldCommand::new(start.clone(), owner),
-            );
-            listed.push(start);
         }
-        listed
+        let removed = self
+            .tasks
+            .extract_if(|id, task| task.start.is_backgrounded && !reports.contains_key(id.as_str()))
+            .map(|(_, task)| task)
+            .collect();
+        self.listed_other_task_ids.clear();
+        let mut listed = Vec::new();
+        // Preserve the provider's list order, emitting each task only once.
+        for (id, _) in frame.listed_entries() {
+            let Some(report) = reports.remove(id) else {
+                continue;
+            };
+            if let Some(start) = self.start(&report, session_id, &resolve, true) {
+                listed.push(start);
+            } else if let Some(task) = self.tasks.get(id) {
+                if task.start.is_backgrounded {
+                    listed.push(task.start.clone());
+                }
+            } else {
+                self.listed_other_task_ids
+                    .push((id.to_owned(), report.ambient));
+            }
+        }
+        ClaudeCommandFact::Listed {
+            session_id,
+            previous,
+            listed,
+            removed,
+        }
     }
-}
-
-/// Whether a task of `task_type` is a shell or Monitor command: any kind but a helper, a workflow
-/// and a tool server's task. A task of no kind cannot be told from a helper, so it is none.
-fn is_command_task(task_type: Option<&str>) -> bool {
-    task_type.is_some_and(|task_type| {
-        ![
-            CLAUDE_HELPER_TASK_TYPE,
-            CLAUDE_WORKFLOW_TASK_TYPE,
-            CLAUDE_TOOL_SERVER_TASK_TYPE,
-        ]
-        .contains(&task_type)
-    })
 }
 
 // The tool call a command task's `frame` names as its start, where it names one a row can carry;
 // one it cannot carry is logged, as the row's ending then names no call.
-fn tool_call_id_of(frame: &ClaudeTaskFrame, session_id: SessionId) -> Option<ToolCallId> {
-    let tool_use_id = frame.tool_use_id()?;
+fn tool_call_id_of(tool: Option<&str>, session_id: SessionId) -> Option<ToolCallId> {
+    let tool_use_id = tool?;
     ToolCallId::new(tool_use_id.to_owned())
         .inspect_err(|_| {
             tracing::warn!(
