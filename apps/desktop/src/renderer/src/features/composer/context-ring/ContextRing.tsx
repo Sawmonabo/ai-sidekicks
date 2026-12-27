@@ -30,9 +30,10 @@ export interface ContextRingProps {
 export function ContextRing(props: ContextRingProps): React.JSX.Element {
   const { reading } = props;
   const bound = reading === undefined ? props.compaction : reading.compaction;
-  const usedPercent = Math.round(reading?.usage?.usedPercent ?? 0);
+  const usage = reading?.usage;
+  const usedPercent = usage?.exceeded ? undefined : Math.round(usage?.usedPercent ?? 0);
   return bound === undefined || bound === null ? (
-    <HoverLabel text={`Context ${formatPercent(usedPercent / 100)}`} textRole="name">
+    <HoverLabel text={contextLabel(usedPercent)} textRole="name">
       <span className="meridian-context-ring" role="img">
         <Meter usedPercent={usedPercent} />
       </span>
@@ -51,6 +52,14 @@ export function ContextRing(props: ContextRingProps): React.JSX.Element {
   );
 }
 
+function contextLabel(usedPercent: number | undefined, boundPercent?: number): string {
+  if (usedPercent === undefined) return "Context window exceeded";
+  const context = `Context ${formatPercent(usedPercent / 100)}`;
+  return boundPercent === undefined
+    ? context
+    : `${context} · compacts at ${formatPercent(boundPercent / 100)}`;
+}
+
 function CompactionControl({
   reading,
   bound,
@@ -58,7 +67,7 @@ function CompactionControl({
   onBoundChange,
 }: ContextRingProps & {
   readonly bound: SessionCompactionBound;
-  readonly usedPercent: number;
+  readonly usedPercent: number | undefined;
 }): React.JSX.Element {
   const [preview, setPreview] = useState<number>();
   const [open, setOpen] = useState(false);
@@ -75,7 +84,6 @@ function CompactionControl({
   const minimum = bottom ?? 0;
   const maximum = bound.topStopPercent;
   const percent = preview ?? bound.boundPercent;
-  const label = formatPercent(percent / 100);
   return (
     <Popover.Root
       open={open}
@@ -86,10 +94,7 @@ function CompactionControl({
         }
       }}
     >
-      <HoverLabel
-        text={`Context ${formatPercent(usedPercent / 100)} · compacts at ${label}`}
-        textRole="name"
-      >
+      <HoverLabel text={contextLabel(usedPercent, percent)} textRole="name">
         <Popover.Trigger className="meridian-context-ring">
           <Meter usedPercent={usedPercent} boundPercent={percent} />
         </Popover.Trigger>
@@ -133,20 +138,24 @@ function Meter({
   usedPercent,
   boundPercent,
 }: {
-  readonly usedPercent: number;
+  readonly usedPercent: number | undefined;
   readonly boundPercent?: number;
 }): React.JSX.Element {
   return (
     <>
-      <span className="meridian-context-ring__figure">{formatCount(usedPercent)}</span>
+      <span className="meridian-context-ring__figure">
+        {usedPercent === undefined ? "!" : formatCount(usedPercent)}
+      </span>
       <svg className="meridian-context-ring__meter" viewBox="0 0 16 16" aria-hidden="true">
         <circle {...RING_CIRCLE} className="meridian-context-ring__track" />
-        <circle
-          {...RING_CIRCLE}
-          className="meridian-context-ring__fill"
-          strokeDasharray={`${String(usedPercent)} ${String(RING_PATH_LENGTH)}`}
-        />
-        {boundPercent === undefined ? null : (
+        {usedPercent === undefined ? null : (
+          <circle
+            {...RING_CIRCLE}
+            className="meridian-context-ring__fill"
+            strokeDasharray={`${String(usedPercent)} ${String(RING_PATH_LENGTH)}`}
+          />
+        )}
+        {usedPercent === undefined || boundPercent === undefined ? null : (
           <circle
             {...RING_CIRCLE}
             className="meridian-context-ring__notch"

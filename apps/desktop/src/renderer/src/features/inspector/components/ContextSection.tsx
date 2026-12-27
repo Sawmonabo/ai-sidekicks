@@ -36,7 +36,9 @@ export function ContextSection({
         <h3 ref={heading} tabIndex={-1}>
           Context
         </h3>
-        {reading && usage ? (
+        {usage?.exceeded ? (
+          <span>Window exceeded</span>
+        ) : reading && reading.windowTokens !== null && usage ? (
           <WireFigure
             value={
               formatCompactCount(usage.usedTokens) +
@@ -48,7 +50,7 @@ export function ContextSection({
             hoverLabel={formatCount(usage.usedTokens) + " / " + formatCount(reading.windowTokens)}
             truncate
           />
-        ) : reading ? (
+        ) : reading && reading.windowTokens !== null ? (
           <WireFigure
             value={formatCompactCount(reading.windowTokens) + " token window"}
             hoverLabel={formatCount(reading.windowTokens) + " tokens"}

@@ -603,7 +603,8 @@ fn compose_report_reading(
     };
     let breakdown = reading.breakdown;
     let count = |tokens: Option<u64>| SafeInt::<0>::new(tokens.unwrap_or(0));
-    let usage = SessionContextUsage {
+    let usage = SessionContextUsage::Measured {
+        exceeded: None,
         used_tokens: SafeInt::new(window_used_tokens)?,
         used_percent: Percent::new(share_percent(window_used_tokens, window_max_tokens))?,
         breakdown: SessionContextBreakdown::Totals {
@@ -617,7 +618,7 @@ fn compose_report_reading(
     Some(SessionContextReading {
         session_id,
         provider: DESCRIPTOR.provider_id(),
-        window_tokens: SafeInt::new(window_max_tokens)?,
+        window_tokens: Some(SafeInt::new(window_max_tokens)?),
         compaction,
         usage: Some(usage),
         is_compacting: false,
@@ -652,7 +653,7 @@ fn compose_settings_reading(
         SessionContextReading {
             session_id,
             provider: DESCRIPTOR.provider_id(),
-            window_tokens: SafeInt::new(usable_window)?,
+            window_tokens: Some(SafeInt::new(usable_window)?),
             compaction: compaction.map(|bound| bound.reading),
             usage: None,
             is_compacting: false,

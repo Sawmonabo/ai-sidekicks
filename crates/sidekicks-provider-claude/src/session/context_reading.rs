@@ -9,8 +9,6 @@ use std::sync::{Arc, Mutex};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
-use sidekicks_contracts::context_window::ContextWindowSource;
-use sidekicks_contracts::event::usage::UsageContextWindowUpdatedPayload;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::settings::CompactPercent;
 use sidekicks_contracts::run::id::RunId;
@@ -21,7 +19,7 @@ use sidekicks_contracts::session::inspector::{
 };
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::number::Percent;
-use sidekicks_contracts::wire::text::{ComposedText, FreeFormText};
+use sidekicks_contracts::wire::text::ComposedText;
 use sidekicks_provider::driver::context_window::{
     BOTTOM_STOP_HEADROOM_PERCENT, CompactionSetting, share_percent,
 };
@@ -58,6 +56,10 @@ use crate::session::transport::control::{ClaudeContextUsageDetail, ClaudeControl
 use crate::session::transport::declarations::{
     ClaudeInitializeDeclaration, ClaudeMessageUsageObservation,
 };
+
+mod window;
+
+use self::window::window_row;
 
 /// The rows of Claude Code's report that make the session's fixed start: what every turn loads
 /// before its first message.
@@ -150,7 +152,9 @@ lenient_object!(
 pub(crate) struct ClaudeContextRead {
     /// The reading.
     pub(crate) reading: SessionContextReading,
-    /// The model Claude Code read it on.
+    /// The active model at the request, even on a reply that omits the model.
+    requested_model: String,
+    /// The model Claude Code attributed the reading to.
     pub(crate) model: Option<String>,
     /// The memory files the read named, each a filesystem path carries.
     pub(crate) memory_files: Vec<FilesystemPath>,
@@ -314,10 +318,11 @@ impl ClaudeContextReadings {
             reads.mid_turn_message = Some(message);
             last
         };
-        let window = last.reading.window_tokens.get();
+        let window = last.reading.window_tokens?.get();
         let figure = |tokens: Option<u64>| SafeInt::<0>::new(tokens.unwrap_or(0));
         let reading = SessionContextReading {
-            usage: Some(SessionContextUsage {
+            usage: Some(SessionContextUsage::Measured {
+                exceeded: None,
                 used_tokens: SafeInt::new(used)?,
                 used_percent: Percent::new(share_percent(used, window))?,
                 breakdown: SessionContextBreakdown::Totals {
@@ -333,14 +338,7 @@ impl ClaudeContextReadings {
         if let Some(publisher) = self.publisher.port() {
             publisher.publish_context_reading(reading.clone(), None);
         }
-        Some(window_row(
-            &ClaudeContextRead {
-                reading,
-                model: last.model,
-                memory_files: last.memory_files,
-            },
-            Some(run_id),
-        ))
+        Some(window_row(&reading, last.model, run_id))
     }
 
     /// Publishes whether a compaction of the session's conversation runs now, once the publisher
@@ -396,6 +394,7 @@ impl ClaudeContextReadings {
 
     async fn read_once(&self, live: &LiveClaudeSession, task: u64, runs: &[ClaudeBoundRun]) {
         let turn = live.compaction_changes.lock().await;
+        let requested_model = lock(&live.settings).running_model.clone();
         let reply = match request_claude_context_usage(&*live.channel).await {
             Ok(reply) => reply,
             Err(error) => {
@@ -422,6 +421,7 @@ impl ClaudeContextReadings {
         };
         let Some((read, tools)) = compose_claude_context_read(
             live.session_id,
+            requested_model,
             reply.as_deref(),
             person_files,
             lock(&live.settings).compaction,
@@ -448,7 +448,7 @@ impl ClaudeContextReadings {
                     binding_id: run.binding_id.clone(),
                     operation: None,
                 },
-                row: window_row(&read, Some(run.run_id)),
+                row: window_row(&read.reading, read.model.clone(), run.run_id),
                 content: None,
             };
             // A refused row is reported by the dispatch.
@@ -497,25 +497,6 @@ impl ClaudeSessionReads {
             self.waiting_runs.push(run);
         }
     }
-}
-
-/// The row a turn too long for the window files on `run_id`: exceeded, with no counts.
-pub(crate) fn claude_exceeded_window_row(
-    session_id: SessionId,
-    run_id: RunId,
-) -> LateAppendableRow {
-    LateAppendableRow::UsageContextWindowUpdated(UsageContextWindowUpdatedPayload {
-        session_id,
-        run_id: Some(run_id),
-        window_used_tokens: None,
-        window_max_tokens: None,
-        window_source: ContextWindowSource::ProviderReported,
-        exceeded: true,
-        model_id: None,
-        subagent_id: None,
-        source_epoch: None,
-        source_position: None,
-    })
 }
 
 /// Ask this process for its context summary, preserving any refusal for the caller.
@@ -666,6 +647,7 @@ impl ClaudeContextReply {
 /// person's own where `person_files` stand in for it; `None` for a reply that names no window.
 fn compose_claude_context_read(
     session_id: SessionId,
+    requested_model: String,
     reply: Option<&RawValue>,
     person_files: ClaudePersonFiles<'_>,
     applied: ClaudeCompaction,
@@ -686,7 +668,8 @@ fn compose_claude_context_read(
     }
     let rows = reply.rows();
     let usage = count(reply.total_tokens.as_deref()).and_then(|used| {
-        Some(SessionContextUsage {
+        Some(SessionContextUsage::Measured {
+            exceeded: None,
             used_tokens: SafeInt::new(used)?,
             used_percent: Percent::new(share_percent(used, window))?,
             breakdown: SessionContextBreakdown::Buckets {
@@ -709,10 +692,11 @@ fn compose_claude_context_read(
             .collect()
     });
     let read = ClaudeContextRead {
+        requested_model,
         reading: SessionContextReading {
             session_id,
             provider: DESCRIPTOR.provider_id(),
-            window_tokens,
+            window_tokens: Some(window_tokens),
             compaction: Some(compaction),
             usage,
             // The readings' intake stamps the session's compacting state over it.
@@ -859,32 +843,6 @@ fn context_part(part: &ClaudeNamedPart) -> Option<SessionContextPart> {
     Some(SessionContextPart {
         name: ComposedText::new(name)?,
         tokens: SafeInt::new(count(part.tokens.as_deref())?)?,
-    })
-}
-
-// The context-window row of `read`, on `run_id`, exceeded where the used tokens reach the window.
-fn window_row(read: &ClaudeContextRead, run_id: Option<RunId>) -> LateAppendableRow {
-    let reading = &read.reading;
-    let window_max_tokens = SafeInt::<0>::new(reading.window_tokens.get());
-    let window_used_tokens = reading
-        .usage
-        .as_ref()
-        .map(|usage| usage.used_tokens)
-        .filter(|_| window_max_tokens.is_some());
-    LateAppendableRow::UsageContextWindowUpdated(UsageContextWindowUpdatedPayload {
-        session_id: reading.session_id,
-        run_id,
-        window_used_tokens,
-        window_max_tokens: window_max_tokens.filter(|_| window_used_tokens.is_some()),
-        window_source: ContextWindowSource::ProviderReported,
-        exceeded: window_used_tokens.is_some_and(|used| used.get() >= reading.window_tokens.get()),
-        model_id: read
-            .model
-            .clone()
-            .and_then(|model| FreeFormText::new(model).ok()),
-        subagent_id: None,
-        source_epoch: None,
-        source_position: None,
     })
 }
 

@@ -154,16 +154,56 @@ pub enum SessionContextBreakdown {
     },
 }
 
-/// The used tokens against the window, and what they are made of.
+/// Either measured usage or an explicit provider refusal with no usage figures.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SessionContextUsage {
-    /// The used tokens.
-    pub used_tokens: SafeInt<0>,
-    /// The used share of the window, in percent.
-    pub used_percent: Percent,
-    /// What the used tokens are made of.
-    pub breakdown: SessionContextBreakdown,
+#[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum SessionContextUsage {
+    /// The provider reported how much of the window is in use.
+    Measured {
+        /// The used tokens.
+        used_tokens: SafeInt<0>,
+        /// The used share of the window, in percent.
+        used_percent: Percent,
+        /// What the used tokens are made of.
+        breakdown: SessionContextBreakdown,
+        /// Never present on a measurement.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        exceeded: Option<Never>,
+    },
+    /// The provider refused a turn that would not fit even after compaction.
+    Exceeded {
+        /// Always true.
+        exceeded: True,
+        /// No token count accompanied this refusal.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        used_tokens: Option<Never>,
+        /// No share accompanied this refusal.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        used_percent: Option<Never>,
+        /// No breakdown accompanied this refusal.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        breakdown: Option<Never>,
+    },
 }
 
 /// One reading of the session's context, which feeds the ring and the inspector's `Context`
@@ -174,13 +214,33 @@ pub struct SessionContextUsage {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
+#[schemars(extend(
+    "if" = { "properties": { "windowTokens": { "type": "null" } } },
+    "then" = { "properties": {
+        "compaction": { "type": "null" },
+        "usage": { "type": "object", "required": ["exceeded"],
+            "properties": { "exceeded": { "const": true } } }
+    } },
+))]
 pub struct SessionContextReading {
     /// The session.
     pub session_id: SessionId,
     /// The provider that measured this window and its compaction range.
     pub provider: ProviderId,
-    /// The window, in tokens.
-    pub window_tokens: SafeInt<1>,
+    /// The window in tokens, unknown only when the provider reported an overflow without it.
+    #[serde(deserialize_with = "crate::wire::nullable")]
+    #[schemars(with = "crate::wire::NullableSchema<SafeInt<1>>")]
+    #[garde(custom(|window: &Option<SafeInt<1>>, (): &()| {
+        if window.is_some()
+            || (self.compaction.is_none()
+                && matches!(self.usage, Some(SessionContextUsage::Exceeded { .. })))
+        {
+            Ok(())
+        } else {
+            Err(garde::Error::new("this reading needs a window size"))
+        }
+    }))]
+    pub window_tokens: Option<SafeInt<1>>,
     /// Where the session compacts, or `null` when the provider's limit is unknown.
     #[serde(deserialize_with = "crate::wire::nullable")]
     #[schemars(with = "crate::wire::NullableSchema<SessionCompactionBound>")]

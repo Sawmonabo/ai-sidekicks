@@ -171,7 +171,7 @@ CREATE TABLE session_context_readings (
   session_id           TEXT NOT NULL,
   turn_position        INTEGER NOT NULL CHECK (turn_position >= 0),
   provider_name        TEXT NOT NULL,
-  window_tokens        INTEGER NOT NULL CHECK (window_tokens >= 1),
+  window_tokens        INTEGER CHECK (window_tokens >= 1),
   -- A provider can report usage and window size without disclosing its compaction limit.
   model_window_tokens  INTEGER CHECK (model_window_tokens >= 1),
   bound_percent        REAL CHECK (bound_percent BETWEEN 0 AND 100),
@@ -180,7 +180,9 @@ CREATE TABLE session_context_readings (
   bottom_stop_percent  REAL
                        CHECK (bottom_stop_percent IS NULL OR bottom_stop_percent BETWEEN 0 AND 100),
   session_override     INTEGER CHECK (session_override IN (0, 1)),
-  usage                TEXT,                    -- JSON: used tokens, share, breakdown
+  usage                TEXT,                    -- JSON: measured usage or an exceeded window
+  CHECK (window_tokens IS NOT NULL OR (turn_position = 0 AND model_window_tokens IS NULL
+    AND usage IS NOT NULL AND json_valid(usage) AND json_type(usage, '$.exceeded') IS 'true')),
   CHECK (
     (model_window_tokens IS NULL AND bound_percent IS NULL AND top_stop_percent IS NULL
       AND bottom_stop_percent IS NULL AND session_override IS NULL)

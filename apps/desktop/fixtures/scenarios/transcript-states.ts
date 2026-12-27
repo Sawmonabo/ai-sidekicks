@@ -729,7 +729,7 @@ export const TRANSCRIPT_STATES_SCENARIO: Scenario = defineScenario(
                   {
                     id: LEAD.modelId,
                     name: "Opus 5.5",
-                    contextWindow: CONTEXT.windowTokens,
+                    contextWindow: WINDOW_TOKENS,
                     capabilities: [],
                     effortLevels: ["low", "medium", "high"],
                     largerWindow: false,

@@ -55,7 +55,7 @@ use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::rate_limit_windows::read_claude_quota_windows;
 use crate::run::routes::ClaudeBoundRun;
 use crate::session::arrivals::ClaudeRoutedFrame;
-use crate::session::context_reading::claude_exceeded_window_row;
+use crate::session::state::LiveClaudeSession;
 use crate::spent_retries_signal::classify_claude_spent_retries;
 
 mod backgrounded;
@@ -136,6 +136,7 @@ impl ClaudeDeliveryStream {
     pub(crate) async fn take_frame(
         &self,
         session: &ClaudeSessionStream,
+        live: &LiveClaudeSession,
         routed: ClaudeRoutedFrame,
         is_reviewed: bool,
     ) -> ClaudeFrameAfter {
@@ -463,7 +464,10 @@ impl ClaudeDeliveryStream {
                     .as_ref()
                     .is_some_and(|too_long| too_long.run_id == lead.run_id);
                 if is_too_long_for_window(&members) && !is_too_long_run {
-                    let row = claude_exceeded_window_row(session.session_id, lead.run_id);
+                    let row =
+                        self.dependencies
+                            .context
+                            .exceeded_window_row(live, session, lead.run_id);
                     self.send_row(session, &lead, row, frame_kind).await;
                 }
                 after.context_read = Some(Some(lead.clone()));

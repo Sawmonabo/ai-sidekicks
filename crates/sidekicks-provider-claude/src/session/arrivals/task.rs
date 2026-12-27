@@ -320,7 +320,7 @@ impl ClaudeSessionTask {
         let lead = routed.turn_at_read.lead.clone();
         let after = services
             .delivery
-            .take_frame(&self.stream, routed, is_reviewed)
+            .take_frame(&self.stream, live, routed, is_reviewed)
             .await;
         if after.reports_billed_checks {
             exports.billed_checks(holder, &services.delivery);

@@ -31,7 +31,7 @@ use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLen
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::{
     StoredJsonFault, closed_word, optional_real_column, optional_safe_int_column,
-    optional_text_column, real_column, safe_int_column, text_column,
+    optional_text_column, real_column, text_column,
 };
 use sidekicks_store::database::writer::messages::WriteJob;
 use sidekicks_store::database::writer::{DatabaseWriter, PendingWrite, WriteError};
@@ -379,7 +379,7 @@ impl ContextReadings {
     }
 
     // A cut is ordered after all its prior reports by the same writer. With no retained report,
-    // keep the window and stops but clear usage. A later branch cannot reuse discarded reports.
+    // clear the old counts. A bare refusal stays until its driver can read the new window.
     async fn restore_kept_turn(
         &self,
         session_id: SessionId,
@@ -397,7 +397,9 @@ impl ContextReadings {
             .write(vec![
                 statement(
                     "UPDATE session_context_readings AS current SET (window_tokens, usage) = (
-                SELECT window_tokens, CASE WHEN turn_position > 0 THEN usage END
+                SELECT window_tokens,
+                  CASE WHEN turn_position > 0 OR json_type(usage, '$.exceeded') IS 'true'
+                    THEN usage END
                 FROM session_context_readings
                 WHERE session_id = @sessionId AND turn_position <= @kept
                   AND provider_name = current.provider_name
@@ -770,7 +772,7 @@ fn keep_reading_statement(
             ),
             (
                 Cow::Borrowed("@windowTokens"),
-                Value::Integer(i64::from(*window_tokens)),
+                Value::from(window_tokens.map(i64::from)),
             ),
             (
                 Cow::Borrowed("@modelWindowTokens"),
@@ -852,7 +854,7 @@ fn read_kept_reading(
                 Ok(SessionContextReading {
                     session_id,
                     provider: text_column(row, 7, closed_word)?,
-                    window_tokens: safe_int_column(row, 0)?,
+                    window_tokens: optional_safe_int_column(row, 0)?,
                     compaction: if let Some(model_window_tokens) = optional_safe_int_column(row, 6)?
                     {
                         Some(SessionCompactionBound {

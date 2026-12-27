@@ -20,14 +20,14 @@ use crate::readings::READINGS_STATEMENT_CAPACITY;
 
 // A reading whose usage names a bucket with a part, so its kept JSON is read back whole, and
 // whose stops hold a fraction.
-fn reading(session_id: SessionId) -> SessionContextReading {
+fn reading(session_id: SessionId, used: u64, share: f64) -> SessionContextReading {
     let name = |text: &str| ComposedText::new(text.to_owned()).expect("a test name holds text");
     let tokens = |count: u64| SafeInt::new(count).expect("a test count is a safe integer");
     let percent = |share: f64| Percent::new(share).expect("a test share is a percent");
     SessionContextReading {
         session_id,
         provider: sidekicks_provider::driver::registry::test_provider(),
-        window_tokens: SafeInt::new(200_000).expect("a test window is a safe integer"),
+        window_tokens: Some(SafeInt::new(200_000).expect("a test window is a safe integer")),
         compaction: Some(SessionCompactionBound {
             model_window_tokens: SafeInt::new(200_000).expect("valid window"),
             bound_percent: percent(80.0),
@@ -35,9 +35,10 @@ fn reading(session_id: SessionId) -> SessionContextReading {
             bottom_stop_percent: Some(percent(14.0)),
             session_override: true,
         }),
-        usage: Some(SessionContextUsage {
-            used_tokens: tokens(120_000),
-            used_percent: percent(60.0),
+        usage: Some(SessionContextUsage::Measured {
+            exceeded: None,
+            used_tokens: tokens(used),
+            used_percent: percent(share),
             breakdown: SessionContextBreakdown::Buckets {
                 categories: vec![SessionContextCategory {
                     name: name("MCP tools"),
@@ -68,7 +69,7 @@ async fn a_follow_after_a_restart_answers_the_kept_reading_without_compacting() 
         database.path(),
         READINGS_STATEMENT_CAPACITY,
     ));
-    let published = reading(session_id);
+    let published = reading(session_id, 120_000, 60.0);
 
     let open_sessions = OpenSessions::new(&log.followers);
     open_sessions
@@ -114,10 +115,7 @@ async fn a_follow_after_a_restart_answers_the_kept_reading_without_compacting() 
     assert_eq!(answered, published);
 
     // A cut keeps the earlier usage, including after the process that reported it is gone.
-    let mut later = published.clone();
-    let usage = later.usage.as_mut().expect("reported usage");
-    usage.used_tokens = SafeInt::new(180_000).expect("valid usage");
-    usage.used_percent = Percent::new(90.0).expect("valid percentage");
+    let later = reading(session_id, 180_000, 90.0);
     restarted.publish_context_reading(later, Some(2));
     restarted.restore_after_cut(session_id, 1).await;
     assert_eq!(restarted.readings.latest(&session_id), Some(published));
