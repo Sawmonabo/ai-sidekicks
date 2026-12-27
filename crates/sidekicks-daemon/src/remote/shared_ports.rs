@@ -37,6 +37,7 @@ pub(crate) mod loopback;
 pub(crate) mod methods;
 pub(crate) mod schema;
 pub(crate) mod store;
+mod tunnel;
 
 /// Why a port could not be shared.
 #[derive(Debug, thiserror::Error)]
@@ -55,6 +56,7 @@ pub(crate) enum SharedPortAddError {
 /// The shared-ports list with its close signals and readers; see the module doc.
 pub(crate) struct SharedPorts {
     writer: Arc<DatabaseWriter>,
+    tunnels: tunnel::Tunnels,
     listening_source: Arc<dyn SharedPortListeningSource>,
     /// Runs add, remove and clear one at a time, held across each one's write.
     changes: tokio::sync::Mutex<()>,
@@ -87,13 +89,6 @@ impl SharedPorts {
     /// The list as the table keeps it, each port with a fresh close signal; `listening_source`
     /// says what listens on each port while anyone reads the list. Fails with
     /// [`SharedPortsReadError`] when the table cannot be read.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the daemon's start opens the shared ports once its database is open"
-        )
-    )]
     pub(crate) async fn open(
         reads: &DatabaseReadPool,
         writer: Arc<DatabaseWriter>,
@@ -111,6 +106,7 @@ impl SharedPorts {
         let listed = watch::Sender::new(ports.iter().map(|shared| shared.port).collect());
         Ok(Arc::new(Self {
             writer,
+            tunnels: tunnel::Tunnels::default(),
             listening_source,
             changes: tokio::sync::Mutex::new(()),
             list: Mutex::new(SharedPortList {
@@ -181,13 +177,6 @@ impl SharedPorts {
     /// machine does. Fails with [`WriteError`] when the rows were not removed, with nothing
     /// changed. The call runs to its answer: a caller never drops its future, which would leave
     /// memory behind the table.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "applying this machine's removal stops every shared port"
-        )
-    )]
     pub(crate) async fn clear(&self) -> Result<(), WriteError> {
         let _change = self.changes.lock().await;
         if lock(&self.list).ports.is_empty() {
@@ -209,14 +198,6 @@ impl SharedPorts {
     /// its close signal fires when the port stops being shared, a stop that lands during the dial
     /// included. Fails with [`SharedPortConnectError::NotShared`] for an unlisted port, which is
     /// never dialed, and as the loopback connect does.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the port tunnel and the web address's forward open their loopback \
-                      connection here"
-        )
-    )]
     pub(crate) async fn connect(
         &self,
         port: Port,

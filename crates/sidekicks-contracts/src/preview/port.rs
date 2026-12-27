@@ -1,19 +1,21 @@
 //! The ports a machine shares with the person's other devices: the shared list, the forward to one
-//! port, the web address a browser tab opens it at, and the two refusals that guard them. The
+//! port, the web address a browser tab opens it at, and the refusals that guard them. The
 //! machine forwards only listed ports, and only to its own loopback.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::internal::branded::branded_uuid_id;
 use crate::jsonrpc::refusal::RefusalCode;
-use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
+use crate::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::web_address::HttpsAddress;
 use crate::wire::True;
+use crate::wire::attachment::Bytes;
 use crate::wire::instant::WireInstant;
-use crate::wire::integer::Port;
+use crate::wire::integer::{Port, SafeInt};
 use crate::wire::text::NonEmptyText;
 
 /// The details both port refusals carry: the port the request named.
@@ -101,6 +103,93 @@ pub struct PreviewPortTicketIssueResponse {
     pub address: HttpsAddress<{ usize::MAX }>,
 }
 
+branded_uuid_id! {
+    /// One live shared-port connection, retained across a change of transport.
+    PortTunnelId
+}
+
+/// A port forward whose socket remains open on this machine.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate,
+)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct PreviewPortTunnelRequest {
+    /// The connection to end.
+    pub tunnel_id: PortTunnelId,
+}
+
+/// Resume after delivering this many bytes to the connecting application's socket.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate,
+)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct PreviewPortTunnelOffset {
+    /// The existing connection, on the same device or machine link.
+    pub tunnel_id: PortTunnelId,
+    /// The next byte the caller needs.
+    pub received_offset: SafeInt<0>,
+}
+
+/// The return stream and the position at which the caller should continue writing.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate,
+)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct PreviewPortTunnelOpened {
+    /// This transport's stream.
+    pub subscription_id: SubscriptionId,
+    /// The connection held until closed or the reconnect grace expires.
+    pub tunnel_id: PortTunnelId,
+    /// Bytes written to the server. FIN does not advance the offset.
+    pub received_offset: SafeInt<0>,
+}
+
+/// The next bytes from the server, in order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct PreviewPortTunnelFrame {
+    /// First byte in this attachment.
+    pub offset: SafeInt<0>,
+    /// Empty for the end of the server's output. Client input can continue.
+    pub bytes: Bytes<0, PORT_TUNNEL_WINDOW>,
+}
+
+/// Cumulative receipt, optionally with the next attachment to write to the server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct PreviewPortTunnelWriteRequest {
+    /// The connection on this transport.
+    pub tunnel_id: PortTunnelId,
+    /// Bytes written to the client so the machine can release its replay buffer.
+    pub received_offset: SafeInt<0>,
+    /// First byte of the attachment. Ignored for a receipt alone.
+    pub offset: SafeInt<0>,
+    /// Absent for a receipt alone. An empty attachment ends the client's output.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "Bytes<0, PORT_TUNNEL_WINDOW>")]
+    pub bytes: Option<Bytes<0, PORT_TUNNEL_WINDOW>>,
+}
+
+/// The commit point for the client's replay buffer.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate,
+)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct PreviewPortTunnelWriteResponse {
+    /// Bytes written to the server, including earlier writes.
+    pub received_offset: SafeInt<0>,
+}
+
 methods! {
     /// The `preview.port*` methods the daemon answers.
     pub const PREVIEW_PORT_METHOD_DESCRIPTORS = [
@@ -127,6 +216,39 @@ methods! {
             result: PreviewPortShareRemoveResponse,
             refusals: [],
         },
+        /// Opens one connection to the shared port on this machine's loopback.
+        PreviewPortTunnelOpen = subscription "preview.portTunnel.open" {
+            mutating: true,
+            params: PreviewPortRequest,
+            result: PreviewPortTunnelOpened,
+            emission: PreviewPortTunnelFrame,
+            refusals: [
+                PreviewPortNotShared, PreviewPortUnreachable, PreviewPortTunnelClosed,
+                ConnectionSubscriptionLimitReached,
+            ],
+        },
+        /// Continues the same socket on the same linked caller's new transport.
+        PreviewPortTunnelResume = subscription "preview.portTunnel.resume" {
+            mutating: true,
+            params: PreviewPortTunnelOffset,
+            result: PreviewPortTunnelOpened,
+            emission: PreviewPortTunnelFrame,
+            refusals: [PreviewPortTunnelClosed, PreviewPortTunnelOffsetInvalid],
+        },
+        /// Acknowledges output and optionally writes input to a port connection.
+        PreviewPortTunnelWrite = mutation "preview.portTunnel.write" {
+            mutating: true,
+            params: PreviewPortTunnelWriteRequest,
+            result: PreviewPortTunnelWriteResponse,
+            refusals: [PreviewPortTunnelClosed, PreviewPortTunnelOffsetInvalid],
+        },
+        /// Ends both directions of the connection.
+        PreviewPortTunnelClose = mutation "preview.portTunnel.close" {
+            mutating: true,
+            params: PreviewPortTunnelRequest,
+            result: EmptyPayload,
+            refusals: [PreviewPortTunnelClosed],
+        },
         /// Issues a shared port's web address with its ticket.
         PreviewPortTicketIssue = mutation "preview.portTicket.issue" {
             mutating: true,
@@ -138,6 +260,16 @@ methods! {
 }
 
 ts_constants! {
+    /// Maximum unacknowledged bytes in each direction on a port connection.
+    pub const PORT_TUNNEL_WINDOW: usize = 256 * 1024;
+    /// Time after a transport loss to resume a tunnel on another connection.
+    pub const PORT_TUNNEL_GRACE_SECONDS: u64 = 30;
+    /// Nothing accepted the connection on the listed port.
+    PREVIEW_PORT_UNREACHABLE_CODE = RefusalCode::PreviewPortUnreachable;
+    /// This caller can no longer use the requested connection.
+    PREVIEW_PORT_TUNNEL_CLOSED_CODE = RefusalCode::PreviewPortTunnelClosed;
+    /// The requested byte position is outside the retained data.
+    PREVIEW_PORT_TUNNEL_OFFSET_INVALID_CODE = RefusalCode::PreviewPortTunnelOffsetInvalid;
     /// A port added to the shared list that is on it already; nothing changes.
     PREVIEW_PORT_SHARE_ALREADY_EXISTS_CODE = RefusalCode::PreviewPortShareAlreadyExists;
     /// A forward or a web ticket asked for a port that is not on the shared list.
@@ -156,6 +288,13 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<PreviewPortRequest>(),
         Definition::read::<PreviewPortShareAddResponse>(),
         Definition::read::<PreviewPortShareRemoveResponse>(),
+        Definition::read::<PortTunnelId>(),
+        Definition::read::<PreviewPortTunnelRequest>(),
+        Definition::read::<PreviewPortTunnelOffset>(),
+        Definition::read::<PreviewPortTunnelOpened>(),
+        Definition::read::<PreviewPortTunnelFrame>(),
+        Definition::read::<PreviewPortTunnelWriteRequest>(),
+        Definition::read::<PreviewPortTunnelWriteResponse>(),
         Definition::read::<PreviewPortTicketIssueResponse>().checked(),
     ],
     constants: TS_CONSTANTS,

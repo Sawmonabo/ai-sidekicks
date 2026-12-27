@@ -19,6 +19,9 @@ pub(crate) enum MethodInputsError {
     /// Preview could not establish its private download folder.
     #[error("the Preview download folder could not be prepared")]
     Preview(#[source] sidekicks_workflow::engine::ports::PortError),
+    /// The list of ports authorized for forwarding could not be read.
+    #[error(transparent)]
+    SharedPorts(#[from] crate::remote::shared_ports::store::SharedPortsReadError),
     /// The last voice selection could not be settled.
     #[error("the previous voice session could not be ended")]
     Voice(#[source] sidekicks_ipc::registry::HandlerError),

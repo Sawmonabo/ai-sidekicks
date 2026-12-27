@@ -2,6 +2,8 @@
 
 use super::{MethodInputsError, MethodInputsStart};
 use crate::ipc::local_gateway::page_host::PageHostRole;
+use crate::remote::shared_ports::SharedPorts;
+use crate::remote::shared_ports::methods::register_shared_port_methods;
 use sidekicks_browser::host::Browser;
 use sidekicks_ipc::registry::MethodRegistryBuilder;
 use std::sync::Arc;
@@ -11,7 +13,7 @@ pub(super) async fn register(
     builder: &mut MethodRegistryBuilder,
     page_host: Arc<PageHostRole>,
     start: &MethodInputsStart<'_>,
-) -> Result<Arc<Browser<PageHostRole>>, MethodInputsError> {
+) -> Result<(Arc<Browser<PageHostRole>>, Arc<SharedPorts>), MethodInputsError> {
     let staging = sidekicks_browser::saves::Staging::start(start.data_folder.path())
         .await
         .map_err(MethodInputsError::Preview)?;
@@ -30,5 +32,12 @@ pub(super) async fn register(
         Arc::clone(&start.database.writer),
     ));
     crate::ipc::handlers::preview::register(builder, Arc::clone(&browser), page_host)?;
-    Ok(browser)
+    let ports = SharedPorts::open(
+        &start.database.pool,
+        Arc::clone(&start.database.writer),
+        browser.clone(),
+    )
+    .await?;
+    register_shared_port_methods(builder, Arc::clone(&ports))?;
+    Ok((browser, ports))
 }

@@ -1,6 +1,5 @@
-//! The shared ports' three methods: share a port, stop sharing one, and the live list every
-//! linked device reads. Every linked device may change the list, so no call checks which device
-//! it came from.
+//! Every linked device can change the shared list. Individual connections belong to the
+//! authenticated device that opened them.
 
 use std::sync::Arc;
 
@@ -25,25 +24,15 @@ use sidekicks_store::database::writer::WriteError;
 use crate::remote::shared_ports::loopback::SharedPortConnectError;
 use crate::remote::shared_ports::{SharedPortAddError, SharedPorts};
 
-/// What the shared ports' methods need.
-pub(crate) struct SharedPortMethodsDeps {
-    /// The shared-ports list.
-    pub(crate) shared_ports: Arc<SharedPorts>,
-}
-
-/// Registers `preview.portShare.add`, `preview.portShare.remove` and
-/// `preview.portShare.subscribe`. A port shared already is refused with
+/// Registers shared-port management and the tunnel methods. Re-sharing a port fails with
 /// `preview.portShare.alreadyExists`; a table that cannot be written fails the call with nothing
 /// changed. Fails the start when a method is already registered.
-#[expect(
-    dead_code,
-    reason = "the daemon's start, once Preview's discovery supplies each port's listening state"
-)]
 pub(crate) fn register_shared_port_methods(
     registry: &mut MethodRegistryBuilder,
-    deps: SharedPortMethodsDeps,
+    shared_ports: Arc<SharedPorts>,
 ) -> Result<(), RegistrationError> {
-    let adding = Arc::clone(&deps.shared_ports);
+    super::tunnel::register(registry, &shared_ports)?;
+    let adding = Arc::clone(&shared_ports);
     registry.register::<PreviewPortShareAdd, _>(
         move |request: PreviewPortRequest, _context: HandlerContext| {
             let shared_ports = Arc::clone(&adding);
@@ -58,7 +47,7 @@ pub(crate) fn register_shared_port_methods(
         },
     )?;
 
-    let removing = Arc::clone(&deps.shared_ports);
+    let removing = Arc::clone(&shared_ports);
     registry.register::<PreviewPortShareRemove, _>(
         move |request: PreviewPortRequest, _context: HandlerContext| {
             let shared_ports = Arc::clone(&removing);
@@ -76,7 +65,7 @@ pub(crate) fn register_shared_port_methods(
         },
     )?;
 
-    let following = deps.shared_ports;
+    let following = shared_ports;
     registry.register_subscription::<PreviewPortShareSubscribe, _>(
         move |_params, _context: HandlerContext, subscription_id: SubscriptionId| {
             let shared_ports = Arc::clone(&following);
@@ -95,13 +84,6 @@ pub(crate) fn register_shared_port_methods(
 }
 
 /// The refusal of a forward or a web address asked for `port`, which is not shared.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the port tunnel and the web address's ticket refuse an unlisted port with it"
-    )
-)]
 pub(crate) fn port_not_shared(port: Port) -> DomainError {
     DomainError::new(
         SharedPortConnectError::NotShared { port }.to_string(),

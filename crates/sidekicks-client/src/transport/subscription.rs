@@ -209,6 +209,11 @@ impl OpenedSubscription {
 }
 
 impl<T> Subscription<T> {
+    /// The link that opened this stream. Follow-up calls tied to its lifetime cannot move.
+    pub(crate) fn link(&self) -> &Arc<LinkShared> {
+        &self.handle.link
+    }
+
     /// The daemon's id for the subscription.
     pub fn subscription_id(&self) -> SubscriptionId {
         self.handle.subscription_id

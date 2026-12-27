@@ -296,6 +296,19 @@ impl JsonRpcClient {
         self.issue_typed::<M>(params, Answer::Current, Some(cancel), None)
     }
 
+    /// A subscription's follow-up call. Wait for its normal slot only on the original
+    /// responder and fail if it has gone away, even if another link is already open.
+    pub(crate) fn call_current_on<M>(
+        &self,
+        params: &M::Params,
+        link: &Arc<LinkShared>,
+    ) -> impl Future<Output = Result<M::Result, ClientError>> + Send + 'static + use<M>
+    where
+        M: Method + 'static,
+    {
+        self.issue_typed::<M>(params, Answer::Current, None, Some(link))
+    }
+
     /// The untyped call, registered now, with `call_until`'s cancel; the reply is passed on
     /// unread.
     pub fn call_raw(

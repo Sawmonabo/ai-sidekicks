@@ -4,9 +4,9 @@
 use std::io;
 use std::sync::Arc;
 
-use futures::SinkExt as _;
 use futures::channel::mpsc;
 use futures::sink;
+use futures::{Sink, SinkExt as _};
 use sidekicks_contracts::jsonrpc::framing::FramingError;
 use sidekicks_contracts::jsonrpc::framing::frame::Frame;
 use sidekicks_contracts::relay::forwarding::Route;
@@ -26,7 +26,7 @@ pub(super) struct Gateway {
 
 pub(super) enum Outgoing {
     Write {
-        route: Route,
+        route: Option<Route>,
         frame: Frame,
         sent: oneshot::Sender<()>,
     },
@@ -44,29 +44,12 @@ impl Gateway {
     ) -> Self {
         // With a single sender a zero-buffer futures channel has exactly one handoff slot.
         let (incoming, frames) = mpsc::channel(0);
-        let writer = sink::unfold(writes.clone(), move |writes, frame| async move {
-            let (sent, receipt) = oneshot::channel();
-            if writes
-                .send(Outgoing::Write { route, frame, sent })
-                .await
-                .is_err()
-            {
-                return Err(closed());
-            }
-            receipt.await.map_err(|_| closed())?;
-            Ok(writes)
-        });
+        let writer = writer(Some(route), writes.clone());
         let end = stop.clone();
         let worker = tokio::spawn(async move {
             // A blocked socket write must not delay revocation. A rename leaves the keys live.
             let removed = peers.wait_for(|current| !peer.authorized(current));
-            let serve = serve_forwarded(
-                peer.clone(),
-                frames,
-                Box::pin(writer),
-                services,
-                end.clone(),
-            );
+            let serve = serve_forwarded(peer.clone(), frames, writer, services, end.clone());
             tokio::select! {
                 biased;
                 () = end.cancelled() => return,
@@ -93,6 +76,23 @@ impl Drop for Gateway {
     fn drop(&mut self) {
         self.stop.cancel();
     }
+}
+
+// Only a listening socket routes its writes through an envelope. Both ends
+// release the sender after the ordered carrier has accepted the whole message.
+pub(super) fn writer(
+    route: Option<Route>,
+    writes: socket::Sender<Outgoing>,
+) -> impl Sink<Frame, Error = FramingError> + Send + Unpin + 'static {
+    Box::pin(sink::unfold(writes, move |writes, frame| async move {
+        let (sent, receipt) = oneshot::channel();
+        writes
+            .send(Outgoing::Write { route, frame, sent })
+            .await
+            .map_err(|_| closed())?;
+        receipt.await.map_err(|_| closed())?;
+        Ok::<_, FramingError>(writes)
+    }))
 }
 
 fn closed() -> FramingError {

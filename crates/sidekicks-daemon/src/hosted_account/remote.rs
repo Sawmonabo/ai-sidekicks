@@ -9,6 +9,7 @@ use sidekicks_contracts::account::sign_in::{AccountSelection, AccountSignOutCaus
 use sidekicks_contracts::channel::PeerId;
 use sidekicks_contracts::device::AppVersion;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::machine::registration::{
     MachineRegister, MachineRegisterRequest, MachineRemoteControlRead,
     MachineRemoteControlReadRequest, MachineRemoteControlUpdate, MachineRemoteControlUpdateRequest,
@@ -112,7 +113,7 @@ impl RemoteGrant {
     }
 
     /// Two selections are the same only for the same uninterrupted sign-in.
-    pub(super) fn same_scope(&self, other: &Self) -> bool {
+    pub(crate) fn same_scope(&self, other: &Self) -> bool {
         TaskTracker::ptr_eq(&other.resources, &self.resources) && other.identity == self.identity
     }
 
@@ -131,7 +132,9 @@ impl RemoteGrant {
 }
 
 impl HostedSignIn {
-    fn require_local(&self, origin: &CallOrigin) -> Result<(), HandlerError> {
+    /// Restrict installation-owned actions to an authenticated local caller.
+    /// Refuse a missing or forwarded identity, including another linked machine.
+    pub(crate) fn require_local(&self, origin: &CallOrigin) -> Result<(), HandlerError> {
         if !origin
             .local_device()
             .is_some_and(|device| device.as_str() == self.services.machines.machine_id().as_str())
@@ -296,14 +299,16 @@ impl HostedSignIn {
         Ok(identity_key)
     }
 
-    /// Negotiate a relay connection for this machine, on the registered grant only.
+    /// Negotiate a fresh listening or device connection on this grant. The signed
+    /// procedure checks the caller and target registrations on every attempt.
     pub(crate) async fn negotiate(
         self: &Arc<Self>,
         grant: &RemoteGrant,
+        machine_id: &MachineId,
     ) -> Result<RelayNegotiationResponse, HandlerError> {
         self.signed_call::<RelayNegotiate>(
             grant,
-            RelayNegotiationRequest::websocket(grant.identity.machine_id.clone()),
+            RelayNegotiationRequest::websocket(machine_id.clone()),
         )
         .await
     }
@@ -336,6 +341,9 @@ impl HostedSignIn {
                         &cancellation,
                     )
                     .await?;
+                if cancellation.is_cancelled() {
+                    return Err(HandlerError::Canceled);
+                }
                 match calls.call::<M>(&request).await {
                     Ok(value) => Ok(value),
                     Err(RelayOAuthError::Procedure(RefusalCode::MachineKeyChanged)) => {

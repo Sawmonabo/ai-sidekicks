@@ -1,0 +1,159 @@
+//! The local desktop requests a destination for the lifetime of its views. Keep
+//! one client per requested machine under the same registration as the listener.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
+
+use futures::StreamExt as _;
+use futures::stream::FuturesUnordered;
+use sidekicks_contracts::channel::PeerId;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::machine::id::MachineId;
+use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::registry::{HandlerContext, HandlerError};
+use sidekicks_platforms::NetworkReading;
+use sidekicks_std::mutex_lock::lock;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio_util::sync::CancellationToken;
+
+use super::{RemoteControl, remote_off};
+use crate::hosted_account::RemoteGrant;
+use crate::remote::channel::Peer;
+use crate::remote::relay::client::RemoteClient;
+use crate::remote::relay::{Destination, Target};
+
+/// Installed only while the registered computer is available. A queued
+/// request cannot cross a disconnect of the registration that admitted it.
+#[derive(Default)]
+pub(super) struct Requests(Mutex<Option<mpsc::Sender<Request>>>);
+
+struct Request {
+    grant: RemoteGrant,
+    peer: Peer,
+    answer: oneshot::Sender<Result<Arc<RemoteClient>, HandlerError>>,
+}
+
+impl RemoteControl {
+    /// Share a client for a local view's selected, verified computer. Reject
+    /// forwarding, this machine, a changed sign-in, an inactive switch or a
+    /// removed key. The view drops its handle when it no longer needs the client.
+    pub(crate) async fn client(
+        &self,
+        context: &HandlerContext,
+        grant: &RemoteGrant,
+        machine: &MachineId,
+    ) -> Result<Arc<RemoteClient>, HandlerError> {
+        self.account.require_local(&context.origin)?;
+        if machine == &grant.identity.machine_id {
+            return Err(denied());
+        }
+        let id = PeerId::Machine {
+            machine_id: machine.clone(),
+        };
+        let peer = grant
+            .peers()
+            .borrow()
+            .get(&id)
+            .cloned()
+            .ok_or_else(denied)?;
+        let sender = lock(&self.clients.0).clone().ok_or_else(remote_off)?;
+        let (answer, reply) = oneshot::channel();
+        let request = Request {
+            grant: grant.clone(),
+            peer,
+            answer,
+        };
+        tokio::select! {
+            biased;
+            () = context.cancellation.cancelled() => Err(HandlerError::Canceled),
+            () = grant.stop.cancelled() => Err(denied()),
+            result = async {
+                sender.send(request).await.map_err(|_| remote_off())?;
+                reply.await.map_err(|_| remote_off())?
+            } => result,
+        }
+    }
+
+    // This future resolves only when a device socket reports that this copy
+    // was displaced. An ordinary loss, refusal or removal affects one target.
+    pub(super) async fn serve_clients(
+        &self,
+        grant: &RemoteGrant,
+        network: watch::Receiver<NetworkReading>,
+        scope: &CancellationToken,
+    ) {
+        let (sender, mut requests) = mpsc::channel(1);
+        *lock(&self.clients.0) = Some(sender);
+        let mut clients = HashMap::<PeerId, (Peer, Weak<RemoteClient>)>::new();
+        let mut connections = FuturesUnordered::new();
+        loop {
+            tokio::select! {
+                biased;
+                Some((id, displaced)) = connections.next(), if !connections.is_empty() => {
+                    clients.remove(&id);
+                    if displaced {
+                        return;
+                    }
+                }
+                Some(request) = requests.recv() => {
+                    if request.answer.is_closed() {
+                        continue;
+                    }
+                    if !request.grant.same_scope(grant) || grant.stop.is_cancelled()
+                        || !request.peer.authorized(&grant.peers().borrow()) {
+                        let _left = request.answer.send(Err(denied()));
+                        continue;
+                    }
+                    let id = request.peer.id().clone();
+                    if let Some((peer, existing)) = clients.get(&id) {
+                        let current = existing.upgrade()
+                            .filter(|_| peer.channel_key() == request.peer.channel_key());
+                        let _left = request.answer.send(current.ok_or_else(denied));
+                        continue;
+                    }
+                    let (destination, handle) = Destination::new(request.peer);
+                    clients.insert(id, (destination.peer.clone(), Arc::downgrade(&handle)));
+                    let _left = request.answer.send(Ok(handle));
+                    connections.push(self.visit(grant, destination, network.clone(), scope));
+                }
+            }
+        }
+    }
+
+    async fn visit(
+        &self,
+        grant: &RemoteGrant,
+        destination: Destination,
+        mut network: watch::Receiver<NetworkReading>,
+        scope: &CancellationToken,
+    ) -> (PeerId, bool) {
+        network.mark_unchanged();
+        let mut peers = grant.peers();
+        let target = Target::Machine(&destination);
+        let displaced = tokio::select! {
+            biased;
+            _ = peers.wait_for(|current| !destination.peer.authorized(current)) => {
+                destination.refused(RefusalCode::MachinePermissionDenied);
+                false
+            }
+            () = destination.until_released() => false,
+            result = self.connect(grant, network, target, scope, true) => match result {
+                Ok(()) => true,
+                Err(HandlerError::Refused(reason)) => {
+                    destination.refused(reason.code);
+                    false
+                }
+                Err(_) => false,
+            },
+        };
+        (destination.peer.id().clone(), displaced)
+    }
+}
+
+fn denied() -> HandlerError {
+    DomainError::new(
+        "No access to this computer",
+        RefusalCode::MachinePermissionDenied,
+    )
+    .into()
+}

@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -39,6 +39,20 @@ use discovery::{Candidate, Endpoint, Scope};
 pub use discovery::{ReadListeners, serve};
 use forward::{Forwards, Route};
 
+/// A native socket from the latest scan. It need not serve HTTP or belong to a project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeListener {
+    /// Original bind, before wildcard resolution.
+    pub address: SocketAddr,
+    /// Recognized from the listener's process when available.
+    pub framework: Option<&'static str>,
+}
+
+struct SharedPorts {
+    listed: watch::Receiver<Vec<Port>>,
+    stop: CancellationToken,
+}
+
 type Roots = dyn Fn(&SessionId) -> (Vec<TerminalId>, Vec<u32>) + Send + Sync;
 type Projects = HashMap<Option<WslPlace>, Vec<(Observation, Scope)>>;
 
@@ -60,6 +74,8 @@ pub type ServerReading = Option<std::result::Result<PreviewDevServerListFrame, i
 /// The places being watched and the connections shared across the browser hosts.
 pub(crate) struct Discovery {
     roots: OnceLock<Box<Roots>>,
+    shared: Mutex<Option<SharedPorts>>,
+    listeners: watch::Sender<Vec<NativeListener>>,
     forwards: Forwards,
     wake: Notify,
     spawner: Spawner,
@@ -188,9 +204,18 @@ impl Discovery {
             spawner,
             stop,
             roots: OnceLock::new(),
+            shared: Mutex::new(None),
+            listeners: watch::Sender::new(Vec::new()),
             wake: Notify::new(),
             forwards: Forwards::default(),
         }
+    }
+
+    fn listed(&self) -> Vec<Port> {
+        lock(&self.shared)
+            .as_ref()
+            .filter(|shared| !shared.stop.is_cancelled())
+            .map_or_else(Vec::new, |shared| shared.listed.borrow().clone())
     }
 
     async fn scan(
@@ -201,7 +226,18 @@ impl Discovery {
     ) -> io::Result<Vec<Vec<Candidate>>> {
         let request = ReadListeners(scopes);
         let Some(place) = place else {
-            return request.read(false).await;
+            let observation = observing.then(|| discovery::NativeScan {
+                ports: self.listed().into_iter().collect(),
+                readings: self.listeners.clone(),
+            });
+            if request.0.is_empty()
+                && observation
+                    .as_ref()
+                    .is_none_or(|view| view.ports.is_empty())
+            {
+                return Ok(Vec::new());
+            }
+            return request.read(false, observation).await;
         };
         let groups: Vec<Vec<Candidate>> = if observing {
             let Some(groups) = tokio::time::timeout(
@@ -281,6 +317,62 @@ impl<L: PageLink + 'static> Browser<L> {
         });
     }
 
+    /// Shares native readings from the existing discovery loop with the one active shared-port
+    /// list. Only listed ports need a scan when no project is being observed.
+    pub fn follow_listeners(
+        &self,
+        mut listed: watch::Receiver<Vec<Port>>,
+        stop: CancellationToken,
+        publish: impl Fn(&[Port], &[NativeListener]) + Send + 'static,
+    ) {
+        let discovery = &self.inner.discovery;
+        {
+            let mut follow = lock(&discovery.shared);
+            if stop.is_cancelled() {
+                return;
+            }
+            *follow = Some(SharedPorts {
+                listed: listed.clone(),
+                stop: stop.clone(),
+            });
+        }
+        let mut readings = discovery.listeners.subscribe();
+        // Release the ports reader before publishing. The sink may lock the owner of its sender.
+        let current = listed.borrow_and_update().clone();
+        if !current.is_empty() {
+            publish(&current, &readings.borrow_and_update());
+            discovery.wake.notify_one();
+        }
+        let browser = self.clone();
+        tokio::spawn(async move {
+            let discovery = &browser.inner.discovery;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = discovery.stop.cancelled() => break,
+                    () = stop.cancelled() => break,
+                    result = listed.changed() => {
+                        if result.is_err() {
+                            break;
+                        }
+                        let current = listed.borrow_and_update().clone();
+                        publish(&current, &readings.borrow_and_update());
+                        discovery.wake.notify_one();
+                    }
+                    result = readings.changed() => {
+                        if result.is_err() {
+                            break;
+                        }
+                        let current = listed.borrow().clone();
+                        if !current.is_empty() {
+                            publish(&current, &readings.borrow_and_update());
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     /// Subscribes to the newest complete list. A chat needs no process or network reads.
     pub async fn subscribe_servers(&self, id: SessionId) -> Result<watch::Receiver<ServerReading>> {
         let session = self.inner.pages.session(id).await?;
@@ -353,6 +445,16 @@ impl<L: PageLink + 'static> Browser<L> {
                 .entry(place)
                 .or_default()
                 .push((Observation { session, tracked }, scope));
+        }
+        let discovery = &self.inner.discovery;
+        if !discovery.listed().is_empty() {
+            projects.entry(None).or_default();
+        } else if !projects.contains_key(&None) {
+            discovery.listeners.send_if_modified(|rows| {
+                let changed = !rows.is_empty();
+                rows.clear();
+                changed
+            });
         }
         let running = retry || !projects.is_empty();
         stream::iter(projects)

@@ -1,4 +1,4 @@
-//! Open exactly the negotiated machine socket. The account owns certificate validation. A
+//! Open exactly the negotiated socket. The account owns certificate validation. A
 //! reconnect must negotiate again, even if this connection closed before its first frame.
 
 use std::sync::Arc;
@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use rustls::ClientConfig;
 use sidekicks_contracts::browser::SiteOrigin;
+use sidekicks_contracts::channel::CHANNEL_MESSAGE_BYTES;
 use sidekicks_contracts::relay::forwarding::MAX_ENVELOPE_BYTES;
 use sidekicks_contracts::relay::negotiation::{
-    RELAY_SUBPROTOCOL, RELAY_TOKEN_SECONDS, RelayNegotiationResponse,
+    RELAY_SUBPROTOCOL, RELAY_TOKEN_SECONDS, RELAY_UPGRADE_SECONDS, RelayNegotiationResponse,
 };
 use sidekicks_contracts::wire::base64::Base64UrlText;
 use tokio::net::TcpStream;
@@ -20,7 +21,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 use url::Url;
 
-use super::RelayError;
+use super::{RelayError, Target};
 use crate::hosted_account::connect_relay;
 
 pub(super) type Socket = WebSocketStream<TlsStream<TcpStream>>;
@@ -30,6 +31,7 @@ pub(super) async fn dial(
     answer: &RelayNegotiationResponse,
     tls: Arc<ClientConfig>,
     requested: Instant,
+    target: Target<'_>,
 ) -> Result<Socket, RelayError> {
     let endpoint = Url::parse(answer.relay_endpoint.as_str())?;
     let mut origin = endpoint.clone();
@@ -54,12 +56,16 @@ pub(super) async fn dial(
         .insert(header::SEC_WEBSOCKET_PROTOCOL, protocols);
 
     // One outstanding message and room for the WebSocket header and any automatic pong.
+    let limit = match target {
+        Target::Listener { .. } => MAX_ENVELOPE_BYTES,
+        Target::Machine(_) => CHANNEL_MESSAGE_BYTES,
+    };
     let config = WebSocketConfig::default()
         .read_buffer_size(16 * 1024)
         .write_buffer_size(0)
-        .max_write_buffer_size(2 * MAX_ENVELOPE_BYTES)
-        .max_frame_size(Some(MAX_ENVELOPE_BYTES))
-        .max_message_size(Some(MAX_ENVELOPE_BYTES));
+        .max_write_buffer_size(2 * limit)
+        .max_frame_size(Some(limit))
+        .max_message_size(Some(limit));
     let upgrade = async {
         let secured = connect_relay(tls, &endpoint).await?;
         let (socket, response) = client_async_with_config(request, secured, Some(config)).await?;
@@ -78,7 +84,7 @@ pub(super) async fn dial(
         Ok(socket)
     };
     let expires = requested + Duration::from_secs(answer.ttl.get().min(RELAY_TOKEN_SECONDS));
-    let deadline = expires.min(Instant::now() + Duration::from_secs(10));
+    let deadline = expires.min(Instant::now() + Duration::from_secs(RELAY_UPGRADE_SECONDS));
     if Instant::now() >= deadline {
         return Err(RelayError::Expired);
     }

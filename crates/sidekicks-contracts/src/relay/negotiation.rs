@@ -14,10 +14,16 @@ use crate::wire::text::{FreeFormText, pattern_text};
 use crate::wire::{literal, present};
 
 ts_constants! {
+    /// Public upgrade path followed by the caller and machine's URL-safe assertion.
+    pub const RELAY_CONNECT_PATH: &str = "/relay.connect/";
     /// First WebSocket subprotocol value and the only value the server echoes.
     pub const RELAY_SUBPROTOCOL: &str = "paseto-v4";
     /// Lifetime of an issued relay token in seconds.
     pub const RELAY_TOKEN_SECONDS: u64 = 300;
+    /// Maximum wait for the WebSocket upgrade within the token's lifetime.
+    pub const RELAY_UPGRADE_SECONDS: u64 = 10;
+    /// Maximum wait for the relay to answer a network change probe.
+    pub const RELAY_NETWORK_PONG_SECONDS: u64 = 5;
     /// Text sent over an otherwise idle WebSocket.
     RELAY_PING = forwarding::PING;
     /// Text the forwarding service returns without waking the machine.
@@ -107,7 +113,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     definitions: &[
         Definition::read::<RelayConnectionToken>(),
         Definition::read::<RelayNegotiationRequest>(),
-        Definition::read::<RelayNegotiationResponse>(),
+        Definition::read::<RelayNegotiationResponse>().checked(),
     ],
     constants: TS_CONSTANTS,
     method_tables: &[&RELAY_CONTROL_PLANE_METHOD_DESCRIPTORS],

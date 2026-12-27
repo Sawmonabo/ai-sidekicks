@@ -325,8 +325,8 @@ impl ClientShared {
         let id = take_id(&self.next_id);
         let key = CallKey(id);
         let method = request.descriptor.method;
-        let takes_slot = pinned.is_none() && request.descriptor.takes_call_slot;
         let current = matches!(answer, Answer::Current(_));
+        let takes_slot = (pinned.is_none() || current) && request.descriptor.takes_call_slot;
         let resend = (request.descriptor.keyed && !current).then(|| request.clone());
         let message = match encode_request(id, request) {
             Ok(message) => message,
@@ -357,9 +357,19 @@ impl ClientShared {
                 call.answer.fail(ClientError::not_connected(fault));
                 return key;
             }
-            state.calls.insert(key, call);
-            state.send(&self.next_id, key, link);
-            return key;
+            if !current {
+                state.calls.insert(key, call);
+                state.send(&self.next_id, key, link);
+                return key;
+            }
+            // A stream's follow-up can wait for a slot on its own link only. A drop
+            // retires it with the other current calls, including one still held.
+            if !matches!(&state.link, LinkStatus::Open(open) if Arc::ptr_eq(open, link)) {
+                drop(guard);
+                call.answer
+                    .fail(ClientError::not_connected(LinkFault::Closed));
+                return key;
+            }
         }
         match &state.link {
             LinkStatus::Down(fault) => {

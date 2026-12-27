@@ -66,7 +66,8 @@ pub(crate) fn is_reached_by_loopback_connect(address: IpAddr) -> bool {
 /// A dev server binds `localhost`, which lists `::1` first on macOS and Linux, and a refused
 /// family answers in under a millisecond, so racing the two buys nothing. The one case it loses:
 /// on Linux a `[::1]` listener whose backlog is full holds the whole limit, so a second server on
-/// the same port on `127.0.0.1` alone is never tried. Fails with `Unreachable` or `TimedOut`.
+/// the same port on `127.0.0.1` alone is never tried. Fails with `NotShared` on removal,
+/// `Unreachable` on refusal or `TimedOut` on timeout.
 pub(super) async fn connect_loopback(
     port: Port,
     closed: CancellationToken,
@@ -80,8 +81,10 @@ pub(super) async fn connect_loopback(
             .await
             .map_err(|ipv4| SharedPortConnectError::Unreachable { ipv6, ipv4 })
     };
-    let stream = tokio::time::timeout(LOOPBACK_CONNECT_LIMIT, attempts)
+    let stream = closed
+        .run_until_cancelled(tokio::time::timeout(LOOPBACK_CONNECT_LIMIT, attempts))
         .await
+        .ok_or(SharedPortConnectError::NotShared { port })?
         .map_err(|_elapsed| SharedPortConnectError::TimedOut)??;
     Ok(SharedPortConnection { stream, closed })
 }
@@ -89,13 +92,6 @@ pub(super) async fn connect_loopback(
 impl SharedPortConnection {
     /// The stream and its close signal, for the forward's owner to pump one and watch the other.
     /// The signal is this connection's own: canceling it ends nothing else on the port.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the port tunnel and the web address's forward pump the stream"
-        )
-    )]
     pub(crate) fn into_parts(self) -> (TcpStream, CancellationToken) {
         (self.stream, self.closed)
     }

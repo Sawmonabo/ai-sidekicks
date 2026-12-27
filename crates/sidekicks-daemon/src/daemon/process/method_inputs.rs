@@ -101,7 +101,7 @@ pub(crate) async fn register_method_inputs(
     page_host: Arc<crate::ipc::local_gateway::page_host::PageHostRole>,
     start: MethodInputsStart<'_>,
 ) -> Result<Option<MethodInputs>, MethodInputsError> {
-    let browser = preview::register(builder, page_host, &start).await?;
+    let (browser, ports) = preview::register(builder, page_host, &start).await?;
     let launch_workflows = prepare_workflows(&start, browser.clone());
     let cloud = cloud::CloudStart::new(&start)?;
     let attention::Notifications {
@@ -300,7 +300,7 @@ pub(crate) async fn register_method_inputs(
     let hosted_account = crate::hosted_account::HostedSignIn::start(
         crate::hosted_account::HostedSignInStart {
             appender: Arc::clone(&session.appender),
-            remote_cleanup: lifecycle::cleanup(Arc::clone(&settings)),
+            remote_cleanup: lifecycle::cleanup(Arc::clone(&settings), Arc::clone(&ports)),
             writer: Arc::clone(&writer),
             machines: Arc::clone(&session.approvals.machines),
             identity: Arc::clone(&machine_identity),
@@ -312,7 +312,8 @@ pub(crate) async fn register_method_inputs(
         },
         sidekicks_store::machine::hosted_account::read_hosted_account(&reads).await?,
     )?;
-    let remote_control = RemoteControl::new(builder, &hosted_account, &settings, &scheduler)?;
+    let remote_control =
+        RemoteControl::new(builder, &hosted_account, &settings, &scheduler, ports)?;
     let session_messages = crate::orchestration::session_messages::SessionMessageService::new(
         Arc::clone(&session_directory),
         artifacts,

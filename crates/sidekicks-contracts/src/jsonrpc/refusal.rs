@@ -392,6 +392,12 @@ refusal_codes! {
     PreviewPortNotShared = "preview.port.notShared" (PermissionDenied, 403);
     /// `preview.portShare.add` named a port already on the shared list.
     PreviewPortShareAlreadyExists = "preview.portShare.alreadyExists" (AlreadyExists, 409);
+    /// The tunnel is missing, closed or not held by this connection.
+    PreviewPortTunnelClosed = "preview.portTunnel.closed" (NotFound, 404);
+    /// A receipt or a write was outside the port connection's retained range.
+    PreviewPortTunnelOffsetInvalid = "preview.portTunnel.offsetInvalid" (FailedPrecondition, 409);
+    /// Neither loopback address took a connection to the shared port.
+    PreviewPortUnreachable = "preview.port.unreachable" (Unavailable, 503);
     /// A branch-name pattern refused at save, from `machine.settings.update` (`Every
     /// project`'s `Branch names`) or `project.branchPattern.update`, one rule for both.
     ProjectBranchPatternRefused = "project.branchPattern.refused" (InvalidArgument, 422);

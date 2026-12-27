@@ -1,7 +1,7 @@
 //! Only this user's project listeners are probed. The guest keeps process arguments and
 //! working directories local and returns the same small reading as a native scan.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -19,6 +19,13 @@ use sidekicks_platforms::{
     ParentProcess, PathRules, pin_process_for_inspection, read_listening_sockets,
     read_parent_process, read_process_arguments, read_process_working_folder,
 };
+
+use super::NativeListener;
+
+pub(super) struct NativeScan {
+    pub(super) ports: HashSet<Port>,
+    pub(super) readings: tokio::sync::watch::Sender<Vec<NativeListener>>,
+}
 
 /// One scan of a distribution for all the active sessions with projects there.
 #[derive(Serialize, Deserialize)]
@@ -77,21 +84,25 @@ pub async fn serve(
     for scope in &mut query.0 {
         scope.roots.extend(shell_process_ids(&scope.terminals));
     }
-    stream.reply(&query.read(true).await?).await
+    stream.reply(&query.read(true, None).await?).await
 }
 
 type Probes = HashMap<Endpoint, Option<bool>>;
 
 impl ReadListeners {
     /// Reads one local process table and probes each new project listener once.
-    pub(super) async fn read(self, guest: bool) -> io::Result<Vec<Vec<Candidate>>> {
+    pub(super) async fn read(
+        self,
+        guest: bool,
+        observation: Option<NativeScan>,
+    ) -> io::Result<Vec<Vec<Candidate>>> {
         let (mut groups, mut probes) = tokio::task::spawn_blocking(move || {
             let addresses = if guest {
                 ListenerAddresses::guest()?
             } else {
                 ListenerAddresses::default()
             };
-            self.inspect(&addresses)
+            self.inspect(&addresses, observation)
         })
         .await??;
         if probes.values().any(Option::is_none) {
@@ -129,7 +140,11 @@ impl ReadListeners {
         Ok(groups)
     }
 
-    fn inspect(&self, addresses: &ListenerAddresses) -> io::Result<(Vec<Vec<Candidate>>, Probes)> {
+    fn inspect(
+        &self,
+        addresses: &ListenerAddresses,
+        observation: Option<NativeScan>,
+    ) -> io::Result<(Vec<Vec<Candidate>>, Probes)> {
         let mut groups = vec![Vec::new(); self.0.len()];
         let mut probes: HashMap<_, _> = self
             .0
@@ -138,18 +153,34 @@ impl ReadListeners {
             .filter_map(|known| Some((known.endpoint, Some(known.http?))))
             .collect();
         let mut processes = HashMap::new();
-        for socket in read_listening_sockets()? {
+        let sockets = read_listening_sockets()?;
+        let mut listeners = Vec::new();
+        let named: HashSet<_> = sockets
+            .iter()
+            .filter_map(|socket| {
+                let view = observation.as_ref()?;
+                let port = Port::new(socket.address.port())?;
+                view.ports.contains(&port).then_some(socket.process_id)
+            })
+            .collect();
+        for socket in sockets {
             let Some(address) = addresses.resolve(socket.address) else {
                 continue;
             };
             let Some(port) = Port::new(address.port()) else {
                 continue;
             };
-            if socket.process_id == std::process::id() {
+            if socket.process_id == std::process::id()
+                || (self.0.is_empty() && !named.contains(&socket.process_id))
+            {
                 continue;
             }
             let owner = processes.entry(socket.process_id).or_insert_with(|| {
-                match Owner::read(socket.process_id, &self.0) {
+                match Owner::read(
+                    socket.process_id,
+                    &self.0,
+                    named.contains(&socket.process_id),
+                ) {
                     Ok(owner) => owner,
                     Err(error) => {
                         tracing::debug!(
@@ -160,6 +191,12 @@ impl ReadListeners {
                     }
                 }
             });
+            if observation.is_some() {
+                listeners.push(NativeListener {
+                    address: socket.address,
+                    framework: owner.as_ref().and_then(|owner| owner.framework),
+                });
+            }
             let Some(owner) = owner else {
                 continue;
             };
@@ -202,6 +239,17 @@ impl ReadListeners {
                 });
             }
         }
+        if let Some(view) = observation {
+            listeners
+                .sort_unstable_by_key(|row| (row.address.is_ipv4(), row.address, row.framework));
+            view.readings.send_if_modified(|current| {
+                if *current == listeners {
+                    return false;
+                }
+                *current = listeners;
+                true
+            });
+        }
         for group in &mut groups {
             group.sort_unstable_by_key(|row| {
                 let endpoint = row.endpoint;
@@ -228,7 +276,7 @@ struct Owner {
 }
 
 impl Owner {
-    fn read(id: u32, scopes: &[Scope]) -> io::Result<Option<Self>> {
+    fn read(id: u32, scopes: &[Scope], named: bool) -> io::Result<Option<Self>> {
         let Some(process) = pin_process_for_inspection(id)? else {
             return Ok(None);
         };
@@ -274,7 +322,7 @@ impl Owner {
                 belongs.then_some(started_here)
             })
             .collect();
-        let framework = if membership.iter().any(Option::is_some) {
+        let framework = if named || membership.iter().any(Option::is_some) {
             read_process_arguments(&process)?
                 .iter()
                 .flatten()

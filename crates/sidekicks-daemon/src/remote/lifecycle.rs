@@ -26,9 +26,12 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 use super::relay;
+use super::shared_ports::SharedPorts;
 use crate::daemon::machine_settings::file::MachineSettingsFile;
 use crate::hosted_account::{DeviceFollower, HostedSignIn, RemoteGrant};
 use crate::ipc::local_gateway::GatewayServices;
+
+mod clients;
 
 /// Change this computer's Remote Control permission from an admitted settings request.
 pub(crate) type UpdateRemoteControl = Arc<
@@ -46,6 +49,8 @@ pub(crate) struct RemoteControl {
     account: Arc<HostedSignIn>,
     file: Arc<MachineSettingsFile>,
     scheduler: Arc<Scheduler>,
+    shared_ports: Arc<SharedPorts>,
+    clients: clients::Requests,
     changes: Mutex<()>,
     // Held only by the cancellable connection scope. A turn-off waits for it to drain.
     connected: Mutex<()>,
@@ -61,11 +66,14 @@ impl RemoteControl {
         account: &Arc<HostedSignIn>,
         file: &Arc<MachineSettingsFile>,
         scheduler: &Arc<Scheduler>,
+        shared_ports: Arc<SharedPorts>,
     ) -> Result<Arc<Self>, RegistrationError> {
         let service = Arc::new(Self {
             account: Arc::clone(account),
             file: Arc::clone(file),
             scheduler: Arc::clone(scheduler),
+            shared_ports,
+            clients: clients::Requests::default(),
             changes: Mutex::new(()),
             connected: Mutex::new(()),
             changed: watch::Sender::new(()),
@@ -460,15 +468,13 @@ impl RemoteControl {
                 return Err(HandlerError::Internal("network notifications ended".into()));
             }
         };
-        let scope = grant.stop.child_token();
-        let _cancel = scope.clone().drop_guard();
         let (connected, connections) = watch::channel(0);
         let devices = self
             .account
             .follow_devices(grant, watch.receiver(), connections, follower);
         tokio::pin!(devices);
         let mut changes = self.changed.subscribe();
-        let mut first = Some(key.clone());
+        let mut registered = true;
         let mut displaced = self
             .file
             .remote_approvals()
@@ -487,14 +493,8 @@ impl RemoteControl {
             displaced = None;
         }
         loop {
-            let dial = self.connect(
-                grant,
-                watch.receiver(),
-                &connected,
-                services,
-                &scope,
-                first.take(),
-            );
+            let dial = self.available(grant, watch.receiver(), &connected, services, registered);
+            registered = false;
             tokio::pin!(dial);
             loop {
                 tokio::select! {
@@ -516,7 +516,8 @@ impl RemoteControl {
                         }
                     }
                     result = &mut dial, if displaced.is_none() => {
-                        let entry = DisplacedRelay {owner: grant.identity.clone(), key: result?};
+                        result?;
+                        let entry = DisplacedRelay {owner: grant.identity.clone(), key: key.clone()};
                         let mut retry = 0;
                         loop {
                             let save = self.file.change_remote(|approvals| {
@@ -545,55 +546,77 @@ impl RemoteControl {
         }
     }
 
-    // The first dial follows registration. Every subsequent dial must check for
-    // permission changes while away. Only an explicit takeover parks the relay.
+    // A takeover of this copy's key ends both the listener and the connections
+    // it opened as a desktop. The account feed outlives this scope.
+    async fn available(
+        &self,
+        grant: &RemoteGrant,
+        network: watch::Receiver<NetworkReading>,
+        connected: &watch::Sender<u64>,
+        services: &Arc<GatewayServices>,
+        registered: bool,
+    ) -> Result<(), HandlerError> {
+        let scope = grant.stop.child_token();
+        let _cancel = scope.clone().drop_guard();
+        let _tunnels = self.shared_ports.allow_tunnels(grant, &scope);
+        let listener = relay::Target::Listener {
+            services,
+            connected,
+        };
+        tokio::select! {
+            result = self.connect(grant, network.clone(), listener, &scope, registered) => result,
+            () = self.serve_clients(grant, network, &scope) => Ok(()),
+        }
+    }
+
+    // Recheck registration before listener reconnects. Device negotiation
+    // verifies both registrations and never changes the caller's own switch.
     async fn connect(
         &self,
         grant: &RemoteGrant,
         mut network: watch::Receiver<NetworkReading>,
-        connected: &watch::Sender<u64>,
-        services: &Arc<GatewayServices>,
+        target: relay::Target<'_>,
         stop: &CancellationToken,
-        mut first: Option<MachineIdentityKey>,
-    ) -> Result<MachineIdentityKey, HandlerError> {
+        mut registered: bool,
+    ) -> Result<(), HandlerError> {
         let mut retry = 0;
         loop {
-            let prior = *connected.borrow();
+            let prior = target.generation();
+            let wake = self.scheduler.on_wake();
             let result = async {
-                let key = match first.take() {
-                    Some(key) => key,
-                    None => self.register(grant).await?,
-                };
+                if !registered && matches!(target, relay::Target::Listener { .. }) {
+                    self.register(grant).await?;
+                }
+                registered = false;
                 let leg = stop.child_token();
                 let _cancel = leg.clone().drop_guard();
-                let reason = relay::connect(
-                    &self.account,
-                    grant,
-                    network.clone(),
-                    connected,
-                    Arc::clone(services),
-                    leg,
-                )
-                .await?;
-                Ok((reason, key))
+                relay::connect(&self.account, grant, network.clone(), target, leg).await
             }
             .await;
             match result {
-                Ok((relay::Disconnect::Displaced, key)) => return Ok(key),
-                Ok((relay::Disconnect::NetworkChanged, _)) => {
+                Ok(relay::Disconnect::Displaced) => return Ok(()),
+                Ok(relay::Disconnect::Redial) => {
                     retry = 0;
                     network.mark_unchanged();
                     continue;
                 }
-                Ok((relay::Disconnect::Retry, _)) => {}
+                Ok(relay::Disconnect::Retry) => {}
                 Err(error) if is_off(&error) => return Err(error),
+                Err(error)
+                    if matches!(target, relay::Target::Machine(_))
+                        && matches!(&error, HandlerError::Refused(reason)
+                            if matches!(reason.code, RefusalCode::MachinePermissionDenied
+                                | RefusalCode::ChannelNoCommonProfile)) =>
+                {
+                    return Err(error);
+                }
                 Err(error) => failed(&error),
             }
-            if prior != *connected.borrow() {
+            if prior != target.generation() {
                 retry = 0;
                 network.mark_unchanged();
             }
-            Self::wait(&mut retry, Some(&mut network), self.scheduler.on_wake()).await;
+            Self::wait(&mut retry, Some(&mut network), wake).await;
         }
     }
 
@@ -619,16 +642,23 @@ impl RemoteControl {
 
 /// Remove a deleted account's local receipts before another sign-in. The caller holds
 /// the account lock, so this takes only the file lock. Fails if the file cannot be saved.
-pub(crate) fn cleanup(file: Arc<MachineSettingsFile>) -> RemoteCleanup {
+pub(crate) fn cleanup(
+    file: Arc<MachineSettingsFile>,
+    shared_ports: Arc<SharedPorts>,
+) -> RemoteCleanup {
     Arc::new(move |owner| {
         let file = Arc::clone(&file);
+        let shared_ports = Arc::clone(&shared_ports);
         async move {
-            file.change_remote(|approvals| {
-                clear_owner(approvals, &owner);
-                approvals.displaced.retain(|entry| entry.owner != owner);
-            })
-            .await?;
-            Ok(())
+            let receipts = file
+                .change_remote(|approvals| {
+                    clear_owner(approvals, &owner);
+                    approvals.displaced.retain(|entry| entry.owner != owner);
+                })
+                .await;
+            let cleared = shared_ports.clear().await;
+            receipts?;
+            cleared.map_err(|error| HandlerError::Internal(Box::new(error)))
         }
         .boxed()
     })

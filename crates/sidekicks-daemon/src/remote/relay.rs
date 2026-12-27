@@ -1,5 +1,6 @@
-//! One outbound WebSocket of the registered machine. The lifecycle owner decides whether to
-//! dial again. Each admitted device has its own Noise state and gateway on this connection.
+//! A listening machine multiplexes authenticated devices. A desktop reaching another
+//! machine carries a single channel without routing headers. Both sockets follow the
+//! same deadlines, keepalives and network changes.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -7,9 +8,12 @@ use std::time::Duration;
 
 use futures::{SinkExt as _, StreamExt as _};
 use sidekicks_contracts::channel::PeerId;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::relay::forwarding::{
     self, Body, Envelope, EnvelopeError, IDLE_SECONDS, Route, SILENCE_SECONDS,
 };
+use sidekicks_contracts::relay::negotiation::RELAY_NETWORK_PONG_SECONDS;
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::NetworkReading;
 use tokio::sync::{mpsc, watch};
@@ -20,44 +24,71 @@ use tokio_util::sync::CancellationToken;
 use self::gateway::Outgoing;
 use self::routes::Routes;
 use self::socket::Socket;
-use super::channel::{ChannelFrame, Peer};
+use super::channel::{ChannelError, ChannelFrame, Peer};
 use super::lifecycle::remote_off;
 use crate::hosted_account::{HostedSignIn, RemoteGrant};
 use crate::ipc::local_gateway::GatewayServices;
 
+pub(crate) mod client;
 mod devices;
 mod gateway;
 mod routes;
 mod socket;
 
+pub(super) use self::client::Destination;
 pub(crate) use self::devices::RelayDevices;
 
 const SILENCE: Duration = Duration::from_secs(SILENCE_SECONDS);
 const IDLE: Duration = Duration::from_secs(IDLE_SECONDS);
-const NETWORK_PONG_WAIT: Duration = Duration::from_secs(5);
+const NETWORK_PONG_WAIT: Duration = Duration::from_secs(RELAY_NETWORK_PONG_SECONDS);
 
 type Peers = watch::Receiver<Arc<HashMap<PeerId, Peer>>>;
 
+/// An approved socket to open. Only the listener uses its own machine as the target.
+#[derive(Clone, Copy)]
+pub(super) enum Target<'a> {
+    Listener {
+        services: &'a Arc<GatewayServices>,
+        connected: &'a watch::Sender<u64>,
+    },
+    Machine(&'a Destination),
+}
+
+impl Target<'_> {
+    pub(super) fn generation(self) -> u64 {
+        match self {
+            Self::Listener { connected, .. } => *connected.borrow(),
+            Self::Machine(destination) => destination.generation(),
+        }
+    }
+}
+
 /// Only a displaced connection requires an explicit local reconnect.
-pub(crate) enum Disconnect {
+pub(super) enum Disconnect {
     /// Return to the normal retry policy after a lost connection.
     Retry,
-    /// The network changed and the socket did not answer. Redial immediately.
-    NetworkChanged,
+    /// The socket did not answer a path check, or the machine moved to another object.
+    Redial,
     /// The relay accepted a newer socket for the same registration.
     Displaced,
 }
 
 enum End {
     Lost,
-    NetworkChanged,
+    Redial,
     Displaced,
     PermissionChanged,
+    Incompatible,
+}
+
+enum Channels {
+    Listener(Routes),
+    Machine(Box<client::Connection>),
 }
 
 struct Relay {
     socket: Socket,
-    routes: Routes,
+    channels: Channels,
     writes: mpsc::Receiver<Outgoing>,
     last_in: Instant,
     last_out: Instant,
@@ -88,49 +119,70 @@ enum RelayError {
     Closed(#[from] watch::error::RecvError),
     #[error(transparent)]
     Envelope(#[from] EnvelopeError),
+    #[error(transparent)]
+    Channel(#[from] ChannelError),
 }
 
 /// Dial once for the current registration. Refuse stale grants, untrusted endpoints and failed
 /// upgrades. A permission-change close prompts a signed read before reporting a turn-off.
-pub(crate) async fn connect(
+pub(super) async fn connect(
     account: &Arc<HostedSignIn>,
     grant: &RemoteGrant,
     network: watch::Receiver<NetworkReading>,
-    connected: &watch::Sender<u64>,
-    services: Arc<GatewayServices>,
+    target: Target<'_>,
     stop: CancellationToken,
 ) -> Result<Disconnect, HandlerError> {
     let run = async {
+        let machine = match target {
+            Target::Listener { .. } => &grant.identity.machine_id,
+            Target::Machine(destination) => destination.machine_id()?,
+        };
         let requested = Instant::now();
-        let answer = account.negotiate(grant).await?;
+        let answer = account.negotiate(grant, machine).await?;
         let tls = account.relay_tls(grant).await?;
         let socket = socket::dial(
             &grant.identity.account.expected_relay_origin,
             &answer,
             tls,
             requested,
+            target,
         )
         .await
         .map_err(handler_error)?;
         drop(answer);
         let (writes, pending) = mpsc::channel(1);
-        let routes = Routes::new(account, grant, services, writes, stop.clone());
-        let now = Instant::now();
-        let relay = Relay {
-            socket,
-            routes,
-            writes: pending,
-            last_in: now,
-            last_out: now,
-            last_ping: now,
-            network_ping: 0,
-            pong_by: None,
+        let end = match target {
+            Target::Listener {
+                services,
+                connected,
+            } => {
+                let routes =
+                    Routes::new(account, grant, Arc::clone(services), writes, stop.clone());
+                connected.send_modify(|count| *count = count.wrapping_add(1));
+                Relay::new(socket, Channels::Listener(routes), pending)
+                    .run(network)
+                    .await
+            }
+            Target::Machine(destination) => {
+                destination
+                    .open(account.identity(), socket, network, writes, pending)
+                    .await
+            }
         };
-        connected.send_modify(|count| *count = count.wrapping_add(1));
-        match relay.run(network).await.map_err(handler_error)? {
+        match end.map_err(handler_error)? {
             End::Lost => Ok(Disconnect::Retry),
-            End::NetworkChanged => Ok(Disconnect::NetworkChanged),
+            End::Redial => Ok(Disconnect::Redial),
             End::Displaced => Ok(Disconnect::Displaced),
+            End::Incompatible => Err(DomainError::new(
+                "These computers don't support the same connection profile",
+                RefusalCode::ChannelNoCommonProfile,
+            )
+            .into()),
+            // Negotiation checks both grants again. A remote permission change
+            // must never turn this computer's switch off.
+            End::PermissionChanged if matches!(target, Target::Machine(_)) => {
+                Ok(Disconnect::Redial)
+            }
             End::PermissionChanged => {
                 if account.read_permission(grant).await? {
                     Ok(Disconnect::Retry)
@@ -149,6 +201,20 @@ pub(crate) async fn connect(
 }
 
 impl Relay {
+    fn new(socket: Socket, channels: Channels, writes: mpsc::Receiver<Outgoing>) -> Self {
+        let now = Instant::now();
+        Self {
+            socket,
+            channels,
+            writes,
+            last_in: now,
+            last_out: now,
+            last_ping: now,
+            network_ping: 0,
+            pong_by: None,
+        }
+    }
+
     async fn run(
         mut self,
         mut network: watch::Receiver<NetworkReading>,
@@ -161,16 +227,24 @@ impl Relay {
                 return Ok(self.expired());
             }
             let next_ping = self.last_in.min(self.last_out).max(self.last_ping) + IDLE;
-            let next = self.routes.next_deadline();
+            let next = match &self.channels {
+                Channels::Listener(routes) => {
+                    routes.next_deadline().map(|(at, route)| (at, Some(route)))
+                }
+                Channels::Machine(link) => Some((link.channel.deadline(), None)),
+            };
+            let writable = match &self.channels {
+                Channels::Listener(_) => true,
+                Channels::Machine(link) => link.channel.writable(),
+            };
             let deadline = next.map_or(next_ping, |(at, _)| at.min(next_ping));
             // Bound every write and handoff, not just the read. The peer trust watch also
             // cancels each affected gateway directly while the socket is backpressured.
             let event = async {
                 tokio::select! {
-                    result = self.routes.changed() => {
-                        result?;
-                        for route in self.routes.revoked() {
-                            self.forward(route, Body::Close(None)).await?;
+                    result = self.channels.revoked() => {
+                        for route in result? {
+                            self.forward(Some(route), Body::Close(None)).await?;
                         }
                     }
                     result = network.changed() => {
@@ -182,12 +256,17 @@ impl Relay {
                         self.pong_by = Some(until);
                         let message = Message::Ping(self.network_ping.to_be_bytes().to_vec().into());
                         if !matches!(timeout_at(until, self.send(message)).await, Ok(Ok(()))) {
-                            return Ok(Some(End::NetworkChanged));
+                            return Ok(Some(End::Redial));
                         }
                     }
                     () = sleep_until(deadline) => {
                         if let Some((at, route)) = next && at <= next_ping {
-                            if let Some(body) = self.routes.on_deadline(route).await {
+                            let due = match (&mut self.channels, route) {
+                                (Channels::Listener(routes), Some(route)) => routes.on_deadline(route).await,
+                                (Channels::Machine(link), None) => link.channel.on_deadline().await?.map(Body::Data),
+                                _ => return Err(RelayError::Protocol),
+                            };
+                            if let Some(body) = due {
                                 self.forward(route, body).await?;
                             }
                         } else {
@@ -199,7 +278,7 @@ impl Relay {
                         self.last_in = Instant::now();
                         return self.receive(message?).await;
                     }
-                    Some(write) = self.writes.recv() => self.write(write).await?,
+                    Some(write) = self.writes.recv(), if writable => self.write(write).await?,
                 }
                 Ok(None)
             };
@@ -216,7 +295,7 @@ impl Relay {
 
     fn expired(&self) -> End {
         if self.pong_by.is_some() {
-            End::NetworkChanged
+            End::Redial
         } else {
             End::Lost
         }
@@ -225,9 +304,14 @@ impl Relay {
     async fn receive(&mut self, message: Message) -> Result<Option<End>, RelayError> {
         match message {
             Message::Binary(bytes) => {
-                let envelope = Envelope::decode(bytes)?;
-                let route = envelope.route;
-                if let Some(body) = self.routes.receive(envelope).await {
+                let (route, answer) = match &mut self.channels {
+                    Channels::Listener(routes) => {
+                        let envelope = Envelope::decode(bytes)?;
+                        (Some(envelope.route), routes.receive(envelope).await)
+                    }
+                    Channels::Machine(link) => (None, link.receive(bytes).await?.map(Body::Data)),
+                };
+                if let Some(body) = answer {
                     self.forward(route, body).await?;
                 }
             }
@@ -242,8 +326,17 @@ impl Relay {
                 }
             }
             Message::Close(frame) => {
+                if matches!(&self.channels, Channels::Machine(_))
+                    && frame.as_ref().is_some_and(|frame| {
+                        u16::from(frame.code) == forwarding::CHANNEL_REFUSED
+                            && frame.reason.as_str() == RefusalCode::ChannelNoCommonProfile.as_str()
+                    })
+                {
+                    return Ok(Some(End::Incompatible));
+                }
                 let end = match frame.map(|frame| u16::from(frame.code)) {
                     Some(forwarding::DISPLACED) => End::Displaced,
+                    Some(forwarding::MOVED) => End::Redial,
                     Some(forwarding::PERMISSION_CHANGED) => End::PermissionChanged,
                     _ => End::Lost,
                 };
@@ -257,12 +350,20 @@ impl Relay {
     async fn write(&mut self, write: Outgoing) -> Result<(), RelayError> {
         match write {
             Outgoing::Closed(route) => {
-                if let Some(close) = self.routes.close(route, None) {
-                    self.forward(route, close).await?;
+                if let Channels::Listener(routes) = &mut self.channels
+                    && let Some(close) = routes.close(route, None)
+                {
+                    self.forward(Some(route), close).await?;
                 }
             }
             Outgoing::Write { route, frame, sent } => {
-                if let Some(body) = self.routes.send(route, ChannelFrame::Lane(frame)) {
+                let frame = ChannelFrame::Lane(frame);
+                let body = match (&mut self.channels, route) {
+                    (Channels::Listener(routes), Some(route)) => routes.send(route, frame),
+                    (Channels::Machine(link), None) => Some(Body::Data(link.channel.send(frame)?)),
+                    _ => return Err(RelayError::Protocol),
+                };
+                if let Some(body) = body {
                     let accepted = matches!(body, Body::Data(_));
                     self.forward(route, body).await?;
                     if accepted {
@@ -280,10 +381,16 @@ impl Relay {
         Ok(())
     }
 
-    async fn forward(&mut self, route: Route, body: Body) -> Result<(), RelayError> {
-        let bytes = Envelope { route, body }.encode()?;
+    async fn forward(&mut self, route: Option<Route>, body: Body) -> Result<(), RelayError> {
+        let bytes = match (route, body) {
+            (Some(route), body) => Envelope { route, body }.encode()?,
+            (None, Body::Data(bytes)) => bytes,
+            _ => return Err(RelayError::Protocol),
+        };
         self.send(Message::Binary(bytes)).await?;
-        self.routes.sent(route);
+        if let (Channels::Listener(routes), Some(route)) = (&self.channels, route) {
+            routes.sent(route);
+        }
         Ok(())
     }
 
@@ -291,6 +398,19 @@ impl Relay {
         self.socket.send(message).await?;
         self.last_out = Instant::now();
         Ok(())
+    }
+}
+
+impl Channels {
+    async fn revoked(&mut self) -> Result<Vec<Route>, RelayError> {
+        match self {
+            Self::Listener(routes) => {
+                routes.changed().await?;
+                Ok(routes.revoked())
+            }
+            // The client tracks its peer through negotiation, backoff and every dial.
+            Self::Machine(_) => std::future::pending().await,
+        }
     }
 }
 

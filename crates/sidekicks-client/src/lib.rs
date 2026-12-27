@@ -8,6 +8,7 @@ use sidekicks_contracts::daemon::lifecycle::DAEMON_KILL_GRACE_MS;
 pub mod daemon_connection;
 pub mod daemon_ending;
 pub mod error;
+pub mod port_tunnel;
 pub mod service_status;
 pub mod service_update;
 pub mod terminal_write;

@@ -13,13 +13,6 @@ use sidekicks_store::database::statement::{StatementBindings, WriteStatement, te
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 
 /// The statements the shared ports read through the read pool, for the pool's statement cache.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the daemon's start adds it to the read pool's statement cache"
-    )
-)]
 pub(crate) const SHARED_PORTS_STATEMENT_CAPACITY: usize = 1;
 
 const SELECT_SHARED_PORTS_SQL: &str = "SELECT port, added_at FROM shared_ports ORDER BY added_at";

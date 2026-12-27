@@ -1,7 +1,7 @@
 //! What listens on the shared ports: the reading Preview's dev-server discovery answers for each
 //! one, and the follow the shared ports hold it through while anyone reads their list.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -44,4 +44,38 @@ pub(crate) trait SharedPortListeningSource: Send + Sync {
         sink: PortListeningSink,
         stop: CancellationToken,
     );
+}
+
+impl<L: sidekicks_browser::page_link::PageLink + 'static> SharedPortListeningSource
+    for sidekicks_browser::host::Browser<L>
+{
+    fn follow(
+        &self,
+        listed: watch::Receiver<Vec<Port>>,
+        sink: PortListeningSink,
+        stop: CancellationToken,
+    ) {
+        self.follow_listeners(listed, stop, move |ports, listeners| {
+            let ports: HashSet<_> = ports.iter().copied().collect();
+            let mut readings = PortListeningReadings::new();
+            // Discovery orders IPv6 first, as the loopback dial does.
+            for listener in listeners {
+                let Some(port) = Port::new(listener.address.port()) else {
+                    continue;
+                };
+                let bound_address = listener.address.ip();
+                if ports.contains(&port)
+                    && super::loopback::is_reached_by_loopback_connect(bound_address)
+                {
+                    readings.entry(port).or_insert_with(|| PortListening {
+                        bound_address,
+                        framework: listener
+                            .framework
+                            .and_then(|name| NonEmptyText::new(name.to_owned())),
+                    });
+                }
+            }
+            sink(readings);
+        });
+    }
 }
