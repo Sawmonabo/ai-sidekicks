@@ -56,13 +56,9 @@ pub(super) async fn login(
             arm,
         }),
     };
-    let (_, mut updates) = tokio::select! {
-        biased;
-        () = client.cancel.cancelled() => return Err(ClientError::Canceled.into()),
-        result = client.client.subscribe::<ProviderAccountSubscribe>(&EmptyPayload {}) => {
-            CommandClient::received(result)?
-        }
-    };
+    let (_, mut updates) = client
+        .subscribe::<ProviderAccountSubscribe>(&EmptyPayload {})
+        .await?;
     let challenge = client.call::<ProviderAccountSignIn>(&request).await?;
     let result = tokio::select! {
         biased;

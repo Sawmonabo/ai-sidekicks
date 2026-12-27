@@ -18,6 +18,7 @@ use sidekicks_contracts::daemon::service_status::DaemonCannotStart;
 use sidekicks_contracts::jsonrpc::error_code::JsonRpcErrorCode;
 use sidekicks_contracts::jsonrpc::framing::FramingError;
 use sidekicks_contracts::jsonrpc::refusal::category::{KnownRefusalCategory, RefusalCategory};
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::TextError;
 use sidekicks_platforms::{ChildExit, ServiceRegistrationError, read_child_exit};
 use strum::VariantArray as _;
@@ -86,9 +87,15 @@ pub(crate) enum CommandFailure {
     /// Never include the request or a parser error that quotes one of its fields.
     #[error("Invalid {0} request. {1}")]
     InputInvalid(&'static str, String),
-    /// Server configuration can contain secrets. Do not echo them in a terminal.
-    #[error("Read the MCP request from a file or pipe it to standard input")]
-    McpInputTerminal,
+    /// Private requests must never echo in a terminal.
+    #[error("Read the {0} request from a file or pipe it to standard input")]
+    InputTerminal(&'static str),
+    /// A session subscription ended before the requested data was delivered.
+    #[error("The session feed ended")]
+    SessionFeedEnded,
+    /// Older events may be missing. Report the gap before accepting any live changes.
+    #[error("The session watch fell behind. Run sidekicks session show {0} before resuming")]
+    SessionBehind(SessionId),
     /// A live subscription cannot silently resume across a gap.
     #[error("The MCP watch ended. Start it again and check the latest list")]
     McpWatchEnded,
@@ -369,7 +376,7 @@ impl CommandFailure {
                 | AccountSignInFailureReason::PasskeyNotVerified
                 | AccountSignInFailureReason::MachineKeyChanged => ExitCode::NoPermission,
             },
-            Self::SignInExpired => ExitCode::TemporaryFailure,
+            Self::SignInExpired | Self::SessionBehind(_) => ExitCode::TemporaryFailure,
             Self::SignInInputInvalid { .. }
             | Self::InvalidCredential { .. }
             | Self::CredentialUnreadable(io::ErrorKind::InvalidData)
@@ -382,8 +389,9 @@ impl CommandFailure {
             | Self::SystemServiceNotRunning { .. }
             | Self::SecretsKeychainLocked(_)
             | Self::AddressHandlerMissing
+            | Self::SessionFeedEnded
             | Self::McpWatchEnded => ExitCode::Unavailable,
-            Self::ConfirmationUnavailable | Self::McpInputTerminal => ExitCode::Usage,
+            Self::ConfirmationUnavailable | Self::InputTerminal(_) => ExitCode::Usage,
             Self::AppOwnsService
             | Self::TurnedOffInLoginItems
             | Self::AppServiceTurnedOff

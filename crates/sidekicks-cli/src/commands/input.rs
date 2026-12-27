@@ -1,20 +1,37 @@
 //! Read the original JSON in the invoking filesystem. No diagnostic quotes
-//! a rejected key or value. Hook commands and MCP settings can contain secrets.
+//! a rejected key or value. Messages, hooks and MCP settings can contain secrets.
 
 use std::collections::HashSet;
 use std::fmt;
-use std::io::{self, Read as _};
+use std::io::{self, IsTerminal as _, Read as _};
 use std::path::{self, Path};
 
 use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 use sidekicks_client::error::ClientError;
 use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
-use sidekicks_contracts::wire::attachment::ReceivedError;
+use sidekicks_contracts::method::Method;
+use sidekicks_contracts::wire::attachment::{ReceivedError, parse_received};
 use sidekicks_std::file::bounded_read::{FileSnapshot, read_within_ceiling};
 use tokio_util::sync::CancellationToken;
 
+use super::CommandClient;
 use crate::exit_codes::CommandFailure;
 use crate::input::read_stdin;
+
+/// Read a complete method request without echoing input. Refuse an interactive terminal,
+/// unreadable input or invalid fields.
+pub(super) async fn request<M: Method + 'static>(
+    client: &CommandClient<'_>,
+    file: &Path,
+) -> anyhow::Result<M::Params> {
+    if file == Path::new("-") && io::stdin().is_terminal() {
+        return Err(CommandFailure::InputTerminal(M::DESCRIPTOR.method).into());
+    }
+    read_request(M::DESCRIPTOR.method, file, client.cancel, |bytes| {
+        parse_received::<M::Params>(bytes, Vec::new())
+    })
+    .await
+}
 
 /// Read a bounded request, refusing duplicate keys before the contract
 /// reader builds an object. Propagate cancellation and safe input errors.

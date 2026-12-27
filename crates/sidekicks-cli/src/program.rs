@@ -33,6 +33,7 @@ use crate::commands::data::{DataCommand, run_data_command};
 use crate::commands::mcp::{McpArgs, run_mcp_command};
 use crate::commands::open::{OpenArgs, open};
 use crate::commands::provider_account::{ProviderCommand, run_provider_command};
+use crate::commands::session::{SessionArgs, run_session_command};
 use crate::commands::workflow::{WorkflowArgs, run_workflow_command};
 use crate::connected_command::run_on_host;
 use crate::exit_codes::{ExitCode, ProcessEnding, exit_code_for_failure};
@@ -79,6 +80,8 @@ enum Command {
     /// Manage provider accounts and usage.
     #[command(subcommand)]
     Provider(ProviderCommand),
+    /// List, inspect and follow local sessions, create one or send a message.
+    Session(SessionArgs),
     /// Manage saved workflows and their runs.
     Workflow(WorkflowArgs),
 }
@@ -116,7 +119,20 @@ pub(crate) fn run_program<Output: Write, ErrorOutput: Write>(
         Err(refusal) if refusal.use_stderr() && args.get(1).is_some_and(|arg| arg == "mcp") => {
             let safe = Cli::command().error(
                 refusal.kind(),
-                "Check sidekicks mcp --help · Supply MCP settings in a file or pipe them to standard input",
+                "Check sidekicks mcp --help · Supply MCP settings in a file or pipe them \
+                 to standard input",
+            );
+            return report_parse_refusal(&safe, context);
+        }
+        Err(refusal)
+            if refusal.use_stderr()
+                && args.get(1).is_some_and(|arg| arg == "session")
+                && args.iter().any(|arg| arg == "create" || arg == "send") =>
+        {
+            let safe = Cli::command().error(
+                refusal.kind(),
+                "Check sidekicks session --help · Supply the request in a file or pipe it \
+                 to standard input",
             );
             return report_parse_refusal(&safe, context);
         }
@@ -277,6 +293,7 @@ fn run_command<Output: Write, ErrorOutput: Write>(
             | Command::Mcp(_)
             | Command::Open(_)
             | Command::Provider(_)
+            | Command::Session(_)
             | Command::Workflow(_) => {}
         }
     }
@@ -289,6 +306,7 @@ fn run_command<Output: Write, ErrorOutput: Write>(
         Command::Mcp(args) => run_mcp_command(&args, guest, context),
         Command::Open(args) => open(&args, guest),
         Command::Provider(command) => run_provider_command(&command, guest, context),
+        Command::Session(args) => run_session_command(&args, guest, context),
         Command::Workflow(args) => run_workflow_command(&args, guest, context),
     }
 }

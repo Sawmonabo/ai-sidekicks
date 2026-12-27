@@ -1,7 +1,7 @@
 //! Each request carries its own retry key. Send it once and report the saved
 //! result separately from any failures in live sessions or during reload.
 
-use std::io::{self, IsTerminal as _, Write};
+use std::io::Write;
 use std::path::Path;
 
 use sidekicks_contracts::mcp::governance::McpServerDelete;
@@ -11,28 +11,13 @@ use sidekicks_contracts::mcp::server::requests::{
     McpToolOverrideMutationResponse,
 };
 use sidekicks_contracts::method::Method;
-use sidekicks_contracts::wire::attachment::parse_received;
 use sidekicks_contracts::wire::text::FreeFormText;
 
 use super::CommandClient;
 use super::list::{binding, server};
-use crate::commands::input::read_request;
+use crate::commands::input::request;
 use crate::commands::one_line;
 use crate::confirmation::{ConfirmationArgs, confirm};
-use crate::exit_codes::CommandFailure;
-
-async fn request<M: Method + 'static>(
-    client: &CommandClient<'_>,
-    file: &Path,
-) -> anyhow::Result<M::Params> {
-    if file == Path::new("-") && io::stdin().is_terminal() {
-        return Err(CommandFailure::McpInputTerminal.into());
-    }
-    read_request(M::DESCRIPTOR.method, file, client.cancel, |bytes| {
-        parse_received::<M::Params>(bytes, Vec::new())
-    })
-    .await
-}
 
 /// Submit one change and render its receipt. Propagate input, write and encoding failures.
 pub(super) async fn apply<M: Method + 'static>(
@@ -56,7 +41,8 @@ pub(super) async fn remove(
     let input = request::<McpServerDelete>(client, file).await?;
     let selected = binding(&input.binding());
     let question = format!(
-        "Remove {selected} and its tool approval rules? Removing the last server at this address signs it out."
+        "Remove {selected} and its tool approval rules? Removing the last server at this \
+         address signs it out."
     );
     if !confirm(&question, confirmation, prompt, client.cancel).await? {
         return Ok(None);

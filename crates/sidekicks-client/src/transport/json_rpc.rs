@@ -1,7 +1,8 @@
 //! The typed JSON-RPC client: typed and untyped calls and subscriptions over the link it holds,
 //! each registered when it is made, so calls go out in the order they were made. Calls past the
 //! call cap, or made while no link is open, wait in order; a keyed call a dropped link left in
-//! flight is sent once more on the next link, and settles if that one drops too.
+//! flight is sent once more on the next link, and settles if that one drops too. A call bound
+//! to the current responder fails instead of waiting for a new link.
 
 use std::future::Future;
 use std::sync::{Arc, Weak};
@@ -186,8 +187,7 @@ impl JsonRpcClient {
     where
         M: Method + 'static,
     {
-        let answer = self.issue(typed_request::<M>(params), Answer::Call, None, None);
-        async move { read_reply::<M::Result>(M::DESCRIPTOR.method, answer.await?) }
+        self.issue_typed::<M>(params, Answer::Call, None, None)
     }
 
     /// `call`, canceled by `cancel`: a held call settles `ClientError::Canceled` and sends
@@ -201,13 +201,20 @@ impl JsonRpcClient {
     where
         M: Method + 'static,
     {
-        let answer = self.issue(
-            typed_request::<M>(params),
-            Answer::Call,
-            Some(cancel.clone()),
-            None,
-        );
-        async move { read_reply::<M::Result>(M::DESCRIPTOR.method, answer.await?) }
+        self.issue_typed::<M>(params, Answer::Call, Some(cancel), None)
+    }
+
+    /// Like `call_until`, but fail on a missing or lost connection, even for keyed
+    /// requests. A caller waiting for a slot never moves to a replacement responder.
+    pub fn call_current<M>(
+        &self,
+        params: &M::Params,
+        cancel: &CancellationToken,
+    ) -> impl Future<Output = Result<M::Result, ClientError>> + Send + 'static + use<M>
+    where
+        M: Method + 'static,
+    {
+        self.issue_typed::<M>(params, Answer::Current, Some(cancel), None)
     }
 
     /// The untyped call, registered now, with `call_until`'s cancel; the reply is passed on
@@ -339,7 +346,17 @@ impl JsonRpcClient {
     where
         M: Method + 'static,
     {
-        let answer = self.issue(typed_request::<M>(params), Answer::Call, None, Some(link));
+        self.issue_typed::<M>(params, Answer::Call, None, Some(link))
+    }
+
+    fn issue_typed<M: Method + 'static>(
+        &self,
+        params: &M::Params,
+        answer: fn(oneshot::Sender<Result<RawReply, ClientError>>) -> Answer,
+        cancel: Option<&CancellationToken>,
+        pinned: Option<&Arc<LinkShared>>,
+    ) -> impl Future<Output = Result<M::Result, ClientError>> + Send + 'static + use<M> {
+        let answer = self.issue(typed_request::<M>(params), answer, cancel.cloned(), pinned);
         async move { read_reply::<M::Result>(M::DESCRIPTOR.method, answer.await?) }
     }
 

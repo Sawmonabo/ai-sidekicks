@@ -5,10 +5,11 @@ use std::io::Write;
 
 use futures::FutureExt as _;
 use sidekicks_client::error::ClientError;
-use sidekicks_contracts::mcp::event::McpSubscribeEmission;
+use sidekicks_contracts::mcp::event::{McpSubscribe, McpSubscribeEmission};
 use sidekicks_contracts::mcp::governance::{McpServerSignIn, McpServerSignInOutcome};
 use sidekicks_contracts::mcp::server::requests::McpServerSignInRequest;
 use sidekicks_contracts::mcp::server::{McpServerBindingId, McpServerBindingRef};
+use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 
 use super::{CommandClient, list, watch, write_line};
@@ -33,7 +34,7 @@ pub(super) async fn login(
         return NoResult::NotListed.report(client, selected, output);
     };
     let key = ClientUuid::new(mint_uuid_v7().to_string())?;
-    let mut feed = watch::subscribe(client).await?;
+    let (_, mut feed) = client.subscribe::<McpSubscribe>(&EmptyPayload {}).await?;
     let has_link = {
         let reply = client
             .call::<McpServerSignIn>(&request(binding, key.clone()))
@@ -48,7 +49,7 @@ pub(super) async fn login(
         reply.authorization_url.is_some()
     };
     loop {
-        let next = watch::next(client, &mut feed);
+        let next = client.next(&mut feed);
         // A saved acknowledgment omits the single-use link. Its completion may
         // predate this subscription, so only consider notices already received.
         let update = if has_link {

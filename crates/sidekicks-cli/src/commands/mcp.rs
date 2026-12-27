@@ -11,7 +11,7 @@ use sidekicks_contracts::mcp::governance::{
 use sidekicks_contracts::mcp::server::McpServerBindingId;
 use sidekicks_platforms::wsl::GuestCli;
 
-use super::CommandClient;
+use super::{CommandClient, write_line};
 use crate::command_context::CommandContext;
 use crate::confirmation::ConfirmationArgs;
 use crate::connected_command::{MissingGateway, run_connected};
@@ -141,10 +141,4 @@ pub(crate) fn run_mcp_command<Output: Write, ErrorOutput: Write>(
 fn binding_id(value: &str) -> Result<McpServerBindingId, &'static str> {
     McpServerBindingId::new(value.to_owned())
         .ok_or("Use a serverBindingId from sidekicks mcp list --json")
-}
-
-fn write_line(output: &mut impl Write, result: &str) -> anyhow::Result<()> {
-    writeln!(output, "{result}")?;
-    output.flush()?;
-    Ok(())
 }

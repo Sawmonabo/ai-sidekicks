@@ -15,15 +15,13 @@ use crate::commands::one_line;
 pub(super) async fn current_state(
     client: &CommandClient<'_>,
 ) -> anyhow::Result<AccountSignInState> {
+    let (_, mut states) = client
+        .subscribe::<AccountSignInSubscribe>(&EmptyPayload {})
+        .await?;
     tokio::select! {
         biased;
         () = client.cancel.cancelled() => Err(ClientError::Canceled.into()),
-        state = async {
-            let (_, mut states) = CommandClient::received(
-                client.client.subscribe::<AccountSignInSubscribe>(&EmptyPayload {}).await
-            )?;
-            next_state(&mut states).await
-        } => state,
+        state = next_state(&mut states) => state,
     }
 }
 

@@ -1,13 +1,16 @@
 //! The commands that call the daemon, one module each.
 
+use std::io::Write;
 use std::path::{self, Path};
 
 use anyhow::Context as _;
+use futures::StreamExt as _;
 use serde::Serialize;
 use sidekicks_client::error::ClientError;
 use sidekicks_client::transport::json_rpc::JsonRpcClient;
+use sidekicks_client::transport::subscription::Subscription;
 use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::method::Method;
+use sidekicks_contracts::method::{Method, SubscriptionMethod};
 use sidekicks_platforms::wsl::GuestCli;
 use sidekicks_std::terminal_text::strip_terminal_controls;
 use tokio_util::sync::CancellationToken;
@@ -21,6 +24,7 @@ mod input;
 pub(crate) mod mcp;
 pub(crate) mod open;
 pub(crate) mod provider_account;
+pub(crate) mod session;
 pub(crate) mod workflow;
 
 /// One connected command with cancellation, terminal-safe refusals and a choice of output.
@@ -39,6 +43,25 @@ impl CommandClient<'_> {
             return Err(ClientError::Canceled.into());
         }
         Self::received(self.client.call_until::<M>(params, self.cancel).await)
+    }
+
+    async fn subscribe<M: SubscriptionMethod + 'static>(
+        &self,
+        params: &M::Params,
+    ) -> anyhow::Result<(M::Result, Subscription<M::Emission>)> {
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(ClientError::Canceled.into()),
+            opened = async { self.client.subscribe::<M>(params).await } => Self::received(opened),
+        }
+    }
+
+    async fn next<T>(&self, feed: &mut Subscription<T>) -> anyhow::Result<Option<T>> {
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(ClientError::Canceled.into()),
+            update = feed.next() => update.map(Self::received).transpose(),
+        }
     }
 
     // Opening a subscription and making a call share the same refusal display.
@@ -106,4 +129,10 @@ async fn service_path(
         )
     })?;
     FilesystemPath::new(text).with_context(|| format!("the path cannot be sent: {}", name()))
+}
+
+fn write_line(output: &mut impl Write, result: &str) -> anyhow::Result<()> {
+    writeln!(output, "{result}")?;
+    output.flush()?;
+    Ok(())
 }

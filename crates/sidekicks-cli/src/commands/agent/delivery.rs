@@ -4,7 +4,6 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context as _, ensure};
-use sidekicks_client::error::ClientError;
 use sidekicks_contracts::agent::definition::AgentDefinitionListEntry;
 use sidekicks_contracts::agent::definition::pages::{
     AgentDefinitionItem, AgentDefinitionListRequest, AgentDefinitionPageRequest,
@@ -49,15 +48,9 @@ async fn call<M: Method<Result = AgentDefinitionReceipt> + 'static>(
     client: &CommandClient<'_>,
     request: impl FnOnce(SubscriptionId) -> M::Params,
 ) -> anyhow::Result<AgentDefinitionListResponse> {
-    let (_, delivery) = tokio::select! {
-        biased;
-        () = client.cancel.cancelled() => return Err(ClientError::Canceled.into()),
-        opened = async {
-            client.client.subscribe::<AgentDefinitionSubscribe>(
-                &AgentDefinitionSubscribeRequest::Delivery {},
-            ).await
-        } => CommandClient::received(opened)?,
-    };
+    let (_, delivery) = client
+        .subscribe::<AgentDefinitionSubscribe>(&AgentDefinitionSubscribeRequest::Delivery {})
+        .await?;
     let subscription_id = delivery.subscription_id();
     let receipt = client.call::<M>(&request(subscription_id)).await?;
     ensure!(

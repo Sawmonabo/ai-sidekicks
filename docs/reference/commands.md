@@ -28,6 +28,9 @@ Every command the product ships: what a person types into the `sidekicks` comman
 | `sidekicks device list` | Lists the person's computers and devices. | [Spec-027](../specs/027-remote-control.md) |
 | `sidekicks device link` · `rename` · `revoke` · `forget` | Links a new device with a code and six digits; renames, revokes or forgets one. | [Spec-027](../specs/027-remote-control.md) |
 | `sidekicks relay repin --force` | Accepts a relay's new key after its pin was refused, with the new hash pasted. | [Spec-027](../specs/027-remote-control.md) |
+| `sidekicks session list` · `show <session-id>` | [Lists local sessions](#local-sessions) or shows one session, its live runs and transcript cursors. | [Plan-001](../plans/001-session-core.md) |
+| `sidekicks session create <file>` · `send <file>` | Creates a session or queues a message from a [JSON request](#local-sessions). Use `-` for piped input. | [Session requests](../architecture/contracts/session-payloads.md), [Queue requests](../architecture/contracts/run-control-payloads.md) |
+| `sidekicks session watch <session-id> [--after <cursor>]` | [Follows session events](#local-sessions) from the start or after a saved cursor. | [Session events](../architecture/contracts/session-payloads.md) |
 | `sidekicks agent list` | Lists saved agents with their IDs, scope, origin, WSL distribution where applicable, default provider, model and load problems. | [Plan-024](../plans/024-agent-definitions-and-peer-invocation.md) |
 | `sidekicks agent create <file>` · `edit <file>` | [Creates or edits a saved agent](#saved-agent-requests) from a JSON request. Use `-` to read standard input. | [Plan-024](../plans/024-agent-definitions-and-peer-invocation.md) |
 | `sidekicks agent delete <definition-id>` | Deletes one saved agent, including its provider file when applicable. Asks first. Use `--yes` to skip the question or delete from a script. The service still checks the selected version, file and orphan status. | [Spec-026](../specs/026-agent-definitions-and-peer-invocation.md) |
@@ -55,6 +58,55 @@ The command checks the service beside it against the release for this computer.
 It rejects older releases and verifies the download’s SHA-256 before asking the
 service to restart. An update keeps the release numbers and checksums beside the
 program so the next check can identify the installed version even after a rollback.
+
+### Local sessions
+
+Run `sidekicks session list` to find the session ID, then `sidekicks session show <session-id>`
+to see live runs and the earliest and latest transcript cursors. Every session command accepts
+`--json`. The list includes the full opening snapshot (`sessions` and `chatCount`). Keep the
+output private. It can include message previews, unsent drafts and session events.
+
+Use a private JSON file or pipe a single request to `-`. The CLI reads the file where you run
+the command, including in WSL. Replace the placeholders below and generate a different UUID
+for each new request. If the reply is lost, check the session list or events first. To recover
+an unconfirmed result, repeat the original request with the same key. The CLI never resends
+a session request automatically.
+
+For a chat, choose an available provider and model. Save this
+[session.create request](../architecture/contracts/session-payloads.md) as `chat.json`
+and run `sidekicks session create chat.json`.
+
+```json
+{
+  "clientIdempotencyKey": "<fresh-uuid>",
+  "binding": { "kind": "chat" },
+  "lead": { "providerName": "<provider>", "modelId": "<model>", "effort": null }
+}
+```
+
+Copy the returned session ID into an
+[agent.queueItem.create request](../architecture/contracts/run-control-payloads.md).
+Save it as `message.json` and run `sidekicks session send message.json`.
+
+```json
+{
+  "sessionId": "<session-id>",
+  "clientIdempotencyKey": "<another-fresh-uuid>",
+  "content": "Explain the latest changes."
+}
+```
+
+The receipt gives the queue item ID and state. For a queued or admitted item, the command
+exits 0 without waiting for a reply. A previous send can also return as undelivered (75),
+handed back, canceled or superseded (78). Check the receipt before sending another message.
+
+Run `sidekicks session watch <session-id>` for past and new events. Add `--after <cursor>`
+to resume after the last event received. Use `transcriptCursors.latest` from `show --json`
+to follow changes from that reading onward. With `--json`, watch writes one frame per line.
+Save the last `changes[].cursor` for that session, keeping it across an empty `caughtUp`
+frame. A `behind` frame signals a gap and ends the watch with exit 75. Read the session
+again before resuming at its latest cursor. Ctrl-C stops the command and leaves the session
+running.
 
 ### MCP servers
 

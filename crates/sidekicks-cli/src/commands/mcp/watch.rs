@@ -3,9 +3,6 @@
 
 use std::io::Write;
 
-use futures::StreamExt as _;
-use sidekicks_client::error::ClientError;
-use sidekicks_client::transport::subscription::Subscription;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::{SessionEvent, SessionEventReadError};
 use sidekicks_contracts::mcp::event::{McpGovernanceEvent, McpSubscribe, McpSubscribeEmission};
@@ -25,37 +22,11 @@ pub(super) async fn watch(
     client: &CommandClient<'_>,
     output: &mut impl Write,
 ) -> anyhow::Result<()> {
-    let mut feed = subscribe(client).await?;
-    while let Some(result) = next(client, &mut feed).await? {
+    let (_, mut feed) = client.subscribe::<McpSubscribe>(&EmptyPayload {}).await?;
+    while let Some(result) = client.next(&mut feed).await? {
         write_line(output, &client.render(&result, |item| Ok(notice(item)))?)?;
     }
     Err(CommandFailure::McpWatchEnded.into())
-}
-
-/// Open the live feed before any sign-in request. Propagate refusal or cancellation.
-pub(super) async fn subscribe(
-    client: &CommandClient<'_>,
-) -> anyhow::Result<Subscription<McpSubscribeEmission>> {
-    let (_, feed) = tokio::select! {
-        biased;
-        () = client.cancel.cancelled() => return Err(ClientError::Canceled.into()),
-        opened = async {
-            client.client.subscribe::<McpSubscribe>(&EmptyPayload {}).await
-        } => CommandClient::received(opened)?,
-    };
-    Ok(feed)
-}
-
-/// Read one notice or the end of the feed. Propagate stream errors and cancellation.
-pub(super) async fn next(
-    client: &CommandClient<'_>,
-    feed: &mut Subscription<McpSubscribeEmission>,
-) -> anyhow::Result<Option<McpSubscribeEmission>> {
-    tokio::select! {
-        biased;
-        () = client.cancel.cancelled() => Err(ClientError::Canceled.into()),
-        update = feed.next() => update.map(CommandClient::received).transpose(),
-    }
 }
 
 fn notice(item: &McpSubscribeEmission) -> String {

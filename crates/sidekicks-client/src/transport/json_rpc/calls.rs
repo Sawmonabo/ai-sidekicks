@@ -47,7 +47,7 @@ enum Phase {
 pub(crate) enum Answer {
     /// A caller waiting for the reply.
     Call(oneshot::Sender<Result<RawReply, ClientError>>),
-    /// A read of this link's responder. It still waits for a slot, but never for another link.
+    /// A call for this link's responder. It still waits for a slot, but never for another link.
     Current(oneshot::Sender<Result<RawReply, ClientError>>),
     /// A caller waiting for a subscription's acknowledgment and stream.
     Subscribe(oneshot::Sender<Result<OpenedSubscription, ClientError>>),
@@ -207,9 +207,8 @@ impl ClientState {
         }
     }
 
-    /// Takes the calls in flight on the link `generation` off it: a keyed one not canceled and not
-    /// yet sent again is held again, ahead of every held call and in id order, and every other is
-    /// answered back.
+    /// Remove this generation's calls in flight. Hold eligible keyed calls for
+    /// one resend in ID order, ahead of all held calls. Fail the rest.
     fn take_link_calls(&mut self, generation: u64) -> Vec<Call> {
         let in_flight: Vec<CallKey> = self
             .calls
@@ -240,7 +239,7 @@ impl ClientState {
         failed
     }
 
-    fn retire_held_reads(&mut self, failed: &mut Vec<Call>) {
+    fn retire_held_current_calls(&mut self, failed: &mut Vec<Call>) {
         self.held.retain(|key| {
             if !self
                 .calls
@@ -249,7 +248,7 @@ impl ClientState {
             {
                 return true;
             }
-            failed.push(self.calls.remove(key).expect("the held read was found"));
+            failed.push(self.calls.remove(key).expect("the held call was found"));
             false
         });
     }
@@ -490,9 +489,9 @@ impl ClientShared {
         }
     }
 
-    /// Ends `link` for `fault`: its keyed calls not canceled wait to be sent again on the next
-    /// link, every other call on it settles `ClientError::link_down(fault)`, and the client waits
-    /// for a link again. A link already ended is left as it is.
+    /// Ends `link` for `fault`. Only eligible keyed calls can move to another link.
+    /// Other calls tied to this link settle with `ClientError::link_down(fault)`.
+    /// A link already ended is left as it is.
     pub(crate) fn end_link(&self, link: &Arc<LinkShared>, fault: LinkFault) {
         // An install or abandon must see the old generation's held calls as soon
         // as it can observe the closed socket.
@@ -502,11 +501,13 @@ impl ClientShared {
         };
         let generation = link.generation();
         let mut failed = state.take_link_calls(generation);
-        if matches!(&state.link, LinkStatus::Open(open) | LinkStatus::Restart(open) if open.generation() == generation)
-        {
+        if matches!(
+            &state.link,
+            LinkStatus::Open(open) | LinkStatus::Restart(open) if open.generation() == generation
+        ) {
             state.link = LinkStatus::Waiting;
             state.slots_in_use = 0;
-            state.retire_held_reads(&mut failed);
+            state.retire_held_current_calls(&mut failed);
         }
         drop(state);
         notify();
