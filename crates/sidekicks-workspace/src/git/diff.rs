@@ -12,7 +12,8 @@ use sidekicks_contracts::wire::integer::{SafeInt, canonical_index};
 use sidekicks_contracts::wire::text::TextError;
 
 use super::index_objects::is_zero_object;
-use super::process::{GitCall, GitError, GitRunner, background_read, strip_line_end};
+use super::process::{GitCall, GitError, GitRead, GitRunner, background_read, strip_line_end};
+use super::turn_snapshot::capture::INDEX_COPY_GUARDS;
 use super::turn_snapshot::refs::USE_REPLACE_REFS_PIN;
 
 pub mod branch;
@@ -227,6 +228,48 @@ fn pinned_read(root: &Path, arguments: &[&str]) -> GitCall {
     let mut call = background_read(root, &USE_REPLACE_REFS_PIN);
     call.extend(arguments.iter().map(std::ffi::OsString::from));
     GitCall::read(call)
+}
+
+/// Compare selected NUL-delimited stage entries on this disk without their flags or cached
+/// stats. Return Git's raw name-status pairs, failing if Git could have skipped a path.
+pub(in crate::git) async fn compare_index_entries(
+    git: &GitRunner,
+    root: &Path,
+    entries: Vec<u8>,
+) -> Result<Vec<u8>, GitError> {
+    let scratch = working::Scratch::create().await.map_err(GitError::Read)?;
+    let command = |args: &[&str]| {
+        let mut options = INDEX_COPY_GUARDS.to_vec();
+        options.extend([
+            "-c",
+            "core.ignoreStat=false",
+            "-c",
+            "core.sparseCheckout=false",
+        ]);
+        options.extend_from_slice(args);
+        pinned_read(root, &options).with_environment("GIT_ALLOW_PROTOCOL", "")
+    };
+    let run = async |call| {
+        let (output, ()) =
+            working::run_comparison(git, None, Some(&scratch), call, ((), GitRead::Buffered))
+                .await?;
+        // Git can report a failed stat on stderr and still exit successfully.
+        if !output.stderr.is_empty() {
+            return Err(GitError::Read(std::io::Error::other(output.stderr)));
+        }
+        Ok(output.stdout)
+    };
+    run(command(&["update-index", "-z", "--index-info"]).with_input(entries)).await?;
+    // Refresh hashes with Git's own clean filters. Unmatched entries stay dirty.
+    run(command(&["update-index", "-q", "--refresh"])).await?;
+    run(command(&[
+        "diff-files",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "--name-status",
+        "-z",
+    ]))
+    .await
 }
 
 async fn one_id(

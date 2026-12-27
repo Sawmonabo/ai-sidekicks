@@ -291,16 +291,17 @@ fn require_active(stop: &CancellationToken) -> io::Result<()> {
     Ok(())
 }
 
-// Only the last owner can remove the folder. A copy worker or a started Git
-// tree may still need it after the comparison stops waiting.
-struct Scratch {
+/// Only the last owner can remove the folder. A copy worker or a started Git
+/// tree may still need it after the comparison stops waiting.
+pub(super) struct Scratch {
     path: PathBuf,
     held: Arc<HeldFolder>,
     retained: AtomicBool,
 }
 
 impl Scratch {
-    async fn create() -> io::Result<Arc<Self>> {
+    /// Create a private comparison folder or fail if ownership cannot be established.
+    pub(super) async fn create() -> io::Result<Arc<Self>> {
         read_within_ceiling(&std::env::temp_dir(), |parent| {
             let parent = real_path(parent)?;
             let name = random_hex(SCRATCH_INDEX_NAME_BYTES).map_err(io::Error::other)?;
@@ -346,7 +347,8 @@ impl Drop for Scratch {
     }
 }
 
-async fn run_comparison<T: Send + 'static>(
+/// Keep a private index through Git's exit, including on a failed or canceled read.
+pub(super) async fn run_comparison<T: Send + 'static>(
     git: &GitRunner,
     place: Option<&Place>,
     scratch: Option<&Arc<Scratch>>,

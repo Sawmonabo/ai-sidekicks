@@ -1,25 +1,32 @@
 //! What removing a tree would lose, read from git in the tree: its uncommitted entries, its
 //! ignored entries (an `.env`, say), and the commits no remote-tracking branch reaches.
 
+use std::collections::HashSet;
 use std::io;
 use std::num::ParseIntError;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use sidekicks_contracts::artifacts::ingest::ARTIFACT_CHUNK_MAX_BYTES;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::worktree::lifecycle::WorktreeRemovalRisks;
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader, duplex};
 
-use crate::git::process::{GitCall, GitError, GitRunner, background_read};
+use crate::git::diff::compare_index_entries;
+use crate::git::index_objects::read_stage_entry;
+use crate::git::process::{
+    GIT_OUTPUT_MAX_BYTES, GitCall, GitError, GitRead, GitRunner, background_read,
+};
+use crate::git::turn_snapshot::capture::split_nul_terminated_listing_bytes;
 use crate::git::turn_snapshot::capture_steps::UNRESOLVED_NAME_EXIT_CODE;
 use crate::git::worktree::copies::{self, Task};
 use crate::git::worktree::put_back::placement::Payload;
-use crate::git::worktree::reads::commit_count;
+use crate::git::worktree::reads::{commit_count, malformed};
 use crate::wsl::distribution_place;
 
-// The status code porcelain v1 gives an ignored entry.
-const IGNORED_STATUS: &str = "!!";
 const STATUS: &[&str] = &[
     "status",
     "--porcelain=v1",
@@ -27,6 +34,30 @@ const STATUS: &[&str] = &[
     "--ignored=matching",
     "--untracked-files=all",
 ];
+// Bound both the scratch index input and its separate set of skipped names.
+const INDEX_BATCH_BYTES: usize = 8 * ARTIFACT_CHUNK_MAX_BYTES;
+
+/// Only the live checkout may use Git's built-in file watch.
+#[derive(Serialize, Deserialize)]
+pub(crate) enum RiskRead {
+    /// Count every risk for the switcher and removal confirmation.
+    Live,
+    /// Stop once the sweep knows to keep the tree.
+    Retired,
+}
+
+/// Only the counts leave the machine holding the index.
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct FileRisks {
+    uncommitted: usize,
+    ignored: usize,
+}
+
+#[derive(Default)]
+struct FlaggedEntries {
+    entries: Vec<u8>,
+    skipped: HashSet<Vec<u8>>,
+}
 
 /// Why a tree's risks could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -48,25 +79,21 @@ pub enum RemovalRiskReadError {
     },
 }
 
-/// The tree's risks as git reads them now, with the sessions standing in it. Uncommitted entries
-/// are counted file by file, each untracked file on its own; ignored entries are counted as the
-/// ignore rules match them, a wholly ignored folder once, so the read stays bounded on a tree with
-/// a large ignored folder. Both reads take no optional lock, so they never rewrite the tree's index
-/// under a run working there, and run one after another; the status read keeps git's built-in
-/// file-watch daemon where the repository turns it on. Fails with the first git read's failure.
+/// Count changes, ignored entries, unpushed commits and occupants without rewriting the live
+/// index. A wholly ignored folder counts once. Fail if any read cannot verify the tree.
 pub(crate) async fn read_removal_risks(
     git: &GitRunner,
     place: Option<&Place>,
     folder: &Path,
     occupying_session_ids: Vec<SessionId>,
 ) -> Result<WorktreeRemovalRisks, RemovalRiskReadError> {
-    let entries = read_status_entries(git, place, folder).await?;
-    let unpushed_commit_count = read_unpushed_commit_count(git, place, folder).await?;
-    Ok(risks_of(
-        &entries,
-        unpushed_commit_count,
+    let files = file_risks(git, place, folder, RiskRead::Live).await?;
+    Ok(WorktreeRemovalRisks {
+        uncommitted_file_count: SafeInt::from_usize(files.uncommitted),
+        ignored_file_count: SafeInt::from_usize(files.ignored),
+        unpushed_commit_count: read_unpushed_commit_count(git, place, folder).await?,
         occupying_session_ids,
-    ))
+    })
 }
 
 /// Snapshot the failed setup on its owning filesystem. Only the digest
@@ -133,13 +160,10 @@ pub(super) async fn has_new_work(
     place: Option<&Place>,
     folder: &Path,
 ) -> Result<bool, RemovalRiskReadError> {
-    let status = git
-        .run(place, GitCall::read(background_read(folder, STATUS)))
-        .await?;
-    Ok(
-        !status.stdout.is_empty()
-            || read_unpushed_commit_count(git, place, folder).await?.get() > 0,
-    )
+    let files = file_risks(git, place, folder, RiskRead::Retired).await?;
+    Ok(files.uncommitted > 0
+        || files.ignored > 0
+        || read_unpushed_commit_count(git, place, folder).await?.get() > 0)
 }
 
 /// Whether a plain removal would discard work or move a session.
@@ -150,39 +174,150 @@ pub(crate) fn has_something_to_lose(risks: &WorktreeRemovalRisks) -> bool {
         || !risks.occupying_session_ids.is_empty()
 }
 
-// Each porcelain entry with its status code, a rename's or copy's source path joined to it after
-// a NUL. Only counted, never handed back to git, so a path is read as text.
-async fn read_status_entries(
+async fn file_risks(
     git: &GitRunner,
     place: Option<&Place>,
     folder: &Path,
-) -> Result<Vec<String>, GitError> {
-    let status = git
-        .run(place, GitCall::live_index_read(folder, STATUS))
-        .await?;
-    let listing = String::from_utf8_lossy(&status.stdout);
-    let mut fields = listing.split('\0');
-    let mut entries = Vec::new();
-    while let Some(entry) = fields.next() {
-        if entry.is_empty() {
-            continue;
-        }
-        // A rename or a copy names its source in the next field.
-        if is_rename_or_copy(entry) {
-            entries.push(format!("{entry}\0{}", fields.next().unwrap_or_default()));
-        } else {
-            entries.push(entry.to_owned());
-        }
+    read: RiskRead,
+) -> Result<FileRisks, RemovalRiskReadError> {
+    if let Some(distribution) = distribution_place(place) {
+        return copies::request(git, distribution, Task::FileRisks(folder.into(), read))
+            .await
+            .map_err(RemovalRiskReadError::Checkout);
     }
-    Ok(entries)
+    Ok(local_file_risks(git, folder, read).await?)
 }
 
-// Whether a porcelain v1 entry's two-letter status names a rename or a copy on either side.
-fn is_rename_or_copy(entry: &str) -> bool {
-    entry
-        .bytes()
-        .take(2)
-        .any(|status| status == b'R' || status == b'C')
+/// Read status and verify paths Git can omit on the disk that owns the checkout.
+/// Fail on an incomplete listing or comparison.
+pub(super) async fn local_file_risks(
+    git: &GitRunner,
+    folder: &Path,
+    read: RiskRead,
+) -> Result<FileRisks, GitError> {
+    let call = match read {
+        RiskRead::Live => GitCall::live_index_read(folder, STATUS),
+        RiskRead::Retired => GitCall::read(background_read(folder, STATUS)),
+    };
+    let status = git.run(None, call).await?;
+    let mut files = FileRisks::default();
+    let mut counted = HashSet::new();
+    let mut fields = split_nul_terminated_listing_bytes(&status.stdout);
+    while let Some(field) = fields.next() {
+        let [x, y, b' ', path @ ..] = field else {
+            return Err(malformed("git printed an incomplete status entry"));
+        };
+        if (*x, *y) == (b'!', b'!') {
+            files.ignored += 1;
+        } else {
+            files.uncommitted += 1;
+            if *x != b'?' {
+                counted.insert(path);
+            }
+            // A rename or copy has one changed destination and a second field for its source.
+            if (matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C')) && fields.next().is_none() {
+                return Err(malformed("git listed a rename or copy without its source"));
+            }
+        }
+    }
+    if matches!(read, RiskRead::Retired) && !status.stdout.is_empty() {
+        return Ok(files);
+    }
+    let call = GitCall::read(background_read(
+        folder,
+        &["ls-files", "--stage", "-v", "-z"],
+    ))
+    .with_environment("GIT_ALLOW_PROTOCOL", "");
+    // Pause the listing while comparing each batch. A sparse checkout can have more
+    // skipped names than fit in a single Git input, but ordinary entries need no storage.
+    let (stream, sink) = duplex(ARTIFACT_CHUNK_MAX_BYTES);
+    let listing = async {
+        let (output, _) = git
+            .run_checked_read(
+                call,
+                (),
+                async { Ok(()) },
+                drop,
+                sink,
+                GitRead::Write(|sink| sink),
+            )
+            .await?;
+        if !output.stderr.is_empty() {
+            return Err(GitError::Read(io::Error::other(output.stderr)));
+        }
+        Ok(())
+    };
+    let compare = async {
+        let mut input = BufReader::new(stream);
+        let mut flagged = FlaggedEntries::default();
+        let mut field = Vec::new();
+        loop {
+            field.clear();
+            let length = (&mut input)
+                .take((GIT_OUTPUT_MAX_BYTES + 1) as u64)
+                .read_until(0, &mut field)
+                .await
+                .map_err(GitError::Read)?;
+            if length == 0 {
+                files.uncommitted += flagged.count_changes(git, folder).await?;
+                return Ok(files);
+            }
+            if field.pop() != Some(0) {
+                return Err(malformed("git printed an incomplete index entry"));
+            }
+            if flagged.entries.len() + length > INDEX_BATCH_BYTES {
+                files.uncommitted += std::mem::take(&mut flagged)
+                    .count_changes(git, folder)
+                    .await?;
+            }
+            flagged.include(&field, &counted)?;
+        }
+    };
+    let ((), files) = tokio::try_join!(listing, compare)?;
+    Ok(files)
+}
+
+impl FlaggedEntries {
+    // Lowercase denotes assume-unchanged, S denotes skip-worktree, s denotes both.
+    fn include(&mut self, field: &[u8], counted: &HashSet<&[u8]>) -> Result<(), GitError> {
+        let [flag, b' ', entry @ ..] = field else {
+            return Err(malformed("git omitted an index flag"));
+        };
+        match flag {
+            b'H' | b'M' | b'm' => return Ok(()),
+            b'h' | b'S' | b's' => {}
+            _ => return Err(malformed("git printed an unknown index flag")),
+        }
+        let staged = read_stage_entry(entry).ok_or_else(|| malformed("invalid git index entry"))?;
+        if counted.contains(staged.path) {
+            return Ok(());
+        }
+        if matches!(flag, b'S' | b's') {
+            self.skipped.insert(staged.path.to_vec());
+        }
+        self.entries.extend_from_slice(entry);
+        self.entries.push(0);
+        Ok(())
+    }
+
+    async fn count_changes(self, git: &GitRunner, folder: &Path) -> Result<usize, GitError> {
+        if self.entries.is_empty() {
+            return Ok(0);
+        }
+        let changes = compare_index_entries(git, folder, self.entries).await?;
+        let mut fields = split_nul_terminated_listing_bytes(&changes);
+        let mut count = 0;
+        while let Some(change) = fields.next() {
+            let path = fields
+                .next()
+                .ok_or_else(|| malformed("git omitted a changed path"))?;
+            // Missing skip-worktree paths are normal in a sparse checkout.
+            if change != b"D" || !self.skipped.contains(path) {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
 }
 
 // The commits `HEAD` reaches that no remote-tracking branch does, none on an unborn branch, which
@@ -220,21 +355,4 @@ async fn read_unpushed_commit_count(
             source,
         })?;
     Ok(commit_count(count))
-}
-
-fn risks_of(
-    entries: &[String],
-    unpushed_commit_count: SafeInt<0>,
-    occupying_session_ids: Vec<SessionId>,
-) -> WorktreeRemovalRisks {
-    let ignored_file_count = entries
-        .iter()
-        .filter(|entry| entry.starts_with(IGNORED_STATUS))
-        .count();
-    WorktreeRemovalRisks {
-        uncommitted_file_count: SafeInt::from_usize(entries.len() - ignored_file_count),
-        ignored_file_count: SafeInt::from_usize(ignored_file_count),
-        unpushed_commit_count,
-        occupying_session_ids,
-    }
 }

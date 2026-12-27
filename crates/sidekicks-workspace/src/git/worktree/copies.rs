@@ -35,6 +35,7 @@ use super::removed_store::rows::{KeptCopyMount, RemovedWorktreeRow};
 use super::removed_store::{
     PendingKeptCopy, RemovedWorktreeStore, is_kept_folder, kept_folder_for_tree,
 };
+use super::risks::{RiskRead, local_file_risks};
 use super::staged_changes::StagedChangesWorktree;
 use super::stale_record::{KeptRecord, StaleRecordTools, remove_stale_record_and_refs};
 use super::tree_records::hold_records;
@@ -54,6 +55,7 @@ static NAMES: LazyLock<Arc<PathHolds>> = LazyLock::new(Arc::default);
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Task {
     Exists(PathBuf),
+    FileRisks(PathBuf, RiskRead),
     SetupDigest(PathBuf),
     SelectCleanup(Box<WorktreeSource>, PathBuf),
     FinishCleanup(Box<CleanupSource>, PathBuf),
@@ -238,6 +240,14 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
         Task::Exists(path) => {
             require_absolute(&path)?;
             stream.reply(&tokio::fs::try_exists(path).await?).await
+        }
+        Task::FileRisks(tree, read) => {
+            // The switcher also lists linked worktrees outside the managed folder.
+            require_absolute(&tree)?;
+            let risks = local_file_risks(git, &tree, read)
+                .await
+                .map_err(io::Error::other)?;
+            stream.reply(&risks).await
         }
         Task::Verify(tree) => {
             check_tree(&root, &tree)?;
