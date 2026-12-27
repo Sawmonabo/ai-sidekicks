@@ -8,6 +8,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 
 use anyhow::Context as _;
 use sidekicks_platforms::service::{
@@ -236,6 +237,24 @@ pub(super) fn verify_agent(agent: Option<&LoginAgentSelection>) -> anyhow::Resul
         })?;
     }
     Ok(())
+}
+
+/// Check the held list after a prompt, service drain or keychain operation.
+/// Its home may be remote, so keep the command's cancellation worker free.
+pub(super) async fn recheck_agent(agent: Option<Arc<LoginAgentSelection>>) -> anyhow::Result<()> {
+    if let Some(agent) = agent {
+        run_blocking(move || verify_agent(Some(&agent))).await?;
+    }
+    Ok(())
+}
+
+/// Runs a blocking service-manager step. Propagate the step's error or a failed join.
+pub(super) async fn run_blocking<T: Send + 'static>(
+    step: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    tokio::task::spawn_blocking(step)
+        .await
+        .context("a step on the service manager stopped before it answered")?
 }
 
 /// Whether the service starts through `registration`: this account's system service first, and

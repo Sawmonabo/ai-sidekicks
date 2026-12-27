@@ -40,7 +40,7 @@ use crate::commands::daemon::install::system_service::data_folder_holder::is_sys
 use crate::commands::daemon::install::wait_for_installed_daemon;
 use crate::commands::daemon::registration::{
     LoginRegistration, RootStepFailure, read_home_refusal, read_owner, read_root_step_failure,
-    registration_failure, select_agent, verify_agent,
+    recheck_agent, registration_failure, run_blocking, select_agent, verify_agent,
 };
 use crate::commands::daemon::secrets_place::read_secrets_place;
 use crate::connected_command::run_listening_for_ctrl_c;
@@ -566,9 +566,7 @@ impl Takeover {
         should_suggest_start: &mut bool,
     ) -> anyhow::Result<()> {
         let spawner = start_spawner()?;
-        if let Some(agent) = self.agent.clone() {
-            run_blocking(move || verify_agent(Some(&agent))).await?;
-        }
+        recheck_agent(self.agent.clone()).await?;
         let ended = end_running_daemon(
             &sidekicks_platforms::DaemonInstance::Account,
             DaemonEndingVerb::Stop,
@@ -576,6 +574,12 @@ impl Takeover {
             ctrl_c,
         )
         .await?;
+        if let Err(error) = recheck_agent(self.agent.clone()).await {
+            return Err(join_put_back(
+                error,
+                self.restore_agent(ended, should_suggest_start).await,
+            ));
+        }
         let moving = match RegistrationMove::start(&self.program, &spawner).await {
             Ok(moving) => moving,
             Err(InstallFailure::Unknown(failure)) => {
@@ -786,15 +790,6 @@ pub(crate) fn secrets_move_arguments(destination: SecretsMoveDestination) -> Vec
         .chain([destination.word()])
         .map(OsString::from)
         .collect()
-}
-
-/// Runs `step`, which blocks on the service manager, on a blocking thread.
-async fn run_blocking<T: Send + 'static>(
-    step: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
-) -> anyhow::Result<T> {
-    tokio::task::spawn_blocking(step)
-        .await
-        .context("a step on the service manager stopped before it answered")?
 }
 
 #[cfg(test)]

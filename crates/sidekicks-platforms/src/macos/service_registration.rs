@@ -35,6 +35,10 @@ const LAUNCHCTL_PROGRAM: &str = "/bin/launchctl";
 /// The separate `bootout` command uses ESRCH for a service already gone.
 pub(crate) const PRINT_NO_SERVICE_STATUS: i32 = 113;
 
+// The account has no GUI login domain. Permission failures and signals
+// never establish that the user is logged out.
+const PRINT_NO_DOMAIN_STATUS: i32 = 112;
+
 // The program a run with root's rights starts a program as the account through, by its full path.
 const SUDO_PROGRAM: &str = "/usr/bin/sudo";
 
@@ -190,18 +194,12 @@ impl LoginAgentSelection {
             .remove_regular_file_while(self.folder(), name, &self.file, || {
                 // Require a missing label. Only an explicit uninstall can
                 // remove the file when there is no login domain at all.
-                let reply = self.registration.print_agent().map_err(io::Error::other)?;
-                if reply.status.success() {
-                    return Ok(false);
-                }
-                if reply.status.code() != Some(PRINT_NO_SERVICE_STATUS)
-                    && (!allow_logged_out
-                        || self
-                            .registration
-                            .has_screen_session()
-                            .map_err(io::Error::other)?)
+                if self
+                    .registration
+                    .agent_loaded(allow_logged_out)
+                    .map_err(io::Error::other)?
                 {
-                    reply.succeeded("print").map_err(io::Error::other)?;
+                    return Ok(false);
                 }
                 self.verify().map_err(io::Error::other)?;
                 Ok(true)
@@ -377,12 +375,12 @@ impl ServiceRegistration {
     }
 
     /// Whether a person is logged in at this Mac's screen, read from whether this user's login
-    /// session exists in launchd. Fails when `launchctl` cannot start.
+    /// session exists in launchd. Fail on an inconclusive answer.
     pub fn has_screen_session(&self) -> Result<bool, ServiceRegistrationError> {
         let domain_target = self.domain_target()?;
         Ok(run_launchctl("print", ["print", &domain_target])?
-            .status
-            .success())
+            .printed(&[PRINT_NO_DOMAIN_STATUS])?
+            .is_some())
     }
 
     /// Whether this run has root's rights, as under `sudo`, so the system service is installed and
@@ -406,13 +404,20 @@ impl ServiceRegistration {
     /// came from. Fails when `launchctl` cannot start, and with
     /// [`ServiceRegistrationError::NoInvokingAccount`] under root's rights with no account named.
     pub fn is_agent_loaded(&self) -> Result<bool, ServiceRegistrationError> {
-        Ok(self.print_agent()?.status.success())
+        self.agent_loaded(true)
     }
 
     // Discovery accepts a missing login session. Retirement needs the exact reply.
-    fn print_agent(&self) -> Result<LaunchctlAnswer, ServiceRegistrationError> {
+    fn agent_loaded(&self, allow_logged_out: bool) -> Result<bool, ServiceRegistrationError> {
         let service_target = self.service_target()?;
-        run_launchctl("print", ["print", &service_target])
+        let absent: &[i32] = if allow_logged_out {
+            &[PRINT_NO_SERVICE_STATUS, PRINT_NO_DOMAIN_STATUS]
+        } else {
+            &[PRINT_NO_SERVICE_STATUS]
+        };
+        Ok(run_launchctl("print", ["print", &service_target])?
+            .printed(absent)?
+            .is_some())
     }
 
     /// Unload the selected login agent and wait for it to exit. With no selection,
@@ -659,8 +664,25 @@ pub(crate) fn is_list_turned_off(path: PathBuf) -> Result<bool, ServiceRegistrat
 }
 
 impl LaunchctlAnswer {
+    /// Only a documented absence for this target permits treating it as missing.
+    /// Propagate launch failures, signals and permission errors.
+    pub(crate) fn printed(
+        self,
+        absent: &[i32],
+    ) -> Result<Option<Vec<u8>>, ServiceRegistrationError> {
+        if self
+            .status
+            .code()
+            .is_some_and(|code| absent.contains(&code))
+        {
+            return Ok(None);
+        }
+        self.succeeded("print")?;
+        Ok(Some(self.stdout))
+    }
+
     /// Ok when `launchctl` exited 0, else its refusal of `step` with its status and error text.
-    pub(crate) fn succeeded(self, step: &'static str) -> Result<(), ServiceRegistrationError> {
+    pub(crate) fn succeeded(&self, step: &'static str) -> Result<(), ServiceRegistrationError> {
         if self.status.success() {
             return Ok(());
         }

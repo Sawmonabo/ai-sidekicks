@@ -15,6 +15,7 @@ use std::fmt;
 use std::io::Write;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 
 use anyhow::Context as _;
 use sidekicks_client::daemon_connection::HANDSHAKE_DEADLINE;
@@ -39,8 +40,8 @@ use crate::commands::daemon::install::system_service::{
 };
 use crate::commands::daemon::install::wait_for_installed_daemon;
 use crate::commands::daemon::registration::{
-    RootStepFailure, read_home_refusal, read_root_step_failure, registration_failure,
-    run_as_account, verify_agent,
+    RootStepFailure, read_home_refusal, read_root_step_failure, recheck_agent,
+    registration_failure, run_as_account, verify_agent,
 };
 use crate::commands::daemon::secrets_place::read_secrets_place;
 use crate::commands::data::offline_mode::{run_offline_mode, store_details};
@@ -112,7 +113,7 @@ pub(crate) trait LoggedOutServiceUninstall: LoggedOutServiceRegistration {
 pub(crate) fn uninstall_logged_out_service<Output: Write, ErrorOutput: Write>(
     registration: &impl LoggedOutServiceUninstall,
     owner: ServiceOwner,
-    selected: Option<&LoginAgentSelection>,
+    selected: Option<Arc<LoginAgentSelection>>,
     program: &Path,
     context: &mut CommandContext<Output, ErrorOutput>,
 ) -> anyhow::Result<ExitCode> {
@@ -129,32 +130,39 @@ pub(crate) fn uninstall_logged_out_service<Output: Write, ErrorOutput: Write>(
     if has_secrets_in_files && runs_as_root {
         return Err(CommandFailure::SecretsKeychainLocked(None).into());
     }
-    verify_agent(selected)?;
+    verify_agent(selected.as_deref())?;
     // A Ctrl-C reaches the modes and the prompt, which share the terminal, and the command still
     // reads how each ended; only the service's flush and stop watch the listener.
     run_listening_for_ctrl_c(async |ctrl_c| {
         if has_secrets_in_files {
             check_keychain(registration, program).await?;
+            recheck_agent(selected.clone()).await?;
         }
         // The removal's own stop drains the service, which writes too; under root's rights, which
         // the service refuses, that drain alone writes what it holds.
         if !runs_as_root {
             registration.flush_running_service(ctrl_c).await?;
+            recheck_agent(selected.clone()).await?;
         }
         remove_system_service(registration).await?;
         if has_secrets_in_files {
             // A login agent's service, such as the app's while the system service was turned off,
             // may hold the data folder the move takes; the agent is started again below.
-            registration.end_running_service(ctrl_c).await?;
-            move_secrets_back(registration, program).await?;
+            move_secrets_back(registration, program, selected.clone(), Some(ctrl_c)).await?;
         }
         Ok(())
     })?;
-    let line = put_agent_back(registration, owner, selected, program, &mut context.stderr)
-        .context(
-            "removed the background service that runs while you are logged out, but could not put \
+    let line = put_agent_back(
+        registration,
+        owner,
+        selected.as_deref(),
+        program,
+        &mut context.stderr,
+    )
+    .context(
+        "removed the background service that runs while you are logged out, but could not put \
          the login agent back",
-        )?;
+    )?;
     write_line(context, line)
 }
 
@@ -168,16 +176,20 @@ pub(crate) fn finish_moving_secrets_back(
     registration: &impl LoggedOutServiceUninstall,
     program: &Path,
     is_agent_loaded: bool,
+    selected: Option<Arc<LoginAgentSelection>>,
 ) -> anyhow::Result<()> {
     if registration.runs_as_root() {
         return Err(CommandFailure::SecretsKeychainLocked(None).into());
     }
     run_listening_for_ctrl_c(async |ctrl_c| {
         check_keychain(registration, program).await?;
-        if is_agent_loaded {
-            registration.end_running_service(ctrl_c).await?;
-        }
-        move_secrets_back(registration, program).await
+        move_secrets_back(
+            registration,
+            program,
+            selected,
+            is_agent_loaded.then_some(ctrl_c),
+        )
+        .await
     })
 }
 
@@ -293,7 +305,14 @@ async fn check_keychain(
 async fn move_secrets_back(
     registration: &impl LoggedOutServiceUninstall,
     program: &Path,
+    selected: Option<Arc<LoginAgentSelection>>,
+    stop: Option<&mut CtrlCListener>,
 ) -> anyhow::Result<()> {
+    if let Some(ctrl_c) = stop {
+        recheck_agent(selected.clone()).await?;
+        registration.end_running_service(ctrl_c).await?;
+    }
+    recheck_agent(selected).await?;
     registration
         .run_daemon_mode(
             program,

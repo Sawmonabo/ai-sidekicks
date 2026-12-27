@@ -37,7 +37,7 @@ const INSTALL_ACTION: &str = "install the system service";
 // Keep the old list on its volume until launchd answers. Only a complete,
 // successful step can attest to a restored selection. A signal, a lost answer
 // or a changed selection leaves the caller unable to infer the result.
-const INSTALL_STEP: &str = r#"
+const SELECT_STEP: &str = r#"
 list=$2
 folder=${list%/*}
 target=$3
@@ -62,6 +62,10 @@ original() {
         test "$(/usr/bin/stat -f '%l' "$1")" = 1 &&
         /usr/bin/printf '%s  %s\n' "$digest" "$1" | /usr/bin/shasum -a 256 -c -s
 }
+unloaded() {
+    /bin/launchctl print "$target" >/dev/null 2>&1
+    test $? -eq "$missing"
+}
 ours() {
     selected_folder && test ! -L "$1" && test -f "$1" &&
         test "$(/usr/bin/stat -f '%l' "$1")" = 1 &&
@@ -81,8 +85,11 @@ unchanged() {
     exit $?
 }
 original "$list" || exit 1
-stage=$(/usr/bin/mktemp -d "$list.XXXXXXXX") ||
-    unchanged $? "Could not prepare the system service folder."
+stage=$(/usr/bin/mktemp -d "$list.XXXXXXXX") || {
+    status=$?
+    test -n "$1" || exit "$status"
+    unchanged "$status" "Could not prepare the system service folder."
+}
 source=$stage/source
 previous=$stage/previous
 next=$stage/next
@@ -94,6 +101,9 @@ cleanup() {
     if test ! -e "$previous" && test ! -e "$retired"; then /bin/rmdir "$stage"; fi
 }
 trap cleanup EXIT
+"#;
+
+const INSTALL_STEP: &str = r#"
 /usr/bin/printf '%s' "$1" > "$source" &&
     /usr/bin/install -o root -g wheel -m 644 "$source" "$next" &&
     attempt=$(identity "$next") || unchanged $? "Could not prepare the system service file."
@@ -123,6 +133,7 @@ before=$?
 test "$before" -eq 0 || test "$before" -eq "$missing" || exit 1
 if test -z "$prior" && test "$before" -eq 0; then exit 1; fi
 loaded=false
+original "$list" || exit 1
 if notice=$(/bin/launchctl bootout --wait "$target" 2>&1); then
     test -n "$prior" && test "$before" -eq 0 || exit 1
     loaded=true
@@ -135,10 +146,6 @@ else
     fi
     test "$before" -eq "$missing" || exit 1
 fi
-unloaded() {
-    /bin/launchctl print "$target" >/dev/null 2>&1
-    test $? -eq "$missing"
-}
 restore() {
     test "$1" -lt 126 && unloaded && original "$list" || exit 1
     restored=true
@@ -192,10 +199,16 @@ else
 fi
 "#;
 
-// The uninstall's root step: the service (`$1`) unloaded, waiting for it to exit, an exit status of
-// `$2` meaning it was not loaded, then its list (`$3`) deleted.
-const UNINSTALL_STEP: &str =
-    r#"{ /bin/launchctl bootout --wait "$1" || test $? -eq "$2"; } && /bin/rm -f "$3""#;
+// Recheck the original selection after the prompt, after launchd drains,
+// and in the private staging directory before removing exactly that file.
+const UNINSTALL_STEP: &str = r#"
+test -n "$prior" && original "$list" || exit 1
+/bin/launchctl bootout --wait "$target" >&2 || test $? -eq "$not_loaded" || exit 1
+unloaded && park "$previous" original || exit 1
+unloaded && absent && original "$previous" || exit 1
+/bin/rm "$previous" && selected_folder && absent && unloaded || exit 1
+/usr/bin/printf 'removed'
+"#;
 
 // The system service's property list, as this command line writes it.
 #[derive(Debug, Serialize)]
@@ -298,16 +311,16 @@ impl ServiceRegistration {
     /// where the job's own `pid` line names its process, and not running where it names none or
     /// the job is not loaded. The printed text is no interface Apple keeps, so this is the one
     /// read of it, for a run under `sudo` that cannot reach the service itself. Fails when
-    /// `launchctl` cannot be started.
+    /// `launchctl` cannot start or does not confirm the job's presence or absence.
     pub fn read_system_service_state(
         &self,
     ) -> Result<SystemServiceState, ServiceRegistrationError> {
         let service_target = system_service_target();
         let answer = run_launchctl("print", [OsStr::new("print"), service_target.as_os_str()])?;
-        if !answer.status.success() {
+        let Some(printed) = answer.printed(&[PRINT_NO_SERVICE_STATUS])? else {
             return Ok(SystemServiceState::NotRunning);
-        }
-        Ok(printed_state(&String::from_utf8_lossy(&answer.stdout)))
+        };
+        Ok(printed_state(&String::from_utf8_lossy(&printed)))
     }
 
     /// Starts the system service in launchd's system domain, which needs root's rights; a running
@@ -344,7 +357,7 @@ impl ServiceRegistration {
                 daemon_program.to_owned(),
                 PathBuf::from(SYSTEM_SERVICE_MODE),
             ],
-            user_name: self.account().map_err(Unchanged)?.name,
+            user_name: self.account_name().await.map_err(Unchanged)?,
             associated_bundle_identifiers: is_attributed_to_app
                 .then(|| vec![APP_BUNDLE_IDENTIFIER.to_owned()]),
             run_at_load: true,
@@ -360,24 +373,9 @@ impl ServiceRegistration {
         let original = OriginalList::read(*self, &list.user_name)
             .await
             .map_err(Unchanged)?;
-        let service_target = system_service_target();
-        let not_loaded_status = not_loaded_status();
-        let missing = OsString::from(PRINT_NO_SERVICE_STATUS.to_string());
-        let command = [
-            OsStr::new(SHELL_PROGRAM),
-            OsStr::new("-c"),
-            OsStr::new(INSTALL_STEP),
-            OsStr::new("sh"),
-            &list_text,
-            path.as_os_str(),
-            &service_target,
-            &not_loaded_status,
-            &original.directory,
-            &original.identity,
-            &original.digest,
-            &missing,
-        ];
-        let answer = run_root_step(spawner, INSTALL_ACTION, &command, self.runs_as_root()).await;
+        let answer = original
+            .run(spawner, self.runs_as_root(), Some(&list_text))
+            .await;
         let result = install_answer(answer)?;
         let current = OriginalList::read(*self, &list.user_name)
             .await
@@ -407,32 +405,34 @@ impl ServiceRegistration {
     /// Removes the system service: `launchctl bootout` of it in the system domain, which waits for
     /// the service to exit, then its list deleted, as root behind the administrator password
     /// prompt unless this run has root's rights, the command started on `spawner`'s thread. A
-    /// service not loaded or a list already gone is already removed. Fails as
-    /// [`Self::install_system_service`] fails.
+    /// service not loaded still has its list removed. Fail on a displaced list,
+    /// uncertain reply, prompt refusal or failed removal.
     pub async fn uninstall_system_service(
         &self,
         spawner: &Spawner,
     ) -> Result<(), ServiceRegistrationError> {
-        let service_target = system_service_target();
-        let not_loaded_status = not_loaded_status();
-        let path = system_service_list_path();
-        let command = [
-            OsStr::new(SHELL_PROGRAM),
-            OsStr::new("-c"),
-            OsStr::new(UNINSTALL_STEP),
-            OsStr::new("sh"),
-            &service_target,
-            &not_loaded_status,
-            path.as_os_str(),
-        ];
-        run_root_step(
-            spawner,
-            "remove the system service",
-            &command,
-            self.runs_as_root(),
-        )
-        .await?;
+        let account = self.account_name().await?;
+        let original = OriginalList::read(*self, &account).await?;
+        if original.identity.is_empty() {
+            return Err(invalid_reply());
+        }
+        let answer = original.run(spawner, self.runs_as_root(), None).await?;
+        if answer != "removed" {
+            return Err(invalid_reply());
+        }
+        let current = OriginalList::read(*self, &account).await?;
+        if original.directory != current.directory || !current.identity.is_empty() {
+            return Err(invalid_reply());
+        }
         Ok(())
+    }
+
+    async fn account_name(self) -> Result<String, ServiceRegistrationError> {
+        tokio::task::spawn_blocking(move || self.account().map(|account| account.name))
+            .await
+            .map_err(|error| ServiceRegistrationError::Account {
+                source: io::Error::other(error),
+            })?
     }
 }
 
@@ -508,6 +508,38 @@ struct OriginalList {
 }
 
 impl OriginalList {
+    async fn run(
+        &self,
+        spawner: &Spawner,
+        runs_as_root: bool,
+        replacement: Option<&OsStr>,
+    ) -> Result<String, AdministratorPromptError> {
+        let (action, step) = match replacement {
+            Some(_) => (INSTALL_ACTION, INSTALL_STEP),
+            None => ("remove the system service", UNINSTALL_STEP),
+        };
+        let script = [SELECT_STEP, step].concat();
+        let service_target = system_service_target();
+        let not_loaded = not_loaded_status();
+        let path = system_service_list_path();
+        let missing = OsString::from(PRINT_NO_SERVICE_STATUS.to_string());
+        let command = [
+            OsStr::new(SHELL_PROGRAM),
+            OsStr::new("-c"),
+            OsStr::new(&script),
+            OsStr::new("sh"),
+            replacement.unwrap_or_else(|| OsStr::new("")),
+            path.as_os_str(),
+            &service_target,
+            &not_loaded,
+            &self.directory,
+            &self.identity,
+            &self.digest,
+            &missing,
+        ];
+        run_root_step(spawner, action, &command, runs_as_root).await
+    }
+
     async fn read(
         registration: ServiceRegistration,
         account: &str,
