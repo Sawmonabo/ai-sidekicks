@@ -72,6 +72,7 @@ async fn an_export_holds_every_part_decoded_and_no_credential() {
     )
     .await;
     let exports = DataExports::new(DataExportDeps {
+        hosted_account: Arc::new(|| None),
         reads: Arc::new(DatabaseReadPool::new(
             log.session_log.database.path(),
             ARTIFACT_STATEMENT_CAPACITY,
@@ -485,6 +486,7 @@ async fn a_chats_export_carries_every_version_of_its_folder_once() {
 // The exports of `log`'s store, with an empty artifact store in `store_folder`.
 fn exports_of(log: &TranscriptTestLog, store_folder: &Path) -> DataExports {
     DataExports::new(DataExportDeps {
+        hosted_account: Arc::new(|| None),
         reads: Arc::new(DatabaseReadPool::new(
             log.session_log.database.path(),
             ARTIFACT_STATEMENT_CAPACITY,

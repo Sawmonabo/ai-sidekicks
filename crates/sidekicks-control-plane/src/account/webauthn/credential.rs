@@ -24,6 +24,8 @@ pub(crate) struct StoredCredential {
     pub(crate) cose_algorithm: CoseAlgorithm,
     /// The authenticator's id.
     pub(crate) aaguid: Aaguid,
+    /// The provider identified by the registration's AAGUID, if known.
+    pub(crate) provider_name: Option<PlatformDescription>,
     /// The browser that registered the first passkey.
     pub(crate) browser: Option<PlatformDescription>,
     /// The highest signature counter seen.
@@ -46,7 +48,7 @@ pub(crate) fn read_credential<S: AccountStore>(
 ) -> Result<Option<StoredCredential>, AccountStoreError> {
     Ok(store
         .query(
-            "SELECT user_id, public_key, signature_counter, cose_algorithm, aaguid, browser \
+            "SELECT user_id, public_key, signature_counter, cose_algorithm, aaguid, provider_name, browser \
              FROM webauthn_credentials \
              WHERE credential_id = ?1",
             &[SqlValue::Text(credential_id.to_owned())],
@@ -74,6 +76,7 @@ pub(crate) fn insert_credential<S: AccountStore>(
     passkey: &RegisteredPasskey,
     transports: Option<&Transports>,
     browser: Option<&PlatformDescription>,
+    provider_name: Option<&PlatformDescription>,
     now: Timestamp,
 ) -> Result<bool, AccountStoreError> {
     let transports = transports
@@ -81,8 +84,8 @@ pub(crate) fn insert_credential<S: AccountStore>(
         .transpose()?;
     let inserted: Vec<serde_json::Value> = store.query(
         "INSERT INTO webauthn_credentials (user_id, credential_id, public_key, aaguid, \
-         signature_counter, transports, registered_at, cose_algorithm, browser) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+         signature_counter, transports, registered_at, cose_algorithm, browser, provider_name) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
          ON CONFLICT(credential_id) DO NOTHING RETURNING credential_id",
         &[
             SqlValue::Text(user_id.to_owned()),
@@ -94,6 +97,9 @@ pub(crate) fn insert_credential<S: AccountStore>(
             SqlValue::Integer(now.as_second()),
             SqlValue::Integer(passkey.public_key.cose_algorithm.number()),
             browser.map_or(SqlValue::Null, |name| {
+                SqlValue::Text(name.as_str().to_owned())
+            }),
+            provider_name.map_or(SqlValue::Null, |name| {
                 SqlValue::Text(name.as_str().to_owned())
             }),
         ],

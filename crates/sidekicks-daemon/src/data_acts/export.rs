@@ -5,6 +5,7 @@
 //! of a chat folder it holds among them;
 //! `agents/` the portable agent files, `workflows/` the workflow library,
 //! `accounts.json` each provider account's provider, name and plan, and no credential;
+//! `hosted-account.json` the signed-in account's stored public records when available;
 //! `README.txt` a line for each part. Sessions are read a page of bounded text at a time and
 //! written as they are read, and a body too long for a page is written a frame at a time, so
 //! memory stays bounded whatever the store holds. The export writes one line to the service log,
@@ -21,11 +22,13 @@ use std::io::{self, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
+use futures::future::BoxFuture;
 use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::Value;
 use sidekicks_artifact::payload_store::{ContentHash, PayloadStore};
 use sidekicks_artifact::validation::MANIFEST_FILE_NAME_SQL;
+use sidekicks_contracts::account::methods::AccountExportResponse;
 use sidekicks_contracts::daemon::data::{DataExportJobId, DataExportProgress};
 use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -67,6 +70,8 @@ const SESSIONS_FOLDER_NAME: &str = "sessions";
 const FILES_FOLDER_NAME: &str = "files";
 
 const ACCOUNTS_FILE_NAME: &str = "accounts.json";
+
+const HOSTED_ACCOUNT_FILE_NAME: &str = "hosted-account.json";
 
 const README_FILE_NAME: &str = "README.txt";
 
@@ -117,8 +122,14 @@ static ARTIFACT_FILES_SQL: LazyLock<String> = LazyLock::new(|| {
 const ACCOUNTS_SQL: &str = "SELECT provider, coalesce(display_label, observed_account_email), \
      observed_account_plan FROM provider_accounts ORDER BY created_at, account_id";
 
+// No read when signed out. A signed-in read answers None if its snapshot
+// cannot be confirmed before the deadline.
+type HostedRead = BoxFuture<'static, Option<AccountExportResponse>>;
+
 /// What an export reads.
 pub(crate) struct DataExportDeps {
+    /// Select the signed-in account at admission, before the background job starts.
+    pub(crate) hosted_account: Arc<dyn Fn() -> Option<HostedRead> + Send + Sync>,
     /// The daemon's database readers.
     pub(crate) reads: Arc<DatabaseReadPool>,
     /// The sequence a damaged session's reads stop before.
@@ -291,8 +302,9 @@ impl DataExports {
             progress: progress.clone(),
             ended: None,
         };
+        let hosted = (deps.hosted_account)();
         tokio::spawn(async move {
-            let ended = run_export(&deps, &destination, job_id, &progress, &stop).await;
+            let ended = run_export(&deps, &destination, job_id, &progress, &stop, hosted).await;
             running.end(ended);
         });
         Ok(job_id)
@@ -354,8 +366,10 @@ async fn run_export(
     job_id: DataExportJobId,
     progress: &watch::Sender<Option<DataExportProgress>>,
     stop: &CancellationToken,
+    hosted: Option<HostedRead>,
 ) -> DataExportProgress {
-    let ended = match write_recorded_export(deps, destination, job_id, progress, stop).await {
+    let ended = match write_recorded_export(deps, destination, job_id, progress, stop, hosted).await
+    {
         Ok(None) => DataExportProgress::Canceled {
             path: folder_path(destination),
         },
@@ -395,9 +409,10 @@ async fn write_recorded_export(
     job_id: DataExportJobId,
     progress: &watch::Sender<Option<DataExportProgress>>,
     stop: &CancellationToken,
+    hosted: Option<HostedRead>,
 ) -> Result<Option<(SafeInt<0>, u64)>, ExportError> {
     record_running_export(&deps.data_folder, destination, job_id).await?;
-    let sessions_exported = write_export(deps, destination, progress, stop).await?;
+    let sessions_exported = write_export(deps, destination, progress, stop, hosted).await?;
     // Gone before the folder is measured, so a finished export neither counts nor holds it.
     tokio::fs::remove_file(destination.join(UNFINISHED_MARKER_FILE_NAME))
         .await
@@ -416,6 +431,7 @@ async fn write_export(
     destination: &Path,
     progress: &watch::Sender<Option<DataExportProgress>>,
     stop: &CancellationToken,
+    hosted: Option<HostedRead>,
 ) -> Result<SafeInt<0>, ExportError> {
     let session_ids = deps.reads.read(ReadLength::Long, read_session_ids).await?;
     let total = SafeInt::from_usize(session_ids.len());
@@ -468,18 +484,50 @@ async fn write_export(
             export_library(connection, &workflows, &canceled).map_err(ExportError::Workflows)
         })
         .await?;
+    if stop.is_cancelled() {
+        return Ok(total);
+    }
     let accounts = deps.reads.read(ReadLength::Short, read_accounts).await?;
-    let mut accounts_json = serde_json::to_vec_pretty(&accounts)?;
-    accounts_json.push(b'\n');
-    let accounts_file = destination.join(ACCOUNTS_FILE_NAME);
-    let readme_file = destination.join(README_FILE_NAME);
+    let hosted = match hosted {
+        Some(read) => stop.run_until_cancelled(read).await,
+        None => None,
+    };
+    if stop.is_cancelled() {
+        return Ok(total);
+    }
+    let folder = destination.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        fs::write(accounts_file, accounts_json)?;
-        fs::write(readme_file, README_LINES.join("\n\n") + "\n")
+        write_json(&folder.join(ACCOUNTS_FILE_NAME), &accounts)?;
+        let mut readme = README_LINES.join("\n\n");
+        if let Some(snapshot) = hosted {
+            readme.push_str("\n\n");
+            match snapshot {
+                Some(snapshot) => {
+                    write_json(&folder.join(HOSTED_ACCOUNT_FILE_NAME), &snapshot)?;
+                    readme.push_str(HOSTED_ACCOUNT_FILE_NAME);
+                    readme
+                        .push_str("  Your hosted account, computers, linked devices and passkeys.");
+                }
+                None => readme.push_str(
+                    "Your hosted account data is missing from this export. Check your connection \
+                     and sign-in, then export again.",
+                ),
+            }
+        }
+        writeln!(File::create_new(folder.join(README_FILE_NAME))?, "{readme}")?;
+        Ok::<_, ExportError>(())
     })
     .await
     .map_err(ExportError::Interrupted)??;
     Ok(total)
+}
+
+fn write_json(path: &Path, value: &impl Serialize) -> Result<(), ExportError> {
+    let mut file = BufWriter::new(File::create_new(path)?);
+    serde_json::to_writer_pretty(&mut file, value)?;
+    writeln!(file)?;
+    file.flush()?;
+    Ok(())
 }
 
 fn read_session_ids(connection: &Connection) -> Result<Vec<SessionId>, ExportError> {

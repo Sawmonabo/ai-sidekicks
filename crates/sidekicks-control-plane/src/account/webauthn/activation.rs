@@ -7,7 +7,7 @@ use axum::extract::{Extension, State};
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::trust_statement::{
-    AccountPasskeyRemovedStatement, TrustStatement, TrustStatementHash,
+    AccountPasskeyRemovedStatement, PlatformDescription, TrustStatement, TrustStatementHash,
 };
 use sidekicks_contracts::webauthn::ceremony::Transports;
 use sidekicks_contracts::webauthn::credential::{
@@ -30,6 +30,8 @@ use crate::server::router::{ControlPlaneRefusal, RequestId, SignedInUser};
 pub(super) struct PendingCredential {
     /// The verifier's result, never key material selected by the requester.
     pub(super) passkey: RegisteredPasskey,
+    /// The provider the verifier identified when registering this key.
+    pub(super) provider_name: Option<PlatformDescription>,
     /// Transports the client reported with this attestation.
     pub(super) transports: Option<Transports>,
 }
@@ -236,6 +238,7 @@ fn commit_change<S: AccountStore>(
                 &pending.passkey,
                 pending.transports.as_ref(),
                 None,
+                pending.provider_name.as_ref(),
                 now,
             )? {
                 return Ok(Err(ControlPlaneRefusal::refuse_passkey_verification()));

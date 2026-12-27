@@ -10,7 +10,9 @@ use std::sync::Arc;
 use axum::Router;
 use axum::middleware::from_fn_with_state;
 use axum::routing::{MethodFilter, get, post};
-use sidekicks_contracts::account::methods::{AccountChainOpen, AccountNameUpdate, AccountRead};
+use sidekicks_contracts::account::methods::{
+    AccountChainOpen, AccountExport, AccountNameUpdate, AccountRead,
+};
 use sidekicks_contracts::account::sign_in::AccountDelete;
 use sidekicks_contracts::device::DeviceStatementList;
 use sidekicks_contracts::method::Method;
@@ -42,6 +44,7 @@ use crate::server::router::{ControlPlaneRefusal, RequestId};
 pub mod aasa;
 pub(crate) mod client_metadata;
 mod delete;
+mod export;
 mod oauth;
 pub mod settings;
 mod statement_chain;
@@ -141,6 +144,7 @@ where
         (_, token_request),
         (_, revoke_request),
         (_, account_read),
+        (_, account_export),
         (_, name_update),
         (_, account_delete),
         (_, statement_list),
@@ -186,6 +190,7 @@ where
             post(oauth::revoke::revoke_token::<S, V, L>).route_layer(count()),
         )
         .route(&account_read, post(user_record::read_account::<S, V, L>))
+        .route(&account_export, post(export::export_account::<S, V, L>))
         .route(&name_update, post(user_record::update_name::<S, V, L>))
         .route(&account_delete, post(delete::delete_account::<S, V, L>))
         .route(
@@ -218,7 +223,7 @@ pub fn build_stateless_routers(read: impl Fn(&'static str) -> Option<String>) ->
 }
 
 /// The methods and path of each account route, in the order [`build_account_router`] serves them.
-pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 16] {
+pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 17] {
     [
         (
             MethodFilter::POST,
@@ -245,6 +250,7 @@ pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 16] {
         (MethodFilter::POST, OAUTH_TOKEN_PATH.to_owned()),
         (MethodFilter::POST, OAUTH_REVOKE_PATH.to_owned()),
         (MethodFilter::POST, route_path::<AccountRead>()),
+        (MethodFilter::POST, route_path::<AccountExport>()),
         (MethodFilter::POST, route_path::<AccountNameUpdate>()),
         (MethodFilter::POST, route_path::<AccountDelete>()),
         (MethodFilter::POST, route_path::<DeviceStatementList>()),

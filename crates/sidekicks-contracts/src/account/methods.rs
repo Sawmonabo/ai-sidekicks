@@ -4,16 +4,21 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::oauth::OAUTH_REVOKED_TOKEN_MAX_LEN;
-use crate::device::DeviceEntry;
+use crate::device::AppVersion;
 use crate::jsonrpc::byte_length::fits_budget;
+use crate::machine::id::MachineId;
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::session::id::UserId;
-use crate::trust_statement::{AccountPasskeyAddedStatement, MachineAddedStatement};
+use crate::trust_statement::{
+    AccountPasskeyAddedStatement, DeviceId, IdentityPublicKey, MachineAddedStatement,
+    MachineIdentityKey, PasskeyId, PlatformDescription, TrustName,
+};
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::webauthn::ceremony::CEREMONY_PART_MAX_LEN;
 use crate::wire::instant::WireInstant;
 use crate::wire::text::FreeFormText;
+use crate::wire::{NullableSchema, nullable};
 
 /// The 1 MiB OAuth reply must fit a later sign-in too. Reserve the two tokens,
 /// four base64url assertion parts and one more part for the first passkey's id,
@@ -83,16 +88,102 @@ pub struct AccountRecord {
     pub display_name: FreeFormText<{ usize::MAX }>,
 }
 
-/// The account record and its device list; reading them changes nothing.
+/// The hosted machine registration, independent of whether the machine is online.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct ExportedMachine {
+    /// Registered machine id.
+    pub machine_id: MachineId,
+    /// Public signing key.
+    pub identity_key: MachineIdentityKey,
+    /// The machine's chosen name.
+    pub name: TrustName,
+    /// Platform recorded at registration.
+    pub platform: PlatformDescription,
+    /// The registered service version.
+    pub service_version: AppVersion,
+    /// When the machine registered.
+    #[garde(dive)]
+    pub registered_at: WireInstant,
+    /// Most recent stored connection time, if any.
+    #[serde(deserialize_with = "nullable")]
+    #[schemars(with = "NullableSchema<WireInstant>")]
+    #[garde(dive)]
+    pub last_connected_at: Option<WireInstant>,
+}
+
+/// A device retained by the account, including any recorded revocation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct ExportedDevice {
+    /// Linked device id.
+    pub device_id: DeviceId,
+    /// Public signing key.
+    pub identity_key: IdentityPublicKey,
+    /// Device name.
+    pub name: TrustName,
+    /// Kind of device, as recorded at linking.
+    pub kind: FreeFormText<{ usize::MAX }>,
+    /// Platform recorded at linking.
+    pub platform: PlatformDescription,
+    /// The app version, when reported.
+    #[serde(deserialize_with = "nullable")]
+    #[schemars(with = "NullableSchema<AppVersion>")]
+    pub app_version: Option<AppVersion>,
+    /// When it joined.
+    #[garde(dive)]
+    pub linked_at: WireInstant,
+    /// The last recorded contact, if any.
+    #[serde(deserialize_with = "nullable")]
+    #[schemars(with = "NullableSchema<WireInstant>")]
+    #[garde(dive)]
+    pub last_seen_at: Option<WireInstant>,
+    /// When this device was revoked, if applicable.
+    #[serde(deserialize_with = "nullable")]
+    #[schemars(with = "NullableSchema<WireInstant>")]
+    #[garde(dive)]
+    pub revoked_at: Option<WireInstant>,
+}
+
+/// Public registration metadata only. The credential's key and counter stay with the verifier.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct ExportedPasskey {
+    /// The public credential id.
+    pub credential_id: PasskeyId,
+    /// The authenticator provider when the registration identified one.
+    #[serde(deserialize_with = "nullable")]
+    #[schemars(with = "NullableSchema<PlatformDescription>")]
+    pub provider_name: Option<PlatformDescription>,
+    /// When the account registered this passkey.
+    #[garde(dive)]
+    pub registered_at: WireInstant,
+    /// The most recent recorded sign-in with it.
+    #[serde(deserialize_with = "nullable")]
+    #[schemars(with = "NullableSchema<WireInstant>")]
+    #[garde(dive)]
+    pub last_used_at: Option<WireInstant>,
+}
+
+/// The four stored parts of the caller's hosted account, captured in one read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AccountExportResponse {
     /// The account.
     #[garde(dive)]
     pub account: AccountRecord,
-    /// Its devices.
+    /// Registered computers.
     #[garde(dive)]
-    pub devices: Vec<DeviceEntry>,
+    pub machines: Vec<ExportedMachine>,
+    /// Linked devices.
+    #[garde(dive)]
+    pub devices: Vec<ExportedDevice>,
+    /// Registered passkeys.
+    #[garde(dive)]
+    pub passkeys: Vec<ExportedPasskey>,
 }
 
 methods! {
@@ -119,12 +210,12 @@ methods! {
             result: AccountNameUpdateResponse,
             refusals: [AccountNotSignedIn, RelayConnectionFailed, RelayRateLimited],
         },
-        /// The account record and its device list.
+        /// Stored account, machine, device and passkey records.
         AccountExport = query "account.export" {
             mutating: false,
             params: EmptyPayload,
             result: AccountExportResponse,
-            refusals: [],
+            refusals: [AuthTokenExpired, AuthTokenInvalid, AuthDpopMismatch],
         },
     ];
 }
@@ -139,6 +230,9 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AccountNameUpdateRequest>(),
         Definition::read::<AccountNameUpdateResponse>(),
         Definition::read::<AccountRecord>(),
+        Definition::read::<ExportedMachine>(),
+        Definition::read::<ExportedDevice>(),
+        Definition::read::<ExportedPasskey>(),
         Definition::read::<AccountExportResponse>(),
     ],
     constants: &[],

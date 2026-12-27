@@ -31,6 +31,7 @@ CREATE TABLE webauthn_credentials (
   cose_algorithm    INTEGER NOT NULL,
   browser           TEXT,
   aaguid            TEXT NOT NULL,
+  provider_name     TEXT,
   signature_counter INTEGER NOT NULL DEFAULT 0,
   transports        TEXT,
   registered_at     INTEGER NOT NULL DEFAULT (unixepoch()),

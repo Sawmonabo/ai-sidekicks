@@ -235,6 +235,7 @@ mod tests {
         let data = data_folder.path().to_path_buf();
         fs::write(data.join("daemon.db"), "kept").expect("the store file is written");
         let exports = Arc::new(DataExports::new(DataExportDeps {
+            hosted_account: Arc::new(|| None),
             reads: Arc::new(DatabaseReadPool::new(
                 database.path(),
                 ARTIFACT_STATEMENT_CAPACITY,

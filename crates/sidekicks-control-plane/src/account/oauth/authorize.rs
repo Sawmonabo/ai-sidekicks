@@ -242,16 +242,7 @@ async fn approve<S: SharedAccountStore, V: PasskeyVerifier, L: AuthenticatorList
             }
         }
         (Decision::Approve(request), Some(row), Some(challenge)) if row.user_id.is_some() => {
-            verify_sign_in(
-                routes,
-                settings,
-                request_id,
-                row,
-                &request.response,
-                challenge,
-                holder,
-            )
-            .await
+            verify_sign_in(routes, settings, row, &request.response, challenge, holder).await
         }
         _ => Ok(None),
     }
@@ -321,6 +312,7 @@ async fn approve<S: SharedAccountStore, V: PasskeyVerifier, L: AuthenticatorList
                         &passkey,
                         request.attestation.response.transports.as_ref(),
                         Some(&proof.browser),
+                        proof.provider_name.as_ref(),
                         now,
                     )?;
                     if !inserted {
@@ -468,10 +460,9 @@ async fn verify_creation<S, V: PasskeyVerifier, L: AuthenticatorList>(
     }))
 }
 
-async fn verify_sign_in<S, V: PasskeyVerifier, L: AuthenticatorList>(
+async fn verify_sign_in<S, V: PasskeyVerifier, L>(
     routes: &AccountRoutes<S, V, L>,
     settings: &AccountSettings,
-    request_id: Option<&RequestId>,
     row: &PendingRequest,
     response: &AuthenticationResponse,
     challenge: &str,
@@ -517,12 +508,6 @@ async fn verify_sign_in<S, V: PasskeyVerifier, L: AuthenticatorList>(
         if bound_challenge(&nonce.decode(), &row.code_challenge.decode()).as_str() != challenge {
             return Ok(None);
         }
-        let provider_name = read_provider_name(
-            &routes.authenticator_list,
-            &credential.aaguid,
-            request_id.map(|id| id.0.as_str()),
-        )
-        .await;
         approval.first = Some(OAuthFirstPasskey {
             passkey_id: response.id.clone(),
             public_key: PasskeyPublicKey {
@@ -531,7 +516,7 @@ async fn verify_sign_in<S, V: PasskeyVerifier, L: AuthenticatorList>(
                     .expect("the verifier recorded a bounded COSE key"),
             },
             aaguid: credential.aaguid,
-            provider_name,
+            provider_name: credential.provider_name,
             browser: credential.browser.unwrap_or_else(|| {
                 PlatformDescription::new("Browser".to_owned()).expect("a nonempty name")
             }),

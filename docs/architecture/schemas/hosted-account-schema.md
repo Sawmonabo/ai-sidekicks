@@ -66,7 +66,8 @@ CREATE TABLE webauthn_credentials (
   public_key        BLOB NOT NULL,          -- COSE public key, as returned by the verification library
   cose_algorithm    INTEGER NOT NULL,       -- COSE algorithm used to verify a first passkey proof
   browser           TEXT,                   -- browser that created the first passkey on the sign-in page
-  aaguid            TEXT NOT NULL,          -- the authenticator's AAGUID, which names the passkey's provider on the Devices page
+  aaguid            TEXT NOT NULL,          -- the authenticator's AAGUID
+  provider_name     TEXT,                   -- provider identified from the AAGUID at registration, when known
   signature_counter INTEGER NOT NULL DEFAULT 0,
   transports        TEXT,                   -- JSON array of authenticator-reported transport hints, for allowCredentials
   registered_at     INTEGER NOT NULL DEFAULT (unixepoch()),

@@ -1,12 +1,13 @@
-//! The local machine owner is permanent. A signed relay call only changes the
-//! name of the current hosted identity and its local display copy.
+//! Read, export or rename the hosted identity selected at admission. Each signed
+//! call keeps the verified user and issuer under the same session lock.
 
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use reqwest::StatusCode;
 use sidekicks_contracts::account::methods::{
-    AccountNameUpdate, AccountNameUpdateRequest, AccountNameUpdateResponse, AccountRead,
-    AccountReadResponse,
+    AccountExport, AccountExportResponse, AccountNameUpdate, AccountNameUpdateRequest,
+    AccountNameUpdateResponse, AccountRead, AccountReadResponse,
 };
 use sidekicks_contracts::account::sign_in::{AccountSignInState, AccountSignOutCause};
 use sidekicks_contracts::browser::SiteOrigin;
@@ -20,7 +21,7 @@ use sidekicks_store::machine::identity_key::IdentityKeyError;
 use tokio_util::sync::CancellationToken;
 
 use super::credential_provider::SignedCalls;
-use super::oauth_client::RelayOAuthError;
+use super::oauth_client::{CALL_TIMEOUT, RelayOAuthError};
 use super::passkeys::VerifiedPasskeys;
 use super::sign_out::SignOut;
 use super::statements::{TrustError, verify_trust};
@@ -50,6 +51,41 @@ impl HostedSignIn {
             })
             .await
             .map_err(|error| HandlerError::Internal(Box::new(error)))?
+    }
+
+    /// Capture the account when the local export starts. Signed out means no
+    /// hosted part. A later change of account or missing reply omits that part
+    /// with a note, while leaving the rest of the export available.
+    pub(crate) fn export_account(
+        self: &Arc<Self>,
+    ) -> Option<BoxFuture<'static, Option<AccountExportResponse>>> {
+        let (origin, user_id) = self.selected_account().ok()?;
+        let account = Arc::clone(self);
+        Some(Box::pin(async move {
+            let cancellation = account.services.stop.child_token();
+            let _cancel_on_drop = cancellation.clone().drop_guard();
+            // Stop waiting at the export deadline. As for a profile read, a
+            // rotation already in progress must still finish saving its token.
+            let finishing = account.finishing.clone();
+            let read = finishing.spawn(async move {
+                let mut session = cancellation
+                    .run_until_cancelled(account.session.lock())
+                    .await?;
+                let (calls, _) = account
+                    .verified_account(&mut session, &origin, user_id, &cancellation)
+                    .await
+                    .ok()?;
+                let reply = cancellation
+                    .run_until_cancelled(calls.call::<AccountExport>(&EmptyPayload {}))
+                    .await?
+                    .ok()?;
+                (reply.account.user_id == user_id).then_some(reply)
+            });
+            match tokio::time::timeout(CALL_TIMEOUT, read).await {
+                Ok(Ok(reply)) => reply,
+                _ => None,
+            }
+        }))
     }
 
     /// Rename the caller's own account. Refuse a changed identity, cancellation

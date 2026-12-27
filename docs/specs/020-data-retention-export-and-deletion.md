@@ -89,7 +89,7 @@ This spec covers:
   - `sidekicks/`: agent definitions in their export form;
   - `workflows/`: workflows in their export form;
   - `accounts.json`: each provider account's name, provider and plan, with no credential;
-  - `hosted-account.json`: when signed in to the hosted account, the control plane's `account.export` reply (the account record and its device list);
+  - `hosted-account.json`: when signed in to the hosted account, the control plane's `account.export` reply with the account, registered computers, linked devices and passkey registration metadata. If the service cannot confirm the signed-in account and obtain its reply within ten seconds, it omits this file and records the omission in `README.txt`. A signed-out export includes neither the file nor the note.
   - `README.txt`: what each folder is.
 - It leaves out the settings values, every credential, pasted token, workflow secret and key, and the diagnostic logs.
 - It streams one session at a time within 64 MiB of memory whatever the data's size, one export at a time, and needs no archive library. An export writes one line to the diagnostic log and no event.

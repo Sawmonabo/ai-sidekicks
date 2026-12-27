@@ -27,9 +27,7 @@ use crate::account::webauthn::challenge::{
     Ceremony, ChallengeOwner, issue_challenge, read_challenge, spend_challenge,
 };
 use crate::account::webauthn::credential::{insert_credential, list_credentials, read_credential};
-use crate::account::webauthn::verifier::{
-    PasskeyVerifier, RegisteredPasskey, RelyingParty, check_registration,
-};
+use crate::account::webauthn::verifier::{PasskeyVerifier, RelyingParty, check_registration};
 use crate::account::{AccountRoutes, RouteOutcome, settle};
 use crate::account_store::{AccountStore, AccountStoreError, SharedAccountStore, SqlValue};
 use crate::server::received_json::ReceivedJson;
@@ -93,20 +91,9 @@ where
         id: settings.relying_party_id.as_str(),
         origins: &settings.relying_party_origins,
     };
-    let outcome = register_passkey(&routes, caller, request, relying_party).await;
-    let passkey = settle(request_id.as_ref(), outcome)?;
-    let provider_name = read_provider_name(
-        &routes.authenticator_list,
-        &passkey.aaguid,
-        request_id.as_ref().map(|request_id| request_id.0.as_str()),
-    )
-    .await;
-    Ok(Json(WebAuthnRegistrationVerifyResponse {
-        passkey_id: passkey.credential_id,
-        public_key: passkey.public_key,
-        aaguid: passkey.aaguid,
-        provider_name,
-    }))
+    let outcome =
+        register_passkey(&routes, caller, request, relying_party, request_id.as_ref()).await;
+    settle(request_id.as_ref(), outcome).map(Json)
 }
 
 // Records the caller's registration challenge and composes the options around it in one step.
@@ -214,10 +201,12 @@ async fn register_passkey<S, V, L>(
     caller: SignedInUser,
     request: WebAuthnRegistrationVerifyRequest,
     relying_party: RelyingParty<'_>,
-) -> RouteOutcome<RegisteredPasskey>
+    request_id: Option<&RequestId>,
+) -> RouteOutcome<WebAuthnRegistrationVerifyResponse>
 where
     S: SharedAccountStore,
     V: PasskeyVerifier,
+    L: AuthenticatorList,
 {
     let now = (routes.clock)()?;
     let transaction_id = request.transaction_id;
@@ -251,6 +240,17 @@ where
     .await?
     // The attestation must name the credential the response says it made.
     .filter(|passkey| passkey.credential_id == request.response.id);
+    let provider_name = match &verdict {
+        Some(passkey) => {
+            read_provider_name(
+                &routes.authenticator_list,
+                &passkey.aaguid,
+                request_id.map(|id| id.0.as_str()),
+            )
+            .await
+        }
+        None => None,
+    };
     let clock = routes.clock;
     let transports = request.response.response.transports;
     caller
@@ -280,6 +280,7 @@ where
                     .map(|passkey| {
                         serde_json::to_string(&PendingCredential {
                             passkey: passkey.clone(),
+                            provider_name: provider_name.clone(),
                             transports: transports.clone(),
                         })
                     })
@@ -306,11 +307,24 @@ where
                 return Ok(Err(ControlPlaneRefusal::refuse_passkey_verification()));
             };
             if !deferred
-                && !insert_credential(store, user_id, &passkey, transports.as_ref(), None, now)?
+                && !insert_credential(
+                    store,
+                    user_id,
+                    &passkey,
+                    transports.as_ref(),
+                    None,
+                    provider_name.as_ref(),
+                    now,
+                )?
             {
                 return Ok(Err(ControlPlaneRefusal::refuse_passkey_verification()));
             }
-            Ok(Ok(passkey))
+            Ok(Ok(WebAuthnRegistrationVerifyResponse {
+                passkey_id: passkey.credential_id,
+                public_key: passkey.public_key,
+                aaguid: passkey.aaguid,
+                provider_name,
+            }))
         })
         .await
 }
