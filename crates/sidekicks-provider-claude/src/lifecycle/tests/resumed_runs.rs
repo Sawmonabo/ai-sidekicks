@@ -31,6 +31,7 @@ fn lead_run(run_id: RunId, open_turns: Vec<OpenTurnResume>) -> LiveRunResume {
         parent_run_id: None,
         open_turns,
         subagent_id: None,
+        role: None,
         model_id: None,
         is_stopping: false,
         run_state: RunState::Running,

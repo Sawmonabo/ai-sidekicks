@@ -21,10 +21,39 @@ use sidekicks_std::file::atomic_write::write_file_atomically;
 
 use crate::lifecycle::CODEX_HELPER_ROLES_FOLDER_NAME;
 use crate::service::supervisor::CodexService;
+use crate::service::supervisor::routing::CodexMultiAgentVersion;
 use crate::thread::settings::{ADDITIONAL_TOOL_SWITCHES, SHELL_TOOL_FEATURE_KEY};
 use crate::tools::{CODEX_COMMAND_TOOL, CodexToolAccess};
 
 pub(crate) mod search;
+
+/// V1 applies this role for an unnamed non-fork, but omits it from thread metadata.
+pub(crate) const DEFAULT_ROLE: &str = "default";
+
+/// The V1 decoder defaults a missing fork flag to false and trims agent_type.
+/// A malformed value never proves an implicit role.
+pub(crate) fn implicit_v1_default(args: &serde_json::Value) -> bool {
+    matches!(
+        args.get("fork_context"),
+        None | Some(serde_json::Value::Bool(false))
+    ) && (args["agent_type"].is_null()
+        || args["agent_type"]
+            .as_str()
+            .is_some_and(|role| role.trim().is_empty()))
+}
+
+/// A missing native role alone never distinguishes a full fork from an unnamed
+/// V1 default. Only the same helper's recorded start can fill that omission.
+pub(crate) fn effective_role<'a>(
+    version: CodexMultiAgentVersion,
+    reported: Option<&'a str>,
+    recorded: Option<&'a str>,
+) -> Option<&'a str> {
+    reported.or_else(|| {
+        (version == CodexMultiAgentVersion::V1 && recorded == Some(DEFAULT_ROLE))
+            .then_some(DEFAULT_ROLE)
+    })
+}
 
 /// A role file is readable and writable by the person alone.
 const ROLE_FILE_MODE: u32 = 0o600;

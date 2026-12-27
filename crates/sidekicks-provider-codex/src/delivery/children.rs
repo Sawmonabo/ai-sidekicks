@@ -35,6 +35,7 @@ use crate::run::control::failed_codex_run;
 use crate::service::supervisor::routing::CodexMultiAgentVersion;
 use crate::session::errors::CodexError;
 use crate::session::establishment::helpers::bind_codex_helper_run;
+use crate::session::helper_roles::DEFAULT_ROLE;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::view::{CodexThreadReading, request_thread_reading};
 use crate::turn_evidence::{CodexTurnStatus, compose_codex_child_terminal};
@@ -491,16 +492,28 @@ impl CodexFrameDelivery {
         child: &mut CodexChildRun,
         parent_run_id: RunId,
         parent_subagent_id: Option<SubagentId>,
-        helper_start: CodexHelperStart,
+        mut helper_start: CodexHelperStart,
         method: &str,
     ) -> Option<CodexBoundChildRun> {
         // Keep a granted start through the append. A resumed thread can
         // identify the recipient even when Codex omitted the message id.
-        let _opening = self.dependencies.run_routes.take_helper_opening(
+        let opening = self.dependencies.run_routes.take_helper_opening(
             parent_run_id,
+            &child.parent_thread_id,
             child.parent_tool_call_id.as_deref(),
             child_thread_id,
         );
+        if child.multi_agent_version == CodexMultiAgentVersion::V1
+            && child.role.is_none()
+            && opening.as_ref().is_some_and(|call| call.unnamed_nonfork)
+            && record.thread_settings.effective_helper_policy().is_some()
+            && let Some(definition) = record.thread_settings.helper_definition(Some(DEFAULT_ROLE))
+        {
+            child.role = Some(definition.name.clone());
+            child.turn_cap = definition.turn_cap;
+            helper_start.role =
+                Some(FreeFormText::new(definition.name.clone()).expect("a default role"));
+        }
         let start = InboundDelivery::ChildRun {
             binding: DeliveryBinding {
                 binding_id: child.binding_id.clone(),

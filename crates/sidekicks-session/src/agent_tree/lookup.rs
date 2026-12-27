@@ -237,7 +237,7 @@ fn select_helpers_sql(filter: &str) -> String {
       WHERE e.session_id = n.session_id AND e.run_id = +n.own_run_id
         AND e.category = '{category}' AND e.type = '{stopped_type}'
       ORDER BY e.sequence DESC LIMIT 1),
-    {held_stop}
+    {held_stop}, n.role
   FROM agent_tree_nodes AS n JOIN runs AS r ON r.run_id = n.own_run_id
   {filter}",
         category = stopped.category().as_str(),
@@ -257,6 +257,7 @@ fn helper_of_row(row: &Row<'_>) -> rusqlite::Result<AgentTreeHelper> {
     Ok(AgentTreeHelper {
         child_handle: text_column(row, 0, read_child_handle)?,
         subagent_id: row.get(1)?,
+        role: row.get(7)?,
         provider_path: row.get(2)?,
         own_run_id: text_column(row, 3, |text| RunId::new(&text))?,
         own_run_state,

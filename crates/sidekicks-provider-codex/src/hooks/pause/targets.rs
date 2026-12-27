@@ -310,6 +310,7 @@ mod tests {
         found.map(|(thread_id, path)| AgentTreeHelper {
             child_handle: ChildHandle::new(format!("child-{thread_id}")).expect("a handle"),
             subagent_id: (*thread_id).to_owned(),
+            role: None,
             provider_path: Some((*path).to_owned()),
             own_run_id: RunId::new("0190a5d2-7c1e-7d3a-9b2f-4c8e6a1f3b5e").expect("a run id"),
             own_run_state: RunState::Running,

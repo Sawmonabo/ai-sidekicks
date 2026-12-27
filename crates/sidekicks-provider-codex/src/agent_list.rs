@@ -222,7 +222,7 @@ pub(crate) fn memory_folders(
 }
 
 impl CodexThreadSettings {
-    /// The definition for the role reported on the thread, also after a restart.
+    /// The definition for the effective role on the launching thread.
     pub(crate) fn helper_definition(&self, role: Option<&str>) -> Option<&SubagentDefinition> {
         let name = role?;
         self.subagent_policy

@@ -254,6 +254,8 @@ pub struct LiveRunResume {
     /// The provider's own id of the helper the run is, as its `agent.subagent.started` recorded
     /// it; `None` for a lead or any run no helper's start names.
     pub subagent_id: Option<SubagentId>,
+    /// The original role of this helper, if recorded on its node.
+    pub role: Option<String>,
     /// The model the helper's start named, as its node keeps it; `None` for a lead or a start
     /// that named none.
     pub model_id: Option<ProviderToken>,

@@ -21,6 +21,8 @@ pub struct AgentTreeHelper {
     pub child_handle: ChildHandle,
     /// The helper's id in its provider.
     pub subagent_id: String,
+    /// The effective role recorded at the original start.
+    pub role: Option<String>,
     /// Its path in its provider's tree, where the provider keeps one.
     pub provider_path: Option<String>,
     /// Its newest own run.

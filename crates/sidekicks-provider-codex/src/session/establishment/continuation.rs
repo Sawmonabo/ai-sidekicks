@@ -873,7 +873,7 @@ async fn find_started_continuation(
             connection,
             &record.thread_id,
             TurnItemsView::NotLoaded,
-            ReopenTarget::Registered,
+            ReopenTarget::Registered(None),
         )
         .await?;
     Ok(read_codex_resumed_newest_turn(&reply)

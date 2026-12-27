@@ -487,6 +487,8 @@ pub struct ReattachedHelper {
     pub parent_subagent_id: Option<SubagentId>,
     /// The provider's call that started its newest own run, where the provider names one.
     pub start_call_id: Option<ToolCallId>,
+    /// The role the original helper start applied, even when omitted on resume.
+    pub role: Option<String>,
     /// Its path in its provider's tree; `None` on a provider that keeps no tree paths.
     pub provider_path: Option<FreeFormText<PROVIDER_WIRE_HANDLE_MAX_LEN>>,
     /// The model its first start named, `None` where it named none.

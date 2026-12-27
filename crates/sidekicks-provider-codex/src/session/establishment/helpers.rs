@@ -47,6 +47,16 @@ pub(crate) struct CodexReopenedHelper {
 }
 
 impl CodexReopenedHelper {
+    /// Retain this child's recorded V1 default when the provider omits it.
+    pub(super) fn effective_role(&self, recorded: Option<&str>) -> Option<String> {
+        crate::session::helper_roles::effective_role(
+            self.multi_agent_version,
+            self.role.as_deref(),
+            recorded,
+        )
+        .map(str::to_owned)
+    }
+
     /// Reads the newest turn and role of an unloaded helper without starting a conversation.
     pub(super) async fn read_unloaded(
         connection: &CodexAppServerConnection,
@@ -158,9 +168,10 @@ pub(crate) async fn restore_reattached_codex_helper(
     prior_emitted: UsageAxisCounts,
     reopened: CodexReopenedHelper,
 ) -> CodexRoutedFrames {
+    let role = reopened.effective_role(helper.role.as_deref());
     let CodexReopenedHelper {
         model,
-        role,
+        role: _,
         newest_turn,
         multi_agent_version,
     } = reopened;

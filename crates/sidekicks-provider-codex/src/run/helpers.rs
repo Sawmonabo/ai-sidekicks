@@ -297,7 +297,9 @@ impl CodexRunControl {
             let thread_id = helper.subagent_id.as_str();
             let reopened = call_codex_session(&inbound, |reply| CodexSessionCall::ReopenThread {
                 thread_id: thread_id.to_owned(),
-                source: CodexHelperReopen::Restored,
+                source: CodexHelperReopen::Restored {
+                    role: helper.role.clone(),
+                },
                 reply,
             })
             .await?;

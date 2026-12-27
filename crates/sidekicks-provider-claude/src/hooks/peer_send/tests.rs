@@ -183,6 +183,7 @@ impl Helpers {
             .map(|(id, _)| AgentTreeHelper {
                 child_handle: ChildHandle::new("child-1".to_owned()).expect("a handle"),
                 subagent_id: (*id).to_owned(),
+                role: None,
                 provider_path: None,
                 own_run_id: RunId::new("0190a5d2-7c1e-7d3a-9b2f-4c8e6a1f3b5e")
                     .expect("a valid run id"),

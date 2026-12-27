@@ -290,7 +290,7 @@ static SELECT_LIVE_RUNS_SQL: LazyLock<SessionScopedSql> = LazyLock::new(|| {
 
 // A session's live runs in the order they were written, each with the run it was started beneath,
 // the provider's id of the helper it is, from the newest helper start naming it as the helper's own
-// run, its state, and the model the helper's node keeps, the one its first start named.
+// run, its state, and the model and role the helper's node keeps from its first start.
 static SELECT_LIVE_RUN_SUBAGENTS_SQL: LazyLock<String> = LazyLock::new(|| {
     let started = SessionEventType::AgentSubagentStarted;
     format!(
@@ -303,10 +303,9 @@ static SELECT_LIVE_RUN_SUBAGENTS_SQL: LazyLock<String> = LazyLock::new(|| {
         AND json_extract(started.payload, '$.childRunId') = runs.run_id
       ORDER BY started.sequence DESC
       LIMIT 1) AS subagent_id,
-    runs.state,
-    (SELECT nodes.model_id FROM agent_tree_nodes AS nodes WHERE nodes.own_run_id = runs.run_id)
-      AS model_id, {owner}
-  FROM runs
+    runs.state, nodes.model_id, {owner}, nodes.role
+  FROM runs LEFT JOIN agent_tree_nodes AS nodes
+    ON nodes.own_run_id = runs.run_id AND nodes.session_id = runs.session_id
   WHERE runs.session_id = @session_id
     AND runs.state NOT IN ({terminal_states})
   ORDER BY runs.rowid",
@@ -566,6 +565,7 @@ impl<'connection> RunStateReader<'connection> {
                     parent_run_id: optional_text_column(row, 1, |text| RunId::new(&text))?,
                     open_turns: Vec::new(),
                     subagent_id: optional_text_column(row, 2, SubagentId::new)?,
+                    role: row.get(6)?,
                     model_id: optional_text_column(row, 4, ProviderToken::new)?,
                     is_stopping: read_is_run_stopping(self.reader, &run_id)?,
                     run_state: text_column(row, 3, closed_word)?,

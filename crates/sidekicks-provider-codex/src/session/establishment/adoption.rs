@@ -696,7 +696,7 @@ fn find_live_helpers(live_runs: &[LiveRunResume], loaded: &[String]) -> Vec<Adop
                 .and_then(|parent| parent.subagent_id.as_ref())
                 .map(|parent| parent.as_str().to_owned());
             Some(AdoptedHelper {
-                role: None,
+                role: run.role.clone(),
                 turn: run.open_turns.last().cloned(),
                 is_loaded: loaded.iter().any(|held| held == subagent_id.as_str()),
                 is_held: run.is_held(live_runs),
@@ -746,7 +746,7 @@ async fn read_helper_newest_turns(
                     connection,
                     thread_id,
                     TurnItemsView::Full,
-                    ReopenTarget::Registered,
+                    ReopenTarget::Registered(helper.role.as_deref()),
                 )
                 .await
                 .map(|reply| CodexReopenedHelper::of_reply(&reply))
@@ -755,8 +755,8 @@ async fn read_helper_newest_turns(
         };
         match read {
             Ok(reopened) => {
+                helper.role = reopened.effective_role(helper.role.as_deref());
                 let newest_turn = reopened.newest_turn.filter(|turn| original(&turn.id));
-                helper.role = reopened.role;
                 helper.open_wait = newest_turn.as_ref().and_then(read_codex_open_wait);
                 helper.newest_turn = newest_turn;
                 helper.multi_agent_version = reopened.multi_agent_version;

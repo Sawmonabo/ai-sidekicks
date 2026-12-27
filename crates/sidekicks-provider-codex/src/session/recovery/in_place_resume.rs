@@ -485,7 +485,13 @@ async fn reopen_bound_codex_helper(
             connection,
             &helper.thread_id,
             TurnItemsView::NotLoaded,
-            ReopenTarget::RestoreHelper,
+            ReopenTarget::RestoreHelper(
+                record
+                    .delivery
+                    .child_run_by_thread_id
+                    .get(&helper.thread_id)
+                    .and_then(|child| child.role.as_deref()),
+            ),
         )
         .await
         .map(|reply| CodexReopenedHelper::of_reply(&reply))

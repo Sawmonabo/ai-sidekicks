@@ -44,14 +44,17 @@ impl HelperPorts {
     }
 }
 
-pub(super) struct Opening {
+/// Evidence and any reserved place held until this exact start settles.
+pub(crate) struct Opening {
     pub(super) session: SessionId,
     pub(super) run: RunId,
     thread: String,
     turn: String,
     call: String,
     recipient: Option<String>,
-    place: Box<dyn HelperOpening>,
+    _place: Option<Box<dyn HelperOpening>>,
+    /// The native arguments would apply the default if the completed item is V1.
+    pub(crate) unnamed_nonfork: bool,
 }
 
 fn unavailable() -> String {
@@ -59,6 +62,11 @@ fn unavailable() -> String {
 }
 
 impl CodexRunRoutes {
+    /// A direct approval can arrive before its helper is in this driver's routes.
+    pub(crate) fn helper_tree(&self) -> Option<&dyn AgentTreeLookup> {
+        self.helper_ports.as_ref()?.tree.port().map(Arc::as_ref)
+    }
+
     /// Look up a recipient missing from this actor's routes after restart. Only an
     /// eligible helper on the sender's branch needs its prior spend restored.
     pub(crate) async fn resting_helper(
@@ -107,14 +115,26 @@ impl CodexRunRoutes {
         let Some(ports) = &self.helper_ports else {
             return Ok(());
         };
-        let Some(gate) = ports
+        let gate = ports
             .admission
             .port()
             .ok_or_else(unavailable)?
-            .helper_admission()
-        else {
+            .helper_admission();
+        // V1's completed item identifies the child but omits the spawn arguments.
+        // Keep only this fact until that exact call completes, even without limits.
+        let unnamed_nonfork = matches!(call, SearchCall::Spawn)
+            && copy.is_none()
+            && matches!(run, Some(CodexHookRun::Admitted(_)))
+            && input.turn_id.is_some()
+            && input.tool_use_id.is_some()
+            && input
+                .tool_input
+                .as_deref()
+                .and_then(|raw| read_codex_object::<Value>(raw.get()))
+                .is_some_and(|args| crate::session::helper_roles::implicit_v1_default(&args));
+        if gate.is_none() && !unnamed_nonfork {
             return Ok(());
-        };
+        }
         let parent = match (run, copy) {
             (Some(CodexHookRun::Admitted(run)), None) => Some(run),
             (None, Some(_)) if input.owner.is_side_question => None,
@@ -157,8 +177,8 @@ impl CodexRunRoutes {
             .as_deref()
             .filter(|id| !id.is_empty())
             .ok_or_else(unavailable)?;
-        let place = gate
-            .reserve_helper(NativeHelperStart {
+        let place = if let Some(gate) = gate {
+            gate.reserve_helper(NativeHelperStart {
                 session_id: session,
                 parent,
                 call_id: call_id.to_owned(),
@@ -166,7 +186,10 @@ impl CodexRunRoutes {
                 recipient: recipient.clone().map(|id| (DESCRIPTOR.provider_id(), id)),
             })
             .await
-            .map_err(|refusal| refusal.message)?;
+            .map_err(|refusal| refusal.message)?
+        } else {
+            None
+        };
         if let Some(owner) = copy {
             return service
                 .keep_copy_opening(&input.thread_id, owner, session, call_id, place)
@@ -180,7 +203,7 @@ impl CodexRunRoutes {
         {
             return Err(unavailable());
         }
-        if let Some(place) = place {
+        if place.is_some() || unnamed_nonfork {
             routes.openings.push(Opening {
                 session,
                 run,
@@ -188,7 +211,8 @@ impl CodexRunRoutes {
                 turn: turn.to_owned(),
                 call: call_id.to_owned(),
                 recipient,
-                place,
+                _place: place,
+                unnamed_nonfork,
             });
         }
         Ok(())
@@ -199,18 +223,20 @@ impl CodexRunRoutes {
     pub(crate) fn take_helper_opening(
         &self,
         parent: RunId,
+        thread: &str,
         call: Option<&str>,
         child: &str,
-    ) -> Option<Box<dyn HelperOpening>> {
+    ) -> Option<Opening> {
         let mut routes = self.lock();
         let index = routes.openings.iter().position(|entry| {
             entry.run == parent
+                && entry.thread == thread
                 && call.map_or_else(
                     || entry.recipient.as_deref() == Some(child),
                     |id| entry.call == id,
                 )
         })?;
-        Some(routes.openings.swap_remove(index).place)
+        Some(routes.openings.swap_remove(index))
     }
 
     /// A failed tool never starts a helper.

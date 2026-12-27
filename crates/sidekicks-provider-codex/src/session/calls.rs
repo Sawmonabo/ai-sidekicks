@@ -412,9 +412,13 @@ pub(crate) async fn run_codex_session_call(
                             &connection,
                             &thread_id,
                             TurnItemsView::NotLoaded,
-                            match source {
-                                CodexHelperReopen::Approval { .. } => ReopenTarget::ApprovedHelper,
-                                CodexHelperReopen::Restored => ReopenTarget::RestoreHelper,
+                            match &source {
+                                CodexHelperReopen::Approval { .. } => ReopenTarget::ApprovedHelper(
+                                    dependencies.runs.run_routes.helper_tree(),
+                                ),
+                                CodexHelperReopen::Restored { role } => {
+                                    ReopenTarget::RestoreHelper(role.as_deref())
+                                }
                             },
                         )
                         .await

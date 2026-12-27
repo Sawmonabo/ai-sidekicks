@@ -10,6 +10,7 @@ use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::driver::session_control::{
     DriverResumeResult, RequestedEffort, ResumedRunAnswer,
 };
+use sidekicks_provider::port::agent_tree_lookup::AgentTreeLookup;
 use sidekicks_provider::spawned_version::to_binding_version_carriers;
 use tokio_util::sync::CancellationToken;
 
@@ -304,13 +305,13 @@ async fn compose_reopen_params(
 
 /// The authority under which this session reopens a conversation.
 #[derive(Clone, Copy)]
-pub(in crate::session) enum ReopenTarget {
+pub(in crate::session) enum ReopenTarget<'a> {
     /// The lead or an already reserved helper on this session's route.
-    Registered,
+    Registered(Option<&'a str>),
     /// An attached helper from the saved or running tree.
-    RestoreHelper,
+    RestoreHelper(Option<&'a str>),
     /// A direct-input helper whose ancestry was checked on this dial.
-    ApprovedHelper,
+    ApprovedHelper(Option<&'a dyn AgentTreeLookup>),
 }
 
 impl CodexSessionRecord {
@@ -350,7 +351,7 @@ impl CodexSessionRecord {
         connection: &CodexAppServerConnection,
         thread_id: &str,
         items_view: TurnItemsView,
-        target: ReopenTarget,
+        target: ReopenTarget<'_>,
     ) -> Result<Box<RawValue>, CodexError> {
         let call = CodexCall::new(&self.service, &self.provider_account_id, connection)?;
         let settings = self.fresh_thread_settings(services, call, None).await?;
@@ -399,7 +400,8 @@ impl CodexSessionRecord {
                             self.mcp_proxy().map(AsRef::as_ref),
                             connection,
                             thread_id,
-                            matches!(target, ReopenTarget::ApprovedHelper),
+                            self.session_id,
+                            target,
                             &mut params.config,
                         )
                         .await?;
@@ -413,11 +415,11 @@ impl CodexSessionRecord {
                     };
                     call.check()?;
                     let reservation = match target {
-                        ReopenTarget::Registered => {
+                        ReopenTarget::Registered(_) => {
                             check_owner(call.service, &self.inbound, thread_id, settings)?;
                             None
                         }
-                        ReopenTarget::RestoreHelper | ReopenTarget::ApprovedHelper => {
+                        ReopenTarget::RestoreHelper(_) | ReopenTarget::ApprovedHelper(_) => {
                             Reservation::restore_helper(self, connection, thread_id)?
                         }
                     };
@@ -442,7 +444,7 @@ impl CodexSessionRecord {
                             .await?;
                         }
                         hooks.confirm(connection, thread_id, &reply).await?;
-                        if matches!(target, ReopenTarget::ApprovedHelper)
+                        if matches!(target, ReopenTarget::ApprovedHelper(_))
                             && (settings.level != self.effective_level()
                                 || loaded_profile_fallback(&reply, settings).is_some())
                         {

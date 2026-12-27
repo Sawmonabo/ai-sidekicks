@@ -153,7 +153,7 @@ pub(crate) struct CodexAccountMove {
 /// Why the session may reopen this helper on its own queue.
 pub(crate) enum CodexHelperReopen {
     /// The session's persisted helper tree names this thread.
-    Restored,
+    Restored { role: Option<String> },
     /// The approval read the native ancestry on this exact conversation and dial.
     Approval {
         /// The lead that owns the blocked action.

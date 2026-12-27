@@ -80,6 +80,7 @@ fn helper(
         subagent_id: SubagentId::new(subagent_id.to_owned()).expect("a helper id"),
         parent_subagent_id: None,
         start_call_id: None,
+        role: None,
         provider_path: None,
         model_id: None,
         was_live,

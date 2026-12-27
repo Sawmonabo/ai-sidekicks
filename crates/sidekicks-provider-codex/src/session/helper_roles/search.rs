@@ -6,9 +6,12 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::port::agent_tree_lookup::AgentTreeLookup;
 use sidekicks_std::mutex_lock::lock;
 
+use super::{DEFAULT_ROLE, effective_role, implicit_v1_default};
+use crate::DESCRIPTOR;
 use crate::compaction::bound::project_may_override;
 use crate::config_read::{
     CodexConfigRead, FeatureRequirements, OPENAI_PROVIDER_ID, read_codex_requirements,
@@ -22,6 +25,7 @@ use crate::hooks::server::CodexHookInput;
 use crate::mcp::proxy::CodexProxy;
 use crate::service::supervisor::routing::CodexMultiAgentVersion;
 use crate::session::errors::CodexError;
+use crate::session::establishment::resumed_thread::ReopenTarget;
 use crate::thread::settings::tool_servers::changed_route;
 use crate::thread::settings::{CodexThreadSettings, WEB_SEARCH_OFF, disable_web_search};
 use crate::thread::view::{CodexThreadReading, request_thread_reading};
@@ -31,7 +35,6 @@ use crate::transport::connection::{
 };
 
 const STANDALONE: &str = "standalone_web_search";
-const DEFAULT_ROLE: &str = "default";
 const REFUSAL: &str = "This Sidekick’s tool list excludes web search. Codex can’t enforce that limit for this Sidekick alone. Choose another Sidekick or turn off web search in Codex.";
 
 fn unavailable() -> CodexError {
@@ -130,14 +133,41 @@ pub(crate) struct SearchGuard {
     config: SearchConfig,
 }
 
+enum RecordedRole<'a> {
+    Known(Option<&'a str>),
+    Lookup(SessionId, Option<&'a dyn AgentTreeLookup>),
+}
+
 impl SearchGuard {
-    // V2 records a configured default only when applied. A V1 fork without
-    // a role cannot be distinguished from an unnamed V1 default after closing.
-    fn restricted(&self, helper: &CodexThreadReading) -> bool {
-        helper
-            .agent_role
-            .as_ref()
-            .is_some_and(|role| self.roles.contains(role))
+    // A message or approval can name a helper not currently loaded. Consult
+    // the node only when the omission could hide an actual exclusion.
+    async fn restricted(
+        &self,
+        helper: &CodexThreadReading,
+        source: RecordedRole<'_>,
+    ) -> Result<bool, CodexError> {
+        let version = helper.multi_agent_version;
+        let reported = helper.agent_role.as_deref();
+        let saved;
+        let recorded = match source {
+            RecordedRole::Known(role) => role,
+            RecordedRole::Lookup(session, lookup)
+                if reported.is_none()
+                    && version == CodexMultiAgentVersion::V1
+                    && self.roles.contains(DEFAULT_ROLE) =>
+            {
+                let id = helper.id.as_ref().ok_or_else(unavailable)?;
+                saved = lookup
+                    .ok_or_else(unavailable)?
+                    .helper_by_subagent_id(session, DESCRIPTOR.provider_id(), id.clone())
+                    .await
+                    .map_err(|_| unavailable())?;
+                saved.as_ref().and_then(|node| node.role.as_deref())
+            }
+            RecordedRole::Lookup(..) => None,
+        };
+        Ok(effective_role(version, reported, recorded)
+            .is_some_and(|role| self.roles.contains(role)))
     }
 
     // A full V1 fork rejects a role. V2 applies an explicit role on either
@@ -158,7 +188,7 @@ impl SearchGuard {
         {
             return Ok(self.roles.contains(role).then_some(Role::Named));
         }
-        if !self.roles.contains(DEFAULT_ROLE) {
+        if !self.roles.contains(DEFAULT_ROLE) || !implicit_v1_default(args) {
             return Ok(None);
         }
         // V1 ignores extra arguments, so a task name alone cannot prove a V2 fork.
@@ -333,7 +363,14 @@ impl SearchCheck {
                 .map_err(|_| unavailable())?
                 .ok_or_else(unavailable)?;
             let helper = read_helper(&connection, &id).await?;
-            if !self.guard.restricted(&helper) {
+            if !self
+                .guard
+                .restricted(
+                    &helper,
+                    RecordedRole::Lookup(input.owner.session_id, lookup),
+                )
+                .await?
+            {
                 return Ok(None);
             }
             if helper.multi_agent_version == CodexMultiAgentVersion::V2 {
@@ -381,14 +418,16 @@ async fn read_helper(
 /// A direct helper takes a local override. A V2 child starts from its own
 /// parent's config even when the resume request supplies overrides. Returns
 /// whether the helper can take direct input. Fails before an unsafe reopen.
-pub(crate) async fn prepare_helper_resume(
+pub(in crate::session) async fn prepare_helper_resume(
     proxy: Option<&CodexProxy>,
     connection: &CodexAppServerConnection,
     thread_id: &str,
-    approved_direct: bool,
+    session: SessionId,
+    target: ReopenTarget<'_>,
     config: &mut Option<Map<String, Value>>,
 ) -> Result<bool, CodexError> {
     let guard = proxy.and_then(|proxy| lock(&proxy.helper_search).clone());
+    let approved_direct = matches!(target, ReopenTarget::ApprovedHelper(_));
     if approved_direct && guard.is_none() {
         return Ok(true);
     }
@@ -396,8 +435,14 @@ pub(crate) async fn prepare_helper_resume(
     if approved_direct && !helper.can_accept_direct_input {
         return Err(unavailable());
     }
+    let role = match target {
+        ReopenTarget::Registered(role) | ReopenTarget::RestoreHelper(role) => {
+            RecordedRole::Known(role)
+        }
+        ReopenTarget::ApprovedHelper(lookup) => RecordedRole::Lookup(session, lookup),
+    };
     if let Some(guard) = guard
-        && guard.restricted(&helper)
+        && guard.restricted(&helper, role).await?
     {
         if helper.can_accept_direct_input {
             disable_web_search(config.get_or_insert_with(Map::new));
