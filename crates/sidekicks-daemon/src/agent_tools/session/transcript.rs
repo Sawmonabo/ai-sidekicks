@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use sidekicks_agent::tools::session::{self, ask, read, search, send, start, update, wait};
+use sidekicks_agent::tools::session::{self, ask, send, start, update};
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::session::tool::{SessionToolUpdate, SessionToolUpdatedPayload};
 use sidekicks_provider::callback_tools::host::CallbackToolPortError;
@@ -17,11 +17,20 @@ use super::remote::Reports;
 use super::{Selected, SessionDirectoryListing, SessionToolExecutor, ToolResult};
 use crate::agent_tools::AgentToolError;
 
+/// The model and the visible transcript can receive different words for the same outcome.
+pub(super) struct SessionReply {
+    /// Full model reply, including any addresses or continuation.
+    pub(super) words: String,
+    /// Visible text for the transcript, Find and copy.
+    pub(super) display: String,
+}
+
 impl SessionToolExecutor {
     /// Start the tool row only for calls made in a hosted session.
     pub(in crate::agent_tools) async fn start_row(
         &self,
         call: &CallbackToolInvocation,
+        waiting: bool,
     ) -> Result<Option<SessionToolUpdatedPayload>, CallbackToolPortError> {
         let name = call.tool_name.as_str();
         if call.terminal.is_some()
@@ -31,7 +40,6 @@ impl SessionToolExecutor {
         {
             return Ok(None);
         }
-        let waiting = wait::registers_wait(name, &call.arguments);
         let row = SessionToolUpdatedPayload {
             run_id: call.run_id,
             tool_call_id: call.tool_call_id.clone(),
@@ -83,31 +91,13 @@ impl SessionToolExecutor {
         Ok(())
     }
 
-    /// Decide before dispatch consumes the arguments. Keep no cursor or output address.
-    pub(in crate::agent_tools) fn position_refusal(
-        call: &CallbackToolInvocation,
-    ) -> Option<&'static str> {
-        let tool = call.tool_name.as_str();
-        if tool == search::DESCRIPTION.name && call.arguments.contains_key("cursor") {
-            Some("Couldn't continue the search")
-        } else if tool == read::DESCRIPTION.name
-            && ["cursor", "around", "output"]
-                .iter()
-                .any(|field| call.arguments.contains_key(*field))
-        {
-            Some("Couldn't read this part of the session")
-        } else {
-            None
-        }
-    }
-
     /// Keep a handler's visible result when its reply to the agent includes extra details.
     pub(in crate::agent_tools) async fn end_row(
         &self,
         call: &CallbackToolInvocation,
         mut row: SessionToolUpdatedPayload,
         outcome: &ToolResult,
-        position_refusal: Option<&str>,
+        waiting: bool,
     ) -> Result<(), CallbackToolPortError> {
         if row.failed {
             return self.write_row(call, row).await;
@@ -116,18 +106,18 @@ impl SessionToolExecutor {
         row.failed = outcome.is_err();
         let result = match outcome {
             Err(AgentToolError::Failed(_)) => "Failed".into(),
-            Err(AgentToolError::Refused(words)) => position_refusal.unwrap_or(words).to_owned(),
+            Err(AgentToolError::Refused(words) | AgentToolError::Denied(words)) => words.clone(),
             // An answer's first line can itself be "Waiting". Only the actual wait
             // remains open for the separate wake-up event.
             Ok(_) if tool == ask::DESCRIPTION.name => return self.write_row(call, row).await,
-            Ok(_) if row.result.as_deref() == Some("Waiting") => return Ok(()),
+            Ok(_) if waiting => return Ok(()),
             Ok(_) if row.result.is_some() => {
                 return self.write_row(call, row).await;
             }
             Ok(_) if tool == start::DESCRIPTION.name => "Started".into(),
             Ok(_) if tool == send::DESCRIPTION.name => "Sent".into(),
             Ok(_) if tool == update::DESCRIPTION.name => "Updated".into(),
-            Ok(words) | Err(AgentToolError::Denied(words)) => words.clone(),
+            Ok(words) => words.clone(),
         };
         record_result(&mut row, &result);
         self.write_row(call, row).await
@@ -208,9 +198,14 @@ impl SessionDirectoryListing {
 
 impl SessionLabels<'_> {
     /// A newly created session or offline destination may not be in the original listing.
-    pub(super) fn label(&self, (id, title): (&str, &str)) -> String {
+    pub(super) fn label(&self, target: (&str, &str)) -> String {
+        self.label_with_id(target, target.0)
+    }
+
+    /// A peer may have a different address for the same identity.
+    pub(super) fn label_with_id(&self, (id, title): (&str, &str), display_id: &str) -> String {
         if self.0.get(title).is_some_and(|only| *only != Some(id)) {
-            format!("{title} · {id}")
+            format!("{title} · {display_id}")
         } else {
             title.to_owned()
         }

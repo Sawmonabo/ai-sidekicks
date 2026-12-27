@@ -264,24 +264,41 @@ impl SessionToolExecutor {
         .await;
         // The session can commit before a checkout, group or receipt fails.
         // A failed title lookup must never replace the original cause or retry creation.
-        if let (Err(_), Some(session), Some(row)) = (&outcome, unaddressed, row.as_mut()) {
-            match self.directory.read_entries().await {
-                Ok(entries) => {
-                    if let Some(target) = entries
-                        .entries
-                        .iter()
-                        .find(|entry| entry.has_record && entry.id == session.text().as_str())
-                    {
-                        let title = entries
-                            .labels(&super::remote::Reports::default())
-                            .label(super::Selected::Local(target).title());
-                        super::transcript::address(row, title);
-                    }
-                }
-                Err(error) => tracing::warn!(%error, "could not read the new session title"),
-            }
+        if let (Err(_), Some(session), Some(row)) = (&outcome, unaddressed, row.as_mut())
+            && let Some(title) = self.created_title(session, &Authority::Tool(call)).await
+        {
+            super::transcript::address(row, title);
         }
         outcome.map_err(|error| prompt_error(created.as_deref(), error, row.as_mut()))
+    }
+
+    /// A committed start can fail before preparation returns its directory entry.
+    /// Scope any disambiguating id to the caller, just as on a successful start.
+    pub(super) async fn created_title(
+        &self,
+        session: SessionId,
+        authority: &Authority<'_>,
+    ) -> Option<String> {
+        let entries = self
+            .directory
+            .read_entries()
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "could not read the new session title");
+            })
+            .ok()?;
+        let target = entries
+            .entries
+            .iter()
+            .find(|entry| entry.has_record && entry.id == session.text().as_str())?;
+        Some(
+            entries
+                .labels(&super::remote::Reports::default())
+                .label_with_id(
+                    super::Selected::Local(target).title(),
+                    &authority.display_id(session).to_string(),
+                ),
+        )
     }
 
     /// Resolve model inheritance at the caller. Never export its account, home or checkout.

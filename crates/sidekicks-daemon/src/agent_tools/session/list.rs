@@ -201,7 +201,7 @@ impl SessionLineReads {
              SELECT facts.id, facts.group_name, facts.last_message,
                     CASE WHEN facts.activity = '{running}' THEN COALESCE(
                       (SELECT CASE WHEN json_valid(event.payload)
-                                   THEN json_extract(event.payload, '$.toolName') END
+                                   THEN coalesce(json_extract(event.payload, '$.toolWord'), 'Tool') END
                          FROM runs
                          JOIN {events} AS event
                            ON event.session_id = runs.session_id AND event.run_id = runs.run_id

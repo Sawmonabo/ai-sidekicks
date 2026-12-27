@@ -66,8 +66,16 @@ pub(super) fn register(
                 }
                 result => result,
             };
+            let name = match (&result, created) {
+                (Err(AgentToolError::Refused(_)), Some(session)) => {
+                    call.check()?;
+                    call.executor.created_title(session, &authority).await
+                }
+                _ => None,
+            };
             peer_result(result, |words| SessionPeerStartResponse::Refused {
                 created,
+                name,
                 words,
             })
         })
@@ -159,18 +167,30 @@ impl SessionToolExecutor {
                 ))
             })?,
         };
+        let mut address = |id: &str, name: &str| {
+            let label = listing.labels(&super::Reports::default()).label((id, name));
+            if let Some(row) = row.as_deref_mut() {
+                super::super::transcript::address(row, label.clone());
+            }
+            label
+        };
         let (created, prepared) = match response {
             SessionPeerStartResponse::Refused {
                 words,
                 created: None,
+                ..
             } => {
                 return Err(AgentToolError::Refused(words));
             }
             SessionPeerStartResponse::Refused {
                 words,
                 created: Some(session),
+                name,
             } => {
                 let scoped = scoped_id(&owner.endpoint.machine, owner.endpoint.key, session);
+                if let Some(name) = name {
+                    address(&scoped.to_string(), &name);
+                }
                 (
                     format!("Session {scoped} created"),
                     Err(AgentToolError::Refused(words)),
@@ -202,12 +222,7 @@ impl SessionToolExecutor {
                         LevelOrigin::CopiedSession { name }
                     }),
                 };
-                let label = listing
-                    .labels(&super::Reports::default())
-                    .label((&started.id, &started.name));
-                if let Some(row) = row.as_deref_mut() {
-                    super::super::transcript::address(row, label.clone());
-                }
+                let label = address(&started.id, &started.name);
                 (started.to_string(), Ok((target, label, *opening)))
             }
         };

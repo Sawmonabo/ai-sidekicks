@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use sidekicks_agent::tools::session::send::{SessionSendArguments, SessionSendResult};
-use sidekicks_agent::tools::session::stop::{SessionStopArguments, not_stopped_self};
+use sidekicks_agent::tools::session::stop::{
+    SessionStopArguments, SessionStopResult, not_stopped_self,
+};
 use sidekicks_agent::tools::session::wait::not_waiting_self;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::Place;
@@ -21,6 +23,7 @@ use sidekicks_workspace::working_folder::read_working_folder;
 use sidekicks_workspace::wsl::{distribution_place, join};
 
 use super::start::Opening;
+use super::transcript::{SessionReply, record_result};
 use super::{
     CallerReference, Selected, SessionDirectoryEntry, SessionDirectoryListing, SessionToolExecutor,
     ToolResult,
@@ -384,7 +387,7 @@ impl SessionToolExecutor {
         listing: &SessionDirectoryListing,
         request: SessionStopArguments,
         origins: StopOrigins,
-        row: Option<&mut SessionToolUpdatedPayload>,
+        mut row: Option<&mut SessionToolUpdatedPayload>,
     ) -> ToolResult {
         let reports = self.reports(call).await?;
         let selected = listing.select(
@@ -393,15 +396,24 @@ impl SessionToolExecutor {
             &request.session,
             CallerReference::Refused(not_stopped_self),
         )?;
-        self.address_row(call, row, listing.labels(&reports).label(selected.title()))
-            .await?;
-        let other = match selected {
-            Selected::Peer(choice) => return choice.stop(call, &origins).await,
-            Selected::Local(other) => other,
+        self.address_row(
+            call,
+            row.as_deref_mut(),
+            listing.labels(&reports).label(selected.title()),
+        )
+        .await?;
+        let reply = match selected {
+            Selected::Peer(choice) => choice.stop(call, &origins).await?,
+            Selected::Local(other) => {
+                drop(reports);
+                self.stop_selected(&super::remote::Authority::Tool(call), other, origins)
+                    .await?
+            }
         };
-        drop(reports);
-        self.stop_selected(&super::remote::Authority::Tool(call), other, origins)
-            .await
+        if let Some(row) = row {
+            record_result(row, &reply.display);
+        }
+        Ok(reply.words)
     }
 
     pub(super) async fn stop_selected(
@@ -409,17 +421,28 @@ impl SessionToolExecutor {
         authority: &super::remote::Authority<'_>,
         other: &SessionDirectoryEntry,
         origins: StopOrigins,
-    ) -> ToolResult {
+    ) -> ToolResult<SessionReply> {
         let messages = Arc::clone(&self.actions.messages);
         let target = other.session_id()?;
         let name = other.label().to_owned();
         authority
             .settle_action(move |cancel| async move {
-                Ok(messages
+                let result = messages
                     .stop(target, origins, name, cancel)
                     .await
-                    .map_err(send_error)?
-                    .to_string())
+                    .map_err(send_error)?;
+                let display = match &result {
+                    SessionStopResult::Stopped { .. } => "Stopped the turn",
+                    SessionStopResult::StartedByPerson { .. } => "Couldn't stop a turn you started",
+                    SessionStopResult::StartedBySession { .. } => {
+                        "Another session started this turn"
+                    }
+                    SessionStopResult::Idle { .. } => "No turn running",
+                };
+                Ok(SessionReply {
+                    words: result.to_string(),
+                    display: display.into(),
+                })
             })
             .await
     }

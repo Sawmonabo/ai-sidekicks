@@ -14,13 +14,13 @@ use sidekicks_contracts::session::peer::list::SessionListState;
 use sidekicks_contracts::session::peer::read::SessionReadArguments;
 use sidekicks_contracts::session::peer::{
     ReportedSession, SessionPeerAnswer, SessionPeerList, SessionPeerListRequest, SessionPeerRead,
-    SessionPeerReadRequest, SessionPeerReadResponse,
+    SessionPeerReadRequest, SessionPeerReply,
 };
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolStanding};
 use sidekicks_std::mutex_lock::lock;
 use tokio::time::timeout_at;
 
-use super::super::read::ReadPage;
+use super::super::transcript::SessionReply;
 use super::{
     AgentToolError, Endpoint, RemoteControl, RemoteGrant, SessionToolExecutor, ToolResult,
 };
@@ -382,14 +382,23 @@ impl Choice {
         &self,
         mut arguments: SessionReadArguments,
         standing: Option<&CallbackToolStanding>,
-    ) -> ToolResult<ReadPage> {
+    ) -> ToolResult<SessionReply> {
         let target = self.session.target;
         arguments.session =
             SessionReference::new(target.session_id.to_string()).map_err(AgentToolError::failed)?;
         let request = SessionPeerReadRequest { target, arguments };
-        match self.query::<SessionPeerRead>(&request, standing).await? {
-            SessionPeerReadResponse::Answer { words, display } => Ok(ReadPage { words, display }),
-            SessionPeerReadResponse::Refused { words } => Err(AgentToolError::Refused(words)),
+        self.reply::<SessionPeerRead>(&request, standing).await
+    }
+
+    /// The selected owner supplies the visible outcome alongside its protocol reply.
+    pub(super) async fn reply<M: Method<Result = SessionPeerReply> + 'static>(
+        &self,
+        request: &M::Params,
+        standing: Option<&CallbackToolStanding>,
+    ) -> ToolResult<SessionReply> {
+        match self.query::<M>(request, standing).await? {
+            SessionPeerReply::Answer { words, display } => Ok(SessionReply { words, display }),
+            SessionPeerReply::Refused { words } => Err(AgentToolError::Refused(words)),
         }
     }
 

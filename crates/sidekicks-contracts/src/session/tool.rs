@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::provider::tool_call::ToolCallId;
 use crate::run::id::RunId;
 use crate::session::messaging::SessionMessageUpdatedPayload;
-use crate::typescript::{Definition, TypeScriptModule};
+use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::integer::SafeInt;
 
 /// A provider call always has a run and call id. A delivery instead requires
@@ -61,6 +61,11 @@ pub struct SessionToolUpdatedPayload {
     pub failed: bool,
 }
 
+ts_constants! {
+    /// The safe subject projected on a verified session opening without a hosted call update.
+    pub const SESSION_TOOL_SUBJECT_PAYLOAD_KEY: &str = "sessionToolSubject";
+}
+
 /// The session tool's transcript fields.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "session/tool",
@@ -69,6 +74,6 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SessionToolUpdatedPayload>(),
         Definition::read::<SessionToolUpdate>(),
     ],
-    constants: &[],
+    constants: TS_CONSTANTS,
     method_tables: &[],
 };

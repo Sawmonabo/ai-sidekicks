@@ -6,9 +6,11 @@ import {
   type ToolCallFailedPayload,
 } from "@ai-sidekicks/contracts/event/declared-variants";
 import { TOOL_CALL_OPENING_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/row";
+import { SESSION_TOOL_SUBJECT_PAYLOAD_KEY } from "@ai-sidekicks/contracts/session/tool";
 import type { TranscriptFile } from "@ai-sidekicks/contracts/transcript/path";
 import type { PublishedText } from "#renderer/lib/text/published.js";
 import { parseInstant } from "#renderer/lib/instant.js";
+import { readWireString } from "#renderer/lib/wire/strings.js";
 import type { PatchLocation, PatchProjection } from "#renderer/registries/inline-cards/registry.js";
 import { formatByteQuantity, formatCount, formatToolDuration } from "#renderer/lib/wire/figures.js";
 import type {
@@ -79,7 +81,12 @@ export function toolRowHeadingOf(row: ProjectedTranscriptRow, isChanging = false
     originalName,
     isFileRead: action?.kind === "fileRead",
     // A provider opening can precede the daemon's verified session titles.
-    argument: label.family === "session" ? (row.sessionTool?.call?.subject ?? "") : argument,
+    argument:
+      label.family === "session"
+        ? (row.sessionTool?.call?.subject ??
+          readWireString(payload[SESSION_TOOL_SUBJECT_PAYLOAD_KEY]) ??
+          "")
+        : argument,
     file,
     cell: action?.notebookCellId,
     patchCall,

@@ -14,7 +14,7 @@ use sidekicks_contracts::event::declared_variants::{
 };
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
-use sidekicks_contracts::provider::tool_call::{ToolCallActionKind, ToolCallId};
+use sidekicks_contracts::provider::tool_call::{AppToolFamily, ToolCallActionKind, ToolCallId};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -30,7 +30,8 @@ use sidekicks_provider::run::delivery::{
     DeliveryBinding, DeliveryOperation, InboundDelivery, LateAppendableRow,
 };
 use sidekicks_provider::tool_call_action::{
-    argument_part, daemon_tool_family, is_own_tool_name, tool_argument_summary, tool_word,
+    argument_part, compose_tool_call_action, daemon_tool_family, is_own_tool_name,
+    tool_argument_summary, tool_word,
 };
 use sidekicks_provider::tool_server_name::{
     DAEMON_DEFERRED_TOOL_SERVER_NAME, DAEMON_TOOL_SERVER_NAME,
@@ -307,7 +308,13 @@ pub(crate) fn read_codex_item_completed_row(
             })
         }
     } else {
-        read_result_body(item)
+        read_result_body(
+            item,
+            payload
+                .action
+                .as_ref()
+                .and_then(|action| action.app_tool_family),
+        )
     };
     let (row, body) = if is_failed {
         (
@@ -458,9 +465,17 @@ fn tool_activity(
     let tool_name = event_text(&name.raw).or_else(|| event_text(item_type(item)?))?;
     let (word, mut action) = read_codex_tool_call_action(item, name.own, line_shells, phase);
     if name.is_daemon
-        && let Some(action) = &mut action
+        && let Some(own) = name.own
     {
-        action.app_tool_family = name.own.and_then(daemon_tool_family);
+        let family = daemon_tool_family(own);
+        // A terminal page can begin at the result. Keep the verified family even
+        // when the completion has nothing new to add to the opening's subject.
+        if family == Some(AppToolFamily::Session) && action.is_none() {
+            action = compose_tool_call_action(ToolCallActionKind::Tool, own);
+        }
+        if let Some(action) = &mut action {
+            action.app_tool_family = family;
+        }
     }
     let mcp_server_label = name.server_label.and_then(argument_part);
     let tool_argument_summary = match item_type(item)? {
@@ -588,11 +603,28 @@ fn read_invocation_member(item: &Map<String, Value>) -> Option<&Value> {
 }
 
 // The output or the result or error a tool returned.
-fn read_result_body(item: &Map<String, Value>) -> Option<String> {
+fn read_result_body(item: &Map<String, Value>, family: Option<AppToolFamily>) -> Option<String> {
     match item_type(item)? {
         COMMAND_EXECUTION_ITEM_TYPE => stringify(item.get("aggregatedOutput")),
         MCP_TOOL_CALL_ITEM_TYPE => {
-            stringify(read_present_member(item, "error").or_else(|| item.get("result")))
+            if let Some(error) = read_present_member(item, "error") {
+                return stringify(Some(error));
+            }
+            let result = item.get("result")?;
+            // Our session server sends its entire reply in one text block. Keep
+            // the literal output (including addresses and cursors) so live and
+            // recorded reads number and page the same bytes as the answer.
+            if family == Some(AppToolFamily::Session)
+                && let Some(result) = result.as_object()
+                && read_present_member(result, "structuredContent").is_none()
+                && let Some(content) = result.get("content").and_then(Value::as_array)
+                && let [block] = content.as_slice()
+                && block.get("type").and_then(Value::as_str) == Some("text")
+                && let Some(text) = block.get("text").and_then(Value::as_str)
+            {
+                return Some(text.to_owned());
+            }
+            stringify(Some(result))
         }
         DYNAMIC_TOOL_CALL_ITEM_TYPE => stringify(item.get("contentItems")),
         WEB_SEARCH_ITEM_TYPE => stringify(item.get("results")),

@@ -14,13 +14,14 @@ use sidekicks_contracts::session::peer::send::PeerReceipt;
 use sidekicks_contracts::session::peer::{
     ReportedSession, SessionPeerAnswer, SessionPeerFileWrite, SessionPeerList,
     SessionPeerListRequest, SessionPeerListResponse, SessionPeerRead, SessionPeerReadRequest,
-    SessionPeerReadResponse, SessionPeerReceipt, SessionPeerSend,
+    SessionPeerReceipt, SessionPeerReply, SessionPeerSend,
 };
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationError};
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 use tokio_util::sync::CancellationToken;
 
+use super::transcript::SessionReply;
 use super::{AgentToolError, SessionMessageService, SessionToolExecutor, ToolResult, list, read};
 use crate::hosted_account::{HostedSignIn, RemoteGrant};
 use crate::orchestration::session_directory::SessionDirectoryListing;
@@ -136,18 +137,15 @@ pub(crate) fn register(
         }))
     })?;
     peers.method::<SessionPeerRead>(builder, |call, request| {
-        Box::pin(async move {
-            peer_result(
-                call.executor.read_local(request).await.map(|page| {
-                    SessionPeerReadResponse::Answer {
-                        words: page.words,
-                        display: page.display,
-                    }
-                }),
-                |words| SessionPeerReadResponse::Refused { words },
-            )
-        })
+        Box::pin(async move { reply(call.executor.read_local(request).await) })
     })
+}
+
+fn reply(result: ToolResult<SessionReply>) -> Result<SessionPeerReply, HandlerError> {
+    peer_result(
+        result.map(|SessionReply { words, display }| SessionPeerReply::Answer { words, display }),
+        |words| SessionPeerReply::Refused { words },
+    )
 }
 
 impl Peers {
@@ -339,7 +337,7 @@ impl SessionToolExecutor {
         })
     }
 
-    async fn read_local(&self, request: SessionPeerReadRequest) -> ToolResult<read::ReadPage> {
+    async fn read_local(&self, request: SessionPeerReadRequest) -> ToolResult<SessionReply> {
         let unavailable = || {
             AgentToolError::Refused("This conversation is unavailable. List sessions again.".into())
         };

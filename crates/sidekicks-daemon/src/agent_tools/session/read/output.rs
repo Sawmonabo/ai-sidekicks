@@ -23,7 +23,7 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::SessionEventReads;
 
 use super::{
-    READ_PAGE_MAX_BYTES, ReadPage, SessionReading, changed_files_text, is_patch_body,
+    READ_PAGE_MAX_BYTES, SessionReading, SessionReply, changed_files_text, is_patch_body,
     message_text_of, page_cut,
 };
 use crate::agent_tools::AgentToolError;
@@ -85,11 +85,11 @@ struct LineSelection<'search> {
     search: Option<&'search str>,
 }
 
-// A page's numbered model text, optionally paired with the exact answer slices
-// after the provider introduction. Only the original body determines its cursor.
+// A numbered model page paired with the selected visible lines. Only the
+// original body determines which lines fit and where the next page starts.
 struct NumberedPage {
     lines: Vec<String>,
-    answer: Option<Vec<String>>,
+    display: Option<String>,
     next: Option<LineCursor>,
 }
 
@@ -164,7 +164,7 @@ impl SessionReading<'_> {
         lines: Option<LineRange>,
         search: Option<&str>,
         cursor: Option<&PageCursor>,
-    ) -> Result<ReadPage, AgentToolError> {
+    ) -> Result<SessionReply, AgentToolError> {
         let from = match cursor {
             None => LineCursor {
                 line: 1,
@@ -200,19 +200,15 @@ impl SessionReading<'_> {
         let tool = self
             .visible_session_tool(output, kind, payload, inline)
             .await?;
-        let answer_start = match &tool {
-            Some(NestedToolText::Answer { start }) => Some(*start),
-            _ => None,
-        };
         let page = self
-            .numbered_page(output, inline, &from, lines, search, answer_start)
+            .numbered_page(output, inline, &from, lines, search, tool.as_ref())
             .await?;
         let empty = || match search {
             Some(_) => "No matching lines",
             None => "No lines in this range",
         };
         if page.lines.is_empty() {
-            return Ok(ReadPage {
+            return Ok(SessionReply {
                 words: if search.is_some() {
                     no_matching_lines(output)
                 } else {
@@ -222,22 +218,9 @@ impl SessionReading<'_> {
             });
         }
         let mut words = page.lines.join("\n");
-        let selected = match tool {
-            Some(NestedToolText::Display(display)) => {
-                // A provider wrapper can change both byte counts and line breaks.
-                // Run the same selection over the authoritative visible text alone.
-                let at = display_cursor(&from, &display);
-                Some(
-                    self.numbered_page(output, Some(&display), &at, lines, search, None)
-                        .await?
-                        .lines,
-                )
-            }
-            _ => page.answer,
-        };
-        let display = match selected {
-            Some(lines) if lines.is_empty() => empty().into(),
-            Some(lines) => lines.join("\n"),
+        let display = match page.display {
+            Some(text) if text.is_empty() => empty().into(),
+            Some(text) => text,
             None => words.clone(),
         };
         if let Some(next) = page.next {
@@ -246,7 +229,7 @@ impl SessionReading<'_> {
                 &self.line_cursor(output, &next),
             ));
         }
-        Ok(ReadPage { words, display })
+        Ok(SessionReply { words, display })
     }
 
     async fn numbered_page(
@@ -256,7 +239,7 @@ impl SessionReading<'_> {
         from: &LineCursor,
         lines: Option<LineRange>,
         search: Option<&str>,
-        answer_start: Option<u64>,
+        tool: Option<&NestedToolText>,
     ) -> Result<NumberedPage, AgentToolError> {
         let not_found = || AgentToolError::Refused(output_not_found(output, &self.name));
         let (first, last) = match lines {
@@ -272,7 +255,13 @@ impl SessionReading<'_> {
             }
         };
         let mut pieces: Vec<String> = Vec::new();
-        let mut answer = answer_start.map(|_| Vec::new());
+        let mut display = tool.map(|_| String::new());
+        // A heading or status is a replacement for the source row. Its
+        // characters never share the byte positions of the original JSON.
+        let mut summary = match tool {
+            Some(NestedToolText::Display(text)) => Some((1_u64..).zip(text.lines())),
+            _ => None,
+        };
         let mut length = 0;
         let mut goes_on_at: Option<LineCursor> = None;
         // Takes one numbered line, or the page of a line that holds the search, answering whether
@@ -280,7 +269,8 @@ impl SessionReading<'_> {
         let mut each = |line: BodyLine<'_>| {
             let label = line_label(line.number, line.is_continued);
             let piece_length = label.len() + line.text.len();
-            if !pieces.is_empty() && length + piece_length > READ_PAGE_MAX_BYTES {
+            let separator = usize::from(!pieces.is_empty());
+            if !pieces.is_empty() && length + separator + piece_length > READ_PAGE_MAX_BYTES {
                 goes_on_at = Some(LineCursor {
                     line: line.number,
                     offset: line.start,
@@ -299,13 +289,28 @@ impl SessionReading<'_> {
             };
             let text = &line.text[..shown];
             pieces.push(format!("{label}{text}"));
-            if let (Some(answer), Some(start)) = (&mut answer, answer_start) {
-                let skip = start.saturating_sub(line.start);
-                if let Ok(skip) = usize::try_from(skip)
-                    && let Some(visible) = text.get(skip..)
-                    && (skip == 0 || search.is_none_or(|term| line.text[skip..].contains(term)))
-                {
-                    answer.push(format!("{label}{visible}"));
+            if let Some(display) = &mut display {
+                match tool {
+                    Some(NestedToolText::Answer { start }) => {
+                        let skip = start.saturating_sub(line.start);
+                        if let Ok(skip) = usize::try_from(skip)
+                            && let Some(visible) = text.get(skip..)
+                            && (skip == 0
+                                || search.is_none_or(|term| line.text[skip..].contains(term)))
+                        {
+                            append_visible(display, &label, visible);
+                        }
+                    }
+                    Some(NestedToolText::Display(_)) if !line.is_continued => {
+                        if let Some((_, visible)) = summary
+                            .as_mut()
+                            .and_then(|lines| lines.find(|(number, _)| *number == line.number))
+                            && search.is_none_or(|term| visible.contains(term))
+                        {
+                            append_visible(display, &label, visible);
+                        }
+                    }
+                    _ => {}
                 }
             }
             if shown < line.text.len() {
@@ -316,7 +321,7 @@ impl SessionReading<'_> {
                 });
                 return false;
             }
-            length += piece_length;
+            length += separator + piece_length;
             true
         };
         let selection = LineSelection {
@@ -334,9 +339,24 @@ impl SessionReading<'_> {
             ControlFlow::Continue(()) => body_lines.finish(&mut each),
             ControlFlow::Break(()) => {}
         }
+        // A whole short invocation can have several visible lines, for
+        // example a question with line breaks in a single JSON string.
+        if from.offset == 0
+            && lines.is_none()
+            && search.is_none()
+            && goes_on_at.is_none()
+            && let (Some(remaining), Some(display)) = (summary, &mut display)
+        {
+            for (number, visible) in remaining {
+                if display.len() >= READ_PAGE_MAX_BYTES {
+                    break;
+                }
+                append_visible(display, &line_label(number, false), visible);
+            }
+        }
         Ok(NumberedPage {
             lines: pieces,
-            answer,
+            display,
             next: goes_on_at,
         })
     }
@@ -369,7 +389,7 @@ impl SessionReading<'_> {
         &self,
         output: &str,
         offset: u64,
-    ) -> Result<ReadPage, AgentToolError> {
+    ) -> Result<SessionReply, AgentToolError> {
         let not_found = || AgentToolError::Refused(output_not_found(output, &self.name));
         let changed = if let Some(row) = &self.terminal_output {
             changed_files_text(row.kind.as_str(), &row.payload)?
@@ -392,7 +412,9 @@ impl SessionReading<'_> {
             })?;
         let room = READ_PAGE_MAX_BYTES - CHANGED_FILES_GOING_ON.len();
         if rest.len() <= room {
-            return Ok(ReadPage::plain(format!("{CHANGED_FILES_GOING_ON}{rest}")));
+            return Ok(SessionReply::plain(format!(
+                "{CHANGED_FILES_GOING_ON}{rest}"
+            )));
         }
         let shown = rest.floor_char_boundary(room);
         let next = LineCursor {
@@ -400,7 +422,7 @@ impl SessionReading<'_> {
             offset: offset + byte_count(shown),
             place: LinePlace::ChangedFiles,
         };
-        Ok(ReadPage::with_cursor(
+        Ok(SessionReply::with_cursor(
             format!("{CHANGED_FILES_GOING_ON}{}", &rest[..shown]),
             &self.line_cursor(output, &next),
         ))
@@ -489,28 +511,19 @@ impl SessionReading<'_> {
     }
 }
 
-// Use the requested line even if the provider introduced extra bytes. Inside
-// a long line, stay on a character boundary and never wrap back to page one.
-fn display_cursor(from: &LineCursor, display: &str) -> LineCursor {
-    let start = if from.line == 1 {
-        0
-    } else {
-        display
-            .match_indices('\n')
-            .nth(usize::try_from(from.line - 2).unwrap_or(usize::MAX))
-            .map_or(display.len(), |(offset, _)| offset + 1)
+// The visible equivalent of one selected line can be longer than the
+// original. Keep the display bounded without issuing another cursor.
+fn append_visible(display: &mut String, label: &str, text: &str) {
+    let separator = usize::from(!display.is_empty());
+    let Some(room) = READ_PAGE_MAX_BYTES.checked_sub(display.len() + label.len() + separator)
+    else {
+        return;
     };
-    let offset = if from.place == LinePlace::Inside {
-        let byte = usize::try_from(from.offset).unwrap_or(usize::MAX);
-        display.floor_char_boundary(byte).max(start)
-    } else {
-        start
-    };
-    LineCursor {
-        line: from.line,
-        offset: byte_count(offset),
-        place: from.place,
+    if separator > 0 {
+        display.push('\n');
     }
+    display.push_str(label);
+    display.push_str(&text[..text.floor_char_boundary(room)]);
 }
 
 // The place and the tag a cursor's text names; `None` for text that names none.

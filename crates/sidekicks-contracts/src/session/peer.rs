@@ -107,12 +107,12 @@ pub struct SessionPeerReadRequest {
     pub arguments: read::SessionReadArguments,
 }
 
-/// A read keeps addresses and continuation tokens out of the visible transcript.
+/// A tool whose transcript differs from the answer to the calling model.
 #[derive(Debug, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
-pub enum SessionPeerReadResponse {
-    /// Two views of the same page, cut at the same source position.
+pub enum SessionPeerReply {
+    /// Two views of the same result.
     Answer {
         /// The full model reply, including its continuation.
         words: String,
@@ -157,7 +157,7 @@ methods! {
         SessionPeerRead = query "session.peer.read" {
             mutating: false,
             params: SessionPeerReadRequest,
-            result: SessionPeerReadResponse,
+            result: SessionPeerReply,
             refusals: [MachinePermissionDenied],
         },
         /// Ask a read-only copy on the computer owning the selected session.
@@ -206,7 +206,7 @@ methods! {
         SessionPeerStop = mutation "session.peer.stop" {
             mutating: true,
             params: stop::SessionPeerStopRequest,
-            result: SessionPeerAnswer,
+            result: SessionPeerReply,
             refusals: [MachinePermissionDenied],
         },
         /// Observe the turn selected on the session's owner.
@@ -275,7 +275,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SessionPeerListRequest>(),
         Definition::read::<SessionPeerListResponse>(),
         Definition::read::<SessionPeerReadRequest>(),
-        Definition::read::<SessionPeerReadResponse>(),
+        Definition::read::<SessionPeerReply>(),
         Definition::read::<SessionPeerAnswer>(),
         Definition::read::<send::PeerRoute>(),
         Definition::read::<send::PeerMessage>(),

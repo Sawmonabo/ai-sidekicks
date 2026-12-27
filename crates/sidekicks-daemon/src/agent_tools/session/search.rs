@@ -49,13 +49,26 @@ pub(crate) async fn search_sessions(
     executor: &SessionToolExecutor,
     call: &CallbackToolInvocation,
     arguments: SessionSearchArguments,
-    row: Option<&mut sidekicks_contracts::session::tool::SessionToolUpdatedPayload>,
+    mut row: Option<&mut sidekicks_contracts::session::tool::SessionToolUpdatedPayload>,
 ) -> ToolResult {
-    tokio::select! {
+    let cursor = arguments.cursor.clone();
+    let result = tokio::select! {
         biased;
         () = discovery::until_lost(call.standing.as_ref()) => Err(AgentToolError::Denied(CallbackToolStanding::REFUSAL.into())),
-        result = combined(executor, call, arguments, row) => result,
+        result = combined(executor, call, arguments, row.as_deref_mut()) => result,
+    };
+    // Either the combined search or the selected owner can refuse its own cursor.
+    if let (Some(row), Some(cursor), Err(AgentToolError::Refused(words))) = (row, cursor, &result)
+        && (cursor_unknown(cursor.as_str()) == *words
+            || cursor
+                .as_str()
+                .split_once(':')
+                .is_some_and(|(_, inner)| cursor_unknown(inner) == *words))
+    {
+        row.failed = true;
+        super::transcript::record_result(row, "Couldn't continue the search");
     }
+    result
 }
 
 enum Source<'a> {

@@ -11,8 +11,8 @@ use rusqlite::params;
 use serde_json::{Map, Value};
 use sidekicks_agent::tools::session::more_trailer;
 use sidekicks_agent::tools::session::read::{
-    Include, SessionReadArguments, nothing_yet, position_unknown, rest_of_changed_files,
-    rest_of_row, terminal_history_unavailable,
+    Include, SessionReadArguments, nothing_yet, output_not_found, position_unknown,
+    rest_of_changed_files, rest_of_row, terminal_history_unavailable,
 };
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::session::event_cursor::{EventCursor, encode_event_cursor};
@@ -34,6 +34,7 @@ use sidekicks_store::transcript::whole_patch::{
     PATCH_OUTPUT_PAYLOAD_KEY, has_patch_files, named_patches,
 };
 
+use super::transcript::SessionReply;
 use crate::agent_tools::AgentToolError;
 use crate::agent_tools::session::read::output::{LineCursor, LineCursorKey, LinePlace};
 use crate::orchestration::session_directory::{CallerReference, SessionDirectory};
@@ -53,15 +54,14 @@ struct SessionReading<'read> {
     terminal_output: Option<TerminalRow>,
 }
 
-/// One bounded read. Only the model receives tool addresses and pagination instructions.
-pub(super) struct ReadPage {
-    /// Original reply with addresses and the cursor for the next page.
-    pub(super) words: String,
-    /// Visible transcript text from the same source rows.
-    pub(super) display: String,
-}
+impl SessionReply {
+    fn empty(name: &str) -> Self {
+        Self {
+            words: nothing_yet(name),
+            display: "No messages yet".into(),
+        }
+    }
 
-impl ReadPage {
     fn plain(text: String) -> Self {
         Self {
             display: text.clone(),
@@ -174,16 +174,36 @@ pub(in crate::agent_tools) async fn read_session(
     } else {
         None
     };
+    // Only a refusal naming a protocol position needs different display text.
+    // Selection and availability failures retain their own explanation.
+    let (_, name) = selected.title();
+    let unknown = arguments
+        .cursor
+        .as_ref()
+        .map(|token| token.as_str())
+        .or_else(|| arguments.around.as_ref().map(|hit| hit.as_str()))
+        .map(|token| position_unknown(token, name));
+    let missing = arguments
+        .output
+        .as_ref()
+        .map(|id| output_not_found(id.as_str(), name));
     let result = match selected {
         super::Selected::Peer(choice) => choice.read(arguments, standing).await,
         super::Selected::Local(target) => {
             read_selected(directory, sessions, cursor_key, target, arguments).await
         }
     };
-    if let Ok(page) = &result
-        && let Some(row) = activity.and_then(|activity| activity.row)
-    {
-        super::transcript::record_result(row, &page.display);
+    if let Some(row) = activity.and_then(|activity| activity.row) {
+        match &result {
+            Ok(page) => super::transcript::record_result(row, &page.display),
+            Err(AgentToolError::Refused(words))
+                if unknown.as_ref() == Some(words) || missing.as_ref() == Some(words) =>
+            {
+                row.failed = true;
+                super::transcript::record_result(row, "Couldn't read this part of the session");
+            }
+            Err(_) => {}
+        }
     }
     result.map(|page| page.words)
 }
@@ -195,7 +215,7 @@ pub(super) async fn read_selected(
     cursor_key: &LineCursorKey,
     target: &super::SessionDirectoryEntry,
     arguments: SessionReadArguments,
-) -> Result<ReadPage, AgentToolError> {
+) -> Result<SessionReply, AgentToolError> {
     let name = target.label().to_owned();
     let include = arguments
         .include
@@ -268,7 +288,7 @@ pub(super) async fn read_selected(
         (reading.read_latest_turns(turns).await?, None)
     };
     if rows.is_empty() {
-        return Ok(ReadPage::plain(nothing_yet(&reading.name)));
+        return Ok(SessionReply::empty(&reading.name));
     }
     reading
         .render(
@@ -398,7 +418,7 @@ impl SessionReading<'_> {
         rows: impl IntoIterator<Item = (Option<RowParts<'row>>, String)>,
         shown: &ShownRows,
         continues_after: Option<String>,
-    ) -> Result<ReadPage, AgentToolError> {
+    ) -> Result<SessionReply, AgentToolError> {
         let mut pieces: Vec<String> = Vec::new();
         let mut display = String::new();
         let mut length = 0;
@@ -433,11 +453,15 @@ impl SessionReading<'_> {
                         .await?
                     {
                         Some(NestedToolText::Display(text)) => Some(text),
-                        Some(NestedToolText::Answer { start }) => Some(
-                            self.body_of(&parts, start)
-                                .await?
-                                .unwrap_or_else(|| "Output unavailable".into()),
-                        ),
+                        // A large result contributes only its size to this turn.
+                        // Its answer is selected by the subsequent output read.
+                        Some(NestedToolText::Answer { start }) => inline.map(|body| {
+                            usize::try_from(start)
+                                .ok()
+                                .and_then(|offset| body.get(offset..))
+                                .unwrap_or("Output unavailable")
+                                .to_owned()
+                        }),
                         None => None,
                     };
                     let visible = session_tool
@@ -459,9 +483,9 @@ impl SessionReading<'_> {
             pieces.push(more_trailer(cursor.as_str()));
         }
         if pieces.is_empty() {
-            return Ok(ReadPage::plain(nothing_yet(&self.name)));
+            return Ok(SessionReply::empty(&self.name));
         }
-        Ok(ReadPage {
+        Ok(SessionReply {
             words: pieces.join("\n"),
             display,
         })
@@ -587,7 +611,7 @@ impl SessionReading<'_> {
             }),
         };
         if event_type == SessionEventType::AgentMessageSent.as_str() {
-            let body = self.body_of(parts, 0).await?;
+            let body = self.body_of(parts).await?;
             return Ok(Some(lines_after("answer: ", &body.unwrap_or_default())));
         }
         if shown.is_answer_only {
@@ -664,21 +688,14 @@ impl SessionReading<'_> {
 
     // A row's body as far as a page shows it: the one its row carries, or a large one read part
     // by part until it runs past a page.
-    async fn body_of(
-        &self,
-        parts: &RowParts<'_>,
-        start: u64,
-    ) -> Result<Option<String>, AgentToolError> {
+    async fn body_of(&self, parts: &RowParts<'_>) -> Result<Option<String>, AgentToolError> {
         match parts.content {
-            RowContent::Available(body) => Ok(usize::try_from(start)
-                .ok()
-                .and_then(|start| body.get(start..))
-                .map(str::to_owned)),
+            RowContent::Available(body) => Ok(Some(body.to_owned())),
             RowContent::Unavailable => Ok(None),
             RowContent::Large(_) => {
                 let mut body = String::new();
                 let read = self
-                    .read_body_parts(parts.id, start, |part| {
+                    .read_body_parts(parts.id, 0, |part| {
                         body.push_str(part);
                         if body.len() > READ_PAGE_MAX_BYTES {
                             ControlFlow::Break(())

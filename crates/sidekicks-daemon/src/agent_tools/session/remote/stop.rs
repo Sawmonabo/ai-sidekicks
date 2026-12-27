@@ -9,7 +9,7 @@ use sidekicks_ipc::registry::{MethodRegistryBuilder, RegistrationError};
 use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
 
 use super::directory::{Choice, unavailable};
-use super::{Peers, ToolResult, answer};
+use super::{Peers, SessionReply, ToolResult, reply};
 use crate::agent_tools::session::{acting_level, send::send_error};
 use crate::orchestration::session_messages::states::StopOrigins;
 
@@ -18,9 +18,9 @@ impl Choice {
         &self,
         call: &CallbackToolInvocation,
         origins: &StopOrigins,
-    ) -> ToolResult {
+    ) -> ToolResult<SessionReply> {
         acting_level(call)?;
-        self.answer::<SessionPeerStop>(
+        self.reply::<SessionPeerStop>(
             &SessionPeerStopRequest {
                 source: call.session_id,
                 target: self.session.target,
@@ -41,7 +41,7 @@ pub(super) fn register(
             let authority = call.authority();
             let listing = call.listing().await?;
             let Some(target) = listing.selected(request.target) else {
-                return answer(Err(unavailable()));
+                return reply(Err(unavailable()));
             };
             let origins = match call
                 .executor
@@ -51,9 +51,9 @@ pub(super) fn register(
                 .await
             {
                 Ok(origins) => origins,
-                Err(error) => return answer(Err(send_error(error))),
+                Err(error) => return reply(Err(send_error(error))),
             };
-            answer(
+            reply(
                 call.executor
                     .stop_selected(&authority, target, origins)
                     .await,

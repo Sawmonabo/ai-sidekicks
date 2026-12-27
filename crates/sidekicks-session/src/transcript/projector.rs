@@ -16,8 +16,11 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::event::envelope::EventEnvelope;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::{SessionEvent, SessionEventReadError};
+use sidekicks_contracts::jsonrpc::byte_length::fits_budget;
+use sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES;
 use sidekicks_contracts::session::event_cursor::encode_event_cursor;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::tool::SESSION_TOOL_SUBJECT_PAYLOAD_KEY;
 use sidekicks_contracts::transcript::content::TranscriptRowContent;
 use sidekicks_contracts::transcript::limits::TRANSCRIPT_ROW_BODY_INLINE_MAX_BYTES;
 use sidekicks_contracts::transcript::row::{
@@ -27,6 +30,7 @@ use sidekicks_contracts::transcript::row::{
 use sidekicks_contracts::wire::instant::{NotAnInstant, WireInstant};
 use sidekicks_contracts::wire::integer::count_bound;
 use sidekicks_store::database::stored_column::json_object_column;
+use sidekicks_store::events::content::codec::stored_body_place_sql;
 use sidekicks_store::events::session::read::{
     MalformedStoredEventError, MalformedStoredEventFault, SessionEventReads, readable_event_sql,
     session_read_bound,
@@ -40,6 +44,7 @@ use crate::agents::projection::is_refused_account_move;
 use crate::messaging::exchanges::ended_exchange_sql;
 use crate::transcript::block_cut::{BlockParse, prose_body_of, with_block_starts};
 use crate::transcript::task_list_call::is_task_list_call;
+use crate::transcript::tool::{imported_subject, stored_subject};
 use crate::transcript::turn_attribution::{
     RunEventAttribution, RunTurnReads, SessionTurnAttribution, TurnAttributionError,
 };
@@ -206,10 +211,64 @@ fn is_exchange_interruption(
     )
 }
 
-// A paused receiver kept the words in its earlier queue event. That event may
-// be outside this window. Resolve only the same endpoint's readable prior body.
-fn row_payload(reader: &Connection, event: &EventEnvelope) -> rusqlite::Result<Map<String, Value>> {
+// A terminal import has no hosted call update. Keep the original input for
+// the model and expose only the same subject as Find and a nested read.
+fn invocation_subject(
+    reader: &Connection,
+    event: &EventEnvelope,
+    content: &TranscriptRowContent,
+) -> rusqlite::Result<String> {
+    match content {
+        TranscriptRowContent::Available { body, .. } => Ok(imported_subject(body.as_str())),
+        TranscriptRowContent::Large { .. } => {
+            static INPUT: LazyLock<String> = LazyLock::new(|| {
+                format!(
+                    "SELECT {} FROM session_events AS opening
+                      WHERE opening.session_id = ?1 AND opening.id = ?2",
+                    stored_body_place_sql("opening")
+                )
+            });
+            reader.prepare_cached(&INPUT)?.query_row(
+                [event.session_id.text().as_str(), event.id.as_str()],
+                |row| stored_subject(reader, row, 0),
+            )
+        }
+        TranscriptRowContent::Unavailable { .. } => Ok(String::new()),
+    }
+}
+
+// A projected row can recover visible text without changing the event log.
+fn row_payload(
+    reader: &Connection,
+    event: &EventEnvelope,
+    content: &TranscriptRowContent,
+) -> rusqlite::Result<Map<String, Value>> {
     let mut payload = event.payload.clone();
+    if event.event_type.as_str() == SessionEventType::AgentToolCallInvoked.as_str()
+        && payload
+            .get("action")
+            .and_then(|action| action.get("appToolFamily"))
+            .and_then(Value::as_str)
+            == Some("session")
+    {
+        let subject = invocation_subject(reader, event, content)?;
+        // Leave space for the inline body and the row's envelope on this page.
+        if !subject.is_empty()
+            && fits_budget(
+                &(&payload, &subject),
+                PAGE_MAX_BYTES - TRANSCRIPT_ROW_BODY_INLINE_MAX_BYTES,
+            )
+            .is_ok()
+        {
+            payload.insert(
+                SESSION_TOOL_SUBJECT_PAYLOAD_KEY.into(),
+                Value::String(subject),
+            );
+        }
+        return Ok(payload);
+    }
+    // A paused receiver kept the words in its earlier queue event. That event may
+    // be outside this window. Resolve only the same endpoint's readable prior body.
     if event.event_type.as_str() != SessionEventType::SessionToolUpdated.as_str()
         || payload.contains_key("content")
         || !matches!(
@@ -285,10 +344,10 @@ fn row_of(
             timestamp,
             child_run_summary: None,
             omitted_patches,
+            payload: row_payload(reader, event, &content)?,
             content,
             category: event.category,
             event_type: event.event_type.0.clone(),
-            payload: row_payload(reader, event)?,
         }));
     };
     Ok(match rollback {
@@ -320,6 +379,7 @@ fn row_of(
             timestamp,
             child_run_summary: None,
             omitted_patches,
+            payload: row_payload(reader, event, &content)?,
             content,
             category: event.category,
             event_type: event.event_type.0.clone(),
@@ -328,7 +388,6 @@ fn row_of(
             epoch: stamp.epoch,
             superseded: stamp.superseded,
             unseen: stamp.unseen,
-            payload: row_payload(reader, event)?,
         }),
     })
 }

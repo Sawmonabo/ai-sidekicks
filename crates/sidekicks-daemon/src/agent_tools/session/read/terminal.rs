@@ -3,7 +3,7 @@
 //! cannot silently change the text behind a line cursor.
 
 use sidekicks_agent::tools::session::read::{
-    Include, SessionReadArguments, nothing_yet, output_not_found, position_unknown,
+    Include, SessionReadArguments, output_not_found, position_unknown,
 };
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::transcript::limits::TRANSCRIPT_ROW_BODY_INLINE_MAX_BYTES;
@@ -11,7 +11,7 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::import::ConversationReader;
 use sidekicks_provider::driver::import::terminal::{TerminalRead, TerminalRow, TurnPosition};
 
-use super::{ReadPage, RowContent, RowParts, SessionReading, ShownRows};
+use super::{RowContent, RowParts, SessionReading, SessionReply, ShownRows};
 use crate::agent_tools::AgentToolError;
 
 const PREFIX: &str = "t.";
@@ -57,7 +57,7 @@ impl SessionReading<'_> {
         reader: &dyn ConversationReader,
         arguments: SessionReadArguments,
         mut shown: ShownRows,
-    ) -> Result<ReadPage, AgentToolError> {
+    ) -> Result<SessionReply, AgentToolError> {
         let output = arguments.output.as_ref().map(FreeFormText::as_str);
         let token = output.or_else(|| arguments.cursor.as_ref().map(|cursor| cursor.as_str()));
         let refused = || match output {
@@ -116,7 +116,7 @@ impl SessionReading<'_> {
             return if token.is_some() {
                 Err(refused())
             } else {
-                Ok(ReadPage::plain(nothing_yet(&self.name)))
+                Ok(SessionReply::empty(&self.name))
             };
         };
         if let Some(output) = output {

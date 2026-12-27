@@ -428,10 +428,36 @@ fn with_subject(word: &str, subject: &str) -> String {
 /// A verified imported session tool has no local call update. Only the same
 /// visible fields as a live invocation are safe to recover from its arguments.
 pub fn imported_heading(word: &str, input: &str) -> String {
-    match serde_json::from_str::<Map<String, Value>>(input) {
-        Ok(arguments) => with_subject(word, &session_subject(&arguments)),
-        Err(_) => word.to_owned(),
+    with_subject(word, &imported_subject(input))
+}
+
+/// Malformed input supplies no subject, even when the tool itself is verified.
+pub(super) fn imported_subject(input: &str) -> String {
+    serde_json::from_str::<Map<String, Value>>(input)
+        .map(|arguments| session_subject(&arguments))
+        .unwrap_or_default()
+}
+
+/// Only a verified opening can supply a subject. Imported requests can
+/// exceed the inline limit, but no read should decode an unbounded input.
+pub(super) fn stored_subject(
+    reader: &Connection,
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<String> {
+    if let Some(body) = StoredBodyPlace::read(row, column)?
+        && body
+            .content_length
+            .is_some_and(|length| length <= PAGE_MAX_BYTES as u64)
+    {
+        let mut input = String::new();
+        let _ = body.stream_column(reader, column, |frame| {
+            input.push_str(frame);
+            ControlFlow::<()>::Continue(())
+        })?;
+        return Ok(imported_subject(&input));
     }
+    Ok(String::new())
 }
 
 impl SessionText {
@@ -446,19 +472,10 @@ impl SessionText {
         if let Some(subject) = &self.subject {
             return Ok(with_subject(&self.word, subject));
         }
-        if let Some(body) = StoredBodyPlace::read(row, column)?
-            && body
-                .content_length
-                .is_some_and(|length| length <= PAGE_MAX_BYTES as u64)
-        {
-            let mut input = String::new();
-            let _ = body.stream_column(reader, column, |frame| {
-                input.push_str(frame);
-                ControlFlow::<()>::Continue(())
-            })?;
-            return Ok(imported_heading(&self.word, &input));
-        }
-        Ok(self.word.clone())
+        Ok(with_subject(
+            &self.word,
+            &stored_subject(reader, row, column)?,
+        ))
     }
 
     /// Visible result and expanded body, preserving blank lines in the answer.

@@ -202,6 +202,14 @@ pub enum SessionPeerStartResponse {
         )]
         #[schemars(with = "SessionId")]
         created: Option<SessionId>,
+        /// The committed title, when the owner could still read the creation.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "String")]
+        name: Option<String>,
         /// The owner's explanation.
         words: String,
     },
