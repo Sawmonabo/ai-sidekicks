@@ -1,19 +1,11 @@
-//! The drain of the export register's hand-off, which only routes: each completed response taken
-//! to the session holding its thread on its own launch, to the session its launch streamed it for
-//! before the thread moved to another launch, or to its copy's filing; anything that waits on
-//! Codex (a walk off the stream, a retry of kept responses, a copy's filing, a read of the
-//! launch's rollout files while its export is absent) goes to the work queue of its own launch,
-//! whose task runs it, so one launch's hang stalls no other. A response on a thread another
-//! launch streams that its own launch never filed there is filed on no other launch's session; it,
-//! and one that the daemon's stop, an ended service or launch, or a full queue leaves unrouted, or
-//! that no session takes, is charged through its own launch's charge as its account's spend
-//! outside any session.
+//! Route exports within their authenticated launch. A late handover keeps
+//! its session even when that session moved or released its queue. Each
+//! launch's task walks helper ancestry and follows its rollout files.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_std::mutex_lock::lock;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio_util::sync::CancellationToken;
@@ -30,7 +22,7 @@ use crate::telemetry::placement::{
     take_kept_buckets,
 };
 use crate::telemetry::rollouts::fallback::{
-    CodexFallbackDue, CodexLaunchRollouts, CodexRolloutFallback,
+    AnonymousOrigin, CodexFallbackDue, CodexRolloutFallback,
 };
 use crate::telemetry::sessionless_spend::CodexLaunchCharge;
 
@@ -57,7 +49,6 @@ pub(super) enum CodexExportItem {
         service: Weak<CodexService>,
         launch: Weak<Mutex<CodexLaunchPlacement>>,
         charge: CodexLaunchCharge,
-        rollouts: CodexLaunchRollouts,
     },
 }
 
@@ -74,7 +65,7 @@ enum CodexLaunchWork {
         copy: CodexCopyThread,
         response: Box<CodexCompletedResponse>,
     },
-    ReadRollouts(CodexLaunchRollouts),
+    ReadRollouts,
 }
 
 // A launch's work queue, its placement state, whose drop ends the queue, and its charge.
@@ -99,9 +90,7 @@ enum CodexLaunchEvent {
 }
 
 impl CodexExportDrain {
-    /// Routes each handed-off response, each launch's work on a task of `tasks`, until the
-    /// register stops; then charges each response left in the hand-off as its account's spend
-    /// outside any session.
+    /// Drain each accepted handover, even when shutdown prevents delivery.
     pub(crate) async fn run(mut self, tasks: TaskTracker) {
         let mut workers: HashMap<usize, CodexLaunchWorker> = HashMap::new();
         loop {
@@ -141,9 +130,8 @@ impl CodexExportDrain {
                     service,
                     launch,
                     charge,
-                    rollouts,
                 } => {
-                    let work = CodexLaunchWork::ReadRollouts(rollouts);
+                    let work = CodexLaunchWork::ReadRollouts;
                     self.hand_to_launch(&mut workers, &tasks, &service, &launch, &charge, work);
                 }
             }
@@ -159,13 +147,8 @@ impl CodexExportDrain {
         }
     }
 
-    // Routes one export's `responses`: those on threads a session of their service holds go onto
-    // their conversation's queue together, one hand-over per root; one on a thread another live
-    // launch streams goes to the session its own service released the thread from; one on a
-    // copy's thread, and any other, is answered as work for its launch, which this returns. A
-    // response whose service or launch is gone, that no session takes, or on a thread another
-    // launch streams that its own launch did not release to it, is charged through `charge`, its
-    // launch's, as its account's spend outside any session.
+    // Batch by session and root. A moved conversation stays on the old
+    // launch for pricing. Only the original launch may prove its identity.
     fn route_responses(
         &self,
         service: &Weak<CodexService>,
@@ -179,16 +162,24 @@ impl CodexExportDrain {
             return Vec::new();
         };
         let mut held: Vec<(SessionId, Option<String>, Vec<CodexExportedResponse>)> = Vec::new();
+        let mut released = Vec::new();
         let mut others: Option<Vec<Arc<CodexService>>> = None;
         let mut works = Vec::new();
         for response in responses {
+            if charge
+                .rollouts()
+                .defer(charge, &response, AnonymousOrigin::Shared)
+            {
+                continue;
+            }
             if let Some(session_id) = live_service.session_of_thread(&response.conversation_id) {
                 let root = live_service.agent_root(&response.conversation_id);
-                let exported = CodexExportedResponse {
+                let mut exported = CodexExportedResponse {
                     response,
                     placed: None,
                     rollout: None,
                 };
+                charge.place(session_id, &mut exported);
                 match held
                     .iter_mut()
                     .find(|(held_id, owner, _)| *held_id == session_id && *owner == root)
@@ -196,6 +187,22 @@ impl CodexExportDrain {
                     Some((_, _, group)) => group.push(exported),
                     None => held.push((session_id, root, vec![exported])),
                 }
+                continue;
+            }
+            if let Some(session) = live_service
+                .former_session_of_thread(&response.conversation_id)
+                .or_else(|| charge.joins().session(&response.conversation_id))
+            {
+                let mut exported = CodexExportedResponse {
+                    response,
+                    placed: None,
+                    rollout: None,
+                };
+                charge.place(session, &mut exported);
+                exported
+                    .placed
+                    .get_or_insert(CodexOffStreamPlacement::Released);
+                released.push((session, exported));
                 continue;
             }
             let others = others.get_or_insert_with(|| {
@@ -207,17 +214,15 @@ impl CodexExportDrain {
                 .iter()
                 .any(|other| other.session_of_thread(&response.conversation_id).is_some())
             {
-                deliver_moved(&live_service, others, response, charge);
+                charge.charge(vec![response]);
                 continue;
             }
-            let Some(live_launch) = launch.upgrade() else {
+            if launch.strong_count() == 0 {
                 charge.charge(vec![response]);
                 continue;
             };
             // A copy's thread is filed where the copy's spend is.
-            let copy = lock(&live_launch)
-                .copies()
-                .copy_of(&response.conversation_id);
+            let copy = charge.copies().copy_of(&response.conversation_id);
             let response = Box::new(response);
             works.push(match copy {
                 Some(copy) => CodexLaunchWork::FileCopy { copy, response },
@@ -227,13 +232,14 @@ impl CodexExportDrain {
                 },
             });
         }
+        charge.file(released);
         for (session_id, root, group) in held {
             if let Some(root) = root {
                 let item = CodexSessionInbound::ExportedResponses(group);
                 if let Err(untaken) = live_service.push_thread_item(&session_id, &root, item)
                     && let CodexSessionInbound::ExportedResponses(rows) = *untaken
                 {
-                    charge.charge_exported(rows);
+                    charge.charge_exported(session_id, rows);
                 }
             } else {
                 push_exported_responses(&live_service, session_id, group, charge);
@@ -242,10 +248,7 @@ impl CodexExportDrain {
         works
     }
 
-    // Hands `work` to the queue of `launch`, starting its task on `tasks` where none runs; what a
-    // full or closed queue cannot take is charged through `charge`, the launch's, as its account's
-    // spend outside any session. The queues of launches that are gone are let go here, which ends
-    // their tasks.
+    // Each launch owns one task. A closed queue returns its handover.
     fn hand_to_launch(
         &self,
         workers: &mut HashMap<usize, CodexLaunchWorker>,
@@ -259,6 +262,7 @@ impl CodexExportDrain {
         let worker = workers.entry(launch.as_ptr() as usize).or_insert_with(|| {
             // As deep as the hand-off, so one export's responses all fit.
             let (sender, receiver) = mpsc::channel(CODEX_EXPORT_HAND_OFF_DEPTH);
+            charge.rollouts().begin_following();
             tasks.spawn(run_launch_work(
                 Weak::clone(service),
                 Weak::clone(launch),
@@ -289,11 +293,14 @@ impl CodexExportDrain {
 pub(crate) fn push_exported_responses(
     service: &CodexService,
     session_id: SessionId,
-    exported: Vec<CodexExportedResponse>,
+    mut exported: Vec<CodexExportedResponse>,
     charge: &CodexLaunchCharge,
 ) {
     if exported.is_empty() {
         return;
+    }
+    for row in &mut exported {
+        charge.place(session_id, row);
     }
     let pushed = service.push_session_item(
         &session_id,
@@ -302,7 +309,7 @@ pub(crate) fn push_exported_responses(
     if let Err(untaken) = pushed
         && let CodexSessionInbound::ExportedResponses(untaken) = *untaken
     {
-        charge.charge_exported(untaken);
+        charge.charge_exported(session_id, untaken);
     }
 }
 
@@ -312,23 +319,13 @@ impl CodexLaunchWork {
     fn into_responses(self) -> Vec<CodexCompletedResponse> {
         match self {
             Self::Place { response, .. } | Self::FileCopy { response, .. } => vec![*response],
-            Self::Retry { .. } | Self::ReadRollouts(_) => Vec::new(),
+            Self::Retry { .. } | Self::ReadRollouts => Vec::new(),
         }
     }
 }
 
-// Runs one launch's work in order until its queue ends or the daemon stops; each placement is
-// raced against the stop, and whatever the stop abandons, and what is left in the queue, is
-// charged through `charge`, the launch's, as its account's spend outside any session, as is work
-// whose service or launch is gone; a copy's filing runs to its end, since its write may have
-// landed when the stop comes. The launch's region is read at its first export's work, or at its
-// first pass that reads its rollout files, before either places or reads anything, raced against
-// the stop like the work it comes before. From the launch's first read of its rollout files on,
-// the task also owns its rollout fallback, which reads each stop the export status counts: once
-// as it is found, at each settled request turn and at each export read until its files are let
-// go, and ends with the launch's export status; through it, each bucket placed off the stream
-// reads on its thread's file. A pass due is taken before queued work, so no queued read runs past
-// an export's read.
+// Finish accepted copy filings and read outstanding parent appends before
+// releasing unidentified work. Provider waits yield to shutdown.
 async fn run_launch_work(
     service: Weak<CodexService>,
     launch: Weak<Mutex<CodexLaunchPlacement>>,
@@ -336,7 +333,7 @@ async fn run_launch_work(
     stop: CancellationToken,
     charge: CodexLaunchCharge,
 ) {
-    let mut fallback: Option<CodexRolloutFallback> = None;
+    let mut fallback = Some(CodexRolloutFallback::new(charge.rollouts().clone()));
     loop {
         let fallback_due = async {
             match fallback.as_mut() {
@@ -357,7 +354,20 @@ async fn run_launch_work(
                     continue;
                 };
                 match due {
-                    CodexFallbackDue::LaunchEnded => fallback = None,
+                    CodexFallbackDue::LaunchEnded => {
+                        live_fallback.read_parents(&charge, true).await;
+                        fallback = None;
+                    }
+                    CodexFallbackDue::Parents => {
+                        if let Some(service) = service.upgrade() {
+                            tokio::select! {
+                                biased;
+                                () = stop.cancelled() => break,
+                                () = read_launch_region(&service, &charge) => {}
+                            }
+                        }
+                        live_fallback.read_parents(&charge, false).await;
+                    }
                     CodexFallbackDue::Pass => {
                         let Some(live_service) = service.upgrade() else {
                             // Nothing is left to read with; the passes due are taken unread, so
@@ -390,7 +400,7 @@ async fn run_launch_work(
             }
         };
         let Some(next) = next else {
-            return;
+            break;
         };
         let Some((service, launch)) = service.upgrade().zip(launch.upgrade()) else {
             charge.charge(next.into_responses());
@@ -410,9 +420,10 @@ async fn run_launch_work(
             }
         }
         match next {
-            CodexLaunchWork::ReadRollouts(rollouts) => {
-                let fallback = fallback.get_or_insert_with(|| CodexRolloutFallback::new(rollouts));
-                if fallback.is_reading() {
+            CodexLaunchWork::ReadRollouts => {
+                if let Some(fallback) = fallback.as_mut()
+                    && fallback.is_reading()
+                {
                     let read = async {
                         read_launch_region(&service, &charge).await;
                         fallback.pass(&service, &charge).await;
@@ -452,6 +463,9 @@ async fn run_launch_work(
         }
     }
     work.close();
+    if let Some(fallback) = fallback.as_mut() {
+        fallback.read_parents(&charge, true).await;
+    }
     let mut left = Vec::new();
     while let Ok(work) = work.try_recv() {
         left.extend(work.into_responses());
@@ -520,38 +534,4 @@ fn live_services(register: &CodexExports) -> Vec<Arc<CodexService>> {
         }
     }
     services
-}
-
-// Files `response`, on a thread another of `services` streams now, on the session `service`, its
-// own launch's, streamed it for before releasing it, through the first of `services` that
-// session is attached to. One on a thread `service` never streamed, or whose session no service
-// holds, is filed on no other launch's session, so a record under one launch's token never lands
-// on another's: it is charged through `charge`, its own launch's, as its account's spend outside
-// any session, as is one the session's queue does not take.
-fn deliver_moved(
-    service: &CodexService,
-    services: &[Arc<CodexService>],
-    response: CodexCompletedResponse,
-    charge: &CodexLaunchCharge,
-) {
-    let Some(session_id) = service.former_session_of_thread(&response.conversation_id) else {
-        charge.charge(vec![response]);
-        return;
-    };
-    let attached = services.iter().find(|service| {
-        service
-            .attached_sessions()
-            .iter()
-            .any(|queue| queue.session_id() == session_id)
-    });
-    let Some(attached) = attached else {
-        charge.charge(vec![response]);
-        return;
-    };
-    let exported = CodexExportedResponse {
-        response,
-        placed: Some(CodexOffStreamPlacement::Released),
-        rollout: None,
-    };
-    push_exported_responses(attached, session_id, vec![exported], charge);
 }

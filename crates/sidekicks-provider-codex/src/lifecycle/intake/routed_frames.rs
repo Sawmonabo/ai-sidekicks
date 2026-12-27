@@ -1,6 +1,5 @@
-//! Applying what a session's frame delivery reported, in delivery order, its spend attributed to
-//! the binding it files on, and a reading no binding takes handed back to be charged as its
-//! account's spend outside any session.
+//! Apply the session's frame reports in delivery order. Keep the original account
+//! even when no run holds the session's request.
 
 use std::sync::Arc;
 
@@ -33,9 +32,6 @@ use crate::run::steer::{remember_codex_prompt_hook_run, take_blocked_codex_steer
 use crate::session::fork::config_change::CodexConfigForks;
 use crate::session::peer_delivery::CodexPeerMessages;
 use crate::session::state::CodexSessionRecord;
-use crate::telemetry::completed_response::CodexCompletedResponse;
-use crate::telemetry::placement::refuse_unplaced;
-use crate::telemetry::sessionless_spend::CodexSightedResponse;
 
 /// What applying a delivery's report acts through, borrowed from the driver's parts.
 pub(crate) struct CodexRoutedFramesIntake<'parts> {
@@ -65,20 +61,18 @@ pub(crate) struct CodexRoutedFramesIntake<'parts> {
 /// move note its hook blocked, its route retired, its pause or continue acted on and its owed fork
 /// let go. A message of the daemon's own, echoed as a steer or as its turn's opening, refused or
 /// given back, reads so on the session message readings and never reaches the queue. Answers the
-/// spend it metered, for the session's task to record, and each reading with no binding to file on,
-/// with its stream sighting, for the task to charge as its account's spend outside any session.
+/// spend it metered, including the session's own spend beside its runs.
 pub(crate) async fn apply_codex_routed_frames(
     intake: &CodexRoutedFramesIntake<'_>,
     record: &mut CodexSessionRecord,
     routed: CodexRoutedFrames,
-) -> (Vec<MeteredUsage>, Vec<CodexSightedResponse>) {
+) -> Vec<MeteredUsage> {
     let session_id = record.session_id;
     // Each reading's run is read before a turn's end in the same batch retires its route.
     for reading in routed.context_windows {
         file_context_window(intake, record, reading).await;
     }
     let mut metered_usage = Vec::with_capacity(routed.metered_usage.len());
-    let mut unbound = Vec::new();
     for delta in routed.metered_usage {
         // Count live model readings only, excluding hosted searches and replayed receipts.
         if delta.normalized_input_tokens != 0 || delta.normalized_output_tokens != 0 {
@@ -102,13 +96,15 @@ pub(crate) async fn apply_codex_routed_frames(
         publish_turn_usage(intake, record, &delta);
         let owner_thread = delta.thread_id.clone();
         // The stream's reading ran on the account the record carries at its place in the frames.
-        let ran_on = Some(record.provider_account_id.clone());
-        match attribute_codex_usage(intake, record, &owner_thread, delta, None, ran_on.clone()) {
-            Ok(usage) => metered_usage.push(usage),
-            Err(delta) => unbound.push((*delta, ran_on)),
-        }
+        metered_usage.push(attribute_codex_usage(
+            intake,
+            record,
+            &owner_thread,
+            delta,
+            None,
+            record.provider_account_id.clone(),
+        ));
     }
-    let unbound = compose_unbound_charges(unbound);
     for dispatch in routed.dispatches {
         if let Some(publisher) = intake.ports.turn_readings.port() {
             for tasks in dispatch.turn_tasks {
@@ -206,48 +202,46 @@ pub(crate) async fn apply_codex_routed_frames(
             }
         }
     }
-    (metered_usage, unbound)
+    metered_usage
 }
 
 /// The usage record's entry for a metered delta spent on `owner_thread` under
 /// `provider_account_id`, the account its turn ran on: a helper's conversation's on its child
 /// run's binding as that helper's own, any other on the binding of `filing_run` where one is known,
-/// else of the run its turn belongs to, else the session's. One with no binding to file on is
-/// logged and handed back, for its caller to charge outside any session.
+/// else of the run its turn belongs to. No binding means session spend on the known payer.
 pub(super) fn attribute_codex_usage(
     intake: &CodexRoutedFramesIntake<'_>,
     record: &CodexSessionRecord,
     owner_thread: &str,
     delta: MeteredUsageDelta,
     filing_run: Option<RunId>,
-    provider_account_id: Option<ProviderAccountId>,
-) -> Result<MeteredUsage, Box<MeteredUsageDelta>> {
+    account: ProviderAccountId,
+) -> MeteredUsage {
+    let provider_account_id = Some(account);
     if let Some(child) = record.delivery.child_run_by_thread_id.get(owner_thread) {
-        return Ok(MeteredUsage {
+        return MeteredUsage {
             session_id: record.session_id,
             binding_id: Some(child.binding_id.clone()),
             owner: MeteredUsageOwner::Helper(child.subagent_id.clone()),
             delta,
             provider_account_id,
-        });
+        };
     }
     let (_run_id, binding_id) = match filing_run {
         Some(run_id) => (Some(run_id), find_run_binding(intake, record, run_id)),
         None => find_filing_binding(intake, record, delta.attributed_turn_id.as_deref()),
     };
-    let Some(binding_id) = binding_id else {
-        tracing::warn!(
-            "a codex usage reading has no binding to file on; it is charged outside any session"
-        );
-        return Err(Box::new(delta));
-    };
-    Ok(MeteredUsage {
+    MeteredUsage {
         session_id: record.session_id,
-        binding_id: Some(binding_id),
-        owner: MeteredUsageOwner::Run,
+        owner: if binding_id.is_some() {
+            MeteredUsageOwner::Run
+        } else {
+            MeteredUsageOwner::Session
+        },
+        binding_id,
         delta,
         provider_account_id,
-    })
+    }
 }
 
 // Publishes one reading of a message of the daemon's own; one made before the readings are
@@ -300,41 +294,6 @@ fn publish_turn_usage(
             tokens_received,
         },
     );
-}
-
-// The charge of each of `unbound`, a stream reading no binding takes, with the account it ran on,
-// its stream sighting and any hosted web searches it states. A reading that names no model is
-// refused, naming its thread.
-fn compose_unbound_charges(
-    unbound: Vec<(MeteredUsageDelta, Option<ProviderAccountId>)>,
-) -> Vec<CodexSightedResponse> {
-    let mut sighted = Vec::with_capacity(unbound.len());
-    for (delta, provider_account_id) in unbound {
-        let Some(model_id) = delta.request.model_id else {
-            refuse_unplaced(
-                &delta.thread_id,
-                provider_account_id,
-                "its reading names no model",
-            );
-            continue;
-        };
-        let response = CodexCompletedResponse {
-            conversation_id: delta.thread_id,
-            turn_id: delta.attributed_turn_id,
-            model_id,
-            service_tier: delta.request.speed,
-            counts: delta.axis_deltas,
-            observed_at_ms: 0,
-            provider_account_id,
-        };
-        sighted.push(CodexSightedResponse {
-            response,
-            sighting: delta.sighting,
-            web_searches: delta.request.web_search_requests,
-            can_identify_turn: true,
-        });
-    }
-    sighted
 }
 
 // The run a frame of the session's own conversation naming `turn_id` belongs to, and the binding

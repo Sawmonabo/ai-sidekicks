@@ -1,180 +1,150 @@
-//! The join of a reviewer's request whose thread Codex's listing lacks: the review windows and
-//! the session turns of one launch, live or recently ended, each with when it began and ended, and
-//! the session and turn a request observed at a given time is joined to.
+//! Original ownership of an exporting launch's requests. A turn can identify a
+//! run only on its own thread. Timing alone never attaches a different thread.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
-use serde_json::{Map, Value};
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::record_readers::read_non_empty_string;
+use sidekicks_provider::bounded_queue::remember;
 
-/// How many review windows one launch keeps; past it the oldest is dropped.
-const REVIEW_WINDOWS_KEPT: usize = 64;
+use super::PLACEMENTS_KEPT;
+use crate::thread::ancestry::CodexInternalThread;
 
-/// How many ended turns one launch keeps beside its live ones; past it the oldest is let go.
-pub(crate) const ENDED_TURNS_KEPT: usize = 64;
+/// Keep these earlier turns in addition to the last turn of every session on the launch.
+const ENDED_TURNS_KEPT: usize = 64;
 
-/// A review Codex ran for a session's turn, from its start to its completion; an unplaced
-/// reviewer request is joined to the latest window open when it was observed.
-pub(crate) struct CodexReviewWindow {
-    review_id: String,
-    session_id: SessionId,
-    turn_id: String,
-    started_at_ms: u64,
-    completed_at_ms: Option<u64>,
+/// Where a turn began. Its payer and binding can change before its rollout is read.
+#[derive(Clone)]
+pub(crate) struct CodexSessionTurn {
+    pub(crate) session_id: SessionId,
+    pub(crate) thread_id: String,
+    pub(crate) turn_id: String,
+    pub(crate) binding_id: Option<RuntimeBindingId>,
+    pub(crate) account: ProviderAccountId,
+    pub(crate) started_at_ms: u64,
+    pub(crate) ended_at_ms: Option<u64>,
+    pub(crate) memory: Option<bool>,
 }
 
-// A session's own turn, when it began and, once it settled or went, when it ended, in Unix
-// milliseconds.
-struct CodexSessionTurn {
-    session_id: SessionId,
-    turn_id: String,
-    started_at_ms: u64,
-    ended_at_ms: Option<u64>,
-}
-
-/// One launch's review windows and its sessions' turns, which an unlisted thread's requests are
-/// joined to.
+/// This history lives with the authenticated launch, including its final admitted export.
 #[derive(Default)]
 pub(crate) struct CodexJoinTargets {
-    // Oldest first, each review once.
-    windows: VecDeque<CodexReviewWindow>,
-    // Each session's live turn, at most one each, and the ended ones, oldest first.
-    turns: VecDeque<CodexSessionTurn>,
-}
-
-impl CodexReviewWindow {
-    /// The window a review's started or completed notification on `session_id` names, closed at
-    /// the completion's time where it carries one; `None` where it names no review or turn, or a
-    /// start before 1970.
-    pub(crate) fn read(session_id: SessionId, members: &Map<String, Value>) -> Option<Self> {
-        Some(Self {
-            review_id: read_non_empty_string(members, "reviewId")?.to_owned(),
-            session_id,
-            turn_id: read_non_empty_string(members, "turnId")?.to_owned(),
-            started_at_ms: u64::try_from(members.get("startedAtMs")?.as_i64()?).ok()?,
-            completed_at_ms: members
-                .get("completedAtMs")
-                .and_then(Value::as_i64)
-                .and_then(|completed_at_ms| u64::try_from(completed_at_ms).ok()),
-        })
-    }
-
-    // Whether the window was open at `at_ms`.
-    fn covers(&self, at_ms: u64) -> bool {
-        self.started_at_ms <= at_ms
-            && self
-                .completed_at_ms
-                .is_none_or(|completed_at_ms| at_ms <= completed_at_ms)
-    }
-}
-
-impl CodexSessionTurn {
-    // Whether the turn was live at `at_ms`.
-    fn covers(&self, at_ms: u64) -> bool {
-        self.started_at_ms <= at_ms
-            && self
-                .ended_at_ms
-                .is_none_or(|ended_at_ms| at_ms <= ended_at_ms)
-    }
+    live: HashMap<String, CodexSessionTurn>,
+    last: HashMap<SessionId, CodexSessionTurn>,
+    earlier: VecDeque<CodexSessionTurn>,
+    helpers: VecDeque<(String, SessionId)>,
+    workers: VecDeque<(String, CodexInternalThread)>,
 }
 
 impl CodexJoinTargets {
-    /// Opens `window`, or closes its review's open window where `window` carries the close; the
-    /// oldest is dropped past the bound.
-    pub(crate) fn review_window(&mut self, window: CodexReviewWindow) {
-        if let Some(open) = self
-            .windows
-            .iter_mut()
-            .find(|open| open.review_id == window.review_id)
-        {
-            if window.completed_at_ms.is_some() {
-                open.completed_at_ms = window.completed_at_ms;
-            }
+    pub(crate) fn turn_started(&mut self, turn: CodexSessionTurn) {
+        if self.exact(&turn.thread_id, &turn.turn_id).is_some() {
             return;
         }
-        if self.windows.len() >= REVIEW_WINDOWS_KEPT {
-            self.windows.pop_front();
+        let started = turn.started_at_ms;
+        if let Some(previous) = self.live.insert(turn.thread_id.clone(), turn) {
+            self.finish(previous, started);
         }
-        self.windows.push_back(window);
     }
 
-    /// `session_id`'s own turn `turn_id` began at `started_at_ms`, ending at that time any turn of
-    /// the session's that never settled; a start repeated for the live turn changes nothing.
-    pub(crate) fn turn_started(
+    fn finish(&mut self, mut turn: CodexSessionTurn, at_ms: u64) {
+        turn.ended_at_ms = Some(at_ms);
+        if let Some(previous) = self.last.insert(turn.session_id, turn) {
+            remember(&mut self.earlier, previous, ENDED_TURNS_KEPT);
+        }
+    }
+
+    pub(crate) fn turn_ended(
         &mut self,
         session_id: SessionId,
+        thread: &str,
         turn_id: &str,
-        started_at_ms: u64,
-    ) {
-        if self.turns.iter().any(|turn| {
-            turn.session_id == session_id && turn.turn_id == turn_id && turn.ended_at_ms.is_none()
-        }) {
-            return;
+        at_ms: u64,
+    ) -> bool {
+        if self
+            .live
+            .get(thread)
+            .is_some_and(|turn| turn.turn_id == turn_id && turn.session_id == session_id)
+            && let Some(turn) = self.live.remove(thread)
+        {
+            self.finish(turn, at_ms);
+            return true;
         }
-        self.end_turns(started_at_ms, |turn| turn.session_id == session_id);
-        self.turns.push_back(CodexSessionTurn {
-            session_id,
-            turn_id: turn_id.to_owned(),
-            started_at_ms,
-            ended_at_ms: None,
-        });
+        false
     }
 
-    /// `session_id`'s turn `turn_id` settled or went at `ended_at_ms`; any other turn changes
-    /// nothing.
-    pub(crate) fn turn_ended(&mut self, session_id: SessionId, turn_id: &str, ended_at_ms: u64) {
-        self.end_turns(ended_at_ms, |turn| {
-            turn.session_id == session_id && turn.turn_id == turn_id
-        });
+    pub(crate) fn turns(&self) -> impl Iterator<Item = &CodexSessionTurn> {
+        self.live
+            .values()
+            .chain(self.last.values())
+            .chain(self.earlier.iter().rev())
     }
 
-    /// The session and turn a request first observed at `observed_at_ms` joins: the review window
-    /// open then that opened last, else the turn live then that began last.
-    pub(crate) fn target(&self, observed_at_ms: u64) -> Option<(SessionId, String)> {
-        let window = self
-            .windows
+    /// A provider turn is scoped to its original thread.
+    pub(crate) fn exact(&self, thread: &str, id: &str) -> Option<&CodexSessionTurn> {
+        self.turns()
+            .find(|turn| turn.thread_id == thread && turn.turn_id == id)
+    }
+
+    /// Positive ancestry survives a service release. A worker's explicit source
+    /// rules out any helper placement, including during final queue draining.
+    pub(crate) fn helper(&mut self, thread: &str, session: SessionId) {
+        if !self
+            .helpers
             .iter()
-            .filter(|window| window.covers(observed_at_ms))
-            .max_by_key(|window| window.started_at_ms)
-            .map(|window| (window.session_id, window.turn_id.clone()));
-        window.or_else(|| {
-            self.turns
-                .iter()
-                .filter(|turn| turn.covers(observed_at_ms))
-                .max_by_key(|turn| turn.started_at_ms)
-                .map(|turn| (turn.session_id, turn.turn_id.clone()))
-        })
+            .any(|(id, owner)| id == thread && *owner == session)
+        {
+            remember(
+                &mut self.helpers,
+                (thread.to_owned(), session),
+                PLACEMENTS_KEPT,
+            );
+        }
     }
 
-    // Ends at `ended_at_ms` each live turn `is_ended` picks, then lets the oldest ended turns go
-    // past the bound.
-    fn end_turns(&mut self, ended_at_ms: u64, is_ended: impl Fn(&CodexSessionTurn) -> bool) {
-        for turn in &mut self.turns {
-            if turn.ended_at_ms.is_none() && is_ended(turn) {
-                turn.ended_at_ms = Some(ended_at_ms);
-            }
-        }
-        let mut ended = self
-            .turns
+    pub(crate) fn worker(&mut self, thread: &str, worker: CodexInternalThread) {
+        self.workers.retain(|(id, _)| id != thread);
+        remember(
+            &mut self.workers,
+            (thread.to_owned(), worker),
+            PLACEMENTS_KEPT,
+        );
+    }
+
+    pub(crate) fn source(&self, thread: &str) -> Option<CodexInternalThread> {
+        self.workers
             .iter()
-            .filter(|turn| turn.ended_at_ms.is_some())
-            .count();
-        while ended > ENDED_TURNS_KEPT {
-            let Some(index) = self
-                .turns
-                .iter()
-                .position(|turn| turn.ended_at_ms.is_some())
-            else {
-                break;
-            };
-            if let Some(let_go) = self.turns.remove(index) {
-                tracing::debug!(
-                    turn_id = let_go.turn_id.as_str(),
-                    "a codex launch keeps too many ended turns; the oldest is let go"
-                );
-            }
-            ended -= 1;
-        }
+            .find(|(id, _)| id == thread)
+            .map(|(_, source)| source.clone())
+    }
+
+    /// Identify the session independently of when the export arrived. Refuse a
+    /// conflicting assignment, even if only one of the sessions is still open.
+    pub(crate) fn session(&self, thread: &str) -> Option<SessionId> {
+        let mut matches = self
+            .turns()
+            .filter(|turn| turn.thread_id == thread)
+            .map(|turn| turn.session_id)
+            .chain(
+                self.helpers
+                    .iter()
+                    .filter(|(id, _)| id == thread)
+                    .map(|(_, session)| *session),
+            );
+        let first = matches.next()?;
+        matches.all(|session| session == first).then_some(first)
+    }
+
+    /// Only use a timestamp to identify the run inside a proven session thread.
+    pub(crate) fn at(&self, thread: &str, at_ms: u64) -> Option<&CodexSessionTurn> {
+        let mut matches = self.turns().filter(|turn| {
+            turn.thread_id == thread
+                && at_ms > 0
+                && turn.started_at_ms <= at_ms
+                && turn.ended_at_ms.is_none_or(|end| end >= at_ms)
+        });
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
     }
 }

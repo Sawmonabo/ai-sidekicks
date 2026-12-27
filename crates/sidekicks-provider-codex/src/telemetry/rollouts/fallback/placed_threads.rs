@@ -113,7 +113,7 @@ impl CodexRolloutFallback {
         loop {
             let is_thread_unknown = followed.file.thread().is_none();
             let is_read = read_followed(
-                service,
+                Some(service),
                 &path,
                 &mut followed,
                 since_ms,
@@ -145,7 +145,7 @@ impl CodexRolloutFallback {
                 Ok(metadata) => return Some((path, metadata.len())),
                 Err(error) => Box::new(error),
             },
-            Ok(CodexThreadFile::Never) => {
+            Ok(CodexThreadFile::Never | CodexThreadFile::Internal(_)) => {
                 remember(&mut self.fileless, thread_id.to_owned(), FILELESS_KEPT);
                 return None;
             }

@@ -48,8 +48,9 @@ use crate::DESCRIPTOR;
 use crate::config_read::{
     CodexProcessingRegion, OPENAI_REGION_PREFIXES, read_codex_processing_region,
 };
-use crate::service::supervisor::{CodexService, CodexServiceId};
+use crate::service::supervisor::{CodexAccountTimeline, CodexService, CodexServiceId};
 use crate::session::errors::CodexError;
+use crate::telemetry::turn_costs::TurnCosts;
 
 // The region a service on a host that is neither the API's own nor one of its regional hosts
 // stamps on its rows; no regional prefix equals it, so the rule holds an API key's requests.
@@ -83,6 +84,20 @@ pub(crate) struct CodexRequestPricer;
 pub(crate) struct CodexRecorderPricing {
     live: Arc<LivePricing>,
     region: Option<(CodexServiceId, Option<RegionWord>)>,
+}
+
+/// Billing authority held by the original launch. No current session or service
+/// lookup is needed once the region and the payer are known.
+pub(crate) struct CodexBilling<'a> {
+    pub(crate) accounts: &'a CodexAccountTimeline,
+    pub(crate) turns: Option<&'a TurnCosts>,
+    pub(crate) region: CodexRegion<'a>,
+}
+
+/// Read the service only after excluding hosted searches on a plan.
+pub(crate) enum CodexRegion<'a> {
+    Service(&'a CodexService, &'a Path),
+    Known(Option<RegionWord>),
 }
 
 /// The provider's own conversation and turn. A matching stream or file can name an export's
@@ -141,14 +156,37 @@ impl CodexRecorderPricing {
             .turn_costs
             .get()
             .filter(|_| service.dependencies().telemetry_target.port().is_some());
+        let billing = CodexBilling {
+            accounts: &service.account_timeline(),
+            turns,
+            region: CodexRegion::Service(service, folder),
+        };
+        self.record_at(sink, batch, Some(binding_account), billing, report)
+            .await;
+    }
+
+    /// File readings on their session, even after the launch's service has ended.
+    /// A late reading must identify its own payer.
+    pub(crate) async fn record_at(
+        &mut self,
+        sink: &dyn UsageSink,
+        batch: Vec<MeteredUsage>,
+        binding_account: Option<&ProviderAccountId>,
+        billing: CodexBilling<'_>,
+        report: &impl Fn(BoxedError),
+    ) {
+        let CodexBilling {
+            accounts,
+            turns,
+            region,
+        } = billing;
         let mut plans = BatchPlans::default();
-        let accounts = service.account_timeline();
         let mut kept = Vec::with_capacity(batch.len());
         for mut metered in batch {
-            let account = metered
-                .provider_account_id
-                .as_ref()
-                .unwrap_or(binding_account);
+            let Some(account) = metered.provider_account_id.as_ref().or(binding_account) else {
+                report("the original payer of a Codex reading is unknown".into());
+                continue;
+            };
             let delta = &mut metered.delta;
             let search = delta.request.web_search_requests.is_some();
             // Only stream readings name their own turn in the filing field. A reviewer
@@ -184,7 +222,12 @@ impl CodexRecorderPricing {
         if kept.is_empty() {
             return;
         }
-        let region = self.read_region(service, folder, report).await;
+        let region = match region {
+            CodexRegion::Service(service, folder) => {
+                self.read_region(service, folder, report).await
+            }
+            CodexRegion::Known(region) => region,
+        };
         let mut rows_by_model: Vec<(
             SessionId,
             FreeFormText<EVENT_FIELD_MAX_LEN>,
@@ -242,7 +285,7 @@ impl CodexRecorderPricing {
     /// `service`'s settings for `folder`, read as [`Self::record`] reads it; where the service is
     /// gone, the region last read for `service_id`, else the unknown host's. A failed read is
     /// handed to `report`.
-    pub(crate) async fn read_unfiled_region(
+    pub(crate) async fn read_released_region(
         &mut self,
         service: &Weak<CodexService>,
         service_id: CodexServiceId,

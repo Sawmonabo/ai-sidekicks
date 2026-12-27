@@ -118,6 +118,14 @@ impl CodexService {
         &self,
         reply: &serde_json::value::RawValue,
     ) -> CodexThreadPaths {
+        if let Some((thread, path)) = crate::thread::view::read_thread_file(reply) {
+            let dependencies = self.dependencies();
+            let path = match dependencies.guest.as_ref() {
+                Some(guest) => guest.host_path(&path),
+                None => path,
+            };
+            dependencies.exports.thread_file(self.id(), thread, path);
+        }
         let mut paths = read_thread_paths(reply);
         if let Some(homes) = FileHomes::selected(self) {
             for path in &mut paths.instruction_sources {

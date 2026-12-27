@@ -44,6 +44,8 @@ pub(crate) enum CodexThreadPlacement {
         /// own parent is held.
         child_thread: String,
     },
+    /// A native worker carries its own accounting rules.
+    Internal(CodexInternalThread),
     /// No held thread was found above the thread.
     Unplaced(CodexUnplacedThread),
 }
@@ -75,6 +77,28 @@ pub(crate) struct ThreadListPage {
 struct ListedThread {
     id: Option<String>,
     parent_thread_id: Option<String>,
+    thread_source: Option<String>,
+}
+
+/// An internal thread's parent is not an ordinary helper assignment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CodexInternalThread {
+    /// Work outside any session, even if the provider names a parent.
+    Memory,
+    /// The review's parent can carry its authoritative response id.
+    Guardian(Option<String>),
+}
+
+impl CodexInternalThread {
+    pub(crate) fn read(source: Option<&str>, parent: Option<&str>) -> Option<Self> {
+        match source? {
+            "memory_consolidation" => Some(Self::Memory),
+            "guardian_review" => Some(Self::Guardian(
+                parent.filter(|id| !id.is_empty()).map(str::to_owned),
+            )),
+            _ => None,
+        }
+    }
 }
 
 /// A sub-agent thread as Codex's listing names it: its id, and when it was made and last updated,
@@ -116,7 +140,7 @@ pub(crate) async fn place_codex_thread(
     if session_of(thread_id).is_some() {
         return Ok(CodexThreadPlacement::Streamed);
     }
-    let mut parent_by_thread: HashMap<String, Option<String>> = HashMap::new();
+    let mut parent_by_thread: HashMap<String, ListedThread> = HashMap::new();
     let mut cursor = None;
     let mut cursors = CodexPageCursors::default();
     let mut pages_read = 0;
@@ -125,8 +149,17 @@ pub(crate) async fn place_codex_thread(
     let mut current = thread_id.to_owned();
     loop {
         let parent = loop {
-            if let Some(parent) = parent_by_thread.get(&current) {
-                break parent.clone();
+            if let Some(entry) = parent_by_thread.get(&current) {
+                if let Some(worker) = CodexInternalThread::read(
+                    entry.thread_source.as_deref(),
+                    entry.parent_thread_id.as_deref(),
+                ) {
+                    return Ok(CodexThreadPlacement::Internal(worker));
+                }
+                break entry
+                    .parent_thread_id
+                    .clone()
+                    .filter(|parent| !parent.is_empty());
             }
             if is_listing_ended || pages_read == THREAD_LIST_MAX_PAGES {
                 return Ok(CodexThreadPlacement::Unplaced(
@@ -138,15 +171,15 @@ pub(crate) async fn place_codex_thread(
             pages_read += 1;
             let mut unread_threads = 0_usize;
             for entry in page.data {
-                let Some(ListedThread {
-                    id: Some(id),
-                    parent_thread_id,
-                }) = read_codex_object::<ListedThread>(entry.get())
-                else {
+                let Some(mut listed) = read_codex_object::<ListedThread>(entry.get()) else {
                     unread_threads += 1;
                     continue;
                 };
-                parent_by_thread.insert(id, parent_thread_id.filter(|parent| !parent.is_empty()));
+                let Some(id) = listed.id.take() else {
+                    unread_threads += 1;
+                    continue;
+                };
+                parent_by_thread.insert(id, listed);
             }
             // A thread on the way up may be among them, so the walk may end not listed.
             if unread_threads > 0 {

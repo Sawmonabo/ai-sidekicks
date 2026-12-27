@@ -169,6 +169,7 @@ impl TwoLaunches {
         let exports = Arc::new(CodexExports::new(
             Arc::clone(&scheduler),
             Arc::new(PortRegistration::new("request held")),
+            Arc::new(PortRegistration::new("usage")),
             compose_codex_live_pricing(&DriverPorts::new()),
             TaskTracker::new(),
         ));

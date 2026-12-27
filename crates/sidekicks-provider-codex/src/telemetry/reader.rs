@@ -34,7 +34,7 @@ impl CodexExports {
     // carries the tag of `holder`'s launch, whose token the export presented, and marks that
     // launch exporting; or collects each for `holder`'s exec, when the resource carries its tag.
     // A resource whose tag is absent, unreadable or another's is refused once under the account;
-    // the responses of a launch whose service is gone are charged outside any session, each under
+    // the responses of a launch whose service is gone keep their known sessions, each under
     // the account its service ran on at its time, and those of a launch whose tag is gone are each
     // refused, naming their thread.
     fn read_resource_logs(&self, holder: TelemetryHolderId, resource_logs: &ResourceLogs) {
@@ -95,11 +95,8 @@ impl CodexExports {
         };
         let arrived_at_ms = read_unix_time_ms();
         let mut responses = read_service_responses(resource_logs, &read.charge);
-        if !responses.is_empty()
-            && let Some(placement) = read.placement.upgrade()
-        {
-            let mut placement = lock(&placement);
-            let copies = placement.copies();
+        if !responses.is_empty() {
+            let copies = read.charge.copies();
             responses.retain_mut(|response| {
                 if copies.collect_window(response) {
                     return false;
@@ -133,7 +130,8 @@ impl CodexExports {
         let newest_record_ms = read_newest_record_ms(resource_logs);
         let threads = read_named_threads(resource_logs);
         tracker.export_arrived(|stops| {
-            read.rollouts
+            read.charge
+                .rollouts()
                 .export_read(stops, threads, newest_record_ms, arrived_at_ms);
         });
         self.offer(CodexExportItem::Retry {

@@ -1,9 +1,5 @@
-//! An exported response on a thread no session streams: a search its thread's rollout file states
-//! charged once while the export arrives, a search copied into a fork's file never, a thread no
-//! session will ever hold charged to its account, a held response counted on its session once its
-//! thread is listed, its file found wherever Codex keeps it, and a response kept as its launch ends
-//! or handed to a session as it closes charged to its account once, its file's line passed over,
-//! and written before the daemon's stop ends.
+//! A fileless worker belongs to its account. A known session keeps its
+//! late readings at shutdown. A reviewer retains its own billing identity.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -123,7 +119,16 @@ async fn a_charge_a_session_makes_as_the_daemon_stops_is_written_before_the_stop
         .answer(&region_read, &json!({"config": {}, "origins": {}}));
     shutdown.await;
 
-    assert_eq!(sessionless(&session), [(Some(300), Some(20))]);
+    assert!(sessionless(&session).is_empty());
+    let rows = lock(&session.usage.metered);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].session_id, session.live.session_id);
+    assert_eq!(
+        rows[0].provider_account_id,
+        Some(test_provider_account_id())
+    );
+    assert_eq!(rows[0].delta.axis_deltas.input, Some(300));
+    assert_eq!(rows[0].delta.axis_deltas.output, Some(20));
 }
 
 #[test]
@@ -137,6 +142,7 @@ fn a_review_filed_on_a_session_turn_never_bills_the_parent_turn() {
 
     review.placed = Some(CodexOffStreamPlacement::OnTurn {
         turn_id: TEST_TURN.to_owned(),
+        binding_id: None,
         is_fileless: false,
     });
     let pending = review
@@ -170,6 +176,7 @@ fn off_stream_response(at_ms: u64) -> CodexExportedResponse {
         },
         placed: Some(CodexOffStreamPlacement::OnTurn {
             turn_id: TEST_TURN.to_owned(),
+            binding_id: None,
             is_fileless: true,
         }),
         rollout: None,

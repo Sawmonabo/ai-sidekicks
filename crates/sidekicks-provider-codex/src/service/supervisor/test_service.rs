@@ -400,6 +400,7 @@ pub(crate) fn test_codex_service_dependencies(
                 watch::channel(0).1,
             )),
             Arc::new(PortRegistration::new("request held")),
+            Arc::new(PortRegistration::new("usage")),
             compose_codex_live_pricing(&DriverPorts::new()),
             TaskTracker::new(),
         )),

@@ -1,17 +1,19 @@
-//! A completed response a session prices as it arrives: one the export stated, with where the
-//! drain placed it off the session's stream, or a charge its rollout file stated while the export
-//! was absent, a response's counts or a hosted web search.
+//! A session reading from the export or its rollout. The filing turn can be
+//! a review's parent. Its billing turn is always the provider request's own.
+//! A late reading keeps its original session and explicit payer after release.
 
 use sidekicks_contracts::event::usage::{UsageSighting, UsageSightingSource};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
+use sidekicks_provider::port::usage_sink::{MeteredUsage, MeteredUsageOwner};
 use sidekicks_provider::usage_delta_accountant::{MeteredUsageDelta, UsageAxisCounts};
 
 use crate::telemetry::completed_response::CodexCompletedResponse;
 use crate::telemetry::rollouts::file::{CodexRolloutCharge, CodexRolloutRequest, CodexRolloutTier};
-use crate::telemetry::sessionless_spend::CodexSightedResponse;
 use crate::telemetry::sighting::{compose_codex_search_sighting, compose_codex_sighting};
 use crate::web_search::CodexWebSearch;
 
@@ -69,11 +71,10 @@ pub(crate) enum CodexOffStreamPlacement {
         /// The thread one hop below it, which files the response.
         child_thread: String,
     },
-    /// On `turn_id` of the session's own thread: the turn of the review window it was joined to,
-    /// or the turn live when its first record was observed.
+    /// A turn identified on its own thread, or the parent named by a Guardian record.
     OnTurn {
-        /// The turn it is filed on.
         turn_id: String,
+        binding_id: Option<RuntimeBindingId>,
         /// Codex confirmed that no rollout can supply this unstreamed thread's own turn.
         is_fileless: bool,
     },
@@ -128,8 +129,14 @@ impl CodexExportedResponse {
             CodexRolloutTier::Snapshot(tier) => (tier.and_then(BoundedText::new), false),
             CodexRolloutTier::RootThread => (None, true),
         };
+        let guardian = matches!(request.charge, CodexRolloutCharge::Guardian { .. });
         let (line, counts) = match request.charge {
-            CodexRolloutCharge::Response {
+            CodexRolloutCharge::Guardian {
+                response_id,
+                counts,
+                ..
+            }
+            | CodexRolloutCharge::Response {
                 response_id,
                 counts,
             } => (
@@ -152,7 +159,7 @@ impl CodexExportedResponse {
         Some(Self {
             response: CodexCompletedResponse {
                 conversation_id: thread_id.to_owned(),
-                turn_id: Some(request.turn_id),
+                turn_id: (!guardian).then_some(request.turn_id),
                 model_id,
                 service_tier,
                 counts,
@@ -174,6 +181,15 @@ impl CodexExportedResponse {
         let response = &self.response;
         match self.rollout.as_ref().map(|rollout| &rollout.line) {
             None => response.export_sighting(),
+            // A forwarded review's only common key is the provider's response
+            // id. Never match it against an unrelated parent response's counts.
+            Some(CodexRolloutLine::Response { request_key }) if response.turn_id.is_none() => {
+                Some(UsageSighting {
+                    source: UsageSightingSource::File,
+                    match_key: request_key.clone(),
+                    sighting_key: Some(request_key.clone()),
+                })
+            }
             Some(CodexRolloutLine::Response { request_key }) => compose_codex_sighting(
                 UsageSightingSource::File,
                 &response.conversation_id,
@@ -186,20 +202,29 @@ impl CodexExportedResponse {
         }
     }
 
-    /// The response as no session takes it, with its sighting and, for a search, its one search.
-    pub(crate) fn into_sighted(self) -> CodexSightedResponse {
-        let sighting = self.sighting();
-        let can_identify_turn = self.can_identify_turn();
-        let web_searches = match self.rollout.map(|rollout| rollout.line) {
-            Some(CodexRolloutLine::Search { .. }) => Some(1),
-            None | Some(CodexRolloutLine::Response { .. }) => None,
+    /// A known session never falls back to the account ledger alone. An exact
+    /// original binding may receive the run's late row, even after a resume.
+    pub(crate) fn retained(&self, session_id: SessionId) -> Option<MeteredUsage> {
+        let account = self.response.provider_account_id.clone()?;
+        let (turn, binding_id) = match &self.placed {
+            Some(CodexOffStreamPlacement::OnTurn {
+                turn_id,
+                binding_id,
+                ..
+            }) => (Some(turn_id.clone()), binding_id.clone()),
+            _ => (None, None),
         };
-        CodexSightedResponse {
-            response: self.response,
-            sighting,
-            web_searches,
-            can_identify_turn,
-        }
+        Some(MeteredUsage {
+            session_id,
+            owner: if binding_id.is_some() {
+                MeteredUsageOwner::Run
+            } else {
+                MeteredUsageOwner::Session
+            },
+            binding_id,
+            delta: self.meter(turn),
+            provider_account_id: Some(account),
+        })
     }
 
     /// The thread the response is filed as: the child it was placed through, else its own.

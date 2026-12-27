@@ -96,6 +96,12 @@ pub(crate) enum CodexRolloutCharge {
         /// Its own counts.
         counts: UsageAxisCounts,
     },
+    /// A review forwarded by Codex to its parent's file, including incomplete usage.
+    Guardian {
+        response_id: String,
+        counts: UsageAxisCounts,
+        incomplete: bool,
+    },
     /// One billed hosted web search, under the search item's own id.
     Search {
         /// The search item's id, the stream's item id too.
@@ -133,6 +139,7 @@ struct SessionMetaPayload {
     id: Option<String>,
     parent_thread_id: Option<String>,
     forked_from_id: Option<String>,
+    thread_source: Option<String>,
     source: Option<Value>,
 }
 
@@ -189,6 +196,27 @@ struct RecordUsage {
     total: u64,
 }
 
+impl From<RecordUsage> for UsageAxisCounts {
+    fn from(usage: RecordUsage) -> Self {
+        Self {
+            input: Some(usage.input),
+            cached_input: Some(usage.cached_input),
+            cache_write_input: Some(usage.cache_write_input),
+            output: Some(usage.output),
+            reasoning_output: Some(usage.reasoning_output),
+            total: Some(usage.total),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct GuardianAttribution {
+    parent_turn_id: String,
+    model: String,
+    #[serde(default)]
+    incomplete_error: bool,
+}
+
 // The members of the events the reader reads: a settings snapshot, a turn's start and its end.
 #[derive(Deserialize)]
 struct EventPayload {
@@ -198,6 +226,9 @@ struct EventPayload {
     thread_settings: Option<SettingsSnapshot>,
     turn_id: Option<String>,
     error: Option<Value>,
+    guardian: Option<GuardianAttribution>,
+    response_id: Option<String>,
+    token_usage: Option<RecordUsage>,
 }
 
 #[derive(Deserialize)]
@@ -254,6 +285,21 @@ impl CodexRolloutFile {
             RESPONSE_ITEM_KIND => self.read_search(&payload, at_ms, since_ms),
             "event_msg" => {
                 if let Some(event) = read_payload::<EventPayload>(&payload) {
+                    if event.kind.as_deref() == Some("raw_response_completed") {
+                        let guardian = event.guardian?;
+                        let at_ms = at_ms.filter(|time| *time >= since_ms)?;
+                        return Some(CodexRolloutRequest {
+                            turn_id: guardian.parent_turn_id,
+                            model: guardian.model,
+                            at_ms,
+                            tier: CodexRolloutTier::Snapshot(None),
+                            charge: CodexRolloutCharge::Guardian {
+                                response_id: event.response_id?,
+                                counts: event.token_usage?.into(),
+                                incomplete: guardian.incomplete_error,
+                            },
+                        });
+                    }
                     self.read_event(event, at_ms, since_ms);
                 }
                 None
@@ -304,14 +350,7 @@ impl CodexRolloutFile {
             );
             return None;
         };
-        let counts = UsageAxisCounts {
-            input: Some(usage.input),
-            cached_input: Some(usage.cached_input),
-            cache_write_input: Some(usage.cache_write_input),
-            output: Some(usage.output),
-            reasoning_output: Some(usage.reasoning_output),
-            total: Some(usage.total),
-        };
+        let counts = usage.into();
         if at_ms < since_ms {
             return None;
         }
@@ -399,7 +438,8 @@ impl CodexRolloutFile {
             .map(|(_turn, model)| model.clone())
         else {
             let key = match &charge {
-                CodexRolloutCharge::Response { response_id, .. } => response_id,
+                CodexRolloutCharge::Guardian { response_id, .. }
+                | CodexRolloutCharge::Response { response_id, .. } => response_id,
                 CodexRolloutCharge::Search { search_id } => search_id,
             };
             refuse_record(
@@ -489,6 +529,16 @@ fn read_payload<Payload: DeserializeOwned>(payload: &RawValue) -> Option<Payload
 // The thread a `session_meta` names, with the thread it came from and whether a spawned helper
 // wrote it; `None` where it names no thread.
 fn read_thread(meta: SessionMetaPayload) -> Option<CodexRolloutThread> {
+    // Review charges come from their parent's forwarded records. Consolidation
+    // belongs only to the payer, even when its metadata retains a parent.
+    if crate::thread::ancestry::CodexInternalThread::read(
+        meta.thread_source.as_deref(),
+        meta.parent_thread_id.as_deref(),
+    )
+    .is_some()
+    {
+        return None;
+    }
     let spawn = meta
         .source
         .as_ref()

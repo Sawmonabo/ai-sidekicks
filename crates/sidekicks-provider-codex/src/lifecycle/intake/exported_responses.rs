@@ -1,12 +1,6 @@
-//! The completed responses Codex's export or a rollout file states that reach a session, one
-//! hand-over at a time, each priced on the turn live then, with its sighting, which the usage
-//! record passes over where another sighting of the same request was priced first; a hand-over's
-//! sightings are recorded together, so they take one commit. One its rollout file stated is filed
-//! on the run the stored rows name at its record's time, and a spawned helper's takes its root
-//! thread's tier from the stored rows then. One the session cannot file, since its record was let
-//! go, its time or stored rows do not read, or it has no binding to file on, is charged as its
-//! account's spend outside any session, with its sighting, at the region the session's rows are
-//! stamped with.
+//! Each handover keeps its original payer and session, even if processed after
+//! release. An exact run binding takes precedence over the session's current turn.
+//! The session recorder commits each batch with its sightings and region together.
 
 use std::sync::Arc;
 
@@ -18,15 +12,13 @@ use sidekicks_provider::port::usage_sink::{MeteredUsage, MeteredUsageOwner, Usag
 use crate::lifecycle::intake::CodexSessionIntake;
 use crate::lifecycle::intake::routed_frames::attribute_codex_usage;
 use crate::telemetry::exported_response::{CodexExportedResponse, CodexOffStreamPlacement};
+use crate::telemetry::placement::refuse_response;
 
 impl CodexSessionIntake {
-    /// Prices `hand_over`, the completed responses the drain or the rollout fallback pushed onto
-    /// the session together, each with its sighting, recorded as one batch; those the session
-    /// cannot file are charged as their accounts' spend outside any session.
+    /// Price one handover, retaining the payer on each individual response.
     pub(super) async fn price_exported_responses(&mut self, hand_over: Vec<CodexExportedResponse>) {
         let sink = self.parts.ports.usage.port().map(Arc::clone);
         let mut usage = Vec::with_capacity(hand_over.len());
-        let mut unfiled = Vec::new();
         for mut exported in hand_over {
             // A live copy holds its own payer. Only a direct delivery on its
             // registered thread can use it, even if filing later fails.
@@ -40,41 +32,39 @@ impl CodexSessionIntake {
                     exported.response.turn_id.as_deref(),
                 );
             }
-            // With no usage record registered, nothing is recorded, so nothing is read.
-            let is_filed = self.record.is_some()
-                && match &sink {
-                    Some(sink) => {
-                        read_rollout_filing(&**sink, self.session_id, &mut exported).await
-                    }
-                    None => true,
-                };
-            match is_filed
-                .then(|| self.meter_exported_response(&exported))
-                .flatten()
-            {
-                Some(metered) => usage.push(metered),
-                None => unfiled.push(exported),
+            if exported.response.provider_account_id.is_none() {
+                refuse_response(&exported.response, "its payer could not be verified");
+                continue;
+            }
+            let retained = self.record.is_none()
+                || matches!(
+                    exported.placed,
+                    Some(
+                        CodexOffStreamPlacement::OnTurn { .. } | CodexOffStreamPlacement::Released
+                    )
+                );
+            let priced = match &sink {
+                Some(sink) if !retained => {
+                    read_rollout_filing(&**sink, self.session_id, &mut exported).await
+                }
+                _ => true,
+            };
+            let metered = if retained || !priced {
+                exported.retained(self.session_id)
+            } else {
+                self.meter_exported_response(&exported)
+            };
+            if let Some(metered) = metered {
+                exported.response.log_read_for_price();
+                usage.push(metered);
             }
         }
         self.record_usage(usage).await;
-        let unfiled = unfiled
-            .into_iter()
-            .map(CodexExportedResponse::into_sighted)
-            .collect();
-        self.charge_unfiled(unfiled).await;
     }
 
-    // `exported`'s spend with its sighting, filed as its owner thread's on the turn it is filed on,
-    // or as the session's own, under the account it ran on; `None` where its session was let go or
-    // it has no binding to file on. A response waits on no turn: one on a thread the session holds
-    // is filed on that thread's live turn, one placed on a turn of the session's thread on that
-    // turn, and one on a thread the session released, or read from its rollout file, on none, a
-    // rollout one's run read by its record's time.
     fn meter_exported_response(&self, exported: &CodexExportedResponse) -> Option<MeteredUsage> {
         let response = &exported.response;
         let record = self.record.as_ref()?;
-        // An absent override would bill the binding's current account. Leave an
-        // unproven response unfiled so a dated rollout or stream can still record it.
         let account = response.provider_account_id.clone()?;
         // A placement chooses the filing run only. A helper keeps its own billing turn.
         let turn_id = match &exported.placed {
@@ -101,22 +91,19 @@ impl CodexSessionIntake {
             exported.owner_thread(),
             delta,
             filing_run,
-            Some(account),
-        )
-        .ok();
+            account,
+        );
         // A live side question's copy's spend is the session's own beside its runs.
         if record
             .service
             .is_side_question_thread(&response.conversation_id)
-            && let Some(usage) = &mut usage
+            || (exported.rollout.is_some()
+                && filing_run.is_none()
+                && usage.owner == MeteredUsageOwner::Run)
         {
             usage.owner = MeteredUsageOwner::Session;
         }
-        // One with no binding is logged by the charge that takes it.
-        if usage.is_some() {
-            response.log_read_for_price();
-        }
-        usage
+        Some(usage)
     }
 }
 
@@ -124,7 +111,7 @@ impl CodexSessionIntake {
 // be priced on `session_id`: the run of the session's stored rows at its record's time, and for a
 // spawned helper's the thread tier those rows carry then, the standard rates where none carries
 // one. One whose record cannot be read for is logged and answers `false`, for its caller to
-// charge outside any session; any other answers at once.
+// file as session spend; any other answers at once.
 async fn read_rollout_filing(
     sink: &dyn UsageSink,
     session_id: SessionId,
@@ -141,7 +128,7 @@ async fn read_rollout_filing(
     let Some(at) = at else {
         tracing::warn!(
             conversation_id = response.conversation_id.as_str(),
-            "a codex rollout response's time does not read; it is charged outside any session"
+            "a codex rollout response's time does not read; it is filed as session spend"
         );
         return false;
     };
@@ -150,8 +137,7 @@ async fn read_rollout_filing(
         Err(error) => {
             tracing::warn!(
                 error = &*error as &(dyn std::error::Error + 'static),
-                "the run a codex rollout response ran in could not be read; it is charged outside \
-                 any session"
+                "the run a codex rollout response ran in could not be read; it is filed as session spend"
             );
             return false;
         }
@@ -174,8 +160,7 @@ async fn read_rollout_filing(
         Err(error) => {
             tracing::warn!(
                 error = &*error as &(dyn std::error::Error + 'static),
-                "a codex helper's root thread tier could not be read; its response is charged \
-                 outside any session"
+                "a codex helper's root thread tier could not be read; its response is filed as session spend"
             );
             false
         }

@@ -1,28 +1,22 @@
-//! The charge of the completed responses no session takes as their accounts' spend outside any
-//! session: each handed to the repricing with its sighting, an export's, its rollout line's or its
-//! stream frame's, which a session's later read of the same request is passed over by, and with
-//! the hosted web searches it states. Each write runs on a task of the driver's export tasks, which
-//! its shutdown waits for once its sessions' tasks have ended, so a charge a session, a launch's
-//! end or the daemon's stop makes is written before the driver's shutdown ends. A launch charges
-//! at its own region, read once at its first export, each response under the account its service
-//! ran on at the response's time; a session charges at the region its pricing reads for its
-//! folder. A search on an account a plan signs in owes nothing and writes nothing. A write that
-//! fails, or that finds no repricing registered yet, waits, logged with its counts, and is carried
-//! by the next charge's write; one whose account is being removed or is not registered is dropped.
+//! One launch's charge survives its service, session and queue. A known session
+//! uses the same batched usage and pricing path as its stream. Only responses
+//! without a session go to the account's own ledger. Each write runs on the
+//! export tasks, which shutdown waits for after the sessions.
 
 use std::collections::VecDeque;
 use std::error::Error;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use sidekicks_contracts::event::usage::UsageSighting;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
 use sidekicks_provider::driver::ports::{
     RequestHeldListener, SessionlessOutcome, SessionlessRequest,
 };
+use sidekicks_provider::port::usage_sink::UsageSink;
 use sidekicks_provider::pricing::live::LivePricing;
 use sidekicks_provider::usage_delta_accountant::compose_one_turn_spend;
 use sidekicks_std::mutex_lock::lock;
@@ -30,12 +24,19 @@ use sidekicks_std::port_registration::PortRegistration;
 use tokio_util::task::TaskTracker;
 
 use crate::DESCRIPTOR;
-use crate::pricing::{BatchPlans, compose_billing_turn, unknown_host_region};
+use crate::pricing::{
+    BatchPlans, CodexBilling, CodexRecorderPricing, CodexRegion, compose_billing_turn,
+    unknown_host_region,
+};
 use crate::service::supervisor::CodexAccountTimeline;
 use crate::telemetry::completed_response::CodexCompletedResponse;
-use crate::telemetry::exported_response::CodexExportedResponse;
+use crate::telemetry::copy_threads::CodexCopyThreads;
+use crate::telemetry::exported_response::{CodexExportedResponse, CodexOffStreamPlacement};
+use crate::telemetry::placement::join::CodexJoinTargets;
 use crate::telemetry::placement::{KEPT_RESPONSES, refuse_response};
+use crate::telemetry::rollouts::fallback::{AnonymousOrigin, CodexLaunchRollouts};
 use crate::telemetry::turn_costs::TurnCosts;
+use crate::thread::ancestry::CodexInternalThread;
 
 // The word a row carries for the region its request was processed in.
 type CodexRegionWord = BoundedText<1, EVENT_FIELD_MAX_LEN>;
@@ -46,22 +47,10 @@ struct CodexSessionlessCharge {
     response: CodexCompletedResponse,
 }
 
-/// A completed response no session takes, with its sighting and the hosted web searches it states;
-/// a response of counts states none.
-pub(crate) struct CodexSightedResponse {
-    /// The response, carrying the account it ran on.
-    pub(crate) response: CodexCompletedResponse,
-    /// Its sighting; `None` for a thread id too long for one.
-    pub(crate) sighting: Option<UsageSighting>,
-    /// The hosted web searches it states, on a response of no counts.
-    pub(crate) web_searches: Option<u64>,
-    /// A matching stream or file may identify the turn. A fileless worker has neither.
-    pub(crate) can_identify_turn: bool,
-}
-
 /// The driver's charge of the responses no session takes, shared by every launch and session.
 pub(crate) struct CodexSessionlessSpend {
     request_held: Arc<PortRegistration<Arc<dyn RequestHeldListener>>>,
+    usage: Arc<PortRegistration<Arc<dyn UsageSink>>>,
     turn_costs: Arc<OnceLock<TurnCosts>>,
     live: Arc<LivePricing>,
     tasks: TaskTracker,
@@ -82,28 +71,26 @@ pub(crate) struct CodexLaunchCharge {
 struct CodexLaunchRegionAndAccounts {
     region: OnceLock<Option<CodexRegionWord>>,
     accounts: CodexAccountTimeline,
-}
-
-impl CodexSightedResponse {
-    /// `response`, which an export stated, with its export sighting.
-    pub(crate) fn exported(response: CodexCompletedResponse) -> Self {
-        Self {
-            sighting: response.export_sighting(),
-            response,
-            web_searches: None,
-            can_identify_turn: true,
-        }
-    }
+    joins: Mutex<CodexJoinTargets>,
+    copies: Mutex<CodexCopyThreads>,
+    rollouts: CodexLaunchRollouts,
 }
 
 impl CodexLaunchCharge {
     /// A launch's charge through `spend` for a service that runs on `accounts`, its region not
     /// read yet.
-    pub(crate) fn new(spend: &Arc<CodexSessionlessSpend>, accounts: CodexAccountTimeline) -> Self {
+    pub(crate) fn new(
+        spend: &Arc<CodexSessionlessSpend>,
+        accounts: CodexAccountTimeline,
+        rollouts: CodexLaunchRollouts,
+    ) -> Self {
         Self {
             spend: Arc::clone(spend),
             launch: Arc::new(CodexLaunchRegionAndAccounts {
                 region: OnceLock::new(),
+                joins: Mutex::default(),
+                copies: Mutex::default(),
+                rollouts,
                 accounts,
             }),
         }
@@ -129,51 +116,185 @@ impl CodexLaunchCharge {
         &self.launch.accounts
     }
 
-    /// Charges each of `responses`, which an export stated, with its export sighting.
+    pub(super) fn rollouts(&self) -> &CodexLaunchRollouts {
+        &self.launch.rollouts
+    }
+
+    pub(super) fn copies(&self) -> std::sync::MutexGuard<'_, CodexCopyThreads> {
+        lock(&self.launch.copies)
+    }
+
+    pub(super) fn joins(&self) -> std::sync::MutexGuard<'_, CodexJoinTargets> {
+        lock(&self.launch.joins)
+    }
+
+    /// Recover an exact turn before routing. The account of an ordinary response
+    /// stays the one at the time of the request, even on a split-payer turn.
+    pub(super) fn place(&self, session: SessionId, exported: &mut CodexExportedResponse) {
+        if exported.placed.is_some() {
+            return;
+        }
+        let response = &exported.response;
+        let joins = self.joins();
+        let turn = match &response.turn_id {
+            Some(id) => joins.exact(&response.conversation_id, id),
+            None => joins.at(&response.conversation_id, response.observed_at_ms),
+        };
+        if let Some(turn) = turn.filter(|turn| turn.session_id == session) {
+            exported.placed = Some(CodexOffStreamPlacement::OnTurn {
+                turn_id: turn.turn_id.clone(),
+                binding_id: turn.binding_id.clone(),
+                is_fileless: false,
+            });
+        } else if joins
+            .turns()
+            .any(|turn| turn.thread_id == response.conversation_id && turn.session_id == session)
+        {
+            // No turn covers the reading. A later turn must not take it.
+            exported.placed = Some(CodexOffStreamPlacement::Released);
+        }
+    }
+
+    /// A full queue, shutdown or teardown may bypass the drain. Resolve the original
+    /// launch first, without consulting another service that now holds the session.
     pub(crate) fn charge(&self, responses: Vec<CodexCompletedResponse>) {
-        self.charge_sighted(
-            responses
-                .into_iter()
-                .map(CodexSightedResponse::exported)
-                .collect(),
-        );
+        let mut known = Vec::new();
+        let mut unknown = Vec::new();
+        for mut response in responses {
+            let copies = self.copies();
+            if copies.collect_window(&response) {
+                continue;
+            }
+            if let Some(copy) = copies.copy_of(&response.conversation_id) {
+                response
+                    .provider_account_id
+                    .get_or_insert(copy.filing.provider_account_id);
+                known.push((
+                    copy.filing.session_id,
+                    CodexExportedResponse {
+                        response,
+                        placed: Some(CodexOffStreamPlacement::Released),
+                        rollout: None,
+                    },
+                ));
+                continue;
+            }
+            drop(copies);
+            let source = self.joins().source(&response.conversation_id);
+            if let Some(worker) = source {
+                self.charge_fileless(vec![response], Some(worker));
+                continue;
+            }
+            if self
+                .rollouts()
+                .defer(self, &response, AnonymousOrigin::Shared)
+            {
+                continue;
+            }
+            let session = self.joins().session(&response.conversation_id);
+            let Some(session) = session else {
+                if !self
+                    .rollouts()
+                    .defer(self, &response, AnonymousOrigin::Hidden)
+                {
+                    unknown.push(response);
+                }
+                continue;
+            };
+            let mut exported = CodexExportedResponse {
+                response,
+                placed: None,
+                rollout: None,
+            };
+            self.place(session, &mut exported);
+            known.push((session, exported));
+        }
+        self.file(known);
+        self.spend
+            .charge(unknown, self.region(), self.accounts(), true);
     }
 
-    /// Charges a thread that Codex holds on no stream or file, such as a memory worker.
-    pub(crate) fn charge_fileless(&self, responses: Vec<CodexCompletedResponse>) {
-        self.charge_sighted(
-            responses
-                .into_iter()
-                .map(|response| CodexSightedResponse {
-                    can_identify_turn: false,
-                    ..CodexSightedResponse::exported(response)
-                })
-                .collect(),
-        );
+    /// Only evidence from the original launch can identify an unnamed worker.
+    pub(crate) fn charge_fileless(
+        &self,
+        responses: Vec<CodexCompletedResponse>,
+        worker: Option<CodexInternalThread>,
+    ) {
+        let origin = match worker {
+            Some(CodexInternalThread::Memory) => return self.charge_worker(responses),
+            Some(CodexInternalThread::Guardian(Some(parent))) => AnonymousOrigin::Reviewer(parent),
+            _ => AnonymousOrigin::Hidden,
+        };
+        let unmatched = responses
+            .into_iter()
+            .filter(|response| !self.rollouts().defer(self, response, origin.clone()))
+            .collect();
+        self.charge_worker(unmatched);
     }
 
-    /// Charges each of `exported`, a hand-over no session took, with its own sighting: an
-    /// export's, or its rollout line's, which carries Codex's id of the response, or for a hosted
-    /// web search its search's.
-    pub(crate) fn charge_exported(&self, exported: Vec<CodexExportedResponse>) {
-        self.charge_sighted(
-            exported
-                .into_iter()
-                .map(CodexExportedResponse::into_sighted)
-                .collect(),
-        );
+    /// Memory or another worker with no billing turn contributes only to lifetime spend.
+    pub(crate) fn charge_worker(&self, responses: Vec<CodexCompletedResponse>) {
+        self.spend
+            .charge(responses, self.region(), self.accounts(), false);
     }
 
-    // Charges each of `sighted` at the launch's region, the unknown host's where its read failed.
-    fn charge_sighted(&self, sighted: Vec<CodexSightedResponse>) {
-        let region = self
-            .launch
+    /// The queue is closed. The handover still belongs to this session.
+    pub(crate) fn charge_exported(&self, session: SessionId, exported: Vec<CodexExportedResponse>) {
+        self.file(exported.into_iter().map(|row| (session, row)).collect());
+    }
+
+    fn region(&self) -> Option<CodexRegionWord> {
+        self.launch
             .region
             .get()
             .cloned()
-            .unwrap_or_else(unknown_host_region);
-        self.spend
-            .charge(sighted, region.as_ref(), &self.launch.accounts);
+            .unwrap_or_else(unknown_host_region)
+    }
+
+    pub(super) fn file(&self, rows: Vec<(SessionId, CodexExportedResponse)>) {
+        if rows.is_empty() {
+            return;
+        }
+        let original = self.clone();
+        self.spend.tasks.spawn(async move {
+            original.record(rows).await;
+        });
+    }
+
+    /// Await the durable filing before releasing ambiguous exports to the
+    /// account ledger. The first sighting determines where the spend lands.
+    pub(super) async fn record(&self, rows: Vec<(SessionId, CodexExportedResponse)>) {
+        let Some(sink) = self.spend.usage.port() else {
+            for (_, exported) in rows {
+                refuse_response(
+                    &exported.response,
+                    "the session usage record is unavailable",
+                );
+            }
+            return;
+        };
+        let mut batch = Vec::with_capacity(rows.len());
+        for (session, exported) in rows {
+            if let Some(metered) = exported.retained(session) {
+                batch.push(metered);
+            } else {
+                refuse_response(&exported.response, "the launch cannot prove its payer");
+            }
+        }
+        let billing = CodexBilling {
+            accounts: self.accounts(),
+            turns: self.spend.turn_costs.get(),
+            region: CodexRegion::Known(self.region()),
+        };
+        let mut pricing = CodexRecorderPricing::new(Arc::clone(&self.spend.live));
+        pricing
+            .record_at(&**sink, batch, None, billing, &|error| {
+                tracing::warn!(
+                    error = &*error as &(dyn Error + 'static),
+                    "could not file a late Codex reading"
+                );
+            })
+            .await;
     }
 }
 
@@ -182,12 +303,14 @@ impl CodexSessionlessSpend {
     /// task of `tasks`, reading the sign-in kind of a search's account through `live`.
     pub(crate) fn new(
         request_held: Arc<PortRegistration<Arc<dyn RequestHeldListener>>>,
+        usage: Arc<PortRegistration<Arc<dyn UsageSink>>>,
         live: Arc<LivePricing>,
         tasks: TaskTracker,
         turn_costs: Arc<OnceLock<TurnCosts>>,
     ) -> Self {
         Self {
             request_held,
+            usage,
             live,
             turn_costs,
             tasks,
@@ -207,24 +330,16 @@ impl CodexSessionlessSpend {
         &self.request_held
     }
 
-    /// Charges each of `sighted` to the account it ran on, processed in `processing_region`, with
-    /// its sighting and its searches, in one write on a task of its own, so a caller that stops
-    /// waiting leaves none unwritten. A response naming no account, or a count past the wire's
-    /// range, cannot be charged and is refused, naming its thread.
-    pub(crate) fn charge(
+    // Sessionless responses are exports. Rollout searches always have a session.
+    fn charge(
         self: &Arc<Self>,
-        sighted: Vec<CodexSightedResponse>,
-        processing_region: Option<&CodexRegionWord>,
+        responses: Vec<CodexCompletedResponse>,
+        processing_region: Option<CodexRegionWord>,
         accounts: &CodexAccountTimeline,
+        can_identify_turn: bool,
     ) {
-        let mut charges = Vec::with_capacity(sighted.len());
-        for CodexSightedResponse {
-            response,
-            sighting,
-            web_searches,
-            can_identify_turn,
-        } in sighted
-        {
+        let mut charges = Vec::with_capacity(responses.len());
+        for response in responses {
             let Some(provider_account_id) = response.provider_account_id.clone() else {
                 refuse_response(&response, "its launch names no account it ran on");
                 continue;
@@ -235,11 +350,7 @@ impl CodexSessionlessSpend {
                 response.service_tier.clone(),
                 response.counts,
             );
-            let web_search_requests = match web_searches {
-                Some(searches) => SafeInt::new(searches).map(Some),
-                None => Some(None),
-            };
-            let (Some(spend), Some(web_search_requests)) = (spend, web_search_requests) else {
+            let Some(spend) = spend else {
                 refuse_response(&response, "a count is past the wire's range");
                 continue;
             };
@@ -248,12 +359,11 @@ impl CodexSessionlessSpend {
                 billing_uses_plan: accounts.uses_plan(&provider_account_id),
                 provider_account_id,
                 occurred_at: observed_instant(response.observed_at_ms),
-                processing_region: processing_region.cloned(),
+                processing_region: processing_region.clone(),
                 spend,
-                web_search_requests,
-                sighting,
-                billing_turn: if web_search_requests.is_none()
-                    && (can_identify_turn || response.turn_id.is_some())
+                web_search_requests: None,
+                sighting: response.export_sighting(),
+                billing_turn: if (can_identify_turn || response.turn_id.is_some())
                     && self.turn_costs.get().is_some()
                 {
                     compose_billing_turn(&response.conversation_id, response.turn_id.as_deref())
@@ -281,7 +391,7 @@ impl CodexSessionlessSpend {
         let mut charges = Vec::with_capacity(pending.len());
         for mut charge in pending {
             let request = &mut charge.request;
-            if request.web_search_requests.is_some() || request.billing_turn.is_some() {
+            if request.billing_turn.is_some() {
                 request.billing_uses_plan = plans
                     .uses_plan(
                         &self.live,
@@ -295,10 +405,6 @@ impl CodexSessionlessSpend {
                         },
                     )
                     .await;
-                if request.billing_uses_plan == Some(true) && request.web_search_requests.is_some()
-                {
-                    continue;
-                }
             }
             charges.push(charge);
         }

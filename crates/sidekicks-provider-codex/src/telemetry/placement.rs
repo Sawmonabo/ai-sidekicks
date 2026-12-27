@@ -1,20 +1,13 @@
-//! Where an exported response on a thread no session streams belongs: the walk up its parents, a
-//! bounded cache of what the walk or the join found, the threads whose walk failed lately, the
-//! kept responses it could not place yet, the held responses of threads Codex keeps a file for
-//! that nothing places yet, the join of a thread the listing lacks, response by response, and the
-//! charge of a response no session will hold as its account's spend outside any session.
-//!
-//! Every response a launch takes is placed on a session, kept or held until it is, or charged:
-//! a response kept or held is charged when its launch ends, when the daemon stops, or when the
-//! bound pushes it out, each through the launch's [`CodexLaunchCharge`], whose sighting passes
-//! over a session's later read of the same response from its thread's file. A placement awaits
-//! Codex first and acts last, so a stop that abandons it acts on nothing it did.
+//! Walk an off-stream thread's reported ancestry and retain unresolved exports
+//! for a bounded retry. A review needs its parent's own forwarded record. Neither
+//! a live session nor an approval window can claim an anonymous worker.
+//! When a queue closes or fills, the authenticated launch recovers the original
+//! session if known and otherwise preserves the payer's lifetime spend.
 
 use std::collections::VecDeque;
 use std::mem;
 use std::sync::{Arc, Mutex};
 
-use join::CodexJoinTargets;
 use serde_json::{Map, json};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
@@ -29,12 +22,13 @@ use crate::DESCRIPTOR;
 use crate::pricing::read_region_word;
 use crate::service::supervisor::CodexService;
 use crate::telemetry::completed_response::{CodexCompletedResponse, SSE_EVENT_NAME};
-use crate::telemetry::copy_threads::CodexCopyThreads;
 use crate::telemetry::drain::push_exported_responses;
 use crate::telemetry::exported_response::{CodexExportedResponse, CodexOffStreamPlacement};
 use crate::telemetry::exports::CODEX_EXPORT_INTERVAL;
 use crate::telemetry::sessionless_spend::CodexLaunchCharge;
-use crate::thread::ancestry::{CodexThreadPlacement, CodexUnplacedThread, place_codex_thread};
+use crate::thread::ancestry::{
+    CodexInternalThread, CodexThreadPlacement, CodexUnplacedThread, place_codex_thread,
+};
 use crate::thread::view::{CodexThreadFile, request_thread_file};
 
 pub(crate) mod join;
@@ -48,12 +42,7 @@ pub(crate) const PLACEMENTS_KEPT: usize = 64;
 /// session.
 pub(crate) const KEPT_RESPONSES: usize = 1_000;
 
-/// One launch's placement state: where its off-stream threads were found or joined, the threads
-/// whose walk failed lately, the threads whose file Codex's lookup answered, the responses it
-/// keeps until the launch's next export retries them, the responses it holds until their filed
-/// thread is placed, its sessions' review windows and turns, its copies' threads, and the charge
-/// its responses no session owns take. Its kept and held responses are charged when it closes, as
-/// its launch ends or the daemon stops.
+/// The ancestry cache, recent failures, pending exports and their launch.
 pub(crate) struct CodexLaunchPlacement {
     // Oldest first, as `kept`, `held`, `failed_walks` and `looked_up` are, each thread once.
     placements: VecDeque<CodexPlacedThread>,
@@ -63,14 +52,11 @@ pub(crate) struct CodexLaunchPlacement {
     looked_up: VecDeque<(String, bool)>,
     kept: VecDeque<CodexKeptResponse>,
     held: VecDeque<CodexKeptResponse>,
-    joins: CodexJoinTargets,
-    copies: CodexCopyThreads,
     charge: CodexLaunchCharge,
     is_closed: bool,
 }
 
-// A thread placed off the stream and where: below a held thread, joined to a session's turn, or
-// nowhere a session holds.
+// A cached answer for one thread.
 struct CodexPlacedThread {
     thread_id: String,
     placed: CodexCachedPlacement,
@@ -84,15 +70,9 @@ enum CodexCachedPlacement {
         session_thread: String,
         child_thread: String,
     },
-    // Joined, last to `turn_id` of `session_id`, which a later response no window or turn covers
-    // by its own time and that carries none is joined to.
-    Joined {
-        session_id: SessionId,
-        turn_id: String,
-    },
     // Nowhere, ever: Codex keeps no file for the thread and holds it neither loaded nor stored, so
     // its responses are its account's spend outside any session.
-    Sessionless,
+    Sessionless(Option<CodexInternalThread>),
 }
 
 // A response whose thread could not be placed yet: the export it came in, and whether a walk
@@ -105,7 +85,7 @@ struct CodexKeptResponse {
 
 // What Codex's lookup of an unlisted thread answered, or that it failed.
 enum CodexUnlistedThread {
-    Fileless,
+    Fileless(Option<CodexInternalThread>),
     Filed,
     LookupFailed,
 }
@@ -137,8 +117,6 @@ impl CodexLaunchPlacement {
             looked_up: VecDeque::new(),
             kept: VecDeque::new(),
             held: VecDeque::new(),
-            joins: CodexJoinTargets::default(),
-            copies: CodexCopyThreads::default(),
             charge,
             is_closed: false,
         }
@@ -156,16 +134,6 @@ impl CodexLaunchPlacement {
         if !left.is_empty() {
             self.charge.charge(left);
         }
-    }
-
-    /// The launch's copies' threads, which the drain looks a response's thread up in first.
-    pub(crate) fn copies(&mut self) -> &mut CodexCopyThreads {
-        &mut self.copies
-    }
-
-    /// The launch's review windows and session turns, which an unlisted thread is joined to.
-    pub(crate) fn joins(&mut self) -> &mut CodexJoinTargets {
-        &mut self.joins
     }
 
     // Where `thread_id` was placed.
@@ -358,7 +326,7 @@ pub(crate) fn take_kept_buckets(
 /// Places `bucket`, the responses of one thread, on the session holding the thread, from the
 /// cache while what it names still holds, else by walking its parents once; a thread whose walk
 /// failed in the last two export intervals is kept unwalked, a thread not listed after an earlier
-/// walk found it so, or whose file Codex named, goes to the join, and one whose walk fails is kept
+/// walk found it so, or whose file Codex named, gets a source lookup, and one whose walk fails is kept
 /// again. A thread with no held ancestor, or one the cache holds as no session's, is charged as
 /// its account's spend outside any session. Answers the thread where it was placed off the stream.
 pub(crate) async fn place_bucket(
@@ -388,16 +356,9 @@ pub(crate) async fn place_bucket(
             }
             lock(launch).forget(&thread_id);
         }
-        Some(CodexCachedPlacement::Joined {
-            session_id,
-            turn_id,
-        }) => {
-            let last = Some((session_id, turn_id));
-            return join_unlisted(service, launch, &thread_id, bucket, last).await;
-        }
-        Some(CodexCachedPlacement::Sessionless) => {
+        Some(CodexCachedPlacement::Sessionless(worker)) => {
             let responses = bucket.into_iter().map(|kept| kept.response).collect();
-            lock(launch).charge.charge_fileless(responses);
+            lock(launch).charge.charge_fileless(responses, worker);
             return None;
         }
         None => {}
@@ -416,6 +377,10 @@ pub(crate) async fn place_bucket(
         Err(error) => Err(error),
     };
     match walked {
+        Ok(CodexThreadPlacement::Internal(worker)) => {
+            fileless(launch, &thread_id, bucket, Some(worker));
+            None
+        }
         Ok(CodexThreadPlacement::Streamed) => {
             if let Some(session_id) = service.session_of_thread(&thread_id) {
                 return push_bucket(service, launch, session_id, bucket, None);
@@ -452,7 +417,7 @@ pub(crate) async fn place_bucket(
             // A thread Codex named a file for is walked once per bucket, never twice.
             let is_filed = lock(launch).is_filed(&thread_id) == Some(true);
             if is_filed || bucket.iter().any(|kept| kept.is_unlisted) {
-                return join_unlisted(service, launch, &thread_id, bucket, None).await;
+                return place_unlisted(service, launch, &thread_id, bucket).await;
             }
             let unlisted = bucket.into_iter().map(|kept| CodexKeptResponse {
                 is_unlisted: true,
@@ -533,109 +498,41 @@ impl Drop for CodexLaunchPlacement {
     }
 }
 
-// Joins each response of `bucket`, a thread the listing still lacks after a second walk, to the
-// review window or turn live when it was observed, filed on that turn of its session; a response
-// carrying no time takes the bucket's first timed response's join, else `last`, the thread's
-// last join. A review runs only for a turn that asked an approval, so this keeps it on the
-// account that ran it. The newest join is remembered for the thread's later responses. Responses
-// nothing joins are settled by the thread's file: charged where Codex keeps none and holds the
-// thread neither loaded nor stored, which no listing will ever place, a memory consolidation
-// worker's among them; held where it keeps one, so a later placement of the thread takes them;
-// kept for the retry where the lookup fails. Answers the thread where its newest join placed it.
-async fn join_unlisted(
+// A thread may overlap another session's approval or turn without belonging to
+// either. A file can still establish ancestry later. Missing evidence cannot.
+async fn place_unlisted(
     service: &CodexService,
     launch: &Mutex<CodexLaunchPlacement>,
     thread_id: &str,
     bucket: Vec<CodexKeptResponse>,
-    last: Option<(SessionId, String)>,
 ) -> Option<CodexOffStreamThread> {
-    let targets: Vec<Option<(SessionId, String)>> = {
-        let mut placement = lock(launch);
-        bucket
-            .iter()
-            .map(|kept| kept.response.observed_at_ms)
-            .map(|at_ms| {
-                (at_ms > 0)
-                    .then(|| placement.joins().target(at_ms))
-                    .flatten()
-            })
-            .collect()
-    };
-    let untimed_target = targets.iter().flatten().next().cloned().or(last);
-    let mut joined: Vec<((SessionId, String), Vec<CodexKeptResponse>)> = Vec::new();
-    let mut unjoined = Vec::new();
-    for (kept, target) in bucket.into_iter().zip(targets) {
-        let target = match kept.response.observed_at_ms {
-            0 => untimed_target.clone(),
-            _ => target,
-        };
-        let Some(target) = target else {
-            unjoined.push(kept);
-            continue;
-        };
-        match joined
-            .iter_mut()
-            .find(|(joined_to, _group)| *joined_to == target)
-        {
-            Some((_joined_to, group)) => group.push(kept),
-            None => joined.push((target, vec![kept])),
-        }
-    }
-    // A joined reviewer can be ephemeral too. Only a file or an explicit turn id
-    // can link its price to its own turn, independently of the filing turn.
-    let needs_file = !unjoined.is_empty()
-        || joined
-            .iter()
-            .any(|(_, group)| group.iter().any(|kept| kept.response.turn_id.is_none()));
-    let file = if needs_file {
-        Some(lookup_unlisted_thread(service, launch, thread_id).await)
-    } else {
-        None
-    };
-    let is_fileless = matches!(file, Some(CodexUnlistedThread::Fileless));
-    // Every wait on Codex is over: from here the bucket is placed, held, kept or charged at once.
-    match file {
-        None => {}
-        Some(CodexUnlistedThread::Fileless) => {
-            let mut placement = lock(launch);
-            if joined.is_empty() {
-                placement.cache(thread_id, CodexCachedPlacement::Sessionless);
-            }
-            let responses = unjoined.into_iter().map(|kept| kept.response).collect();
-            placement.charge.charge_fileless(responses);
-        }
-        Some(CodexUnlistedThread::Filed) => lock(launch).hold(unjoined),
-        Some(CodexUnlistedThread::LookupFailed) => {
+    match lookup_unlisted_thread(service, launch, thread_id).await {
+        CodexUnlistedThread::Fileless(worker) => fileless(launch, thread_id, bucket, worker),
+        CodexUnlistedThread::Filed => lock(launch).hold(bucket),
+        CodexUnlistedThread::LookupFailed => {
             let mut placement = lock(launch);
             placement.mark_failed_walk(thread_id, Instant::now());
-            placement.keep(unjoined);
+            placement.keep(bucket);
         }
     }
-    let mut newest: Option<CodexOffStreamThread> = None;
-    for ((session_id, turn_id), group) in joined {
-        let placed = CodexOffStreamPlacement::OnTurn {
-            turn_id: turn_id.clone(),
-            is_fileless,
-        };
-        let Some(off_stream) = push_bucket(service, launch, session_id, group, Some(&placed))
-        else {
-            continue;
-        };
-        if newest
-            .as_ref()
-            .is_none_or(|newest| newest.observed_at_ms <= off_stream.observed_at_ms)
-        {
-            lock(launch).cache(
-                thread_id,
-                CodexCachedPlacement::Joined {
-                    session_id,
-                    turn_id,
-                },
-            );
-            newest = Some(off_stream);
-        }
+    None
+}
+
+fn fileless(
+    launch: &Mutex<CodexLaunchPlacement>,
+    thread_id: &str,
+    bucket: Vec<CodexKeptResponse>,
+    worker: Option<CodexInternalThread>,
+) {
+    let mut placement = lock(launch);
+    if let Some(source) = &worker {
+        placement.charge.joins().worker(thread_id, source.clone());
     }
-    newest.filter(|_| !is_fileless)
+    placement.cache(thread_id, CodexCachedPlacement::Sessionless(worker.clone()));
+    placement.charge.charge_fileless(
+        bucket.into_iter().map(|kept| kept.response).collect(),
+        worker,
+    );
 }
 
 // Remember whether Codex keeps a file, retrying a failed lookup on the next export.
@@ -653,6 +550,9 @@ async fn lookup_unlisted_thread(
             Err(error) => Err(error),
         };
         match looked_up {
+            Ok(CodexThreadFile::Internal(worker)) => {
+                return CodexUnlistedThread::Fileless(Some(worker));
+            }
             Ok(file) => {
                 let is_filed = matches!(file, CodexThreadFile::At(_));
                 lock(launch).remember_lookup(thread_id, is_filed);
@@ -671,7 +571,7 @@ async fn lookup_unlisted_thread(
     if is_filed {
         CodexUnlistedThread::Filed
     } else {
-        CodexUnlistedThread::Fileless
+        CodexUnlistedThread::Fileless(None)
     }
 }
 
@@ -712,6 +612,9 @@ fn push_bucket(
         })
         .collect();
     let charge = lock(launch).charge.clone();
+    if let Some(child) = &off_stream {
+        charge.joins().helper(&child.thread_id, session_id);
+    }
     push_exported_responses(service, session_id, exported, &charge);
     off_stream
 }

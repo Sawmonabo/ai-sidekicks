@@ -375,6 +375,7 @@ impl CodexDriver {
         let exports = Arc::new(CodexExports::new(
             Arc::clone(&services.scheduler),
             Arc::clone(&services.ports.request_held),
+            Arc::clone(&services.ports.usage),
             Arc::clone(&pricing),
             export_tasks.clone(),
         ));

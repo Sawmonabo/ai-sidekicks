@@ -26,7 +26,7 @@ use crate::lifecycle::account_move::CodexBindingMove;
 use crate::lifecycle::intake::routed_frames::{CodexRoutedFramesIntake, apply_codex_routed_frames};
 use crate::notification_routing::{CodexRoutedFrames, CodexSessionRouting};
 use crate::output_speed::observe_codex_output_speed_frame;
-use crate::pricing::CodexRecorderPricing;
+use crate::pricing::{CodexBilling, CodexRecorderPricing, CodexRegion};
 use crate::run::self_started_turns::open_codex_self_started_turn;
 use crate::run::turn_end_waiters::{CodexRecordExit, CodexTurnEndWaiters};
 use crate::server_requests::{CodexInboundServerRequest, CodexServerRequestDecision};
@@ -44,7 +44,8 @@ use crate::session::slots::{CodexSessionLetGo, let_go_codex_session};
 use crate::session::state::CodexSessionRecord;
 use crate::session::thread_turns::{CodexSettledTurn, CodexThreadTurns, TurnFrame};
 use crate::telemetry::exported_response::CodexExportedResponse;
-use crate::telemetry::sessionless_spend::{CodexSessionlessSpend, CodexSightedResponse};
+use crate::telemetry::placement::join::CodexSessionTurn;
+use crate::telemetry::turn_costs::TurnCosts;
 use crate::thread::permission_profiles;
 use crate::transport::connection::{CodexForgottenRequest, read_codex_object};
 use crate::transport::diagnostics::{CodexDeliveryPort, CodexTransportDiagnostic};
@@ -75,20 +76,13 @@ pub(crate) struct CodexSessionIntake {
     // The live turn of each thread the session's stream carries, whose settle feeds its launch's
     // export status and which an exported response is filed on.
     thread_turns: CodexThreadTurns,
-    // The session's one usage recorder, fed in metering order with the account moves between the
-    // spends; opened at the first spend metered once the usage service registered or the first
-    // charge of what the session cannot file, and ended when the session's task ends.
+    // Meter readings in order with payment changes, including late handovers.
     usage_recorder: Option<mpsc::Sender<UsageRecorderItem>>,
-    // The driver's charge of what the session cannot file.
-    sessionless: Arc<CodexSessionlessSpend>,
-    // Where that charge reads its region, as the record stood at its last charge or its let-go.
-    unfiled_place: CodexUnfiledPlace,
+    // The service context that survives releasing this session's last record.
+    released_place: CodexReleasedPlace,
 }
 
-// What the session's usage recorder takes, in metering order: spend, with the account its bindings
-// charge then, the service and folder whose region prices it and the sink it is recorded through;
-// what the session cannot file, charged at that region; or a receipt for all spend before a
-// change of payer.
+// Record a batch using its live or released service, or acknowledge a payer boundary.
 enum UsageRecorderItem {
     Usage {
         batch: Vec<MeteredUsage>,
@@ -97,30 +91,32 @@ enum UsageRecorderItem {
         folder: PathBuf,
         sink: Arc<dyn UsageSink>,
     },
-    Unfiled {
-        sighted: Vec<CodexSightedResponse>,
-        place: CodexUnfiledPlace,
+    Released {
+        batch: Vec<MeteredUsage>,
+        sink: Arc<dyn UsageSink>,
+        place: CodexReleasedPlace,
     },
     BeforeMove(oneshot::Sender<()>),
 }
 
-// The service and folder whose region what the session cannot file is charged at, held weakly so
-// a record let go keeps no service alive.
+// Keep the original billing context without extending a service's life.
 #[derive(Clone)]
-struct CodexUnfiledPlace {
+struct CodexReleasedPlace {
     service: Weak<CodexService>,
     service_id: CodexServiceId,
     accounts: CodexAccountTimeline,
+    turns: Arc<std::sync::OnceLock<TurnCosts>>,
     folder: PathBuf,
 }
 
-impl CodexUnfiledPlace {
+impl CodexReleasedPlace {
     // Where `record`'s rows are priced.
     fn of(record: &CodexSessionRecord) -> Self {
         Self {
             service: Arc::downgrade(&record.service),
             service_id: record.service.id(),
             accounts: record.service.account_timeline(),
+            turns: Arc::clone(&record.service.dependencies().exports.turn_costs),
             folder: record.thread_settings.working_directory.clone(),
         }
     }
@@ -156,8 +152,7 @@ impl CodexSessionIntake {
         parts.publish_session(&record);
         follow_owed_fallback_level(&parts, &mut record);
         let session_id = record.session_id;
-        let sessionless = Arc::clone(record.service.dependencies().exports.sessionless_spend());
-        let unfiled_place = CodexUnfiledPlace::of(&record);
+        let released_place = CodexReleasedPlace::of(&record);
         Self {
             session_id,
             record: Some(record),
@@ -167,8 +162,7 @@ impl CodexSessionIntake {
             context_readings: CodexSessionContextReadings::new(session_id, context_start),
             thread_turns: CodexThreadTurns::default(),
             usage_recorder: None,
-            sessionless,
-            unfiled_place,
+            released_place,
         }
     }
 
@@ -225,10 +219,9 @@ impl CodexSessionIntake {
                 arm_export_check(record, &settled);
             }
         }
-        let (usage, unbound) =
+        let usage =
             apply_codex_routed_frames(&Self::routed_frames_intake(parts), record, routed).await;
         self.record_usage(usage).await;
-        self.charge_unfiled(unbound).await;
     }
 
     // Hands `usage` to the session's recorder, which records each delta in metering order on the
@@ -236,9 +229,6 @@ impl CodexSessionIntake {
     // dropped. The sink stops a run past its limit on a task of its own, so it never waits on
     // this one.
     async fn record_usage(&mut self, usage: Vec<MeteredUsage>) {
-        let Some(record) = &self.record else {
-            return;
-        };
         if usage.is_empty() {
             return;
         }
@@ -246,29 +236,19 @@ impl CodexSessionIntake {
         let Some(sink) = self.parts.ports.usage.port().map(Arc::clone) else {
             return;
         };
-        let item = UsageRecorderItem::Usage {
-            batch: usage,
-            account: record.provider_account_id.clone(),
-            service: Arc::clone(&record.service),
-            folder: record.thread_settings.working_directory.clone(),
-            sink,
-        };
-        self.send_to_recorder(item).await;
-    }
-
-    // Charges `unfiled`, what the session cannot file, as its accounts' spend outside any session
-    // through the session's recorder, so it follows the spend metered before it and goes out at
-    // the region the session's rows are stamped with, once that is read.
-    async fn charge_unfiled(&mut self, unfiled: Vec<CodexSightedResponse>) {
-        if unfiled.is_empty() {
-            return;
-        }
-        if let Some(record) = &self.record {
-            self.unfiled_place = CodexUnfiledPlace::of(record);
-        }
-        let item = UsageRecorderItem::Unfiled {
-            sighted: unfiled,
-            place: self.unfiled_place.clone(),
+        let item = match &self.record {
+            Some(record) => UsageRecorderItem::Usage {
+                batch: usage,
+                account: record.provider_account_id.clone(),
+                service: Arc::clone(&record.service),
+                folder: record.thread_settings.working_directory.clone(),
+                sink,
+            },
+            None => UsageRecorderItem::Released {
+                batch: usage,
+                place: self.released_place.clone(),
+                sink,
+            },
         };
         self.send_to_recorder(item).await;
     }
@@ -277,13 +257,13 @@ impl CodexSessionIntake {
     // take is reported with the deltas or charges it held.
     async fn send_to_recorder(&mut self, item: UsageRecorderItem) {
         let report = self.compose_usage_report();
-        let recorder = self.usage_recorder.get_or_insert_with(|| {
-            Self::open_recorder(&self.parts, &self.sessionless, report.clone())
-        });
+        let recorder = self
+            .usage_recorder
+            .get_or_insert_with(|| Self::open_recorder(&self.parts, report.clone()));
         if let Err(refused) = recorder.send(item).await {
             let lost = match refused.0 {
-                UsageRecorderItem::Usage { batch, .. } => batch.len(),
-                UsageRecorderItem::Unfiled { sighted, .. } => sighted.len(),
+                UsageRecorderItem::Usage { batch, .. }
+                | UsageRecorderItem::Released { batch, .. } => batch.len(),
                 UsageRecorderItem::BeforeMove(_) => 0,
             };
             report(Box::new(UsageRecorderEnded { lost }));
@@ -311,15 +291,12 @@ impl CodexSessionIntake {
         }
     }
 
-    // Opens the session's recorder on the driver's tasks: it records each batch, charges what the
-    // session cannot file and acknowledges each payer boundary, in the order they were sent.
+    // Record each batch and acknowledge each payer boundary in order.
     fn open_recorder(
         parts: &CodexDriverParts,
-        sessionless: &Arc<CodexSessionlessSpend>,
         report: impl Fn(Box<dyn Error + Send + Sync>) + Send + Sync + 'static,
     ) -> mpsc::Sender<UsageRecorderItem> {
         let (sender, mut items) = mpsc::channel::<UsageRecorderItem>(USAGE_RECORDER_QUEUE);
-        let sessionless = Arc::clone(sessionless);
         let mut pricing = CodexRecorderPricing::new(Arc::clone(&parts.pricing));
         parts.tasks.spawn(async move {
             while let Some(item) = items.recv().await {
@@ -335,16 +312,23 @@ impl CodexSessionIntake {
                             .record(&*sink, batch, &account, &service, &folder, &report)
                             .await;
                     }
-                    UsageRecorderItem::Unfiled { sighted, place } => {
+                    UsageRecorderItem::Released { batch, place, sink } => {
                         let region = pricing
-                            .read_unfiled_region(
+                            .read_released_region(
                                 &place.service,
                                 place.service_id,
                                 &place.folder,
                                 &report,
                             )
                             .await;
-                        sessionless.charge(sighted, region.as_ref(), &place.accounts);
+                        let billing = CodexBilling {
+                            accounts: &place.accounts,
+                            turns: place.turns.get(),
+                            region: CodexRegion::Known(region),
+                        };
+                        pricing
+                            .record_at(&*sink, batch, None, billing, &report)
+                            .await;
                     }
                     UsageRecorderItem::BeforeMove(recorded) => {
                         let _gone = recorded.send(());
@@ -474,22 +458,6 @@ impl CodexSessionIntake {
         let parts = Arc::clone(&self.parts);
         // Before a side question's divert, so its copy's turns are known too.
         let settled = self.thread_turns.observe(method, params, Instant::now());
-        // The session's own live turn, which an unplaced reviewer request may be given to; a
-        // copy's or a helper's start leaves it as it is.
-        if method == TURN_STARTED_METHOD
-            && let Some(record) = &self.record
-            && read_codex_object::<TurnFrame>(params.get())
-                .and_then(|frame| frame.thread_id)
-                .is_some_and(|thread_id| thread_id == record.thread_id)
-            && let Some(turn_id) = self.thread_turns.live_turn(&record.thread_id)
-        {
-            record.service.dependencies().exports.turn_started(
-                record.service.id(),
-                record.session_id,
-                turn_id,
-                read_unix_time_ms(),
-            );
-        }
         if let Some(owner) = &self.record
             && let Some(diverted) = parts.side_questions.divert(owner, method, params)
         {
@@ -523,6 +491,31 @@ impl CodexSessionIntake {
             params,
         )
         .await;
+        if method == TURN_STARTED_METHOD
+            && read_codex_object::<TurnFrame>(params.get())
+                .and_then(|frame| frame.thread_id)
+                .is_some_and(|thread_id| thread_id == record.thread_id)
+            && let Some(turn_id) = self.thread_turns.live_turn(&record.thread_id)
+        {
+            let binding_id = record
+                .active_turn_run(turn_id)
+                .and_then(|run_id| parts.run_routes.binding_for(run_id))
+                .map(|binding| binding.binding_id)
+                .or_else(|| record.binding_id.clone());
+            record.service.dependencies().exports.turn_started(
+                record.service.id(),
+                CodexSessionTurn {
+                    session_id: record.session_id,
+                    thread_id: record.thread_id.clone(),
+                    turn_id: turn_id.to_owned(),
+                    binding_id,
+                    account: record.provider_account_id.clone(),
+                    started_at_ms: read_unix_time_ms(),
+                    ended_at_ms: None,
+                    memory: record.thread_settings.effective_auto_memory(),
+                },
+            );
+        }
         if method == SKILLS_CHANGED_METHOD {
             if let Some(packs) = parts.ports.session_packs.port() {
                 packs.skills_changed();
@@ -573,6 +566,7 @@ impl CodexSessionIntake {
                 record.service.dependencies().exports.turn_ended(
                     record.service.id(),
                     record.session_id,
+                    &thread_id,
                     &turn_id,
                     read_unix_time_ms(),
                 );
@@ -593,13 +587,14 @@ impl CodexSessionIntake {
         self.parts
             .delivery
             .settle_open_file_changes_unread(&mut record, None);
-        // What the session cannot file after this is charged at the region it was priced at.
-        self.unfiled_place = CodexUnfiledPlace::of(&record);
+        // Preserve the service and folder that priced this session's last turn.
+        self.released_place = CodexReleasedPlace::of(&record);
         if let Some(turn_id) = self.thread_turns.live_turn(&record.thread_id) {
             let exports = &record.service.dependencies().exports;
             exports.turn_ended(
                 record.service.id(),
                 self.session_id,
+                &record.thread_id,
                 turn_id,
                 read_unix_time_ms(),
             );
@@ -694,12 +689,13 @@ impl CodexSessionInboundHandler for CodexSessionIntake {
                 let ended_at_ms = read_unix_time_ms();
                 let live_turns: Vec<(String, String)> =
                     self.thread_turns.take_live_turns().collect();
-                for (_thread_id, turn_id) in live_turns {
+                for (thread_id, turn_id) in live_turns {
                     if let Some(record) = &self.record {
                         let exports = &record.service.dependencies().exports;
                         exports.turn_ended(
                             record.service.id(),
                             record.session_id,
+                            &thread_id,
                             &turn_id,
                             ended_at_ms,
                         );

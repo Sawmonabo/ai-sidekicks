@@ -24,7 +24,6 @@ use crate::delivery::reviewer::{
 };
 use crate::delivery::rows::CodexRowRun;
 use crate::session::state::CodexSessionRecord;
-use crate::telemetry::placement::join::CodexReviewWindow;
 use crate::transport::diagnostics::{CodexDeliveryPort, CodexTransportDiagnostic};
 
 impl CodexFrameDelivery {
@@ -93,23 +92,17 @@ impl CodexFrameDelivery {
         run: Option<CodexRowRun>,
         about_event_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
     ) {
-        // A review's window, opened at its start and closed at its completion, which its
-        // reviewer's off-stream requests are joined to.
-        if matches!(
-            method,
-            ITEM_AUTO_APPROVAL_REVIEW_STARTED_METHOD | ITEM_AUTO_APPROVAL_REVIEW_COMPLETED_METHOD
-        ) && let Some(window) = CodexReviewWindow::read(record.session_id, members)
-        {
-            let service = &record.service;
-            service
-                .dependencies()
-                .exports
-                .review_window(service.id(), window);
-        }
         match method {
             ITEM_AUTO_APPROVAL_REVIEW_STARTED_METHOD => {}
             GUARDIAN_WARNING_METHOD => hold_guardian_warning(&mut record.delivery, members),
             ITEM_AUTO_APPROVAL_REVIEW_COMPLETED_METHOD => {
+                if let Some(thread) = read_non_empty_string(members, "threadId") {
+                    record
+                        .service
+                        .dependencies()
+                        .exports
+                        .review_completed(record.service.id(), thread);
+                }
                 let completion = complete_codex_review(&mut record.delivery, members, run.as_ref());
                 if let Some(flag) = completion.flag {
                     self.send_review_flag(record, flag).await;

@@ -24,8 +24,6 @@
 //! kept beside the files let go.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io;
-use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -34,22 +32,25 @@ use sessions_folder::{SESSIONS_FOLDER, find_rollouts, find_thread_rollout, is_ro
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::bounded_queue::remember;
 use sidekicks_provider::pricing::export_status::{ExportStatusTracker, PublishedExportStatus};
-use sidekicks_provider::pricing::usage_files::read_usage_file_lines;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{Notify, watch};
 
 use crate::service::supervisor::CodexService;
-use crate::telemetry::drain::push_exported_responses;
-use crate::telemetry::exported_response::{CodexExportedResponse, CodexOffStreamPlacement};
+use crate::telemetry::exported_response::CodexOffStreamPlacement;
 use crate::telemetry::rollouts::file::{CodexRolloutFile, CodexRolloutThread};
 use crate::telemetry::sessionless_spend::CodexLaunchCharge;
 use crate::thread::ancestry::{
     CodexListedThread, CodexThreadPlacement, CodexUnplacedThread, list_recent_helper_threads,
     place_codex_thread,
 };
+pub(crate) use parents::AnonymousOrigin;
+use parents::ParentReads;
+use reading::read_followed;
 
 mod named_threads;
+mod parents;
 mod placed_threads;
+mod reading;
 mod sessions_folder;
 
 /// How many rollout files one launch's fallback follows, and how many it keeps the offset of once
@@ -74,6 +75,7 @@ pub(crate) struct CodexLaunchRollouts {
     status: watch::Receiver<PublishedExportStatus>,
     times: Arc<Mutex<CodexExportTimes>>,
     wake: Arc<Notify>,
+    parents: Arc<Mutex<ParentReads>>,
 }
 
 // The stamps of a launch's exports and how many were read, the stops they ended with where each
@@ -152,6 +154,8 @@ struct CodexReading {
 pub(crate) enum CodexFallbackDue {
     /// A pass is due, [`CodexRolloutFallback::next_pass`] saying which.
     Pass,
+    /// An authenticated parent may have written a delayed response.
+    Parents,
     /// The launch's export status is gone, after its last export was read.
     LaunchEnded,
 }
@@ -195,6 +199,7 @@ impl CodexLaunchRollouts {
                 is_woken: false,
             })),
             wake: Arc::new(Notify::new()),
+            parents: Arc::default(),
         }
     }
 
@@ -268,8 +273,15 @@ impl CodexRolloutFallback {
             if self.is_pass_due() {
                 return CodexFallbackDue::Pass;
             }
+            let deadline = lock(&self.rollouts.parents).next_read();
             let wake = Arc::clone(&self.rollouts.wake);
             tokio::select! {
+                () = async {
+                    match deadline {
+                        Some(deadline)=>tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => return CodexFallbackDue::Parents,
                 changed = self.rollouts.status.changed() => {
                     if changed.is_err() {
                         return CodexFallbackDue::LaunchEnded;
@@ -681,7 +693,7 @@ async fn follow(
             }),
             CodexRolloutPlacement::Unplaced { .. } | CodexRolloutPlacement::Passed => None,
         };
-        if !read_followed(service, path, followed, since_ms, target, charge).await {
+        if !read_followed(Some(service), path, followed, since_ms, target, charge).await {
             return;
         }
         // A read that stopped at the file's first line places its thread next.
@@ -689,109 +701,6 @@ async fn follow(
             return;
         }
     }
-}
-
-// Reads `followed`, at `path`, on from its offset as `read_on` does, handing what it charges to
-// `target`'s session, or through `charge` where no session takes it, and keeps where the read
-// stopped; answers whether it read, a failed read logged and the file marked as one whose read
-// failed.
-async fn read_followed(
-    service: &Arc<CodexService>,
-    path: &Path,
-    followed: &mut CodexFollowedRollout,
-    since_ms: u64,
-    target: Option<CodexRolloutTarget>,
-    charge: &CodexLaunchCharge,
-) -> bool {
-    let file = std::mem::take(&mut followed.file);
-    let read_path = path.to_owned();
-    let offset = followed.offset;
-    let read_service = Arc::clone(service);
-    let read_charge = charge.clone();
-    let read = tokio::task::spawn_blocking(move || {
-        read_on(
-            &read_path,
-            offset,
-            file,
-            since_ms,
-            target.as_ref().map(|target| (target, &*read_service)),
-            &read_charge,
-        )
-    })
-    .await;
-    let (file, read) = match read {
-        Ok(read) => read,
-        Err(error) => {
-            tracing::warn!(
-                error = &error as &(dyn std::error::Error + 'static),
-                path = %path.display(),
-                "a codex rollout read did not end"
-            );
-            followed.is_read_failed = true;
-            return false;
-        }
-    };
-    followed.file = file;
-    match read {
-        Ok(offset) => {
-            followed.offset = offset;
-            followed.is_read_failed = false;
-            true
-        }
-        Err(error) => {
-            tracing::warn!(
-                error = &error as &(dyn std::error::Error + 'static),
-                path = %path.display(),
-                "a codex rollout file could not be read"
-            );
-            followed.is_read_failed = true;
-            false
-        }
-    }
-}
-
-// Reads `path` on from `offset` into `file`, stopping just past the line that names its thread
-// where it is not known yet; the charges read are handed to `target`'s session on its service
-// together, `HAND_OVER_LINES` at a time and the rest before this answers, so the offset is kept
-// only once every line before it was handed over or, where no session took it, charged through
-// `charge`. Answers the file, and the offset the next read starts at or the failure. Blocking.
-fn read_on(
-    path: &Path,
-    offset: u64,
-    mut file: CodexRolloutFile,
-    since_ms: u64,
-    target: Option<(&CodexRolloutTarget, &CodexService)>,
-    charge: &CodexLaunchCharge,
-) -> (CodexRolloutFile, io::Result<u64>) {
-    let is_thread_unknown = file.thread().is_none();
-    let mut hand_over = Vec::new();
-    let read = read_usage_file_lines(path, offset, |line| {
-        let request = file.read_line(line, since_ms);
-        if let (Some(request), Some((target, service)), Some(thread)) =
-            (request, target, file.thread())
-        {
-            let provider_account_id = charge.account_at(request.at_ms);
-            hand_over.extend(CodexExportedResponse::from_rollout(
-                &thread.thread_id,
-                request,
-                target.placed.clone(),
-                provider_account_id,
-            ));
-            if hand_over.len() >= HAND_OVER_LINES {
-                let lines = std::mem::take(&mut hand_over);
-                push_exported_responses(service, target.session_id, lines, charge);
-            }
-        }
-        if is_thread_unknown && file.thread().is_some() {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    });
-    if let Some((target, service)) = target {
-        push_exported_responses(service, target.session_id, hand_over, charge);
-    }
-    (file, read)
 }
 
 // Where `thread`'s requests go: on the session that streams it, else below the first held thread
@@ -843,9 +752,12 @@ async fn place(
         },
         // Taken by a session between the two looks: placed by the next pass.
         Ok(CodexThreadPlacement::Streamed) => CodexRolloutPlacement::Unplaced { walks },
-        Ok(CodexThreadPlacement::Unplaced(
-            CodexUnplacedThread::NoHeldAncestor | CodexUnplacedThread::Loop,
-        )) => CodexRolloutPlacement::Passed,
+        Ok(
+            CodexThreadPlacement::Internal(_)
+            | CodexThreadPlacement::Unplaced(
+                CodexUnplacedThread::NoHeldAncestor | CodexUnplacedThread::Loop,
+            ),
+        ) => CodexRolloutPlacement::Passed,
         Ok(CodexThreadPlacement::Unplaced(CodexUnplacedThread::NotListed)) => {
             if matches!(unplaced, CodexRolloutPlacement::Passed) {
                 tracing::warn!(

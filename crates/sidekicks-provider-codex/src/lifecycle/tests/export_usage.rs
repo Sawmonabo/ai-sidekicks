@@ -1,7 +1,6 @@
 //! A session's completed responses from Codex's log export, on a sink that decides each sighting
 //! by the usage record's own statements: each counted once on its session whichever of the stream,
-//! the export and the rollout line comes first, a reviewer fork's joined to its review window or
-//! live turn, a request turn's settle arming one export check, and the session's rollout file read
+//! the export and the rollout line comes first, a request turn's settle arming one export check, and the session's rollout file read
 //! for what no export carried while the export is stopped, each pass on from the last and on past
 //! the export's return.
 

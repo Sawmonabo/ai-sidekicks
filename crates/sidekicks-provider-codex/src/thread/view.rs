@@ -19,6 +19,7 @@ use sidekicks_provider::driver::session_control::RequestedEffort;
 use crate::app_server_protocol::{THREAD_READ_METHOD, THREAD_START_METHOD, ThreadReadParams};
 use crate::service::supervisor::routing::CodexMultiAgentVersion;
 use crate::session::errors::CodexError;
+use crate::thread::ancestry::CodexInternalThread;
 use crate::transport::connection::{
     CodexAppServerConnection, read_codex_given_text, read_codex_object, unreadable_reply,
 };
@@ -111,6 +112,8 @@ pub(crate) struct ActivePermissionProfile {
 /// Where a thread keeps its rollout file, as `thread/read` names it.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum CodexThreadFile {
+    /// The worker's own source takes precedence over an incidental path.
+    Internal(CodexInternalThread),
     /// At this path, which Codex may name before it writes the file.
     At(PathBuf),
     /// Nowhere, and never: an ephemeral thread, or one Codex holds neither loaded nor stored, which
@@ -329,6 +332,18 @@ pub(crate) async fn request_thread_reading(
     Ok(read_thread_reading(&reply))
 }
 
+/// The provider's thread and rollout file in a start, fork or resume answer.
+pub(crate) fn read_thread_file(reply: &RawValue) -> Option<(String, PathBuf)> {
+    #[derive(Deserialize)]
+    struct Rollout {
+        id: String,
+        path: PathBuf,
+    }
+    let reply = read_codex_object::<ThreadReply>(reply.get())?.thread?;
+    let rollout = read_codex_object::<Rollout>(reply.get())?;
+    Some((rollout.id, rollout.path))
+}
+
 /// Where `thread_id` keeps its rollout file, read through `thread/read` without its turns. Codex's
 /// refusal for a thread it holds neither loaded nor stored answers [`CodexThreadFile::Never`];
 /// fails as the request fails otherwise, and with `CodexError::Transport` for a reply whose thread
@@ -346,10 +361,19 @@ pub(crate) async fn request_thread_file(
         Err(error) if error.is_absent_thread(thread_id) => return Ok(CodexThreadFile::Never),
         Err(error) => return Err(error),
     };
-    let path = read_codex_object::<ThreadReply>(reply.get())
+    let thread = read_codex_object::<ThreadReply>(reply.get())
         .and_then(|reply| reply.thread)
-        .and_then(|thread| read_codex_object::<Map<String, Value>>(thread.get()))
-        .and_then(|thread| thread.get("path").cloned());
+        .and_then(|thread| read_codex_object::<Map<String, Value>>(thread.get()));
+    if let Some(thread) = &thread
+        && thread.get("id").and_then(Value::as_str) == Some(thread_id)
+        && let Some(worker) = CodexInternalThread::read(
+            thread.get("threadSource").and_then(Value::as_str),
+            thread.get("parentThreadId").and_then(Value::as_str),
+        )
+    {
+        return Ok(CodexThreadFile::Internal(worker));
+    }
+    let path = thread.and_then(|thread| thread.get("path").cloned());
     match path {
         Some(Value::String(path)) => Ok(CodexThreadFile::At(PathBuf::from(path))),
         Some(Value::Null) => Ok(CodexThreadFile::Never),

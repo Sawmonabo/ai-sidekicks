@@ -1,16 +1,10 @@
-//! The driver's register of its Codex launches' exports: the tag each exporting launch carries,
-//! its export status, placement state, copies' threads and rollout fallback, and the hand-off of
-//! each completed response its exports state, and of each request turn it settles, to the drain;
-//! each launch's charge of the responses no session holds, which its placement makes as it ends
-//! and which outlives its service while its tag lives, so its last exports are charged, each under
-//! the account its service ran on at its time; the driver's charge a session's unfiled responses
-//! go through; and the
-//! tag of each one-shot exec that exports, with the responses its exports state, collected for the
-//! exec's caller.
+//! Each export tag authenticates one launch or exec. An admitted service
+//! export keeps its original session evidence, copies, timeline and pricing
+//! even after its service ends. Exec responses go to the original caller.
 
 use std::collections::HashMap;
 use std::error::Error;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -19,6 +13,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::is_within_length;
 use sidekicks_provider::driver::ports::RequestHeldListener;
+use sidekicks_provider::port::usage_sink::UsageSink;
 use sidekicks_provider::pricing::export_status::{ExportStatus, ExportStatusTracker};
 use sidekicks_provider::pricing::live::LivePricing;
 use sidekicks_provider::pricing::receiver::bearers::TelemetryHolderId;
@@ -36,7 +31,7 @@ use crate::service::supervisor::{CodexService, CodexServiceId};
 use crate::session::side_questions::copy_turn::SessionUsageFiling;
 use crate::telemetry::completed_response::CodexCompletedResponse;
 use crate::telemetry::drain::{CodexExportDrain, CodexExportItem};
-use crate::telemetry::placement::join::CodexReviewWindow;
+use crate::telemetry::placement::join::CodexSessionTurn;
 use crate::telemetry::placement::{CodexLaunchPlacement, refuse_response};
 use crate::telemetry::rollouts::fallback::CodexLaunchRollouts;
 use crate::telemetry::sessionless_spend::{CodexLaunchCharge, CodexSessionlessSpend};
@@ -51,11 +46,8 @@ const SERVICE_TAG_KEY: &str = "sidekicks.codex.service";
 /// The resource attribute a one-shot exec's tag is carried under.
 const EXEC_TAG_KEY: &str = "sidekicks.codex.exec";
 
-/// How many exports the reader's hand-off, how many completed responses each launch's work queue
-/// and how many an exec's collection holds; a launch's response past it is charged as its
-/// account's spend outside any session, and an exec's is refused and counted, as a full
-/// OpenTelemetry Collector exporter queue rejects new data. One export's responses are bounded by
-/// the receiver's body cap.
+/// Queue depth per handoff and response limit per exec. Overflow on a
+/// service goes to its original charge. An exec reports overflow to its caller.
 pub(crate) const CODEX_EXPORT_HAND_OFF_DEPTH: usize = 1_024;
 
 /// What a tag names: a service's launch or a one-shot `codex exec`.
@@ -167,7 +159,6 @@ struct CodexLaunchExport {
     exports_read: u64,
     placement: Arc<Mutex<CodexLaunchPlacement>>,
     charge: CodexLaunchCharge,
-    rollouts: CodexLaunchRollouts,
 }
 
 /// What the reader reads an export of a registered launch with: its service, placement state and
@@ -178,7 +169,6 @@ pub(super) struct CodexLaunchRead {
     pub(super) placement: Weak<Mutex<CodexLaunchPlacement>>,
     pub(super) charge: CodexLaunchCharge,
     pub(super) export_number: u64,
-    pub(super) rollouts: CodexLaunchRollouts,
 }
 
 /// What the register knows of the launch or exec an export's token was minted for.
@@ -242,6 +232,7 @@ impl CodexExports {
     pub(crate) fn new(
         scheduler: Arc<Scheduler>,
         request_held: Arc<PortRegistration<Arc<dyn RequestHeldListener>>>,
+        usage: Arc<PortRegistration<Arc<dyn UsageSink>>>,
         pricing: Arc<LivePricing>,
         tasks: TaskTracker,
     ) -> Self {
@@ -251,6 +242,7 @@ impl CodexExports {
         Self {
             sessionless: Arc::new(CodexSessionlessSpend::new(
                 request_held,
+                usage,
                 pricing,
                 tasks,
                 Arc::clone(&turn_costs),
@@ -307,8 +299,8 @@ impl CodexExports {
         }
     }
 
-    /// The driver's charge of the responses no session takes, which a session charges what it
-    /// cannot file through at its own region.
+    /// The test service's account-only intake.
+    #[cfg(test)]
     pub(crate) fn sessionless_spend(&self) -> &Arc<CodexSessionlessSpend> {
         &self.sessionless
     }
@@ -373,11 +365,10 @@ impl CodexExports {
                     service: Weak::clone(&launch.service),
                     launch: Arc::downgrade(&launch.placement),
                     charge: launch.charge.clone(),
-                    rollouts: launch.rollouts.clone(),
                 };
                 (
                     Arc::clone(&launch.tracker),
-                    launch.rollouts.clone(),
+                    launch.charge.rollouts().clone(),
                     read_rollouts,
                 )
             })
@@ -402,29 +393,33 @@ impl CodexExports {
         }
     }
 
-    /// Opens or closes `window`, a review on a session of `service_id`'s newest launch, which
-    /// that launch's unplaced reviewer requests are joined to. A service with no exporting launch
-    /// changes nothing.
-    pub(crate) fn review_window(&self, service_id: CodexServiceId, window: CodexReviewWindow) {
-        if let Some(placement) = self.launch_placement(service_id) {
-            lock(&placement).joins().review_window(window);
+    /// Retain a file only for the launch whose thread answer named it.
+    pub(crate) fn thread_file(&self, service_id: CodexServiceId, thread: String, path: PathBuf) {
+        if let Some(charge) = self.launch_charge(service_id) {
+            charge.rollouts().remember_file(thread, path);
         }
     }
 
-    /// `session_id`'s own turn `turn_id` on `service_id`'s newest launch began at
-    /// `started_at_ms`, in Unix milliseconds. A service with no exporting launch changes nothing.
-    pub(crate) fn turn_started(
-        &self,
-        service_id: CodexServiceId,
-        session_id: SessionId,
-        turn_id: &str,
-        started_at_ms: u64,
-    ) {
-        if let Some(placement) = self.launch_placement(service_id) {
-            lock(&placement)
-                .joins()
-                .turn_started(session_id, turn_id, started_at_ms);
+    /// A visible review can finish before the owning turn or its final append.
+    pub(crate) fn review_completed(&self, service_id: CodexServiceId, thread: &str) {
+        if let Some(charge) = self.launch_charge(service_id) {
+            charge.rollouts().follow_parent(thread);
         }
+    }
+
+    /// Retain this turn's authority while the launch can still deliver usage.
+    pub(crate) fn turn_started(&self, service_id: CodexServiceId, turn: CodexSessionTurn) {
+        if let Some(charge) = self.launch_charge(service_id) {
+            charge.joins().turn_started(turn);
+        }
+    }
+
+    fn launch_charge(&self, service_id: CodexServiceId) -> Option<CodexLaunchCharge> {
+        self.with_live(|launches| {
+            launches
+                .newest_of(service_id)
+                .map(|launch| launch.charge.clone())
+        })
     }
 
     /// `session_id`'s turn `turn_id` on `service_id`'s newest launch settled or went at
@@ -433,13 +428,17 @@ impl CodexExports {
         &self,
         service_id: CodexServiceId,
         session_id: SessionId,
+        thread_id: &str,
         turn_id: &str,
         ended_at_ms: u64,
     ) {
-        if let Some(placement) = self.launch_placement(service_id) {
-            lock(&placement)
+        if let Some(charge) = self.launch_charge(service_id) {
+            let ended = charge
                 .joins()
-                .turn_ended(session_id, turn_id, ended_at_ms);
+                .turn_ended(session_id, thread_id, turn_id, ended_at_ms);
+            if ended {
+                charge.rollouts().follow_parent(thread_id);
+            }
         }
     }
 
@@ -452,8 +451,8 @@ impl CodexExports {
         overflow: &CancellationToken,
     ) -> CodexExecResponses {
         let responses = CodexExecResponses::default();
-        if let Some(placement) = self.launch_placement(service_id) {
-            lock(&placement)
+        if let Some(charge) = self.launch_charge(service_id) {
+            charge
                 .copies()
                 .register_window(thread_id, &responses, overflow);
         }
@@ -470,9 +469,9 @@ impl CodexExports {
         filing: &SessionUsageFiling,
         folder: &Path,
     ) {
-        if let Some(placement) = self.launch_placement(service_id) {
+        if let Some(charge) = self.launch_charge(service_id) {
             let filing = filing.clone();
-            lock(&placement)
+            charge
                 .copies()
                 .register(thread_id.to_owned(), filing, folder.to_owned());
         }
@@ -530,7 +529,6 @@ impl CodexExports {
                             placement: Arc::downgrade(&launch.placement),
                             charge: launch.charge.clone(),
                             export_number: launch.exports_read,
-                            rollouts: launch.rollouts.clone(),
                         },
                         Arc::clone(&launch.tracker),
                     )
@@ -539,9 +537,8 @@ impl CodexExports {
         })
     }
 
-    /// Hands `item` to the drain without waiting; the responses a full or closed hand-off cannot
-    /// take are charged as their accounts' spend outside any session. A refused retry loses
-    /// nothing, since the launch's next export retries what it keeps.
+    /// When the handoff is full its original launch files the responses.
+    /// A refused retry leaves pending work for the next export.
     pub(super) fn offer(&self, item: CodexExportItem) {
         match self.hand_off.try_send(item) {
             Ok(()) => {}
@@ -555,7 +552,7 @@ impl CodexExports {
             ) => {
                 tracing::warn!(
                     "a codex launch's exported responses could not be handed to the drain; they \
-                     are charged outside any session"
+                     are charged through their original launch"
                 );
                 charge.charge(responses);
             }
@@ -575,18 +572,6 @@ impl CodexExports {
         }
     }
 
-    // The placement state of `service_id`'s newest launch, taken out of the register's lock.
-    fn launch_placement(
-        &self,
-        service_id: CodexServiceId,
-    ) -> Option<Arc<Mutex<CodexLaunchPlacement>>> {
-        self.with_live(|launches| {
-            launches
-                .newest_of(service_id)
-                .map(|launch| Arc::clone(&launch.placement))
-        })
-    }
-
     // Registers a launch of `service` whose resource carries `resource_tag`, else its number; a
     // launch still draining stays, so its last exports are placed, and the service's calls go to
     // its newest launch.
@@ -600,6 +585,7 @@ impl CodexExports {
         let charge = CodexLaunchCharge::new(
             &self.sessionless,
             service.launch_timeline(resource_tag.is_some()),
+            rollouts,
         );
         let placement = Arc::new(Mutex::new(CodexLaunchPlacement::new(charge.clone())));
         // The launch's task follows its export status from its start, so its fallback reads as
@@ -608,7 +594,6 @@ impl CodexExports {
             service: Arc::downgrade(service),
             launch: Arc::downgrade(&placement),
             charge: charge.clone(),
-            rollouts: rollouts.clone(),
         };
         let (number, resource_tag) = self.with_live(|launches| {
             let number = launches.next_number;
@@ -625,7 +610,6 @@ impl CodexExports {
                     exports_read: 0,
                     placement,
                     charge,
-                    rollouts,
                 },
             );
             (number, resource_tag)
