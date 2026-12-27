@@ -20,7 +20,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_platforms::{
-    LastingCommand, NULL_DEVICE_PATH, PipeChildProcess, Spawner, current_user_id,
+    LastingCommand, NULL_DEVICE_PATH, PathRules, PipeChildProcess, Spawner, current_user_id,
     find_installed_browser, start_pipe_child,
 };
 use sidekicks_store::events::session::appender::{
@@ -429,7 +429,7 @@ impl Browsers {
             .iter()
             .filter(|(name, _)| {
                 matches!(
-                    name.to_ascii_uppercase().as_str(),
+                    PathRules::NATIVE.environment_name_key(name).as_ref(),
                     "HOME"
                         | "USERPROFILE"
                         | "PATH"

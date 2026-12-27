@@ -44,9 +44,10 @@ pub(crate) static BROWSER_TOOLS: LazyLock<Vec<SessionCallbackTool>> = LazyLock::
 pub(crate) fn offered_browser_tools(
     changes: AgentToolChanges,
 ) -> impl Iterator<Item = SessionCallbackTool> {
+    let mode = page_tools(changes);
     BROWSER_TOOLS
         .iter()
-        .filter(move |tool| changes == AgentToolChanges::Reopen || !is_stand_in(&tool.name))
+        .filter(move |tool| mode.offers_builtin(&tool.name))
         .cloned()
 }
 

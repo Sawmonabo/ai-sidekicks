@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures::{StreamExt as _, stream};
-use sidekicks_contracts::place::{Place, WslPlace};
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::preview::dev_server::PreviewDevServerListFrame;
 use sidekicks_contracts::preview::page::{
     PreviewPage, PreviewPageId, PreviewPageListFrame, PreviewPageRequest,
@@ -23,6 +23,7 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_workspace::working_folder::{
     SessionWorkingFolder, WorkingFolderReadError, read_working_folder,
 };
+use sidekicks_workspace::wsl::distribution_place;
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
@@ -246,10 +247,7 @@ impl Discovery {
 
     fn scope(&self, session: &Session, folder: SessionWorkingFolder) -> (Option<WslPlace>, Scope) {
         let (terminals, roots) = self.roots.get().map_or_default(|roots| roots(&session.id));
-        let place = match folder.place {
-            Some(Place::Wsl(place)) => Some(place),
-            Some(Place::Windows(_)) | None => None,
-        };
+        let place = distribution_place(folder.place.as_ref()).cloned();
         let mut folders = Vec::new();
         if let Some(project) = folder
             .repository

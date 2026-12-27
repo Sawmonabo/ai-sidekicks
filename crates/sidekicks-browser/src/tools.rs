@@ -140,6 +140,26 @@ pub enum PageTools {
     StandIns,
 }
 
+impl PageTools {
+    /// Filter the fixed catalog for both the provider's startup list and live discovery.
+    pub fn offers_builtin(self, name: &str) -> bool {
+        self == Self::StandIns || !is_stand_in(name)
+    }
+
+    fn resolve(self, name: &str) -> Option<Offered> {
+        if let Some(tool) = TOOLS.iter().find(|entry| entry.tool.name == name) {
+            self.offers_builtin(name).then_some(Offered::Builtin(tool))
+        } else {
+            (self == Self::Direct && name != UNSAFE_TOOL).then_some(Offered::Page)
+        }
+    }
+}
+
+enum Offered {
+    Builtin(&'static Builtin),
+    Page,
+}
+
 /// The browser resource a tool would act on.
 pub enum ToolTarget {
     /// Network settings and tab creation or listing do not target an existing page.
@@ -307,12 +327,14 @@ struct Builtin {
     check: jsonschema::Validator,
 }
 
+const UNSAFE_TOOL: &str = "browser_run_code_unsafe";
+
 static TOOLS: LazyLock<Vec<Builtin>> = LazyLock::new(|| {
     let mut tools: Vec<Tool> = serde_json::from_str(include_str!(
         "../../sidekicks-daemon/js/dist/playwright/tools.json"
     ))
     .expect("bundled Playwright schemas");
-    tools.retain(|tool| tool.name != "browser_run_code_unsafe");
+    tools.retain(|tool| tool.name != UNSAFE_TOOL);
     tools.push(Tool::new(
         BROWSER_LIST_PAGE_TOOLS,
         "List the tools the current page offers and the arguments each takes.",
@@ -359,7 +381,7 @@ impl AgentTools {
 }
 
 fn page_tool(name: &str) -> bool {
-    name != "browser_run_code_unsafe" && !builtins().any(|tool| tool.name == name)
+    matches!(PageTools::Direct.resolve(name), Some(Offered::Page))
 }
 
 fn page_tools(page: &Page, tab: &PreviewPage) -> Vec<Tool> {
@@ -469,13 +491,9 @@ impl<L: PageLink + 'static> Browser<L> {
         args: Option<&Map<String, Value>>,
     ) -> Result<Option<ToolTarget>> {
         let argument = |key: &str| args.and_then(|args| args.get(key));
-        let builtin = builtins().any(|tool| tool.name == name);
-        if name == "browser_run_code_unsafe"
-            || (builtin && is_stand_in(name) && mode != PageTools::StandIns)
-            || (!builtin && mode == PageTools::StandIns)
-        {
+        let Some(offered) = mode.resolve(name) else {
             return Ok(None);
-        }
+        };
         let index = if matches!(name, "browser_tabs" | "browser_close") {
             tab_index(argument("index"))?
         } else {
@@ -493,7 +511,7 @@ impl<L: PageLink + 'static> Browser<L> {
         let dynamic = if name == BROWSER_CALL_PAGE_TOOL {
             argument("name").and_then(Value::as_str)
         } else {
-            (!builtin).then_some(name)
+            matches!(offered, Offered::Page).then_some(name)
         };
         let session = self.inner.pages.session(id).await?;
         let pages = session.updates.subscribe();
@@ -536,7 +554,7 @@ impl<L: PageLink + 'static> Browser<L> {
     /// Lists the built-ins and, where supported, the active page's dynamic tools.
     pub async fn list_tools(&self, session: SessionId, mode: PageTools) -> Result<Vec<Tool>> {
         let mut tools: Vec<_> = builtins()
-            .filter(|tool| mode == PageTools::StandIns || !is_stand_in(tool.name.as_ref()))
+            .filter(|tool| mode.offers_builtin(&tool.name))
             .cloned()
             .collect();
         if mode == PageTools::Direct {
@@ -582,16 +600,11 @@ impl<L: PageLink + 'static> Browser<L> {
         args: Value,
         admission: &Admission<'_>,
     ) -> Result<Vec<ContentBlock>> {
-        let builtin = TOOLS.iter().find(|builtin| builtin.tool.name == name);
-        if let Some(builtin) = builtin {
-            if is_stand_in(name) && mode != PageTools::StandIns {
-                return Err("No such browser tool.".into());
-            }
-            if let Err(error) = builtin.check.validate(&args) {
-                return Err(format!("Invalid arguments for tool \"{name}\":\n✖ {error}").into());
-            }
-        } else if mode == PageTools::StandIns {
-            return Err("No such browser tool.".into());
+        let offered = mode.resolve(name).ok_or("No such browser tool.")?;
+        if let Offered::Builtin(builtin) = offered
+            && let Err(error) = builtin.check.validate(&args)
+        {
+            return Err(format!("Invalid arguments for tool \"{name}\":\n✖ {error}").into());
         }
 
         let session = self.inner.pages.session(id).await?;
@@ -604,7 +617,7 @@ impl<L: PageLink + 'static> Browser<L> {
         // A formerly released tab could have acquired a new document during
         // approval. Only this call's own restore may supply its missing handle.
         let modal = events::Modal::for_tool(name);
-        if builtin.is_some()
+        if matches!(offered, Offered::Builtin(_))
             && name != BROWSER_CALL_PAGE_TOOL
             && modal.is_none()
             && let Some((tab, target)) = admission.target
@@ -685,7 +698,7 @@ impl<L: PageLink + 'static> Browser<L> {
                 let input = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
                 output.result(events.invoke(page, name, &input, admission).await?);
             }
-            _ if builtin.is_none() => {
+            _ if matches!(offered, Offered::Page) => {
                 output.result(events.invoke(page, name, &args, admission).await?)
             }
             "browser_console_messages" => {
