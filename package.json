@@ -8,6 +8,7 @@
   "packageManager": "pnpm@10.33.2",
   "scripts": {
     "build": "turbo run build && node tools/runtime.mjs",
+    "build:desktop": "pnpm --recursive --sort --filter @ai-sidekicks/daemon-engines --filter @ai-sidekicks/contracts --filter @ai-sidekicks/compression --filter @ai-sidekicks/search-ranking --filter @ai-sidekicks/client-sdk --filter @ai-sidekicks/desktop run build && mbx build --locked -p sidekicks-daemon -p sidekicks-cli",
     "runtime": "node tools/runtime.mjs",
     "windows:setup": "node tools/windows.mjs",
     "windows:build": "node tools/windows.mjs --build",

@@ -1,11 +1,9 @@
 # Sourced by from-wsl.sh after setup. Build both services from the same revision. The Windows
 # desktop gets its own native modules and a WSL guest, leaving the Linux Electron tree usable.
-pnpm exec turbo run build --filter=@ai-sidekicks/desktop --filter=@ai-sidekicks/daemon-engines
-programs=(--bin sidekicks-daemon --bin sidekicks)
-mbx build --locked "${programs[@]}"
+pnpm run build:desktop
 (
   source "$scratch/toolchain.sh"
-  mbx build --locked "${programs[@]}" --target "$target"
+  mbx build --locked -p sidekicks-daemon -p sidekicks-cli --target "$target"
   pnpm --filter @ai-sidekicks/client-sdk run build --target "$target" --output-dir "$scratch/addon"
 )
 

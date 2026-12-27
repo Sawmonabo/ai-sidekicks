@@ -174,7 +174,7 @@ if (process.platform === "win32") {
     process.env.PATH = [path.join(mbx, "bin"), process.env.PATH, mbx].join(path.delimiter);
   }
 }
-// Turbo and the Node-API generator also invoke Cargo through PATH.
+// The WebAssembly packages and the Node-API generator invoke Cargo through PATH.
 const doctor = spawnSync("mbx", ["doctor", "--json"], { encoding: "utf8" });
 if (doctor.error) {
   throw new Error("Install mbx and run mbx setup before building. See CONTRIBUTING.md.", {
@@ -203,7 +203,8 @@ if (values.build && !existsSync("node_modules/.modules.yaml")) {
 }
 if (process.platform === "win32") {
   if (values.build) {
-    runPnpm("build");
+    runPnpm("run", "build:desktop");
+    runPnpm("run", "runtime");
     const distribution = path.resolve(".cache/windows/desktop/electron");
     cpSync("apps/desktop/node_modules/electron/dist", distribution, { recursive: true });
     runPnpm(
