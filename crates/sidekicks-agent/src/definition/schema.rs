@@ -38,6 +38,8 @@ CREATE TABLE agent_definitions (
   orphaned               INTEGER NOT NULL DEFAULT 0  -- 1 while the file is renamed or deleted outside the app
                          CHECK(orphaned IN (0, 1)),
   load_errors            TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(load_errors) AND json_type(load_errors) = 'array'),
+  native_options         TEXT CHECK(native_options IS NULL OR
+                              (json_valid(native_options) AND json_type(native_options) = 'object')),
   hooks                  TEXT   -- JSON in the form an agent file's `hooks` key holds; NULL = none
                          CHECK(hooks IS NULL OR (json_valid(hooks) AND json_type(hooks) = 'object')),
   memory_scope           TEXT  -- where the agent's own memory lives; NULL = none

@@ -33,6 +33,8 @@ const EMPTY_FRONT_MATTER: &str = "---\n---\n";
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct OwnFrontMatter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native: Option<sidekicks_provider::driver::native_helpers::NativeAgentOptions>,
     name: ToolName,
     description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,7 +78,8 @@ struct OwnBinding {
 }
 
 // The front matter keys this file's writer owns, each written or taken out on every save.
-const OWN_KEYS: [&str; 10] = [
+const OWN_KEYS: [&str; 11] = [
+    "native",
     "name",
     "description",
     "icon",
@@ -121,6 +124,12 @@ pub fn read_own_agent_file(
     };
     garde::Validate::validate(&bindings).map_err(|error| fail_everywhere(error.to_string()))?;
     AgentFileRecord {
+        // A portable file can supply references, never recover an inline command
+        // from the original agent's private source.
+        native: read.native.map(|mut options| {
+            options.has_inline_servers = false;
+            options
+        }),
         name: read.name,
         description: read.description,
         icon: read.icon,
@@ -160,6 +169,10 @@ pub(in crate::definition) fn render_file(
     let bindings = &record.bindings;
     let keeps_account = scope == AgentDefinitionScope::Global;
     let front_matter = OwnFrontMatter {
+        native: record.native.clone().map(|mut options| {
+            options.has_inline_servers = false;
+            options
+        }),
         name: record.name.clone(),
         description: record.description.clone(),
         icon: record.icon.clone(),

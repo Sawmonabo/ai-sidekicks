@@ -4,13 +4,12 @@
 
 use std::path::Path;
 
-use serde::Deserialize;
 use sidekicks_provider::driver::session_control::RequestedEffort;
 use sidekicks_provider::outbound_text::OutboundText;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use tokio_util::sync::CancellationToken;
 
-use super::bring_up::apply_model_default;
+use super::bring_up::{apply_model_default, confirm_exclusions};
 use super::control_only::{
     CLAUDE_SHORT_PROCESS_ARGUMENTS, ClaudeShortProcess, ClaudeShortProcessArrival,
     ForwardedArrivals, strict_mcp_argument,
@@ -142,6 +141,12 @@ async fn start_question(
         QuestionSource::Terminal(folder) => (folder, None),
     };
     let agent = session.and_then(|legs| legs.agent_settings.as_ref());
+    if let Some(rules) = agent
+        .and_then(crate::tools::native_access)
+        .and_then(|access| access.disallowed_tools.as_ref())
+    {
+        deny.extend(rules.iter().map(|rule| rule.as_str().to_owned()));
+    }
     let mut tools: Vec<_> = [
         "Read",
         "Glob",
@@ -248,16 +253,9 @@ async fn restrict_question(
     }
     let answer = process.send_initialize(request).await?;
     let response = answer.response.as_deref().ok_or_else(unconfirmed)?;
-    #[derive(Deserialize)]
-    struct Applied {
-        disallowed_tools_applied: bool,
-    }
-    let applied: Applied =
-        serde_json::from_str(response.get()).map_err(ClaudeLaunchError::InitializeUnreadable)?;
+    confirm_exclusions(Some(response))?;
     let declaration = read_claude_initialize_declaration(Some(response));
-    if !applied.disallowed_tools_applied
-        || declaration.current_permission_mode != Some(ClaudePermissionMode::DontAsk)
-    {
+    if declaration.current_permission_mode != Some(ClaudePermissionMode::DontAsk) {
         return Err(unconfirmed());
     }
     apply_model_default(process, effort).await?;

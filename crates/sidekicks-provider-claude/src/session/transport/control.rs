@@ -10,6 +10,7 @@ use serde::ser::SerializeStruct as _;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use serde_json::value::RawValue;
+use sidekicks_provider::driver::native_helpers::{HelperBehavior, HelperServer};
 use sidekicks_provider::lenient_json::{LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
 use strum::{EnumString, IntoStaticStr};
@@ -349,11 +350,33 @@ pub(crate) struct ClaudeHookMatcher {
     pub(crate) timeout: Option<u64>,
 }
 
+/// The initialization map distinguishes a named level from a numeric token count.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub(crate) enum ClaudeAgentEffort {
+    /// The named effort.
+    Level(String),
+    /// The exact numeric value accepted by the provider.
+    Tokens(i64),
+}
+
 /// One helper as `initialize` declares it under `agents`. Claude Code requires the description and
 /// prompt; no permission mode is sent, so a helper runs at its session's level.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ClaudeAgentDefinition {
+    /// Only fields recognized by the native helper loader.
+    #[serde(flatten)]
+    pub(crate) behavior: HelperBehavior,
+    /// Exclusions still apply when the helper inherits tools.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) disallowed_tools: Option<Vec<sidekicks_contracts::wire::text::NonEmptyText>>,
+    /// The provider's own round limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) max_turns: Option<sidekicks_contracts::wire::integer::SafeInt<1>>,
+    /// References and private definitions scoped to this one helper.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) mcp_servers: Option<Vec<HelperServer>>,
     /// When the lead should use the helper.
     pub(crate) description: String,
     /// The helper's instructions.
@@ -364,7 +387,7 @@ pub(crate) struct ClaudeAgentDefinition {
     /// The helper's native memory scope when automatic memory is on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) memory: Option<sidekicks_contracts::agent::definition::AgentMemoryScope>,
-    /// The helper's model; absent, the lead's.
+    /// Omission respects the configured helper default. Explicit inherit uses the lead.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) model: Option<String>,
     /// The tools the helper may use; absent, every tool.
@@ -372,7 +395,7 @@ pub(crate) struct ClaudeAgentDefinition {
     pub(crate) tools: Option<Vec<String>>,
     /// The helper's effort; absent, the lead's.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) effort: Option<String>,
+    pub(crate) effort: Option<ClaudeAgentEffort>,
 }
 
 /// A tool server `mcp_set_servers` installs: a server the person declared, sent with its values,

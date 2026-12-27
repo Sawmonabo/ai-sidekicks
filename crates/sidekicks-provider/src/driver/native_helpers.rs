@@ -1,14 +1,13 @@
 //! Messages for helpers running inside their parent's provider process. A hook can carry words
 //! but no queue ids, so the driver keeps the ids through the hook's answer.
 
-use super::agent_run::AgentSettings;
-use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use crate::port::agent_tree_lookup::AgentTreeHelper;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
-use sidekicks_contracts::agent::definition::{AgentDefinitionId, ToolName};
+use sidekicks_contracts::agent::definition::{AgentDefinitionId, AgentNativeAccess, ToolName};
+use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::control::StopTrigger;
 use sidekicks_contracts::run::id::RunId;
@@ -16,11 +15,13 @@ use sidekicks_contracts::run::queue::{MessageContent, QueueItemId};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::integer::SafeInt;
 
 use super::attachments::{AttachmentResolver, compose_message_text, resolve_message_attachments};
 use super::contract::error::DriverError;
 use super::ports::MessageTakenListener;
 use super::run_control::{SteerRank, WaitingMessage};
+use crate::port::agent_tree_lookup::AgentTreeHelper;
 
 /// Starts a helper on another provider or gives it a new task.
 pub const AGENT_RUN: &str = "agent_run";
@@ -71,7 +72,9 @@ impl BridgeListing {
     ) -> Self {
         use crate::callback_tools::host::CallbackToolAdmission;
         match admission {
-            CallbackToolAdmission::Admitted { tools } => Self::for_spawn(tools, None, agents),
+            CallbackToolAdmission::Admitted { tools } => {
+                Self::for_spawn(tools, |_| true, true, agents)
+            }
             CallbackToolAdmission::Withheld { .. } => Self::default(),
         }
     }
@@ -79,12 +82,11 @@ impl BridgeListing {
     /// Applies the caller's saved tool list to the tools the daemon offered.
     pub fn for_spawn(
         tools: &[SessionCallbackTool],
-        caller: Option<&AgentSettings>,
+        allows: impl Fn(&str) -> bool,
+        allows_page_tools: bool,
         agents: Option<Arc<str>>,
     ) -> Self {
-        let allowed = |tool: &&SessionCallbackTool| {
-            caller.is_none_or(|caller| caller.allows_callback(&tool.name))
-        };
+        let allowed = |tool: &&SessionCallbackTool| allows(&tool.name);
         let callbacks: Vec<_> = tools
             .iter()
             .filter(allowed)
@@ -100,13 +102,82 @@ impl BridgeListing {
             .find(|tool| tool.name == WORKFLOW_TOOL)
             .cloned();
         Self {
-            allows_page_tools: !callbacks.is_empty()
-                && caller.is_none_or(|agent| agent.tool_allowlist.is_none()),
+            allows_page_tools: !callbacks.is_empty() && allows_page_tools,
             offered,
             callbacks,
             workflow,
             agents,
         }
+    }
+}
+
+/// Fields a provider applies to a helper in its own process. Never forward arbitrary
+/// front matter, in particular a permission mode or an unrecognized grant.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HelperBehavior {
+    /// Skills loaded into this helper alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skills: Option<Vec<String>>,
+    /// Whether the helper runs without blocking its parent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background: Option<bool>,
+    /// The provider's worktree setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<String>,
+    /// A helper may lower the parent's compaction threshold.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_compact_window: Option<SafeInt<1>>,
+    /// Whether to leave personal and project instructions out of this helper.
+    #[serde(skip_serializing_if = "Option::is_none", rename = "omitClaudeMd")]
+    pub omit_claude_md: Option<bool>,
+    /// The provider uses this only when it selects the definition as the main agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initial_prompt: Option<String>,
+    /// The provider's critical reminder.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        rename = "criticalSystemReminder_EXPERIMENTAL"
+    )]
+    pub critical_reminder: Option<String>,
+    /// Observers attached to the helper by its provider.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observer: Option<String>,
+    /// The supplement to each observer digest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observer_message: Option<String>,
+}
+
+/// Nonsecret fields retained through scans, edits and copies of a native agent.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativeAgentOptions {
+    /// Exclusions and limits apply to the source provider only.
+    pub access: AgentNativeAccess,
+    /// The helper fields, kept separate from shared conversation defaults.
+    pub behavior: HelperBehavior,
+    /// An explicit inherit bypasses a configured default helper model.
+    pub explicit_inherit: bool,
+    /// Named server references. The provider resolves them in its own launch context.
+    pub servers: Option<Vec<String>>,
+    /// Inline commands and credentials are read again from the selected source at launch.
+    #[serde(default)]
+    pub has_inline_servers: bool,
+}
+
+/// One native declaration at handoff. Inline configuration is never logged or persisted.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum HelperServer {
+    /// Reference to a configured server.
+    Named(String),
+    /// Scoped declarations. Only the provider interprets the transport configuration.
+    Inline(BTreeMap<String, serde_json::Map<String, serde_json::Value>>),
+}
+
+impl std::fmt::Debug for HelperServer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("HelperServer")
     }
 }
 
@@ -146,10 +217,24 @@ pub struct PackAgent {
     pub provider_display_name: String,
 }
 
+/// The admitted callback's name in this provider's native tool list.
+pub type NativeCallbackSelector =
+    fn(&AgentNativeAccess, Option<&[ToolName]>, &str) -> Option<String>;
+
 /// How a provider reaches a helper after an interruption or the end of its turn.
 pub trait NativeHelpers {
+    /// A driver that reads its own file's selectors takes responsibility for interpreting
+    /// those names. Application lists still require a catalog entry.
+    fn native_callback_selector(&self) -> Option<NativeCallbackSelector> {
+        None
+    }
+
     /// Whether native memory preserves all of this helper's tool restrictions.
-    fn uses_native_helper_memory(&self, _tools: Option<&[ToolName]>) -> bool {
+    fn uses_native_helper_memory(
+        &self,
+        _tools: Option<&[ToolName]>,
+        _excluded: Option<&[sidekicks_contracts::wire::text::NonEmptyText]>,
+    ) -> bool {
         false
     }
 

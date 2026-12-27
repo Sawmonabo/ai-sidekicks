@@ -2,19 +2,25 @@
 //! is answered over the same channel as a `hook_callback`, so nothing is written to any settings
 //! file and the person's own hooks are untouched.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
+use sidekicks_provider::driver::native_helpers::HelperServer;
 use sidekicks_provider::driver::session_control::{SubagentDefinition, SubagentPolicy};
-use sidekicks_provider::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX;
+use sidekicks_provider::mcp::tool_name::{TOOL_SERVER_TOOL_PREFIX, compose_tool_server_tool_name};
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 
 use crate::event_normalizer::CLAUDE_QUESTION_TOOL_NAME;
 use crate::hooks::command_capture::{CLAUDE_BASH_TOOLS, compose_command_capture_matcher};
+use crate::mcp::precedence::claude_reported_server_name;
+use crate::session::rules::compose_claude_tool_server_name;
 use crate::session::transport::control::{
-    ClaudeAgentDefinition, ClaudeControlRequest, ClaudeHookMatcher, ClaudeHooks,
+    ClaudeAgentDefinition, ClaudeAgentEffort, ClaudeControlRequest, ClaudeHookMatcher, ClaudeHooks,
     ClaudeSdkMcpServerConfig,
 };
+use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
+use crate::tools::{CLAUDE_BUILT_IN_TOOLS, ClaudeAgentTools};
 
 /// Claude Code's own cap on a wait it times, in milliseconds: about 24.8 days.
 const CLAUDE_CODE_TIMEOUT_CAP_MILLISECONDS: u64 = 2_147_483_647;
@@ -88,10 +94,79 @@ pub(crate) enum ClaudeDialogKind {
     UsageCredits,
 }
 
+/// The launch's effective switch-offs. Inline servers cannot override managed configuration.
+pub(crate) struct HelperServers<'a> {
+    /// Resolved declarations at this launch, keyed by provider name.
+    pub(crate) bindings: &'a HashMap<McpServerName, McpServerBindingRef>,
+    /// Exclusions from the active account, project and chat.
+    pub(crate) switches: &'a [String],
+    /// Rejected declarations at this project.
+    pub(crate) rejected: &'a [String],
+    /// The administrator supplies the only declarations.
+    pub(crate) managed: bool,
+}
+
+impl HelperServers<'_> {
+    fn allowed(&self, name: &str, tools: Option<&ClaudeAgentTools<'_>>) -> bool {
+        name != DAEMON_TOOL_SERVER_NAME
+            && !self
+                .switches
+                .iter()
+                .chain(self.rejected)
+                .any(|off| off == name)
+            && tools.is_none_or(|scope| scope.allows_server(name))
+    }
+
+    // The app picker selects a whole server. Only a unique provider binding can
+    // supply its qualified rule, including any plugin prefix or connector folding.
+    fn selected_rule(&self, name: &str, tools: Option<&ClaudeAgentTools<'_>>) -> Option<String> {
+        let mut matches = self
+            .bindings
+            .values()
+            .filter(|binding| binding.server_name().as_str() == name);
+        let selected = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let reported = claude_reported_server_name(selected);
+        let server = compose_claude_tool_server_name(&reported);
+        if !self.allowed(&reported, tools)
+            || self.bindings.values().any(|binding| {
+                binding != selected
+                    && compose_claude_tool_server_name(&claude_reported_server_name(binding))
+                        == server
+            })
+        {
+            return None;
+        }
+        Some(compose_tool_server_tool_name(&server, "*"))
+    }
+
+    fn admitted(
+        &self,
+        entries: &[HelperServer],
+        tools: Option<&ClaudeAgentTools<'_>>,
+    ) -> Vec<HelperServer> {
+        entries
+            .iter()
+            .filter_map(|entry| match entry {
+                HelperServer::Named(name) => self.allowed(name, tools).then(|| entry.clone()),
+                HelperServer::Inline(servers) if !self.managed => {
+                    let mut entries = servers.clone();
+                    entries.retain(|name, _| self.allowed(name, tools));
+                    (!entries.is_empty()).then_some(HelperServer::Inline(entries))
+                }
+                HelperServer::Inline(_) => None,
+            })
+            .collect()
+    }
+}
+
 /// Brings up a process with the daemon's hooks, helper definitions, dialogs and tool servers.
 pub(crate) fn compose_claude_initialize_request(
-    subagent_policy: Option<&SubagentPolicy>,
+    legs: &ClaudeSpawnBoundLegs,
     agent_pack: &[sidekicks_provider::driver::native_helpers::PackAgent],
+    servers: Option<HelperServers<'_>>,
     in_process_servers: Vec<String>,
     wrapped: bool,
     has_hand_off_plan: bool,
@@ -129,8 +204,19 @@ pub(crate) fn compose_claude_initialize_request(
             ClaudeHookCallback::PeerSend,
         ),
     ];
+    let subagent_policy = legs.subagent_policy.as_ref();
     let mut agents = match subagent_policy {
-        Some(SubagentPolicy::Enabled { definitions, .. }) => compose_claude_agents(definitions),
+        Some(SubagentPolicy::Enabled { definitions, .. }) => {
+            let callbacks = if in_process_servers
+                .iter()
+                .any(|server| server == DAEMON_TOOL_SERVER_NAME)
+            {
+                crate::agent_list::bridge_listing(legs).callbacks
+            } else {
+                Vec::new()
+            };
+            compose_claude_agents(definitions, servers, ClaudeAgentTools::of(legs), &callbacks)
+        }
         _ => BTreeMap::new(),
     };
     if !matches!(subagent_policy, Some(SubagentPolicy::Disabled {})) {
@@ -265,30 +351,74 @@ impl ClaudeDialogKind {
 }
 
 /// The named helper definitions for session initialization and the resting session listing.
-pub(crate) fn compose_claude_agents(
+fn compose_claude_agents(
     definitions: &[SubagentDefinition],
+    servers: Option<HelperServers<'_>>,
+    tools: Option<ClaudeAgentTools<'_>>,
+    callbacks: &[String],
 ) -> BTreeMap<String, ClaudeAgentDefinition> {
     definitions
         .iter()
         .map(|definition| {
+            let native = definition.native.as_ref();
             (
                 definition.name.clone(),
                 ClaudeAgentDefinition {
+                    behavior: native
+                        .map(|fields| fields.behavior.clone())
+                        .unwrap_or_default(),
+                    disallowed_tools: native
+                        .and_then(|fields| fields.access.disallowed_tools.clone()),
+                    max_turns: crate::run::helpers::TurnLimit::of(
+                        definition.turn_cap,
+                        native.map(|fields| &fields.access),
+                    )
+                    .native,
+                    mcp_servers: definition.servers.as_ref().map(|entries| {
+                        servers
+                            .as_ref()
+                            .map(|grants| grants.admitted(entries, tools.as_ref()))
+                            .unwrap_or_default()
+                    }),
                     description: definition.description.clone(),
                     prompt: definition.prompt(),
                     model: definition
                         .model
                         .as_ref()
                         .map(|model| model.as_str().to_owned()),
-                    tools: definition.tools.clone(),
+                    tools: definition.tools.as_ref().map(|names| {
+                        if native.is_some() {
+                            return names.clone();
+                        }
+                        names
+                            .iter()
+                            .filter_map(|name| {
+                                if CLAUDE_BUILT_IN_TOOLS
+                                    .iter()
+                                    .any(|(tool, _)| *tool == name.as_str())
+                                {
+                                    Some(name.clone())
+                                } else if callbacks.contains(name) {
+                                    Some(compose_tool_server_tool_name(
+                                        DAEMON_TOOL_SERVER_NAME,
+                                        name,
+                                    ))
+                                } else {
+                                    servers.as_ref()?.selected_rule(name, tools.as_ref())
+                                }
+                            })
+                            .collect()
+                    }),
                     hooks: definition.hooks.clone(),
                     memory: definition.memory.as_ref().and_then(
                         sidekicks_provider::driver::agent_run::memory::AgentMemory::native_scope,
                     ),
-                    effort: definition
-                        .effort
-                        .as_ref()
-                        .map(|effort| effort.as_str().to_owned()),
+                    effort: definition.effort.as_ref().map(|effort| {
+                        match effort.as_str().parse::<i64>() {
+                            Ok(tokens) => ClaudeAgentEffort::Tokens(tokens),
+                            Err(_) => ClaudeAgentEffort::Level(effort.as_str().to_owned()),
+                        }
+                    }),
                 },
             )
         })

@@ -13,7 +13,7 @@ use sidekicks_provider::driver::session_control::{RequestedEffort, SubagentPolic
 
 use crate::hooks::registration::CLAUDE_HELPER_TOOL_NAME;
 use crate::session::transport::control::ClaudePermissionMode;
-use crate::tools::CLAUDE_BUILT_IN_TOOLS;
+use crate::tools::{CLAUDE_BUILT_IN_TOOLS, native_access, native_mcp};
 
 /// The flag that has Claude Code load no MCP server but those its command line names; under an
 /// administrator's MCP file it makes Claude Code exit at start instead.
@@ -147,7 +147,9 @@ pub(crate) struct ClaudeArgumentsRequest<'a> {
 /// The arguments after the executable, the person's config file of tool servers the one
 /// `--mcp-config` among them. No budget cap, background run, auto-mode opt-in or prompt opt-out is
 /// ever passed.
-pub(crate) fn compose_claude_arguments(request: &ClaudeArgumentsRequest<'_>) -> Vec<String> {
+pub(crate) fn compose_claude_arguments(
+    request: &ClaudeArgumentsRequest<'_>,
+) -> (Vec<String>, Option<Vec<String>>) {
     let mut arguments: Vec<String> = [
         "-p",
         "--input-format",
@@ -198,6 +200,7 @@ pub(crate) fn compose_claude_arguments(request: &ClaudeArgumentsRequest<'_>) -> 
         arguments.push("--json-schema".to_owned());
         arguments.push(serde_json::to_string(schema).expect("a JSON object always serializes"));
     }
+    let native = request.agent.and_then(native_access);
     let mut disallowed_tools = Vec::new();
     // The wire names the helper tool `Agent` while `system/init` advertises it as `Task`.
     if matches!(request.subagent_policy, Some(SubagentPolicy::Disabled {})) {
@@ -212,28 +215,65 @@ pub(crate) fn compose_claude_arguments(request: &ClaudeArgumentsRequest<'_>) -> 
         arguments.extend(NO_BUILT_IN_TOOLS.map(str::to_owned));
         true
     } else if let Some(tools) = allowlist {
-        let built_ins = CLAUDE_BUILT_IN_TOOLS
-            .into_iter()
-            .map(|(name, _)| name)
-            .filter(|name| tools.iter().any(|tool| tool.as_str() == *name))
-            .collect::<Vec<_>>();
-        arguments.extend(["--tools".to_owned(), built_ins.join(",")]);
-        built_ins.len() == tools.len()
+        if native.is_some() {
+            // Native names belong to this build, including built-ins the picker doesn't
+            // yet display. They never become a server grant by elimination.
+            let names = tools
+                .iter()
+                .map(|tool| tool.as_str())
+                .filter(|name| {
+                    !name.starts_with(sidekicks_provider::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX)
+                })
+                .collect::<Vec<_>>();
+            if names.is_empty() {
+                arguments.extend(NO_BUILT_IN_TOOLS.map(str::to_owned));
+            } else {
+                arguments.push(format!("--tools={}", names.join(",")));
+            }
+            !tools.iter().any(|tool| native_mcp(tool.as_str()))
+        } else {
+            let built_ins = CLAUDE_BUILT_IN_TOOLS
+                .into_iter()
+                .map(|(name, _)| name)
+                .filter(|name| tools.iter().any(|tool| tool.as_str() == *name))
+                .collect::<Vec<_>>();
+            arguments.extend(["--tools".to_owned(), built_ins.join(",")]);
+            built_ins.len() == tools.len()
+        }
     } else {
         false
     };
     if deny_mcp {
         disallowed_tools.push(all_mcp);
     }
-    if !disallowed_tools.is_empty() {
-        arguments.push(deny_tools.to_owned());
-        arguments.extend(disallowed_tools.into_iter().map(str::to_owned));
-    }
-    // The daemon counts the steps and stops the run at its bound itself; Claude Code's own limit,
-    // one higher, is only the backstop.
-    if let Some(bound) = request.step_bound {
+    // Keep native rules out of argv. Send the complete exclusion list together so the
+    // provider cannot replace the helper and MCP protections with a later field.
+    let private_rules = if let Some(rules) = native
+        .and_then(|access| access.disallowed_tools.as_ref())
+        .filter(|rules| !rules.is_empty())
+    {
+        arguments.extend(
+            ["--await-initialize", "--initialize-fields=disallowedTools"].map(str::to_owned),
+        );
+        disallowed_tools.extend(rules.iter().map(|rule| rule.as_str()));
+        Some(disallowed_tools.into_iter().map(str::to_owned).collect())
+    } else {
+        if !disallowed_tools.is_empty() {
+            arguments.push(deny_tools.to_owned());
+            arguments.extend(disallowed_tools.into_iter().map(str::to_owned));
+        }
+        None
+    };
+    // Preserve the application's one-turn backstop on a run budget. The provider
+    // enforces a native file limit exactly, including when no budget was selected.
+    let backstop = request.step_bound.map(|bound| u64::from(bound) + 1);
+    let max_turns =
+        crate::run::helpers::TurnLimit::of(request.agent.and_then(|agent| agent.turn_cap), native)
+            .native
+            .map(|limit| limit.get());
+    if let Some(bound) = backstop.into_iter().chain(max_turns).min() {
         arguments.push("--max-turns".to_owned());
-        arguments.push((u64::from(bound) + 1).to_string());
+        arguments.push(bound.to_string());
     }
     // Pins the socket, with no fallback, so the daemon's inbox knows where to pass a message to
     // before the process writes anything.
@@ -241,7 +281,7 @@ pub(crate) fn compose_claude_arguments(request: &ClaudeArgumentsRequest<'_>) -> 
         arguments.push("--messaging-socket-path".to_owned());
         arguments.push(socket.display().to_string());
     }
-    arguments
+    (arguments, private_rules)
 }
 
 /// Apply the model and effort independently on a session or its question copy.
@@ -336,7 +376,7 @@ mod tests {
             )
         });
 
-        let arguments = compose_claude_arguments(&ClaudeArgumentsRequest {
+        let (arguments, _) = compose_claude_arguments(&ClaudeArgumentsRequest {
             agent: None,
             model: "claude-opus-4-1",
             effort: effort.as_ref(),

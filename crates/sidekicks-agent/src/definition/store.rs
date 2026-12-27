@@ -57,7 +57,7 @@ const SCOPE_PROJECT: &str = "project";
 
 const DEFINITION_COLUMNS: &str = "id, name, description, icon, accent_hue, origin, plugin_name,
     scope_ref, source_path, orphaned, hooks, memory_scope, bindings, turn_cap, instructions, goal,
-    tool_allowlist, created_at, updated_at, load_errors, distro, source_revision";
+    tool_allowlist, created_at, updated_at, load_errors, distro, source_revision, native_options";
 
 // During an uncertain publication or deletion keep the last complete record and
 // reserve its name, but do not hand its configuration to a new run or export.
@@ -71,11 +71,11 @@ const SETTLED: &str = "(orphaned = 1 OR NOT EXISTS (
 const INSERT_DEFINITION_SQL: &str = "INSERT INTO agent_definitions (
     id, name, name_folded, description, icon, accent_hue, origin, plugin_name, scope, scope_ref,
     source_path, hooks, memory_scope, bindings, turn_cap, instructions, goal, tool_allowlist,
-    created_at, updated_at, load_errors, distro, source_revision
+    created_at, updated_at, load_errors, distro, source_revision, native_options
   ) VALUES (
     @id, @name, @name_folded, @description, @icon, @accent_hue, @origin, @plugin_name, @scope,
     @scope_ref, @source_path, @hooks, @memory_scope, @bindings, @turn_cap, @instructions, @goal,
-    @tool_allowlist, @created_at, @created_at, @load_errors, @distro, @source_revision
+    @tool_allowlist, @created_at, @created_at, @load_errors, @distro, @source_revision, @native_options
   )";
 
 // The origin, scope and file stay: a rename or an edit never moves a definition to another place.
@@ -84,7 +84,7 @@ const UPDATE_DEFINITION_SQL: &str = "UPDATE agent_definitions SET
     accent_hue = @accent_hue, hooks = @hooks, memory_scope = @memory_scope, bindings = @bindings,
     turn_cap = @turn_cap, instructions = @instructions, goal = @goal,
     tool_allowlist = @tool_allowlist, updated_at = @updated_at, load_errors = @load_errors,
-    orphaned = @orphaned, source_revision = @source_revision
+    orphaned = @orphaned, source_revision = @source_revision, native_options = @native_options
   WHERE id = @id";
 
 // Matches only the row still at the file the delete read, so a row moved since keeps its file.
@@ -737,6 +737,11 @@ fn field_bindings(
     fields: &AgentFileRecord,
     name_folded: &str,
 ) -> Result<Vec<(Cow<'static, str>, Value)>, serde_json::Error> {
+    let native_options = fields
+        .native
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
     let tool_allowlist = fields
         .tool_allowlist
         .as_ref()
@@ -758,6 +763,7 @@ fn field_bindings(
         text_binding("@description", &fields.description),
         nullable_text_binding("@icon", fields.icon.as_ref().map(NonEmptyText::as_str)),
         nullable_text_binding("@accent_hue", accent_hue.as_deref()),
+        nullable_text_binding("@native_options", native_options.as_deref()),
         nullable_text_binding("@hooks", hooks.as_deref()),
         nullable_text_binding("@memory_scope", memory_scope.as_deref()),
         text_binding("@bindings", &serde_json::to_string(&fields.bindings)?),
@@ -804,6 +810,7 @@ fn read_definition_row(row: &Row<'_>) -> rusqlite::Result<StoredDefinition> {
         source_revision: row.get(21)?,
         is_orphaned: orphaned == 1,
         fields: AgentFileRecord {
+            native: optional_text_column(row, 22, |text| serde_json::from_str(&text))?,
             name: text_column(row, 1, closed_word)?,
             description: row.get(2)?,
             icon: optional_text_column(row, 3, closed_word)?,

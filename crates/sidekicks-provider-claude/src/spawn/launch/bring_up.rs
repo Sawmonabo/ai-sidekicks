@@ -218,7 +218,7 @@ pub(crate) async fn bring_up_claude_process(
     let mut uses_launch_switches = false;
     let mut persons_servers = None;
     let loads_external = has_managed_mcp_file
-        || ClaudeAgentTools::of(legs).is_none_or(|tools| tools.server_names().next().is_some());
+        || ClaudeAgentTools::of(legs).is_none_or(|tools| tools.loads_servers());
     if let Some(sources) = spawn.config_sources.filter(|_| loads_external) {
         let homes = list_claude_session_config_homes(
             sources,
@@ -242,10 +242,10 @@ pub(crate) async fn bring_up_claude_process(
         )
         .await
         {
-            Ok(mut read) => {
-                if let Some(names) = read.launch_exclusions.take() {
+            Ok(read) => {
+                if read.use_launch_exclusions {
                     uses_launch_switches = true;
-                    settings.exclude_mcp_servers(names);
+                    settings.exclude_mcp_servers(read.exclusions.clone());
                 }
                 settings.keep_out_mcpjson_servers(&read.disabled_mcpjson_server_names);
                 persons_servers = Some(read);
@@ -293,7 +293,7 @@ pub(crate) async fn bring_up_claude_process(
     // binds the channel then, so a fork that fails leaves it on the predecessor's process.
     let binds_command_channel =
         !matches!(request.conversation, ClaudeConversationStart::Fork { .. });
-    let mut arguments = compose_claude_arguments(&ClaudeArgumentsRequest {
+    let (mut arguments, private_rules) = compose_claude_arguments(&ClaudeArgumentsRequest {
         agent: legs.agent_settings.as_ref(),
         model: &legs.model,
         effort: legs.effort.as_ref(),
@@ -324,7 +324,12 @@ pub(crate) async fn bring_up_claude_process(
     // Start with only the daemon's own server. The provider's first status reply decides
     // which external servers it admits before any signed-in connection is registered.
     let (local_server_names, project_tool_servers) =
-        persons_servers.map_or_default(|read| (read.local_server_names, read.project_servers));
+        persons_servers.as_mut().map_or_default(|read| {
+            (
+                std::mem::take(&mut read.local_server_names),
+                read.project_servers.take(),
+            )
+        });
     let in_process_servers = spawn
         .in_process_servers
         .map_or_default(|servers| servers.server_names());
@@ -367,17 +372,32 @@ pub(crate) async fn bring_up_claude_process(
         }
     }
     // disableAllHooks suppresses personal hooks but leaves SDK callbacks active.
-    let initialize = if tool_free_worker {
+    let mut initialize = if tool_free_worker {
         ClaudeControlRequest::bare_initialize()
     } else {
         compose_claude_initialize_request(
-            legs.subagent_policy.as_ref(),
+            legs,
             spawn.agent_pack,
+            persons_servers
+                .as_ref()
+                .filter(|_| offers_tools)
+                .map(|read| crate::hooks::registration::HelperServers {
+                    bindings: &read.bindings,
+                    switches: &read.exclusions,
+                    rejected: &read.disabled_mcpjson_server_names,
+                    managed: has_managed_mcp_file,
+                }),
             in_process_servers,
             legs.command_channel.is_some(),
             request.has_hand_off_plan,
         )
     };
+    if let ClaudeControlRequest::Initialize {
+        disallowed_tools, ..
+    } = &mut initialize
+    {
+        *disallowed_tools = private_rules;
+    }
     match configure(
         &process,
         legs.effort.as_ref(),
@@ -488,6 +508,25 @@ pub(crate) async fn confirm_requested_model(
     Ok(())
 }
 
+/// Refuse a turn if the provider failed to confirm its requested tool exclusions.
+pub(super) fn confirm_exclusions(
+    response: Option<&serde_json::value::RawValue>,
+) -> Result<(), ClaudeLaunchError> {
+    #[derive(serde::Deserialize)]
+    struct Applied {
+        disallowed_tools_applied: bool,
+    }
+    let missing = || ClaudeLaunchError::Unanswered {
+        what: "the requested tool restrictions".to_owned(),
+    };
+    let applied: Applied = serde_json::from_str(response.ok_or_else(missing)?.get())
+        .map_err(ClaudeLaunchError::InitializeUnreadable)?;
+    applied
+        .disallowed_tools_applied
+        .then_some(())
+        .ok_or_else(missing)
+}
+
 // `initialize`, the model's default effort where the session asks for it, the settings readback,
 // the session's rules and sandbox and the thinking display, in order: the readback names the
 // folders the person's settings add, resolved in `places`, which the rules
@@ -504,7 +543,17 @@ async fn configure(
         &ClaudeSettingsReadback,
     ) -> Result<ClaudeFlagSettings, ClaudeLaunchError>,
 ) -> Result<(ClaudeInitializeDeclaration, ClaudeSettingsReadback), ClaudeLaunchError> {
+    let restricted = matches!(
+        &initialize,
+        ClaudeControlRequest::Initialize {
+            disallowed_tools: Some(_),
+            ..
+        }
+    );
     let response = process.send_initialize(initialize).await?;
+    if restricted {
+        confirm_exclusions(response.response.as_deref())?;
+    }
     let initialize =
         initialize_reply::read_claude_initialize_declaration(response.response.as_deref());
     confirm_requested_model(process, &initialize, model).await?;

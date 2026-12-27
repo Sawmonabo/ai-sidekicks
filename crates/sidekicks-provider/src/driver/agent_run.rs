@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use futures::future::BoxFuture;
-use sidekicks_contracts::agent::definition::{AgentHooks, AgentId, ToolName};
+use sidekicks_contracts::agent::definition::{AgentHooks, AgentId, AgentNativeAccess, ToolName};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
@@ -96,6 +96,8 @@ impl AgentRunDriver for super::contract::MockProviderDriver {
 /// The definition captured when the session or independent agent started.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AgentSettings {
+    /// Native-file access rules, used only by the matching driver.
+    pub native_access: Option<AgentNativeAccess>,
     /// The configured hooks.
     pub hooks: Option<AgentHooks>,
     /// The chosen scope and folder survive a restart even when memory is switched off.

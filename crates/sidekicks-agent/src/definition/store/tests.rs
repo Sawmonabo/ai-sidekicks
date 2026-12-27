@@ -90,6 +90,7 @@ fn fields(name: &str) -> AgentFileRecord {
 
 fn fields_bound_to(name: &str, account_id: Option<&str>) -> AgentFileRecord {
     AgentFileRecord {
+        native: None,
         name: ToolName::new(name.to_owned()).expect("the test's name is a name"),
         description: String::new(),
         icon: None,

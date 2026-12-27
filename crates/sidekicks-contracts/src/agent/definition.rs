@@ -477,6 +477,31 @@ impl ListKey for ProviderLoadError {
 /// provider loads it. The listed agents and skills share it.
 pub type ProviderLoadErrors = UniqueList<ProviderLoadError, 0, { usize::MAX }>;
 
+/// Provider file restrictions for an independent conversation, including an explicit
+/// empty tool list. A native rule is never a grant to an application tool or server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentNativeAccess {
+    /// The provider that interprets these rules.
+    pub provider_name: ProviderId,
+    /// Tools the provider must exclude, including scoped rules.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "Vec<NonEmptyText>")]
+    pub disallowed_tools: Option<Vec<NonEmptyText>>,
+    /// The provider's own limit on agentic turns, separate from an application limit.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<1>")]
+    pub max_turns: Option<SafeInt<1>>,
+}
+
 /// What a running agent was started with, echoed on whichever reply started it: a record of the
 /// start with the resolved binding, never a live view of the definition, which may have moved.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -494,6 +519,14 @@ pub struct AgentResolvedConfiguration {
     #[serde(deserialize_with = "crate::wire::nullable")]
     #[schemars(with = "crate::wire::NullableSchema<Vec<ToolName>>")]
     pub tool_allowlist: Option<Vec<ToolName>>,
+    /// Native-file tool semantics and restrictions for the original provider.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "AgentNativeAccess")]
+    pub native_access: Option<AgentNativeAccess>,
     /// The hooks in effect at start.
     #[serde(deserialize_with = "crate::wire::nullable")]
     #[schemars(with = "crate::wire::NullableSchema<AgentHooks>")]
@@ -548,6 +581,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AgentDefinitionCallForm>(),
         Definition::read::<ProjectProviderVisibility>(),
         Definition::read::<AgentDefinitionListEntry>(),
+        Definition::read::<AgentNativeAccess>(),
         Definition::read::<AgentResolvedConfiguration>(),
         Definition::read::<pages::AgentDefinitionSubscribeRequest>(),
         Definition::read::<pages::AgentDefinitionListRequest>(),

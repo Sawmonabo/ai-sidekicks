@@ -1,10 +1,12 @@
 //! The native helper limits and definitions a session opens with.
 
-use crate::driver::agent_run::memory::AgentMemory;
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::agent::definition::AgentHooks;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::wire::integer::SafeInt;
+
+use crate::driver::agent_run::memory::AgentMemory;
+use crate::driver::native_helpers::{HelperServer, NativeAgentOptions};
 
 /// Which helpers a provider can run inside the session. The provider enforces its own limits.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +45,12 @@ pub enum SubagentPolicy {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SubagentDefinition {
+    /// Only the matching provider sees its source-specific fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<NativeAgentOptions>,
+    /// Exact inline declarations for this process alone.
+    #[serde(skip)]
+    pub servers: Option<Vec<HelperServer>>,
     /// The helper's name.
     pub name: String,
     /// The helper's own instructions.

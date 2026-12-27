@@ -56,6 +56,9 @@ impl LiveClaudeSession {
                 legs.agent_settings
                     .as_ref()
                     .and_then(|settings| settings.tool_allowlist.as_ref()),
+                legs.agent_settings
+                    .as_ref()
+                    .and_then(crate::tools::native_access),
                 level,
             ),
         )
@@ -108,11 +111,7 @@ impl LiveClaudeSession {
             // An app-only launch exclusion says nothing about an organization's policy.
             if load.root.is_some()
                 && !self.launch_held.uses_launch_switches()
-                && self
-                    .spawn_bound_legs
-                    .agent_settings
-                    .as_ref()
-                    .is_none_or(|agent| agent.tool_allowlist.is_none())
+                && ClaudeAgentTools::of(&self.spawn_bound_legs).is_none()
             {
                 readings.loads.record(
                     load,
@@ -219,11 +218,9 @@ impl LiveClaudeSession {
                 continue;
             };
             if blocked.contains(&name)
-                || agent.as_ref().is_some_and(|tools| {
-                    !tools
-                        .server_names()
-                        .any(|selected| selected == name.as_str())
-                })
+                || agent
+                    .as_ref()
+                    .is_some_and(|tools| !tools.allows_server(name.as_str()))
             {
                 continue;
             }

@@ -281,6 +281,7 @@ impl ClaudeDriver {
             Vec::new()
         };
         legs.agent_settings = Some(AgentSettings {
+            native_access: None,
             tool_allowlist: Some(tools),
             hooks: None,
             memory: None,

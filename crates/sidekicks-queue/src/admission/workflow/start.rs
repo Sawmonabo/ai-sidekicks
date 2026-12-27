@@ -69,7 +69,7 @@ impl QueueAdmission {
                 .collect()
         });
         let working_folder = PathBuf::from(opening.working_folder.as_str());
-        check_agent_tools(
+        let allowed = check_agent_tools(
             &self.deps.pool,
             &self.deps.providers,
             agent,
@@ -81,7 +81,7 @@ impl QueueAdmission {
         super::tools::prepare(
             &self.deps.pool,
             session_id,
-            agent,
+            &allowed,
             &mut session.callback_tools,
             opening,
             tools,
@@ -97,8 +97,10 @@ impl QueueAdmission {
             .and_then(|settings| settings.tool_allowlist.as_mut())
         {
             for tool in session.callback_tools.iter().flatten() {
-                if !list.iter().any(|listed| listed.as_str() == tool.name) {
-                    list.push(ToolName::new(tool.name.clone())?);
+                if let Some(name) = allowed.workflow_callback(&tool.name, true)
+                    && !list.iter().any(|listed| listed.as_str() == name)
+                {
+                    list.push(ToolName::new(name)?);
                 }
             }
         }

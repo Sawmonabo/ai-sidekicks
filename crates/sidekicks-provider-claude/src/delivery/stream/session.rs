@@ -36,6 +36,7 @@ use crate::delivery::turn_readings::ClaudeTurnReadings;
 use crate::goals::file::ClaudeProcessGoal;
 use crate::hooks::peer_send::ClaudeTurnSenders;
 use crate::pricing::ClaudeResultPricing;
+use crate::run::helpers::TurnLimit;
 use crate::run::prompts::ClaudeSentPrompts;
 use crate::run::routes::{ClaudeBoundRun, ClaudeChildRunRoute, ClaudeRunRoutes};
 use crate::session::arrivals::{ClaudeArrivalSender, ClaudeRoutedFrame, ClaudeTurnAtRead};
@@ -171,15 +172,21 @@ impl ClaudeSessionStream {
         Self {
             session_id: arrivals.session_id(),
             is_independent_agent: legs.agent.is_some(),
-            turn_cap: legs
-                .agent_settings
-                .as_ref()
-                .and_then(|agent| agent.turn_cap),
+            turn_cap: legs.agent_settings.as_ref().and_then(|agent| {
+                TurnLimit::of(agent.turn_cap, crate::tools::native_access(agent)).application
+            }),
             helper_caps: legs
                 .subagent_policy
                 .iter()
                 .flat_map(sidekicks_provider::driver::session_control::SubagentPolicy::definitions)
-                .filter_map(|agent| agent.turn_cap.map(|cap| (agent.name.clone(), cap)))
+                .filter_map(|agent| {
+                    TurnLimit::of(
+                        agent.turn_cap,
+                        agent.native.as_ref().map(|native| &native.access),
+                    )
+                    .application
+                    .map(|cap| (agent.name.clone(), cap))
+                })
                 .collect(),
             readings: Mutex::new(ClaudeStreamSession::new()),
             temporary_speed: Mutex::default(),

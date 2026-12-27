@@ -96,6 +96,7 @@ pub fn agent_settings(
         )
     });
     AgentSettings {
+        native_access: configuration.native_access.clone(),
         hooks: configuration.hooks.clone(),
         turn_cap: configuration.turn_cap,
         tool_allowlist: configuration.tool_allowlist.clone(),

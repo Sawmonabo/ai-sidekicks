@@ -8,12 +8,13 @@
 //! or carries a description (that column holds the provider's own).
 
 use serde_json::Value;
-use sidekicks_contracts::agent::definition::ToolName;
+use sidekicks_contracts::agent::definition::{AgentNativeAccess, ToolName};
 use sidekicks_contracts::mcp::server::McpServerStatus;
 use sidekicks_contracts::provider::driver::tools::{
     IdempotencyClass, ProviderToolMetadata, SessionCallbackTool,
 };
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::driver::agent_run::AgentSettings;
 use sidekicks_provider::driver::mcp_server::status::{
     McpServerReading, McpServerStatusIngestRejection, McpServerStatusIngestResult,
     bound_mcp_server_status_emission,
@@ -31,7 +32,7 @@ pub(super) const MEMORY_TOOLS: [&str; 3] = ["Read", "Edit", "Write"];
 
 /// The tools Claude Code carries itself, in its own names, each with the shared word for the tool
 /// that the allowlist picker draws. Apart from the catalog, which names what a transcript reports.
-pub(super) const CLAUDE_BUILT_IN_TOOLS: [(&str, &str); 12] = [
+pub(super) const CLAUDE_BUILT_IN_TOOLS: [(&str, &str); 13] = [
     ("MultiEdit", "Edit"),
     ("NotebookEdit", "Edit"),
     ("PowerShell", "Command"),
@@ -39,6 +40,10 @@ pub(super) const CLAUDE_BUILT_IN_TOOLS: [(&str, &str); 12] = [
     (MEMORY_TOOLS[1], "Edit"),
     (MEMORY_TOOLS[2], "Write"),
     ("Bash", "Command"),
+    (
+        crate::hooks::command_capture::CLAUDE_MONITOR_TOOL_NAME,
+        "Command",
+    ),
     ("Glob", "ListFiles"),
     ("Grep", "Search"),
     ("WebFetch", "WebFetch"),
@@ -46,41 +51,146 @@ pub(super) const CLAUDE_BUILT_IN_TOOLS: [(&str, &str); 12] = [
     (CLAUDE_HELPER_TOOL_NAME, "Agent"),
 ];
 
+/// A native selector is meaningful only on the provider that read the source.
+pub(crate) fn native_access(agent: &AgentSettings) -> Option<&AgentNativeAccess> {
+    agent
+        .native_access
+        .as_ref()
+        .filter(|access| access.provider_name.as_str() == crate::DESCRIPTOR.id)
+}
+
+fn selects(rule: &str, name: &str) -> bool {
+    if rule == name || rule == "*" {
+        return true;
+    }
+    if !name.starts_with(TOOL_SERVER_TOOL_PREFIX) {
+        return false;
+    }
+    let Some(rule) = rule.strip_prefix(TOOL_SERVER_TOOL_PREFIX) else {
+        return false;
+    };
+    if rule == "*" {
+        return true;
+    }
+    let server = match rule.strip_suffix("__*") {
+        Some(server) => server,
+        None if !rule.contains("__") => rule,
+        None => return false,
+    };
+    is_claude_tool_server_rule(name, server)
+}
+
+fn excluded(access: &AgentNativeAccess, name: &str) -> bool {
+    access
+        .disallowed_tools
+        .iter()
+        .flatten()
+        .any(|rule| selects(rule.as_str(), name))
+}
+
+/// Match a real callback's qualified name. A bare native tool cannot grant an application tool.
+pub(crate) fn native_callback(
+    access: &AgentNativeAccess,
+    tools: Option<&[ToolName]>,
+    name: &str,
+) -> Option<String> {
+    let wire = compose_tool_server_tool_name(DAEMON_TOOL_SERVER_NAME, name);
+    (!excluded(access, &wire)
+        && tools.is_none_or(|list| list.iter().any(|rule| selects(rule.as_str(), &wire))))
+    .then_some(wire)
+}
+
 /// The explicit list one agent runs under, with the callback tools admitted for this process.
 pub(crate) struct ClaudeAgentTools<'a> {
-    tools: &'a [ToolName],
+    agent: &'a AgentSettings,
     callbacks: &'a [SessionCallbackTool],
 }
 
 impl<'a> ClaudeAgentTools<'a> {
-    /// No list leaves the provider's default tools intact.
+    /// No list or exclusions leaves the provider's default tools intact.
     pub(crate) fn of(legs: &'a ClaudeSpawnBoundLegs) -> Option<Self> {
+        let agent = legs.agent_settings.as_ref()?;
+        if agent.tool_allowlist.is_none()
+            && native_access(agent)
+                .and_then(|access| access.disallowed_tools.as_ref())
+                .is_none()
+        {
+            return None;
+        }
         Some(Self {
-            tools: legs.agent_settings.as_ref()?.tool_allowlist.as_deref()?,
+            agent,
             callbacks: legs.callback_tools.as_deref().unwrap_or_default(),
         })
     }
 
-    /// Each configured server the agent selected by name.
-    pub(crate) fn server_names(&self) -> impl Iterator<Item = &str> {
-        self.tools.iter().map(ToolName::as_str).filter(|name| {
-            !CLAUDE_BUILT_IN_TOOLS.iter().any(|(tool, _)| tool == name)
-                && !self.callbacks.iter().any(|tool| tool.name == *name)
-        })
+    fn selected_servers(&self) -> impl Iterator<Item = &str> {
+        self.agent
+            .tool_allowlist
+            .iter()
+            .flatten()
+            .map(ToolName::as_str)
+            .filter(|name| {
+                !CLAUDE_BUILT_IN_TOOLS.iter().any(|(tool, _)| tool == name)
+                    && !self.callbacks.iter().any(|tool| tool.name == *name)
+            })
+    }
+
+    /// Whether to consult this process's existing server sources.
+    pub(crate) fn loads_servers(&self) -> bool {
+        if let Some(access) = native_access(self.agent) {
+            return !excluded(access, "mcp__*")
+                && self
+                    .agent
+                    .tool_allowlist
+                    .as_ref()
+                    .is_none_or(|tools| tools.iter().any(|name| native_mcp(name.as_str())));
+        }
+        self.selected_servers().next().is_some()
+    }
+
+    /// Native selectors name individual tools or server groups. An application list
+    /// names a whole configured server. Check the individual call again in the hook.
+    pub(crate) fn allows_server(&self, name: &str) -> bool {
+        if let Some(access) = native_access(self.agent) {
+            let server = compose_claude_tool_server_name(name);
+            return !excluded(access, &compose_tool_server_tool_name(&server, "*"))
+                && self.agent.tool_allowlist.as_ref().is_none_or(|tools| {
+                    tools.iter().any(|tool| {
+                        matches!(tool.as_str(), "*" | "mcp__*")
+                            || is_claude_tool_server_rule(tool.as_str(), &server)
+                    })
+                });
+        }
+        self.selected_servers().any(|server| server == name)
     }
 
     /// Managed servers and connectors can load independently of the process's command line.
     pub(crate) fn allows(&self, name: &str) -> bool {
+        if let Some(access) = native_access(self.agent) {
+            if excluded(access, name) {
+                return false;
+            }
+            return self
+                .agent
+                .tool_allowlist
+                .as_ref()
+                .is_none_or(|tools| tools.iter().any(|rule| selects(rule.as_str(), name)));
+        }
         if !name.starts_with(TOOL_SERVER_TOOL_PREFIX) {
-            return self.tools.iter().any(|tool| tool.as_str() == name);
+            return self.agent.allows_tool(name);
         }
         self.callbacks.iter().any(|tool| {
             compose_tool_server_tool_name(DAEMON_TOOL_SERVER_NAME, &tool.name) == name
-                && self.tools.iter().any(|entry| entry.as_str() == tool.name)
-        }) || self.server_names().any(|server| {
+                && self.agent.allows_callback(&tool.name)
+        }) || self.selected_servers().any(|server| {
             is_claude_tool_server_rule(name, &compose_claude_tool_server_name(server))
         })
     }
+}
+
+/// The native list uses qualified MCP names rather than bare server labels.
+pub(crate) fn native_mcp(name: &str) -> bool {
+    name == "*" || name.starts_with(TOOL_SERVER_TOOL_PREFIX)
 }
 
 // Each tool a transcript reports and its class. A tool the daemon cannot establish a repeat is

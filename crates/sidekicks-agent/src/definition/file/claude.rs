@@ -1,86 +1,181 @@
-//! Claude Code's Markdown agent file: front matter with the keys Claude Code reads for an agent,
-//! the body its instructions. `permissionMode` and `maxTurns` are Claude Code's own and stay in
-//! the file unread, since a definition carries no level and the daemon holds the turn cap; every
-//! other key the reader does not name is kept as written.
+//! Claude Code's agent front matter. Leave permissionMode in the source. A file's maxTurns
+//! belongs to the provider, separate from any application turn cap saved alongside the file.
 
 use std::path::Path;
 
 use serde::Deserialize;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::agent::definition::{
-    AgentHooks, AgentMemoryScope, ProviderLoadError, ToolName,
+    AgentHooks, AgentMemoryScope, AgentNativeAccess, ProviderLoadError, ToolName,
 };
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_provider::driver::native_helpers::{
+    HelperBehavior, HelperServer, NativeAgentOptions,
+};
 use sidekicks_std::yaml::{FrontMatterEdit, read_front_matter, split_front_matter};
 
 use super::{AgentFileChange, AgentFileRecord, AgentFileWriteError, load_failure, tool_list_value};
 
-// The front matter keys this reader takes; Claude Code's other keys are left to it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ClaudeAgentFrontMatter {
     name: ToolName,
     description: String,
-    #[serde(default)]
     tools: Option<ClaudeToolList>,
-    #[serde(default)]
+    disallowed_tools: Option<ClaudeToolList>,
     model: Option<ProviderToken>,
-    #[serde(default)]
-    effort: Option<ProviderToken>,
-    #[serde(default)]
-    hooks: Option<AgentHooks>,
-    #[serde(default)]
+    effort: Option<ClaudeEffort>,
+    max_turns: Option<SafeInt<1>>,
+    hooks: Option<serde_json::Value>,
+    mcp_servers: Option<serde_json::Value>,
     memory: Option<AgentMemoryScope>,
+    #[serde(flatten)]
+    behavior: HelperBehavior,
 }
 
-// A tool list as an agent file writes it: one comma-separated line or a YAML list.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ClaudeEffort {
+    Name(ProviderToken),
+    Tokens(i64),
+}
+
+// A native file accepts either form. The initialization request accepts arrays only.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum ClaudeToolList {
-    List(Vec<ToolName>),
+    List(Vec<String>),
     Line(String),
 }
 
-/// Reads a Claude Code agent file's text into the record; any failure is `provider`'s load failure
-/// alone.
+impl ClaudeToolList {
+    fn names(self) -> Vec<String> {
+        match self {
+            Self::List(names) => names,
+            Self::Line(line) => line
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
+}
+
+/// Read an agent for its source provider alone. Plugin files cannot introduce hooks or
+/// scoped servers even if those members are valid in the higher-priority initialization map.
 pub fn read_claude_agent_file(
     text: &str,
     provider: &ProviderId,
+    plugin: bool,
 ) -> Result<AgentFileRecord, ProviderLoadError> {
     let front_matter = split_front_matter(text)
         .map_err(|failure| load_failure(provider, &failure.to_string()))?
         .ok_or_else(|| load_failure(provider, "The file has no front matter"))?;
     let read: ClaudeAgentFrontMatter = read_front_matter(front_matter.yaml)
         .map_err(|failure| load_failure(provider, &failure.to_string()))?;
-    let tool_allowlist = match read.tools {
-        None => None,
-        Some(ClaudeToolList::List(tools)) => Some(tools),
-        Some(ClaudeToolList::Line(line)) => Some(
-            line.split(',')
-                .map(str::trim)
-                .filter(|tool| !tool.is_empty())
-                .map(|tool| {
-                    ToolName::new(tool.to_owned())
-                        .map_err(|failure| load_failure(provider, &failure.to_string()))
+    let tool_allowlist = read
+        .tools
+        .map(|list| {
+            list.names()
+                .into_iter()
+                .map(ToolName::new)
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()
+        .map_err(|failure| load_failure(provider, &failure.to_string()))?;
+    let disallowed_tools = read
+        .disallowed_tools
+        .map(|list| {
+            list.names()
+                .into_iter()
+                .map(|rule| {
+                    NonEmptyText::new(rule)
+                        .ok_or_else(|| load_failure(provider, "An excluded tool must have a name."))
                 })
-                .collect::<Result<Vec<_>, _>>()?,
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?;
+    let effort = match read.effort {
+        Some(ClaudeEffort::Name(level)) => Some(level),
+        Some(ClaudeEffort::Tokens(count)) => Some(
+            ProviderToken::new(count.to_string())
+                .map_err(|failure| load_failure(provider, &failure.to_string()))?,
         ),
+        None => None,
     };
+    let declarations: Option<Vec<HelperServer>> = read
+        .mcp_servers
+        .filter(|_| !plugin)
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| {
+            load_failure(
+                provider,
+                "The agent's mcpServers must be a list of names or server definitions.",
+            )
+        })?;
+    let has_inline_servers = declarations.as_ref().is_some_and(|rows| {
+        rows.iter()
+            .any(|row| matches!(row, HelperServer::Inline(_)))
+    });
+    let servers = declarations.map(|rows| {
+        rows.into_iter()
+            .filter_map(|row| match row {
+                HelperServer::Named(name) => Some(name),
+                HelperServer::Inline(_) => None,
+            })
+            .collect()
+    });
+    let hooks: Option<AgentHooks> = read
+        .hooks
+        .filter(|_| !plugin)
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|failure| load_failure(provider, &failure.to_string()))?;
     AgentFileRecord {
+        native: Some(NativeAgentOptions {
+            access: AgentNativeAccess {
+                provider_name: provider.clone(),
+                disallowed_tools,
+                max_turns: read.max_turns,
+            },
+            explicit_inherit: read.model.as_ref().is_some_and(|model| {
+                model.as_str() == sidekicks_contracts::agent::definition::binding::INHERIT_MODEL
+            }),
+            servers,
+            has_inline_servers,
+            behavior: read.behavior,
+        }),
         name: read.name,
         description: read.description,
         icon: None,
         accent_hue: None,
-        bindings: super::native_binding(provider, read.model, read.effort),
+        bindings: super::native_binding(provider, read.model, effort),
         instructions: front_matter.body.to_owned(),
         goal: None,
         tool_allowlist,
         turn_cap: None,
-        hooks: read.hooks,
+        hooks,
         memory_scope: read.memory,
     }
     .checked_text()
     .map_err(|failure| load_failure(provider, &failure.to_string()))
+}
+
+/// The caller has confirmed the selected file revision. Never keep commands, headers
+/// or environment values in the definition table, portable file or session snapshot.
+pub(in crate::definition) fn scoped_servers(text: &str) -> Option<Vec<HelperServer>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Declarations {
+        mcp_servers: Vec<HelperServer>,
+    }
+    let front = split_front_matter(text).ok()??;
+    let read: Declarations = read_front_matter(front.yaml).ok()?;
+    Some(read.mcp_servers)
 }
 
 /// Render only the edited keys from the exact text the registry selected.
@@ -166,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_neither_permission_mode_nor_max_turns_into_the_record() {
+    fn reads_the_native_turn_limit_without_installing_a_permission_mode() {
         let file = concat!(
             "---\n",
             "name: reviewer\n",
@@ -177,7 +272,14 @@ mod tests {
             "---\n",
             "Review the change.\n",
         );
-        let record = read_claude_agent_file(file, &claude()).expect("the file reads");
+        let record = read_claude_agent_file(file, &claude(), false).expect("the file reads");
+        assert_eq!(
+            record
+                .native
+                .as_ref()
+                .and_then(|native| native.access.max_turns),
+            sidekicks_contracts::wire::integer::SafeInt::<1>::new(7)
+        );
         assert_eq!(
             record.turn_cap, None,
             "maxTurns is Claude Code's own and never the cap"
@@ -188,7 +290,7 @@ mod tests {
 
     #[test]
     fn broken_front_matter_fails_on_its_provider_alone() {
-        let failure = read_claude_agent_file("---\nname: [reviewer\n---\nBody\n", &claude())
+        let failure = read_claude_agent_file("---\nname: [reviewer\n---\nBody\n", &claude(), false)
             .expect_err("a broken front matter does not read");
         assert_eq!(
             failure.provider,
@@ -220,7 +322,8 @@ mod tests {
             written.replace("Reviews a change.", "Reviews a pull request."),
             "only the changed key differs"
         );
-        let record = read_claude_agent_file(&edited, &claude()).expect("the edited file reads");
+        let record =
+            read_claude_agent_file(&edited, &claude(), false).expect("the edited file reads");
         assert_eq!(record.description, "Reviews a pull request.");
     }
 }

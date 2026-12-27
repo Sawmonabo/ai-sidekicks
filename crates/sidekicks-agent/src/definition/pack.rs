@@ -16,7 +16,7 @@ use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::account::registry::record::query_registered_account;
 use sidekicks_provider::driver::agent_run::memory::AgentMemory;
-use sidekicks_provider::driver::native_helpers::PackAgent;
+use sidekicks_provider::driver::native_helpers::{HelperServer, PackAgent};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::session_control::SubagentDefinition;
 use sidekicks_provider::driver::session_pack::NativeAgentRead;
@@ -304,8 +304,8 @@ pub(crate) async fn native_agents(
     };
     let mut agents = Vec::new();
     for (name, definition) in definitions {
-        let fields = definition.fields;
-        let AgentListedProviderBinding::Supported(binding) = fields.bindings.default else {
+        let AgentListedProviderBinding::Supported(binding) = &definition.fields.bindings.default
+        else {
             continue;
         };
         if binding.provider_name != *provider {
@@ -323,10 +323,54 @@ pub(crate) async fn native_agents(
         {
             continue;
         }
+        let native = definition
+            .fields
+            .native
+            .clone()
+            .filter(|options| options.access.provider_name == *provider);
+        let servers = if native
+            .as_ref()
+            .is_some_and(|fields| fields.has_inline_servers)
+            && purpose != NativeAgentRead::PlanHandoff
+        {
+            // An inline command belongs only to this definition's original verified source.
+            if !matches!(&definition.place.origin, DefinitionOrigin::Provider(id) if id == provider)
+            {
+                continue;
+            }
+            let registry = library
+                .agents
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .ok_or("The agent registry stopped.")?;
+            let text = registry.selected_text(&definition).await?;
+            Some(
+                super::file::claude::scoped_servers(&text)
+                    .ok_or("The selected sidekick's tool servers could not be read.")?,
+            )
+        } else {
+            native
+                .as_ref()
+                .and_then(|options| options.servers.as_ref())
+                .map(|names| names.iter().cloned().map(HelperServer::Named).collect())
+        };
+        let model = (binding.model_id.as_str() != INHERIT_MODEL
+            || (!inherits && native.is_none())
+            || native
+                .as_ref()
+                .is_some_and(|options| options.explicit_inherit))
+        .then(|| binding.model_id.clone());
+        let effort = binding.effort.clone();
+        let fields = definition.fields;
         let mut memory = fields.memory_scope.map(|scope| {
             let memory_name = super::memory::memory_name(&definition.place.origin, &fields.name);
             let native = memory_name.as_str() == name
-                && driver.uses_native_helper_memory(fields.tool_allowlist.as_deref());
+                && driver.uses_native_helper_memory(
+                    fields.tool_allowlist.as_deref(),
+                    native
+                        .as_ref()
+                        .and_then(|options| options.access.disallowed_tools.as_deref()),
+                );
             let folder =
                 super::memory::memory_folder(data_folder, working_folder, &memory_name, scope);
             AgentMemory::new(fields.name.clone(), folder, scope, native)
@@ -342,15 +386,15 @@ pub(crate) async fn native_agents(
                 .map(sidekicks_contracts::wire::text::FreeFormText::into_string)
                 .collect()
         });
-        let model =
-            (binding.model_id.as_str() != INHERIT_MODEL || !inherits).then_some(binding.model_id);
         agents.push(SubagentDefinition {
+            native,
+            servers,
             name,
             prompt: fields.instructions,
             description: fields.description,
             model,
             tools,
-            effort: binding.effort,
+            effort,
             turn_cap: fields.turn_cap,
             hooks: fields.hooks,
             memory,

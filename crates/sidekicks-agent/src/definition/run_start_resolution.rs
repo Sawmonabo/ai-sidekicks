@@ -251,6 +251,7 @@ pub async fn resolve_agent(
             stored.fields.name.clone(),
             Some(AgentResolvedConfiguration {
                 resolved_from_definition_id: stored.definition_id,
+                native_access: stored.fields.native.map(|native| native.access),
                 resolved_binding: binding.clone(),
                 accent_hue: stored.fields.accent_hue,
                 tool_allowlist: stored.fields.tool_allowlist,
@@ -301,36 +302,78 @@ pub async fn prepare_agent_tools(
     opening: &mut CreateSessionParams,
     working_directory: &Path,
 ) -> Result<(), AgentResolutionError> {
-    check_agent_tools(pool, providers, agent, opening, working_directory).await?;
-    if let Some(allowed) = agent
-        .resolved_configuration
-        .as_ref()
-        .and_then(|saved| saved.tool_allowlist.as_deref())
-        && let Some(tools) = &mut opening.callback_tools
-    {
-        tools.retain(|tool| allowed.iter().any(|name| name.as_str() == tool.name));
+    let allowed = check_agent_tools(pool, providers, agent, opening, working_directory).await?;
+    if let Some(tools) = &mut opening.callback_tools {
+        tools.retain(|tool| allowed.allows(&tool.name));
     }
     Ok(())
 }
 
+/// A checked callback selection. A workflow adds its own grants only within the
+/// provider's exclusions. Unconfigured defaults do not grant a workflow callback.
+pub struct AgentToolSelection<'a> {
+    tools: Option<&'a [ToolName]>,
+    native: Option<(
+        &'a sidekicks_contracts::agent::definition::AgentNativeAccess,
+        sidekicks_provider::driver::native_helpers::NativeCallbackSelector,
+    )>,
+}
+
+impl AgentToolSelection<'_> {
+    fn allows(&self, name: &str) -> bool {
+        match self.native {
+            Some((access, select)) => select(access, self.tools, name).is_some(),
+            None => self
+                .tools
+                .is_none_or(|tools| tools.iter().any(|tool| tool.as_str() == name)),
+        }
+    }
+
+    /// A wired callback is a separate grant, still subject to the provider's exclusions.
+    /// Return its name in the opening's tool list, which may be qualified.
+    pub fn workflow_callback(&self, name: &str, granted: bool) -> Option<String> {
+        if !granted && (self.tools.is_none() || !self.allows(name)) {
+            return None;
+        }
+        match self.native {
+            Some((access, select)) => select(access, None, name),
+            None => Some(name.to_owned()),
+        }
+    }
+}
+
 /// Checks the saved tool list against the complete opening. Workflow callers apply their
 /// pinned tool connections separately, after the definition passes this check.
-pub async fn check_agent_tools(
+pub async fn check_agent_tools<'a>(
     pool: &DatabaseReadPool,
     providers: &ProviderRegistry,
-    agent: &AgentSubscribeEntry,
+    agent: &'a AgentSubscribeEntry,
     opening: &CreateSessionParams,
     working_directory: &Path,
-) -> Result<(), AgentResolutionError> {
-    let Some(saved) = &agent.resolved_configuration else {
-        return Ok(());
+) -> Result<AgentToolSelection<'a>, AgentResolutionError> {
+    let saved = agent.resolved_configuration.as_ref();
+    let tools = saved.and_then(|saved| saved.tool_allowlist.as_deref());
+    let mut selection = AgentToolSelection {
+        tools,
+        native: None,
     };
-    let Some(allowlist) = saved
-        .tool_allowlist
-        .as_deref()
-        .filter(|list| !list.is_empty())
-    else {
-        return Ok(());
+    let Some(saved) = saved else {
+        return Ok(selection);
+    };
+    if let Some(access) = saved
+        .native_access
+        .as_ref()
+        .filter(|access| access.provider_name == agent.binding.provider_name)
+        && let Some(selector) = providers
+            .lookup(&agent.binding.provider_name)
+            .map_err(DriverError::from)?
+            .native_callback_selector()
+    {
+        selection.native = Some((access, selector));
+        return Ok(selection);
+    }
+    let Some(allowlist) = tools.filter(|list| !list.is_empty()) else {
+        return Ok(selection);
     };
     let definition = saved.resolved_from_definition_id;
     let provider = &agent.binding.provider_name;
@@ -345,7 +388,7 @@ pub async fn check_agent_tools(
         );
     } else {
         if find_unlisted_tools(allowlist, descriptor, callbacks, &servers).is_none() {
-            return Ok(());
+            return Ok(selection);
         }
         // Providers that load servers themselves have no composed table. Ask for declarations
         // only if the list contains a name outside the built-in and callback tool sets.
@@ -388,7 +431,7 @@ pub async fn check_agent_tools(
             },
         ));
     }
-    Ok(())
+    Ok(selection)
 }
 
 fn resolution_message(reason: &WorkflowStepAgentResolutionRefusedDetails) -> String {

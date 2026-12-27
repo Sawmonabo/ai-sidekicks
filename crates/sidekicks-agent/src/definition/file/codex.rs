@@ -24,6 +24,7 @@ pub fn read_codex_role_file(
     let read: AgentRoleFile<ToolName, String> = toml_edit::de::from_str(text)
         .map_err(|failure| load_failure(provider, &failure.to_string()))?;
     AgentFileRecord {
+        native: None,
         name: read.name.unwrap_or_else(|| file_name.clone()),
         description: read.description,
         icon: None,

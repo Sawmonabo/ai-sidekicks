@@ -8,7 +8,6 @@ use serde_json::{Map, Value};
 use sidekicks_agent::definition::run_start_resolution::helper_description;
 use sidekicks_agent::tools::bridge::{ATTACHED_TOOL, WorkflowToolArguments};
 use sidekicks_contracts::agent::definition::binding::AgentBindingOverrides;
-use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::run::id::RunId;
@@ -43,16 +42,11 @@ const HELPER: &str = "helper/";
 pub(super) async fn prepare(
     pool: &DatabaseReadPool,
     session_id: SessionId,
-    agent: &AgentSubscribeEntry,
+    allowed: &sidekicks_agent::definition::run_start_resolution::AgentToolSelection<'_>,
     callbacks: &mut Option<Vec<SessionCallbackTool>>,
     opening: &WorkflowAgentOpening,
     tools: Option<&dyn AgentStepTools>,
 ) -> Result<(), PortError> {
-    let allowed = agent
-        .resolved_configuration
-        .as_ref()
-        .and_then(|saved| saved.tool_allowlist.as_deref())
-        .unwrap_or_default();
     let mut grants = Vec::new();
     let mut targets = Vec::new();
     let mut descriptions = String::new();
@@ -77,7 +71,9 @@ pub(super) async fn prepare(
     }
     if let Some(callbacks) = callbacks {
         callbacks.retain(|tool| {
-            grants.contains(&tool.name) || allowed.iter().any(|entry| entry.as_str() == tool.name)
+            allowed
+                .workflow_callback(&tool.name, grants.contains(&tool.name))
+                .is_some()
         });
     }
     for (index, helper) in opening.helpers.iter().enumerate() {
@@ -106,6 +102,9 @@ pub(super) async fn prepare(
     }
     if !targets.is_empty() {
         let mut tool = ATTACHED_TOOL.callback_tool();
+        if allowed.workflow_callback(&tool.name, true).is_none() {
+            return Ok(());
+        }
         tool.description.push_str(&descriptions);
         tool.input_schema
             .get_mut("properties")

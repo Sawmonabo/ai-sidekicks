@@ -17,9 +17,20 @@ use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 
 /// The tools admitted to the in-process server of this spawn.
 pub(crate) fn bridge_listing(legs: &ClaudeSpawnBoundLegs) -> BridgeListing {
+    let scope = crate::tools::ClaudeAgentTools::of(legs);
     BridgeListing::for_spawn(
         legs.callback_tools.as_deref().unwrap_or_default(),
-        legs.agent_settings.as_ref(),
+        |name| {
+            scope.as_ref().is_none_or(|tools| {
+                tools.allows(&compose_tool_server_tool_name(
+                    DAEMON_TOOL_SERVER_NAME,
+                    name,
+                ))
+            })
+        },
+        legs.agent_settings
+            .as_ref()
+            .is_none_or(|agent| agent.tool_allowlist.is_none()),
         None,
     )
 }
@@ -73,6 +84,10 @@ Never answer from your own knowledge."#
     (
         identifier.clone(),
         ClaudeAgentDefinition {
+            behavior: Default::default(),
+            disallowed_tools: None,
+            max_turns: None,
+            mcp_servers: None,
             description: if agent.description.is_empty() {
                 format!("Run {name} on {provider}.")
             } else {

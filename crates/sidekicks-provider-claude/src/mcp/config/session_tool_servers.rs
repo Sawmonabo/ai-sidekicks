@@ -95,6 +95,8 @@ impl LaunchDeclarations {
 /// The files and settings for this start. Server declarations can contain credentials.
 #[derive(Default)]
 pub(crate) struct ClaudeSessionToolServers {
+    /// Provider-resolved winners used for the launch's exclusions and helper tool names.
+    pub(crate) bindings: HashMap<McpServerName, McpServerBindingRef>,
     /// The person's whole config where none of its user entries shadows a project winner.
     pub(crate) person_config: Option<PathBuf>,
     /// The local entries and any user entries that require a filtered file.
@@ -105,8 +107,10 @@ pub(crate) struct ClaudeSessionToolServers {
     pub(crate) disabled_mcpjson_server_names: Vec<String>,
     /// User declarations withheld before Claude Code could report a winner at this root.
     pub(crate) withheld_users: Vec<String>,
-    /// Names excluded in the process's settings when its config cannot hold the switches.
-    pub(crate) launch_exclusions: Option<Vec<String>>,
+    /// Names withheld by the chat or its project, including when written to the account.
+    pub(crate) exclusions: Vec<String>,
+    /// The process settings must carry the switches when its config cannot hold them.
+    pub(crate) use_launch_exclusions: bool,
 }
 
 /// The private file of declarations for this project, passed to Claude Code as written.
@@ -253,11 +257,13 @@ pub(crate) async fn read_claude_session_tool_servers(
                     Value::from(sanitize_failure_chain(&error, FAILURE_TEXT_MAX_CODE_POINTS)),
                 )]),
             });
-            read.launch_exclusions = Some(server_names);
+            read.use_launch_exclusions = true;
         }
     } else {
-        read.launch_exclusions = Some(server_names);
+        read.use_launch_exclusions = true;
     }
+    read.bindings = bindings;
+    read.exclusions = server_names;
     Ok(read)
 }
 

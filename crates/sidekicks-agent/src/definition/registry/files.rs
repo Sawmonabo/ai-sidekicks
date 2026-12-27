@@ -92,7 +92,11 @@ impl DefinitionRegistry {
                 let name = file_name(path, place).map_err(|error| failures(&error.to_string()))?;
                 read_codex_role_file(text, &name, provider)
             } else {
-                read_claude_agent_file(text, provider)
+                read_claude_agent_file(
+                    text,
+                    provider,
+                    matches!(place.origin, DefinitionOrigin::Plugin(_)),
+                )
             }
             .map_err(|failure| vec![failure])?
         } else {
@@ -142,6 +146,7 @@ impl DefinitionRegistry {
         provider: &ProviderId,
     ) -> Result<AgentFileRecord, HandlerError> {
         Ok(AgentFileRecord {
+            native: None,
             name: file_name(path, place).or_else(|_| {
                 let file = file_leaf(path, place);
                 ToolName::new(

@@ -2,9 +2,11 @@
 //! denied so it reports and finishes, and from the console, where Claude Code's `stop_task` ends it
 //! for good.
 
+use sidekicks_contracts::agent::definition::AgentNativeAccess;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::MessageContent;
 use sidekicks_contracts::run::subagent::SubagentId;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::native_helpers::{NativeHelpers, compose_helper_followup};
 use sidekicks_provider::driver::run_control::{
@@ -21,16 +23,56 @@ use crate::session::errors::{ClaudeSessionError, ClaudeSessionUnavailableReason}
 use crate::session::establishment::resume::ask_helper_again;
 use crate::session::transport::control::ClaudeControlRequest;
 
+/// One owner stops the agent. A narrower application cap needs the existing
+/// interruption receipt. Otherwise respect Claude Code's own maxTurns.
+pub(crate) struct TurnLimit {
+    /// The daemon counts the agent's rounds only for this bound.
+    pub(crate) application: Option<SafeInt<1>>,
+    /// The provider owns this bound, without a second application counter.
+    pub(crate) native: Option<SafeInt<1>>,
+}
+
+impl TurnLimit {
+    /// Select the effective bound for the same agent at launch and at receipt.
+    pub(crate) fn of(application: Option<SafeInt<1>>, access: Option<&AgentNativeAccess>) -> Self {
+        let native = access.and_then(|access| access.max_turns);
+        if native.is_some_and(|limit| application.is_none_or(|cap| cap.get() >= limit.get())) {
+            Self {
+                application: None,
+                native,
+            }
+        } else {
+            Self {
+                application,
+                native: None,
+            }
+        }
+    }
+}
+
 impl NativeHelpers for ClaudeDriver {
+    fn native_callback_selector(
+        &self,
+    ) -> Option<sidekicks_provider::driver::native_helpers::NativeCallbackSelector> {
+        Some(crate::tools::native_callback)
+    }
+
     fn uses_native_helper_memory(
         &self,
         tools: Option<&[sidekicks_contracts::agent::definition::ToolName]>,
+        excluded: Option<&[sidekicks_contracts::wire::text::NonEmptyText]>,
     ) -> bool {
         // Native memory adds these tools to the role even when its own list omits them.
-        tools.is_none_or(|tools| {
-            crate::tools::MEMORY_TOOLS
-                .into_iter()
-                .all(|required| tools.iter().any(|tool| tool.as_str() == required))
+        crate::tools::MEMORY_TOOLS.into_iter().all(|required| {
+            tools.is_none_or(|tools| {
+                tools
+                    .iter()
+                    .any(|tool| tool.as_str() == required || tool.as_str() == "*")
+            }) && !excluded.is_some_and(|rules| {
+                rules
+                    .iter()
+                    .any(|rule| rule.as_str() == required || rule.as_str() == "*")
+            })
         })
     }
 

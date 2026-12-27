@@ -204,6 +204,7 @@ impl DefinitionRegistry {
             project_id: request.project_id,
         };
         let fields = AgentFileRecord {
+            native: None,
             name: request.name,
             description: request
                 .description
@@ -379,6 +380,7 @@ impl DefinitionRegistry {
             .filter(|_| picked.is_some())
             .unwrap_or(&row.fields);
         let mut fields = AgentFileRecord {
+            native: old.native.clone(),
             name: request.name.unwrap_or_else(|| old.name.clone()),
             description: request
                 .description
@@ -426,6 +428,11 @@ impl DefinitionRegistry {
             let reread = self
                 .read_fields(Ok(text), path, &row.place, None, Some(&fields))
                 .map_err(|_| refused(AgentDefinitionRefusal::Unreadable))?;
+            // The native editor removes an explicit inheritance key when the selected
+            // model changes. Keep the parser's distinction between omission and inheritance.
+            if let (Some(written), Some(read)) = (&mut fields.native, &reread.native) {
+                written.explicit_inherit = read.explicit_inherit;
+            }
             if parsed.is_none() {
                 fields = reread;
             } else if fields != reread {
