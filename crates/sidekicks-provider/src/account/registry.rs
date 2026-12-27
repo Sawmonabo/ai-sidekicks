@@ -571,7 +571,7 @@ impl ProviderAccountRegistry {
         let target = account_id.clone();
         let placed = self
             .writer
-            .write_and_read(statements, move |reader, results| {
+            .write_and_read(statements, None, move |reader, results| {
                 let left = results[2]
                     .rows
                     .first()
@@ -697,6 +697,7 @@ impl ProviderAccountRegistry {
         self.writer
             .write_and_read(
                 vec![settings_statement(&account_id, &change)],
+                None,
                 move |reader, _| read_written_account(&reader, account_id.as_str()),
             )
             .await

@@ -9,14 +9,14 @@ use sidekicks_contracts::workflow::definition::document::{
 };
 use sidekicks_contracts::workflow::definition::item::WorkflowPinnedItem;
 
-/// The stored columns a document is rebuilt from, borrowed from the row; pinned data and tags live
+/// The stored columns a document is rebuilt from. Pinned data and tags live
 /// on the definition, so a version's row passes `None` for both.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(crate) struct StoredWorkflowDocumentColumns<'columns> {
     /// The document schema version the save wrote.
     pub(crate) schema_version: &'columns str,
-    /// The canonical hashed body.
-    pub(crate) definition_body: &'columns str,
+    /// The body bound by the current save or parsed from a saved version.
+    pub(crate) body: WorkflowDocumentHashedBody,
     /// The canvas layout's JSON, `None` where none was stored.
     pub(crate) layout_json: Option<&'columns str>,
     /// The pinned data's JSON, `None` where none was stored or the row carries none.
@@ -96,7 +96,7 @@ pub(crate) fn read_stored_workflow_document(
     let schema_version: WorkflowDocumentSchemaVersion =
         serde_json::from_value(Value::String(columns.schema_version.to_owned()))
             .map_err(|_names_the_text| StoredDocumentError::SchemaVersion)?;
-    let body = parse_stored_workflow_body(columns.definition_body)?;
+    let body = columns.body;
     let layout = columns
         .layout_json
         .map(serde_json::from_str::<WorkflowLayout>)

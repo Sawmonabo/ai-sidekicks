@@ -15,6 +15,8 @@ use std::io;
 use serde::Serialize;
 use serde_json::ser::Formatter;
 
+use crate::jsonrpc::framing::MAX_MESSAGE_BYTES;
+use crate::jsonrpc::message::{JSON_RPC_ID_MAX_BYTES, JSONRPC_VERSION};
 use crate::wire::attachment::collect_attachments;
 
 /// The UTF-8 byte length of `value` written as JSON, with the bytes of every attachment its byte
@@ -158,6 +160,23 @@ pub fn fits_budget<T: Serialize>(value: &T, budget_bytes: usize) -> garde::Resul
         )));
     }
     Ok(())
+}
+
+/// Whether a result fits a success reply with the largest legal request id. Check the
+/// desktop's measurement and the actual JSON written by the service, whose number spellings
+/// can take more bytes. Neither measurement materializes the reply.
+pub fn fits_response<T: Serialize>(result: &T) -> bool {
+    const RESULT_BYTES: usize = MAX_MESSAGE_BYTES
+        - JSON_RPC_ID_MAX_BYTES
+        - JSONRPC_VERSION.len()
+        - r#"{"jsonrpc":"","id":,"result":}"#.len();
+    if fits_budget(result, RESULT_BYTES).is_err() {
+        return false;
+    }
+    let mut count = ByteCount::default();
+    let (written, attachments) = collect_attachments(|| serde_json::to_writer(&mut count, result));
+    written.is_ok()
+        && count.bytes + attachments.iter().map(bytes::Bytes::len).sum::<usize>() <= RESULT_BYTES
 }
 
 #[cfg(test)]

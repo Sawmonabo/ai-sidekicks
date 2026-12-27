@@ -7,25 +7,29 @@ use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use rusqlite::{Connection, OptionalExtension as _, Row, named_params};
+use sidekicks_contracts::jsonrpc::byte_length::fits_response;
 use sidekicks_contracts::name_fold::fold_name;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::workflow::definition::builder::{
     WorkflowWebhookActivity, WorkflowWebhookDates, WorkflowWebhookGenerationId,
     WorkflowWebhookLastFire,
 };
 use sidekicks_contracts::workflow::definition::document::{
-    WORKFLOW_NAME_MAX_LEN, WorkflowDefinitionId, WorkflowDocument, WorkflowName,
-    WorkflowTriggerNode, WorkflowVersionId,
+    WORKFLOW_NAME_MAX_LEN, WorkflowDefinitionId, WorkflowDocument, WorkflowDocumentHashedBody,
+    WorkflowName, WorkflowTriggerNode, WorkflowVersionId,
 };
+use sidekicks_contracts::workflow::definition::item::WorkflowPinnedItem;
 use sidekicks_contracts::workflow::definition::methods::{
     WorkflowDefinitionLastRun, WorkflowDefinitionListCursor, WorkflowDefinitionListRequest,
     WorkflowDefinitionListResponse, WorkflowDefinitionReadRequest, WorkflowDefinitionReadResponse,
     WorkflowDefinitionReadWithWebhookToken, WorkflowDefinitionReadWithoutWebhookToken,
     WorkflowDefinitionSummary, WorkflowSkippedFire,
 };
+use sidekicks_contracts::workflow::definition::versions::WorkflowCodePackageWarning;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::status::WorkflowRunStatus;
 use sidekicks_ipc::registry::HandlerError;
@@ -35,9 +39,12 @@ use sidekicks_store::database::statement::{StatementBindings, WriteStatement, te
 use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, safe_int_column, text_column,
 };
+use sidekicks_store::database::writer::messages::WriteRead;
 
+use crate::definitions::errors::DefinitionTooLarge;
 use crate::definitions::stored_document::{
-    StoredDocumentError, StoredWorkflowDocumentColumns, read_stored_workflow_document,
+    StoredDocumentError, StoredWorkflowDocumentColumns, parse_stored_workflow_body,
+    read_stored_workflow_document,
 };
 use crate::not_found::{WorkflowNotFound, WorkflowVersionAddress};
 use crate::packages::locks::CodeLocks;
@@ -85,6 +92,7 @@ const READ_DEFINITION_SQL: &str = "WITH latest AS (
     definition.created_at, definition.deleted_at,
     version.id AS version_id, version.version_number, version.content_hash, version.code_locks_json,
     version.schema_version, version.definition_body, version.layout_json AS version_layout_json,
+    version.created_at AS version_created_at,
     latest.number AS latest_version_number, version.version_number = latest.number AS is_latest,
     token.generation_id, token.created_at AS webhook_token_created_at,
     token.last_used_at AS webhook_token_last_used_at
@@ -315,7 +323,7 @@ impl<'connection> WorkflowLibrary<'connection> {
         request: &WorkflowDefinitionReadRequest,
     ) -> Result<WorkflowDefinitionReadResponse, WorkflowLibraryError> {
         self.with_version(request, |row| {
-            read_definition_from_row(request.definition_id, row)
+            read_definition_from_row(request.definition_id, row, None)
         })
     }
 
@@ -335,7 +343,7 @@ impl<'connection> WorkflowLibrary<'connection> {
                 id: version_id_from_row(row)?,
                 number: safe_int_column(row, column(row, "version_number")?)?,
                 latest_number: safe_int_column(row, column(row, "latest_version_number")?)?,
-                document: document_from_row(row)?,
+                document: document_from_row(row, None)?,
             })
         }) {
             // Keep the tool's distinct missing-workflow reply even for a numbered request.
@@ -516,16 +524,24 @@ fn version_id_from_row(row: &Row<'_>) -> rusqlite::Result<WorkflowVersionId> {
     })
 }
 
-fn document_from_row(row: &Row<'_>) -> Result<WorkflowDocument, WorkflowLibraryError> {
+fn document_from_row(
+    row: &Row<'_>,
+    bound: Option<WorkflowDocumentHashedBody>,
+) -> Result<WorkflowDocument, WorkflowLibraryError> {
     let layout_json: Option<String> = row.get(layout_column(row)?)?;
     let pin_data_json: Option<String> = row.get(column(row, "pin_data_json")?)?;
     let tags_json: String = row.get(column(row, "tags")?)?;
     let schema_version: String = row.get(column(row, "schema_version")?)?;
-    let definition_body: String = row.get(column(row, "definition_body")?)?;
+    let body = match bound {
+        Some(body) => body,
+        None => {
+            parse_stored_workflow_body(&row.get::<_, String>(column(row, "definition_body")?)?)?
+        }
+    };
     Ok(read_stored_workflow_document(
         StoredWorkflowDocumentColumns {
             schema_version: &schema_version,
-            definition_body: &definition_body,
+            body,
             layout_json: layout_json.as_deref(),
             pin_data_json: pin_data_json.as_deref(),
             tags_json: Some(&tags_json),
@@ -536,16 +552,27 @@ fn document_from_row(row: &Row<'_>) -> Result<WorkflowDocument, WorkflowLibraryE
 fn read_definition_from_row(
     definition_id: WorkflowDefinitionId,
     row: &Row<'_>,
+    prepared: Option<PreparedVersion>,
 ) -> Result<WorkflowDefinitionReadResponse, WorkflowLibraryError> {
-    let document = document_from_row(row)?;
+    let (document, package_warnings) = match prepared {
+        Some(version) => (
+            document_from_row(row, Some(version.body))?,
+            version.warnings,
+        ),
+        None => {
+            let document = document_from_row(row, None)?;
+            let locks: CodeLocks = text_column(row, column(row, "code_locks_json")?, |text| {
+                serde_json::from_str(&text)
+            })?;
+            let warnings = locks.warnings(&document.nodes);
+            (document, warnings)
+        }
+    };
     let webhook = webhook_from_row(definition_id, row)?;
     let is_webhook = row.get::<_, bool>(column(row, "is_latest")?)?
         && document.trigger.kind.0.as_str() == "trigger.webhook";
-    let locks: CodeLocks = text_column(row, column(row, "code_locks_json")?, |text| {
-        serde_json::from_str(&text)
-    })?;
     let read = WorkflowDefinitionReadWithoutWebhookToken {
-        package_warnings: locks.warnings(&document.nodes),
+        package_warnings,
         id: definition_id,
         name: text_column(row, column(row, "name")?, closed_word)?,
         version_number: safe_int_column(row, column(row, "version_number")?)?,
@@ -583,6 +610,97 @@ fn read_definition_from_row(
             },
         ),
     })
+}
+
+/// The immutable parts of a save, prepared before admission to avoid parsing the body
+/// and potentially large lock graph again on the writer.
+pub(super) struct PreparedVersion {
+    body: WorkflowDocumentHashedBody,
+    warnings: Vec<WorkflowCodePackageWarning>,
+}
+
+impl PreparedVersion {
+    /// Take the exact body used to compute the version hash.
+    pub(super) fn new(body: WorkflowDocumentHashedBody, locks: &CodeLocks) -> Self {
+        Self {
+            warnings: locks.warnings(&body.nodes),
+            body,
+        }
+    }
+}
+
+/// The version a committed save returns, including any pins retained in the write.
+pub(super) struct SavedVersion {
+    /// New or retained version.
+    pub(super) workflow_version_id: WorkflowVersionId,
+    /// Position in the history.
+    pub(super) version_number: SafeInt<1>,
+    /// Original save time of this version.
+    pub(super) created_at: WireInstant,
+    /// Pins after merging any draft changes.
+    pub(super) pin_data: Record<String, Vec<WorkflowPinnedItem>>,
+    /// Warnings included in the checked reply.
+    pub(super) package_warnings: Vec<WorkflowCodePackageWarning>,
+}
+
+/// Check the ordinary read inside this write's savepoint. A competing layout edit,
+/// retained pins and a save that keeps the previous version all affect the actual reply.
+pub(super) fn checked_definition(
+    reader: WriteRead<'_>,
+    definition_id: WorkflowDefinitionId,
+    prepared: Option<PreparedVersion>,
+    field: &'static str,
+) -> rusqlite::Result<SavedVersion> {
+    reader.query_row(
+        READ_DEFINITION_SQL,
+        named_params! {
+            "@definition_id": definition_id.text().as_str(),
+            "@version_number": None::<i64>,
+        },
+        |row| {
+            let index = column(row, "definition_body")?;
+            let response =
+                read_definition_from_row(definition_id, row, prepared).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        index,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?;
+            if !fits_response(&response) {
+                return Err(rusqlite::Error::FromSqlConversionFailure(
+                    index,
+                    rusqlite::types::Type::Text,
+                    Box::new(DefinitionTooLarge(field)),
+                ));
+            }
+            let (workflow_version_id, version_number, pins, package_warnings) = match response {
+                WorkflowDefinitionReadResponse::WithWebhookToken(read) => (
+                    read.workflow_version_id,
+                    read.version_number,
+                    read.document.pin_data,
+                    read.package_warnings,
+                ),
+                WorkflowDefinitionReadResponse::WithoutWebhookToken(read) => (
+                    read.workflow_version_id,
+                    read.version_number,
+                    read.document.pin_data,
+                    read.package_warnings,
+                ),
+            };
+            Ok(SavedVersion {
+                workflow_version_id,
+                version_number,
+                created_at: text_column(
+                    row,
+                    column(row, "version_created_at")?,
+                    WireInstant::try_from,
+                )?,
+                pin_data: pins.unwrap_or_default(),
+                package_warnings,
+            })
+        },
+    )
 }
 
 fn webhook_from_row(

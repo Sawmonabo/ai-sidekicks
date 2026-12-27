@@ -29,6 +29,7 @@ use sidekicks_store::database::writer::WriteError;
 use super::{WorkflowDefinitionStore, WorkflowDefinitionStoreError, json_text};
 use crate::definitions::drafts::clear_draft_pin_statement;
 use crate::definitions::errors::DefinitionRefusal;
+use crate::definitions::library::checked_definition;
 use crate::definitions::stored_document::parse_stored_workflow_body;
 use crate::not_found::WorkflowNotFound;
 
@@ -122,6 +123,7 @@ impl WorkflowDefinitionStore {
         self.write_setting(
             request.definition_id,
             UPDATE_LAYOUT_SQL,
+            "layout",
             json_text(&request.layout),
         )
         .await
@@ -135,6 +137,7 @@ impl WorkflowDefinitionStore {
         self.write_setting(
             request.definition_id,
             UPDATE_TAGS_SQL,
+            "tags",
             json_text(&request.tags),
         )
         .await
@@ -149,6 +152,7 @@ impl WorkflowDefinitionStore {
         self.write_setting(
             request.definition_id,
             UPDATE_PERMISSION_LEVEL_SQL,
+            "level",
             level.to_owned(),
         )
         .await?;
@@ -167,6 +171,7 @@ impl WorkflowDefinitionStore {
         self.write_setting(
             request.definition_id,
             UPDATE_BACKGROUND_BROWSER_SQL,
+            "pick",
             pick.to_owned(),
         )
         .await?;
@@ -184,6 +189,7 @@ impl WorkflowDefinitionStore {
         self.write_setting(
             request.definition_id,
             UPDATE_PROVIDER_SQL,
+            "provider",
             request.provider.as_str().to_owned(),
         )
         .await?;
@@ -251,10 +257,17 @@ impl WorkflowDefinitionStore {
             },
             clear_draft_pin_statement(definition_id, &request.node_id, &updated_at),
         ];
-        let results = match self.writer.write(statements).await {
-            Ok(results) => {
+        let result = self
+            .writer
+            .write_and_read(statements, None, move |reader, results| {
+                checked_definition(reader, definition_id, None, "items")?;
+                Ok(results[1].row_count != 0)
+            })
+            .await;
+        let draft_changed = match result {
+            Ok(changed) => {
                 self.changes_for_clients.definition(definition_id);
-                results
+                changed
             }
             Err(WriteError::Refused { .. }) => {
                 return Err(self
@@ -264,7 +277,7 @@ impl WorkflowDefinitionStore {
             Err(error) => return Err(error.into()),
         };
         Ok(WorkflowPinDataUpdateResponse {
-            draft_updated_at: (results[1].row_count != 0).then_some(updated_at),
+            draft_updated_at: draft_changed.then_some(updated_at),
             definition_id,
             node_id: request.node_id.clone(),
             pinned: request.items.is_some(),
@@ -275,38 +288,32 @@ impl WorkflowDefinitionStore {
         &self,
         definition_id: WorkflowDefinitionId,
         sql: &'static str,
+        field: &'static str,
         value: String,
     ) -> Result<WorkflowDefinitionSettingResponse, WorkflowDefinitionStoreError> {
         let updated_at = WireInstant::now();
-        self.write_to_live_definition(
-            WriteStatement {
-                sql: Cow::Borrowed(sql),
-                bindings: StatementBindings::Named(vec![
-                    (Cow::Borrowed("@value"), Value::Text(value)),
-                    text_binding("@updated_at", updated_at.as_str()),
-                    text_binding("@definition_id", definition_id.text().as_str()),
-                ]),
-                expected_row_count: Some(1),
-            },
-            definition_id,
-        )
-        .await?;
-        Ok(WorkflowDefinitionSettingResponse {
-            definition_id,
-            updated_at,
-        })
-    }
-
-    // Runs one change that must touch the live definition's row, else refuses it as not found.
-    async fn write_to_live_definition(
-        &self,
-        statement: WriteStatement,
-        definition_id: WorkflowDefinitionId,
-    ) -> Result<(), WorkflowDefinitionStoreError> {
-        match self.writer.write(vec![statement]).await {
+        let statement = WriteStatement {
+            sql: Cow::Borrowed(sql),
+            bindings: StatementBindings::Named(vec![
+                (Cow::Borrowed("@value"), Value::Text(value)),
+                text_binding("@updated_at", updated_at.as_str()),
+                text_binding("@definition_id", definition_id.text().as_str()),
+            ]),
+            expected_row_count: Some(1),
+        };
+        match self
+            .writer
+            .write_and_read(vec![statement], None, move |reader, _| {
+                checked_definition(reader, definition_id, None, field)
+            })
+            .await
+        {
             Ok(_) => {
                 self.changes_for_clients.definition(definition_id);
-                Ok(())
+                Ok(WorkflowDefinitionSettingResponse {
+                    definition_id,
+                    updated_at,
+                })
             }
             Err(WriteError::Refused { .. }) => {
                 Err(WorkflowNotFound::Definition { definition_id }.into())

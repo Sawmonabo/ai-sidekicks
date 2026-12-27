@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use sidekicks_contracts::canonical_json::{CanonicalBytes, canonicalize_json};
 use sidekicks_contracts::jsonrpc::byte_length::fits_budget;
 use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
-use sidekicks_contracts::jsonrpc::issue::{Issue, IssuePathSegment, received_issues};
+use sidekicks_contracts::jsonrpc::issue::{Issue, received_issues};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::attachment::parse_received;
@@ -33,7 +33,7 @@ use sidekicks_store::database::stored_column::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::errors::DefinitionRefusal;
+use super::errors::{DefinitionRefusal, field_issue};
 use super::library::{WorkflowLibrary, WorkflowLibraryError, layout_column};
 use super::store::{WorkflowDefinitionStore, WorkflowDefinitionStoreError, WorkflowSaveAuthor};
 use crate::engine::ports::PortError;
@@ -41,10 +41,9 @@ use crate::packages::locks::CodeLocks;
 use crate::runs::record::column;
 
 const CODE_LOCKS: &str = "codeLocks";
-// Each independently written object gets a full message. Include the two extra member
-// names and separators so a canonical export at all three limits still fits.
-const PORTABLE_BYTES: usize =
-    3 * MAX_MESSAGE_BYTES + r#","layout":"#.len() + r#","codeLocks":"#.len();
+// A complete definition, including layout, and the locks each fit one message.
+// Include the extra member name and separator for a canonical export at both limits.
+const PORTABLE_BYTES: usize = 2 * MAX_MESSAGE_BYTES + r#","codeLocks":"#.len();
 
 struct VersionFile {
     bytes: CanonicalBytes,
@@ -164,7 +163,7 @@ pub(crate) async fn import_definition(
         result = read => result.map_err(|error| {
             match error.kind() {
                 io::ErrorKind::FileTooLarge => {
-                    invalid_document(&[], "This workflow file is too large.")
+                    field_issue("filePath", "This workflow file is too large.").into()
                 }
                 io::ErrorKind::IsADirectory | io::ErrorKind::InvalidData => {
                     invalid_document(&[], "Choose a regular workflow file.")
@@ -229,24 +228,20 @@ fn read_file(
         }
     }
     let locks = file.remove(CODE_LOCKS);
-    let layout = file.remove("layout");
-    if fits_budget(&file, MAX_MESSAGE_BYTES).is_err() {
-        return Err(invalid_document(
-            &[],
-            "The workflow definition is too large.",
-        ));
-    }
-    if let Some(layout) = layout {
-        if fits_budget(&layout, MAX_MESSAGE_BYTES).is_err() {
-            return Err(oversized_field("layout", "layout"));
-        }
-        file.insert("layout".into(), layout);
-    }
     if locks
         .as_ref()
         .is_some_and(|value| fits_budget(value, MAX_MESSAGE_BYTES).is_err())
     {
         return Err(oversized_field(CODE_LOCKS, "package lock list"));
+    }
+    if fits_budget(&file, MAX_MESSAGE_BYTES).is_err() {
+        if file
+            .get("layout")
+            .is_some_and(|layout| fits_budget(layout, MAX_MESSAGE_BYTES).is_err())
+        {
+            return Err(oversized_field("layout", "layout"));
+        }
+        return Err(oversized_field("document", "definition with layout"));
     }
     let locks = locks
         .map(serde_json::from_value)
@@ -275,7 +270,7 @@ fn read_file(
 }
 
 fn invalid_field(field: &str) -> HandlerError {
-    field_issue(field, &format!("Invalid workflow file field: {field}."))
+    field_issue(field, &format!("Invalid workflow file field: {field}.")).into()
 }
 
 fn oversized_field(field: &str, label: &str) -> HandlerError {
@@ -283,17 +278,7 @@ fn oversized_field(field: &str, label: &str) -> HandlerError {
         field,
         &format!("The workflow's {label} exceeds {MAX_MESSAGE_BYTES} bytes."),
     )
-}
-
-fn field_issue(field: &str, message: &str) -> HandlerError {
-    invalid_document(
-        &[Issue {
-            path: vec![IssuePathSegment::Member(field.to_owned())],
-            message: message.to_owned(),
-            params: None,
-        }],
-        message,
-    )
+    .into()
 }
 
 fn invalid_document(issues: &[Issue], message: &str) -> HandlerError {

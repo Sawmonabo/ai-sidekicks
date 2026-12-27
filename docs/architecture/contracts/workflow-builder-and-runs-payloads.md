@@ -165,8 +165,8 @@ interface WorkflowDefinitionExportResponse {
 // carries, and one without a lock is locked on import, or kept with `Packages not locked` where the
 // lock cannot be made. A document with no layout section is laid out deterministically on open, so
 // an imported file is never unopenable.
-// The definition, layout and codeLocks each allow 7 MiB. Oversize imports return
-// request.paramsInvalid. Oversize generated locks leave the step with Packages not locked.
+// The definition reply including layout and warnings, and codeLocks separately, each fit 7 MiB.
+// Oversize imports return request.paramsInvalid. Oversize generated locks leave Packages not locked.
 interface WorkflowDefinitionImportRequest {
   filePath: string;
 }

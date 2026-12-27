@@ -17,12 +17,10 @@ use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::workflow::definition::document::{
-    WorkflowDefinitionId, WorkflowDocument, WorkflowDocumentSchemaVersion, WorkflowName,
-    WorkflowVersionId,
+    WorkflowDefinitionId, WorkflowDocument, WorkflowDocumentHashedBody,
+    WorkflowDocumentSchemaVersion, WorkflowVersionId,
 };
-use sidekicks_contracts::workflow::definition::item::WorkflowPinnedItem;
 use sidekicks_contracts::workflow::definition::layout::WorkflowLayoutError;
 use sidekicks_contracts::workflow::definition::methods::{
     WorkflowBuilderSave, WorkflowCreateOrigin, WorkflowDefinitionCreateRequest,
@@ -36,7 +34,7 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::database::statement::{
-    StatementBindings, StatementResult, WriteStatement, nullable_text_binding, text_binding,
+    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
 use sidekicks_store::database::stored_column::safe_int_column;
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
@@ -49,9 +47,10 @@ use crate::definitions::drafts::{
     check_new_draft, check_saved_draft, clear_workflow_draft_statement,
 };
 use crate::definitions::errors::{DefinitionRefusal, name_taken, refuse_unless_empty};
-use crate::definitions::library::{WorkflowLibrary, name_holder_statement};
+use crate::definitions::library::{
+    PreparedVersion, WorkflowLibrary, checked_definition, name_holder_statement,
+};
 use crate::definitions::store::settings::{canvas_json, stored_pin_data_json};
-use crate::definitions::stored_document::parse_stored_pin_data;
 use crate::definitions::versions::history::WorkflowVersions;
 use crate::expressions::save_check::DocumentReferences;
 use crate::kinds::NodeKindTable;
@@ -122,12 +121,6 @@ const INSERT_NEXT_VERSION_SQL: &str = "INSERT INTO workflow_versions (
   WHERE definition_id = @definition_id AND version_number = @expected_version_number
     AND (content_hash <> @content_hash OR code_locks_json <> @code_locks_json)";
 
-// The latest version once a save has run: the one it wrote, or the expected one it left latest.
-const SAVED_VERSION_SQL: &str = "SELECT id, version_number, created_at,
-    (SELECT pin_data_json FROM workflow_definitions WHERE id = @definition_id)
-  FROM workflow_versions
-  WHERE definition_id = @definition_id ORDER BY version_number DESC LIMIT 1";
-
 // Returns a row for a version of a workflow in the library, the one a Duplicate may copy.
 const COPIED_VERSION_SQL: &str = "SELECT 1 FROM workflow_versions AS version
   JOIN workflow_definitions AS definition ON definition.id = version.definition_id
@@ -138,11 +131,10 @@ const LATEST_VERSION_SQL: &str = "SELECT deleted_at,
       AS latest_version_number
   FROM workflow_definitions WHERE id = @definition_id";
 
-// The position of the name check among a create's and a save's statements, of the copied
-// version's check among a Duplicate's, and of the read of the saved version among a save's.
+// The position of the name check among a create's and a save's statements, and of the copied
+// version's check among a Duplicate's.
 const NAME_CHECK_INDEX: usize = 0;
 const COPIED_VERSION_INDEX: usize = 1;
-const SAVED_VERSION_INDEX: usize = 5;
 // How many free copy names a Duplicate reads, each followed by one write, so a name taken between
 // a read and its write is read past once before the Duplicate is refused.
 const DUPLICATE_NAME_READS: usize = 2;
@@ -237,20 +229,11 @@ pub(crate) struct WorkflowDefinitionStore {
     pub(crate) changes_for_clients: crate::subscription::WorkflowChanges,
 }
 
-/// What a create's first version is written under: the workflow's name, the hash of the hashed
-/// body under that name, and the locks of its full-tier Code steps.
+/// A create's bound body, its hash and the locks of its full-tier Code steps.
 struct FirstVersion<'a> {
-    name: &'a WorkflowName,
-    hash: &'a WorkflowDocumentHash,
+    body: WorkflowDocumentHashedBody,
+    hash: WorkflowDocumentHash,
     locks: &'a CodeLocks,
-}
-
-/// The latest version a save just read back in its own write.
-struct SavedVersion {
-    workflow_version_id: WorkflowVersionId,
-    version_number: SafeInt<1>,
-    created_at: WireInstant,
-    pin_data: Record<String, Vec<WorkflowPinnedItem>>,
 }
 
 impl WorkflowDefinitionStore {
@@ -330,17 +313,17 @@ impl WorkflowDefinitionStore {
                     .ok_or_else(|| DefinitionRefusal::Expired(crate::agent_tools::expired()))??,
                 None => validate.await?,
             };
-            let hash = hash_workflow_body(&references.bind(document))?;
+            let body = references.bind(document);
             let first_version = FirstVersion {
-                name: &document.name,
-                hash: &hash,
+                hash: hash_workflow_body(&body)?,
+                body,
                 locks: &self
                     .packages
                     .lock(&document.nodes, imported, &mut author.cancel_before_queue)
                     .await?,
             };
             return self
-                .insert_workflow(definition_id, request, &first_version, &author, provider)
+                .insert_workflow(definition_id, request, first_version, &author, provider)
                 .await?
                 .ok_or_else(|| name_taken().into());
         };
@@ -384,15 +367,15 @@ impl WorkflowDefinitionStore {
                 .await?;
             hashed_body.name = copy_name;
             let first_version = FirstVersion {
-                name: &hashed_body.name,
-                hash: &hash_workflow_body(&hashed_body)?,
+                hash: hash_workflow_body(&hashed_body)?,
+                body: hashed_body.clone(),
                 locks: &locks,
             };
             if let Some(created) = self
                 .insert_workflow(
                     definition_id,
                     request,
-                    &first_version,
+                    first_version,
                     &author,
                     source_provider.as_ref(),
                 )
@@ -441,10 +424,11 @@ impl WorkflowDefinitionStore {
     ) -> Result<WorkflowDefinitionUpdateResponse, WorkflowDefinitionStoreError> {
         let definition_id = request.definition_id;
         let document = &request.document;
+        let body = references.bind(document);
         let WorkflowDocumentHash {
             canonical_body,
             content_hash,
-        } = hash_workflow_body(&references.bind(document))?;
+        } = hash_workflow_body(&body)?;
         let retry_packages = request.builder_save == Some(WorkflowBuilderSave::RetryPackages);
         let restored = request.restored_version_number.filter(|_| !retry_packages);
         let mut cancel = author.cancel_before_queue.clone();
@@ -550,14 +534,6 @@ impl WorkflowDefinitionStore {
             ]),
             expected_row_count: None,
         };
-        let read_saved_version = WriteStatement {
-            sql: Cow::Borrowed(SAVED_VERSION_SQL),
-            bindings: StatementBindings::Named(vec![text_binding(
-                "@definition_id",
-                definition_text.as_str(),
-            )]),
-            expected_row_count: Some(1),
-        };
         let retained = (document.trigger.kind.0.as_str() == "trigger.webhook")
             .then(|| document.trigger.id.as_str());
         let [remove_token, forget_calls] = retire_webhook(definition_id, retained);
@@ -567,7 +543,6 @@ impl WorkflowDefinitionStore {
             forget_calls,
             update_body,
             insert_version,
-            read_saved_version,
         ];
         let draft_check = statements.len();
         if author.is_user() && request.builder_save.is_some() {
@@ -583,15 +558,22 @@ impl WorkflowDefinitionStore {
             definition_id,
             Some(workflow_version_id),
         ));
+        let prepared = PreparedVersion::new(body, &locks);
         let publication = self.version_changes.acquire(definition_id).await;
         crate::agent_tools::admit(cancel.as_ref()).map_err(DefinitionRefusal::Expired)?;
         let result = self
             .writer
-            .write_then(statements, self.cleanup.on_commit())
+            .write_and_read(
+                statements,
+                Some(self.cleanup.on_commit()),
+                move |reader, _| {
+                    checked_definition(reader, definition_id, Some(prepared), "document")
+                },
+            )
             .await;
         drop(publication);
-        let results = match result {
-            Ok(results) => results,
+        let saved = match result {
+            Ok(saved) => saved,
             Err(WriteError::Refused {
                 statement_index: NAME_CHECK_INDEX,
                 ..
@@ -609,13 +591,12 @@ impl WorkflowDefinitionStore {
             Err(error) => return Err(error.into()),
         };
         self.changes_for_clients.definition(definition_id);
-        let saved = saved_version_of(&results);
         if saved.workflow_version_id == workflow_version_id {
             self.changes_for_clients.webhook(Some(definition_id));
             self.changes.send_replace(());
         }
         Ok(WorkflowDefinitionUpdateResponse {
-            package_warnings: locks.warnings(&document.nodes),
+            package_warnings: saved.package_warnings,
             pin_data: saved.pin_data,
             definition_id,
             version_number: saved.version_number,
@@ -633,14 +614,14 @@ impl WorkflowDefinitionStore {
         &self,
         definition_id: WorkflowDefinitionId,
         request: &WorkflowDefinitionCreateRequest,
-        first_version: &FirstVersion<'_>,
+        first_version: FirstVersion<'_>,
         author: &WorkflowSaveAuthor,
         provider: Option<&ProviderId>,
     ) -> Result<Option<WorkflowDefinitionCreateResponse>, WorkflowDefinitionStoreError> {
         let document = &request.document;
         let origin = request.origin;
         let FirstVersion {
-            name,
+            body,
             hash:
                 WorkflowDocumentHash {
                     canonical_body,
@@ -648,6 +629,7 @@ impl WorkflowDefinitionStore {
                 },
             locks,
         } = first_version;
+        let name = &body.name;
         let workflow_version_id = mint_workflow_version_id();
         let created_at = WireInstant::now();
         let name_folded = fold_name(name.as_str());
@@ -686,7 +668,7 @@ impl WorkflowDefinitionStore {
                     text_binding("@name_folded", &name_folded),
                     text_binding("@content_hash", content_hash.0.as_str()),
                     text_binding("@schema_version", schema_version),
-                    text_binding("@definition_body", canonical_body),
+                    text_binding("@definition_body", &canonical_body),
                     text_binding("@layout_json", &layout_json),
                     nullable_text_binding(
                         "@pin_data_json",
@@ -706,7 +688,7 @@ impl WorkflowDefinitionStore {
                     text_binding("@definition_id", definition_text.as_str()),
                     text_binding("@content_hash", content_hash.0.as_str()),
                     text_binding("@schema_version", schema_version),
-                    text_binding("@definition_body", canonical_body),
+                    text_binding("@definition_body", &canonical_body),
                     text_binding("@layout_json", &layout_json),
                     text_binding("@created_at", created_at.as_str()),
                     text_binding("@created_by", author.device_id.as_str()),
@@ -721,12 +703,20 @@ impl WorkflowDefinitionStore {
             statements.push(check_new_draft(request.expected_draft.as_deref()));
             statements.push(clear_workflow_draft_statement(None));
         }
+        let prepared = PreparedVersion::new(body, locks);
         crate::agent_tools::admit(author.cancel_before_queue.as_ref())
             .map_err(DefinitionRefusal::Expired)?;
-        match (self.writer.write(statements).await, copied_version_id) {
-            (Ok(_), _) => {
+        let result = self
+            .writer
+            .write_and_read(statements, None, move |reader, _| {
+                checked_definition(reader, definition_id, Some(prepared), "document")
+            })
+            .await;
+        let saved = match (result, copied_version_id) {
+            (Ok(saved), _) => {
                 self.changes_for_clients.definition(definition_id);
                 self.changes.send_replace(());
+                saved
             }
             (
                 Err(WriteError::Refused {
@@ -756,12 +746,12 @@ impl WorkflowDefinitionStore {
                 return Err(DefinitionRefusal::DraftChanged.into());
             }
             (Err(error), _) => return Err(error.into()),
-        }
+        };
         Ok(Some(WorkflowDefinitionCreateResponse {
-            package_warnings: locks.warnings(&document.nodes),
+            package_warnings: saved.package_warnings,
             definition_id,
             version_number: SafeInt::new(1).expect("one is a version number"),
-            content_hash: content_hash.clone(),
+            content_hash,
             workflow_version_id,
             created_at,
         }))
@@ -819,35 +809,6 @@ fn retire_webhook(id: WorkflowDefinitionId, retained_trigger: Option<&str>) -> [
                webhook_last_fire_outcome = NULL WHERE id IN ({RETIRED})"
         )),
     ]
-}
-
-// The row the save's own read returned, which the writer refuses the write without. The table
-// types the version's id, number and save time, and the store wrote each.
-fn saved_version_of(results: &[StatementResult]) -> SavedVersion {
-    let row = results
-        .get(SAVED_VERSION_INDEX)
-        .and_then(|read| read.rows.first())
-        .expect("the save's read of its version expects one row");
-    let text = |index: usize| match row.get(index) {
-        Some(Value::Text(text)) => Some(text.clone()),
-        _ => None,
-    };
-    let version_number = match row.get(1) {
-        Some(&Value::Integer(number)) => u64::try_from(number).ok().and_then(SafeInt::new),
-        _ => None,
-    };
-    SavedVersion {
-        workflow_version_id: text(0)
-            .and_then(|id| WorkflowVersionId::new(&id).ok())
-            .expect("a version's id is the UUID the store minted"),
-        version_number: version_number.expect("a version's number counts from 1"),
-        created_at: text(2)
-            .and_then(|created_at| WireInstant::try_from(created_at).ok())
-            .expect("a version's save time is the instant the store wrote"),
-        pin_data: text(3)
-            .map(|text| parse_stored_pin_data(&text).expect("the store wrote checked pinned items"))
-            .unwrap_or_default(),
-    }
 }
 
 /// The workflow's latest version number, or `None` for a workflow not in the library.

@@ -229,7 +229,7 @@ impl<'connection> WorkflowVersions<'connection> {
         let version = version_from_row(row)?;
         let document = read_stored_workflow_document(StoredWorkflowDocumentColumns {
             schema_version: &version.schema_version,
-            definition_body: &version.definition_body,
+            body: parse_stored_workflow_body(&version.definition_body)?,
             layout_json: version.layout_json.as_deref(),
             pin_data_json: None,
             tags_json: None,

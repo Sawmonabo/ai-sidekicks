@@ -267,10 +267,12 @@ impl DatabaseWriter {
 
     /// Runs `statements` as [`DatabaseWriter::write`] does and reads the result inside the same
     /// savepoint. Keep `read` to bounded row lookups on the writer's thread. A failed lookup
-    /// rolls back this write. Only a successful commit releases the result to the caller.
+    /// rolls back this write. Only a successful commit runs the optional hook and releases
+    /// the result to the caller.
     pub async fn write_and_read<T, Read>(
         &self,
         statements: Vec<WriteStatement>,
+        on_commit: Option<CommitHook>,
         read: Read,
     ) -> Result<T, WriteError>
     where
@@ -286,7 +288,7 @@ impl DatabaseWriter {
             let _unheard = result.send(read(reader, statements)?);
             Ok(())
         });
-        self.queue_job(job, None, Some(capture))?.await?;
+        self.queue_job(job, on_commit, Some(capture))?.await?;
         Ok(value
             .try_recv()
             .expect("a committed write finished its read"))

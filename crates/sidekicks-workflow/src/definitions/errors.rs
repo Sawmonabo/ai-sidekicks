@@ -2,7 +2,7 @@
 //! read as one, and a save based on a version that is no longer the latest.
 
 use serde_json::json;
-use sidekicks_contracts::jsonrpc::issue::Issue;
+use sidekicks_contracts::jsonrpc::issue::{Issue, IssuePathSegment};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
@@ -12,8 +12,26 @@ use sidekicks_contracts::workflow::definition::refusals::{
 };
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_store::database::writer::WriteError;
+use sidekicks_store::database::writer::messages::WriteJobFailure;
 
 use super::store::WorkflowDefinitionStoreError;
+
+/// A write must leave the workflow small enough for a complete definition read.
+#[derive(Debug, thiserror::Error)]
+#[error("This change would make the workflow too large to open.")]
+pub(super) struct DefinitionTooLarge(pub(super) &'static str);
+
+/// A field the author can change before retrying the write or import.
+pub(super) fn field_issue(field: &str, message: &str) -> DomainError {
+    let issue = Issue {
+        path: vec![IssuePathSegment::Member(field.to_owned())],
+        message: message.to_owned(),
+        params: None,
+    };
+    DomainError::new(message, RefusalCode::RequestParamsInvalid)
+        .with_detail(json!({ "issues": [issue] }))
+}
 
 /// Why a save was refused; nothing was saved for either. Each answers its own code.
 #[derive(Debug, thiserror::Error)]
@@ -66,10 +84,7 @@ impl From<DefinitionRefusal> for DomainError {
                 DomainError::new(message, RefusalCode::WorkflowDraftChanged)
             }
             DefinitionRefusal::Expired(reason) => reason,
-            DefinitionRefusal::PackageLocksTooLarge => {
-                DomainError::new(message, RefusalCode::RequestParamsInvalid)
-                    .with_detail(json!({ "issues": [] }))
-            }
+            DefinitionRefusal::PackageLocksTooLarge => field_issue("codeLocks", &message),
             DefinitionRefusal::Refused { findings } => {
                 let details = WorkflowDefinitionRefusedDetails {
                     findings: BoundedVec::new(findings)
@@ -124,6 +139,13 @@ impl From<WorkflowDefinitionStoreError> for HandlerError {
     /// A refused document, a stale save and a workflow or version not in the library answer their
     /// refusals; any other failure is a fault in the daemon.
     fn from(error: WorkflowDefinitionStoreError) -> Self {
+        if let WorkflowDefinitionStoreError::Write(WriteError::Failed(WriteJobFailure::Read(
+            rusqlite::Error::FromSqlConversionFailure(_, _, source),
+        ))) = &error
+            && let Some(limit) = source.downcast_ref::<DefinitionTooLarge>()
+        {
+            return Self::Refused(field_issue(limit.0, &limit.to_string()));
+        }
         match error {
             WorkflowDefinitionStoreError::Refused(refusal) => Self::Refused(refusal.into()),
             WorkflowDefinitionStoreError::NotFound(not_found) => Self::Refused(not_found.into()),
