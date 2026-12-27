@@ -22,7 +22,9 @@ use sidekicks_contracts::workflow::definition::document::{
 use sidekicks_contracts::workflow::definition::methods::{
     WorkflowEnabledUpdate, WorkflowWebhookListenerRead, WorkflowWebhookTokenRotate,
 };
-use sidekicks_contracts::workflow::run::trigger::WorkflowTriggerKind;
+use sidekicks_contracts::workflow::run::trigger::{
+    WorkflowMissedFire, WorkflowMissedFirePolicy, WorkflowTriggerKind,
+};
 use sidekicks_contracts::workflow::subscription::WorkflowScheduleChange;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationError};
@@ -94,6 +96,8 @@ pub struct TriggerServices {
 pub(crate) struct FireReceipt {
     /// The run which owns this occurrence and, for direct calls, the webhook receipt.
     pub(crate) run_id: sidekicks_contracts::workflow::run::id::WorkflowRunId,
+    /// The recovery decision saved with the occurrence, including during a pause.
+    pub(crate) missed_fire: Option<WorkflowMissedFire>,
     /// A fired occurrence, ordered immediately before its started run.
     pub(crate) event: SessionEventDraft,
     /// Cursor changes and any pending fire dropped when the run starts.
@@ -145,6 +149,8 @@ impl Retry {
 }
 
 struct Worker {
+    // A late timer or a slow rearm after a live edit is not downtime.
+    resumed_at: jiff::Timestamp,
     services: TriggerServices,
     sessions: Arc<dyn SessionForWorkflow>,
     armed: HashMap<WorkflowDefinitionId, Armed>,
@@ -229,6 +235,7 @@ impl WorkflowTriggers {
             };
             let (changes, paths) = mpsc::channel(1024);
             let worker = Worker {
+                resumed_at: jiff::Timestamp::now(),
                 services,
                 sessions,
                 armed: HashMap::new(),
@@ -612,17 +619,23 @@ impl Worker {
                     return Err(unarmable("Set a schedule before enabling this workflow."));
                 }
                 let clock = schedule::Schedule::read(&node.params).map_err(unarmable)?;
-                let now = jiff::Timestamp::now();
-                let previous = definition
-                    .next
-                    .as_ref()
-                    .and_then(sidekicks_contracts::wire::instant::WireInstant::timestamp);
-                if previous.is_none() || (!clock.catch_up && previous.is_some_and(|at| at < now)) {
-                    definition.next = Some(
-                        clock
-                            .next(previous.unwrap_or(now), now)
-                            .map_err(unarmable)?,
-                    );
+                if let Some(due) = &definition.next {
+                    let at = due
+                        .timestamp()
+                        .ok_or_else(|| unarmable("The saved schedule time is invalid."))?;
+                    if at < self.resumed_at {
+                        definition.last_missed_fire = Some(WorkflowMissedFire {
+                            scheduled_at: due.clone(),
+                            disposition: clock.missed_fire,
+                        });
+                        if clock.missed_fire == WorkflowMissedFirePolicy::Skip {
+                            definition.next =
+                                Some(clock.next(at, self.resumed_at).map_err(unarmable)?);
+                        }
+                    }
+                } else {
+                    let now = jiff::Timestamp::now();
+                    definition.next = Some(clock.next(now, now).map_err(unarmable)?);
                 }
                 Source::Schedule(clock)
             }

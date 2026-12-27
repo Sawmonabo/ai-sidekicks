@@ -515,6 +515,7 @@ pub(crate) fn test_expression_bindings(
         kept_values: Arc::new([]),
         run_id: WorkflowRunId::new("0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e62").expect("a run id"),
         run_trigger: WorkflowRunTrigger {
+            missed_fire: None,
             kind: sidekicks_contracts::workflow::run::trigger::WorkflowTriggerKind::Manual,
             node_id: test_node_id("L"),
         },
@@ -644,6 +645,7 @@ mod tests {
             ]
             .into(),
             run_trigger: WorkflowRunTrigger {
+                missed_fire: None,
                 kind: WorkflowTriggerKind::Manual,
                 node_id: test_node_id("trigger"),
             },

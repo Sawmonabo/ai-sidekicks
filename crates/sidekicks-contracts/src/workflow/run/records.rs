@@ -31,7 +31,9 @@ use crate::workflow::run::retention::{
 };
 use crate::workflow::run::snapshot::WorkflowRunEpoch;
 use crate::workflow::run::step::record::{WorkflowCost, WorkflowStep};
-use crate::workflow::run::trigger::{WorkflowRunMode, WorkflowStartedBy, WorkflowTriggerKind};
+use crate::workflow::run::trigger::{
+    WorkflowMissedFire, WorkflowRunMode, WorkflowStartedBy, WorkflowTriggerKind,
+};
 
 ts_constants! {
     /// `Delete run` on a new, running or waiting run or a run parked on a failed or stopped step,
@@ -170,6 +172,15 @@ macro_rules! workflow_run {
             pub mode: WorkflowRunMode,
             /// The kind of trigger node that started it.
             pub trigger_kind: WorkflowTriggerKind,
+            /// The missed schedule occurrence recorded on this run's trigger.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "WorkflowMissedFire")]
+            #[garde(dive)]
+            pub missed_fire: Option<WorkflowMissedFire>,
             /// Who or what started it.
             pub started_by: WorkflowStartedBy,
             /// The Keep mark, which `Delete runs older than…` leaves.

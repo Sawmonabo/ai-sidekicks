@@ -48,6 +48,8 @@ interface WorkflowDefinitionSummary {
   // schedule. The next fire is computed in the trigger's own timezone, which is a param on the
   // schedule trigger, and is absent while the workflow is off.
   schedule?: { expression: string; timeZone: string; nextFireAt?: string };
+  // Independent of overlap. A missed occurrence is visible even if no run was made.
+  lastMissedFire?: WorkflowMissedFire;
   // The last fire the trigger's overlap choice skipped because a run was still going, with that
   // run's start, so the row reads "3:00 AM skipped · the 2:00 AM run was still going". A skipped
   // fire is never a run.
@@ -175,6 +177,7 @@ type WorkflowRun = {
   // `triggerKind` is the kind of trigger node the header shows.
   mode: WorkflowRunMode;
   triggerKind: WorkflowTriggerKind;
+  missedFire?: WorkflowMissedFire; // the recovery decision on this run's trigger
   startedBy: WorkflowStartedBy;
   // Whether the person marked the run Keep, which `workflow.run.purge` leaves untouched.
   keep: boolean;
@@ -493,8 +496,15 @@ interface WorkflowStartedReusedStep {
 }
 // The node a node run targets and what it covers, as its started event and its run row name it.
 type WorkflowNodeRun = { nodeId: WorkflowNodeId; scope: "node" | "fromHere" };
-// The trigger node that started a run, as its row's trigger record keeps it.
-type WorkflowRunTrigger = { kind: WorkflowTriggerKind; nodeId: WorkflowNodeId };
+// The first occurrence missed while the service was down and the schedule's decision.
+type WorkflowMissedFire = { scheduledAt: string; disposition: "skip" | "catchUpOnce" };
+// Only the first delivery after recovery carries the decision. A catch-up delivers the
+// missed instant itself. A skip makes no run and the next regular fire keeps its own instant.
+type WorkflowRunTrigger = {
+  kind: WorkflowTriggerKind;
+  nodeId: WorkflowNodeId;
+  missedFire?: WorkflowMissedFire;
+};
 // A run starts a chain of its own, or joins the chain whose first run is `chainRootRunId`, through
 // an error trigger when `isFromError`.
 type WorkflowRunChainPlace =

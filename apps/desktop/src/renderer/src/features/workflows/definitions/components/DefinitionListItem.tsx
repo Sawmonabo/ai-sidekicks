@@ -1,4 +1,5 @@
 import { EnabledSwitch } from "./EnabledSwitch.js";
+import { MissedFire } from "../../components/MissedFire.js";
 import { SkippedFire } from "./SkippedFire.js";
 import { useState } from "react";
 import { WINDOWED_ROW_INDEX_ATTRIBUTE } from "#renderer/lib/windowed-row-markers.js";
@@ -113,6 +114,11 @@ export function DefinitionListItem(props: {
               <small>Next {scheduledFire(schedule.nextFireAt, locale, schedule.timeZone)}</small>
             )}
           </>
+        )}
+        {definition.lastMissedFire && (
+          <small>
+            Missed <MissedFire fire={definition.lastMissedFire} locale={locale} />
+          </small>
         )}
         <SkippedFire definition={definition} locale={locale} />
       </td>

@@ -10,6 +10,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_contracts::workflow::definition::methods::WorkflowDefinitionSchedule;
+use sidekicks_contracts::workflow::run::trigger::WorkflowMissedFirePolicy;
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -19,7 +20,7 @@ struct Options {
     every: Option<u32>,
     unit: Unit,
     time_zone: String,
-    missed_fire: MissedFire,
+    missed_fire: WorkflowMissedFirePolicy,
 }
 
 #[derive(Default, Deserialize)]
@@ -39,14 +40,6 @@ enum Unit {
     Days,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum MissedFire {
-    #[default]
-    Skip,
-    CatchUpOnce,
-}
-
 enum Frequency {
     Cron(Box<Cron>),
     Minutes(i64),
@@ -58,7 +51,7 @@ pub(super) struct Schedule {
     expression: String,
     zone: TimeZone,
     frequency: Frequency,
-    pub(super) catch_up: bool,
+    pub(super) missed_fire: WorkflowMissedFirePolicy,
 }
 
 /// A saved schedule turned off by the authoring tool retains the rest of its settings.
@@ -118,7 +111,7 @@ impl Schedule {
             expression,
             zone,
             frequency,
-            catch_up: matches!(options.missed_fire, MissedFire::CatchUpOnce),
+            missed_fire: options.missed_fire,
         })
     }
 

@@ -14,7 +14,8 @@ use sidekicks_contracts::workflow::definition::events::WorkflowTriggerFiredPaylo
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::trigger::{
-    WorkflowRunChainPlace, WorkflowRunMode, WorkflowStartedBy, WorkflowTriggerKind,
+    WorkflowMissedFire, WorkflowRunChainPlace, WorkflowRunMode, WorkflowStartedBy,
+    WorkflowTriggerKind,
 };
 use sidekicks_store::events::session::appender::SessionEventDraft;
 
@@ -71,6 +72,7 @@ pub(super) struct Occurrence {
     pub(super) started_by: WorkflowStartedBy,
     pub(super) chain: WorkflowRunChainPlace,
     pub(super) event: Option<i64>,
+    pub(super) missed_fire: Option<WorkflowMissedFire>,
 }
 
 impl Occurrence {
@@ -82,6 +84,7 @@ impl Occurrence {
             started_by,
             chain: WorkflowRunChainPlace::Starts {},
             event: None,
+            missed_fire: None,
         }
     }
 }
@@ -284,6 +287,7 @@ impl Armed {
             )?);
         }
         let receipt = FireReceipt {
+            missed_fire: fire.missed_fire.clone(),
             run_id,
             event: SessionEventDraft::of_session(session.id, &event)?,
             statements,
@@ -319,14 +323,21 @@ impl Worker {
             }
             let id = armed.definition.id;
             let input = json!({"scheduledInstant":at});
-            if let Err(error) = armed
-                .deliver(
-                    &self.services,
-                    Occurrence::new(at.clone(), input, WorkflowStartedBy::Schedule {}),
-                    None,
-                )
-                .await
-            {
+            let mut fire = Occurrence::new(at.clone(), input, WorkflowStartedBy::Schedule {});
+            // Only the first delivery after recovery carries the decision. The guarded
+            // advance moves last even for a pause, an overlap or a final refusal.
+            let definition = &armed.definition;
+            fire.missed_fire = definition
+                .last_missed_fire
+                .as_ref()
+                .filter(|missed| {
+                    definition
+                        .last
+                        .as_ref()
+                        .is_none_or(|last| last.as_str() < missed.scheduled_at.as_str())
+                })
+                .cloned();
+            if let Err(error) = armed.deliver(&self.services, fire, None).await {
                 tracing::error!(error = error.as_ref() as &(dyn Error + 'static), %id, "a scheduled workflow could not start");
                 if !super::paused::refused(&error) {
                     armed.retry = true;

@@ -1,4 +1,4 @@
-import { isWorkflowField, visibleParameter } from "../parameters.js";
+import { isWorkflowField, scheduleIsOff, visibleParameter } from "../parameters.js";
 import { PACKAGES_NOT_LOCKED } from "../../components/PackageWarnings.js";
 import { workflowHandlePlacement } from "../../canvas/handles.js";
 import { useEffect, useMemo, useState } from "react";
@@ -199,6 +199,7 @@ function stepSummary({
 }: Pick<StepBox["data"], "node" | "kind" | "agents" | "callbackTools" | "servers">):
   | string
   | undefined {
+  if (scheduleIsOff(node.kind, node.params)) return "Schedule off";
   if (kind === undefined) return undefined;
   const specs = kind.params;
   function display(field: WorkflowParamSpec): string | undefined {

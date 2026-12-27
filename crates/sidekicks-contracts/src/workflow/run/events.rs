@@ -172,6 +172,7 @@ workflow_run_event! {
         #[schemars(with = "RepoMountId")]
         pub chat_mount_id: Option<RepoMountId>,
         /// The trigger node that started it.
+        #[garde(dive)]
         pub trigger: WorkflowRunTrigger,
         /// Its place in its chain.
         pub chain: WorkflowRunChainPlace,

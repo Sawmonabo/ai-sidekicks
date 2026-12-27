@@ -14,7 +14,7 @@ use sidekicks_contracts::workflow::definition::document::{
     WorkflowDefinitionId, WorkflowName, WorkflowTriggerNode, WorkflowVersionId,
 };
 use sidekicks_contracts::workflow::definition::events::WorkflowTriggerArmedPayload;
-use sidekicks_contracts::workflow::run::trigger::WorkflowTriggerKind;
+use sidekicks_contracts::workflow::run::trigger::{WorkflowMissedFire, WorkflowTriggerKind};
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{
@@ -38,19 +38,21 @@ const DEFINITION_SQL: &str = "
     (SELECT value_json FROM workflow_node_state
         WHERE definition_id=d.id AND node_id=t.node_id AND key='event'),
     (SELECT value_json FROM workflow_node_state
-        WHERE definition_id=d.id AND node_id=t.node_id AND key='waiting')
+        WHERE definition_id=d.id AND node_id=t.node_id AND key='waiting'),
+    t.last_missed_fire_json
     FROM workflow_definitions d
     LEFT JOIN workflow_triggers t ON t.definition_id=d.id AND t.enabled=1
     WHERE d.deleted_at IS NULL AND ((?1 IS NULL AND t.node_id IS NOT NULL) OR d.id=?1)";
 
 const ARM_SQL: &str = "INSERT INTO workflow_triggers
-    (definition_id,node_id,kind,config_hash,next_fire_at,last_fire_at,enabled)
-    SELECT @id,@node,@kind,@hash,@next,@last,1 FROM workflow_definitions
+    (definition_id,node_id,kind,config_hash,next_fire_at,last_fire_at,last_missed_fire_json,enabled)
+    SELECT @id,@node,@kind,@hash,@next,@last,@missed,1 FROM workflow_definitions
     WHERE id=@id AND deleted_at IS NULL AND provider IS @provider AND @version=(
         SELECT id FROM workflow_versions WHERE definition_id=@id
         ORDER BY version_number DESC LIMIT 1
     ) ON CONFLICT(definition_id,node_id) DO UPDATE SET
         enabled=1, kind=@kind, config_hash=@hash, next_fire_at=@next, last_fire_at=@last,
+        last_missed_fire_json=@missed,
         last_skipped_at=CASE WHEN config_hash=@hash THEN last_skipped_at END,
         running_since=CASE WHEN config_hash=@hash THEN running_since END";
 
@@ -76,6 +78,7 @@ pub(super) struct Definition {
     pub(super) hash: String,
     pub(super) next: Option<WireInstant>,
     pub(super) last: Option<WireInstant>,
+    pub(super) last_missed_fire: Option<WorkflowMissedFire>,
     pub(super) cursor: i64,
     pub(super) waiting: Option<QueuedFire>,
     unchanged: bool,
@@ -106,6 +109,7 @@ impl Definition {
             unchanged,
             next: None,
             last: None,
+            last_missed_fire: None,
             cursor: row.get(9)?,
             waiting: None,
         };
@@ -119,6 +123,8 @@ impl Definition {
                 definition.cursor = cursor.min(definition.cursor);
             }
             definition.waiting = optional_text_column(row, 11, |text| serde_json::from_str(&text))?;
+            definition.last_missed_fire =
+                optional_text_column(row, 12, |text| serde_json::from_str(&text))?;
         }
         Ok(definition)
     }
@@ -287,6 +293,15 @@ impl TriggerServices {
                 ),
                 nullable_text_binding("@next", definition.next.as_ref().map(WireInstant::as_str)),
                 nullable_text_binding("@last", definition.last.as_ref().map(WireInstant::as_str)),
+                nullable_text_binding(
+                    "@missed",
+                    definition
+                        .last_missed_fire
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?
+                        .as_deref(),
+                ),
             ]),
             expected_row_count: Some(1),
         });

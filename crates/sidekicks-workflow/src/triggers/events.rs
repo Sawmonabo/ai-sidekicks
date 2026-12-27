@@ -241,6 +241,7 @@ impl Filter {
             input,
             chain,
             event: Some(event.row),
+            missed_fire: None,
         })
     }
 }

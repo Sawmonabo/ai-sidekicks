@@ -68,6 +68,7 @@ pub(super) fn read_response(
                 workflow_version_id: run.workflow_version_id,
                 mode: run.mode,
                 trigger_kind: run.trigger_kind,
+                missed_fire: run.missed_fire,
                 started_by: run.started_by,
                 keep: run.keep,
                 started_at: run.started_at,

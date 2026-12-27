@@ -600,6 +600,8 @@ CREATE TABLE workflow_triggers (
   -- NULL where the kind has no schedule, or while disarmed.
   next_fire_at      TEXT,
   last_fire_at      TEXT,                          -- NULL until it first fires
+  -- The last outage decision, including a skip that made no run.
+  last_missed_fire_json TEXT CHECK(last_missed_fire_json IS NULL OR json_valid(last_missed_fire_json)),
   -- A skipped occurrence and the start of the run it overlapped.
   last_skipped_at   TEXT,
   running_since     TEXT,

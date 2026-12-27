@@ -405,6 +405,7 @@ mod tests {
             session_id: SessionId::new(TEST_SESSION_ID).expect("the test's session"),
             mode: WorkflowRunMode::Trigger,
             trigger: WorkflowRunTrigger {
+                missed_fire: None,
                 kind: WorkflowTriggerKind::Error,
                 node_id: WorkflowNodeId::new("start".to_owned()).expect("a node id"),
             },

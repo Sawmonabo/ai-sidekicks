@@ -11,6 +11,7 @@ import { useBindingCatalog } from "#renderer/services/provider-models/hooks/useB
 import { ActionButton } from "../../components/ActionButton.js";
 import { NodeLink } from "../../components/NodeLink.js";
 import { StepPermission } from "../../components/StepPermission.js";
+import { MissedFire } from "../../components/MissedFire.js";
 import { SkippedFire } from "../../definitions/components/SkippedFire.js";
 import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
@@ -248,6 +249,14 @@ export function Inspector(props: Inspection): React.JSX.Element {
             {parameters}
             {node.id === document.trigger?.id && (
               <TriggerInputs node={node} editing={editing} change={edit} />
+            )}
+            {currentTrigger?.lastMissedFire && (
+              <fieldset>
+                <legend>Last missed fire</legend>
+                <small>
+                  <MissedFire fire={currentTrigger.lastMissedFire} locale={props.locale} />
+                </small>
+              </fieldset>
             )}
             {currentTrigger && (
               <SkippedFire definition={currentTrigger} locale={props.locale} inInspector />

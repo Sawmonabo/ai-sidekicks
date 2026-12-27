@@ -382,9 +382,14 @@ CREATE TABLE workflow_triggers (
   config_hash       TEXT NOT NULL,                 -- over the trigger's own params: a re-arm compares it, so an unchanged trigger is not disarmed and re-armed for a save that did not touch it
   next_fire_at      TEXT,                          -- NULL where the kind has no schedule (a webhook, a chat start) or while disarmed
   last_fire_at      TEXT,                          -- NULL until it has fired once
+  -- Saved with the recovered timer, independent of any overlap skip.
+  last_missed_fire_json TEXT CHECK(last_missed_fire_json IS NULL OR json_valid(last_missed_fire_json)),
+  last_skipped_at   TEXT,
+  running_since     TEXT,
   enabled           INTEGER NOT NULL DEFAULT 0
                     CHECK(enabled IN (0, 1)),      -- a workflow is enabled or not as a whole: enabling arms every trigger it declares, disabling disarms all of them
-  PRIMARY KEY (definition_id, node_id)
+  PRIMARY KEY (definition_id, node_id),
+  CHECK((last_skipped_at IS NULL) = (running_since IS NULL))
 ) STRICT;
 
 CREATE INDEX idx_workflow_triggers_due ON workflow_triggers(next_fire_at)

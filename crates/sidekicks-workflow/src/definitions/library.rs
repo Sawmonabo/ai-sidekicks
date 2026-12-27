@@ -113,7 +113,7 @@ const DEFINITION_ROWS: &str = "SELECT definition.id, definition.name,
     latest.id AS latest_version_id, latest.version_number AS latest_version_number,
     definition.updated_at,
     armed.config_hash, armed.enabled,
-    armed.next_fire_at, armed.last_skipped_at, armed.running_since,
+    armed.next_fire_at, armed.last_skipped_at, armed.running_since, armed.last_missed_fire_json,
     (SELECT COUNT(*) FROM workflow_runs run
       JOIN workflow_versions run_version ON run_version.id = run.workflow_version_id
       WHERE run_version.definition_id = definition.id) AS run_count,
@@ -787,6 +787,13 @@ fn library_entry_from_row(row: &Row<'_>) -> rusqlite::Result<WorkflowDefinitionS
     } else {
         None
     };
+    let last_missed_fire = if current {
+        optional_text_column(row, column(row, "last_missed_fire_json")?, |text| {
+            serde_json::from_str(&text)
+        })?
+    } else {
+        None
+    };
     let last_skipped_fire = if current {
         match optional_text_column(row, column(row, "last_skipped_at")?, WireInstant::try_from)? {
             None => None,
@@ -805,6 +812,7 @@ fn library_entry_from_row(row: &Row<'_>) -> rusqlite::Result<WorkflowDefinitionS
     Ok(WorkflowDefinitionSummary {
         enabled: current && trigger.disabled != Some(true) && row.get(column(row, "enabled")?)?,
         schedule,
+        last_missed_fire,
         last_skipped_fire,
         id: text_column(row, column(row, "id")?, |text| {
             WorkflowDefinitionId::new(&text)

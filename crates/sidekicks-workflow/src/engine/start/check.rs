@@ -254,6 +254,7 @@ impl WorkflowRunStarter {
             definition_id: version.definition_id,
             workflow_name: body.name,
             trigger_node: WorkflowRunTrigger {
+                missed_fire: None,
                 kind: start.trigger_kind,
                 node_id: body.trigger.id,
             },

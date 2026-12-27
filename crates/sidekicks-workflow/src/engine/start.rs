@@ -301,6 +301,7 @@ impl super::WorkflowEngine {
             .starter
             .check(&start, None, start.mode, session.prospective())
             .await?;
+        checked.trigger_node.missed_fire = receipt.missed_fire.clone();
         checked.fire = Some(receipt);
         let outcome = self
             .starter

@@ -15,6 +15,7 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
+import { MissedFire } from "#renderer/features/workflows/components/MissedFire.js";
 import { RunStatusChip } from "#renderer/features/workflows/components/RunStatusChip.js";
 import { useRunTimesNow } from "#renderer/features/workflows/hooks/useRunTimesNow.js";
 import { useWorkflowCall } from "#renderer/features/workflows/hooks/useWorkflowCall.js";
@@ -182,6 +183,11 @@ export function RunHeader(props: RunHeaderProps): React.JSX.Element {
         </Fact>
         {durationWords === undefined ? null : <Fact term="Duration">{durationWords}</Fact>}
         <Fact term="Trigger">{TRIGGER_KIND_WORDS[run.triggerKind]}</Fact>
+        {run.missedFire && (
+          <Fact term="Missed fire">
+            <MissedFire fire={run.missedFire} locale={clockLocale} inRun />
+          </Fact>
+        )}
         {isStarterWordsShown || isChained ? (
           <Fact term="Started by">
             {isStarterWordsShown ? startedByWords(run.startedBy) : null}

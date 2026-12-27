@@ -324,6 +324,7 @@ impl Harness {
             );
         }
         let trigger = WorkflowRunTrigger {
+            missed_fire: None,
             kind: WorkflowTriggerKind::Manual,
             node_id: nodes[0].id.clone(),
         };

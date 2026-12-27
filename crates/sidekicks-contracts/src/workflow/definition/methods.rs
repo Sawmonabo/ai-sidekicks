@@ -43,6 +43,7 @@ use crate::workflow::definition::versions::{
 };
 use crate::workflow::run::id::WorkflowRunId;
 use crate::workflow::run::status::WorkflowRunStatus;
+use crate::workflow::run::trigger::WorkflowMissedFire;
 
 /// A control the person pressed from a session, with its outcome recorded there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
@@ -438,6 +439,15 @@ pub struct WorkflowDefinitionSummary {
     #[schemars(with = "WorkflowDefinitionSchedule")]
     #[garde(dive)]
     pub schedule: Option<WorkflowDefinitionSchedule>,
+    /// How the schedule handled the last occurrence missed while the service was down.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "WorkflowMissedFire")]
+    #[garde(dive)]
+    pub last_missed_fire: Option<WorkflowMissedFire>,
     /// The last fire the trigger's overlap choice skipped.
     #[serde(
         default,

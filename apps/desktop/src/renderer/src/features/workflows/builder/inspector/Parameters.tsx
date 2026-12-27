@@ -4,7 +4,12 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
 import type { BindingCatalog } from "#renderer/services/provider-models/hooks/useBindingCatalog.js";
-import { isWorkflowField, visibleParameter, type VisibleParameter } from "../parameters.js";
+import {
+  isWorkflowField,
+  scheduleIsOff,
+  visibleParameter,
+  type VisibleParameter,
+} from "../parameters.js";
 import type {
   WorkflowLeafParamSpec,
   WorkflowParamSpec,
@@ -238,6 +243,8 @@ function Parameter({
       const { definitionsFailure } = inspection.location;
       if (workflow && definitionsFailure !== undefined)
         return <InlineRefusal {...definitionsFailure} />;
+      const off =
+        field.id === "mode" && scheduleIsOff(inspection.node.kind, inspection.node.params);
       const selected = choices.findIndex((choice) => choice.value === value);
       const missing = workflow && text !== "" && selected === -1;
       const loading = workflow && field.options === undefined;
@@ -251,8 +258,8 @@ function Parameter({
             set(choices[Number(event.target.value)]?.value);
           }}
         >
-          <option value={-1}>
-            {loading ? "Loading…" : empty ? "No matching workflows" : "Choose…"}
+          <option value={-1} disabled={off}>
+            {off ? "Off" : loading ? "Loading…" : empty ? "No matching workflows" : "Choose…"}
           </option>
           {missing && (
             <option value="missing" disabled>

@@ -11,6 +11,7 @@ use crate::session::event_cursor::EventCursor;
 use crate::session::id::SessionId;
 use crate::trust_statement::DeviceId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
+use crate::wire::instant::WireInstant;
 use crate::workflow::definition::document::WorkflowNodeId;
 use crate::workflow::run::id::WorkflowRunId;
 
@@ -88,14 +89,47 @@ pub enum WorkflowTriggerKind {
     Error,
 }
 
-/// Which trigger node started a run, as its row's trigger record and its started event carry it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// What a schedule does when the service was down at the scheduled time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkflowMissedFirePolicy {
+    /// Advance directly to the next regular occurrence.
+    #[default]
+    Skip,
+    /// Deliver one overdue occurrence through the normal overlap policy.
+    CatchUpOnce,
+}
+
+/// A missed schedule occurrence, independent of any overlapping run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct WorkflowMissedFire {
+    /// The first scheduled time missed during this outage.
+    #[garde(dive)]
+    pub scheduled_at: WireInstant,
+    /// The schedule's decision when the service resumed.
+    pub disposition: WorkflowMissedFirePolicy,
+}
+
+/// Which trigger node started a run, as its row's trigger record and its started event carry it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
 pub struct WorkflowRunTrigger {
     /// The trigger node's kind.
     pub kind: WorkflowTriggerKind,
     /// The trigger node.
     pub node_id: WorkflowNodeId,
+    /// The missed time this fire catches up or the earlier time skipped before this fire.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "WorkflowMissedFire")]
+    #[garde(dive)]
+    pub missed_fire: Option<WorkflowMissedFire>,
 }
 
 /// A run's place in its chain: it starts a chain of its own, or it joins the chain whose first run
@@ -180,6 +214,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     definitions: &[
         Definition::read::<WorkflowRunMode>(),
         Definition::read::<WorkflowTriggerKind>(),
+        Definition::read::<WorkflowMissedFirePolicy>(),
+        Definition::read::<WorkflowMissedFire>(),
         Definition::read::<WorkflowRunTrigger>(),
         Definition::read::<WorkflowRunChainPlace>(),
         Definition::read::<WorkflowStartedBy>(),

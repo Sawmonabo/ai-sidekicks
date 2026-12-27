@@ -16,6 +16,11 @@ export interface VisibleParameter {
   readonly mode: "literal" | "fixed" | "expression";
 }
 
+/** The schedule command can save Off. Only cron and every are active modes. */
+export function scheduleIsOff(kind: string, params: Record<string, unknown>): boolean {
+  return kind === "trigger.schedule" && params["mode"] === "off";
+}
+
 /** Populate the inspector, canvas and version labels from the same live library. */
 export function workflowChoices(
   kinds: WorkflowNodeKindSpec[],

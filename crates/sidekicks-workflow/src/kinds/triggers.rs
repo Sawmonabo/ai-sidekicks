@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_contracts::workflow::definition::document::WorkflowTriggerNode;
 use sidekicks_contracts::workflow::definition::expression_template::{TemplateText, read_template};
-use sidekicks_contracts::workflow::run::trigger::WorkflowTriggerKind;
+use sidekicks_contracts::workflow::run::trigger::{WorkflowMissedFirePolicy, WorkflowTriggerKind};
 
 use super::{NodeKind, PassThroughExecutor};
 
@@ -56,9 +56,10 @@ pub(super) fn kinds() -> [NodeKind; 8] {
                         {"value":"hours","label":"hours"},
                         {"value":"days","label":"days"}]}),
                 json!({"id":"timeZone","type":"string","label":"Timezone"}),
-                json!({"id":"missedFire","type":"select","label":"Missed fire","default":"skip",
-                    "options":[{"value":"skip","label":"skip"},
-                        {"value":"catchUpOnce","label":"catch up once"}],
+                json!({"id":"missedFire","type":"select","label":"Missed fire",
+                    "default":WorkflowMissedFirePolicy::default(),
+                    "options":[{"value":WorkflowMissedFirePolicy::Skip,"label":"skip"},
+                        {"value":WorkflowMissedFirePolicy::CatchUpOnce,"label":"catch up once"}],
                     "help":"What happens when the background service was off at the fire instant."
                 }),
                 overlap(),
