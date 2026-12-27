@@ -17,6 +17,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 
 use crate::messages::{CODEX_TURN_FAILED_UNNAMED_NOTICE, compose_codex_wake_up_text};
+use crate::session::state::CodexSessionRecord;
 
 /// The daemon's messages until their echoes and the replies to the turns they opened.
 pub(crate) struct CodexPeerMessages {
@@ -72,7 +73,13 @@ impl CodexPeerMessages {
     }
 
     /// Publishes an arrival for a message of the daemon's own. Other echoes belong to the queue.
-    pub(crate) fn take_echo(&self, session_id: SessionId, message_id: QueueItemId) -> bool {
+    pub(crate) fn take_echo(
+        &self,
+        record: &CodexSessionRecord,
+        turn_id: &str,
+        message_id: QueueItemId,
+    ) -> bool {
+        let session_id = record.session_id;
         let Some(HandedMessage {
             run_id,
             message,
@@ -81,6 +88,20 @@ impl CodexPeerMessages {
         else {
             return false;
         };
+        let peer_turn_number = record
+            .delivery
+            .turn_opening_by_turn_id
+            .get(turn_id)
+            .filter(|opening| {
+                opens_turn
+                    && matches!(&message.sender, SessionMessageSender::Session(_))
+                    && matches!(&message.kind, SessionMessageKind::Message { .. })
+                    && opening.opening == Some(message_id)
+                    && opening.later.is_empty()
+                    && record.active_turn_run(turn_id) == Some(run_id)
+            })
+            .and_then(|_| record.delivery.started_turn_by_turn_id.get(turn_id))
+            .map(|started| started.turn_number);
         let message_id = message_id.to_string();
         let sender = message.sender.session_id();
         let (body, hop_chain) = match &message.kind {
@@ -116,7 +137,9 @@ impl CodexPeerMessages {
             }
         };
         let (from, sender_message_id) = match &message.sender {
-            SessionMessageSender::Session(_) => (&message.sender_name, &message_id),
+            SessionMessageSender::Session(_) | SessionMessageSender::Person(_) => {
+                (&message.sender_name, &message_id)
+            }
             SessionMessageSender::External {
                 address,
                 message_id,
@@ -135,6 +158,7 @@ impl CodexPeerMessages {
             attachments: message.attachments.clone(),
             body: Some(body),
             is_turn_start: opens_turn,
+            peer_turn_number,
         }));
         true
     }

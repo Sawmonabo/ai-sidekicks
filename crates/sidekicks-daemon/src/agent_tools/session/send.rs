@@ -116,8 +116,10 @@ impl SessionToolExecutor {
         let wait = ticket
             .as_mut()
             .and_then(|waiting| waiting.ticket.registration.take());
+        let terminal = call.terminal.clone();
         let answer = super::settle_action(call, move |cancel| async move {
             let sender = ToolSender {
+                terminal,
                 cancel,
                 checkout,
                 wait,

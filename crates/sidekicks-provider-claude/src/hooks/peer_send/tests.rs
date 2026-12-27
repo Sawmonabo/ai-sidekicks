@@ -249,6 +249,7 @@ fn planner_arrival(is_turn_start: bool) -> SessionMessageArrival {
         sender_process_id: None,
         body: Some("go on".to_owned()),
         is_turn_start,
+        peer_turn_number: None,
     }
 }
 

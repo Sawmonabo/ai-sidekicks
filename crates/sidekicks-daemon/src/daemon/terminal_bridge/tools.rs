@@ -260,6 +260,7 @@ impl Tools {
         let invocation = CallbackToolInvocation {
             standing: None,
             terminal: Some(TerminalCaller {
+                process: owner.process,
                 provider: entry.provider.clone(),
                 folder: entry.folder.clone(),
                 place: owner.place,

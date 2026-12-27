@@ -125,6 +125,14 @@ pub struct SessionMessageUpdatedPayload {
     )]
     #[schemars(with = "RunId")]
     pub receiver_run_id: Option<RunId>,
+    /// The exact hosted turn opened by peer messages alone, when the driver could verify it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<1>")]
+    pub receiver_turn_number: Option<SafeInt<1>>,
     /// A terminal provider's own turn identifier, for looking up its answer after restart.
     #[serde(
         default,

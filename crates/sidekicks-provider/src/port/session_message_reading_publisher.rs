@@ -123,6 +123,9 @@ pub struct SessionMessageArrival {
     pub body: Option<String>,
     /// Whether the message starts its turn rather than joining one already under way.
     pub is_turn_start: bool,
+    /// A numbered turn opened by verified session messages alone. A mixed opening can still
+    /// receive a reply without granting a peer permission to interrupt the person's work.
+    pub peer_turn_number: Option<sidekicks_contracts::wire::integer::SafeInt<1>>,
 }
 
 /// A peer frame at a hosted address or at the daemon's own address. All fields are claims.

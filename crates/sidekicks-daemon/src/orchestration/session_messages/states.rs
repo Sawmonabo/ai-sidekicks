@@ -4,12 +4,17 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use sidekicks_contracts::place::WslPlace;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::messaging::SessionMessageState;
+use sidekicks_contracts::session::messaging::{SessionMessageState, SessionMessageUpdatedPayload};
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_platforms::ProcessRecord;
+use sidekicks_provider::driver::callback_tool::TerminalCaller;
 use sidekicks_provider::driver::session_messages::{
-    SessionMessageDelivery, SessionMessageKind, SessionWaitEnd,
+    SessionMessageDelivery, SessionMessageKind, SessionMessageSender, SessionWaitEnd,
 };
 use sidekicks_provider::port::session_message_reading_publisher::SessionMessageReading;
 use sidekicks_std::mutex_lock::lock;
@@ -42,37 +47,100 @@ pub(crate) struct SendContext {
     pub(crate) composer_mentions: Option<Vec<SessionId>>,
 }
 
+impl SendContext {
+    /// A terminal's receipt is on the receiver's log. Its run is never the sender's.
+    pub(super) fn restored(source: SessionId, send: &SessionMessageUpdatedPayload) -> Self {
+        Self {
+            sender_session_id: source,
+            target_session_id: send.target_session_id,
+            sender_name: send.source_name.clone(),
+            target_name: send.target_name.clone(),
+            is_terminal_target: send.is_terminal_target,
+            is_terminal_caller: send.is_terminal_caller,
+            run_id: send.run_id.filter(|_| !send.is_terminal_caller),
+            tool_call_id: send.tool_call_id.clone(),
+            waiting: send.waiting,
+            composer_mentions: send.by_person.then(Vec::new),
+            composer_attachments: Vec::new(),
+        }
+    }
+
+    /// Preserve who addressed the message even when resuming a paused receiver.
+    pub(super) fn sender(&self) -> SessionMessageSender {
+        if self.composer_mentions.is_some() {
+            SessionMessageSender::Person(self.sender_session_id)
+        } else {
+            SessionMessageSender::Session(self.sender_session_id)
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct TerminalOrigin {
+    process: ProcessRecord,
+    provider: ProviderId,
+    place: Option<WslPlace>,
+}
+
+impl From<&TerminalCaller> for TerminalOrigin {
+    fn from(caller: &TerminalCaller) -> Self {
+        Self {
+            process: caller.process.clone(),
+            provider: caller.provider.clone(),
+            place: caller.place.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Opening {
+    session: SessionId,
+    run: RunId,
+    turn: SafeInt<1>,
+}
+
 struct OpenSend {
     context: SendContext,
+    terminal: Option<Box<TerminalOrigin>>,
     message: bool,
     run_id: Option<RunId>,
+    peer_turn_number: Option<SafeInt<1>>,
     turn_record: Option<String>,
     state: Option<SessionMessageState>,
     previous: Option<oneshot::Receiver<()>>,
 }
 
 impl OpenSend {
-    fn starts(&self) -> Option<(SessionId, RunId)> {
-        (self.message && self.context.composer_mentions.is_none())
-            .then_some((self.context.target_session_id, self.run_id?))
+    fn starts(&self) -> Option<Opening> {
+        (self.message
+            && !self.context.is_terminal_target
+            && self.context.composer_mentions.is_none()
+            && self.state == Some(SessionMessageState::Delivered))
+        .then_some(Opening {
+            session: self.context.target_session_id,
+            run: self.run_id?,
+            turn: self.peer_turn_number?,
+        })
     }
 
-    fn sent_by(&self, caller: SessionId, terminal: bool) -> bool {
-        self.context.sender_session_id == caller && self.context.is_terminal_caller == terminal
+    fn sent_by(&self, caller: SessionId, terminal: Option<&TerminalOrigin>) -> bool {
+        self.context.sender_session_id == caller
+            && self.context.is_terminal_caller == terminal.is_some()
+            && self.terminal.as_deref() == terminal
     }
 }
 
 /// The caller's open starting messages before the first wait for a stop.
 pub(crate) struct StopOrigins {
     caller: SessionId,
-    terminal: bool,
-    messages: HashMap<String, (SessionId, RunId)>,
+    terminal: Option<TerminalOrigin>,
+    messages: HashMap<String, Opening>,
 }
 
 /// Who opened the selected turn, relative to the caller's original messages.
 #[derive(PartialEq, Eq)]
 pub(super) enum StopOrigin {
-    /// An original message is still open on this run.
+    /// An original message is still open on this exact turn.
     Original,
     /// This caller started a different turn during the lookup.
     Changed,
@@ -88,6 +156,7 @@ pub(super) struct SendMove {
     pub(super) context: SendContext,
     pub(super) state: SessionMessageState,
     pub(super) starts_turn: bool,
+    pub(super) peer_turn_number: Option<SafeInt<1>>,
     pub(super) reason: Option<String>,
     pub(super) turn_record: Option<String>,
     pub(super) end: Option<SessionWaitEnd>,
@@ -138,7 +207,12 @@ impl SendStates {
     }
 
     /// Register before handing over to the provider, which can echo synchronously.
-    pub(crate) fn open(&self, delivery: &SessionMessageDelivery, context: SendContext) -> bool {
+    pub(crate) fn open(
+        &self,
+        delivery: &SessionMessageDelivery,
+        context: SendContext,
+        terminal: Option<&TerminalCaller>,
+    ) -> bool {
         let mut open = self.lock();
         let std::collections::hash_map::Entry::Vacant(entry) =
             open.entry(delivery.message_id.to_string())
@@ -147,8 +221,10 @@ impl SendStates {
         };
         entry.insert(OpenSend {
             context,
+            terminal: terminal.map(|caller| Box::new(caller.into())),
             message: matches!(&delivery.kind, SessionMessageKind::Message { .. }),
             run_id: None,
+            peer_turn_number: None,
             turn_record: None,
             state: None,
             previous: None,
@@ -184,11 +260,16 @@ impl SendStates {
     }
 
     /// Retain the original message ids. A late send must not become a new stop target.
-    pub(crate) fn stop_origins(&self, caller: SessionId, terminal: bool) -> StopOrigins {
+    pub(crate) fn stop_origins(
+        &self,
+        caller: SessionId,
+        terminal: Option<&TerminalCaller>,
+    ) -> StopOrigins {
+        let terminal = terminal.map(TerminalOrigin::from);
         let messages = self
             .lock()
             .iter()
-            .filter(|(_, entry)| entry.sent_by(caller, terminal))
+            .filter(|(_, entry)| entry.sent_by(caller, terminal.as_ref()))
             .filter_map(|(id, entry)| entry.starts().map(|start| (id.clone(), start)))
             .collect();
         StopOrigins {
@@ -205,14 +286,25 @@ impl SendStates {
         origins: &StopOrigins,
         target: SessionId,
         run: RunId,
+        turn: Option<SafeInt<1>>,
     ) -> StopOrigin {
+        let Some(turn) = turn else {
+            return StopOrigin::Changed;
+        };
+        let opening = Opening {
+            session: target,
+            run,
+            turn,
+        };
         let mut origin = StopOrigin::Person;
         for (message, entry) in self.lock().iter() {
-            if entry.starts() != Some((target, run)) {
+            if entry.starts() != Some(opening) {
                 continue;
             }
-            if entry.sent_by(origins.caller, origins.terminal) {
-                if origins.messages.get(message) == Some(&(target, run)) {
+            if entry.context.sender_session_id == origins.caller {
+                if entry.sent_by(origins.caller, origins.terminal.as_ref())
+                    && origins.messages.get(message) == Some(&opening)
+                {
                     return StopOrigin::Original;
                 }
                 origin = StopOrigin::Changed;
@@ -247,21 +339,23 @@ impl SendStates {
     /// A recovered send resumes at the state the log last committed.
     pub(super) fn restore(
         &self,
-        id: String,
+        send: &SessionMessageUpdatedPayload,
         context: SendContext,
-        message: bool,
-        state: SessionMessageState,
         run_id: Option<RunId>,
         turn_record: Option<String>,
     ) {
-        self.lock().entry(id).or_insert(OpenSend {
-            context,
-            message,
-            run_id,
-            turn_record,
-            state: Some(state),
-            previous: None,
-        });
+        self.lock()
+            .entry(send.message_id.clone())
+            .or_insert(OpenSend {
+                context,
+                terminal: None,
+                message: matches!(send.content, Some(SessionMessageKind::Message { .. })),
+                run_id,
+                peer_turn_number: send.receiver_turn_number,
+                turn_record,
+                state: Some(send.state),
+                previous: None,
+            });
     }
 
     /// Close a failed handoff.
@@ -360,6 +454,7 @@ impl SendStates {
         if let Reading::Arrived(arrival) = reading {
             if arrival.is_turn_start {
                 entry.run_id = arrival.run_id;
+                entry.peer_turn_number = arrival.peer_turn_number;
             } else {
                 joins_turn = true;
             }
@@ -376,6 +471,7 @@ impl SendStates {
         }
         let (finished, after) = oneshot::channel();
         let previous = entry.previous.replace(after);
+        let peer_turn_number = entry.peer_turn_number;
         let context = entry.context.clone();
         if !entry.message {
             end = None;
@@ -388,7 +484,9 @@ impl SendStates {
         if end.is_some() {
             for other in open.values_mut().filter(|other| {
                 other.turn_record == turn
+                    && other.peer_turn_number == peer_turn_number
                     && other.context.sender_session_id == context.sender_session_id
+                    && other.context.is_terminal_caller == context.is_terminal_caller
                     && other.context.target_session_id == context.target_session_id
             }) {
                 // Each send gets its own terminal state, only one gets the shared answer.
@@ -400,6 +498,7 @@ impl SendStates {
             context,
             state,
             starts_turn,
+            peer_turn_number,
             reason,
             turn_record: turn,
             end,

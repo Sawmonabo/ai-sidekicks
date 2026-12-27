@@ -137,7 +137,7 @@ impl ClaudeDeliveryStream {
             return;
         }
         let is_tracing = is_recording_tool_traces(&self.dependencies.tool_traces);
-        let (rows, tasks, stand_ins, arrivals, traces) = {
+        let (rows, tasks, stand_ins, arrivals, peer_turn_number, traces) = {
             let mut guard = session.lock();
             let readings = &mut *guard;
             let is_turn_start = !readings.has_turn_message;
@@ -149,6 +149,11 @@ impl ClaudeDeliveryStream {
                     .hosted
                     .arrivals(frame, arrival, &mut readings.peer_turn)
             });
+            let peer_turn_number = readings
+                .turn
+                .as_ref()
+                .filter(|turn| turn.run_id == lead.run_id && readings.peer_turn.peers_only())
+                .and_then(|turn| turn.turn_number);
             // Whatever the frame, a message after it joins the turn it started or joined.
             readings.has_turn_message = true;
             let reading = read_claude_user_rows(
@@ -181,6 +186,7 @@ impl ClaudeDeliveryStream {
                 tasks,
                 reading.held_stand_ins,
                 arrivals,
+                peer_turn_number,
                 reading.traces,
             )
         };
@@ -206,7 +212,11 @@ impl ClaudeDeliveryStream {
                     .await;
             }
         }
-        publish_peer_arrivals(&self.dependencies.session_message_readings, arrivals);
+        publish_peer_arrivals(
+            &self.dependencies.session_message_readings,
+            arrivals,
+            peer_turn_number,
+        );
         self.admit_rows(session, rows, "user").await;
         record_claude_traces(&self.dependencies.tool_traces, traces).await;
         self.send_backgrounded(session, lead, None, stand_ins).await;

@@ -24,6 +24,8 @@ pub const PERSON_CLOCK_TIME_FORMAT: &str = "%-I:%M %p";
 pub enum SessionMessageSender {
     /// A session resolved by the daemon.
     Session(SessionId),
+    /// The person addressed a session from this composer's conversation.
+    Person(SessionId),
     /// An external peer has no authenticated session identity or automatic reply route.
     External {
         /// The socket the peer named.
@@ -37,7 +39,7 @@ impl SessionMessageSender {
     /// Only a known session can receive an automatic answer or be named by id.
     pub fn session_id(&self) -> Option<SessionId> {
         match self {
-            Self::Session(id) => Some(*id),
+            Self::Session(id) | Self::Person(id) => Some(*id),
             Self::External { .. } => None,
         }
     }

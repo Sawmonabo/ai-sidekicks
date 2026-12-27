@@ -260,6 +260,8 @@ pub enum BrowserToolCall {
 /// provider and its working directory belongs to the machine or distribution that accepted it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TerminalCaller {
+    /// The process that owns this registration, authenticated by the local bridge.
+    pub process: sidekicks_platforms::ProcessRecord,
     /// The provider running the terminal session.
     pub provider: ProviderId,
     /// Working directory in the terminal's own path syntax.

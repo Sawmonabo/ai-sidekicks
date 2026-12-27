@@ -33,9 +33,9 @@ use sidekicks_store::events::session::appender::{
 };
 
 use super::SessionMessageService;
-use super::paused::{MessageAppend, restored_context};
+use super::paused::MessageAppend;
 use super::send::SessionSendError;
-use super::states::{StopOrigin, StopOrigins};
+use super::states::{SendContext, StopOrigin, StopOrigins};
 
 // Capture before the interrupt. By the time a peer answers, this run can have another turn.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -139,7 +139,10 @@ impl SessionMessageService {
         let Some(live) = self.interrupt_target(target).await? else {
             return Ok(SessionStopResult::Idle { name });
         };
-        match self.states.stop_origin(&origins, target, live.run_id) {
+        match self
+            .states
+            .stop_origin(&origins, target, live.run_id, live.turn_number)
+        {
             StopOrigin::Original => {}
             StopOrigin::Changed => return Err(SessionSendError::Denied),
             StopOrigin::OtherSession => return Ok(SessionStopResult::StartedBySession { name }),
@@ -148,7 +151,10 @@ impl SessionMessageService {
         let owner = self.own.clone();
         let cancel = cancel.requiring(move || {
             owner.upgrade().is_some_and(|service| {
-                service.states.stop_origin(&origins, target, live.run_id) == StopOrigin::Original
+                service
+                    .states
+                    .stop_origin(&origins, target, live.run_id, live.turn_number)
+                    == StopOrigin::Original
             })
         });
         let stopped = self
@@ -540,7 +546,7 @@ impl SessionMessageService {
                 }
                 continue;
             }
-            let context = restored_context(message.source_session_id, &message.send);
+            let context = SendContext::restored(message.source_session_id, &message.send);
             let sender = !context.is_terminal_caller && purged != Some(context.sender_session_id);
             let receiver = !context.is_terminal_target && purged != Some(context.target_session_id);
             let mut send = message.send.clone();
@@ -569,7 +575,7 @@ impl SessionMessageService {
                 .map_err(SessionEventAppendError::from)?;
         }
         for message in held {
-            let context = restored_context(message.source_session_id, &message.send);
+            let context = SendContext::restored(message.source_session_id, &message.send);
             self.states.close(&message.send.message_id);
             if !context.is_terminal_caller && purged != Some(context.sender_session_id) {
                 let delivered = message.send.state == SessionMessageState::Delivered;

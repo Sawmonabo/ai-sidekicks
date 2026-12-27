@@ -167,7 +167,7 @@ impl CallbackToolExecutor for SessionToolExecutor {
                 self.actions
                     .messages
                     .states
-                    .stop_origins(invocation.session_id, invocation.terminal.is_some())
+                    .stop_origins(invocation.session_id, invocation.terminal.as_ref())
             });
             let mut row = self.start_row(&invocation).await?;
             let mut invocation = invocation;

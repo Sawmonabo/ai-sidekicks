@@ -16,6 +16,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::lenient_json::{Lenient as _, LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
 use sidekicks_provider::port::session_message_reading_publisher::{
@@ -114,6 +115,7 @@ pub(crate) fn read_peer_arrival(
         body,
         attachments: Vec::new(),
         is_turn_start,
+        peer_turn_number: None,
     })
 }
 
@@ -135,6 +137,7 @@ struct Sent {
 pub(crate) struct ClaudePeerTurn {
     early: Vec<SessionMessageArrival>,
     opening: Vec<String>,
+    mixed_opening: bool,
     assistant: Option<String>,
     reply: String,
 }
@@ -210,14 +213,22 @@ impl ClaudeHostedMessages {
         let mut pending = lock(&self.pending);
         let mut ids = Vec::new();
         let mut include = |id: &String| {
-            if pending
+            let sent = pending
                 .get(id)
-                .is_some_and(|sent| sent.session_id == arrival.session_id)
-                && !ids.contains(id)
+                .filter(|sent| sent.session_id == arrival.session_id);
+            if arrival.is_turn_start
+                && !sent.is_some_and(|sent| {
+                    matches!(&sent.delivery.sender, SessionMessageSender::Session(_))
+                        && matches!(&sent.delivery.kind, SessionMessageKind::Message { .. })
+                })
             {
+                turn.mixed_opening = true;
+            }
+            if sent.is_some() && !ids.contains(id) {
                 ids.push(id.clone());
             }
         };
+        let mut incomplete = false;
         if let Some(first) = &arrival.sender_message_id {
             include(first);
         }
@@ -232,9 +243,14 @@ impl ClaudeHostedMessages {
             for member in members {
                 if let Some(id) = member.uuid.as_ref().or(member.msg_id.as_ref()) {
                     include(id);
+                    incomplete |= member.msg_id.as_ref().is_some_and(|first| first != id);
+                } else {
+                    incomplete = true;
                 }
             }
         }
+        include(&arrival.message_id);
+        turn.mixed_opening |= arrival.is_turn_start && incomplete;
         if !ids.contains(&arrival.message_id) {
             ids.push(arrival.message_id.clone());
         }
@@ -282,6 +298,12 @@ impl ClaudeHostedMessages {
 }
 
 impl ClaudePeerTurn {
+    /// A person's addressed message can merge with a tool call from the same sender.
+    /// Resolve the whole opening before publishing any member of it.
+    pub(crate) fn peers_only(&self) -> bool {
+        !self.mixed_opening && !self.opening.is_empty()
+    }
+
     /// Attaches peer frames that came before the first system frame to the run it opened.
     pub(crate) fn open(&mut self, run_id: RunId) -> Vec<SessionMessageArrival> {
         let mut arrivals = std::mem::take(&mut self.early);
@@ -341,9 +363,13 @@ fn take_for(pending: &mut HashMap<String, Sent>, session_id: SessionId, id: &str
 pub(crate) fn publish_peer_arrivals(
     readings: &PortRegistration<Arc<dyn SessionMessageReadingPublisher>>,
     arrivals: Vec<SessionMessageArrival>,
+    peer_turn_number: Option<SafeInt<1>>,
 ) {
     if let Some(publisher) = readings.port() {
-        for arrival in arrivals {
+        for mut arrival in arrivals {
+            if arrival.is_turn_start {
+                arrival.peer_turn_number = peer_turn_number;
+            }
             publisher.publish(SessionMessageReading::Arrived(arrival));
         }
     }

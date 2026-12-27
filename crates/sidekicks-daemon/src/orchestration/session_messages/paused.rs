@@ -91,7 +91,7 @@ impl SessionMessageService {
             let source = SessionId::new(&send.source_session_id)
                 .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
             self.publish_progress(
-                &restored_context(source, send),
+                &SendContext::restored(source, send),
                 send.state,
                 send.reason.clone(),
                 true,
@@ -125,7 +125,7 @@ impl SessionMessageService {
                     .filter(|item| !item.handed_over && item.send.target_session_id == target)
                 {
                     self.publish_progress(
-                        &restored_context(held.source_session_id, &held.send),
+                        &SendContext::restored(held.source_session_id, &held.send),
                         SessionMessageState::Queued,
                         None,
                         true,
@@ -379,12 +379,12 @@ impl SessionMessageService {
                 })
                 .await?;
             let Some(held) = next else { break };
-            let context = restored_context(held.source_session_id, &held.send);
+            let context = SendContext::restored(held.source_session_id, &held.send);
             let delivery = SessionMessageDelivery {
                 target: SessionMessageTarget::Hosted(target),
                 message_id: QueueItemId::new(&held.send.message_id)
                     .map_err(|error| SessionSendError::Internal(Box::new(error)))?,
-                sender: SessionMessageSender::Session(held.source_session_id),
+                sender: context.sender(),
                 sender_name: held.send.source_name.clone(),
                 attachments: held.send.attachments.clone(),
                 kind: held.send.content.clone().ok_or_else(|| {
@@ -430,7 +430,7 @@ impl SessionMessageService {
                     }
                 }
             }
-            self.states.open(&delivery, context.clone());
+            self.states.open(&delivery, context.clone(), None);
             match self.hand_over(delivery, None).await {
                 Ok(SessionMessageSent::Queued) => {
                     self.states.close(&send.message_id);
@@ -523,6 +523,7 @@ impl SessionMessageService {
         send.state = change.state;
         send.reason.clone_from(&change.reason);
         send.receiver_run_id = receiver_run_id;
+        send.receiver_turn_number = change.peer_turn_number;
         send.starts_turn = change.starts_turn;
         if context.is_terminal_target {
             send.turn_record.clone_from(&change.turn_record);
@@ -553,6 +554,7 @@ impl SessionMessageService {
             is_terminal_target: false,
             starts_turn: arrival.is_turn_start,
             receiver_run_id: arrival.run_id,
+            receiver_turn_number: arrival.peer_turn_number,
             turn_record: None,
             waiting: false,
             state: SessionMessageState::Delivered,
@@ -866,6 +868,7 @@ fn payload_of(
         is_terminal_target: context.is_terminal_target,
         starts_turn: false,
         receiver_run_id: None,
+        receiver_turn_number: None,
         turn_record: None,
         state,
         attachments: delivery.attachments,
@@ -874,25 +877,5 @@ fn payload_of(
         run_id: context.run_id,
         tool_call_id: context.tool_call_id.clone(),
         by_person: context.composer_mentions.is_some(),
-    }
-}
-
-/// Reconstruct the original tool call from the first event after a restart.
-pub(super) fn restored_context(
-    source: SessionId,
-    send: &SessionMessageUpdatedPayload,
-) -> SendContext {
-    SendContext {
-        sender_session_id: source,
-        target_session_id: send.target_session_id,
-        sender_name: send.source_name.clone(),
-        target_name: send.target_name.clone(),
-        is_terminal_target: send.is_terminal_target,
-        is_terminal_caller: send.is_terminal_caller,
-        run_id: send.run_id,
-        tool_call_id: send.tool_call_id.clone(),
-        waiting: send.waiting,
-        composer_mentions: send.by_person.then(Vec::new),
-        composer_attachments: Vec::new(),
     }
 }

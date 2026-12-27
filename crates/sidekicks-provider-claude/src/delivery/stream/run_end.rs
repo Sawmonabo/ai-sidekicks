@@ -92,7 +92,8 @@ impl ClaudeDeliveryStream {
         let turn_id = opening_uuid
             .clone()
             .and_then(|uuid| ProviderTurnId::new(uuid).ok());
-        let (interrupted, continues, taken, arrivals) = {
+        let has_opening = opening_uuid.is_some();
+        let (interrupted, continues, taken, arrivals, peers_only) = {
             let mut readings = session.lock();
             if !session.is_independent_agent {
                 readings.carried_ends.remove(&lead.run_id);
@@ -138,13 +139,15 @@ impl ClaudeDeliveryStream {
             readings.is_goal_check_capped = false;
             readings.turn_readings.open(lead.run_id, turn_id.clone());
             let arrivals = readings.peer_turn.open(lead.run_id);
-            readings.has_turn_message = opening.is_some() || !arrivals.is_empty();
-            (interrupted, continues, taken, arrivals)
+            readings.has_turn_message = has_opening || !taken.is_empty() || !arrivals.is_empty();
+            (
+                interrupted,
+                continues,
+                taken,
+                arrivals,
+                readings.peer_turn.peers_only(),
+            )
         };
-        crate::delivery::peer_arrival::publish_peer_arrivals(
-            &self.dependencies.session_message_readings,
-            arrivals,
-        );
         if let Some(interrupted) = interrupted {
             self.deliver_turn_end(session, lead.run_id, interrupted)
                 .await;
@@ -200,6 +203,15 @@ impl ClaudeDeliveryStream {
             turn.turn_number = started.as_ref().map(|started| started.turn_number);
             turn.group_start.clone_from(&group_start);
         }
+        let peer_turn_number = started
+            .as_ref()
+            .filter(|_| peers_only && !has_opening && members.is_empty())
+            .map(|started| started.turn_number);
+        crate::delivery::peer_arrival::publish_peer_arrivals(
+            &self.dependencies.session_message_readings,
+            arrivals,
+            peer_turn_number,
+        );
         // A turn its run ended as it opened has no number to land them in.
         let Some(started) = started else {
             return;

@@ -21,7 +21,7 @@ use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::attachments::{ProviderAttachment, compose_attachment_text};
-use sidekicks_provider::driver::callback_tool::CallbackToolStanding;
+use sidekicks_provider::driver::callback_tool::{CallbackToolStanding, TerminalCaller};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageKind, SessionMessageSender, SessionMessageSent,
@@ -51,6 +51,8 @@ pub(crate) struct FirstCheckout {
 
 /// The authorization that must survive until a tool message is handed over or queued.
 pub(crate) struct ToolSender {
+    /// An authenticated terminal registration for this handoff, never a claimed sender label.
+    pub(crate) terminal: Option<TerminalCaller>,
     /// A disconnected provider may withdraw only work not yet admitted.
     pub(crate) cancel: AppendCancellation,
     /// Only a new session's first prompt has a checkout to retain.
@@ -420,12 +422,16 @@ impl SessionMessageService {
                 SessionMessageTarget::Hosted(context.target_session_id)
             },
             sender_name: context.sender_name.clone(),
-            sender: SessionMessageSender::Session(context.sender_session_id),
+            sender: context.sender(),
             kind,
             attachments,
         };
         let target = context.target_session_id;
-        let inserted = self.states.open(&delivery, context);
+        let inserted = self.states.open(
+            &delivery,
+            context,
+            sender.and_then(|sender| sender.terminal.as_ref()),
+        );
         let sent = self.deliver(delivery, inserted, sender).await;
         if matches!(
             sent,

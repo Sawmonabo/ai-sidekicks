@@ -15,6 +15,7 @@ use sidekicks_store::events::session::read::session_read_bound;
 
 use super::SessionMessageService;
 use super::send::SessionSendError;
+use super::states::SendContext;
 use super::waits::read_outcome;
 
 impl SessionMessageService {
@@ -76,7 +77,7 @@ impl SessionMessageService {
             let sender = SessionId::new(&send.source_session_id)
                 .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
             let target = send.target_session_id;
-            let context = super::paused::restored_context(sender, &send);
+            let context = SendContext::restored(sender, &send);
             if !send.is_terminal_target
                 && matches!(&send.content, Some(SessionMessageKind::TaskResult { .. }))
             {
@@ -84,16 +85,12 @@ impl SessionMessageService {
                 continue;
             }
             let run = send.receiver_run_id.filter(|_| send.starts_turn);
-            let turn = send.turn_record.or_else(|| run.map(|id| id.to_string()));
+            let turn = send
+                .turn_record
+                .clone()
+                .or_else(|| run.map(|id| id.to_string()));
+            self.states.restore(&send, context, run, turn.clone());
             let message_id = send.message_id;
-            self.states.restore(
-                message_id.clone(),
-                context,
-                matches!(send.content, Some(SessionMessageKind::Message { .. })),
-                send.state,
-                run,
-                turn.clone(),
-            );
             if let Some(run) = run
                 && let Some(SessionMessageKind::Message { hop_chain, .. }) = send.content
             {

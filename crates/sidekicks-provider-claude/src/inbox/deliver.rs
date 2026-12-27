@@ -364,7 +364,9 @@ fn compose_message_frame(from: &str, message: &ClaudePeerMessage<'_>) -> Value {
 // that order, each left out where empty, then `from-mode`, and the body on lines of its own.
 fn compose_message_element(from: &str, message: &ClaudePeerMessage<'_>) -> String {
     let (from, identity) = match message.sender {
-        SessionMessageSender::Session(id) => (from, format!(" from-session=\"{id}\"")),
+        SessionMessageSender::Session(id) | SessionMessageSender::Person(id) => {
+            (from, format!(" from-session=\"{id}\""))
+        }
         SessionMessageSender::External { address, .. } => (address.as_str(), String::new()),
     };
     let hop_chain = if message.hop_chain.is_empty() {
