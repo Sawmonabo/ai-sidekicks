@@ -9,10 +9,15 @@
 //! from the MCP floor and the session registry), `subAgentActivity`, and the message and lifecycle
 //! arms.
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use serde_json::Value;
 use sidekicks_contracts::mcp::server::McpServerStatus;
 use sidekicks_contracts::provider::driver::tools::{IdempotencyClass, ProviderToolMetadata};
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::driver::agent_run::{AgentSettings, is_task_control};
+use sidekicks_provider::driver::agent_tools::AgentToolTarget;
 use sidekicks_provider::driver::mcp_server::status::{
     McpListedTool, McpServerReading, McpServerStatusIngestRejection, McpServerStatusIngestResult,
     bound_mcp_server_status_emission,
@@ -42,14 +47,17 @@ pub(super) const CODEX_BUILT_IN_TOOLS: [(&str, &str); 3] = [
     (CODEX_WEB_SEARCH_TOOL, "WebSearch"),
 ];
 
-/// The saved agent's grant of the built-ins whose calls can reach a hook.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CodexBuiltInAccess([bool; CODEX_BUILT_IN_TOOLS.len()]);
+/// The explicit tool list for a turn. Provider defaults have no list at all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CodexToolAccess(Arc<HashSet<String>>);
 
-impl CodexBuiltInAccess {
-    /// Resolves a run's picks once. Callback tools and server tools have their own grants.
-    pub(crate) fn from_list(includes: impl Fn(&str) -> bool) -> Self {
-        Self(CODEX_BUILT_IN_TOOLS.map(|(name, _)| includes(name)))
+impl CodexToolAccess {
+    /// The agent's saved selection when its conversation opened.
+    pub(crate) fn for_agent(agent: &AgentSettings) -> Option<Self> {
+        let tools = agent.tool_allowlist.as_ref()?;
+        Some(Self(Arc::new(
+            tools.iter().map(|tool| tool.as_str().to_owned()).collect(),
+        )))
     }
 
     /// The grants shared by the helper's role and its hook checks.
@@ -57,13 +65,20 @@ impl CodexBuiltInAccess {
         definition: &sidekicks_provider::driver::session_control::SubagentDefinition,
     ) -> Option<Self> {
         let tools = definition.tools.as_ref()?;
-        Some(Self::from_list(|name| {
-            tools.iter().any(|tool| tool == name)
-        }))
+        Some(Self(Arc::new(tools.iter().cloned().collect())))
+    }
+
+    /// Authorize the destination on the authenticated route, including on a delayed call.
+    pub(crate) fn permits(&self, target: &AgentToolTarget) -> bool {
+        match target {
+            AgentToolTarget::Callback(name) => is_task_control(name) || !self.denies(name),
+            AgentToolTarget::Page => false,
+            AgentToolTarget::Server(binding) => !self.denies(binding.server_name().as_str()),
+        }
     }
 
     /// Tells the model which built-ins are unavailable, including tools Codex still advertises.
-    pub(crate) fn add_to_instructions(self, instructions: &mut String) {
+    pub(crate) fn add_to_instructions(&self, instructions: &mut String) {
         let missing = CODEX_BUILT_IN_TOOLS
             .into_iter()
             .filter_map(|(name, _)| self.denies(name).then_some(name))
@@ -78,12 +93,9 @@ impl CodexBuiltInAccess {
         }
     }
 
-    /// Whether this agent was denied the named built-in.
-    pub(crate) fn denies(self, name: &str) -> bool {
-        CODEX_BUILT_IN_TOOLS
-            .iter()
-            .position(|(tool, _)| *tool == name)
-            .is_some_and(|index| !self.0[index])
+    /// Names come from the tool catalog or the original declaration, never a parsed alias.
+    pub(crate) fn denies(&self, name: &str) -> bool {
+        !self.0.contains(name)
     }
 }
 

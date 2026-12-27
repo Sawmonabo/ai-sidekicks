@@ -18,13 +18,13 @@ use sidekicks_contracts::mcp::server::inventory::McpToolOverride;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use subtle::ConstantTimeEq as _;
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use crate::driver::agent_tools::AgentToolCaller;
 use crate::driver::callback_tool::CallbackToolDispatcher;
 use crate::driver::mcp_server::resources::McpServerReach;
 use crate::driver::mcp_server::status::{McpBindingLifetime, McpServerStatusProducer};
@@ -65,6 +65,9 @@ pub struct FrontedServer {
 
 /// The connection opened for one admitted server on a spawn's route.
 pub trait FrontedConnection: Send + Sync {
+    /// The original declaration, independent of aliases and the entry's route name.
+    fn binding(&self) -> &McpServerBindingRef;
+
     /// Whether the driver's latest reading still names this exact transport and tool grant.
     fn matches(&self, server: &FrontedServer) -> bool;
 
@@ -83,7 +86,7 @@ pub trait FrontedConnection: Send + Sync {
     /// Sends one tool call attributed to its actual calling run.
     fn call(
         self: Arc<Self>,
-        run_id: RunId,
+        caller: AgentToolCaller,
         tool_call_id: ToolCallId,
         request: CallToolRequestParams,
         progress: watch::Sender<Option<rmcp::model::ProgressNotificationParam>>,

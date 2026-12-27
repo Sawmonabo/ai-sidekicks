@@ -278,7 +278,7 @@ impl AgentSettings {
     /// A task control belongs to the call that produced its handle and checks the calling
     /// agent when it runs. The saved list governs only independently selectable tools.
     pub fn allows_callback(&self, name: &str) -> bool {
-        matches!(name, tasks::OUTPUT | tasks::STOP) || self.allows_tool(name)
+        is_task_control(name) || self.allows_tool(name)
     }
 
     /// Whether the agent admits this tool, or uses provider defaults.
@@ -287,6 +287,11 @@ impl AgentSettings {
             .as_ref()
             .is_none_or(|list| list.iter().any(|tool| tool.as_str() == name))
     }
+}
+
+/// These controls authorize against an existing task handle, independently of tool selection.
+pub fn is_task_control(name: &str) -> bool {
+    matches!(name, tasks::OUTPUT | tasks::STOP)
 }
 
 /// Opening a conversation or resuming one, using the same paths as the session's own lead.

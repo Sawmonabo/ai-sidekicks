@@ -13,7 +13,7 @@ use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer};
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_provider::driver::agent_tools::AgentToolRoute;
+use sidekicks_provider::driver::agent_tools::{AgentToolRoute, AgentToolTarget};
 use sidekicks_provider::driver::callback_tool::{
     CallbackExecution, CallbackToolInvocation, CallbackToolResult,
 };
@@ -118,6 +118,11 @@ impl AgentToolServer {
         let calling_run = driver.calling_run(
             session_id,
             AgentToolRoute {
+                target: match &route.external {
+                    Some(server) => AgentToolTarget::Server(server.binding().clone()),
+                    None if tool.is_some() => AgentToolTarget::Callback(request.name.to_string()),
+                    None => AgentToolTarget::Page,
+                },
                 conversation: route.path.conversation,
                 listener: route.entry.owner.clone(),
                 opening: context
@@ -149,8 +154,7 @@ impl AgentToolServer {
         };
         if let Some(server) = &route.external {
             let (progress, mut latest) = tokio::sync::watch::channel(None);
-            let mut answer =
-                Arc::clone(server).call(caller.run_id, tool_call_id, request, progress);
+            let mut answer = Arc::clone(server).call(caller, tool_call_id, request, progress);
             let Some(token) = context.meta.get_progress_token() else {
                 return answer.await;
             };

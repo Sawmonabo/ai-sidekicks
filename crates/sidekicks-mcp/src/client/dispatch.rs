@@ -222,8 +222,9 @@ impl McpToolDispatch {
             return Err(McpToolDispatchError::Canceled);
         }
         let connection = connection.ok_or(McpToolDispatchError::NotConnected)?;
-        if let Some(claim) = &call.claimed
-            && (!connection.is_current_on(standing)
+        if let Some((claim, caller)) = &call.claimed
+            && (!caller.is_current()
+                || !connection.is_current_on(standing)
                 || connection
                     .require_registration(claim.registration.as_ref())
                     .is_err())
@@ -258,17 +259,19 @@ impl McpToolDispatch {
         binding_hold: Option<KeyHold<'_, McpBindingKey>>,
     ) -> Result<McpDispatchedCall, McpToolDispatchError> {
         let registration = match &call.claimed {
-            Some(claim) => Ok(claim.registration.clone()),
+            Some((claim, _)) => Ok(claim.registration.clone()),
             None => tool.connection.registration(),
         };
-        if call.hook.is_some()
-            && (registration.is_err() || call.hook_withdrawn().await || !tool.is_current(standing))
+        if (call.hook.is_some() || call.claimed.is_some())
+            && (registration.is_err()
+                || call.admission_withdrawn().await
+                || !tool.is_current(standing))
         {
             return Err(McpToolDispatchError::Canceled);
         }
         read_marks(standing, cancellation)?;
         let receipt_id = match &call.claimed {
-            Some(claimed) => claimed.receipt_id,
+            Some((claimed, _)) => claimed.receipt_id,
             None => self
                 .receipts
                 .accept_and_claim(&call.dispatch.command_id, call.run_id, cancellation)
@@ -293,7 +296,7 @@ impl McpToolDispatch {
             } else {
                 Err(ServiceError::TransportClosed)
             };
-            let withdrawn = policy.is_ok() && call.hook_withdrawn().await;
+            let withdrawn = policy.is_ok() && call.admission_withdrawn().await;
             let race = if standing.is_stopping() {
                 Some(CallRace::ClientStopping)
             } else if standing.is_closed() {
@@ -337,7 +340,7 @@ impl McpToolDispatch {
             cancellation.clone()
         };
         let sink = CallHandleSink {
-            claimed: call.claimed.as_ref(),
+            claimed: call.claimed.as_ref().map(|(claim, _)| claim),
             stop_receipt: call.claimed.as_ref().map(|_| (&self.receipts, receipt_id)),
             stop_after_cancel: connection.scope.binding.is_some() && call.claimed.is_none(),
             recorder: &self.recorder,

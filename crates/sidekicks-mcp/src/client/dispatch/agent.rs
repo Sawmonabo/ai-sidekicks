@@ -16,6 +16,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::callback_tools::tasks::BackgroundResult;
+use sidekicks_provider::driver::callback_tool::CallbackToolStanding;
 use sidekicks_provider::port::tool_call_status_publisher::ToolCallStatusPublisher;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::statement::WriteStatement;
@@ -405,6 +406,7 @@ impl AgentDispatch {
         server: String,
         registration: Option<RuntimeBindingId>,
         request: CallToolRequestParams,
+        caller: CallbackToolStanding,
         calls: &dyn AgentCalls,
     ) -> AgentCallResult {
         let stop = CancellationToken::new();
@@ -443,7 +445,7 @@ impl AgentDispatch {
         }));
         let call = McpToolCall {
             hook: None,
-            claimed: Some(claimed),
+            claimed: Some((claimed, caller)),
             dispatch: McpTaskDispatchIdentity {
                 command_id,
                 tool_name: tool,

@@ -2,7 +2,7 @@
 
 use super::CodexThreadSettings;
 use crate::mcp::session_table::CodexLoadedServers;
-use crate::tools::CodexBuiltInAccess;
+use crate::tools::CodexToolAccess;
 
 impl CodexThreadSettings {
     /// A copy has no session callbacks. Only its existing grants can require an override.
@@ -37,8 +37,9 @@ impl CodexThreadSettings {
     fn agent_instructions(&self) -> Option<String> {
         let agent = self.agent_settings.as_ref()?;
         let mut instructions = agent.instructions().into_owned();
-        CodexBuiltInAccess::from_list(|name| agent.allows_tool(name))
-            .add_to_instructions(&mut instructions);
+        if let Some(access) = CodexToolAccess::for_agent(agent) {
+            access.add_to_instructions(&mut instructions);
+        }
         (!instructions.is_empty()).then_some(instructions)
     }
 }

@@ -40,7 +40,9 @@ use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 use crate::thread::settings::CodexThreadSettings;
 use crate::thread::settings::hook_rows::{CodexHookRow, ToolHookRoute};
-use crate::thread::settings::tool_servers::{CodexDaemonToolServers, changed_route};
+use crate::thread::settings::tool_servers::{
+    CodexDaemonToolServers, ExternalServers, changed_route,
+};
 use crate::transport::connection::CodexAppServerConnection;
 
 mod declarations;
@@ -127,6 +129,8 @@ impl RouteSource {
 #[derive(Default)]
 pub(crate) struct CodexProxy {
     names: Mutex<HashMap<String, McpServerName>>,
+    /// The same spawn's authenticated destinations, without retaining the route.
+    pub(super) external: Mutex<Weak<ExternalServers>>,
     status: Mutex<Option<McpServerStatusProducer>>,
     source: OnceLock<RouteSource>,
     generation: Arc<()>,
@@ -207,6 +211,37 @@ impl CodexProxy {
         sink.is_some_and(|sink| sink.permits_binding(binding))
             && lock(&self.bindings).get(binding.server_name()) == Some(binding)
             && self.is_live()
+    }
+
+    /// Resource requests carry a server name and no caller metadata at the MCP connection.
+    /// Accept the exact active wire name only, never the disabled original of an alias.
+    pub(crate) fn permits_resource(
+        &self,
+        server: Option<&str>,
+        access: &crate::tools::CodexToolAccess,
+    ) -> bool {
+        let bindings = {
+            let bindings = lock(&self.bindings);
+            match server {
+                Some(wire) => {
+                    let names = lock(&self.names);
+                    let declared = names
+                        .get(wire)
+                        .cloned()
+                        .or_else(|| McpServerName::new(wire.to_owned()).ok());
+                    let Some(binding) = declared.as_ref().and_then(|name| bindings.get(name))
+                    else {
+                        return false;
+                    };
+                    if wire_name(&names, binding.server_name()) != wire {
+                        return false;
+                    }
+                    vec![binding.clone()]
+                }
+                None => bindings.values().cloned().collect(),
+            }
+        };
+        !bindings.is_empty() && bindings.iter().all(|binding| self.granted(binding, access))
     }
 
     /// Control hooks must reach their original dial through a payer handoff.
@@ -835,6 +870,9 @@ impl RoutingPolicy {
             *lock(&proxy.tool_settings) = self.tools;
             proxy.retain_tool_settings(&selected);
             *bindings = selected;
+            *lock(&proxy.external) = opened
+                .map(|opened| Arc::downgrade(&opened.external))
+                .unwrap_or_default();
             *lock(&proxy.names) = names;
         }
         Ok(rows)

@@ -16,10 +16,10 @@ use sidekicks_contracts::mcp::server::inventory::McpToolOverride;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::Spawner;
+use sidekicks_provider::driver::agent_tools::AgentToolCaller;
 use sidekicks_provider::driver::mcp_server::resources::{McpServerOpening, McpServerReach};
 use sidekicks_provider::driver::mcp_server::status::{
     McpBindingLifetime, McpListedTool, McpServerReading, McpServerStatusEmission,
@@ -717,6 +717,10 @@ impl ConfiguredServer {
 }
 
 impl FrontedConnection for ConfiguredServer {
+    fn binding(&self) -> &McpServerBindingRef {
+        &self.server.binding
+    }
+
     fn matches(&self, server: &FrontedServer) -> bool {
         self.route.is_current()
             && self.server.binding == server.binding
@@ -837,15 +841,21 @@ impl FrontedConnection for ConfiguredServer {
 
     fn call(
         self: Arc<Self>,
-        run_id: RunId,
+        caller: AgentToolCaller,
         tool_call_id: ToolCallId,
         request: CallToolRequestParams,
         progress: tokio::sync::watch::Sender<Option<rmcp::model::ProgressNotificationParam>>,
     ) -> BoxFuture<'static, AgentCallResult> {
         async move {
+            if !caller.standing.is_current() {
+                return Err(closed());
+            }
             let registration = self.route.registration(&self.server.binding)?;
             let connection = self.open_for_tool(&request.name, None).await?;
             self.check_reply(&connection, registration.as_ref())?;
+            if !caller.standing.is_current() {
+                return Err(closed());
+            }
             let mut status = self.services.call_status(self.key.0, tool_call_id);
             status.progress = Some(progress);
             AgentDispatch {
@@ -853,13 +863,14 @@ impl FrontedConnection for ConfiguredServer {
                 client: Arc::clone(&self.services.client),
                 standing: self.standing.clone(),
                 status,
-                run_id,
+                run_id: caller.run_id,
                 server: Some((Arc::clone(&self), connection)),
             }
             .start(
                 self.server.provider_name.as_str().to_owned(),
                 registration,
                 request,
+                caller.standing,
                 self.services.calls.as_ref(),
             )
             .await

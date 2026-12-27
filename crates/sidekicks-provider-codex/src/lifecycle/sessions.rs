@@ -13,7 +13,7 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::driver::agent_tools::AgentToolCaller;
+use sidekicks_provider::driver::agent_tools::{AgentToolCaller, AgentToolRoute, AgentToolTarget};
 use sidekicks_provider::driver::callback_tool::CallbackToolStanding;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
@@ -27,7 +27,6 @@ use sidekicks_provider::driver::session_control::{
     MoveSessionToForkResult, ProviderBuildChange, ProviderSessionHandle, PurgeSessionParams,
     ResumeSessionParams, ResumedBinding, ResumedRequests, ResumedRunHalt,
 };
-use sidekicks_provider::port::tool_server_route::ToolServerOwner;
 use sidekicks_provider::record_readers::filter_non_empty;
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
@@ -449,10 +448,10 @@ impl CodexDriver {
     pub(crate) fn calling_run(
         &self,
         session_id: SessionId,
-        owner: Option<ToolServerOwner>,
+        route: AgentToolRoute,
         call_meta: Map<String, Value>,
     ) -> Option<AgentToolCaller> {
-        let owner = owner?;
+        let owner = route.listener?;
         let meta: CodexToolCallMeta = serde_json::from_value(Value::Object(call_meta)).ok()?;
         let thread_id = filter_non_empty(meta.thread_id)?;
         // Codex puts its native turn in the nested MCP metadata. Never
@@ -489,7 +488,12 @@ impl CodexDriver {
             {
                 return None;
             }
-            routes.callback_turn(session_id, &thread_id, turn_id.as_deref())
+            if let AgentToolTarget::Server(binding) = &route.target
+                && !proxy.admits(binding)
+            {
+                return None;
+            }
+            routes.callback_turn(session_id, &thread_id, turn_id.as_deref(), &route.target)
         };
         let turn = identify()?;
         let run_id = turn.run_id;

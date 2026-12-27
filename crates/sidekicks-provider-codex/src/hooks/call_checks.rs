@@ -40,7 +40,7 @@ use tokio_util::task::TaskTracker;
 use crate::hooks::server::{CodexHookAnswer, CodexHookAnswerer, CodexHookEvent, CodexHookInput};
 use crate::permission_level::CodexApprovalPolicy;
 use crate::session::errors::CodexError;
-use crate::tools::{CODEX_COMMAND_TOOL, CODEX_PATCH_TOOL, CodexBuiltInAccess};
+use crate::tools::{CODEX_PATCH_TOOL, CodexToolAccess};
 use crate::transport::connection::read_codex_object;
 
 mod answers;
@@ -70,12 +70,12 @@ const HOOK_REQUEST_ID_PREFIX: &str = "hook:";
 const SESSION_CLOSED_REASON: &str = "The session closed before anyone answered.";
 
 /// The run a conversation's tool call belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexHookCallRun {
     /// The turn keeps its approval policy when a level move changes the next turn.
     pub(crate) approval_policy: CodexApprovalPolicy,
-    /// The agent's grant of built-in tools for this run.
-    pub(crate) tools: Option<CodexBuiltInAccess>,
+    /// The agent's explicit selection for this run, including an empty selection.
+    pub(crate) tools: Option<CodexToolAccess>,
     /// The session.
     pub(crate) session_id: SessionId,
     /// The run.
@@ -150,10 +150,11 @@ struct HeldCallWithdrawal<'checks> {
     request_id: String,
 }
 
-/// The member of a hooked call's input the checks read.
+/// The members of a hooked call's input the checks read.
 #[derive(Deserialize)]
 struct HookToolInput {
     command: Option<Value>,
+    server: Option<Value>,
 }
 
 impl CodexCallChecks {
@@ -211,28 +212,26 @@ impl CodexCallChecks {
             return Ok(Some(CodexHookAnswer::Deny { reason }));
         }
         let tools = self.tools_for(run.as_ref());
-        if let Some(tools) = tools
-            && let Some(tool) = input.tool_name.as_deref()
-        {
-            let name = if tool == CODEX_HOOK_SHELL_TOOL {
-                CODEX_COMMAND_TOOL
-            } else {
-                tool
-            };
-            if tools.denies(name) {
-                return Ok(Some(CodexHookAnswer::Deny {
-                    reason: if name == CODEX_PATCH_TOOL {
-                        PATCH_REFUSAL.to_owned()
-                    } else {
-                        format!("{name} is not in this agent's tool list.")
-                    },
-                }));
-            }
-        }
         let tool_input = input
             .tool_input
             .as_deref()
             .and_then(|raw| read_codex_object::<HookToolInput>(raw.get()));
+        let proxy = run
+            .as_ref()
+            .and_then(|run| runs.proxy(run.session_id, &input.thread_id));
+        let mut server = if let Some(access) = &tools {
+            match answers::ServerGrant::resolve(
+                access,
+                proxy.as_deref(),
+                input.tool_name.as_deref().unwrap_or_default(),
+                tool_input.as_ref(),
+            ) {
+                Ok(grant) => grant,
+                Err(answer) => return Ok(Some(answer)),
+            }
+        } else {
+            None
+        };
         let command = tool_input
             .and_then(|tool_input| tool_input.command)
             .and_then(|command| match command {
@@ -249,20 +248,13 @@ impl CodexCallChecks {
             return Ok(None);
         };
         if let (ProviderAskAction::Command { .. }, Some(line)) = (&action, command)
-            && let Some(reason) = self.refuse_shell_command(line, tools).await
+            && let Some(reason) = self.refuse_shell_command(line, tools.as_ref()).await
         {
             return Ok(Some(CodexHookAnswer::Deny { reason }));
         }
         let Some(run) = run else {
             return Ok(None);
         };
-        let (Some(asks), Some(rules)) = (
-            self.dependencies.permission_asks.port(),
-            self.dependencies.session_rules.port(),
-        ) else {
-            return Ok(None);
-        };
-        let proxy = runs.proxy(run.session_id, &input.thread_id);
         let mut mcp_tool = if let ProviderAskAction::Tool { tool_name } = &action {
             proxy.as_ref().and_then(|proxy| {
                 proxy.hooked_tool(
@@ -274,21 +266,39 @@ impl CodexCallChecks {
         } else {
             None
         };
-        let recheck = match self
-            .check_call_rules(rules.as_ref(), run.session_id, &action, mcp_tool.as_ref())
-            .await?
-        {
+        let ports = self
+            .dependencies
+            .permission_asks
+            .port()
+            .zip(self.dependencies.session_rules.port());
+        let check = match ports {
+            Some((_, rules)) => {
+                self.check_call_rules(rules.as_ref(), run.session_id, &action, mcp_tool.as_ref())
+                    .await?
+            }
+            None => SessionRuleCheck::Continue,
+        };
+        let recheck = match check {
             SessionRuleCheck::Continue => false,
             SessionRuleCheck::Prompt => true,
             SessionRuleCheck::Recorded { tool, is_active } => {
                 if mcp_tool.is_none()
                     && let ProviderAskAction::Tool { tool_name } = &action
-                    && let Some(proxy) = proxy
+                    && let Some(proxy) = &proxy
                 {
                     mcp_tool = proxy.recorded_tool(tool_name, &tool);
                 }
                 !is_active || !mcp_tool.as_ref().is_some_and(McpToolAsk::is_resolved)
             }
+        };
+        if let Some(grant) = &mut server
+            && let Err(answer) =
+                grant.check(runs.as_ref(), &run, &input.thread_id, mcp_tool.as_ref())
+        {
+            return Ok(Some(answer));
+        }
+        let Some((asks, _)) = ports else {
+            return Ok(None);
         };
         match mcp_tool.as_ref().map(McpToolAsk::decision) {
             Some(McpToolDecision::Disabled) => {
@@ -308,25 +318,27 @@ impl CodexCallChecks {
                 reason: ASKING_TOOL_REFUSAL.to_owned(),
             }));
         }
-        self.hold_call(Arc::clone(asks), input, run, action, mcp_tool)
+        self.hold_call(Arc::clone(asks), input, run, action, mcp_tool, server)
             .await
     }
 
-    fn tools_for(&self, run: Option<&CodexHookCallRun>) -> Option<CodexBuiltInAccess> {
-        run.and_then(|run| run.tools).or_else(|| {
-            self.dependencies
+    fn tools_for(&self, run: Option<&CodexHookCallRun>) -> Option<CodexToolAccess> {
+        match run {
+            Some(run) => run.tools.clone(),
+            None => self
+                .dependencies
                 .agent
                 .as_deref()
                 .and_then(|agent| agent.agent_settings.as_ref())
-                .map(|settings| CodexBuiltInAccess::from_list(|name| settings.allows_tool(name)))
-        })
+                .and_then(CodexToolAccess::for_agent),
+        }
     }
 
     // The line is read once, on the bound's blocking thread, its `-c` and `eval` strings with it.
     async fn refuse_shell_command(
         &self,
         line: String,
-        tools: Option<CodexBuiltInAccess>,
+        tools: Option<&CodexToolAccess>,
     ) -> Option<String> {
         let background_work = Arc::clone(&self.dependencies.background_work);
         let denied = if tools.is_some_and(|tools| tools.denies(CODEX_PATCH_TOOL)) {
@@ -391,6 +403,7 @@ impl CodexCallChecks {
         run: CodexHookCallRun,
         action: ProviderAskAction,
         mcp_tool: Option<McpToolAsk>,
+        server: Option<answers::ServerGrant>,
     ) -> Result<Option<CodexHookAnswer>, CodexError> {
         // A repeated native call id must never replace the hook awaiting an earlier answer.
         let request_id = format!("{HOOK_REQUEST_ID_PREFIX}{}", mint_uuid_v7());
@@ -403,7 +416,13 @@ impl CodexCallChecks {
         self.lock().insert(
             request_id.clone(),
             HeldCall {
-                target: Arc::new(answers::HookTarget::new(input, run, &action, &tool_input)),
+                target: Arc::new(answers::HookTarget::new(
+                    input,
+                    run.clone(),
+                    &action,
+                    &tool_input,
+                    server,
+                )),
                 answer,
             },
         );
@@ -590,7 +609,7 @@ mod tests {
             _thread_id: &str,
             _turn_id: &str,
         ) -> Option<CodexHookCallRun> {
-            (self.run.session_id == session_id).then_some(self.run)
+            (self.run.session_id == session_id).then(|| self.run.clone())
         }
 
         fn read_limit_refusal(&self, run: &CodexHookCallRun) -> Option<String> {

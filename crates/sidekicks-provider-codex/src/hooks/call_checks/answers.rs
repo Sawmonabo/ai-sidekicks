@@ -5,12 +5,118 @@ use std::sync::Arc;
 use serde_json::Value;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::mcp_server::status::McpBindingLifetime;
+use sidekicks_provider::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX;
 use sidekicks_provider::port::permission_ask::{
-    DECLINED_REFUSAL, ProviderAskAction, ProviderPermissionAnswer,
+    DECLINED_REFUSAL, McpToolAsk, ProviderAskAction, ProviderPermissionAnswer,
 };
 
-use super::{CodexCallChecks, CodexHookAnswer, CodexHookCallRun, CodexHookInput, patch_file_name};
+use super::{
+    CODEX_HOOK_SHELL_TOOL, CodexCallChecks, CodexCallRuns, CodexHookAnswer, CodexHookCallRun,
+    CodexHookInput, HookToolInput, PATCH_REFUSAL, patch_file_name,
+};
+use crate::mcp::proxy::CodexProxy;
 use crate::session::errors::{CodexError, answer_delivery_failure};
+use crate::tools::{CODEX_BUILT_IN_TOOLS, CODEX_COMMAND_TOOL, CODEX_PATCH_TOOL, CodexToolAccess};
+
+const SERVER_REFUSAL: &str = "This Sidekick doesn’t have access to that tool server.";
+
+fn server_denial() -> CodexHookAnswer {
+    CodexHookAnswer::Deny {
+        reason: SERVER_REFUSAL.to_owned(),
+    }
+}
+
+/// A resource carries its wire name. A tool can reach the hook before its item arrives.
+enum ServerTarget {
+    Resource(Option<String>),
+    Tool(Option<Box<McpToolAsk>>),
+}
+
+/// A held card cannot approve another conversation's alias or a replaced registration.
+pub(super) struct ServerGrant {
+    target: ServerTarget,
+    generation: McpBindingLifetime,
+}
+
+impl ServerGrant {
+    /// Built-ins are checked immediately. Server tools may need a recorded identity first.
+    pub(super) fn resolve(
+        access: &CodexToolAccess,
+        proxy: Option<&CodexProxy>,
+        tool: &str,
+        input: Option<&HookToolInput>,
+    ) -> Result<Option<Self>, CodexHookAnswer> {
+        let name = if tool == CODEX_HOOK_SHELL_TOOL {
+            CODEX_COMMAND_TOOL
+        } else {
+            tool
+        };
+        let target = match name {
+            // Resource reads lose the caller's thread id before reaching an MCP server.
+            "read_mcp_resource" | "list_mcp_resources" | "list_mcp_resource_templates" => {
+                let server = match input.ok_or_else(server_denial)?.server.as_ref() {
+                    Some(Value::String(server)) => Some(server.trim()).filter(|s| !s.is_empty()),
+                    Some(Value::Null) | None => None,
+                    _ => return Err(server_denial()),
+                };
+                if name == "read_mcp_resource" && server.is_none() {
+                    return Err(server_denial());
+                }
+                ServerTarget::Resource(server.map(str::to_owned))
+            }
+            _ if name.starts_with(TOOL_SERVER_TOOL_PREFIX) => ServerTarget::Tool(None),
+            _ if CODEX_BUILT_IN_TOOLS.iter().any(|(tool, _)| *tool == name)
+                && !access.denies(name) =>
+            {
+                return Ok(None);
+            }
+            _ => {
+                return Err(CodexHookAnswer::Deny {
+                    reason: match name {
+                        CODEX_PATCH_TOOL => PATCH_REFUSAL.to_owned(),
+                        "" => "Codex did not identify the tool.".to_owned(),
+                        _ => format!("{name} is not in this agent's tool list."),
+                    },
+                });
+            }
+        };
+        Ok(Some(Self {
+            target,
+            generation: proxy.ok_or_else(server_denial)?.generation(),
+        }))
+    }
+
+    /// Keep the exact tool found by the live call or the session's recorded rule.
+    pub(super) fn check(
+        &mut self,
+        runs: &dyn CodexCallRuns,
+        run: &CodexHookCallRun,
+        thread: &str,
+        tool: Option<&McpToolAsk>,
+    ) -> Result<(), CodexHookAnswer> {
+        if let ServerTarget::Tool(current) = &mut self.target {
+            *current = tool.cloned().map(Box::new);
+        }
+        self.is_current(runs, run, thread)
+            .then_some(())
+            .ok_or_else(server_denial)
+    }
+
+    fn is_current(&self, runs: &dyn CodexCallRuns, run: &CodexHookCallRun, thread: &str) -> bool {
+        let Some(proxy) = runs.proxy(run.session_id, thread) else {
+            return false;
+        };
+        let Some(access) = &run.tools else {
+            return false;
+        };
+        self.generation == proxy.generation()
+            && match &self.target {
+                ServerTarget::Resource(server) => proxy.permits_resource(server.as_deref(), access),
+                ServerTarget::Tool(tool) => proxy.permits_call(tool.as_deref(), access),
+            }
+    }
+}
 
 /// The exact conversation, turn and input held until this hook is answered.
 pub(super) struct HookTarget {
@@ -18,6 +124,7 @@ pub(super) struct HookTarget {
     thread: String,
     turn: String,
     editable: Option<Editable>,
+    server: Option<ServerGrant>,
 }
 
 enum Editable {
@@ -31,6 +138,7 @@ impl HookTarget {
         run: CodexHookCallRun,
         action: &ProviderAskAction,
         tool_input: &Value,
+        server: Option<ServerGrant>,
     ) -> Self {
         let editable = match action {
             ProviderAskAction::Command { .. } => Some(Editable::Command),
@@ -48,6 +156,7 @@ impl HookTarget {
                 .clone()
                 .expect("only an attributed turn holds a hook"),
             editable,
+            server,
         }
     }
 }
@@ -87,12 +196,18 @@ impl CodexCallChecks {
                     Some(edit) => self.correct(&target, &edit.edited_action).await,
                 };
                 let runs = &self.dependencies.runs;
-                if runs.find_call_run(target.run.session_id, &target.thread, &target.turn)
-                    != Some(target.run)
+                if runs
+                    .find_call_run(target.run.session_id, &target.thread, &target.turn)
+                    .as_ref()
+                    != Some(&target.run)
                 {
                     Err("The original Codex turn is no longer available.".to_owned())
                 } else if let Some(reason) = runs.read_limit_refusal(&target.run) {
                     Err(reason)
+                } else if target.server.as_ref().is_some_and(|server| {
+                    !server.is_current(runs.as_ref(), &target.run, &target.thread)
+                }) {
+                    Err(SERVER_REFUSAL.to_owned())
                 } else {
                     update
                 }
@@ -125,7 +240,7 @@ impl CodexCallChecks {
         let command = match &target.editable {
             Some(Editable::Command) => {
                 if let Some(reason) = self
-                    .refuse_shell_command(edit.to_owned(), self.tools_for(Some(&target.run)))
+                    .refuse_shell_command(edit.to_owned(), target.run.tools.as_ref())
                     .await
                 {
                     return Err(reason);

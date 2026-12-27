@@ -24,7 +24,7 @@ use crate::session::state::CodexSessionRecord;
 use crate::thread::view::{
     read_codex_multi_agent_version, read_thread_reading, request_thread_reading,
 };
-use crate::tools::CodexBuiltInAccess;
+use crate::tools::CodexToolAccess;
 use crate::transport::connection::{CODEX_REQUEST_TIMEOUT, CodexAppServerConnection};
 use crate::transport::connection::{read_codex_given_text, read_codex_object};
 
@@ -82,7 +82,7 @@ pub(crate) fn bind_codex_helper_run(
         let tools = record
             .thread_settings
             .helper_definition(child.role.as_deref())
-            .and_then(CodexBuiltInAccess::for_helper);
+            .and_then(CodexToolAccess::for_helper);
         run_routes.bind_helper_run(
             bound.child_run_id,
             CodexHelperRoute {

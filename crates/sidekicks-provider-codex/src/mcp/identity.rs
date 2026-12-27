@@ -9,10 +9,11 @@ use sidekicks_contracts::mcp::server::{
 };
 use sidekicks_provider::driver::contract::known_names::DeliveredTool;
 use sidekicks_provider::driver::mcp_server::status::{
-    McpListedTool, McpServerStatusEmission, McpToolAnnotations,
+    McpBindingLifetime, McpListedTool, McpServerStatusEmission, McpToolAnnotations,
 };
 use sidekicks_provider::port::permission_ask::McpToolAsk;
 use sidekicks_provider::port::session_rules::RecordedTool;
+use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAMES;
 use sidekicks_std::mutex_lock::lock;
 
 use super::proxy::CodexProxy;
@@ -333,6 +334,50 @@ impl CodexProxy {
             && !first.trim().is_empty()
             && names.all(|other| other == Some(first)))
         .then(|| first.clone())
+    }
+
+    /// Check the original registration too. Removing a declaration and adding one with the
+    /// same name can invalidate its lifetime before the next table reaches the conversation.
+    pub(super) fn granted(
+        &self,
+        binding: &McpServerBindingRef,
+        access: &crate::tools::CodexToolAccess,
+    ) -> bool {
+        !access.denies(binding.server_name().as_str())
+            && self.admits(binding)
+            && lock(&self.tool_settings)
+                .lifetimes
+                .get(binding.server_name())
+                .is_some_and(McpBindingLifetime::is_current)
+    }
+
+    /// The first hook can precede the item that identifies a shortened or colliding name.
+    /// Only the authenticated route can enforce a narrower grant after that hook returns.
+    pub(crate) fn permits_call(
+        &self,
+        tool: Option<&McpToolAsk>,
+        access: &crate::tools::CodexToolAccess,
+    ) -> bool {
+        if let Some(tool) = tool {
+            if let Some(binding) = &tool.binding {
+                return tool.is_resolved() && tool.is_current() && self.granted(binding, access);
+            }
+            return DAEMON_TOOL_SERVER_NAMES.contains(&tool.server_name.as_str()) && self.is_live();
+        }
+        let external = lock(&self.external).upgrade();
+        let bindings: Vec<_> = lock(&self.bindings).values().cloned().collect();
+        self.is_live()
+            && bindings.iter().all(|binding| {
+                let name = binding.server_name().as_str();
+                if self.granted(binding, access) {
+                    return true;
+                }
+                external
+                    .as_ref()
+                    .and_then(|servers| servers.connection(name))
+                    .and_then(|server| server.upgrade())
+                    .is_some_and(|server| server.binding() == binding)
+            })
     }
 
     /// The call id is exact even when Codex abbreviated a long or colliding tool name.

@@ -889,6 +889,6 @@ impl ProviderDriver for CodexDriver {
         route: AgentToolRoute,
         call_meta: Map<String, Value>,
     ) -> BoxFuture<'_, Option<AgentToolCaller>> {
-        ready(self.calling_run(session_id, route.listener, call_meta)).boxed()
+        ready(self.calling_run(session_id, route, call_meta)).boxed()
     }
 }

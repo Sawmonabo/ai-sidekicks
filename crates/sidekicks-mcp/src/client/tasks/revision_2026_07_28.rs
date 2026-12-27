@@ -81,7 +81,7 @@ pub(super) async fn call_tool(
     params.arguments.clone_from(&call.arguments);
     let mut state_only_rounds = 0;
     let registration = match &call.claimed {
-        Some(claim) => claim.registration.clone(),
+        Some((claim, _)) => claim.registration.clone(),
         None => connection
             .registration()
             .map_err(McpToolCallError::Service)?,
@@ -94,7 +94,7 @@ pub(super) async fn call_tool(
                 .check_access(registration.as_ref(), Some(&call.dispatch.tool_name))
                 .await
                 .map_err(McpToolCallError::Service)?;
-            if call.hook_withdrawn().await {
+            if call.admission_withdrawn().await {
                 return Ok(McpToolCallEnd::Canceled);
             }
             if !connection.is_current_on(standing) {

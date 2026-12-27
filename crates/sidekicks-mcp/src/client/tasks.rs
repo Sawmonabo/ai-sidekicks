@@ -23,6 +23,7 @@ use rmcp::service::ServiceError;
 use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_provider::driver::callback_tool::CallbackToolStanding;
 use sidekicks_provider::port::agent_hook::HookDispatch;
 use sidekicks_provider::record_readers::read_non_empty_string;
 use strum::{EnumString, IntoStaticStr, VariantArray};
@@ -100,8 +101,11 @@ pub(crate) struct McpTaskHandleObservation {
 pub(crate) struct McpToolCall {
     /// A saved hook keeps its own occurrence and deadline through selection and retries.
     pub(crate) hook: Option<HookDispatch>,
-    /// A provider call is claimed before the foreground can hand it to the background.
-    pub(crate) claimed: Option<crate::client::dispatch::agent::ClaimedAgentCall>,
+    /// The original caller must still own each send. A stored task handle has its own lifetime.
+    pub(crate) claimed: Option<(
+        crate::client::dispatch::agent::ClaimedAgentCall,
+        CallbackToolStanding,
+    )>,
     /// The dispatch.
     pub(crate) dispatch: McpTaskDispatchIdentity,
     /// The call's arguments.
@@ -111,8 +115,11 @@ pub(crate) struct McpToolCall {
 }
 
 impl McpToolCall {
-    /// A live connection alone cannot authorize a displaced handler.
-    pub(super) async fn hook_withdrawn(&self) -> bool {
+    /// A live connection alone cannot authorize a displaced caller or handler.
+    pub(super) async fn admission_withdrawn(&self) -> bool {
+        if let Some((_, caller)) = &self.claimed {
+            return !caller.is_current();
+        }
         match &self.hook {
             Some(hook) => hook.verify().await.is_err(),
             None => false,

@@ -22,7 +22,7 @@ use sidekicks_std::file::atomic_write::write_file_atomically;
 use crate::lifecycle::CODEX_HELPER_ROLES_FOLDER_NAME;
 use crate::service::supervisor::CodexService;
 use crate::thread::settings::{ADDITIONAL_TOOL_SWITCHES, SHELL_TOOL_FEATURE_KEY};
-use crate::tools::{CODEX_COMMAND_TOOL, CodexBuiltInAccess};
+use crate::tools::{CODEX_COMMAND_TOOL, CodexToolAccess};
 
 /// A role file is readable and writable by the person alone.
 const ROLE_FILE_MODE: u32 = 0o600;
@@ -169,7 +169,7 @@ pub(crate) async fn remove_codex_helper_roles(
 fn compose_codex_role_file(definition: &SubagentDefinition) -> String {
     let mut developer_instructions = definition.prompt();
     let mut features = BTreeMap::new();
-    if let Some(access) = CodexBuiltInAccess::for_helper(definition) {
+    if let Some(access) = CodexToolAccess::for_helper(definition) {
         access.add_to_instructions(&mut developer_instructions);
         let shell = access
             .denies(CODEX_COMMAND_TOOL)

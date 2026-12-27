@@ -19,6 +19,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::callback_tools::tasks::BackgroundCalls;
+use sidekicks_provider::driver::agent_tools::AgentToolTarget;
 use sidekicks_provider::driver::mcp_server::status::McpBindingLifetime;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
@@ -30,7 +31,7 @@ use crate::hooks::pause::PauseState;
 use crate::permission_level::CodexApprovalPolicy;
 use crate::session::errors::CodexError;
 use crate::session::state::CodexSessionRecord;
-use crate::tools::CodexBuiltInAccess;
+use crate::tools::CodexToolAccess;
 
 /// The binding a run's deliveries go on, the agent whose run it is, and the bound on the steps
 /// one of its turns may take.
@@ -46,8 +47,7 @@ pub(crate) struct CodexRunBinding {
     pub(crate) step_bound: Option<SafeInt<1>>,
 }
 
-/// The conversation a helper's child run runs on, and whether the daemon interrupted it, so the
-/// helper's end can say it is that interrupt's.
+/// The helper conversation, its authority and any interruption requested by the daemon.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexHelperRoute {
     /// The tool table the helper inherited, if this daemon witnessed it.
@@ -68,8 +68,8 @@ pub(crate) struct CodexHelperRoute {
     pub(crate) binding_id: RuntimeBindingId,
     /// The account on which the helper started.
     pub(crate) provider_account_id: ProviderAccountId,
-    /// The helper role's built-ins, independent of its lead's picks.
-    pub(crate) tools: Option<CodexBuiltInAccess>,
+    /// The helper role's own tool selection.
+    pub(crate) tools: Option<CodexToolAccess>,
     /// Whether the helper can reach the daemon's pre-tool and post-tool hooks.
     pub(crate) has_hooks: bool,
     /// Whether the daemon's interrupt is stopping the helper's turn.
@@ -197,8 +197,7 @@ impl Routes {
             .then_some(route)
     }
 
-    // Check the whole conversation before looking at the turn. A second run or a
-    // refused run retained to absorb frames must never grant access to this thread.
+    // A second or refused run on this conversation must never grant access to a turn.
     fn helper_on(&self, session_id: SessionId, thread_id: &str) -> HelperLookup<'_> {
         let mut matching = self
             .helpers
@@ -264,7 +263,7 @@ impl Routes {
                     approval_policy: route.approval_policy,
                     session_id,
                     run_id,
-                    tools: route.tools,
+                    tools: route.tools.clone(),
                 })
             }
             HelperLookup::Missing => {
@@ -273,7 +272,7 @@ impl Routes {
                 };
                 match self.bindings.get(&run.run_id) {
                     Some(binding) if binding.session_id == session_id => {
-                        HookRegistration::Ready(*run)
+                        HookRegistration::Ready(run.clone())
                     }
                     Some(_) => HookRegistration::Denied,
                     None => HookRegistration::Pending(Some(run.run_id)),
@@ -455,15 +454,13 @@ impl CodexRunRoutes {
         record.add_active_turn(turn_id, run_id);
     }
 
-    /// Routes the lead turn `turn_id` of `session_id`, which its record holds active, to `run_id`,
-    /// until its route is retired, so a hook call naming the turn finds its run. An adoption adds
-    /// its turns first and binds only the turns of a run it binds.
+    /// Capture lead authority for the active turn. Adoption binds only its own runs' turns.
     pub(crate) fn bind_turn(&self, record: &CodexSessionRecord, turn_id: &str, run_id: RunId) {
         let tools = record
             .thread_settings
             .agent_settings
             .as_ref()
-            .map(|settings| CodexBuiltInAccess::from_list(|name| settings.allows_tool(name)));
+            .and_then(CodexToolAccess::for_agent);
         let mut routes = self.lock();
         routes.bind_proxy(record);
         routes.turn_runs.insert(
@@ -534,13 +531,13 @@ impl CodexRunRoutes {
         matches.then_some(proxy)
     }
 
-    /// Capture the original turn even if the request omitted it. A run with
-    /// several open turns cannot fill in that omission.
+    /// A callback needs one unambiguous turn and its grant for the selected target.
     pub(crate) fn callback_turn(
         &self,
         session_id: SessionId,
         thread_id: &str,
         turn_id: Option<&str>,
+        target: &AgentToolTarget,
     ) -> Option<CodexCallbackTurn> {
         let routes = self.lock();
         let (turn, helper) = match routes.helper_on(session_id, thread_id) {
@@ -565,6 +562,9 @@ impl CodexRunRoutes {
         else {
             return None;
         };
+        if run.tools.is_some_and(|tools| !tools.permits(target)) {
+            return None;
+        }
         Some(CodexCallbackTurn {
             run_id: run.run_id,
             turn_id: turn.to_owned(),
@@ -572,8 +572,7 @@ impl CodexRunRoutes {
         })
     }
 
-    /// The live owner of a command. Without a turn, every lead
-    /// turn must name the same run, or a single helper must own the thread.
+    /// Without a turn, all lead turns or the single helper must identify one run.
     pub(crate) fn command_run(
         &self,
         session_id: SessionId,

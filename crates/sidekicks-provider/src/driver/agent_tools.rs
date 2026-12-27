@@ -3,6 +3,7 @@
 //! and the run a driver finds behind one call of them.
 
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use strum::{IntoStaticStr, VariantArray};
@@ -75,8 +76,20 @@ pub enum AgentToolLongCall {
     DaemonHandle,
 }
 
+/// The destination selected by the authenticated entry and its current registration.
+pub enum AgentToolTarget {
+    /// A named daemon tool.
+    Callback(String),
+    /// A dynamic tool supplied by the current page.
+    Page,
+    /// A call through a configured server's proxy.
+    Server(McpServerBindingRef),
+}
+
 /// Where the daemon admitted the call, independently of the provider's request metadata.
 pub struct AgentToolRoute {
+    /// The destination to check against the actual caller's grant.
+    pub target: AgentToolTarget,
     /// The conversation authenticated by the spawn's entry.
     pub conversation: ToolServerConversation,
     /// The listener's owner. In-process calls have no listener.
