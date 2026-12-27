@@ -17,9 +17,7 @@ use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::ProviderDescriptor;
-use sidekicks_provider::driver::native_helpers::{
-    NativeCallbackSelector, NativeServerSelector, PortableTool,
-};
+use sidekicks_provider::driver::native_helpers::{NativeServerSelector, PortableTool};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::tool_call_action::tool_word;
 
@@ -83,32 +81,6 @@ pub fn find_unlisted_tools(
     })
 }
 
-fn qualified_callback(
-    selector: NativeCallbackSelector,
-    name: &str,
-) -> Result<ToolName, HandlerError> {
-    ToolName::new((selector.qualify)(name)).map_err(|error| HandlerError::Internal(error.into()))
-}
-
-/// Make the same native spellings searchable without offering them as separate workflow tools.
-pub fn index_callback_selectors(
-    tools: &mut [CallbackToolEntry],
-    providers: &ProviderRegistry,
-) -> Result<(), HandlerError> {
-    for tool in tools {
-        let mut selectors = BTreeMap::new();
-        for (id, driver) in providers.drivers() {
-            if let Some(native) = driver.native_callback_selector() {
-                selectors.insert(id.clone(), qualified_callback(native, tool.name.as_str())?);
-            }
-        }
-        if !selectors.is_empty() {
-            tool.native_selectors = Record::new(selectors);
-        }
-    }
-    Ok(())
-}
-
 /// Project a single checkbox per stored spelling, using only the current bindings' catalogs.
 /// The editor supplies server identities for display. A run still checks its own registrations.
 pub fn definition_tool_choices(
@@ -125,11 +97,12 @@ pub fn definition_tool_choices(
         }
         count += 1;
         let descriptor = providers.descriptor(provider)?;
+        let native_format = driver.native_callback_selector();
         let native = context
             .native_provider
             .as_ref()
             .filter(|id| *id == provider)
-            .and_then(|_| driver.native_callback_selector());
+            .and(native_format);
         let registered = callbacks(descriptor)?;
         let names = registered
             .iter()
@@ -155,8 +128,13 @@ pub fn definition_tool_choices(
         }
         for tool in &registered {
             let name = tool.name.as_str();
-            let selector = if let Some(native) = native {
-                qualified_callback(native, name)?
+            let spelling = match native_format {
+                Some(format) => ToolName::new((format.qualify)(name))
+                    .map_err(|error| HandlerError::Internal(error.into()))?,
+                None => tool.name.clone(),
+            };
+            let selector = if native.is_some() {
+                spelling.clone()
             } else if kind(name) == PortableTool::Callback {
                 tool.name.clone()
             } else {
@@ -174,9 +152,10 @@ pub fn definition_tool_choices(
                 provider: None,
                 callback: Some(tool.name.clone()),
             });
-            tools
+            let (_, selectors) = tools
                 .entry(tool.name.clone())
-                .or_insert_with(|| tool.clone());
+                .or_insert_with(|| (tool.clone(), BTreeMap::new()));
+            selectors.insert(provider.clone(), spelling);
         }
 
         let mut servers = BTreeMap::<ToolName, Option<AgentToolChoice>>::new();
@@ -290,7 +269,13 @@ pub fn definition_tool_choices(
         });
     }
     Ok(AgentCallbackToolListResponse {
-        tools: tools.into_values().collect(),
+        tools: tools
+            .into_values()
+            .map(|(mut tool, selectors)| {
+                tool.provider_selectors = Record::new(selectors);
+                tool
+            })
+            .collect(),
         choices: Some(choices),
     })
 }

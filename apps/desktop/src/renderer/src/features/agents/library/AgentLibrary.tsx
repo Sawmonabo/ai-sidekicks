@@ -29,6 +29,9 @@ import { definitionChanged } from "../definitions/selection.js";
 import { callbackSearchLabels, matchesDefinition, toggleSelection } from "./view.js";
 import "./AgentLibrary.css";
 
+// Search every installed binding without a session or any server credentials.
+const LIBRARY_TOOLS = { providers: [], servers: [], serversComplete: false, saved: [] };
+
 /** Live definitions stay in their chosen order. Only export makes selection available. */
 export function AgentLibrary(props: {
   readonly reading: AgentDefinitionReading;
@@ -62,6 +65,7 @@ export function AgentLibrary(props: {
     bridge,
     clock,
     list?.definitions.some((entry) => !!entry.toolAllowlist?.length) === true,
+    LIBRARY_TOOLS,
   );
   const labels = useMemo(
     () => callbackSearchLabels(callbacks.kind === "loaded" ? callbacks.value : []),

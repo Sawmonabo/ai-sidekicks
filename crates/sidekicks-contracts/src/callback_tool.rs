@@ -28,14 +28,14 @@ pub const BROWSER_CALL_PAGE_TOOL: &str = "browser_call_page_tool";
 pub struct CallbackToolEntry {
     /// The name a provider sees.
     pub name: FreeFormText<PROVIDER_TOOL_NAME_MAX_LEN>,
-    /// Exact spellings by native provider for searching saved definitions in the library.
+    /// File spelling for each provider offering this callback. Portable definitions use `name`.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "wire::present"
     )]
     #[schemars(with = "Record<ProviderId, ToolName>")]
-    pub native_selectors: Option<Record<ProviderId, ToolName>>,
+    pub provider_selectors: Option<Record<ProviderId, ToolName>>,
     /// The words a person reads.
     #[serde(
         default,

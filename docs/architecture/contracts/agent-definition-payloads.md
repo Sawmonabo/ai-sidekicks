@@ -419,7 +419,7 @@ type AgentDefinitionSubscribeStream = AsyncIterable<AgentDefinitionReceipt>;
 // catalog of the registrations in code — the bridge's verbs, the session tools and the workflow
 // tools — whose names the daemon curates and never takes from provider output.
 interface AgentCallbackToolListRequest {
-  // Omitted for the library and workflows. The editor requests the choices for its draft.
+  // Workflows omit this field. The library requests all providers with an empty providers list.
   // Inventory identities affect presentation only. A run checks its actual registrations.
   definition?: {
     providers: ProviderId[];
@@ -432,7 +432,7 @@ interface AgentCallbackToolListRequest {
 interface AgentCallbackToolListResponse {
   tools: Array<{
     name: string; // the wire name a provider sees
-    nativeSelectors?: Record<ProviderId, string>; // search aliases in the library
+    providerSelectors?: Record<ProviderId, string>; // file spelling per provider offering the callback
     label?: string; // the words a person reads, the one label the picker and the transcript both draw; absent = the name in sentence case
     description: string;
   }>;

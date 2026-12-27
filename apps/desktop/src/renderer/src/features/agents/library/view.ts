@@ -9,7 +9,6 @@ import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import { placedPath } from "#renderer/lib/place.js";
 import { lastPathSegment } from "#renderer/lib/path-segment.js";
-import { toolLabels } from "#renderer/lib/tool-labels.js";
 import { providerNameOf } from "#renderer/store/providers/name.js";
 import { catalogOrigin } from "#renderer/store/catalog-origin.js";
 
@@ -35,19 +34,21 @@ export function explicitModelOf(
 /** Index each spelling once per catalog reading. The same text can name an unrelated server
  * in a definition whose provider uses a different selector grammar. */
 export function callbackSearchLabels(tools: readonly CallbackToolEntry[]): CallbackSearchLabels {
-  const portable = toolLabels(tools);
-  const native = new Map<string, Map<string, string>>();
+  const index: CallbackSearchLabels = new Map();
   for (const tool of tools) {
-    const label = portable.get(tool.name);
-    if (label === undefined || tool.nativeSelectors === undefined) continue;
-    for (const [provider, selector] of Object.entries(tool.nativeSelectors)) {
+    if (tool.providerSelectors === undefined) continue;
+    for (const [provider, selector] of Object.entries(tool.providerSelectors)) {
       if (selector === undefined) continue;
-      const labels = native.get(provider) ?? new Map<string, string>();
-      labels.set(selector, label);
-      native.set(provider, labels);
+      const labels = index.get(provider) ?? {
+        native: new Map<string, string>(),
+        portable: new Map<string, string>(),
+      };
+      labels.native.set(selector, tool.label ?? "Tool");
+      labels.portable.set(tool.name, tool.label ?? "Tool");
+      index.set(provider, labels);
     }
   }
-  return { portable, native };
+  return index;
 }
 
 /** Search the names shown on a card as well as every configured model and tool. */
@@ -60,11 +61,16 @@ export function matchesDefinition(
   const needle = foldName(query.trim());
   if (!needle) return true;
   const bindings = [entry.bindings.default, ...entry.bindings.overrides];
-  const labels = bindings.map((binding) =>
-    entry.nativeToolProvider !== undefined && entry.nativeToolProvider === binding.providerName
-      ? callbackLabels.native.get(entry.nativeToolProvider)
-      : callbackLabels.portable,
-  );
+  const labels = bindings.flatMap(({ providerName }) => {
+    if (providerName === undefined) return [];
+    const index = callbackLabels.get(providerName);
+    return [
+      {
+        callbacks: entry.nativeToolProvider === providerName ? index?.native : index?.portable,
+        builtins: providers.find((section) => section.provider === providerName)?.builtInTools,
+      },
+    ];
+  });
   return [
     entry.name,
     entry.description,
@@ -74,10 +80,10 @@ export function matchesDefinition(
     catalogOrigin(entry, providers),
     ...(entry.toolAllowlist ?? []).flatMap((name) => [
       name,
-      ...labels.map((index) => index?.get(name) ?? ""),
-      ...providers.flatMap((provider) =>
-        provider.builtInTools.filter((tool) => tool.name === name).map((tool) => tool.label),
-      ),
+      ...labels.flatMap(({ callbacks, builtins }) => [
+        callbacks?.get(name) ?? "",
+        builtins?.find((tool) => tool.name === name)?.label ?? "",
+      ]),
     ]),
     ...bindings.flatMap((binding) => [
       binding.providerName === undefined
@@ -112,7 +118,10 @@ export function toggleSelection(
   return next;
 }
 
-interface CallbackSearchLabels {
-  readonly portable: ReadonlyMap<string, string>;
-  readonly native: ReadonlyMap<string, ReadonlyMap<string, string>>;
-}
+type CallbackSearchLabels = Map<
+  string,
+  {
+    readonly portable: Map<string, string>;
+    readonly native: Map<string, string>;
+  }
+>;
