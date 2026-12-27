@@ -15,7 +15,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_std::yaml::{FrontMatterEdit, edit_front_matter};
 
-use super::folder::{ENTRY, body_start, entry_text, inventory};
+use super::folder::{ENTRY, body_start, checked_file, inventory, read_entry_prefix};
 use super::name::{destination, folder_name};
 use super::record::{Record, read_creation};
 use super::refusal::{internal, missing, path_refused, unreadable, write_refused};
@@ -257,7 +257,8 @@ impl Work for Prepare {
                     if paths::ensure_contained(&record.folder).is_err() {
                         return Err(write_refused(SkillWriteRefusedReason::FolderChanged));
                     }
-                    let (files, revision) = inventory(&record)?;
+                    let listed = inventory(&record)?;
+                    let revision = listed.revision;
                     if record.last_update.as_ref() == Some(&update_key(&edit_hash, &revision)) {
                         return Ok(Prepared::Unchanged);
                     }
@@ -287,16 +288,24 @@ impl Work for Prepare {
                             revision
                         } else {
                             record.icon = request.icon;
-                            inventory(&record)?.1
+                            inventory(&record)?.revision
                         };
                         record.last_update = Some(update_key(&edit_hash, &revision));
                         return Ok(Prepared::Record(Box::new(record)));
                     }
-                    let mut changes =
-                        paths::check(&record.folder, &files, request.files, request.removed_paths)?;
+                    let mut changes = paths::check(
+                        &record.folder,
+                        &listed.files,
+                        request.files,
+                        request.removed_paths,
+                    )?;
                     if has_entry_edit {
-                        let (text, keep_body_at) =
-                            edited_entry(&entry, new_name, description, request.body.as_deref())?;
+                        let (text, keep_body_at) = edited_entry(
+                            &mut checked_file(&record.folder, ENTRY)?,
+                            new_name,
+                            description,
+                            request.body.as_deref(),
+                        )?;
                         changes.push(Change {
                             source: Some(ENTRY.into()),
                             destination: Some(ENTRY.into()),
@@ -349,12 +358,12 @@ fn name_taken(path: &Path, place: Option<WslPlace>) -> HandlerError {
 /// The replacement text and, when only the header changed, the saved body to stream after it.
 /// A malformed header or an unreadable entry fails the edit.
 pub(super) fn edited_entry(
-    entry: &SkillListEntry,
+    input: &mut std::fs::File,
     name: Option<&str>,
     description: Option<&str>,
     body: Option<&str>,
 ) -> Result<(String, Option<u64>), HandlerError> {
-    let source = entry_text(SkillLibrary::folder(entry))?;
+    let source = read_entry_prefix(input)?;
     let start = body_start(&source);
     let mut edits = Vec::new();
     if let Some(name) = name {

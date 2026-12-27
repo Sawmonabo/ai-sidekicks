@@ -25,6 +25,7 @@ use sidekicks_std::yaml::{YAML_INPUT_BYTES, split_front_matter, split_trimmed_fr
 use walkdir::WalkDir;
 
 use super::SkillLibrary;
+use super::call_form::plugin_for;
 use super::record::Record;
 use super::refusal::{internal, not_utf8, path_refused, unreadable};
 use crate::definition::file::load_failure;
@@ -82,9 +83,18 @@ pub(super) fn row(
     })
 }
 
+/// The editor can list a link but a provider pack must never copy through it.
+pub(super) struct Inventory {
+    pub(super) files: Vec<SkillFile>,
+    pub(super) revision: NonEmptyText,
+    copy_error: Option<&'static str>,
+}
+
 /// A new revision on any file change, even when the editor wrote the same number of bytes.
-pub(super) fn inventory(record: &Record) -> Result<(Vec<SkillFile>, NonEmptyText), HandlerError> {
+pub(super) fn inventory(record: &Record) -> Result<Inventory, HandlerError> {
+    const UNREADABLE: &str = "Couldn’t read a file in this skill";
     let mut files = Vec::new();
+    let mut copy_error = None;
     let mut hash = blake3::Hasher::new();
     hash.update(record.folder.as_os_str().as_encoded_bytes());
     if let Some(icon) = &record.icon {
@@ -98,15 +108,24 @@ pub(super) fn inventory(record: &Record) -> Result<(Vec<SkillFile>, NonEmptyText
         let file = match file {
             Ok(file) => file,
             Err(error) => {
-                tracing::warn!(%error, "Cannot read an entry in a skill folder");
+                tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "Cannot read an entry in a skill folder"
+                );
+                copy_error = Some(UNREADABLE);
                 continue;
             }
         };
+        if file.file_type().is_dir() {
+            continue;
+        }
         if !file.file_type().is_file() && !file.file_type().is_symlink() {
+            copy_error = Some("Can’t copy a special file in this skill");
             continue;
         }
         let relative = file.path().strip_prefix(&record.folder).map_err(internal)?;
         let Some(relative) = relative.to_str() else {
+            copy_error = Some("Can’t copy a filename in this skill");
             tracing::warn!(path = %file.path().display(), "Skipping a non-Unicode filename in a skill");
             continue;
         };
@@ -118,7 +137,11 @@ pub(super) fn inventory(record: &Record) -> Result<(Vec<SkillFile>, NonEmptyText
         let readable = match open_regular_file(&record.folder, Path::new(relative)) {
             Ok(RegularFileOpen::Opened(mut file)) => {
                 let mut prefix = [0_u8; 8192];
-                file.read(&mut prefix).is_ok_and(|count| {
+                let read = file.read(&mut prefix);
+                if read.is_err() {
+                    copy_error = Some(UNREADABLE);
+                }
+                read.is_ok_and(|count| {
                     let sample = &prefix[..count];
                     !sample.contains(&0)
                         && match std::str::from_utf8(sample) {
@@ -130,7 +153,14 @@ pub(super) fn inventory(record: &Record) -> Result<(Vec<SkillFile>, NonEmptyText
                         }
                 })
             }
-            Ok(_) | Err(_) => false,
+            Ok(RegularFileOpen::Link) => {
+                copy_error = Some("Can’t copy a link in this skill");
+                false
+            }
+            Ok(RegularFileOpen::Gone | RegularFileOpen::SpecialFile) | Err(_) => {
+                copy_error = Some(UNREADABLE);
+                false
+            }
         };
         let size = SafeInt::new(metadata.len()).ok_or_else(unreadable)?;
         hash.update(path.as_str().as_bytes());
@@ -163,18 +193,16 @@ pub(super) fn inventory(record: &Record) -> Result<(Vec<SkillFile>, NonEmptyText
                     .cmp(right.path.as_str().encode_utf16())
             })
     });
-    Ok((
+    Ok(Inventory {
         files,
-        NonEmptyText::new(hash.finalize().to_hex().to_string()).expect("a hash is nonempty"),
-    ))
+        revision: NonEmptyText::new(hash.finalize().to_hex().to_string())
+            .expect("a hash is nonempty"),
+        copy_error,
+    })
 }
 
 /// Reads a bounded prefix, enough for the YAML document and the beginning of the body.
-pub(super) fn entry_text(folder: &Path) -> Result<String, HandlerError> {
-    read_entry_prefix(&mut checked_file(folder, ENTRY)?)
-}
-
-fn read_entry_prefix(file: &mut File) -> Result<String, HandlerError> {
+pub(super) fn read_entry_prefix(file: &mut File) -> Result<String, HandlerError> {
     let mut bytes = Vec::new();
     let limit = YAML_INPUT_BYTES + CHUNK_BYTES;
     file.take(limit as u64)
@@ -202,13 +230,22 @@ pub(super) fn body_start(text: &str) -> usize {
 pub(super) fn read_row(
     record: &Record,
     providers: &[&ProviderDescriptor],
+    plugin: Option<FreeFormText>,
 ) -> Result<SkillListEntry, HandlerError> {
     let mut entry = row(record, providers)?;
+    if let Some(name) = plugin {
+        entry.origin = AgentDefinitionOrigin::Plugin;
+        entry.origin_provider = None;
+        entry.plugin_name = Some(name);
+    }
     if record.orphaned {
         return Ok(entry);
     }
-    (entry.files, entry.folder_revision) = inventory(record)?;
-    let source = entry_text(&record.folder);
+    let inventory = inventory(record)?;
+    entry.files = inventory.files;
+    entry.folder_revision = inventory.revision;
+    let source =
+        checked_file(&record.folder, ENTRY).and_then(|mut file| read_entry_prefix(&mut file));
     let folder_name = entry.name.as_str().to_owned();
     let mut errors = Vec::new();
     let mut preferred = false;
@@ -222,7 +259,10 @@ pub(super) fn read_row(
             .map_err(ToString::to_string)
             .and_then(|text| (rules.read)(text, &folder_name))
         {
-            Err(reason) => errors.push(load_failure(provider, &reason)),
+            Err(reason) => {
+                errors.push(load_failure(provider, &reason));
+                continue;
+            }
             Ok(reading) if !preferred || record.provider.as_ref() == Some(provider) => {
                 if let Ok(name) = FreeFormText::new(reading.name) {
                     entry.name = name;
@@ -231,6 +271,11 @@ pub(super) fn read_row(
                 preferred = true;
             }
             Ok(_) => {}
+        }
+        if let Some(reason) = inventory.copy_error
+            && plugin_for(&entry, provider).is_some()
+        {
+            errors.push(load_failure(provider, reason));
         }
     }
     entry.load_errors = ProviderLoadErrors::new(errors).expect("one read per provider");

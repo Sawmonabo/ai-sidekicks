@@ -194,7 +194,7 @@ impl Work for Apply {
         tokio::task::spawn_blocking(move || {
             work.prepare(changes, before.as_ref())?;
             if let Some(hash) = record.last_update.take() {
-                let (_, revision) = inventory(&record)?;
+                let revision = inventory(&record)?.revision;
                 record.last_update = Some(super::update_key(&hash, &revision));
             }
             Ok::<_, HandlerError>(record)
@@ -278,7 +278,7 @@ impl Journal {
         }
         if let Some(before) = before {
             // A copy of a large body can take time. Check again before moving any original.
-            if inventory(&before.record)?.1 != before.revision {
+            if inventory(&before.record)?.revision != before.revision {
                 return Err(write_refused(SkillWriteRefusedReason::FolderChanged));
             }
             self.replace(&before.record.folder).map_err(internal)?;

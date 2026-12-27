@@ -170,7 +170,7 @@ impl Source<'_> {
                     && (request.description.is_some() || request.body.is_some())
                 {
                     let (prefix, keep_body_at) = edited_entry(
-                        entry,
+                        &mut input,
                         None,
                         request.description.as_deref(),
                         request.body.as_deref(),

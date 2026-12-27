@@ -369,6 +369,7 @@ impl PackLibrary {
             (self.data_folder.clone(), None)
         };
         let plugins = library.plugin_roots(scope.place.as_ref()).await;
+        let expected = plugin_revision.clone();
         let build = Build {
             scope: scope.clone(),
             previous_revision,
@@ -403,14 +404,20 @@ impl PackLibrary {
                         .map(|plugin| format!("{plugin}@{}", pack.name)),
                 );
             let pack = Arc::new(pack);
-            prepared.by_scope.insert(
-                scope,
-                Prepared {
-                    list: Arc::downgrade(&list),
-                    pack: Arc::downgrade(&pack),
-                    plugin_revision: pack.plugin_revision.clone(),
-                },
-            );
+            if pack.plugin_revision == expected {
+                prepared.by_scope.insert(
+                    scope,
+                    Prepared {
+                        list: Arc::downgrade(&list),
+                        pack: Arc::downgrade(&pack),
+                        plugin_revision: expected,
+                    },
+                );
+            } else {
+                // A source changed during publication. Retry from the list next time,
+                // including when the watcher has not delivered the change yet.
+                prepared.by_scope.remove(&scope);
+            }
             Ok(pack)
         })
         .await
@@ -498,7 +505,7 @@ impl Build {
             add_skill(&mut pack, entry, &scope.provider, installed_id);
         }
         if previous_revision.as_ref() != Some(&pack.plugin_revision) {
-            copies::publish(&folder, &pack, &entries, &sigil, mounted.as_deref())?;
+            copies::publish(&folder, &mut pack, &entries, &sigil, mounted.as_deref())?;
         }
         Ok((pack, installed))
     }

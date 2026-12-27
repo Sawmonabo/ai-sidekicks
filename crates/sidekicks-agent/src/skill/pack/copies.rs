@@ -3,14 +3,24 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path};
 
 use serde_json::json;
 use sidekicks_contracts::skill::SkillListEntry;
-use sidekicks_platforms::{RegularFileOpen, open_regular_file, remove_tree};
+use sidekicks_platforms::{HeldFolder, file_facts_of, real_path, remove_tree};
 use sidekicks_provider::driver::session_pack::{MARKETPLACE_PREFIX, SkillPack};
-use sidekicks_std::yaml::{FrontMatterEdit, edit_front_matter, split_front_matter};
+
+use crate::skill::folder::ENTRY;
+use crate::skill::save::edited_entry;
+
+#[derive(Debug, thiserror::Error)]
+enum CopyError {
+    #[error("the listed skill could not be copied")]
+    Source(#[source] io::Error),
+    #[error("the skill pack could not be written")]
+    Publish(#[from] io::Error),
+}
 
 /// Previous installs can still be live in a private account home after the daemon restarts.
 pub(super) fn installed_ids(root: &Path) -> io::Result<BTreeSet<String>> {
@@ -43,10 +53,11 @@ pub(super) fn installed_ids(root: &Path) -> io::Result<BTreeSet<String>> {
     Ok(installed)
 }
 
-/// Keeps the current tree on any copy failure. Only daemon-owned staging paths are removed.
+/// Keep the current tree on a publication failure. A missing or unsafe source
+/// withdraws only its own grant and staging directory.
 pub(super) fn publish(
     folder: &Path,
-    pack: &SkillPack,
+    pack: &mut SkillPack,
     entries: &[SkillListEntry],
     sigil: &str,
     mounted: Option<&Path>,
@@ -83,7 +94,7 @@ pub(super) fn publish(
 
 fn generate(
     root: &Path,
-    pack: &SkillPack,
+    pack: &mut SkillPack,
     entries: &[SkillListEntry],
     sigil: &str,
     mounted: Option<&Path>,
@@ -110,26 +121,50 @@ fn generate(
     )?;
     let entries: HashMap<_, _> = entries
         .iter()
-        .map(|entry| (entry.folder_path.as_str(), entry))
+        .map(|entry| ((entry.place.as_ref(), entry.folder_path.as_str()), entry))
         .collect();
-    for grant in &pack.grants {
+    let mut omitted = blake3::Hasher::new();
+    let grants = std::mem::take(&mut pack.grants);
+    let count = grants.len();
+    for grant in grants {
         let Some(plugin) = &grant.plugin else {
+            pack.grants.push(grant);
             continue;
         };
-        let entry = entries[grant.source.folder_path.as_str()];
+        let entry = entries[&(
+            grant.source.place.as_ref(),
+            grant.source.folder_path.as_str(),
+        )];
         let name = grant
             .command
             .strip_prefix(sigil)
             .and_then(|command| command.strip_prefix(plugin))
             .and_then(|command| command.strip_prefix(':'))
             .expect("the call form carries the plugin name");
-        let directory = root
-            .join("plugins")
-            .join(plugin)
-            .join("skills")
-            .join(component(name)?);
-        fs::create_dir(&directory)?;
-        copy_skill(entry, name, &directory, mounted)?;
+        let skills = root.join("plugins").join(plugin).join("skills");
+        match copy_skill(entry, name, &skills, mounted) {
+            Ok(()) => pack.grants.push(grant),
+            Err(CopyError::Publish(error)) => return Err(error),
+            Err(CopyError::Source(error)) => {
+                tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    skill = %entry.skill_id.text().as_str(),
+                    "Omitting a skill that could not be copied"
+                );
+                serde_json::to_writer(&mut omitted, &grant)?;
+            }
+        }
+    }
+    if pack.grants.len() != count {
+        // Neither a running session nor a provider installation may reuse a
+        // revision that still grants the omitted skill.
+        let missing = omitted.finalize();
+        for revision in [&mut pack.plugin_revision, &mut pack.revision] {
+            let mut hash = blake3::Hasher::new();
+            hash.update(revision.as_bytes());
+            hash.update(missing.as_bytes());
+            *revision = hash.finalize().to_hex().to_string();
+        }
     }
     Ok(())
 }
@@ -149,9 +184,32 @@ fn component(name: &str) -> io::Result<&Path> {
 fn copy_skill(
     skill: &SkillListEntry,
     name: &str,
+    skills: &Path,
+    mounted: Option<&Path>,
+) -> Result<(), CopyError> {
+    let folder = skills.join(component(name).map_err(CopyError::Source)?);
+    if let Err(error) = fs::create_dir(&folder) {
+        return Err(match error.kind() {
+            io::ErrorKind::AlreadyExists | io::ErrorKind::InvalidFilename => {
+                CopyError::Source(error)
+            }
+            _ => CopyError::Publish(error),
+        });
+    }
+    let result = copy_members(skill, name, &folder, mounted);
+    if result.is_err() {
+        remove_tree(&folder)?;
+    }
+    result
+}
+
+fn copy_members(
+    skill: &SkillListEntry,
+    name: &str,
     folder: &Path,
     mounted: Option<&Path>,
-) -> io::Result<()> {
+) -> Result<(), CopyError> {
+    let changed = || CopyError::Source(io::Error::other("the listed skill changed"));
     let shared;
     let source = if let Some(mount) = mounted
         && skill.place.is_none()
@@ -161,42 +219,63 @@ fn copy_skill(
             .as_str()
             .rsplit(['/', '\\'])
             .next()
-            .ok_or_else(|| io::Error::other("A shared skill has no folder name"))?;
-        shared = mount.join("skills").join(component(name)?);
+            .ok_or_else(changed)?;
+        shared = mount
+            .join("skills")
+            .join(component(name).map_err(CopyError::Source)?);
         &shared
     } else {
         Path::new(skill.folder_path.as_str())
     };
+    if real_path(source).map_err(CopyError::Source)? != source
+        || !skill.files.iter().any(|file| file.path.as_str() == ENTRY)
+    {
+        return Err(changed());
+    }
+    let mut buffer = vec![0; 64 * 1024];
     for file in &skill.files {
         let path = Path::new(file.path.as_str());
-        let RegularFileOpen::Opened(mut input) = open_regular_file(source, path)? else {
-            return Err(io::Error::other(format!(
-                "the skill file {} changed before copying",
-                path.display()
-            )));
-        };
+        let parent = path.parent().ok_or_else(changed)?;
+        let leaf = path.file_name().ok_or_else(changed)?;
+        let held = HeldFolder::open_beneath(source, parent)
+            .map_err(CopyError::Source)?
+            .ok_or_else(changed)?;
+        let (mut input, facts) = held
+            .open_regular_file(&source.join(parent), Path::new(leaf))
+            .map_err(CopyError::Source)?
+            .ok_or_else(changed)?;
+        if facts.size != file.size.get() {
+            return Err(changed());
+        }
         let destination = folder.join(path);
         fs::create_dir_all(destination.parent().expect("a copied file has a parent"))?;
         let mut output = File::create_new(destination)?;
-        if name != skill.name.as_str() && path == Path::new("SKILL.md") {
-            let mut text = String::new();
-            input.read_to_string(&mut text)?;
-            if split_front_matter(&text)
-                .map_err(io::Error::other)?
-                .is_none()
-            {
-                text.insert_str(0, "---\n---\n");
-            }
-            let edit = FrontMatterEdit::Set {
-                key: "name",
-                value: json!(name),
-            };
-            let rewritten = edit_front_matter(&text, &[edit], None).map_err(io::Error::other)?;
-            output.write_all(rewritten.as_bytes())?;
-        } else {
-            io::copy(&mut input, &mut output)?;
+        let mut remaining = facts.size;
+        if name != skill.name.as_str() && path == Path::new(ENTRY) {
+            let (header, offset) = edited_entry(&mut input, Some(name), None, None)
+                .map_err(|error| CopyError::Source(io::Error::other(error)))?;
+            let offset = offset.expect("a header-only edit preserves the original body");
+            remaining = remaining.checked_sub(offset).ok_or_else(changed)?;
+            input
+                .seek(SeekFrom::Start(offset))
+                .map_err(CopyError::Source)?;
+            output.write_all(header.as_bytes())?;
         }
-        output.set_permissions(input.metadata()?.permissions())?;
+        // Keep source read failures separate from failures writing the shared pack.
+        while remaining > 0 {
+            let count = usize::try_from(remaining.min(buffer.len() as u64))
+                .expect("a chunk fits the copy buffer");
+            input
+                .read_exact(&mut buffer[..count])
+                .map_err(CopyError::Source)?;
+            output.write_all(&buffer[..count])?;
+            remaining -= count as u64;
+        }
+        let permissions = input.metadata().map_err(CopyError::Source)?.permissions();
+        if file_facts_of(&input).map_err(CopyError::Source)? != facts {
+            return Err(changed());
+        }
+        output.set_permissions(permissions)?;
     }
     Ok(())
 }

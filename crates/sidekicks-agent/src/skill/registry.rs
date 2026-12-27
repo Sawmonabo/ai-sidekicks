@@ -487,17 +487,15 @@ impl Discovery {
                     None,
                 );
                 record.id = id;
-                match read_row(&record, providers) {
-                    Ok(mut row) => {
-                        let Ok(name) = FreeFormText::new(plugin.name.as_str().to_owned()) else {
-                            tracing::warn!(path=%folder.display(), "The plugin name exceeds the call form limit");
-                            continue;
-                        };
-                        row.origin = AgentDefinitionOrigin::Plugin;
-                        row.origin_provider = None;
-                        row.plugin_name = Some(name);
-                        self.entries.push(row);
-                    }
+                let Ok(name) = FreeFormText::new(plugin.name.as_str().to_owned()) else {
+                    tracing::warn!(
+                        path = %folder.display(),
+                        "The plugin name exceeds the call form limit"
+                    );
+                    continue;
+                };
+                match read_row(&record, providers, Some(name)) {
+                    Ok(row) => self.entries.push(row),
                     Err(error) => {
                         tracing::warn!(%error, path=%folder.display(), "Cannot read the plugin skill");
                     }
@@ -593,7 +591,7 @@ impl Discovery {
                     entry.project_visibility.clear();
                     entry
                 } else {
-                    match read_row(&record, providers) {
+                    match read_row(&record, providers, None) {
                         Ok(entry) => entry,
                         Err(error) => {
                             tracing::warn!(%error, path=%record.folder.display(), "Cannot read this skill folder");
@@ -626,7 +624,7 @@ impl Discovery {
                 record.orphaned = true;
                 self.writes.push(record.clone());
             }
-            self.entries.push(read_row(record, providers)?);
+            self.entries.push(read_row(record, providers, None)?);
         }
         Ok(())
     }
