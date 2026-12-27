@@ -33,8 +33,9 @@ use sidekicks_store::database::stored_column::{
 };
 use tokio_util::sync::CancellationToken;
 
+use super::errors::DefinitionRefusal;
 use super::library::{WorkflowLibrary, WorkflowLibraryError, layout_column};
-use super::store::{WorkflowDefinitionStore, WorkflowSaveAuthor};
+use super::store::{WorkflowDefinitionStore, WorkflowDefinitionStoreError, WorkflowSaveAuthor};
 use crate::engine::ports::PortError;
 use crate::packages::locks::CodeLocks;
 use crate::runs::record::column;
@@ -180,15 +181,24 @@ pub(crate) async fn import_definition(
         origin: WorkflowCreateOrigin::FileImport {},
         document,
     };
-    Ok(store
+    let mut author = author.clone();
+    author.cancel_before_queue = Some(cancel.clone().into());
+    match store
         .create_with_locks(
             super::store::mint_definition_id(),
             &create,
-            author,
+            &author,
             provider,
             locks,
         )
-        .await?)
+        .await
+    {
+        // This check carries the person's cancellation only, never an agent grant.
+        Err(WorkflowDefinitionStoreError::Refused(DefinitionRefusal::Expired(_))) => {
+            Err(HandlerError::Canceled)
+        }
+        result => result.map_err(HandlerError::from),
+    }
 }
 
 fn read_file(

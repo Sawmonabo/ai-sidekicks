@@ -197,7 +197,14 @@ impl CodePackages {
         for (node, program) in resolve {
             // The first new resolution starts staging and may install a runtime.
             // Once admitted, finish this save. Reused locks leave admission to the writer.
-            let _guard = self.cache_lock(program.runtime).lock().await;
+            let waiting = self.cache_lock(program.runtime).lock();
+            let _guard = match cancel.as_ref() {
+                Some(check) => check
+                    .prepare(waiting)
+                    .await
+                    .ok_or_else(|| DefinitionRefusal::Expired(crate::agent_tools::expired()))?,
+                None => waiting.await,
+            };
             crate::agent_tools::admit(cancel.take().as_ref())
                 .map_err(DefinitionRefusal::Expired)?;
             let entry = match self.lock_program(program).await {
@@ -222,7 +229,9 @@ impl CodePackages {
                 }
             };
             let bytes = json_utf8_byte_length(&entry).expect("a package lock writes as JSON");
-            if let Some(left) = (remaining + warning).checked_sub(bytes) {
+            // A retry restores the full warning reservation. Never spend a shorter
+            // warning's spare bytes on another node's permanent lock.
+            if let Some(left) = remaining.checked_sub(bytes.saturating_sub(warning)) {
                 remaining = left;
                 locks.insert(node.id.as_str().to_owned(), entry);
             }
@@ -275,7 +284,7 @@ impl CodePackages {
                 )
                 .await?;
                 LockedPackages::Uv {
-                    lock: read_lock(folder, "step.py.lock", cancel).await?,
+                    lock: read_lock(folder, "step.py.lock").await?,
                 }
             }
         };
@@ -302,7 +311,7 @@ impl CodePackages {
                 cancel,
             )
             .await?;
-            read_lock(folder, "bun.lock", cancel).await?
+            read_lock(folder, "bun.lock").await?
         };
         Ok(LockedPackages::Bun { lock })
     }
@@ -392,25 +401,17 @@ impl LockedPackages {
 
 // Keep the package manager's complete lock. It must still belong to the
 // original private staging directory when the read finishes.
-async fn read_lock(
-    folder: &StoredTree,
-    name: &'static str,
-    cancel: &CancellationToken,
-) -> io::Result<String> {
+async fn read_lock(folder: &StoredTree, name: &'static str) -> io::Result<String> {
     let folder = folder.clone();
     let path = folder.path().join(name);
-    let read = read_within_ceiling(&path, move |path| {
+    read_within_ceiling(&path, move |path| {
         let lock = FileSnapshot::read_isolated(folder.held()?, path, MAX_MESSAGE_BYTES)?
             .ok_or(io::ErrorKind::NotFound)?;
         folder.verify()?;
         String::from_utf8(lock.bytes)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-    });
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => Err(io::ErrorKind::Interrupted.into()),
-        result = read => result,
-    }
+    })
+    .await
 }
 
 /// Writes a manifest with no scripts or trust overrides. Fails on a write error.

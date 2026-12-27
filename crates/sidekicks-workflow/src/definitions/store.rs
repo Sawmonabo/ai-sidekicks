@@ -154,7 +154,7 @@ pub(crate) struct WorkflowSaveAuthor {
     pub(crate) device_id: DeviceId,
     /// Authorship is recorded with the version, outside its content hash.
     pub(crate) saved_by: WorkflowVersionSavedBy,
-    /// Only an agent save needs live authority at the library write.
+    /// An import or agent save stays cancelable until its first effect.
     pub(crate) cancel_before_queue: Option<AppendCancellation>,
 }
 
@@ -315,16 +315,21 @@ impl WorkflowDefinitionStore {
         let mut author = author.clone();
         let document = &request.document;
         let WorkflowCreateOrigin::Duplicate { copied_version_id } = request.origin else {
-            let references = self
-                .refuse_findings(
-                    &document.name,
-                    Some(&document.trigger),
-                    &document.nodes,
-                    &document.edges,
-                    document.pin_data.as_ref(),
-                    None,
-                )
-                .await?;
+            let validate = self.refuse_findings(
+                &document.name,
+                Some(&document.trigger),
+                &document.nodes,
+                &document.edges,
+                document.pin_data.as_ref(),
+                None,
+            );
+            let references = match &author.cancel_before_queue {
+                Some(check) => check
+                    .prepare(validate)
+                    .await
+                    .ok_or_else(|| DefinitionRefusal::Expired(crate::agent_tools::expired()))??,
+                None => validate.await?,
+            };
             let hash = hash_workflow_body(&references.bind(document))?;
             let first_version = FirstVersion {
                 name: &document.name,
