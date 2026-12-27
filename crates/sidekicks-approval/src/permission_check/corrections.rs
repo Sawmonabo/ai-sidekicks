@@ -1,5 +1,5 @@
-//! An approved edit is permission for the exact new subject once. It cannot turn off
-//! restrictions that no approval can lift.
+//! Check the exact edited subject before accepting and delivering the answer. A
+//! request for a new call without permission leaves authorization to that call.
 
 use std::sync::Arc;
 
@@ -55,11 +55,6 @@ impl PermissionCheck {
             syntax,
             command: command.to_owned(),
         };
-        if action.corrected_subject().is_none() {
-            return Ok(Some(
-                "The provider could not check a replacement command for this tool.",
-            ));
-        }
         Ok(
             read_command_line(&self.deps.shell_lines, &action, move |reader, line| {
                 review_command(reader, line, &forms, &git, |_| {}).refusal

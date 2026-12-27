@@ -11,7 +11,12 @@ import type {
 
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { ApprovalDraft } from "../answers.js";
-import { approvalAnswer, canApproveOnce, isApprovalAnswerable } from "../offer.js";
+import {
+  approvalAnswer,
+  canApproveOnce,
+  isApprovalAnswerable,
+  oneTimeAnswerLabel,
+} from "../offer.js";
 
 /** The owner these rows are contributed under. */
 export const APPROVAL_COMMAND_OWNER = "approval-card";
@@ -60,8 +65,9 @@ export function approvalCommandRows(input: ApprovalCommandInput): readonly Appro
       continue;
     }
     // Terminal approval requires the visible target and action on its card.
-    if (!record.terminal && canApproveOnce(input.draftFor?.(record.id).read())) {
-      rows.push(answerRow("approve", "Approve once", record));
+    const text = input.draftFor?.(record.id).read();
+    if (!record.terminal && canApproveOnce(text)) {
+      rows.push(answerRow("approve", oneTimeAnswerLabel(record, text), record));
     }
     rows.push(answerRow("reject", "Decline", record));
   }

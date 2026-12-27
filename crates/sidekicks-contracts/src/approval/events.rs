@@ -111,7 +111,8 @@ pub struct ApprovalResolvedPayload {
     )]
     #[schemars(with = "NonEmptyText")]
     pub decline_reason: Option<NonEmptyText>,
-    /// The corrected command or path, which is what runs; only on `approval.approved`.
+    /// The command or path the person requested on `approval.approved`. The original ask's
+    /// descriptor says whether the provider needs a new call for the replacement.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

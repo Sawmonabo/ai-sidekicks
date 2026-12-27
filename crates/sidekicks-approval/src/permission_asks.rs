@@ -31,6 +31,7 @@ use std::error::Error;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::future::BoxFuture;
+use sidekicks_contracts::approval::action::ApprovalEditFollowUp;
 use sidekicks_contracts::approval::{
     ApprovalDecision, ApprovalRequestId, ApprovalResolveRequest, ApprovalResolveResponse,
     RememberedScopeKind,
@@ -183,6 +184,7 @@ struct HeldAsk {
     /// The runtime binding at admission, checked again immediately before dispatch.
     provider: Option<RunProvider>,
     tool_call_id: Option<String>,
+    edit_follow_up: Option<ApprovalEditFollowUp>,
     correction_of: Option<ApprovalRequestId>,
     rule_scopes: Vec<RememberedScopeKind>,
     is_provider_flagged: bool,

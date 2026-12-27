@@ -128,6 +128,7 @@ pub(crate) fn describe_provider_ask(
                 && project_fits
                 && ask.rule_scopes.contains(&RememberedScopeKind::Project),
             editable: action.corrected_subject().is_some(),
+            edit_follow_up: ask.edit_follow_up,
             action: Some(action.clone()),
             // A tool named with no text is no tool name.
             tool_name: NonEmptyText::new(ask.tool_name.clone()),
@@ -151,6 +152,11 @@ pub(crate) fn rule_action(action: &ProviderAskAction) -> ToolCallActionKind {
 /// What a hook can identify from the call itself, before the provider proposes a rule.
 pub(crate) fn action_subject(action: &ProviderAskAction) -> Option<&str> {
     match action {
+        // A PowerShell command can be edited, but never matches a shell rule.
+        ProviderAskAction::Command {
+            syntax: CommandSyntax::PowerShell,
+            ..
+        } => None,
         ProviderAskAction::Network { host, .. } => Some(host),
         ProviderAskAction::Tool { tool_name } => Some(tool_name),
         _ => action.corrected_subject(),

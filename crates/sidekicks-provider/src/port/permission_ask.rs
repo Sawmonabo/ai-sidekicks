@@ -9,7 +9,7 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sidekicks_contracts::approval::action::ApprovalAction;
+use sidekicks_contracts::approval::action::{ApprovalAction, ApprovalEditFollowUp};
 use sidekicks_contracts::approval::{ApprovalRequestId, RememberedScopeKind};
 use sidekicks_contracts::mcp::server::{
     McpApprovalMode, McpServerBindingRef, McpServerName, McpToolName,
@@ -278,6 +278,8 @@ pub struct ProviderPermissionAsk {
     pub tool_call_id: Option<String>,
     /// The provider's prompt, where it sent one.
     pub prompt: Option<String>,
+    /// Set by the driver when a correction must go to a new call.
+    pub edit_follow_up: Option<ApprovalEditFollowUp>,
     /// The approved card whose corrected command or path this ask carries out, named by a driver
     /// whose provider takes no corrected input back and asks for the corrected one instead.
     pub correction_of: Option<ApprovalRequestId>,
@@ -323,7 +325,7 @@ pub const DECLINED_REFUSAL: &str = "The person declined this call.";
 /// rule in force that answered it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProviderPermissionAnswer {
-    /// The call may go on.
+    /// An unchanged call may go on. A correction follows the driver's original offer.
     Allow {
         /// Only an automatic note allowance requires the original memory grant at delivery.
         agent_notes: Option<Arc<AgentNoteGrant>>,
@@ -382,6 +384,17 @@ pub trait PermissionAskPort: Send + Sync {
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>>;
 }
 
+/// Ask for the corrected command or path without granting another call. Quoting as
+/// one JSON string preserves newlines and whitespace even on a one-line continuation.
+pub fn request_edited_call(edit: &str) -> String {
+    let quoted = serde_json::to_string(edit).expect("a string always serializes");
+    format!(
+        "The person requested a change. Leave the original action canceled. \
+         Submit a new call to the same tool under normal permission checks. \
+         Use this exact replacement, encoded as a JSON string: {quoted}"
+    )
+}
+
 impl ProviderAskAction {
     /// Which parser owns this command, including when its approval is reopened.
     pub fn command_syntax(&self) -> Option<CommandSyntax> {
@@ -427,16 +440,7 @@ impl ProviderAskAction {
     /// or a change's one path; `None` for any other action, which takes no correction.
     pub fn corrected_subject(&self) -> Option<&str> {
         match self {
-            Self::Command {
-                syntax: CommandSyntax::Shell,
-                command,
-            } => Some(command),
-            // Native permission rules checked the original. The provider does not
-            // confirm a second PowerShell policy check on a substituted input.
-            Self::Command {
-                syntax: CommandSyntax::PowerShell,
-                ..
-            } => None,
+            Self::Command { command, .. } => Some(command),
             Self::FileRead { path } => Some(path),
             Self::Search { path, .. } => path.as_deref(),
             Self::FileChange { paths } => match paths.as_slice() {

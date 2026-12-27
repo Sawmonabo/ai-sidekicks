@@ -37,6 +37,7 @@ impl HeldAsk {
             mcp_tool: ask.mcp_tool.clone().map(Box::new),
             provider: None,
             tool_call_id: ask.tool_call_id.clone(),
+            edit_follow_up: ask.edit_follow_up,
             correction_of: ask.correction_of,
             command_rule: ask.command_rule.clone(),
             rule_scopes: ask.rule_scopes.clone(),
@@ -58,6 +59,7 @@ impl HeldAsk {
             && self.session_id == other.session_id
             && self.tool_call_id == other.tool_call_id
             && self.correction_of == other.correction_of
+            && self.edit_follow_up == other.edit_follow_up
             && self.action == other.action
             && self.input_digest.is_some()
             && self.input_digest == other.input_digest
@@ -359,6 +361,7 @@ fn matches_offer(
     allows_replay(ask)
         && card.input_digest.as_ref() == digest
         && (digest.is_some() || ask.mcp_tool.is_none())
+        && ask.edit_follow_up == card.resource_descriptor.edit_follow_up
         && ask.command_rule == card.resource_descriptor.command_rule
         && (!card.standing_allow_offered || !ask.rule_scopes.is_empty())
         && (!card.project_scope_offered || ask.rule_scopes.contains(&RememberedScopeKind::Project))

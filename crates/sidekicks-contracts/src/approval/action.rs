@@ -7,6 +7,16 @@ use serde::{Deserialize, Serialize};
 use crate::mcp::server::McpServerBindingRef;
 use crate::provider::tool_call::ToolCallActionKind;
 
+/// How a provider asks for a corrected subject when it must decline the original call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ApprovalEditFollowUp {
+    /// The provider must authorize the new call independently.
+    CheckAgain,
+    /// One exact match on the original turn may use the approved correction.
+    MatchApproved,
+}
+
 /// What an ask would do and to what, each target whole as the driver read it from the provider's
 /// ask.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

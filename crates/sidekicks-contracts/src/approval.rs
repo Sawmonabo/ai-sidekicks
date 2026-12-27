@@ -323,8 +323,7 @@ macro_rules! approval_resolve_request {
 approval_resolve_request! {
     /// An approval.
     Approved {
-        /// The command or path as the person changed it on the card before approving: what goes
-        /// back to the provider and what the row records as having run.
+        /// The requested replacement. Execution is recorded by the tool's own events.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -864,6 +863,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ReviewerDenialId>(),
         Definition::read::<holder::ApprovalHolder>(),
         Definition::read::<action::ApprovalAction>(),
+        Definition::read::<action::ApprovalEditFollowUp>(),
         Definition::read::<ApprovalCategory>(),
         Definition::read::<ApprovalState>(),
         Definition::read::<ApprovalDecision>(),

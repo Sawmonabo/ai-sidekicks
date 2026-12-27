@@ -15,6 +15,7 @@ use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::id::SessionId;
 
 use crate::driver::idle_sleep::KeptSchedule;
+use crate::port::permission_ask::request_edited_call;
 
 /// A held lead's continue: the lead, what was asked and answered while no process held the
 /// session, and the timed fires that came due meanwhile and never ran.
@@ -278,16 +279,16 @@ pub fn compose_continuation_text(
                 );
                 let answered = match decision {
                     ApprovalDecision::Approved => edited_action.as_ref().map_or_else(
-                        || "approved it".to_owned(),
-                        |edited| format!("approved it, changed to: {}", one_line(edited)),
+                        || "The person approved it".to_owned(),
+                        |edited| request_edited_call(edited),
                     ),
                     ApprovalDecision::Rejected => decline_reason.as_ref().map_or_else(
-                        || "declined it".to_owned(),
-                        |reason| format!("declined it: {}", one_line(reason)),
+                        || "The person declined it".to_owned(),
+                        |reason| format!("The person declined it: {}", one_line(reason)),
                     ),
                 };
                 format!(
-                    "{asker} asked to approve {} The person {}",
+                    "{asker} asked to approve {} {}",
                     sentence(&asked),
                     sentence(&answered)
                 )

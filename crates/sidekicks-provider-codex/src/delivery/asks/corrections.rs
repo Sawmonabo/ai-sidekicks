@@ -10,7 +10,9 @@ use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::port::permission_ask::{ProviderAskAction, ProviderPermissionAnswer};
+use sidekicks_provider::port::permission_ask::{
+    ProviderAskAction, ProviderPermissionAnswer, request_edited_call,
+};
 use sidekicks_provider::record_readers::read_non_empty_string;
 use sidekicks_std::mutex_lock::lock;
 
@@ -115,7 +117,12 @@ impl CodexAskHandOff {
                 correction: Some(edit),
                 ..
             } => {
-                let text = if matches!(held.action, ProviderAskAction::Command { .. }) {
+                let permission = held
+                    .correction_key(&edit.edited_action)
+                    .map(|key| (key, edit.approval_request_id));
+                let text = if permission.is_none() {
+                    request_edited_call(&edit.edited_action)
+                } else if matches!(held.action, ProviderAskAction::Command { .. }) {
                     format!(
                         "The person changed this command before approving it. Run this instead: {}",
                         edit.edited_action
@@ -126,9 +133,6 @@ impl CodexAskHandOff {
                         edit.edited_action
                     )
                 };
-                let permission = held
-                    .correction_key(&edit.edited_action)
-                    .map(|key| (key, edit.approval_request_id));
                 (text, CodexSteerContent::Correction, permission)
             }
             _ => return Ok(()),

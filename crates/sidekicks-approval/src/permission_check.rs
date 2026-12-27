@@ -21,6 +21,7 @@ use std::io;
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
+use sidekicks_contracts::approval::action::ApprovalEditFollowUp;
 use sidekicks_contracts::approval::holder::ApprovalHolder;
 use sidekicks_contracts::approval::{
     ApprovalCategory, ApprovalScope, ApprovalState, RememberedRuleSense,
@@ -323,8 +324,9 @@ impl PermissionCheck {
         {
             return Ok(ProviderAskVerdict::Allowed);
         }
-        if let (Some(approval_request_id), Some(corrected_subject)) =
-            (ask.correction_of, ask.action.corrected_subject())
+        if ask.edit_follow_up == Some(ApprovalEditFollowUp::MatchApproved)
+            && let (Some(approval_request_id), Some(corrected_subject)) =
+                (ask.correction_of, ask.action.corrected_subject())
         {
             // A taken-back ask never spends the one use.
             refuse_withdrawn(withdrawal)?;
@@ -641,6 +643,7 @@ impl PermissionCheck {
                         standing_allow_offered,
                         project_scope_offered: false,
                         editable: false,
+                        edit_follow_up: None,
                         action: Some(ask.action),
                         tool_name,
                         tool_server: ask.tool_server,

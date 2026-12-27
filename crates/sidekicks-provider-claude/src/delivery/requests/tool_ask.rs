@@ -6,10 +6,12 @@
 use std::sync::Arc;
 
 use serde_json::Value;
+use sidekicks_contracts::approval::action::ApprovalEditFollowUp;
 use sidekicks_contracts::place::Place;
 use sidekicks_policy::ask_rule::CommandPattern;
 use sidekicks_provider::port::permission_ask::{
-    AgentNoteGrant, CommandRuleOffer, ProviderPermissionAsk, ProviderPermissionAskWithdrawal,
+    AgentNoteGrant, CommandRuleOffer, CommandSyntax, ProviderPermissionAsk,
+    ProviderPermissionAskWithdrawal,
 };
 
 use super::answers::{
@@ -93,7 +95,10 @@ impl ClaudeInboundRequests {
         } else {
             None
         };
+        let edit_follow_up = (reading.action.command_syntax() == Some(CommandSyntax::PowerShell))
+            .then_some(ApprovalEditFollowUp::CheckAgain);
         let held = HeldRequest::Ask(ClaudeHeldAsk {
+            edit_follow_up,
             suggestions,
             input: input.clone(),
             editable_member: reading.editable_member,
@@ -166,6 +171,7 @@ impl ClaudeInboundRequests {
             is_asked_by_rule: reading.is_asked_by_rule,
             tool_call_id: tool_call_id.clone(),
             prompt,
+            edit_follow_up,
             correction_of: None,
         };
         let tables = Arc::clone(&self.tables);

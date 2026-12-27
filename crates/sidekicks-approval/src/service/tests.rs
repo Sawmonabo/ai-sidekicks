@@ -270,6 +270,7 @@ impl ApprovalFixture {
                         "standingAllowOffered": true,
                         "projectScopeOffered": false,
                         "editable": true,
+                        "editFollowUp": "matchApproved",
                     })),
                 },
                 ApprovalRequestOrigin::default(),

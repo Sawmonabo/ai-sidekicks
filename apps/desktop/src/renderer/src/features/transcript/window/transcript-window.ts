@@ -203,7 +203,10 @@ class WindowAccumulation {
   readonly #workflowStarts = new Map<string, number>();
   // A file edit may reuse an id before the previous background command ends.
   readonly #commandOpenings = new Map<string, number>();
-  readonly #callByApproval = new Map<string, { position: number; requestEventId: string }>();
+  readonly #callByApproval = new Map<
+    string,
+    { position: number; requestEventId: string; needsNewCall: boolean }
+  >();
   readonly #blockPositions = new Map<string, number>();
   readonly #replyIndex = new ReplyIndex();
   #supersededRowIds: ReadonlySet<string> = new Set<string>();
@@ -456,7 +459,11 @@ class WindowAccumulation {
         return row;
       const position = this.#sessionTools.positionOf(callKey(row, row.runId, request.toolCallId));
       if (position !== undefined)
-        this.#callByApproval.set(request.approvalRequestId, { position, requestEventId: row.id });
+        this.#callByApproval.set(request.approvalRequestId, {
+          position,
+          requestEventId: row.id,
+          needsNewCall: request.resourceDescriptor?.["editFollowUp"] !== undefined,
+        });
       return row;
     }
     if (row.type === "approval.reviewer.denied") {
@@ -536,9 +543,18 @@ class WindowAccumulation {
         {
           ...opening,
           toolSourceIds: { ...opening.toolSourceIds, "approval.requested": call.requestEventId },
-          ...(editedAction !== undefined
+          // A requested follow-up has its own tool row if the provider actually makes it.
+          ...(editedAction !== undefined && !call.needsNewCall
             ? { editedAction }
-            : { toolDecision: { kind: "declined" as const, reason: declineReason } }),
+            : {
+                toolDecision: {
+                  kind: "declined" as const,
+                  reason:
+                    editedAction === undefined
+                      ? declineReason
+                      : `Change requested · ${editedAction}`,
+                },
+              }),
         },
         row,
       );

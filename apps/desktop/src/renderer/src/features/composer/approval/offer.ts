@@ -9,6 +9,7 @@ import {
   APPROVAL_REQUEST_CANCELED_CODE,
   APPROVAL_RULE_NOT_KEPT_CODE,
   type ApprovalDecision,
+  type ApprovalEditFollowUp,
   type ApprovalProjectionRow,
   type ApprovalResolveRequest,
   type RememberedScope,
@@ -51,6 +52,17 @@ export function editableTarget(record: ApprovalProjectionRow): string | undefine
 export function canApproveOnce(text: AnswerText | undefined): boolean {
   const value = text?.editedAction;
   return value === undefined || (value.trim() !== "" && !value.includes("\0"));
+}
+
+/** The person can request an edit even when the new call needs its own permission. */
+export function oneTimeAnswerLabel(
+  record: ApprovalProjectionRow,
+  text: AnswerText | undefined,
+): string {
+  return text?.editedAction !== undefined &&
+    record.resourceDescriptor["editFollowUp"] === ("checkAgain" satisfies ApprovalEditFollowUp)
+    ? "Request change"
+    : "Approve once";
 }
 
 /** A missing, canceled or previously answered ask is closed. A failed rule still took the answer. */

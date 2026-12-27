@@ -79,7 +79,11 @@ interface ApprovalRequestedPayload {
   // Spec-010 §Required Behavior)
   requestedBy: string;
   // audit-grade target (Spec-010 §Interfaces And Contracts); on a provider permission ask it also
-  // holds the ask's tool name and the provider's own prompt text, where sent
+  // holds the ask's tool name and the provider's own prompt text, where sent.
+  // On an editable ask, editable is true. The driver sets editFollowUp only when
+  // editing requires a new call. "checkAgain" requires ordinary authorization.
+  // "matchApproved" permits one exact, confirmed match on the same turn.
+  // Without editFollowUp, the live call accepts the checked replacement directly.
   resourceDescriptor: Record<string, unknown>;
   // present when the request originates from a provider permission ask (Claude Code's can_use_tool
   // for any tool but its question tool, or a Codex approval request), which it records once: the
@@ -122,9 +126,8 @@ interface ApprovalResolvedPayload {
   // on `approval.rejected` only, the words the person typed on `Decline`'s optional line, which go
   // back to the agent, so a resend and a rebuild hand and restore the words the answer carried
   declineReason?: string;
-  // on `approval.approved` only, the command or path the person corrected on the card: the one
-  // action the approval covers, which the permission check lets run once, on the card's own run
-  // (local-sqlite-schema.md §Approval Tables)
+  // On `approval.approved` only, the exact replacement the person requested.
+  // Execution belongs to the tool's own events. A new call has its own row.
   editedAction?: string;
 }
 interface ApprovalCanceledPayload {
@@ -243,9 +246,8 @@ interface ApprovalResolveRequest {
   // that raised it (a workflow command step keeps it with the step's failure); absent sends a bare
   // decline. Only on a `rejected` decision (schema-refined).
   declineReason?: string;
-  // The command or path as the person edited it on the card before answering; it is what goes back
-  // with the answer and what the row then records as having run. Absent when the shown text was
-  // answered as it stood. Only on an `approved` decision (schema-refined).
+  // The exact edited command or path. Omit for an unchanged subject. Only on an
+  // `approved` decision without a remembered rule. The client cannot set editFollowUp.
   editedAction?: string;
   auditMetadata?: Record<string, unknown>;
   // Minted by the answering client and echoed on the `approval.approved` / `approval.rejected`
@@ -285,8 +287,8 @@ type PermissionCheckResponse =
 // D-009-17 semantics, by what asks:
 // - providerAsk (no Cedar): policyAllow = the daemon's designed answer, and no level answers an
 //   ask in the reviewer's place; denied = a designed refusal or a session block rule
-//   in force on the subject; approved = the person approved the card whose corrected command or
-//   path this ask carries out, on the card's own run, taken once (`approval_correction_uses`);
+//   in force on the subject; approved = the driver confirmed a matchApproved correction
+//   for this exact ask on the original run and turn, taken once (`approval_correction_uses`);
 //   rememberedRule = a session allow in force on the subject, where a standing allow may stand;
 //   pendingApproval = the card was raised and recorded before the check returned.
 // - toolCall (no Cedar): the read gate (`session_list`, `session_search`, `session_options`,
@@ -325,7 +327,7 @@ interface ApprovalListResponse {
     category: ApprovalCategory;
     scope: string;
     // requested resource (Spec-010 §Interfaces And Contracts), the action aside, which `action`
-    // carries
+    // carries. Retains editable and any editFollowUp from the original request.
     resourceDescriptor: Record<string, unknown>;
     // What the card shows, derived by the daemon from the request row, so the card's hook reads
     // them here and never from the event stream.

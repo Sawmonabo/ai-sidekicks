@@ -276,6 +276,7 @@ impl ClaudeInboundRequests {
                 (compose_elicitation_result(&form.params, &reply), None)
             }
             (HeldRequest::Ask(ask), ProviderRequestAnswer::Permission(answer)) => {
+                let answer = ask.native_answer(answer);
                 if let ProviderPermissionAnswer::Allow {
                     agent_notes: Some(grant),
                     ..

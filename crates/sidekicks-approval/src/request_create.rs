@@ -5,6 +5,7 @@
 //! pairing cannot route another ask's answer.
 
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::approval::action::ApprovalEditFollowUp;
 use sidekicks_contracts::approval::holder::ApprovalHolder;
 use sidekicks_contracts::approval::{ApprovalCategory, ApprovalScope};
 use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
@@ -45,6 +46,13 @@ pub struct ApprovalResourceDescriptor {
     pub(crate) project_scope_offered: bool,
     /// Whether the person may correct the command or path before approving it.
     pub(crate) editable: bool,
+    /// A correction requires a separate call. The client cannot choose how it is checked.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "sidekicks_contracts::wire::present"
+    )]
+    pub(crate) edit_follow_up: Option<ApprovalEditFollowUp>,
     /// What the provider's held call would do, whole, which the card shows and a rule names the
     /// kind of.
     #[serde(

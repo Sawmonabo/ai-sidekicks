@@ -35,7 +35,13 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
 import { RunningCommandsContext } from "#renderer/store/session/commands.js";
-import { approvalAnswer, canApproveOnce, editableTarget, isApprovalAnswerable } from "../offer.js";
+import {
+  approvalAnswer,
+  canApproveOnce,
+  editableTarget,
+  isApprovalAnswerable,
+  oneTimeAnswerLabel,
+} from "../offer.js";
 import type { ApprovalDraft } from "../answers.js";
 import { approvalSummaryLine, type ApprovalPlace } from "../summary.js";
 import {
@@ -318,7 +324,11 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
               />
             ) : null}
             <ScopedAnswer
-              label={record.terminal ? TERMINAL_ANSWERS[record.terminal.action] : "Approve once"}
+              label={
+                record.terminal
+                  ? TERMINAL_ANSWERS[record.terminal.action]
+                  : oneTimeAnswerLabel(record, text)
+              }
               faceClassName={`${ANSWER_FACE_CLASS} meridian-accent-fill`}
               answerName="approve-once"
               isDisabled={props.isResolving || !canApprove}

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use futures::future::try_join_all;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::approval::RememberedScopeKind;
+use sidekicks_contracts::approval::action::ApprovalEditFollowUp;
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::question::{QuestionAnswer, QuestionPrompt};
 use sidekicks_ipc::domain_error::DomainError;
@@ -22,7 +23,7 @@ use sidekicks_provider::driver::question_answers::{
     QUESTION_UNSHOWN_REASON, read_question_answer_texts,
 };
 use sidekicks_provider::port::permission_ask::{
-    DECLINED_REFUSAL, ProviderAnswerRule, ProviderPermissionAnswer,
+    DECLINED_REFUSAL, ProviderAnswerRule, ProviderPermissionAnswer, request_edited_call,
 };
 use sidekicks_provider::port::repository_reader::{RepositoryReader, RepositoryReading};
 use sidekicks_provider::port::session_rules::SessionRulePort;
@@ -73,6 +74,8 @@ pub(crate) struct ClaudeHeldAsk {
     pub(crate) suggestions: Vec<Value>,
     /// The member read for the card, never inferred from unrelated fields in the input.
     pub(crate) editable_member: Option<&'static str>,
+    /// Whether editing requires another call, captured at admission.
+    pub(super) edit_follow_up: Option<ApprovalEditFollowUp>,
     /// The call's tool-use id, whose command's window a refusal closes.
     pub(crate) tool_use_id: Option<String>,
 }
@@ -177,6 +180,28 @@ pub(crate) fn compose_pre_tool_use_allow(updated_input: Option<Map<String, Value
         output.insert("updatedInput".to_owned(), Value::Object(updated_input));
     }
     json!({"hookSpecificOutput": output})
+}
+
+impl ClaudeHeldAsk {
+    /// A replacement in `allow.updatedInput` does not establish a new native
+    /// authorization. Decline through the ordinary channel, including capture cleanup.
+    pub(super) fn native_answer(
+        &self,
+        answer: ProviderPermissionAnswer,
+    ) -> ProviderPermissionAnswer {
+        if self.edit_follow_up == Some(ApprovalEditFollowUp::CheckAgain)
+            && let ProviderPermissionAnswer::Allow {
+                correction: Some(edit),
+                ..
+            } = &answer
+        {
+            return ProviderPermissionAnswer::Refuse {
+                reason: Some(request_edited_call(&edit.edited_action)),
+                made_rule: None,
+            };
+        }
+        answer
+    }
 }
 
 /// The ask's answer in Claude Code's own words: an allow hands back the call's input, with the
@@ -407,6 +432,7 @@ mod tests {
             suggestions: Vec::new(),
             input: Map::new(),
             editable_member: Some("command"),
+            edit_follow_up: None,
             tool_use_id: None,
         };
         let refusal = ProviderPermissionAnswer::Refuse {

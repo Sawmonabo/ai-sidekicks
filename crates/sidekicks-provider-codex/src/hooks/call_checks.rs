@@ -440,6 +440,7 @@ impl CodexCallChecks {
                 is_asked_by_rule: false,
                 tool_call_id: input.tool_use_id.clone(),
                 prompt: None,
+                edit_follow_up: None,
                 correction_of: None,
             })
             .await;

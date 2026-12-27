@@ -50,11 +50,15 @@ export class ApprovalDraft {
   }
 
   #update(text: AnswerText): void {
-    const wasAllowed = canApproveOnce(this.#text);
+    const previous = this.#text;
     this.#text = text;
     this.#revision += 1;
     this.#changes.emit();
-    if (wasAllowed !== canApproveOnce(text)) this.#offerChanged?.();
+    if (
+      canApproveOnce(previous) !== canApproveOnce(text) ||
+      (previous.editedAction === undefined) !== (text.editedAction === undefined)
+    )
+      this.#offerChanged?.();
   }
 }
 
@@ -105,7 +109,7 @@ class ApprovalAnswers {
     let draft = this.#drafts.get(id);
     if (!draft) {
       draft = new ApprovalDraft(() => {
-        // The palette only needs to redraw when its Approve once row changes.
+        // Only a change in availability or answer label needs a new palette row.
         this.#answers = { ...this.#answers };
         this.#changes.emit();
       });

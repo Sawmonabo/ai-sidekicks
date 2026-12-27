@@ -15,13 +15,14 @@
 //!   again and the run's continue, and its run's hold is reconciled before the answer returns.
 //! - An approval marks the session's working folder stale once it commits, since work the person
 //!   has not seen may land there; a decline and a cancel mark nothing.
-//! - An approval that corrected the command or path records the corrected words with the answer,
-//!   and the provider ask that carries them out takes the correction once, in a guarded write. A
-//!   decline records the person's words with the answer, so a resend hands its provider the same.
+//! - Each edit records the requested words. Only a matching follow-up offered as a one-use
+//!   approval can claim it in a guarded write. A decline records the person's words with the
+//!   answer, so a resend hands its provider the same.
 
 use std::error::Error;
 use std::sync::Arc;
 
+use sidekicks_contracts::approval::action::ApprovalEditFollowUp;
 use sidekicks_contracts::approval::events::{ApprovalRequestedPayload, ApprovalResolvedPayload};
 use sidekicks_contracts::approval::holder::ApprovalHolder;
 use sidekicks_contracts::approval::{
@@ -637,6 +638,8 @@ impl ApprovalService {
             return Ok(false);
         };
         let is_carried_out_here = stored.state == ApprovalState::Approved
+            && stored.resource_descriptor.edit_follow_up
+                == Some(ApprovalEditFollowUp::MatchApproved)
             && stored.holder.run_id() == Some(run_id)
             && stored
                 .resolution

@@ -310,6 +310,7 @@ impl StoredApprovalRequest {
                 standing_allow_offered: false,
                 project_scope_offered: false,
                 editable: false,
+                edit_follow_up: None,
                 action: None,
                 tool_name: None,
                 tool_server: None,

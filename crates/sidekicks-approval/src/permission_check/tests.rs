@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use rstest::rstest;
 use serde_json::json;
+use sidekicks_contracts::approval::action::ApprovalEditFollowUp;
 use sidekicks_contracts::approval::holder::ApprovalHolder;
 use sidekicks_contracts::approval::{
     ApprovalCategory, ApprovalDecision, ApprovalRequestId, ApprovalResolveRequest,
@@ -119,6 +120,9 @@ impl CheckFixture {
                 .map(|command| CommandRuleOffer::Exact {
                     project_prefix: Some(command.to_owned()),
                 }),
+            edit_follow_up: action
+                .corrected_subject()
+                .map(|_| ApprovalEditFollowUp::MatchApproved),
             action,
             rule_scopes: vec![RememberedScopeKind::Session, RememberedScopeKind::Project],
             is_provider_flagged: false,

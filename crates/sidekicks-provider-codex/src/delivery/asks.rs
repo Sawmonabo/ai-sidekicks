@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use serde_json::{Map, Value};
+use sidekicks_contracts::approval::action::ApprovalEditFollowUp;
 use sidekicks_contracts::approval::{ApprovalRequestId, RememberedScopeKind};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::question::QuestionClose;
@@ -581,6 +582,13 @@ impl CodexAskHandOff {
             return refuse("Codex withdrew this approval.".to_owned());
         };
         let correction_of = self.take_correction(session_id, &held.details);
+        let edit_follow_up = action.corrected_subject().map(|_| {
+            if held.details.context.is_some() {
+                ApprovalEditFollowUp::MatchApproved
+            } else {
+                ApprovalEditFollowUp::CheckAgain
+            }
+        });
         // A file approval names only an item. Include the actual change when matching
         // its card after a restart, even if the provider reuses that item id.
         let change = if matches!(action, ProviderAskAction::FileChange { .. }) {
@@ -614,6 +622,7 @@ impl CodexAskHandOff {
             .map(str::to_owned);
         let tool_call_id = read_non_empty_string(&params, "itemId").map(str::to_owned);
         let ask = ProviderPermissionAsk {
+            edit_follow_up,
             agent_notes: None,
             // Codex still asked after applying its native mode, or supplied no identity.
             is_provider_flagged: request.method == CodexRoutedMethod::ElicitationRequest
