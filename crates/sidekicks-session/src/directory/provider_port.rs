@@ -33,8 +33,8 @@ use sidekicks_mcp::binding::session_tool_servers::{
 use sidekicks_mcp::status::McpServerStatusTracker;
 use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::session_control::{
-    CreateSessionParams, DriverResumeResult, ProviderTurnAnswer, RequestedEffort, ResumedRunAnswer,
-    SessionAccountPin, SessionToolServer, SubagentPolicy,
+    CreateSessionParams, DriverResumeResult, ProviderTurnAnswer, RequestedEffort, ResumedBinding,
+    ResumedRunAnswer, SessionAccountPin, SessionToolServer, SubagentPolicy,
 };
 use sidekicks_provider::driver::{
     AccountFoldersError, ProviderAccountReader, ProviderDescriptorLookup,
@@ -327,7 +327,7 @@ pub struct SessionDirectoryProviderPortDeps {
 /// Reconciles live runs before the directory publishes a driver-initiated relaunch.
 pub type RelaunchRuns = Arc<
     dyn Fn(
-            SessionId,
+            ResumedBinding,
             ProviderId,
             Vec<ResumedRunAnswer>,
         ) -> BoxFuture<'static, Result<(), Box<dyn Error + Send + Sync>>>
@@ -700,9 +700,16 @@ impl SessionDirectoryProviderPort {
         } else {
             runs
         };
-        if !runs.is_empty()
-            && let Err(error) =
-                (self.deps.resumed_runs)(session_id, predecessor.provider_name.clone(), runs).await
+        // A resumed process can hold early frames even when no run needs a comparison.
+        if let Err(error) = (self.deps.resumed_runs)(
+            ResumedBinding {
+                session_id,
+                binding_id: binding_id.clone(),
+            },
+            predecessor.provider_name.clone(),
+            runs,
+        )
+        .await
         {
             if let Some((opened_id, _)) = opened {
                 self.deps.binding_cursors.forget_binding(&opened_id);

@@ -25,7 +25,7 @@ use sidekicks_provider::driver::run_control::{FindTakenMessagesParams, TakenMess
 use sidekicks_provider::driver::session_control::{
     CloseSessionParams, CreateSessionParams, DriverResumeResult, MoveSessionToForkParams,
     MoveSessionToForkResult, ProviderBuildChange, ProviderSessionHandle, PurgeSessionParams,
-    ResumeSessionParams,
+    ResumeSessionParams, ResumedBinding, ResumedRequests, ResumedRunHalt,
 };
 use sidekicks_provider::port::tool_server_route::ToolServerOwner;
 use sidekicks_provider::record_readers::filter_non_empty;
@@ -172,14 +172,7 @@ impl CodexDriver {
             .await;
         }
         let answer_steer = established.take_answer_steer();
-        let compare =
-            matches!(&resumed.result, DriverResumeResult::Resumed { runs, .. } if !runs.is_empty());
-        let opened = Box::pin(
-            parts
-                .establishment
-                .open(*established, prior_emitted, compare),
-        )
-        .await;
+        let opened = Box::pin(parts.establishment.open(*established, prior_emitted, true)).await;
         let inbound = opened.record.inbound.clone();
         claim.install(inbound.clone());
         self.spawn_session_task(parts, opened);
@@ -584,19 +577,41 @@ impl CodexDriver {
         }
     }
 
+    /// The same session actor that holds the notifications owns the interrupt.
+    pub(crate) async fn halt_resumed_run(
+        &self,
+        halt: ResumedRunHalt,
+    ) -> Result<ResumedRequests, DriverError> {
+        let session_id = halt.binding.session_id;
+        let run_id = halt.run_id;
+        let parts = self.parts()?;
+        let inbound = parts.slots.require_live(session_id)?;
+        let (connection, interrupted) = call_codex_session(&inbound, |reply| {
+            CodexSessionCall::HaltResumed { halt, reply }
+        })
+        .await??;
+        Ok(ResumedRequests {
+            interrupted,
+            ..parts
+                .hand_off
+                .retained_requests(session_id, run_id, &connection)
+        })
+    }
+
     /// Releases the session's pending notifications after every resumed run has been compared.
     pub(crate) async fn release_resumed_deliveries(
         &self,
-        session_id: SessionId,
+        binding: ResumedBinding,
         written_items: WrittenItems,
     ) -> Result<(), DriverError> {
-        let inbound = self.sessions.slots.require_live(session_id)?;
+        let inbound = self.sessions.slots.require_live(binding.session_id)?;
         call_codex_session(&inbound, |reply| CodexSessionCall::ReleaseResumed {
+            binding_id: binding.binding_id,
             written_items,
             reply,
         })
         .await?
-        .map_err(|error| DriverError::Internal(Box::new(error)))
+        .map_err(DriverError::from)
     }
 
     /// Compares this run against its own thread on the resumed service.

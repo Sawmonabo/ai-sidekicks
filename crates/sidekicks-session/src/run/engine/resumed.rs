@@ -13,7 +13,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_provider::driver::session_control::ProviderTurnAnswer;
+use sidekicks_provider::driver::session_control::{ProviderTurnAnswer, ResumedRequests};
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -96,7 +96,7 @@ impl RunEngine {
     pub async fn recovery_wait_write(
         &self,
         run_id: RunId,
-        interrupted: bool,
+        retained: &ResumedRequests,
     ) -> Result<RunWriteCompanions, RunEngineError> {
         let mut write = RunWriteCompanions::default();
         crate::questions::run_end::settle_held_requests(
@@ -104,11 +104,12 @@ impl RunEngine {
             &self.plan_holds,
             &self.held_choice_answers,
             run_id,
-            if interrupted {
+            if retained.interrupted {
                 RunState::Interrupted
             } else {
                 RunState::Failed
             },
+            Some(&retained.questions),
             &mut write,
         )
         .await?;

@@ -5,6 +5,7 @@ use std::error::Error;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
@@ -16,8 +17,8 @@ use sidekicks_provider::driver::session_control::ResumedRunAnswer;
 pub struct ResumedRuns {
     /// The session.
     pub session_id: SessionId,
-    /// Whether a process resumed. A deferred resume leaves no running conversation to compare.
-    pub has_process: bool,
+    /// The returned binding. A deferred resume leaves no running conversation to compare.
+    pub binding_id: Option<RuntimeBindingId>,
     /// The provider's answer for each run the resume named, lead and children alike, in the
     /// provider's order.
     pub runs: Vec<ResumedRunAnswer>,

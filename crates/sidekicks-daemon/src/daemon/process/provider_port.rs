@@ -138,7 +138,7 @@ pub(crate) fn build_provider_port(
     let port = Arc::new(SessionDirectoryProviderPort::new(
         SessionDirectoryProviderPortDeps {
             homes,
-            resumed_runs: Arc::new(move |session_id, provider, runs| {
+            resumed_runs: Arc::new(move |binding, provider, runs| {
                 let registry = resume_registry.upgrade();
                 let ingress = ingress.upgrade();
                 async move {
@@ -151,9 +151,9 @@ pub(crate) fn build_provider_port(
                         .take_resumed_runs(
                             driver,
                             ResumedRuns {
-                                session_id,
+                                session_id: binding.session_id,
                                 runs,
-                                has_process: true,
+                                binding_id: Some(binding.binding_id),
                             },
                         )
                         .await

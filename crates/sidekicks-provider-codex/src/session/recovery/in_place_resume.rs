@@ -12,7 +12,9 @@ use std::sync::Arc;
 
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_provider::driver::session_control::DriverResumeResult;
+use sidekicks_provider::driver::session_control::{
+    DriverResumeResult, ProviderTurnAnswer, ResumedRunAnswer,
+};
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -33,7 +35,9 @@ use crate::session::inbound::{CodexSessionCall, CodexSessionInbound, CodexSessio
 use crate::session::lifecycle_call::{
     CodexLifecycleCall, call_codex_lifecycle, let_go_codex_session_record,
 };
-use crate::session::owed_turn_ends::{end_owed_codex_helper_turn, end_owed_codex_turns};
+use crate::session::owed_turn_ends::{
+    end_owed_codex_helper_turn, end_owed_codex_turns, read_codex_listed_turn,
+};
 use crate::session::slots::{CodexRecoveryGeneration, CodexSessionClaim};
 use crate::session::state::CodexSessionRecord;
 use crate::transport::connection::CodexAppServerConnection;
@@ -258,12 +262,6 @@ pub(crate) async fn resume_codex_session_in_place(
     if resumed.outcome.kept_refusal.is_some() {
         return (resumed.outcome, resumed.routed);
     }
-    let compares = |result: &DriverResumeResult| matches!(result, DriverResumeResult::Resumed { runs, .. } if !runs.is_empty());
-    let comparing =
-        task.record.thread_settings.agent.is_none() && compares(&resumed.outcome.result);
-    if comparing {
-        task.routing.resumed_delivery_hold.open_for(task.record);
-    }
     let mut routed = resumed.routed;
     routed.extend(
         end_owed_codex_turns(
@@ -288,15 +286,6 @@ pub(crate) async fn resume_codex_session_in_place(
                 &mut resumed.outcome.result,
             )
             .await;
-        // An idle conversation can gain its first named run here. Open
-        // before the actor reads its next queued frame, without restarting
-        // a comparison already in progress.
-        if !comparing
-            && task.record.thread_settings.agent.is_none()
-            && compares(&resumed.outcome.result)
-        {
-            task.routing.resumed_delivery_hold.open_for(task.record);
-        }
     }
     // A scheduled steer now holds the original admission through its own write.
     task.record.thread_settings.hook_admission = None;
@@ -307,7 +296,24 @@ pub(crate) async fn resume_codex_session_in_place(
             reopen_released_codex_helpers(task, released);
         }
         (None, Some(connection)) => {
-            routed.extend(reopen_bound_codex_helpers(task, dependencies, connection).await);
+            // A wake without named runs already compares all live runs in the directory.
+            // A named resume must include the helpers this same dial reopened too.
+            let mut answers = match &mut resumed.outcome.result {
+                DriverResumeResult::Resumed { runs, .. } if !runs.is_empty() => Some(runs),
+                _ => None,
+            };
+            for helper in list_bound_codex_helpers(task) {
+                routed.extend(
+                    reopen_bound_codex_helper(
+                        task,
+                        dependencies,
+                        connection,
+                        &helper,
+                        answers.as_deref_mut(),
+                    )
+                    .await,
+                );
+            }
         }
         (Some(_), _) | (None, None) => {}
     }
@@ -345,7 +351,7 @@ pub(crate) async fn reopen_released_codex_helper(
     let Some(connection) = read_session_connection(task) else {
         return CodexRoutedFrames::default();
     };
-    reopen_bound_codex_helper(task, dependencies, &connection, &helper).await
+    reopen_bound_codex_helper(task, dependencies, &connection, &helper, None).await
 }
 
 impl Drop for CodexHelperReopenWaits {
@@ -390,20 +396,6 @@ fn read_session_connection(task: &CodexSessionTask<'_>) -> Option<Arc<CodexAppSe
             None
         }
     }
-}
-
-// Reopen parents first on the same dial as the resumed conversation. A later recovery
-// owns any replacement connection.
-async fn reopen_bound_codex_helpers(
-    task: &mut CodexSessionTask<'_>,
-    dependencies: &CodexSessionCallDependencies,
-    connection: &CodexAppServerConnection,
-) -> CodexRoutedFrames {
-    let mut routed = CodexRoutedFrames::default();
-    for helper in list_bound_codex_helpers(task) {
-        routed.extend(reopen_bound_codex_helper(task, dependencies, connection, &helper).await);
-    }
-    routed
 }
 
 // Waits, off the session's task, for each conversation `released` names to unload on the service
@@ -485,6 +477,7 @@ async fn reopen_bound_codex_helper(
     dependencies: &CodexSessionCallDependencies,
     connection: &CodexAppServerConnection,
     helper: &BoundHelper,
+    answers: Option<&mut Vec<ResumedRunAnswer>>,
 ) -> CodexRoutedFrames {
     let record = &*task.record;
     let session_id = record.session_id;
@@ -505,8 +498,45 @@ async fn reopen_bound_codex_helper(
             newest_turn: Some(newest),
             ..
         }) => {
+            let Some(child) = record
+                .delivery
+                .child_run_by_thread_id
+                .get(&helper.thread_id)
+            else {
+                return CodexRoutedFrames::default();
+            };
+            if child
+                .hook_turn_id
+                .as_ref()
+                .is_some_and(|id| id != &newest.id)
+            {
+                return CodexRoutedFrames::default();
+            }
+            let admitted = child
+                .admission
+                .as_ref()
+                .is_some_and(|admission| admission.run_id == helper.run_id);
             adoption.reconcile(&helper.thread_id, &newest);
             drop(adoption);
+            if admitted && let Some(status) = read_codex_listed_turn(&newest.turn).status {
+                // The original turn start need not be replayed on a new connection.
+                dependencies
+                    .forks
+                    .delivery
+                    .start_next_own_run(task.record, &helper.thread_id, &newest.id)
+                    .await;
+                if let Some(answers) = answers {
+                    let turn = if status.is_terminal() {
+                        ProviderTurnAnswer::EndedByProvider
+                    } else {
+                        ProviderTurnAnswer::StillRunning
+                    };
+                    answers.push(ResumedRunAnswer {
+                        run_id: helper.run_id,
+                        turn,
+                    });
+                }
+            }
             end_owed_codex_helper_turn(
                 &mut *task.routing,
                 &dependencies.forks.delivery,

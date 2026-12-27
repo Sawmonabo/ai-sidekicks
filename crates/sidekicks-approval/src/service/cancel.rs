@@ -4,14 +4,15 @@
 
 use std::borrow::Cow;
 
-use sidekicks_contracts::approval::ApprovalState;
 use sidekicks_contracts::approval::events::ApprovalCanceledPayload;
 use sidekicks_contracts::approval::holder::ApprovalHolder;
+use sidekicks_contracts::approval::{ApprovalRequestId, ApprovalState};
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_provider::driver::session_control::ResumedRequests;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, json_list_binding};
 use sidekicks_store::events::session::appender::{
@@ -47,10 +48,25 @@ impl ApprovalService {
         canceled
     }
 
-    /// Wakes the provider after a run's approvals are canceled in a larger transaction.
-    pub fn release_canceled_waits(&self, run_id: RunId) {
+    fn release_canceled_waits(&self, run_id: RunId) {
         self.raised_cards.settle_where(
             |key| key.run_id == Some(run_id),
+            RaisedRequestSettlement::Canceled,
+        );
+    }
+
+    /// Wake only the cards the committed recovery write canceled. Reattached cards and
+    /// arrivals after the read still have their own answer.
+    pub fn release_canceled_card_wait(
+        &self,
+        run_id: impl Into<Option<RunId>>,
+        approval_request_id: ApprovalRequestId,
+    ) {
+        self.raised_cards.settle_all(
+            &RaisedCardKey {
+                run_id: run_id.into(),
+                approval_request_id,
+            },
             RaisedRequestSettlement::Canceled,
         );
     }
@@ -114,7 +130,10 @@ impl ApprovalService {
         };
         match self.events.append(draft, linkage).await {
             Ok(_receipt) => {
-                self.release_canceled_card(request);
+                self.release_canceled_card_wait(
+                    request.holder.run_id(),
+                    request.approval_request_id,
+                );
                 Ok(true)
             }
             Err(failure) if failure.refused_statement_index() == Some(PENDING_GUARD_INDEX) => {
@@ -122,16 +141,6 @@ impl ApprovalService {
             }
             Err(failure) => Err(ApprovalServiceError::Cancel(failure)),
         }
-    }
-
-    fn release_canceled_card(&self, request: &StoredApprovalRequest) {
-        self.raised_cards.settle_all(
-            &RaisedCardKey {
-                run_id: request.holder.run_id(),
-                approval_request_id: request.approval_request_id,
-            },
-            RaisedRequestSettlement::Canceled,
-        );
     }
 
     /// Cancels every pending card and discards orphaned answers for this binding in the
@@ -193,7 +202,10 @@ impl ApprovalService {
             match self.events.append_together(appends).await {
                 Ok(_) => {
                     for card in &pending {
-                        self.release_canceled_card(card);
+                        self.release_canceled_card_wait(
+                            card.holder.run_id(),
+                            card.approval_request_id,
+                        );
                         if let Some(run_id) = card.holder.run_id() {
                             self.run_holds.spawn_reconcile(run_id);
                         }
@@ -216,11 +228,21 @@ impl ApprovalService {
 pub fn pending_run_cancellations(
     reader: &rusqlite::Connection,
     run_id: RunId,
-) -> Result<Vec<(WriteStatement, SessionEventDraft)>, ApprovalServiceError> {
+    retained: &ResumedRequests,
+) -> Result<Vec<(ApprovalRequestId, WriteStatement, SessionEventDraft)>, ApprovalServiceError> {
     crate::store::ApprovalRequestReader::new(reader)
         .list_pending_for_run(&run_id)?
         .iter()
-        .map(|request| cancellation(request).map_err(ApprovalServiceError::from))
+        .filter(|request| {
+            !request
+                .ask_id
+                .as_ref()
+                .is_some_and(|id| retained.approvals.contains(id))
+        })
+        .map(|request| {
+            let (statement, event) = cancellation(request)?;
+            Ok((request.approval_request_id, statement, event))
+        })
         .collect()
 }
 

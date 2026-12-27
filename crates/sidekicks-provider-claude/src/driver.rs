@@ -77,9 +77,9 @@ use sidekicks_provider::driver::session_control::{
     ExportHandoverBriefParams, ForkSessionParams, ForkedSession, KeptTurnsEnding,
     MoveSessionToForkParams, MoveSessionToForkResult, NameSessionParams, ProviderBuildChange,
     ProviderCommandsListener, ProviderSessionHandle, PurgeSessionParams, RefreshRulesParams,
-    ResumeSessionParams, RevokeRuleParams, SessionGoalParams, SettleHeldToolCallsParams,
-    StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
-    UpdatePermissionLevelParams, UpdateSessionModeParams,
+    ResumeSessionParams, ResumedBinding, ResumedRequests, ResumedRunHalt, RevokeRuleParams,
+    SessionGoalParams, SettleHeldToolCallsParams, StartingLevel, StartingLevelParams,
+    SubscribeProviderCommandsParams, UpdatePermissionLevelParams, UpdateSessionModeParams,
 };
 use sidekicks_provider::driver::session_inspector::{
     AppliedAutoMemory, InspectedSession, UpdateAutoMemoryParams,
@@ -323,9 +323,16 @@ impl ProviderDriver for ClaudeDriver {
         self.read_record_after(params).boxed()
     }
 
+    fn halt_resumed_run(
+        &self,
+        halt: ResumedRunHalt,
+    ) -> BoxFuture<'_, Result<ResumedRequests, DriverError>> {
+        async move { self.parts()?.run_controls.halt_resumed_run(halt).await }.boxed()
+    }
+
     fn release_resumed_deliveries(
         &self,
-        _session_id: SessionId,
+        _binding: ResumedBinding,
         _written_items: WrittenItems,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
         // Claude Code does not replay the session file as live notifications.

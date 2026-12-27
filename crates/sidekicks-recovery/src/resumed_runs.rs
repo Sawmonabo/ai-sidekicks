@@ -13,7 +13,7 @@ use sidekicks_contracts::run::queue::QueueItemState;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::record_reading::WrittenItems;
-use sidekicks_provider::driver::session_control::ProviderTurnAnswer;
+use sidekicks_provider::driver::session_control::{ProviderTurnAnswer, ResumedBinding};
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_queue::delivery::{DeliveryError, QueueDelivery};
 use sidekicks_queue::provider_session::resumed_runs::{ResumedRuns, ResumedRunsIngress};
@@ -109,7 +109,10 @@ impl ResumedRunsFinalize {
             .await?;
         let being_opened = self.read_unbound_runs_being_opened(&resumed).await?;
         let mut written = WrittenItems::new();
-        let release = resumed.has_process && !resumed.runs.is_empty();
+        let binding = resumed.binding_id.map(|binding_id| ResumedBinding {
+            session_id,
+            binding_id,
+        });
         for answer in resumed.runs {
             let Some(live_run) = live_runs.iter().find(|live| live.run_id == answer.run_id) else {
                 continue;
@@ -117,7 +120,7 @@ impl ResumedRunsFinalize {
             if being_opened.contains(&answer.run_id) {
                 continue;
             }
-            if !resumed.has_process && self.deps.decisions.refresh_halt(live_run).await? {
+            if binding.is_none() && self.deps.decisions.refresh_halt(live_run).await? {
                 continue;
             }
             // A run still queued never ran a conversation, so no message went into it.
@@ -126,13 +129,13 @@ impl ResumedRunsFinalize {
             } else {
                 (answer.turn, None)
             };
-            if resumed.has_process
+            if let Some(binding) = &binding
                 && unread.is_none()
                 && live_run.run.state != RunState::Queued
                 && self
                     .deps
                     .decisions
-                    .reconcile(driver, live_run, &turn, &mut written)
+                    .reconcile(driver, binding, live_run, &turn, &mut written)
                     .await?
             {
                 continue;
@@ -162,9 +165,9 @@ impl ResumedRunsFinalize {
                     .await?;
             }
         }
-        if release {
+        if let Some(binding) = binding {
             driver
-                .release_resumed_deliveries(session_id, written)
+                .release_resumed_deliveries(binding, written)
                 .await
                 .map_err(RecoveryDecisionError::from)?;
         }
@@ -324,6 +327,7 @@ mod tests {
     use serde_json::json;
     use sidekicks_contracts::approval::ApprovalRequestId;
     use sidekicks_contracts::event::session::SessionEvent;
+    use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
     use sidekicks_contracts::run::id::RunId;
     use sidekicks_contracts::run::queue::{
         QueueItemDeliveryFailureCause, QueueItemId, QueueItemNotDeliveredReason,
@@ -617,7 +621,9 @@ mod tests {
                 .finalize(
                     fixture.driver.as_ref(),
                     ResumedRuns {
-                        has_process: true,
+                        binding_id: Some(
+                            RuntimeBindingId::new("resumed".to_owned()).expect("a binding"),
+                        ),
                         session_id: fixture.session_id,
                         runs: vec![
                             answer(ended, ProviderTurnAnswer::Gone),
@@ -763,7 +769,7 @@ mod tests {
         let fixture = fixture(driver).await;
         let run_id = test_run_id();
         fixture.insert_running_turn(run_id).await;
-        bind_run_to_first_provider(&fixture.database, run_id);
+        let binding = bind_run_to_first_provider(&fixture.database, run_id);
         let item_id = queue_message(&fixture.log.writer, fixture.session_id, run_id).await;
 
         fixture
@@ -771,7 +777,7 @@ mod tests {
             .finalize(
                 fixture.driver.as_ref(),
                 ResumedRuns {
-                    has_process: true,
+                    binding_id: Some(binding),
                     session_id: fixture.session_id,
                     runs: vec![ResumedRunAnswer { run_id, turn }],
                 },
@@ -830,7 +836,7 @@ mod tests {
                 [run_id.text().as_str(), stored_as],
             )
             .expect("the test stores the run's state");
-        bind_run_to_first_provider(&fixture.database, run_id);
+        let binding = bind_run_to_first_provider(&fixture.database, run_id);
         let item_id = queue_message(&fixture.log.writer, fixture.session_id, run_id).await;
 
         fixture
@@ -838,7 +844,7 @@ mod tests {
             .finalize(
                 fixture.driver.as_ref(),
                 ResumedRuns {
-                    has_process: true,
+                    binding_id: Some(binding),
                     session_id: fixture.session_id,
                     runs: vec![ResumedRunAnswer {
                         run_id,

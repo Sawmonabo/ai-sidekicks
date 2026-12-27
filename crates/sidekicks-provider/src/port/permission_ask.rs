@@ -19,7 +19,7 @@ use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAI
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 use sidekicks_policy::ask_rule::{CommandPattern, ProviderAskRule};
 use sidekicks_policy::tool_call_approval::{
     McpBindingLifetime, McpToolAnnotations, requires_tool_call_approval,
@@ -370,6 +370,11 @@ pub enum ProviderRuleNotKeptError {
 /// [`ProviderPermissionAnswer`]. Until it is registered, an admitted ask stays pending at the
 /// provider: nothing answers it.
 pub trait PermissionAskPort: Send + Sync {
+    /// The per-run ask attached to this live delivery, if the owner keeps durable cards.
+    fn held_ask(&self, _run: RunId, _delivery: &str) -> Option<NonEmptyText> {
+        None
+    }
+
     /// Records `ask`. An error when it could not be recorded.
     fn take_ask(
         &self,

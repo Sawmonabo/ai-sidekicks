@@ -807,6 +807,15 @@ impl PermissionAsks {
 }
 
 impl PermissionAskPort for PermissionAsks {
+    fn held_ask(&self, run: RunId, delivery: &str) -> Option<NonEmptyText> {
+        self.lock_held()
+            .get(&(run, delivery.to_owned()))
+            .filter(|ask| {
+                !ask.withdrawal.is_cancelled() && matches!(ask.state, HeldAskState::Waiting)
+            })
+            .map(|ask| ask.ask_id.clone())
+    }
+
     fn take_ask(
         &self,
         ask: ProviderPermissionAsk,

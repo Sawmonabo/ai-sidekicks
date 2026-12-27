@@ -26,7 +26,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::record_reading::WrittenItems;
 use sidekicks_provider::driver::run_control::ReattachedHelper;
 use sidekicks_provider::driver::session_control::{
-    MoveSessionToForkParams, MoveSessionToForkResult,
+    MoveSessionToForkParams, MoveSessionToForkResult, ResumedRunHalt,
 };
 use sidekicks_provider::run::posture::RunDelivery;
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
@@ -292,8 +292,17 @@ pub(crate) enum CodexSessionCall {
         /// Where the speed a turn that already ended settled at goes, or the start's failure.
         reply: oneshot::Sender<Result<Option<CodexSettledOutputSpeed>, CodexError>>,
     },
+    /// Hold a conflicting run's real ends until the question commits.
+    HaltResumed {
+        /// The binding and run to recheck before any interrupt.
+        halt: ResumedRunHalt,
+        /// The original dial, for checking which deliveries it still holds.
+        reply: oneshot::Sender<Result<(Arc<CodexAppServerConnection>, bool), DriverError>>,
+    },
     /// Releases notifications once the resumed record's missing steps are stored.
     ReleaseResumed {
+        /// Only the actor still on this binding may release its frames.
+        binding_id: RuntimeBindingId,
         /// The rows the record already supplied on each run.
         written_items: WrittenItems,
         /// Whether the delivery hold stayed within its bounds.

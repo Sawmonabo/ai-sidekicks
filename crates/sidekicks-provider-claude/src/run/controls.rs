@@ -21,6 +21,7 @@ use sidekicks_provider::driver::run_control::{
     AnswerProviderChoiceParams, AnswerProviderChoiceResult, PauseRunParams, ResumeRunOutcome,
     ResumeRunParams, SteerRank, WithdrawQueuedMessageParams, WithdrawQueuedMessageResult,
 };
+use sidekicks_provider::driver::session_control::{ResumedRequests, ResumedRunHalt};
 use sidekicks_provider::lenient_json::read_lenient;
 use sidekicks_provider::lenient_object;
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
@@ -203,6 +204,54 @@ pub(crate) async fn settle_claude_choice(
 }
 
 impl ClaudeRunControls {
+    /// Recheck the process and route just before interrupting. The current run can
+    /// still have its earlier binding when Claude kept the same process.
+    pub(crate) async fn halt_resumed_run(
+        &self,
+        halt: ResumedRunHalt,
+    ) -> Result<ResumedRequests, DriverError> {
+        let session_id = halt.binding.session_id;
+        let run_id = halt.run_id;
+        let live = self.start.live_session(session_id)?;
+        let owns =
+            |id: &RuntimeBindingId| id == &halt.binding.binding_id || id == &halt.recorded_binding;
+        if live
+            .resumed_binding_id
+            .as_ref()
+            .is_some_and(|id| id != &halt.binding.binding_id)
+        {
+            return Err(no_live_run(run_id).into());
+        }
+        if halt.interrupt {
+            match (self.start.routes.route_of(run_id), halt.subagent_id) {
+                (
+                    Some(ClaudeRunRoute::Lead {
+                        session_id: owner,
+                        binding_id,
+                    }),
+                    None,
+                ) if owner == session_id && owns(&binding_id) => {
+                    self.interrupt_lead(&live, run_id).await?;
+                }
+                (Some(ClaudeRunRoute::Child(child)), Some(id))
+                    if child.session_id == session_id
+                        && child.agent_id == id
+                        && owns(&child.binding_id) =>
+                {
+                    self.interventions.interrupt_helper(run_id, &child).await?;
+                }
+                _ => return Err(no_live_run(run_id).into()),
+            }
+        }
+        if !self.start.is_live(&live) {
+            return Err(no_live_run(run_id).into());
+        }
+        Ok(ResumedRequests {
+            interrupted: halt.interrupt,
+            ..self.requests.retained_requests(session_id, run_id)
+        })
+    }
+
     /// Stops the run's turn with Claude Code's `interrupt`, its turn end then delivered
     /// `interrupted`; a refusal Claude Code holds the run on is settled `cancelled` instead, which
     /// ends the run refused, and a run apart from the session's process stops with that process.
@@ -217,18 +266,21 @@ impl ClaudeRunControls {
             return Ok(());
         }
         let live = self.start.live_session_for_run(run_id)?;
-        let Some(target) = self.interventions.prepare_lead_interrupt(&live, run_id)? else {
+        self.interrupt_lead(&live, run_id).await
+    }
+
+    async fn interrupt_lead(
+        &self,
+        live: &Arc<LiveClaudeSession>,
+        run_id: RunId,
+    ) -> Result<(), DriverError> {
+        let Some(target) = self.interventions.prepare_lead_interrupt(live, run_id)? else {
             return Ok(());
         };
-        if !settle_claude_choice(
-            &self.dialogs,
-            &live,
-            run_id,
-            ClaudeChoiceSettling::Interrupt,
-        )
-        .await?
+        if !settle_claude_choice(&self.dialogs, live, run_id, ClaudeChoiceSettling::Interrupt)
+            .await?
         {
-            interrupt_claude_turn(&self.start, &live, run_id, target.current.clone()).await?;
+            interrupt_claude_turn(&self.start, live, run_id, target.current.clone()).await?;
         }
         self.interventions
             .clear_interrupted_pause(live.session_id, &target);

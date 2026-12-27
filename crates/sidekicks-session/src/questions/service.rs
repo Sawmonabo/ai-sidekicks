@@ -704,10 +704,18 @@ impl QuestionsService {
         session_id: SessionId,
         request_id: &str,
     ) -> Option<QuestionId> {
+        self.held_delivery(session_id, request_id).map(|(id, _)| id)
+    }
+
+    fn held_delivery(
+        &self,
+        session_id: SessionId,
+        request_id: &str,
+    ) -> Option<(QuestionId, RunId)> {
         lock(&self.held_requests)
             .iter()
             .find(|(_, held)| held.session_id == session_id && held.request_id == request_id)
-            .map(|(question_id, _)| *question_id)
+            .map(|(id, held)| (*id, held.run_id))
     }
 
     /// Keeps `held`, the request `question_id`'s answer goes back under, until it settles.
@@ -755,6 +763,11 @@ impl QuestionsService {
 }
 
 impl QuestionPort for QuestionsService {
+    fn held_question(&self, session: SessionId, run: RunId, delivery: &str) -> Option<QuestionId> {
+        let (question, owner) = self.held_delivery(session, delivery)?;
+        (owner == run).then_some(question)
+    }
+
     fn take_tool_server_question(
         &self,
         question: ProviderQuestion,

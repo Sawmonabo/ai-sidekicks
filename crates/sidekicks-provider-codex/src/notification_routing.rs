@@ -155,7 +155,7 @@ impl CodexSessionRouting {
         let released = self.router.register_session_thread(thread_id);
         let mut routed = CodexRoutedFrames::default();
         for frame in released {
-            self.route_frame(delivery, record, &frame, &mut routed)
+            self.route_registered(delivery, record, frame, &mut routed)
                 .await;
         }
         routed
@@ -259,11 +259,29 @@ impl CodexSessionRouting {
                     .insert(helper_thread_id, model);
             }
             for frame in released_frames {
-                self.route_frame(delivery, record, &frame, &mut routed)
+                self.route_registered(delivery, record, frame, &mut routed)
                     .await;
             }
         }
         routed
+    }
+
+    // Registration can drain frames the thread router received before adoption.
+    // Keep their place ahead of notifications still waiting on the session queue.
+    async fn route_registered(
+        &mut self,
+        delivery: &CodexFrameDelivery,
+        record: &mut CodexSessionRecord,
+        mut frame: CodexRoutableFrame,
+        routed: &mut CodexRoutedFrames,
+    ) {
+        if let Some(notification) = self
+            .resumed_delivery_hold
+            .hold_or_pass(frame.notification, Instant::now())
+        {
+            frame.notification = notification;
+            self.route_frame(delivery, record, &frame, routed).await;
+        }
     }
 
     /// Whether the session's routing meters `thread_id` already: its conversation's or a

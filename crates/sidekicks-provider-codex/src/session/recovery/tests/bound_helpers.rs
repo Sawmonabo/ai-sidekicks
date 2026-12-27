@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_provider::driver::record_reading::WrittenItems;
 use sidekicks_provider::driver::session_control::DriverResumeResult;
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
@@ -93,7 +94,18 @@ async fn a_reconnect_reopens_bound_helpers_and_ends_the_finished_one() {
         () = service_side => unreachable!("the service answers until the resume ends"),
     };
 
-    assert!(matches!(outcome.result, DriverResumeResult::Resumed { .. }));
+    let DriverResumeResult::Resumed { binding_id, .. } = outcome.result else {
+        panic!("the session resumed");
+    };
+    task.routing
+        .release_resumed_deliveries(
+            &dependencies.forks.delivery,
+            task.record,
+            &binding_id,
+            WrittenItems::new(),
+        )
+        .await
+        .expect("the comparison released the session");
     helper_resumes.sort_by_key(ToString::to_string);
     assert_eq!(
         helper_resumes,

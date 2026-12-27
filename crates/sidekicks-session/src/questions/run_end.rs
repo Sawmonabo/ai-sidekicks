@@ -8,10 +8,11 @@
 //! stays `Unanswered`, since the daemon never saw the provider take it. A question its agent does
 //! not wait for stays open, since a queued message answers it after the run.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use sidekicks_contracts::plan::PlanHoldEndedReason;
-use sidekicks_contracts::question::QuestionCanceledReason;
+use sidekicks_contracts::question::{QuestionCanceledReason, QuestionId};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
@@ -36,6 +37,7 @@ pub(crate) async fn settle_held_requests(
     held_answers: &HeldChoiceAnswers,
     run_id: RunId,
     end: RunState,
+    still_held: Option<&HashSet<QuestionId>>,
     companions: &mut RunWriteCompanions,
 ) -> Result<(), RunEngineError> {
     let is_interrupted = end == RunState::Interrupted;
@@ -74,6 +76,9 @@ pub(crate) async fn settle_held_requests(
         )
     };
     for question in questions {
+        if still_held.is_some_and(|live| live.contains(&question.question_id)) {
+            continue;
+        }
         companions.statements.push(settle_question_statement(
             &question.question_id,
             QuestionSettledState::Canceled,

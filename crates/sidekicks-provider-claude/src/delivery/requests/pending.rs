@@ -13,6 +13,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::diagnostics::bound_diagnostic_token;
+use sidekicks_provider::driver::session_control::ResumedRequests;
 use sidekicks_provider::port::permission_ask::{AgentNoteGrant, ProviderRuleNotKeptError};
 use sidekicks_provider::port::plan::PlanRegistration;
 use sidekicks_std::mutex_lock::lock;
@@ -129,6 +130,45 @@ impl HeldRequest {
             Self::Question(_) | Self::Form(_) => "question",
             Self::Plan { .. } => "plan",
         }
+    }
+}
+
+impl super::ClaudeInboundRequests {
+    /// Only the current admission can continue holding its question or approval.
+    pub(crate) fn retained_requests(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+    ) -> ResumedRequests {
+        let mut retained = ResumedRequests::default();
+        let tables = self.lock();
+        let Some(requests) = tables.by_session.get(&session_id) else {
+            return retained;
+        };
+        for pending in requests.pending.values() {
+            if pending.run_id != run_id || !pending.is_handed_on || pending.let_go.is_cancelled() {
+                continue;
+            }
+            let key = pending.admission.to_string();
+            match &pending.held {
+                HeldRequest::Ask(_) => {
+                    if let Some(port) = self.dependencies.permission_asks.port()
+                        && let Some(id) = port.held_ask(run_id, &key)
+                    {
+                        retained.approvals.insert(id);
+                    }
+                }
+                HeldRequest::Question(_) | HeldRequest::Form(_) => {
+                    if let Some(port) = self.dependencies.questions.port()
+                        && let Some(id) = port.held_question(session_id, run_id, &key)
+                    {
+                        retained.questions.insert(id);
+                    }
+                }
+                HeldRequest::Plan { .. } => {}
+            }
+        }
+        retained
     }
 }
 

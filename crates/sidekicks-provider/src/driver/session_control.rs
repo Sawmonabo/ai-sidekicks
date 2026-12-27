@@ -54,6 +54,7 @@ use crate::driver::session_control::held_run_continue::HeldRunContinue;
 
 mod effort;
 mod fork;
+mod halt;
 mod held_calls;
 pub mod held_run_continue;
 mod permission_check;
@@ -66,6 +67,7 @@ pub use self::fork::{
     ForkSessionParams, ForkSettlement, ForkedSession, MoveSessionToForkParams,
     MoveSessionToForkResult,
 };
+pub use self::halt::{ResumedRequests, ResumedRunHalt};
 pub use self::held_calls::{HeldCallsSettle, SettleHeldToolCallsParams};
 pub use self::permission_check::{PermissionCheck, SelectedModel};
 pub use self::rules::{RefreshRulesParams, RevokeRuleParams, RevokedRule, RuleFileChange};
@@ -320,6 +322,15 @@ pub enum ProviderTurnAnswer {
     /// The run waits on the person: an ask or a question its provider's process no longer holds,
     /// its own or a helper's beneath it; the person's answer continues it.
     Waiting,
+}
+
+/// The exact process binding returned by a resume, before its replacement is recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResumedBinding {
+    /// The resumed session.
+    pub session_id: SessionId,
+    /// The resumed process's binding, distinct from the recorded run's earlier leg.
+    pub binding_id: RuntimeBindingId,
 }
 
 /// The provider's answer for one run a resume named.

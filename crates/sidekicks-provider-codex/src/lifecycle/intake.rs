@@ -748,13 +748,18 @@ impl CodexSessionInboundHandler for CodexSessionIntake {
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        self.record
-            .as_ref()
-            .and_then(|record| record.delivery.next_deadline())
+        let record = self.record.as_ref()?;
+        record
+            .delivery
+            .next_deadline()
+            .into_iter()
+            .chain(self.routing.resumed_delivery_hold.next_deadline())
+            .min()
     }
 
     fn deadline_reached(&mut self, now: Instant) -> BoxFuture<'_, ()> {
         async move {
+            self.routing.resumed_delivery_hold.expire(now);
             if let Some(record) = self.record.as_mut() {
                 self.parts.delivery.deliver_due(record, now).await;
             }

@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::question::{
-    QuestionAnswer, QuestionAskedState, QuestionClose, QuestionPrompt,
+    QuestionAnswer, QuestionAskedState, QuestionClose, QuestionId, QuestionPrompt,
 };
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::id::RunId;
@@ -144,6 +144,16 @@ pub trait ToolServerQuestionAnswer: Send + Sync {
 /// The questions card's intake, registered through a `PortRegistration`. Until it is registered, a
 /// question stays pending at the provider: nothing answers it.
 pub trait QuestionPort: Send + Sync {
+    /// The card attached to this exact live delivery, if the owner keeps durable cards.
+    fn held_question(
+        &self,
+        _session: SessionId,
+        _run: RunId,
+        _delivery: &str,
+    ) -> Option<QuestionId> {
+        None
+    }
+
     /// Records `question`, asked by a tool server's task during the run, whose answer goes to
     /// `answer` rather than the run's driver. An error when it could not be recorded.
     fn take_tool_server_question(

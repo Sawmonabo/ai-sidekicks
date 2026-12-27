@@ -31,6 +31,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
     ProviderRequestAnswer, RespondToRequestParams,
 };
+use sidekicks_provider::driver::session_control::ResumedRequests;
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_provider::mcp::elicitation_form::is_supported_elicitation;
 use sidekicks_provider::port::permission_ask::{
@@ -447,6 +448,43 @@ impl CodexAskHandOff {
             }
             CodexAskKind::CallbackTool => {}
         }
+    }
+
+    /// Only a reissued delivery still held by the exact dial can keep its original card.
+    /// A wire id can be reused, so ask the owner which card this delivery reattached.
+    pub(crate) fn retained_requests(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        connection: &Arc<crate::transport::connection::CodexAppServerConnection>,
+    ) -> ResumedRequests {
+        let mut retained = ResumedRequests::default();
+        let state = lock(&self.state);
+        if let Some(asks) = state.held_approvals.get(&session_id)
+            && let Some(port) = self.dependencies.owners.permission_asks.port()
+        {
+            for (key, held) in asks {
+                if held.accepts(run_id, connection)
+                    && connection.holds_request(key)
+                    && let Some(id) = port.held_ask(run_id, key)
+                {
+                    retained.approvals.insert(id);
+                }
+            }
+        }
+        if let Some(questions) = state.pending_questions.get(&session_id)
+            && let Some(port) = self.dependencies.owners.questions.port()
+        {
+            for (key, held) in questions {
+                if held.accepts(run_id, connection)
+                    && connection.holds_request(key)
+                    && let Some(id) = port.held_question(session_id, run_id, key)
+                {
+                    retained.questions.insert(id);
+                }
+            }
+        }
+        retained
     }
 
     /// Forgets the approvals a closed session held, the corrections it waited on and its pending

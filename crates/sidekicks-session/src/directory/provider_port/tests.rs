@@ -407,7 +407,10 @@ async fn port_over_a_leg(
             Spawner::new(tokio::runtime::Handle::current()).expect("the spawner starts"),
             Arc::new(PortRegistration::new("provider account registry")),
         ),
-        resumed_runs: Arc::new(|_, _, _| unreachable!("this relaunch names no live runs")),
+        resumed_runs: Arc::new(|_, _, runs| {
+            assert!(runs.is_empty(), "this relaunch names no live runs");
+            Box::pin(async { Ok(()) })
+        }),
         pool: Arc::clone(&pool),
         read_damaged_from_sequence: Arc::new(|_: &SessionId| None),
         binding_cursors,

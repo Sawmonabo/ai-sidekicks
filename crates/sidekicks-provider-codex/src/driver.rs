@@ -79,9 +79,10 @@ use sidekicks_provider::driver::session_control::{
     ExportHandoverBriefParams, ForkSessionParams, ForkedSession, KeptTurnsEnding,
     MoveSessionToForkParams, MoveSessionToForkResult, NameSessionParams, ProviderBuildChange,
     ProviderCommandsListener, ProviderSessionHandle, PurgeSessionParams, RefreshRulesParams,
-    ResumeSessionParams, RevokeRuleParams, RuleFileChange, SessionGoalAction, SessionGoalParams,
-    SettleHeldToolCallsParams, StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
-    UpdatePermissionLevelParams, UpdateSessionModeParams,
+    ResumeSessionParams, ResumedBinding, ResumedRequests, ResumedRunHalt, RevokeRuleParams,
+    RuleFileChange, SessionGoalAction, SessionGoalParams, SettleHeldToolCallsParams, StartingLevel,
+    StartingLevelParams, SubscribeProviderCommandsParams, UpdatePermissionLevelParams,
+    UpdateSessionModeParams,
 };
 use sidekicks_provider::driver::session_inspector::{
     AppliedAutoMemory, InspectedSession, UpdateAutoMemoryParams,
@@ -303,12 +304,19 @@ impl ProviderDriver for CodexDriver {
         self.read_record_after(params).boxed()
     }
 
+    fn halt_resumed_run(
+        &self,
+        halt: ResumedRunHalt,
+    ) -> BoxFuture<'_, Result<ResumedRequests, DriverError>> {
+        self.halt_resumed_run(halt).boxed()
+    }
+
     fn release_resumed_deliveries(
         &self,
-        session_id: SessionId,
+        binding: ResumedBinding,
         written_items: WrittenItems,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
-        self.release_resumed_deliveries(session_id, written_items)
+        self.release_resumed_deliveries(binding, written_items)
             .boxed()
     }
 

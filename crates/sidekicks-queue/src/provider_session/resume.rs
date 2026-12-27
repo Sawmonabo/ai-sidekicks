@@ -575,7 +575,7 @@ impl ProviderSessions {
                     }
                     let named_run_ids = runs.iter().map(|run| run.run_id).collect();
                     // No process was started, so an untaken run has none to close.
-                    self.take_resumed_runs(Arc::clone(&driver), session_id, runs, false)
+                    self.take_resumed_runs(Arc::clone(&driver), session_id, runs, None)
                         .await?;
                     return Ok(ResumedSession {
                         named_run_ids,
@@ -607,8 +607,13 @@ impl ProviderSessions {
         let taken = if runs_settled {
             Ok(())
         } else {
-            self.take_resumed_runs(Arc::clone(&driver), session_id, runs, true)
-                .await
+            self.take_resumed_runs(
+                Arc::clone(&driver),
+                session_id,
+                runs,
+                Some(binding_id.clone()),
+            )
+            .await
         };
         let is_binding_recorded = binding_id == minted_id;
         if is_binding_recorded {
@@ -717,7 +722,7 @@ impl ProviderSessions {
         driver: Arc<dyn ProviderDriver>,
         session_id: SessionId,
         runs: Vec<ResumedRunAnswer>,
-        has_process: bool,
+        binding_id: Option<RuntimeBindingId>,
     ) -> Result<(), ProviderSessionError> {
         self.deps
             .resumed_runs
@@ -726,7 +731,7 @@ impl ProviderSessions {
                 driver,
                 ResumedRuns {
                     session_id,
-                    has_process,
+                    binding_id,
                     runs,
                 },
             )

@@ -318,6 +318,7 @@ impl CodexFrameDelivery {
         if !record.held_continuation_turn_ids.remove(&turn_id) {
             return false;
         }
+        self.withdraw_ended_turn_asks(record, helper_thread_id, &turn_id);
         let turn_run = CodexTurnRun {
             run_id: bound.child_run_id,
             binding: CodexRunBinding {

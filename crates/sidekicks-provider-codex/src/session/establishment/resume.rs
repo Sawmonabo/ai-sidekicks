@@ -389,6 +389,11 @@ impl CodexSessionEstablishment {
             .provider_commands
             .discard_listing(record.session_id);
         let delivery = &self.dependencies.delivery;
+        // Rebinding can drain earlier frames synchronously, before the actor returns.
+        // Independent agents have their own reopener and no directory comparison.
+        if record.thread_settings.agent.is_none() {
+            task.routing.resumed_delivery_hold.open_for(record);
+        }
         let routed = if let Some(fork) = fork {
             let previous = fork.install(record, &connection).await;
             self.dependencies.run_routes.resume_proxy(record, None);

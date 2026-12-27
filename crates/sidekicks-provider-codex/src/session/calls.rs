@@ -335,7 +335,18 @@ pub(crate) async fn run_codex_session_call(
                 settle_codex_turn_start(task, &dependencies.runs, run_id, *accepted, outcome).await;
             let _unheard = reply.send(settled);
         }
+        CodexSessionCall::HaltResumed { halt, reply } => {
+            if !reply.is_closed() {
+                let result = task
+                    .routing
+                    .resumed_delivery_hold
+                    .halt(task.record, &dependencies.runs.run_routes, halt)
+                    .await;
+                let _unheard = reply.send(result);
+            }
+        }
         CodexSessionCall::ReleaseResumed {
+            binding_id,
             written_items,
             reply,
         } => {
@@ -344,6 +355,7 @@ pub(crate) async fn run_codex_session_call(
                 .release_resumed_deliveries(
                     &dependencies.forks.delivery,
                     task.record,
+                    &binding_id,
                     written_items,
                 )
                 .await;
@@ -446,6 +458,7 @@ pub(crate) async fn run_codex_session_call(
             let _unheard = reply.send(restored);
         }
         CodexSessionCall::DropTurns { reply, .. } => {
+            task.routing.resumed_delivery_hold.disconnect();
             // The status sink's leg ran on the process that ended, so it ends with the turns.
             task.record.end_mcp_server_status_leg();
             // No change the ended process left open will end.

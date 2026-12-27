@@ -76,9 +76,10 @@ use crate::driver::session_control::{
     ExportHandoverBriefParams, ForkSessionParams, ForkedSession, KeptTurnsEnding,
     MoveSessionToForkParams, MoveSessionToForkResult, NameSessionParams, ProviderBuildChange,
     ProviderCommandsListener, ProviderSessionHandle, PurgeSessionParams, RefreshRulesParams,
-    ResumeSessionParams, RevokeRuleParams, SessionAccountPin, SessionGoalParams,
-    SettleHeldToolCallsParams, StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
-    UpdatePermissionLevelParams, UpdateSessionModeParams,
+    ResumeSessionParams, ResumedBinding, ResumedRequests, ResumedRunHalt, RevokeRuleParams,
+    SessionAccountPin, SessionGoalParams, SettleHeldToolCallsParams, StartingLevel,
+    StartingLevelParams, SubscribeProviderCommandsParams, UpdatePermissionLevelParams,
+    UpdateSessionModeParams,
 };
 use crate::driver::session_inspector::{
     AppliedAutoMemory, InspectedSession, UpdateAutoMemoryParams,
@@ -299,10 +300,16 @@ pub trait ProviderDriver:
         params: ReadRecordParams,
     ) -> BoxFuture<'_, Result<RecordReading, DriverError>>;
 
+    /// Stop only the conflicting resumed turn and report the cards it still holds.
+    fn halt_resumed_run(
+        &self,
+        halt: ResumedRunHalt,
+    ) -> BoxFuture<'_, Result<ResumedRequests, DriverError>>;
+
     /// Releases live notifications held for the resumed record, omitting rows already written.
     fn release_resumed_deliveries(
         &self,
-        session_id: SessionId,
+        binding: ResumedBinding,
         written_items: WrittenItems,
     ) -> BoxFuture<'_, Result<(), DriverError>>;
 

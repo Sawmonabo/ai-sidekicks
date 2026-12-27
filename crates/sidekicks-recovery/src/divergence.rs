@@ -28,8 +28,9 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::record_reading::{
     ReadRecordParams, RecordReading, ReorderItemId, StepEffect, WrittenItems,
 };
-use sidekicks_provider::driver::run_control::InterruptRunRequest;
-use sidekicks_provider::driver::session_control::ProviderTurnAnswer;
+use sidekicks_provider::driver::session_control::{
+    ProviderTurnAnswer, ResumedBinding, ResumedRunHalt,
+};
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_provider::runtime_binding::store::{RuntimeBinding, read_binding};
 use sidekicks_session::checkpoints::command_windows::CommandWindows;
@@ -395,6 +396,7 @@ impl RecoveryDecisions {
     pub(crate) async fn reconcile(
         &self,
         driver: &dyn ProviderDriver,
+        binding: &ResumedBinding,
         live: &LiveRun,
         turn: &ProviderTurnAnswer,
         written_items: &mut WrittenItems,
@@ -422,27 +424,54 @@ impl RecoveryDecisions {
                 .is_none_or(|question| *question == open.payload.question)
         });
         let halt = same_question || outcome.question.is_some();
-        if halt && *turn == ProviderTurnAnswer::StillRunning {
-            driver
-                .interrupt_run(InterruptRunRequest {
+        let mut canceled = Vec::new();
+        let mut write = if halt {
+            let interrupt = *turn == ProviderTurnAnswer::StillRunning;
+            // The provider read can span a stop or a new delivery. The recorded leg is
+            // still the predecessor until this comparison succeeds. The driver separately
+            // checks the new binding and the run's exact turn at dispatch.
+            let expected = live.run.clone();
+            let leg = params.binding_id.clone();
+            if binding.session_id != session_id
+                || !self
+                    .reads
+                    .read(ReadLength::Short, move |reader| {
+                        let snapshot = reader.unchecked_transaction()?;
+                        Ok::<_, RecoveryDecisionError>(
+                            RunStateReader::new(&snapshot).read_run(&run_id)?.as_ref()
+                                == Some(&expected)
+                                && read_run_provider(&snapshot, &run_id)?
+                                    .is_some_and(|bound| bound.binding_id == leg)
+                                && !sidekicks_session::run::restart::read_is_run_stopping(
+                                    &snapshot, &run_id,
+                                )?,
+                        )
+                    })
+                    .await?
+            {
+                return Err(RecoveryDecisionError::Stale);
+            }
+            let retained = driver
+                .halt_resumed_run(ResumedRunHalt {
+                    binding: binding.clone(),
+                    recorded_binding: params.binding_id.clone(),
                     run_id,
-                    reason: None,
+                    subagent_id: params.subagent_id.clone(),
+                    interrupt,
                 })
                 .await?;
-        }
-        let mut write = if halt && !same_question {
-            let mut write = self
-                .engine
-                .recovery_wait_write(run_id, *turn == ProviderTurnAnswer::StillRunning)
-                .await?;
+            let mut write = self.engine.recovery_wait_write(run_id, &retained).await?;
             let approvals = self
                 .reads
                 .read(ReadLength::Short, move |reader| {
-                    sidekicks_approval::service::cancel::pending_run_cancellations(reader, run_id)
+                    sidekicks_approval::service::cancel::pending_run_cancellations(
+                        reader, run_id, &retained,
+                    )
                 })
                 .await
                 .map_err(|error| RecoveryDecisionError::Approvals(Box::new(error)))?;
-            for (statement, event) in approvals {
+            for (id, statement, event) in approvals {
+                canceled.push(id);
                 write.statements.push(statement);
                 write.preceding_events.push(event);
             }
@@ -451,9 +480,10 @@ impl RecoveryDecisions {
             RunWriteCompanions::default()
         };
         write.statements.push(guard);
+        let mut imported = WrittenItems::new();
         if !same_question {
             for step in &outcome.read_only {
-                written_items
+                imported
                     .entry(ReorderItemId::new(run_id, step.provider_id.clone()))
                     .or_default()
                     .extend(step.rows.iter().map(SessionEventDraft::event_type));
@@ -502,9 +532,14 @@ impl RecoveryDecisions {
                 )
                 .await?;
         }
+        for (id, rows) in imported {
+            written_items.entry(id).or_default().extend(rows);
+        }
         if halt {
             if let Some(approvals) = self.approvals.upgrade() {
-                approvals.release_canceled_waits(run_id);
+                for id in canceled {
+                    approvals.release_canceled_card_wait(run_id, id);
+                }
             }
             self.mark_halted(&session_id, run_id);
         }

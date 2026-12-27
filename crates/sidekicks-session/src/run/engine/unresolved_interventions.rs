@@ -138,6 +138,7 @@ impl RunEngine {
                 &self.held_choice_answers,
                 change.run_id,
                 change.entry.state().into(),
+                None,
                 &mut with_settle,
             )
             .await?;
