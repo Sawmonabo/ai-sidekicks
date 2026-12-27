@@ -25,6 +25,7 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_provider::driver::callback_tool::CallbackToolStanding;
+use sidekicks_provider::driver::mcp_server::resources::McpToolTimeout;
 use sidekicks_provider::port::agent_hook::HookDispatch;
 use sidekicks_provider::record_readers::read_non_empty_string;
 use strum::{EnumString, IntoStaticStr, VariantArray};
@@ -100,6 +101,8 @@ pub(crate) struct McpTaskHandleObservation {
 /// One tool call, with the run its questions are asked in, in its connection's session.
 #[derive(Clone)]
 pub(crate) struct McpToolCall {
+    /// This workflow's snapshot, used through the last initial tools/call round.
+    pub(super) workflow_timeout: Option<McpToolTimeout>,
     /// A saved hook keeps its own occurrence and deadline through selection and retries.
     pub(crate) hook: Option<HookDispatch>,
     /// The original caller must still own each send. A stored task handle has its own lifetime.
@@ -377,9 +380,9 @@ impl McpServerConnection {
     ) -> Result<McpToolCallEnd, McpToolCallError> {
         // Dropped, never awaited, once the call ends: nothing then waits between a follow cut by
         // the connection's close leaving its task's watch and the re-bind adopting it.
-        let in_flight = self.calls.track(&call, &self.scope);
+        let in_flight = self.calls.track(&call, &self.scope, &self.requests);
         if is_task_tool {
-            revision_2025_11_25::call_task_tool(self, call, sink, contact).await
+            revision_2025_11_25::call_task_tool(self, &in_flight, call, sink, contact).await
         } else {
             revision_2026_07_28::call_tool(self, standing, &in_flight, call, sink, contact).await
         }
@@ -431,7 +434,7 @@ impl McpServerConnection {
                 .send_raw(
                     "tasks/cancel",
                     Some(serde_json::json!({ "taskId": mcp_task_id })),
-                    RequestWait::Ordinary,
+                    RequestWait::Task,
                 )
                 .await
             {

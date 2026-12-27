@@ -1,5 +1,5 @@
 //! The declarations a running process actually loaded, or a fresh reading on explicit refresh.
-//! Only names, scopes and switches survive a read. Credentials stay with the process.
+//! Only names, scopes, switches and limits survive a read. Credentials stay with the process.
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -40,6 +40,7 @@ use crate::mcp::machine_probe::{
 };
 use crate::mcp::organization::is_organization_row;
 use crate::mcp::precedence::ClaudeMcpAccountServers;
+use crate::mcp::timeouts::ClaudeMcpTimeouts;
 use crate::session::rules::compose_claude_tool_server_name;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{
@@ -61,6 +62,8 @@ pub(super) const CONNECTORS_SWITCH_VARIABLE: &str = "ENABLE_CLAUDEAI_MCP_SERVERS
 /// The policy facts that can be read from effective settings, without matching a server ourselves.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ClaudeMcpRestrictions {
+    /// Numeric MCP overrides from this process's effective settings.
+    pub(crate) timeouts: ClaudeMcpTimeouts,
     /// Whether Claude Code reports a list. It does not identify the list that excluded a server.
     pub(crate) has_list: bool,
     /// Whether the provider attributed any of these settings to organization policy.
@@ -164,6 +167,7 @@ impl ClaudeMcpRestrictions {
             }).ok()
             });
         Self {
+            timeouts: ClaudeMcpTimeouts::from_settings(settings),
             grants: sources.as_ref().map(|_| Arc::new(grants)),
             sources,
             invalid: Vec::new(),

@@ -32,7 +32,7 @@ use crate::client::http::{
     RefusalAnswer,
 };
 use crate::client::requests::RequestWait;
-use crate::client::test_server::{test_client, test_scope};
+use crate::client::test_server::{TEST_TOOL_TIMEOUT, test_client, test_scope};
 use crate::sign_in::address_digest::{ServerAddressDigest, ServerAddressKey};
 
 /// An authorizer that signs with a `DPoP` token, `token-1` until a refusal it answers renews it to
@@ -67,7 +67,7 @@ async fn an_event_past_the_bound_ends_the_stream_without_a_resume() {
         &address,
         HashMap::new(),
         authorizer,
-        McpConnectionStart::http(None).at_address(&test_digest(&address)),
+        McpConnectionStart::http(None, TEST_TOOL_TIMEOUT).at_address(&test_digest(&address)),
         test_scope(&client),
     )
     .await
@@ -99,7 +99,7 @@ async fn a_cut_before_any_event_id_leaves_the_standalone_stream_resuming() {
         &address,
         HashMap::new(),
         Arc::new(NoAuthorization),
-        McpConnectionStart::http(None).at_address(&test_digest(&address)),
+        McpConnectionStart::http(None, TEST_TOOL_TIMEOUT).at_address(&test_digest(&address)),
         test_scope(&client),
     )
     .await
@@ -151,7 +151,7 @@ async fn a_refused_request_is_sent_once_more_at_most(
         &address,
         HashMap::new(),
         Arc::clone(&authorizer) as Arc<dyn McpRequestAuthorizer>,
-        McpConnectionStart::http(None).at_address(&test_digest(&address)),
+        McpConnectionStart::http(None, TEST_TOOL_TIMEOUT).at_address(&test_digest(&address)),
         test_scope(&client),
     )
     .await;
@@ -211,7 +211,7 @@ async fn a_server_entry_setting_a_header_the_transport_sets_is_refused(#[case] n
         &address,
         headers,
         Arc::new(NoAuthorization),
-        McpConnectionStart::http(None).at_address(&test_digest(&address)),
+        McpConnectionStart::http(None, TEST_TOOL_TIMEOUT).at_address(&test_digest(&address)),
         test_scope(&client),
     )
     .await;

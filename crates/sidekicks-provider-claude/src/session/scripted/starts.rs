@@ -342,6 +342,7 @@ impl ClaudeProcessStarts for ScriptedStarts {
                 ClaudeMemoryAnswer::ask(&*channel, request.spawn.legs.session_id, None).await;
             Ok(ClaudeStartedSession {
                 local_server_names: Vec::new(),
+                declaration_files: None,
                 channel,
                 document_environment: BTreeMap::new(),
                 identity: ProviderProcessIdentity {

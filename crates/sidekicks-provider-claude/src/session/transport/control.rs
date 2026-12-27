@@ -435,6 +435,9 @@ pub(crate) enum ClaudeToolServerEntry {
     Sdk {
         /// The server's name.
         name: String,
+        /// Hard limit for a tool call, in milliseconds, at registration.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        timeout: Option<u64>,
     },
 }
 

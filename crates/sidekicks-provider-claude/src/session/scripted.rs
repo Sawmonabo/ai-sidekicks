@@ -272,6 +272,7 @@ pub(crate) fn scripted_live_session(
         mcp_server_readings: Mutex::new(
             crate::session::mcp_server_readings::ClaudeMcpServerReadings::new(
                 Vec::new(),
+                None,
                 Default::default(),
                 Arc::default(),
             ),

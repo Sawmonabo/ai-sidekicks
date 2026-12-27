@@ -32,6 +32,7 @@ use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 
+use crate::client::calls::TrackedCall;
 use crate::client::connection::{McpServerConnection, RELATED_TASK_META_KEY};
 use crate::client::poll::{
     AnsweredClock, PollError as _, PollFailure, PollStep, follow_task as poll_until_end,
@@ -96,6 +97,7 @@ pub(super) struct V1TaskReading {
 /// acceptance names no task.
 pub(super) async fn call_task_tool(
     connection: &McpServerConnection,
+    in_flight: &TrackedCall<'_>,
     call: McpToolCall,
     sink: &dyn McpTaskHandleSink,
     contact: &watch::Sender<McpTaskContact>,
@@ -104,9 +106,15 @@ pub(super) async fn call_task_tool(
     if let Some(arguments) = &call.arguments {
         params["arguments"] = Value::Object(arguments.clone());
     }
-    let acceptance = connection
+    let acceptance = in_flight
         .requests
-        .send_raw("tools/call", Some(params), RequestWait::ToolCall)
+        .within_tool_timeout(&in_flight.questions, async {
+            in_flight
+                .requests
+                .send_raw("tools/call", Some(params), RequestWait::ToolCall)
+                .await
+                .map_err(McpToolCallError::from)
+        })
         .await?;
     let Some(mcp_task_id) = extract_mcp_task_id(&acceptance).map(str::to_owned) else {
         return Err(McpToolCallError::AcceptanceWithoutHandle);
@@ -155,7 +163,7 @@ pub(super) async fn read_task(
         .send_raw(
             "tasks/get",
             Some(json!({ "taskId": mcp_task_id })),
-            RequestWait::Ordinary,
+            RequestWait::Task,
         )
         .await?;
     let status = reply
@@ -411,7 +419,7 @@ async fn read_terminal_end(
             read_result(
                 &connection.requests,
                 mcp_task_id,
-                RequestWait::Ordinary,
+                RequestWait::Task,
                 status == "failed",
             )
             .await,

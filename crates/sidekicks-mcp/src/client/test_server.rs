@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -16,6 +17,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
+use sidekicks_provider::driver::mcp_server::resources::McpToolTimeout;
 use sidekicks_provider::port::question::QuestionPort;
 use sidekicks_provider::port::question::test_card::QuestionCard;
 use sidekicks_std::port_registration::PortRegistration;
@@ -33,6 +35,12 @@ use crate::client::tasks::{
     McpTaskHandleObservation, McpTaskHandleSink, McpToolCall, McpToolCallEnd, McpToolCallError,
 };
 use crate::sign_in::address_digest::{ServerAddressDigest, ServerAddressKey};
+
+pub(super) const TEST_IDLE_TIMEOUT: Duration = Duration::from_mins(30);
+pub(super) const TEST_TOOL_TIMEOUT: McpToolTimeout = McpToolTimeout::WallClock {
+    limit: Duration::from_hours(2),
+    idle: Some(TEST_IDLE_TIMEOUT),
+};
 
 /// What the server does with one request.
 pub(super) enum Reply {
@@ -180,7 +188,7 @@ pub(super) async fn open_test_server(
     let (opened, server) = start_test_server(
         test_scope(client),
         responder,
-        McpConnectionStart::stdio(None, None),
+        McpConnectionStart::stdio(None, TEST_TOOL_TIMEOUT, None),
     )
     .await;
     (
@@ -343,6 +351,7 @@ impl McpTaskHandleSink for CountingSink {
 /// A call of the `track` tool on the `tracker` server, made by a new run.
 pub(super) fn track_call() -> McpToolCall {
     McpToolCall {
+        workflow_timeout: None,
         hook: None,
         claimed: None,
         dispatch: track_dispatch(),

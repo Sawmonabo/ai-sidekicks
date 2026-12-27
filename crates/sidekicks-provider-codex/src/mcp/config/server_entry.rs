@@ -20,6 +20,10 @@ use sidekicks_provider::driver::mcp_server::read::{
 };
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 
+/// Codex's call timeout when a server has no explicit setting, also used for
+/// the daemon's own tool servers.
+pub(crate) const CODEX_DEFAULT_TOOL_TIMEOUT_SECONDS: u64 = 300;
+
 /// The member of a server entry that names the program a stdio server runs.
 pub(crate) const COMMAND_MEMBER: &str = "command";
 /// The member of a server entry that holds a stdio server's arguments.

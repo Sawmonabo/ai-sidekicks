@@ -13,6 +13,8 @@ use sidekicks_std::mutex_lock::lock;
 use tokio_util::sync::CancellationToken;
 
 use crate::client::connection::McpConnectionScope;
+use crate::client::idle_window::{OpenQuestion, OpenQuestions};
+use crate::client::requests::ServerRequests;
 use crate::client::tasks::McpToolCall;
 use crate::client::tasks::watches::answers::ElicitationAnswer;
 use crate::client::tasks::watches::{
@@ -32,6 +34,7 @@ struct CallInFlight {
     run_id: RunId,
     /// Canceled once the call ends, which ends its questions' waits for the run.
     ended: CancellationToken,
+    questions: OpenQuestions,
     /// The request ids of the questions the call asked that the card took.
     open_questions: Vec<String>,
 }
@@ -42,6 +45,9 @@ pub(super) struct TrackedCall<'calls> {
     calls: &'calls CallsInFlight,
     scope: &'calls McpConnectionScope,
     number: u64,
+    pub(super) questions: OpenQuestions,
+    /// The same transport with this call's deadline throughout input rounds.
+    pub(super) requests: ServerRequests,
 }
 
 impl CallsInFlight {
@@ -50,9 +56,12 @@ impl CallsInFlight {
         &'calls self,
         call: &McpToolCall,
         scope: &'calls McpConnectionScope,
+        requests: &ServerRequests,
     ) -> TrackedCall<'calls> {
         let number = self.next_call.fetch_add(1, Ordering::Relaxed);
+        let questions = OpenQuestions::default();
         lock(&self.calls).push(CallInFlight {
+            questions: questions.clone(),
             number,
             run_id: call.run_id,
             ended: CancellationToken::new(),
@@ -60,6 +69,11 @@ impl CallsInFlight {
         });
         TrackedCall {
             calls: self,
+            requests: ServerRequests {
+                tool_timeout: call.workflow_timeout.unwrap_or(requests.tool_timeout),
+                ..requests.clone()
+            },
+            questions,
             scope,
             number,
         }
@@ -86,7 +100,7 @@ impl CallsInFlight {
         params: &Value,
     ) -> QuestionOutcome {
         let watches: &TaskWatches = &scope.task_watches;
-        let Some((run_id, ended)) = self.run_of(number) else {
+        let Some((run_id, ended, _question)) = self.open_question(number) else {
             return QuestionOutcome::Withdrawn;
         };
         let request_id = mint_tool_server_request_id();
@@ -128,12 +142,12 @@ impl CallsInFlight {
         outcome
     }
 
-    // The run of call `number` and its end, while it is in flight.
-    fn run_of(&self, number: u64) -> Option<(RunId, CancellationToken)> {
+    // Pause only the operation that owns this question, including its wait for a turn.
+    fn open_question(&self, number: u64) -> Option<(RunId, CancellationToken, OpenQuestion)> {
         lock(&self.calls)
             .iter()
             .find(|call| call.number == number)
-            .map(|call| (call.run_id, call.ended.clone()))
+            .map(|call| (call.run_id, call.ended.clone(), call.questions.open()))
     }
 }
 

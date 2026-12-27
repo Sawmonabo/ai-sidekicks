@@ -21,6 +21,7 @@ use sidekicks_provider::lenient_json::{Lenient, LenientElement, LenientList, rea
 use sidekicks_provider::lenient_object;
 
 use crate::mcp::config::{HTTP_TYPE, SSE_TYPE, STDIO_TYPE, normalize_transport_type};
+use crate::mcp::timeouts::ClaudeMcpTimeouts;
 
 /// An `mcp_status` answer: one row per MCP server the process holds, under `mcpServers`. Each
 /// member is read leniently. A row's private transport stays in memory for this process alone.
@@ -99,6 +100,7 @@ pub(crate) struct ClaudeMcpServerStatusConfig {
     pub(crate) connector_id: Option<String>,
     /// A remote server's address, stripped, with its folded whole form held only in memory.
     pub(crate) address: Option<ServerAddressReading>,
+    timeout: Option<u64>,
     url: Option<String>,
     headers: Option<Box<RawValue>>,
     has_headers_helper: bool,
@@ -138,6 +140,8 @@ struct ClaudeMcpServerStatusConfigMembers {
     transport: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     id: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    timeout: Option<u64>,
     #[serde(default, deserialize_with = "read_lenient")]
     url: Option<String>,
     #[serde(default)]
@@ -278,13 +282,28 @@ impl ClaudeMcpServerStatusConfig {
         Some((McpServerAddress::new(url)?, self.headers.as_deref()))
     }
 
-    /// The effective HTTP transport Claude Code loaded, with the provider's own expansion.
-    pub(crate) fn http_reach(&self, distribution: Option<WslPlace>) -> Option<McpServerReach> {
+    fn http_url(&self) -> Option<&str> {
         if self.has_headers_helper
             || normalize_transport_type(self.transport.as_deref()) != Some(HTTP_TYPE)
         {
             return None;
         }
+        self.url.as_deref()
+    }
+
+    /// A declaration may only supply a missing timeout for this exact address.
+    pub(crate) fn timeout_lookup_url(&self) -> Option<&str> {
+        self.http_url().filter(|_| self.timeout.is_none())
+    }
+
+    /// The effective HTTP transport Claude Code loaded, with the provider's own expansion.
+    pub(crate) fn http_reach(
+        &self,
+        distribution: Option<WslPlace>,
+        timeouts: ClaudeMcpTimeouts,
+        declared_timeout: Option<u64>,
+    ) -> Option<McpServerReach> {
+        let address = McpServerAddress::new(self.http_url()?)?;
         let headers = match &self.headers {
             Some(headers) => {
                 serde_json::from_str::<BTreeMap<String, String>>(headers.get()).ok()?
@@ -292,9 +311,10 @@ impl ClaudeMcpServerStatusConfig {
             None => BTreeMap::new(),
         };
         Some(McpServerReach::Address {
-            startup_timeout: None,
+            startup_timeout: timeouts.startup,
+            tool_timeout: timeouts.http(self.timeout.or(declared_timeout)),
             distribution,
-            address: McpServerAddress::new(self.url.as_deref()?)?,
+            address,
             headers: headers.into_iter().collect(),
         })
     }
@@ -315,6 +335,7 @@ impl Lenient for ClaudeMcpServerStatusConfig {
             ClaudeMcpServerStatusConfigMembers::read(deserializer)?.map(|members| Self {
                 transport: members.transport,
                 connector_id: members.id,
+                timeout: members.timeout,
                 address: members.url.as_deref().map(read_server_address),
                 url: members.url,
                 headers: members.headers,

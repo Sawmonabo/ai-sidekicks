@@ -173,6 +173,21 @@ pub struct McpServerLaunch {
     pub environment: Vec<(String, String)>,
 }
 
+/// The driver's effective time limits for a tool call, including its input rounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpToolTimeout {
+    /// Count time spent executing, pausing for questions. Each accepted task request
+    /// gets the full limit again.
+    Active(Duration),
+    /// A hard deadline even during questions, with an optional shorter silence limit.
+    WallClock {
+        /// Maximum duration regardless of progress.
+        limit: Duration,
+        /// Time without an answer or progress. Absent when idle checks are disabled.
+        idle: Option<Duration>,
+    },
+}
+
 /// How the daemon reaches a server as its provider would. It holds values, so its `Debug` prints
 /// only which kind of reach it is.
 #[derive(Clone, PartialEq)]
@@ -181,6 +196,8 @@ pub enum McpServerReach {
     Stdio {
         /// The provider's configured budget for launch, initialization and discovery.
         startup_timeout: Option<Duration>,
+        /// Time allowed for a call on this transport.
+        tool_timeout: McpToolTimeout,
         /// Personal sandbox profiles the driver applies at launch, in inheritance order.
         sandbox_profiles: Vec<Value>,
         /// The distribution that owns the child's paths and process group, if any.
@@ -200,6 +217,8 @@ pub enum McpServerReach {
     Address {
         /// The provider's configured budget for connection, initialization and discovery.
         startup_timeout: Option<Duration>,
+        /// Time allowed for a call on this transport.
+        tool_timeout: McpToolTimeout,
         /// The distribution whose loopback this address refers to, if any.
         distribution: Option<WslPlace>,
         /// The address.
@@ -297,6 +316,15 @@ pub fn read_mcp_resource_content(content: Value) -> Option<McpResourceContent> {
             bytes: blob,
         },
     })
+}
+
+impl McpServerReach {
+    /// The current call budget can change independently of the open transport.
+    pub fn tool_timeout(&self) -> McpToolTimeout {
+        match self {
+            Self::Stdio { tool_timeout, .. } | Self::Address { tool_timeout, .. } => *tool_timeout,
+        }
+    }
 }
 
 impl fmt::Debug for McpServerReach {

@@ -73,6 +73,24 @@ pub(super) struct Caller {
     handles: bool,
 }
 
+// After a committed handoff, sending an inline answer into a channel does not
+// prove the caller took it. Give it back to the worker if the wait disappears.
+struct InlineAnswer<T>(Option<(T, oneshot::Sender<T>)>);
+
+impl<T> InlineAnswer<T> {
+    fn take(mut self) -> T {
+        self.0.take().expect("the caller takes the answer once").0
+    }
+}
+
+impl<T> Drop for InlineAnswer<T> {
+    fn drop(&mut self) {
+        if let Some((answer, worker)) = self.0.take() {
+            let _stopped = worker.send(answer);
+        }
+    }
+}
+
 impl BackgroundTasks {
     /// Uses the drivers' table so their transcript and helper hooks see the same tasks.
     pub(crate) fn new(ports: &DriverPorts, messages: Arc<SessionMessageService>) -> Self {
@@ -228,7 +246,7 @@ impl BackgroundTasks {
         receipt: Option<AgentCallReceipt>,
     ) -> Result<T, String> {
         let started = Instant::now();
-        let mut work = Box::pin(work);
+        let mut work = work.boxed();
         tokio::select! {
             biased;
             result = &mut work => return Ok(result),
@@ -239,18 +257,25 @@ impl BackgroundTasks {
             return Ok(refusal);
         }
         let pending = if let Some(receipt) = &receipt {
-            if let Err(error) = receipt.background(call.conversation).await {
-                tracing::error!(
-                    error = &error as &(dyn Error + 'static),
-                    "could not record the task, keeping its call in the foreground"
-                );
-                return Ok(work.await);
+            let pending = tokio::select! {
+                biased;
+                result = &mut work => return Ok(result),
+                pending = receipt.background(call.conversation) => pending,
+            };
+            match pending {
+                Ok(Some(commit)) => commit,
+                Ok(None) => return Ok(work.await),
+                Err(error) => {
+                    tracing::error!(
+                        error = &error as &(dyn Error + 'static),
+                        "could not record the task, keeping its call in the foreground"
+                    );
+                    return Ok(work.await);
+                }
             }
-            call.survives_restart = receipt.can_resume();
-            None
         } else {
             match self.record_question(&call, &caller) {
-                Ok(commit) => Some(commit),
+                Ok(commit) => commit,
                 Err(error) => {
                     tracing::error!(
                         error = &error as &(dyn Error + 'static),
@@ -261,31 +286,59 @@ impl BackgroundTasks {
             }
         };
         // Enqueue and transfer are one uninterrupted step. Once the writer
-        // owns a claim, the worker owns the same copy even on disconnect.
-        // A failed write returns that copy to the original foreground wait.
+        // owns a claim, the worker owns the same work even on disconnect.
+        // A failed write returns that work to the original foreground wait.
         let (transfer, ready) = oneshot::channel();
         let tasks = self.clone();
         tokio::spawn(async move {
-            if let Some(commit) = pending
-                && let Err(error) = commit.await
-            {
-                tracing::error!(%error, "could not commit the background question, keeping it in the foreground");
+            if let Err(error) = pending.await {
+                tracing::error!(
+                    error = &error as &(dyn Error + 'static),
+                    "could not commit the handoff, keeping the call in the foreground"
+                );
                 let _withdrawn = transfer.send(Ok(work));
                 return;
             }
-            let seconds = started.elapsed().as_secs();
+            let handoff = match &receipt {
+                Some(receipt) => receipt.handoff_after_commit().await,
+                None => Some(false),
+            };
+            let transfer = if let Some(survives_restart) = handoff {
+                call.survives_restart = survives_restart;
+                Some(transfer)
+            } else {
+                // A task accepted during the commit could not be stored. Wait inline,
+                // retaining the committed notification if the provider disconnects.
+                let mut inline = transfer;
+                tokio::select! {
+                    () = inline.closed() => {}
+                    answer = &mut work => {
+                        let (worker, returned) = oneshot::channel();
+                        let held = InlineAnswer(Some((answer, worker)));
+                        drop(inline.send(Ok(async move { held.take() }.boxed())));
+                        let Ok(unheard) = returned.await else {
+                            return;
+                        };
+                        work = futures::future::ready(unheard).boxed();
+                    }
+                }
+                None
+            };
             let tool = call.tool.clone();
             let task = tasks
                 .calls
                 .start(call, caller.terminal, Some(started), caller.child);
-            let id = &task.id;
-            let handle = format!(
-                "Tool \"{tool}\" is still running after {seconds}s. It was moved to the background as \
-                 task {id} and keeps running; you'll receive a notification with the result when it \
-                 completes. You can keep working in the meantime. To stop it, call task_stop with \
-                 task_id \"{id}\"."
-            );
-            let _withdrawn = transfer.send(Err(handle));
+            if let Some(transfer) = transfer {
+                let seconds = started.elapsed().as_secs();
+                let id = &task.id;
+                let handle = format!(
+                    "Tool \"{tool}\" is still running after {seconds}s. It was moved to the \
+                     background as task {id} and keeps running; you'll receive a notification \
+                     with the result when it completes. You can keep working in the meantime. \
+                     To stop it, call task_stop with task_id \"{id}\"."
+                );
+                let _withdrawn = transfer.send(Err(handle));
+            }
             tasks.reconcile_run(&task).await;
             let outcome = tasks
                 .follow(&task, work.map(finish), receipt.is_some())

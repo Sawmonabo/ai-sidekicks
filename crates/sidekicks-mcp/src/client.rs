@@ -371,7 +371,8 @@ mod tests {
     use crate::client::connection::{McpConnectionStart, McpServerConnection};
     use crate::client::stdio::StdioProcess;
     use crate::client::test_server::{
-        Reply, method_not_found, start_test_server, test_client, v1_initialize_result,
+        Reply, TEST_TOOL_TIMEOUT, method_not_found, start_test_server, test_client,
+        v1_initialize_result,
     };
     use serde_json::json;
     use sidekicks_contracts::mcp::server::McpServerName;
@@ -402,7 +403,7 @@ mod tests {
                 "tools/list" => Reply::Answer(json!({ "result": { "tools": [] } })),
                 _ => method_not_found(),
             }),
-            McpConnectionStart::stdio(None, process),
+            McpConnectionStart::stdio(None, TEST_TOOL_TIMEOUT, process),
         )
         .await;
         opened.expect("the test server completes its start")

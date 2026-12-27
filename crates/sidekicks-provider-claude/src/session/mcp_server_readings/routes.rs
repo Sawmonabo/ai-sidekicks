@@ -12,7 +12,9 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::redaction::sanitize_failure_reason;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
-use sidekicks_provider::driver::mcp_server::resources::{McpServerReach, not_a_session_server};
+use sidekicks_provider::driver::mcp_server::resources::{
+    McpServerReach, McpToolTimeout, not_a_session_server,
+};
 use sidekicks_provider::driver::mcp_server::status::{
     FAILURE_TEXT_MAX_CODE_POINTS, McpServerReading, McpServerStatusIngestResult,
     McpServerStatusProducer, McpToolSettings,
@@ -26,6 +28,7 @@ use crate::lifecycle::ClaudeDriver;
 use crate::mcp::loads::{ClaudeMcpLoad, ClaudeMcpRestrictions};
 use crate::mcp::organization::{MANAGED_SETTINGS_SOURCE, read_claude_organization_servers};
 use crate::mcp::precedence::claude_reported_server_name;
+use crate::mcp::timeouts::{ClaudeMcpTimeouts, ClaudeTimeoutDeclarations};
 use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::control::{
@@ -189,15 +192,23 @@ impl LiveClaudeSession {
         let Some(servers) = &self.tool_servers else {
             return;
         };
-        let managed = self.managed_transports(rows).await;
+        let legs = &self.spawn_bound_legs;
+        let timeouts = restrictions
+            .timeouts
+            .with_environment(&legs.spawn_environment, legs.path_rules());
+        let managed = self.managed_transports(rows, timeouts).await;
         let agent = ClaudeAgentTools::of(&self.spawn_bound_legs);
-        let installed = {
+        let (installed, files) = {
             let readings = lock(&self.mcp_server_readings);
             if !readings.is_current(declarations) {
                 return;
             }
-            readings.installed.clone()
+            (
+                readings.installed.clone(),
+                readings.declaration_files.clone(),
+            )
         };
+        let mut entries = ClaudeTimeoutDeclarations::new(legs, files.as_ref());
         let mut eligible = BTreeSet::new();
         let mut offered = Vec::new();
         let caller = self.task_caller();
@@ -228,14 +239,23 @@ impl LiveClaudeSession {
             let reach = if row.origin() == Some(MANAGED_SETTINGS_SOURCE) {
                 managed.get(&name).cloned()
             } else {
-                row.config.as_ref().and_then(|config| {
-                    config.http_reach(
-                        self.spawn_bound_legs
-                            .guest
-                            .as_ref()
-                            .map(|guest| guest.place.clone()),
-                    )
-                })
+                let Some(config) = &row.config else { continue };
+                let timeout = if let Some(url) = config.timeout_lookup_url() {
+                    match entries.read(binding, url).await {
+                        Ok(timeout) => timeout,
+                        Err(error) => {
+                            self.route_failure("the server timeout read", &error);
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                config.http_reach(
+                    legs.guest.as_ref().map(|guest| guest.place.clone()),
+                    timeouts,
+                    timeout,
+                )
             };
             let Some(reach) = reach else {
                 continue;
@@ -275,6 +295,10 @@ impl LiveClaudeSession {
             offered.push(server);
         }
 
+        drop(entries);
+        if !lock(&self.mcp_server_readings).is_current(declarations) {
+            return;
+        }
         if !changed.is_empty() {
             // The SDK retains the previous route until the name is removed. If Claude Code
             // refuses the change, retire the stale connections on the daemon's side anyway.
@@ -283,7 +307,7 @@ impl LiveClaudeSession {
                 .filter(|name| eligible.contains(*name))
                 .cloned()
                 .collect();
-            if !self.install_sdk_servers(kept.clone(), read).await {
+            if !self.install_sdk_servers(kept.clone(), &reaches, read).await {
                 offered.retain(|server| kept.contains(server.provider_name.as_str()));
                 reaches.retain(|name, _| kept.contains(name.as_str()));
             }
@@ -308,7 +332,8 @@ impl LiveClaudeSession {
             .filter(|name| name != DAEMON_TOOL_SERVER_NAME)
             .collect::<BTreeSet<_>>();
         if names != installed || !changed.is_empty() {
-            self.install_sdk_servers(names.clone(), read).await;
+            self.install_sdk_servers(names.clone(), &reaches, read)
+                .await;
         }
         let accepted = {
             let mut readings = lock(&self.mcp_server_readings);
@@ -417,6 +442,7 @@ impl LiveClaudeSession {
     async fn managed_transports(
         &self,
         rows: &[ClaudeMcpServerStatusRow],
+        timeouts: ClaudeMcpTimeouts,
     ) -> BTreeMap<McpServerName, McpServerReach> {
         if !rows
             .iter()
@@ -446,7 +472,7 @@ impl LiveClaudeSession {
                     .guest
                     .as_ref()
                     .map(|guest| guest.place.clone());
-                Some((name, config.http_reach(distribution)?))
+                Some((name, config.http_reach(distribution, timeouts, None)?))
             })
             .collect()
     }
@@ -454,6 +480,7 @@ impl LiveClaudeSession {
     async fn install_sdk_servers(
         &self,
         mut names: BTreeSet<String>,
+        reaches: &HashMap<McpServerName, McpServerReach>,
         read: &mut McpServerStatusIngestResult,
     ) -> bool {
         let servers = names
@@ -461,10 +488,25 @@ impl LiveClaudeSession {
             .map(String::as_str)
             .chain([DAEMON_TOOL_SERVER_NAME])
             .map(|name| {
+                let timeout = McpServerName::new(name.to_owned())
+                    .ok()
+                    .and_then(|key| reaches.get(&key))
+                    .and_then(|reach| match reach {
+                        McpServerReach::Address {
+                            tool_timeout: McpToolTimeout::WallClock { limit, .. },
+                            ..
+                        } => u64::try_from(limit.as_millis()).ok(),
+                        McpServerReach::Address {
+                            tool_timeout: McpToolTimeout::Active(_),
+                            ..
+                        }
+                        | McpServerReach::Stdio { .. } => None,
+                    });
                 (
                     name.to_owned(),
                     ClaudeToolServerEntry::Sdk {
                         name: name.to_owned(),
+                        timeout,
                     },
                 )
             })

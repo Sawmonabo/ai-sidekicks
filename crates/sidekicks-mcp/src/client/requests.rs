@@ -1,9 +1,7 @@
-//! A connection's own requests to its server, each bounded in time: an ordinary request waits 60 s
-//! through rmcp's request options; a tool call that may run long waits out the connection's idle
-//! window, which the daemon keeps, within one total bound rmcp keeps; and a task's result held
-//! while the task waits on the person waits within that total bound alone. A request whose bound
-//! runs out, or whose caller stops waiting, tells the server it is canceled, and its raw reply,
-//! should one still come, is dropped.
+//! Outgoing requests on one connection. The provider bounds the initial call across
+//! all input rounds. A task accepted by the server has its own lifetime and each
+//! follow-up request has its own timeout. Dropping a pending request cancels it and
+//! discards any late reply.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -20,25 +18,15 @@ use rmcp::service::{PeerRequestOptions, ServiceError};
 use rmcp::{Peer, RoleClient};
 use serde_json::{Map, Value};
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_provider::driver::mcp_server::resources::McpToolTimeout;
 
 use crate::client::connection::McpServerConnection;
-use crate::client::idle_window::ToolCallActivity;
+use crate::client::idle_window::{OpenQuestions, ToolCallActivity};
 use crate::client::raw_copy::RawReplyCopy;
+use crate::client::tasks::McpToolCallError;
 
 /// How long an ordinary request waits for its answer (the TypeScript SDK's default).
 pub(super) const ORDINARY_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// How long a tool call on a stdio server may go without an answer or a progress notification,
-/// counted only while no question on the connection is open.
-pub(super) const STDIO_TOOL_CALL_IDLE_TIMEOUT: Duration = Duration::from_mins(30);
-
-/// How long a tool call on a server at an address may go without an answer or a progress
-/// notification, counted only while no question on the connection is open.
-pub(super) const HTTP_TOOL_CALL_IDLE_TIMEOUT: Duration = Duration::from_mins(5);
-
-/// The longest a tool call may run however often it reports progress, 100,000,000 ms, the longest
-/// bound a provider sets, so no call a provider allows fails here.
-const TOOL_CALL_MAX_TOTAL_TIMEOUT: Duration = Duration::from_secs(100_000);
 
 /// The most pages one list is read to, the cap on a server whose list never ends: past it, the
 /// list is what the pages read so far hold. rmcp's own list helpers have no such bound.
@@ -61,11 +49,11 @@ pub(super) enum RequestWait {
     Startup,
     /// An ordinary request: 60 s.
     Ordinary,
-    /// A tool call: the connection's idle window, which progress on the call starts again and an
-    /// open question holds still, within the total bound.
+    /// One round within the initial call. Progress renews only the idle window.
     ToolCall,
-    /// A task's result held while the task waits on the person: the total bound alone, since the
-    /// person may take longer than any idle window and the task's polls show the server answers.
+    /// A request about a task the server already accepted.
+    Task,
+    /// A result held open for questions while the task's separate polls continue.
     HeldResult,
 }
 
@@ -106,7 +94,7 @@ pub(crate) enum McpRequestError {
 pub(super) struct ServerRequests {
     pub(super) peer: Peer<RoleClient>,
     pub(super) raw: RawReplyCopy,
-    pub(super) tool_call_idle_timeout: Duration,
+    pub(super) tool_timeout: McpToolTimeout,
     pub(super) activity: Arc<ToolCallActivity>,
 }
 
@@ -158,13 +146,45 @@ impl PageCursors {
 }
 
 impl ServerRequests {
-    fn request_options(wait: RequestWait) -> PeerRequestOptions {
-        match wait {
-            RequestWait::Startup => PeerRequestOptions::no_options(),
-            RequestWait::Ordinary => PeerRequestOptions::with_timeout(ORDINARY_REQUEST_TIMEOUT),
-            RequestWait::ToolCall | RequestWait::HeldResult => {
-                PeerRequestOptions::no_options().with_max_total_timeout(TOOL_CALL_MAX_TOTAL_TIMEOUT)
+    /// Bound every round and wait before acceptance with one clock. Dropping the
+    /// operation at expiry cancels only its pending request.
+    pub(super) async fn within_tool_timeout<T>(
+        &self,
+        questions: &OpenQuestions,
+        operation: impl Future<Output = Result<T, McpToolCallError>>,
+    ) -> Result<T, McpToolCallError> {
+        tokio::select! {
+            biased;
+            timeout = self.tool_expiration(questions) => {
+                Err(McpToolCallError::Service(ServiceError::Timeout { timeout }))
             }
+            answer = operation => answer,
+        }
+    }
+
+    async fn tool_expiration(&self, questions: &OpenQuestions) -> Duration {
+        match self.tool_timeout {
+            McpToolTimeout::Active(limit) => {
+                questions.active_timeout(limit).await;
+                limit
+            }
+            McpToolTimeout::WallClock { limit, .. } => {
+                tokio::time::sleep(limit).await;
+                limit
+            }
+        }
+    }
+
+    fn request_options(&self, wait: RequestWait) -> PeerRequestOptions {
+        match wait {
+            RequestWait::Startup | RequestWait::ToolCall | RequestWait::HeldResult => {
+                PeerRequestOptions::no_options()
+            }
+            RequestWait::Ordinary => PeerRequestOptions::with_timeout(ORDINARY_REQUEST_TIMEOUT),
+            RequestWait::Task => PeerRequestOptions::with_timeout(match self.tool_timeout {
+                McpToolTimeout::Active(limit) => limit,
+                McpToolTimeout::WallClock { .. } => ORDINARY_REQUEST_TIMEOUT,
+            }),
         }
     }
 
@@ -180,7 +200,7 @@ impl ServerRequests {
     ) -> Result<T, ServiceError> {
         let handle = self
             .peer
-            .send_request_with_option(request, Self::request_options(wait))
+            .send_request_with_option(request, self.request_options(wait))
             .await?;
         let mut pending = PendingRequest {
             requests: self,
@@ -190,17 +210,29 @@ impl ServerRequests {
         let answered = match wait {
             RequestWait::ToolCall => {
                 let progress = self.activity.watch_progress(handle.progress_token.clone());
+                if let McpToolTimeout::WallClock {
+                    idle: Some(idle), ..
+                } = self.tool_timeout
+                {
+                    tokio::select! {
+                        answered = handle.await_response() => answered,
+                        () = self.activity.idle_out(&progress, idle) => {
+                            return Err(ServiceError::Timeout { timeout: idle });
+                        }
+                    }
+                } else {
+                    handle.await_response().await
+                }
+            }
+            RequestWait::HeldResult => {
                 tokio::select! {
                     answered = handle.await_response() => answered,
-                    () = self.activity.idle_out(&progress, self.tool_call_idle_timeout) => {
-                        // Dropped unanswered, the pending request tells the server it is canceled.
-                        return Err(ServiceError::Timeout {
-                            timeout: self.tool_call_idle_timeout,
-                        });
+                    timeout = self.tool_expiration(&self.activity.questions) => {
+                        return Err(ServiceError::Timeout { timeout });
                     }
                 }
             }
-            RequestWait::Startup | RequestWait::Ordinary | RequestWait::HeldResult => {
+            RequestWait::Startup | RequestWait::Ordinary | RequestWait::Task => {
                 handle.await_response().await
             }
         };
@@ -270,7 +302,7 @@ impl ServerRequests {
     pub(super) async fn get_task(&self, mcp_task_id: &str) -> Result<GetTaskResult, ServiceError> {
         let request =
             ClientRequest::GetTaskRequest(GetTaskRequest::new(GetTaskParams::new(mcp_task_id)));
-        match self.send_request(request, RequestWait::Ordinary).await? {
+        match self.send_request(request, RequestWait::Task).await? {
             ServerResult::GetTaskResult(result) if result.task.task.task_id == mcp_task_id => {
                 Ok(result)
             }
@@ -282,7 +314,7 @@ impl ServerRequests {
     /// request fails.
     pub(super) async fn update_task(&self, params: UpdateTaskParams) -> Result<(), ServiceError> {
         let request = ClientRequest::UpdateTaskRequest(UpdateTaskRequest::new(params));
-        read_task_ack(&self.send_request(request, RequestWait::Ordinary).await?)
+        read_task_ack(&self.send_request(request, RequestWait::Task).await?)
     }
 
     /// A 2026-07-28 task's `tasks/cancel`. Fails as the request fails.
@@ -290,7 +322,7 @@ impl ServerRequests {
         let request = ClientRequest::CancelTaskRequest(CancelTaskRequest::new(
             CancelTaskParams::new(mcp_task_id),
         ));
-        read_task_ack(&self.send_request(request, RequestWait::Ordinary).await?)
+        read_task_ack(&self.send_request(request, RequestWait::Task).await?)
     }
 
     /// The contents the server answers `resources/read` for `uri` with, in its order. Fails as the

@@ -1,4 +1,4 @@
-//! A connection's tool calls' idle window, which the daemon keeps itself rather than rmcp: a call
+//! A connection tracks questions for active deadlines and progress for idle windows. A call
 //! goes without an answer for at most the window, each `notifications/progress` for its token
 //! starting the window again, and the window stands still while any question the server asked on
 //! the connection is open, then starts again in full once none is.
@@ -20,7 +20,7 @@ use crate::client::dispatch::agent::ActiveStatus;
 /// tool call in flight on the connection.
 pub(super) struct ToolCallActivity {
     progress: Mutex<HashMap<ProgressToken, (Arc<Notify>, Option<ActiveStatus>)>>,
-    open_questions: watch::Sender<usize>,
+    pub(super) questions: OpenQuestions,
 }
 
 /// A tool call's watch on the progress for its token, from before it waits until it ends.
@@ -30,17 +30,19 @@ pub(super) struct ProgressWatch<'activity> {
     progressed: Arc<Notify>,
 }
 
-/// One of the server's questions while it is open, from the moment its request arrives.
-pub(super) struct OpenQuestion<'activity> {
-    activity: &'activity ToolCallActivity,
-}
+/// A call pauses only for its own questions. A legacy connection also uses
+/// a shared count for silence checks on the server's unsolicited requests.
+#[derive(Clone, Default)]
+pub(super) struct OpenQuestions(watch::Sender<usize>);
+
+pub(super) struct OpenQuestion(watch::Sender<usize>);
 
 impl ToolCallActivity {
     /// A connection's activity with no call in flight and no question open.
     pub(super) fn new() -> Self {
         Self {
             progress: Mutex::new(HashMap::new()),
-            open_questions: watch::Sender::new(0),
+            questions: OpenQuestions::default(),
         }
     }
 
@@ -71,30 +73,24 @@ impl ToolCallActivity {
         }
     }
 
-    /// Holds every call's idle window still until the returned question closes.
-    pub(super) fn open_question(&self) -> OpenQuestion<'_> {
-        self.open_questions.send_modify(|open| *open += 1);
-        OpenQuestion { activity: self }
-    }
-
     /// Resolves once `watch`'s call has gone `idle_timeout` with no progress and no question open
     /// on the connection, the window starting again in full once the last open question closes.
     pub(super) async fn idle_out(&self, watch: &ProgressWatch<'_>, idle_timeout: Duration) {
-        let mut questions = self.open_questions.subscribe();
-        let mut deadline = Instant::now() + idle_timeout;
+        let mut questions = self.questions.0.subscribe();
+        let mut deadline = tokio::time::sleep(idle_timeout).deadline();
         loop {
             if *questions.borrow_and_update() > 0 {
                 questions
                     .wait_for(|open| *open == 0)
                     .await
                     .expect("the connection's activity outlives its calls");
-                deadline = Instant::now() + idle_timeout;
+                deadline = tokio::time::sleep(idle_timeout).deadline();
                 continue;
             }
             let progressed = pin!(watch.progressed.notified());
             tokio::select! {
                 () = tokio::time::sleep_until(deadline) => return,
-                () = progressed => deadline = Instant::now() + idle_timeout,
+                () = progressed => deadline = tokio::time::sleep(idle_timeout).deadline(),
                 changed = questions.changed() => {
                     changed.expect("the connection's activity outlives its calls");
                 }
@@ -109,9 +105,37 @@ impl Drop for ProgressWatch<'_> {
     }
 }
 
-impl Drop for OpenQuestion<'_> {
+impl OpenQuestions {
+    /// Pause until this guard and all overlapping questions have closed.
+    pub(super) fn open(&self) -> OpenQuestion {
+        self.0.send_modify(|open| *open += 1);
+        OpenQuestion(self.0.clone())
+    }
+
+    /// Elapsed execution time across input rounds. Questions pause the clock,
+    /// while progress never restores time already spent.
+    pub(super) async fn active_timeout(&self, mut remaining: Duration) {
+        let mut questions = self.0.subscribe();
+        while !remaining.is_zero() {
+            questions
+                .wait_for(|open| *open == 0)
+                .await
+                .expect("the connection's activity outlives its calls");
+            let start = Instant::now();
+            tokio::select! {
+                () = tokio::time::sleep(remaining) => return,
+                changed = questions.changed() => {
+                    changed.expect("the connection's activity outlives its calls");
+                    remaining = remaining.saturating_sub(start.elapsed());
+                }
+            }
+        }
+    }
+}
+
+impl Drop for OpenQuestion {
     fn drop(&mut self) {
-        self.activity.open_questions.send_modify(|open| *open -= 1);
+        self.0.send_modify(|open| *open -= 1);
     }
 }
 
@@ -120,12 +144,11 @@ mod tests {
     use serde_json::json;
     use tokio::time::{Duration, sleep};
 
-    use crate::client::requests::STDIO_TOOL_CALL_IDLE_TIMEOUT;
     use crate::client::tasks::{McpTaskContact, McpToolCallEnd};
     use crate::client::test_server::{
-        CountingSink, Reply, Responder, board_accepted, board_answer, board_form,
-        call_tool_as_dispatched, contact, method_not_found, open_test_server, test_client,
-        text_result, track_call,
+        CountingSink, Reply, Responder, TEST_IDLE_TIMEOUT, board_accepted, board_answer,
+        board_form, call_tool_as_dispatched, contact, method_not_found, open_test_server,
+        test_client, text_result, track_call,
     };
 
     /// A 2025-11-25 server with no tasks, the stdio window's, whose `tools/call` is `call`.
@@ -163,7 +186,7 @@ mod tests {
 
         tokio::select! {
             _ = &mut call => panic!("the call ended while its question was open"),
-            () = sleep(STDIO_TOOL_CALL_IDLE_TIMEOUT + Duration::from_mins(1)) => {}
+            () = sleep(TEST_IDLE_TIMEOUT + Duration::from_mins(1)) => {}
         }
 
         assert_eq!(server.requests("notifications/cancelled"), Vec::new());

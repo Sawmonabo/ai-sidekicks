@@ -437,6 +437,7 @@ impl ClaudeSessionEstablishment {
             mcp_server_readings: Mutex::new(
                 crate::session::mcp_server_readings::ClaudeMcpServerReadings::new(
                     started.local_server_names.clone(),
+                    started.declaration_files.clone(),
                     started.settings_readback.mcp_restrictions.clone(),
                     Arc::clone(&self.account_servers.loads),
                 ),

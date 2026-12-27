@@ -22,9 +22,9 @@ use crate::client::tasks::{
     McpTaskHandleSink as _, McpToolCallEnd,
 };
 use crate::client::test_server::{
-    Reply, Responder, TestServer, contact, method_not_found, start_test_server, test_client,
-    text_result, track_call, track_task_handle, tracked_end, v1_initialize_result, v1_status_reply,
-    v1_task, wait_for_contact,
+    Reply, Responder, TEST_TOOL_TIMEOUT, TestServer, contact, method_not_found, start_test_server,
+    test_client, text_result, track_call, track_task_handle, tracked_end, v1_initialize_result,
+    v1_status_reply, v1_task, wait_for_contact,
 };
 use crate::command_receipts::{InFlightReceipt, InFlightTask, background_statement};
 use crate::schema::schema_parts;
@@ -82,8 +82,8 @@ impl Fixture {
         address_digest: Option<&ServerAddressDigest>,
     ) -> (McpServerConnection, TestServer) {
         let start = address_digest.map_or_else(
-            || McpConnectionStart::stdio(None, None),
-            |digest| McpConnectionStart::http(None).at_address(digest),
+            || McpConnectionStart::stdio(None, TEST_TOOL_TIMEOUT, None),
+            |digest| McpConnectionStart::http(None, TEST_TOOL_TIMEOUT).at_address(digest),
         );
         let (opened, server) = start_test_server(
             self.client

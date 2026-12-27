@@ -19,16 +19,17 @@ use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::read::McpPluginLaunch;
 use sidekicks_provider::driver::mcp_server::resources::{
-    McpResourceReadSource, McpResourceSource, McpServerLaunch, McpServerReach,
+    McpResourceReadSource, McpResourceSource, McpServerLaunch, McpServerReach, McpToolTimeout,
     not_a_session_server, read_listed_mcp_resource, read_mcp_resource_content,
 };
 
 use super::config::plugins::{CodexPluginServer, prepare_plugin_data};
 use super::config::server_entry::{
-    ARGS_MEMBER, AUTH_MEMBER, BEARER_TOKEN_ENV_VAR_MEMBER, BEARER_TOKEN_MEMBER, COMMAND_MEMBER,
-    CWD_MEMBER, ENV_HTTP_HEADERS_MEMBER, ENV_MEMBER, HTTP_HEADERS_HELPER_MEMBER,
-    HTTP_HEADERS_MEMBER, STARTUP_TIMEOUT_MS_MEMBER, STARTUP_TIMEOUT_SEC_MEMBER, URL_MEMBER,
-    read_stdio_variable_names, startup_timeout_seconds,
+    ARGS_MEMBER, AUTH_MEMBER, BEARER_TOKEN_ENV_VAR_MEMBER, BEARER_TOKEN_MEMBER,
+    CODEX_DEFAULT_TOOL_TIMEOUT_SECONDS, COMMAND_MEMBER, CWD_MEMBER, ENV_HTTP_HEADERS_MEMBER,
+    ENV_MEMBER, HTTP_HEADERS_HELPER_MEMBER, HTTP_HEADERS_MEMBER, STARTUP_TIMEOUT_MS_MEMBER,
+    STARTUP_TIMEOUT_SEC_MEMBER, TOOL_TIMEOUT_SEC_MEMBER, URL_MEMBER, read_stdio_variable_names,
+    startup_timeout_seconds,
 };
 use super::config::{CodexMcpRoot, read_codex_mcp_config};
 use super::inspection::ListedServer;
@@ -474,6 +475,11 @@ pub(super) fn effective_reach(
         entry.get(STARTUP_TIMEOUT_MS_MEMBER).and_then(Value::as_f64),
     )
     .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
+    let tool_timeout = McpToolTimeout::Active(match entry.get(TOOL_TIMEOUT_SEC_MEMBER) {
+        None | Some(Value::Null) => Duration::from_secs(CODEX_DEFAULT_TOOL_TIMEOUT_SECONDS),
+        Some(seconds) => Duration::try_from_secs_f64(seconds.as_f64().ok_or_else(unavailable)?)
+            .map_err(|_invalid| unavailable())?,
+    });
     let rules = if distribution.is_some() {
         PathRules::Posix
     } else {
@@ -507,6 +513,7 @@ pub(super) fn effective_reach(
         );
         return Ok(McpServerReach::Stdio {
             startup_timeout,
+            tool_timeout,
             sandbox_profiles: Vec::new(),
             distribution,
             program: program.to_owned(),
@@ -539,6 +546,7 @@ pub(super) fn effective_reach(
     }
     Ok(McpServerReach::Address {
         startup_timeout,
+        tool_timeout,
         distribution,
         address,
         headers: headers.into_iter().collect(),

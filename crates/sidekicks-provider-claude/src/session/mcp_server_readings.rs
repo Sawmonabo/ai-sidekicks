@@ -29,7 +29,9 @@ use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::DESCRIPTOR;
+use crate::mcp::config::ClaudePersonConfigFiles;
 use crate::mcp::loads::ClaudeMcpRestrictions;
+use crate::mcp::timeouts::ClaudeMcpTimeouts;
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::permission_level::claude_level_of_mode;
 use crate::session::state::{ClaudeToolCallThread, LiveClaudeSession};
@@ -53,6 +55,7 @@ type ClaudeMcpDeclarations = Arc<Option<ClaudeMcpRestrictions>>;
 pub(crate) struct ClaudeMcpServerReadings {
     refresh: Arc<tokio::sync::Mutex<()>>,
     local_server_names: Vec<String>,
+    declaration_files: Option<ClaudePersonConfigFiles>,
     invalid_servers: Vec<String>,
     loads: Arc<crate::mcp::loads::ClaudeMcpLoads>,
     bindings: HashMap<McpServerName, McpServerBindingRef>,
@@ -106,11 +109,13 @@ impl ClaudeMcpServerReadings {
     /// Keeps the sources of dynamic entries from the command line of this very process.
     pub(crate) fn new(
         local_server_names: Vec<String>,
+        declaration_files: Option<ClaudePersonConfigFiles>,
         restrictions: ClaudeMcpRestrictions,
         loads: Arc<crate::mcp::loads::ClaudeMcpLoads>,
     ) -> Self {
         Self {
             local_server_names,
+            declaration_files,
             programs: Some(HashMap::new()),
             declarations: Arc::new(Some(restrictions)),
             loads,
@@ -120,6 +125,15 @@ impl ClaudeMcpServerReadings {
 }
 
 impl LiveClaudeSession {
+    /// Current process settings for private server connections.
+    pub(crate) fn mcp_timeouts(&self) -> ClaudeMcpTimeouts {
+        lock(&self.mcp_server_readings)
+            .declarations
+            .as_ref()
+            .as_ref()
+            .map_or_default(|settings| settings.timeouts)
+    }
+
     /// For a portable picker entry, match the qualified name of the actual
     /// registration, including a plugin prefix and the provider's folding.
     pub(crate) fn allows_tool(&self, name: Option<&str>) -> bool {

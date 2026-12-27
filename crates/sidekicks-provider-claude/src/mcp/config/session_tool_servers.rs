@@ -37,7 +37,8 @@ pub(crate) struct ClaudeSessionConfigHomes<'a> {
     sources: &'a ClaudeSpawnSources,
     guest: Option<&'a GuestHome>,
     managed: Option<ManagedProjectConfig<'a>>,
-    person: ClaudePersonConfigFiles,
+    /// Checked files to use when a loaded entry omits its timeout from status.
+    pub(crate) person: ClaudePersonConfigFiles,
     shared: Option<ClaudePersonConfigFiles>,
 }
 

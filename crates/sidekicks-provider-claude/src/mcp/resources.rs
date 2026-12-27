@@ -10,6 +10,7 @@ use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::resources::{
     McpResourceAccess, McpResourceTarget, McpServerLaunch, McpServerReach, not_a_session_server,
@@ -18,6 +19,7 @@ use sidekicks_provider::driver::mcp_server::resources::{
 use crate::lifecycle::ClaudeDriver;
 use crate::mcp::config::ClaudeServerEntryReader;
 use crate::mcp::sent_entry::{SentEntry, compose_sent_entry, is_signed_in_by_provider};
+use crate::mcp::timeouts::{ClaudeMcpTimeouts, declared_timeout};
 use crate::session::transport::control::ClaudeToolServerEntry;
 
 impl ClaudeDriver {
@@ -47,7 +49,7 @@ impl ClaudeDriver {
             working_folder: live.spawn_bound_legs.working_directory.clone(),
             environment: live.spawn_bound_legs.spawn_environment.clone(),
         };
-        let Some(reach) = self.read_reach(launch).await? else {
+        let Some(reach) = self.read_reach(launch, live.mcp_timeouts()).await? else {
             return Ok(None);
         };
         let program = if let McpServerReach::Stdio {
@@ -74,17 +76,20 @@ impl ClaudeDriver {
         &self,
         launch: McpServerLaunch,
     ) -> Result<McpServerReach, DriverError> {
-        self.read_reach(launch).await?.ok_or_else(|| {
-            DriverError::from(DomainError::new(
-                "The provider manages this tool server's credentials.",
-                RefusalCode::ProviderUnavailable,
-            ))
-        })
+        self.read_reach(launch, ClaudeMcpTimeouts::default())
+            .await?
+            .ok_or_else(|| {
+                DriverError::from(DomainError::new(
+                    "The provider manages this tool server's credentials.",
+                    RefusalCode::ProviderUnavailable,
+                ))
+            })
     }
 
     async fn read_reach(
         &self,
         launch: McpServerLaunch,
+        timeouts: ClaudeMcpTimeouts,
     ) -> Result<Option<McpServerReach>, DriverError> {
         let McpServerLaunch {
             guest,
@@ -111,10 +116,16 @@ impl ClaudeDriver {
             ))
         };
         let project = working_folder.to_string_lossy().into_owned();
+        let rules = guest
+            .as_ref()
+            .map_or(PathRules::NATIVE, |_| PathRules::Posix);
+        let timeouts = timeouts.with_environment(&environment, rules);
+        let timeout = declared_timeout(&declared.entry);
         let reach = match compose_sent_entry(declared, &environment, Some(project)) {
             SentEntry::Sent(ClaudeToolServerEntry::Stdio { command, args, env }) => {
                 McpServerReach::Stdio {
-                    startup_timeout: None,
+                    startup_timeout: timeouts.startup,
+                    tool_timeout: timeouts.stdio(timeout),
                     sandbox_profiles: Vec::new(),
                     distribution: guest.map(|guest| guest.place.clone()),
                     program: command,
@@ -126,7 +137,8 @@ impl ClaudeDriver {
             }
             SentEntry::Sent(ClaudeToolServerEntry::Http { url, headers }) => {
                 McpServerReach::Address {
-                    startup_timeout: None,
+                    startup_timeout: timeouts.startup,
+                    tool_timeout: timeouts.http(timeout),
                     distribution: guest.map(|guest| guest.place.clone()),
                     address: McpServerAddress::new(&url).ok_or_else(|| {
                         unreachable("is declared at an address that does not read")

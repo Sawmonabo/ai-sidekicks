@@ -80,6 +80,8 @@ struct ClaudeProbeExchange<'a> {
 pub(crate) struct ClaudeStartedSession {
     /// The local entries the process reports as dynamic.
     pub(crate) local_server_names: Vec<String>,
+    /// Config locations checked for this launch.
+    pub(crate) declaration_files: Option<crate::mcp::config::ClaudePersonConfigFiles>,
     /// The process.
     pub(crate) channel: Arc<dyn ClaudeProcessChannel>,
     /// The `env` of the settings document it started with, which a flag-settings `env` patch
@@ -356,6 +358,7 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                     );
                     Ok(ClaudeStartedSession {
                         local_server_names: brought_up.local_server_names,
+                        declaration_files: brought_up.declaration_files,
                         identity: process.identity(),
                         document_environment: process.document_environment().clone(),
                         channel: process,

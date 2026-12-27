@@ -13,7 +13,7 @@ use sidekicks_platforms::{PathRules, Spawner};
 use sidekicks_provider::driver::child_records::DaemonChildRecords;
 use sidekicks_provider::driver::command_sandbox::stdio::{StdioHelper, StdioSandbox};
 use sidekicks_provider::driver::mcp_server::resources::{
-    McpProgramSandbox, McpServerLaunch, McpServerReach,
+    McpProgramSandbox, McpServerLaunch, McpServerReach, McpToolTimeout,
 };
 use sidekicks_provider::port::agent_hook::HookDispatch;
 use sidekicks_provider::port::tool_server_route::FrontedConnection;
@@ -96,7 +96,7 @@ impl McpStepToolCaller {
             .call(
                 standing,
                 connection,
-                take_call(&mut call, hook),
+                take_call(&mut call, hook, None),
                 &contact,
                 &call.cancel,
             )
@@ -114,8 +114,13 @@ impl McpStepToolCaller {
     }
 }
 
-fn take_call(call: &mut StepToolCall, hook: Option<HookDispatch>) -> McpToolCall {
+fn take_call(
+    call: &mut StepToolCall,
+    hook: Option<HookDispatch>,
+    workflow_timeout: Option<McpToolTimeout>,
+) -> McpToolCall {
     McpToolCall {
+        workflow_timeout,
         hook,
         claimed: None,
         dispatch: McpTaskDispatchIdentity {
@@ -234,7 +239,8 @@ impl WorkflowTools {
         standing: &McpStandingConnection,
         target: StepToolTarget<'_>,
         approval: &mut WorkflowToolApproval,
-    ) -> Result<Arc<McpServerConnection>, PortError> {
+        new_call: bool,
+    ) -> Result<(Arc<McpServerConnection>, McpToolTimeout), PortError> {
         let _hold = self.openings.acquire(key.clone()).await;
         let services = &self.services;
         services
@@ -242,23 +248,32 @@ impl WorkflowTools {
             .check_workflow_selection(target, approval)
             .await?;
         let server = Arc::clone(&approval.server);
-        if let Some(connection) = standing.current()
+        let reusable = if let Some(connection) = standing.current()
             && !connection.service.is_closed()
-            && connection
-                .scope
-                .workflow
-                .as_ref()
-                .is_some_and(|grant| grant.renew(approval))
+            && let Some(grant) = &connection.scope.workflow
+            && grant.renew(approval)
             && connection.has_current_sign_in().await?
         {
-            return Ok(connection);
-        }
+            // Accepted tasks no longer use a call deadline. A complete revision
+            // includes it. Otherwise read the omitted limit for each new call.
+            if !new_call || server.entry_revision.is_some() {
+                let timeout = connection.requests.tool_timeout;
+                return Ok((connection, timeout));
+            }
+            Some((grant.guest.clone(), connection))
+        } else {
+            None
+        };
         let binding = target.binding;
         let providers = &services.inventory.sources.providers;
         let driver = providers.lookup(binding.provider())?;
         let descriptor = providers.descriptor(binding.provider())?;
-        let guest = match sidekicks_workspace::wsl::distribution_place(target.place) {
-            Some(place) => {
+        let guest = match (
+            &reusable,
+            sidekicks_workspace::wsl::distribution_place(target.place),
+        ) {
+            (Some((guest, _)), _) => guest.clone(),
+            (None, Some(place)) => {
                 let mut home = sidekicks_provider::wsl::prepare_home(
                     &services.spawner,
                     place,
@@ -275,7 +290,7 @@ impl WorkflowTools {
                 .map(|path| path.as_str().to_owned());
                 Some(Arc::new(home))
             }
-            None => None,
+            (None, None) => None,
         };
         let policy = services
             .execution_postures
@@ -316,6 +331,12 @@ impl WorkflowTools {
             .inventory
             .check_workflow_selection(target, approval)
             .await?;
+        let timeout = reach.tool_timeout();
+        if let Some((_, connection)) = reusable {
+            // Never publish a replacement just to change a deadline. Other calls
+            // on this peer retain the clocks they started with.
+            return Ok((connection, timeout));
+        }
         let client = &self.caller.client;
         let mut scope = client.connection_scope(key.0, binding.server_name().clone());
         scope.binding = Some(binding.clone());
@@ -331,7 +352,9 @@ impl WorkflowTools {
                         helper: StdioHelper::Server,
                         working_folder: target.working_folder.to_owned(),
                         guest_command: guest.as_ref().and_then(|home| home.command.clone()),
-                        deny_paths: guest.map_or(policy.deny_paths, |home| home.deny_paths.clone()),
+                        deny_paths: guest
+                            .as_ref()
+                            .map_or(policy.deny_paths, |home| home.deny_paths.clone()),
                         profiles: Vec::new(),
                     },
                 },
@@ -340,7 +363,7 @@ impl WorkflowTools {
         if !server.lifetime.is_current() {
             return Err("The MCP server was removed.".into());
         }
-        let grant = Arc::new(WorkflowGrant::new(&services.inventory, approval));
+        let grant = Arc::new(WorkflowGrant::new(&services.inventory, approval, guest));
         scope.workflow = Some(Arc::clone(&grant));
         if let Some(caller) = target.caller {
             caller.check()?;
@@ -382,7 +405,7 @@ impl WorkflowTools {
         {
             return Err("The workflow’s tool connection changed during startup.".into());
         }
-        Ok(opened)
+        Ok((opened, timeout))
     }
 
     // Before a claim, a cancellation can drop the entire read, including a partial tool listing.
@@ -417,7 +440,9 @@ impl StepToolCaller for WorkflowTools {
             let selection = self
                 .before_dispatch(&standing, call, target.caller, async {
                     let mut approval = inventory.workflow_tool_approval(target, &call.tool).await?;
-                    let connection = self.open(key, &standing, target, &mut approval).await?;
+                    let (connection, timeout) = self
+                        .open(key, &standing, target, &mut approval, true)
+                        .await?;
                     let (metadata, revision) = connection.tool(call.tool.as_str()).await?;
                     inventory
                         .check_workflow_selection(target, &mut approval)
@@ -427,10 +452,10 @@ impl StepToolCaller for WorkflowTools {
                         is_task_tool: metadata.is_task_tool,
                         approval_revision: Some(revision),
                     };
-                    Ok((approval, metadata.annotations, tool))
+                    Ok((approval, metadata.annotations, tool, timeout))
                 })
                 .await?;
-            let (mut approval, annotations, tool) = match selection {
+            let (mut approval, annotations, tool, timeout) = match selection {
                 Break(end) => return Ok(StepToolPreparation::Ended(end)),
                 Continue(selected) => selected,
             };
@@ -463,7 +488,7 @@ impl StepToolCaller for WorkflowTools {
                     .call_on(
                         &standing,
                         tool,
-                        take_call(call, None),
+                        take_call(call, None, Some(timeout)),
                         &contact,
                         &call.cancel,
                         Some(hold),
@@ -518,7 +543,7 @@ impl StepToolCaller for WorkflowTools {
                 let _tracked = feed.track();
                 let open = async {
                     let mut approval = inventory.workflow_tool_approval(target, &call.tool).await?;
-                    self.open(key, &feed, target, &mut approval).await
+                    self.open(key, &feed, target, &mut approval, false).await
                 };
                 match self
                     .before_dispatch(&feed, call, target.caller, open)

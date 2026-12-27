@@ -47,6 +47,12 @@ use crate::client::tasks::{
 /// The most input requests of one task the client answers; the rest are ignored.
 const MAX_TASK_INPUT_REQUESTS: usize = 16;
 
+/// The initial call budget ends here, before recording or polling a task.
+enum InitialReply {
+    End(McpToolCallEnd),
+    Task(String),
+}
+
 /// One input request of a task the client takes.
 enum TaskInput {
     /// An elicitation, asked on the questions card.
@@ -77,6 +83,35 @@ pub(super) async fn call_tool(
     sink: &dyn McpTaskHandleSink,
     contact: &watch::Sender<McpTaskContact>,
 ) -> Result<McpToolCallEnd, McpToolCallError> {
+    let reply = in_flight
+        .requests
+        .within_tool_timeout(
+            &in_flight.questions,
+            initial_reply(connection, standing, in_flight, &call),
+        )
+        .await?;
+    let mcp_task_id = match reply {
+        InitialReply::End(end) => return Ok(end),
+        InitialReply::Task(id) => id,
+    };
+    let watch = observe_mcp_task_acceptance(
+        sink,
+        connection,
+        &call,
+        McpTaskGeneration::V2,
+        &mcp_task_id,
+        contact,
+    )
+    .await?;
+    Ok(follow_task(connection, standing, &mcp_task_id, watch).await)
+}
+
+async fn initial_reply(
+    connection: &McpServerConnection,
+    standing: &McpStandingConnection,
+    in_flight: &TrackedCall<'_>,
+    call: &McpToolCall,
+) -> Result<InitialReply, McpToolCallError> {
     let mut params = CallToolRequestParams::new(call.dispatch.tool_name.clone());
     params.arguments.clone_from(&call.arguments);
     let mut state_only_rounds = 0;
@@ -95,16 +130,16 @@ pub(super) async fn call_tool(
                 .await
                 .map_err(McpToolCallError::Service)?;
             if call.admission_withdrawn().await {
-                return Ok(McpToolCallEnd::Canceled);
+                return Ok(InitialReply::End(McpToolCallEnd::Canceled));
             }
             if !connection.is_current_on(standing) {
-                return Ok(McpToolCallEnd::ConnectionClosed);
+                return Ok(InitialReply::End(McpToolCallEnd::ConnectionClosed));
             }
             connection
                 .require_registration(registration.as_ref())
                 .map_err(McpToolCallError::Service)?;
         }
-        let response = connection
+        let response = in_flight
             .requests
             .call_tool_once(params.clone())
             .await
@@ -115,16 +150,7 @@ pub(super) async fn call_tool(
                 if mcp_task_id.is_empty() {
                     return Err(McpToolCallError::AcceptanceWithoutHandle);
                 }
-                let watch = observe_mcp_task_acceptance(
-                    sink,
-                    connection,
-                    &call,
-                    McpTaskGeneration::V2,
-                    &mcp_task_id,
-                    contact,
-                )
-                .await?;
-                return Ok(follow_task(connection, standing, &mcp_task_id, watch).await);
+                return Ok(InitialReply::Task(mcp_task_id));
             }
             CallToolResponse::Complete(result) => {
                 let Value::Object(result) = serde_json::to_value(result)
@@ -132,7 +158,7 @@ pub(super) async fn call_tool(
                 else {
                     return Err(McpToolCallError::UnexpectedResult);
                 };
-                return Ok(McpToolCallEnd::Answered { result });
+                return Ok(InitialReply::End(McpToolCallEnd::Answered { result }));
             }
             CallToolResponse::InputRequired(input) => input,
             _ => return Err(McpToolCallError::UnexpectedResult),

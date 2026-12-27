@@ -98,9 +98,6 @@ pub(crate) struct McpStdioServer {
     pub(crate) environment: Vec<(String, String)>,
     /// The folder it starts in, where the entry names one.
     pub(crate) working_folder: Option<PathBuf>,
-    /// How long its start may take, `None` for the 30 s default.
-    #[serde(skip)]
-    pub(crate) startup_timeout: Option<Duration>,
 }
 
 /// The original driver and policy for a protected local server.
@@ -271,14 +268,14 @@ impl McpServerConnection {
     /// Starts the server with its own values over the provider's environment and opens
     /// its standard streams. Fails if the process cannot start or misses the startup
     /// or initial tools deadline. Includes the process exit when available.
-    pub(crate) async fn start_stdio(
+    pub(super) async fn start_stdio(
         spawner: &Spawner,
+        mut start: McpConnectionStart,
         server: McpStdioServer,
         process_environment: Vec<(String, String)>,
         mut scope: McpConnectionScope,
         sandbox_profiles: Vec<serde_json::Value>,
     ) -> Result<Self, McpConnectionError> {
-        let mut start = McpConnectionStart::stdio(server.startup_timeout, None);
         let rules = if scope.distribution.is_some() {
             PathRules::Posix
         } else {
@@ -646,7 +643,8 @@ mod tests {
     use super::StdioProcess;
     use crate::client::connection::McpConnectionStart;
     use crate::client::test_server::{
-        Reply, method_not_found, start_test_server, test_client, test_scope, v1_initialize_result,
+        Reply, TEST_TOOL_TIMEOUT, method_not_found, start_test_server, test_client, test_scope,
+        v1_initialize_result,
     };
 
     // Mutations: in `StdioProcess::close`, skip the `Stop` step; or in `start_stdio` and here,
@@ -691,7 +689,7 @@ mod tests {
                 "tools/list" => Reply::Answer(json!({ "result": { "tools": [] } })),
                 _ => method_not_found(),
             }),
-            McpConnectionStart::stdio(None, Some(process)),
+            McpConnectionStart::stdio(None, TEST_TOOL_TIMEOUT, Some(process)),
         )
         .await;
         let connection = opened.expect("the connection opens");

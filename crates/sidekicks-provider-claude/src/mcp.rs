@@ -40,6 +40,7 @@ mod resources;
 mod sent_entry;
 pub(crate) mod server_name;
 pub(crate) mod sign_in;
+pub(crate) mod timeouts;
 mod variables;
 
 /// A sign-in or probe process after initialization, with its channel and ordered arrivals.

@@ -25,6 +25,7 @@ use sidekicks_provider::driver::callback_tool::CallbackToolStanding;
 use sidekicks_provider::port::tool_call_status_publisher::ToolCallStatusPublisher;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::statement::WriteStatement;
+use sidekicks_store::database::writer::PendingWrite;
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -71,27 +72,54 @@ pub trait AgentCalls: Send + Sync {
     fn resume(&self, call: AgentCall) -> BoxFuture<'_, ()>;
 }
 
-/// A claimed receipt and the mark set once its remote handle is durably recorded.
+/// A claimed receipt shared by the dispatch and the caller waiting for a handoff.
 #[derive(Clone, Debug)]
 pub(crate) struct ClaimedAgentCall {
     /// The row claimed before the agent call could be handed off.
     pub(super) receipt_id: CommandReceiptId,
     /// Selected before claiming. Recovery never issues another tool call.
     pub(in crate::client) registration: Option<RuntimeBindingId>,
-    can_resume: Arc<AtomicBool>,
+    task: watch::Sender<TaskRecord>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TaskRecord {
+    Unaccepted,
+    Recording,
+    Failed,
+    Stdio,
+    Remote,
+}
+
+impl TaskRecord {
+    fn recorded(remote: bool) -> Self {
+        if remote { Self::Remote } else { Self::Stdio }
+    }
+
+    // Keep the read lock through the caller's synchronous decision. A new
+    // acceptance can only take effect before that decision or after it.
+    async fn settled(task: &mut watch::Receiver<Self>) -> watch::Ref<'_, Self> {
+        task.wait_for(|record| *record != Self::Recording)
+            .await
+            .expect("the receipt holds the sender")
+    }
 }
 
 impl ClaimedAgentCall {
-    /// Marks only a remote task whose receiver-generated handle was stored.
+    /// An accepted task must no longer qualify for an ordinary call's handoff.
+    pub(super) fn accept_task(&self) {
+        self.task.send_replace(TaskRecord::Recording);
+    }
+
+    /// A recorded stdio task can move to the background but cannot survive a restart.
     pub(super) fn record_handle(&self, remote: bool, outcome: McpTaskHandleRecordOutcome) {
-        if remote
-            && matches!(
-                outcome,
-                McpTaskHandleRecordOutcome::Recorded | McpTaskHandleRecordOutcome::AlreadyRecorded
-            )
-        {
-            self.can_resume.store(true, Ordering::Release);
-        }
+        self.task.send_replace(match outcome {
+            McpTaskHandleRecordOutcome::Recorded | McpTaskHandleRecordOutcome::AlreadyRecorded => {
+                TaskRecord::recorded(remote)
+            }
+            McpTaskHandleRecordOutcome::Refused { .. }
+            | McpTaskHandleRecordOutcome::StorageFailed => TaskRecord::Failed,
+        });
     }
 }
 
@@ -153,7 +181,7 @@ impl AgentCallReceipt {
 
     /// Whether the server is at an address and accepted a task the daemon can still follow.
     pub fn can_resume(&self) -> bool {
-        self.0.claimed.can_resume.load(Ordering::Acquire)
+        *self.0.claimed.task.borrow() == TaskRecord::Remote
     }
 
     /// The original server and tool on a recorded background call. Fails on a receipt read error.
@@ -177,23 +205,52 @@ impl AgentCallReceipt {
         self.0.call.conversation
     }
 
-    /// Records the handoff before the provider receives a handle.
-    pub async fn background(&self, conversation: SessionId) -> Result<(), ErrorData> {
+    /// Queue the handoff once any accepted task is stored. A refused handle keeps the
+    /// original wait inline. The worker must own the pending write before yielding.
+    pub async fn background(
+        &self,
+        conversation: SessionId,
+    ) -> Result<Option<PendingWrite>, ErrorData> {
         let call = BackgroundCall {
             conversation: Some(conversation),
             ..self.0.call.clone()
         };
+        let mut task = self.0.claimed.task.subscribe();
+        let record = TaskRecord::settled(&mut task).await;
+        if *record == TaskRecord::Failed {
+            return Ok(None);
+        }
+        let receipt = self.clone();
         self.0
             .store
-            .background(self.command_id(), &call)
-            .await
-            .map_err(write_failed)?;
-        self.0.background.store(true, Ordering::Release);
-        Ok(())
+            .background(
+                self.command_id(),
+                &call,
+                Box::new(move |_| {
+                    receipt.0.background.store(true, Ordering::Release);
+                }),
+            )
+            .map(Some)
+            .map_err(write_failed)
+    }
+
+    /// Recheck a task accepted while the handoff committed. Return restart eligibility,
+    /// or no handoff if the handle could not be stored.
+    pub async fn handoff_after_commit(&self) -> Option<bool> {
+        let mut task = self.0.claimed.task.subscribe();
+        let record = TaskRecord::settled(&mut task).await;
+        (*record != TaskRecord::Failed).then_some(*record == TaskRecord::Remote)
     }
 
     /// Records the foreground result unless the dispatch already settled it or the client stopped.
     pub async fn complete(&self) -> Result<(), ErrorData> {
+        // A late acceptance can prevent a handle after the handoff committed.
+        // Its inline answer fulfills the notification that write reserved.
+        if self.0.background.load(Ordering::Acquire)
+            && *self.0.claimed.task.borrow() == TaskRecord::Failed
+        {
+            return self.delivered().await;
+        }
         let outcome = lock(&self.0.outcome).pending();
         if let Some(outcome) = outcome {
             self.0
@@ -286,6 +343,14 @@ impl AgentCallReceipt {
         &self,
         dispatched: Result<McpDispatchedCall, McpToolDispatchError>,
     ) -> AgentCallResult {
+        // A session or client close can drop the recorder during its write.
+        self.0.claimed.task.send_if_modified(|record| {
+            if *record != TaskRecord::Recording {
+                return false;
+            }
+            *record = TaskRecord::Failed;
+            true
+        });
         let dispatched = match dispatched {
             Ok(dispatched) => dispatched,
             Err(McpToolDispatchError::ClientStopping) => {
@@ -516,7 +581,7 @@ impl AgentDispatch {
         let claimed = ClaimedAgentCall {
             receipt_id,
             registration,
-            can_resume: Arc::new(AtomicBool::new(false)),
+            task: watch::Sender::new(TaskRecord::Unaccepted),
         };
         let receipt = AgentCallReceipt(Arc::new(Receipt {
             store: self.dispatch.receipts.clone(),
@@ -534,6 +599,7 @@ impl AgentDispatch {
         }));
         let call = McpToolCall {
             hook: None,
+            workflow_timeout: None,
             claimed: Some((claimed, caller)),
             dispatch: McpTaskDispatchIdentity {
                 command_id,
@@ -572,12 +638,11 @@ impl AgentDispatch {
             claimed: ClaimedAgentCall {
                 receipt_id: stored.id,
                 registration: None,
-                can_resume: Arc::new(AtomicBool::new(
-                    stored
-                        .task
-                        .as_ref()
-                        .is_some_and(|task| task.endpoint.is_address()),
-                )),
+                task: watch::Sender::new(
+                    stored.task.as_ref().map_or(TaskRecord::Unaccepted, |task| {
+                        TaskRecord::recorded(task.endpoint.is_address())
+                    }),
+                ),
             },
             outcome: Mutex::new(ReceiptOutcome::Pending(CommandOutcome::Unknown)),
             background: AtomicBool::new(true),

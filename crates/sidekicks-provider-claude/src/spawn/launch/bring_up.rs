@@ -153,6 +153,8 @@ pub(crate) struct ClaudeSettingsReadback {
 pub(crate) struct ClaudeBroughtUp {
     /// The local entries on the command line that Claude Code reports as dynamic.
     pub(crate) local_server_names: Vec<String>,
+    /// Config locations checked for this launch.
+    pub(crate) declaration_files: Option<crate::mcp::config::ClaudePersonConfigFiles>,
     /// The process.
     pub(crate) process: Arc<ClaudeCodeProcess>,
     /// What its `initialize` reply declared.
@@ -266,6 +268,7 @@ pub(crate) async fn bring_up_claude_process(
     let has_managed_mcp_file = launcher.has_managed_mcp_file(executable).await?;
     let mut uses_launch_switches = false;
     let mut persons_servers = None;
+    let mut declaration_files = None;
     let loads_external = has_managed_mcp_file
         || ClaudeAgentTools::of(legs).is_none_or(|tools| tools.loads_servers());
     if let Some(sources) = spawn.config_sources.filter(|_| loads_external) {
@@ -298,6 +301,7 @@ pub(crate) async fn bring_up_claude_process(
                 }
                 settings.keep_out_mcpjson_servers(&read.disabled_mcpjson_server_names);
                 persons_servers = Some(read);
+                declaration_files = Some(homes.person);
             }
             Err(error) => {
                 record_unread_switches(request.account.read(), &error);
@@ -489,6 +493,7 @@ pub(crate) async fn bring_up_claude_process(
     {
         Ok((initialize, settings_readback)) => Ok(ClaudeBroughtUp {
             local_server_names,
+            declaration_files,
             initialize,
             settings_readback,
             launch_held_rules,

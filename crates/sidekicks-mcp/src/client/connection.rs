@@ -37,7 +37,7 @@ use sidekicks_contracts::question::QuestionClose;
 use sidekicks_contracts::release_manifest::ReleaseVersion;
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::driver::mcp_server::resources::McpServerOpening;
+use sidekicks_provider::driver::mcp_server::resources::{McpServerOpening, McpToolTimeout};
 use sidekicks_provider::driver::mcp_server::status::McpToolAnnotations;
 use sidekicks_provider::mcp::elicitation_form::{
     compose_elicitation_result, is_supported_elicitation,
@@ -153,12 +153,12 @@ pub(crate) struct McpConnectionScope {
     pub(crate) release_version: ReleaseVersion,
 }
 
-/// How a connection starts: the deadline its start is held to, its tool calls' idle window, the
+/// How a connection starts: the deadline its start is held to, its tool call limits, the
 /// stdio server's process it holds, if any, and the server's endpoint, where it names one.
 pub(super) struct McpConnectionStart {
     startup_timeout: Duration,
     startup_deadline: Instant,
-    tool_call_idle_timeout: Duration,
+    tool_timeout: McpToolTimeout,
     process: Option<StdioProcess>,
     endpoint: Option<McpServerEndpoint>,
 }
@@ -219,23 +219,22 @@ struct ToolListing {
 
 impl McpConnectionStart {
     /// A stdio server's start, from now, within `startup_timeout` or the default.
-    pub(super) fn stdio(startup_timeout: Option<Duration>, process: Option<StdioProcess>) -> Self {
+    pub(super) fn stdio(
+        startup_timeout: Option<Duration>,
+        tool_timeout: McpToolTimeout,
+        process: Option<StdioProcess>,
+    ) -> Self {
         Self::new(
             startup_timeout,
-            crate::client::requests::STDIO_TOOL_CALL_IDLE_TIMEOUT,
+            tool_timeout,
             process,
             Some(McpServerEndpoint::stdio()),
         )
     }
 
     /// A start at an address, from now, including the time to obtain request authorization.
-    pub(super) fn http(startup_timeout: Option<Duration>) -> Self {
-        Self::new(
-            startup_timeout,
-            crate::client::requests::HTTP_TOOL_CALL_IDLE_TIMEOUT,
-            None,
-            None,
-        )
+    pub(super) fn http(startup_timeout: Option<Duration>, tool_timeout: McpToolTimeout) -> Self {
+        Self::new(startup_timeout, tool_timeout, None, None)
     }
 
     /// Only connections with a stable address digest can make task-augmented HTTP calls.
@@ -246,7 +245,7 @@ impl McpConnectionStart {
 
     fn new(
         startup_timeout: Option<Duration>,
-        tool_call_idle_timeout: Duration,
+        tool_timeout: McpToolTimeout,
         process: Option<StdioProcess>,
         endpoint: Option<McpServerEndpoint>,
     ) -> Self {
@@ -255,7 +254,7 @@ impl McpConnectionStart {
             startup_timeout,
             // Tokio handles durations beyond the platform's representable clock range.
             startup_deadline: tokio::time::sleep(startup_timeout).deadline(),
-            tool_call_idle_timeout,
+            tool_timeout,
             process,
             endpoint,
         }
@@ -397,7 +396,7 @@ impl McpServerConnection {
             requests: ServerRequests {
                 peer: service.peer().clone(),
                 raw,
-                tool_call_idle_timeout: start.tool_call_idle_timeout,
+                tool_timeout: start.tool_timeout,
                 activity,
             },
             scope,
@@ -634,7 +633,7 @@ impl ClientHandler for McpClientHandler {
     ) -> Result<ElicitResult, ErrorData> {
         // Open from the request's arrival to its answer, its cancel included, so no call's idle
         // window runs out while the person answers or the question waits its run's turn.
-        let _open_question = self.activity.open_question();
+        let _open_question = self.activity.questions.open();
         let params = serde_json::to_value(&request)
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         if !is_supported_elicitation(&params) {

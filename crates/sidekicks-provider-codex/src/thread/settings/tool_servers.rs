@@ -34,19 +34,16 @@ use crate::DESCRIPTOR;
 use crate::agent_list::CodexCallbackTools;
 use crate::hooks::tools::CodexHookTools;
 use crate::mcp::config::server_entry::{
-    CODEX_DEFAULT_TOOL_INPUT_SCHEMA_MAX_BYTES, DEFAULT_TOOLS_APPROVAL_MODE_MEMBER,
-    HTTP_HEADERS_MEMBER, OMIT_TOOLS_FROM_MEMBER, REQUIRED_MEMBER,
-    TOOL_INPUT_SCHEMA_MAX_BYTES_MEMBER, TOOL_TIMEOUT_SEC_MEMBER, TOOLS_MEMBER, URL_MEMBER,
+    CODEX_DEFAULT_TOOL_INPUT_SCHEMA_MAX_BYTES, CODEX_DEFAULT_TOOL_TIMEOUT_SECONDS,
+    DEFAULT_TOOLS_APPROVAL_MODE_MEMBER, HTTP_HEADERS_MEMBER, OMIT_TOOLS_FROM_MEMBER,
+    REQUIRED_MEMBER, TOOL_INPUT_SCHEMA_MAX_BYTES_MEMBER, TOOL_TIMEOUT_SEC_MEMBER, TOOLS_MEMBER,
+    URL_MEMBER,
 };
 use crate::service::command_line::CODEX_HOOK_TIMEOUT;
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 
 pub(crate) mod recovery;
-
-/// Seconds Codex waits on one call to the daemon's tool server: Codex's own default, above the
-/// 120 s a session ask is held and the route's own bound, so the route answers first.
-const CODEX_DAEMON_TOOL_TIMEOUT_SECONDS: u64 = 300;
 
 /// The surface the up-front entry's tools are kept off, so they load at once and never wait
 /// behind Codex's tool search.
@@ -423,7 +420,7 @@ pub(crate) fn insert_codex_daemon_tool_servers(
             ENTRY_SWITCH_MEMBER: true,
             // The daemon judges each of its own calls itself, so Codex asks nothing first.
             DEFAULT_TOOLS_APPROVAL_MODE_MEMBER: "approve",
-            TOOL_TIMEOUT_SEC_MEMBER: CODEX_DAEMON_TOOL_TIMEOUT_SECONDS,
+            TOOL_TIMEOUT_SEC_MEMBER: CODEX_DEFAULT_TOOL_TIMEOUT_SECONDS,
             // Codex compacts a schema past this, its field descriptions first, so the route's
             // bound keeps every one whole for the model, never under Codex's own default.
             TOOL_INPUT_SCHEMA_MAX_BYTES_MEMBER: entry

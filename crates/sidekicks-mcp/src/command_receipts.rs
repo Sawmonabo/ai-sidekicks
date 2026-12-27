@@ -15,7 +15,8 @@ use sidekicks_store::database::statement::{
     DATABASE_NOW_SQL, StatementBindings, WriteStatement, text_binding,
 };
 use sidekicks_store::database::stored_column::text_column;
-use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
+use sidekicks_store::database::writer::messages::WriteJob;
+use sidekicks_store::database::writer::{CommitHook, DatabaseWriter, PendingWrite, WriteError};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -286,16 +287,20 @@ impl CommandReceiptStore {
         Ok(())
     }
 
-    /// Records the call's handoff and the names its notification needs, in one write.
-    pub(crate) async fn background(
+    /// Queues the handoff and its destination together. Only a commit transfers ownership.
+    pub(crate) fn background(
         &self,
         command_id: &str,
         call: &BackgroundCall,
-    ) -> Result<(), WriteError> {
-        self.writer
-            .write(vec![background_statement(command_id, call)])
-            .await?;
-        Ok(())
+        on_commit: CommitHook,
+    ) -> Result<PendingWrite, WriteError> {
+        self.writer.enqueue(
+            WriteJob {
+                statements: vec![background_statement(command_id, call)],
+                events: Vec::new(),
+            },
+            Some(on_commit),
+        )
     }
 
     /// Ends a backgrounded call whose caller took its notification directly.

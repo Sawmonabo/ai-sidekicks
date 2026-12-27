@@ -574,6 +574,9 @@ impl CallHandleSink<'_> {
 
 impl McpTaskHandleSink for CallHandleSink<'_> {
     fn record(&self, observation: McpTaskHandleObservation) -> BoxFuture<'_, ()> {
+        if let Some(claimed) = self.claimed {
+            claimed.accept_task();
+        }
         *lock(&self.handle) = Some((
             observation.mcp_task_generation,
             observation.mcp_task_id.clone(),

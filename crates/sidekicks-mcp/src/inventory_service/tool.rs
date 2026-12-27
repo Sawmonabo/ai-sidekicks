@@ -12,6 +12,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::driver::mcp_server::read::McpServerToolDefaults;
 use sidekicks_provider::driver::mcp_server::status::{McpBindingLifetime, McpListedTool};
 use sidekicks_provider::tool_call_action::tool_word;
+use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_workflow::engine::ports::PortError;
 use sidekicks_workflow::engine::ports::tool_call::StepToolTarget;
@@ -51,6 +52,8 @@ pub(crate) struct WorkflowServer {
 pub(crate) struct WorkflowGrant {
     /// The exact selection that opened this transport.
     pub(crate) server: Arc<WorkflowServer>,
+    /// Refresh an unversioned declaration on the host that opened this transport.
+    pub(crate) guest: Option<Arc<GuestHome>>,
     inventory: Weak<McpInventoryService>,
     config_revision: AtomicU64,
 }
@@ -60,9 +63,11 @@ impl WorkflowGrant {
     pub(crate) fn new(
         inventory: &Arc<McpInventoryService>,
         approval: &WorkflowToolApproval,
+        guest: Option<Arc<GuestHome>>,
     ) -> Self {
         Self {
             server: Arc::clone(&approval.server),
+            guest: guest.filter(|_| approval.server.entry_revision.is_none()),
             inventory: Arc::downgrade(inventory),
             config_revision: AtomicU64::new(approval.config_revision),
         }

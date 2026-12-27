@@ -36,6 +36,7 @@ impl McpServerConnection {
             match reach {
                 McpServerReach::Stdio {
                     startup_timeout,
+                    tool_timeout,
                     sandbox_profiles,
                     distribution,
                     program,
@@ -54,10 +55,10 @@ impl McpServerConnection {
                         arguments,
                         environment: server_environment,
                         working_folder,
-                        startup_timeout,
                     };
                     let connection = Self::start_stdio(
                         spawner,
+                        McpConnectionStart::stdio(startup_timeout, tool_timeout, None),
                         server,
                         process_environment,
                         scope,
@@ -69,13 +70,14 @@ impl McpServerConnection {
                 }
                 McpServerReach::Address {
                     startup_timeout,
+                    tool_timeout,
                     distribution,
                     address,
                     headers,
                 } => {
                     scope.distribution = distribution.map(|place| (place, spawner.clone()));
                     let headers = read_headers(headers)?;
-                    let start = McpConnectionStart::http(startup_timeout);
+                    let start = McpConnectionStart::http(startup_timeout, tool_timeout);
                     let (start, authorizer): (_, Arc<dyn McpRequestAuthorizer>) = match sign_ins {
                         Some(sign_ins) => {
                             let authorization = start
