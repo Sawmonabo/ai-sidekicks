@@ -653,13 +653,18 @@ impl ClaudeSessionRestarts {
             };
             resting.wait().await;
         };
-        let answer = self
+        let Ok(answer) = self
             .resume(
                 compose_claude_relaunch(&live),
                 true,
                 ClaudeResumedConversation::Kept,
             )
-            .await;
+            .await
+        else {
+            drop(relaunching);
+            self.report_gone(session_id);
+            return;
+        };
         let is_resumed = matches!(answer.result, DriverResumeResult::Resumed { .. });
         if !is_resumed {
             // Let go first, so the session reads down once the relaunch failed.

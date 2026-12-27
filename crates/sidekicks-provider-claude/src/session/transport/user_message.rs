@@ -9,9 +9,12 @@ use serde::{Deserialize, Serialize};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::wire::text::is_blank;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::held_run_continue::ContinueDispatch;
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_std::mutex_lock::lock;
+
+use crate::session::errors::ClaudeSessionError;
 
 /// The sentence a message refused as a reset carries.
 const CLAUDE_RESET_REFUSAL_SENTENCE: &str =
@@ -43,24 +46,17 @@ pub(crate) struct ClaudeUserFrame {
 }
 
 impl ClaudeUserFrame {
-    /// A second condition shares the dispatch and settlement of the existing write.
-    pub(crate) fn require_current(&mut self, check: impl Fn() -> bool + Send + 'static) {
-        if let Some(hand) = &self.continuation {
-            let mut held = lock(&hand.owner);
-            if let Some(ContinueOwner {
-                current,
-                dispatch,
-                settle,
-            }) = held.take()
-            {
-                *held = Some(ContinueOwner {
-                    current: Box::new(move || current() && check()),
-                    dispatch,
-                    settle,
-                });
-            }
-        } else {
-            self.continuation = Some(ClaudeContinueWrite::new(None, check, |_| {}));
+    /// Recheck on each stdin poll with the number of bytes already accepted.
+    /// All checks share the original dispatch and settlement.
+    pub(crate) fn require_current(
+        &mut self,
+        check: impl Fn(usize) -> io::Result<()> + Send + 'static,
+    ) {
+        let hand = self
+            .continuation
+            .get_or_insert_with(|| ClaudeContinueWrite::new(None, || true, |_| {}));
+        if let Some(owner) = lock(&hand.owner).as_mut() {
+            owner.checks.push(Box::new(check));
         }
     }
 }
@@ -177,6 +173,13 @@ pub(crate) enum ClaudeWriteAttempt {
     },
 }
 
+/// Recover a local refusal after the caller has undone an unsent user frame.
+pub(crate) fn unsent_input(cause: io::Error) -> DriverError {
+    cause
+        .downcast::<DriverError>()
+        .unwrap_or_else(|cause| ClaudeSessionError::InputUnwritable(cause).into())
+}
+
 /// The queued caller and the writer can each finish this hand. Only the one
 /// that took the line decides whether to keep the continued turn.
 #[derive(Clone)]
@@ -187,6 +190,7 @@ pub(crate) struct ClaudeContinueWrite {
 
 struct ContinueOwner {
     current: Box<dyn Fn() -> bool + Send>,
+    checks: Vec<Box<dyn Fn(usize) -> io::Result<()> + Send>>,
     dispatch: Option<ContinueDispatch>,
     settle: Box<dyn FnOnce(bool) + Send>,
 }
@@ -201,6 +205,7 @@ impl ClaudeContinueWrite {
         Self {
             owner: Arc::new(Mutex::new(Some(ContinueOwner {
                 current: Box::new(current),
+                checks: Vec::new(),
                 dispatch,
                 settle: Box::new(settle),
             }))),
@@ -209,11 +214,15 @@ impl ClaudeContinueWrite {
     }
 
     /// A blocked writer must check the original process, account and route on wake.
-    pub(crate) fn is_current(&self) -> bool {
-        !self.withdrawn.is_cancelled()
-            && lock(&self.owner)
-                .as_ref()
-                .is_some_and(|owner| (owner.current)())
+    pub(crate) fn check(&self, accepted: usize) -> io::Result<bool> {
+        let owner = lock(&self.owner);
+        let Some(owner) = owner.as_ref() else {
+            return Ok(false);
+        };
+        for check in &owner.checks {
+            check(accepted)?;
+        }
+        Ok(!self.withdrawn.is_cancelled() && (owner.current)())
     }
 
     /// The caller left while the pipe could still be blocked.

@@ -39,10 +39,10 @@ use crate::run::prompts::unanswered_message;
 use crate::run::routes::{ClaudeChildRunRoute, ClaudeRunRoute};
 use crate::run::start::{ClaudeCommandCheck, ClaudeDaemonTurnOpening};
 use crate::session::controls::{CLAUDE_REVIEW_SKILL_NAME, review_text};
-use crate::session::errors::ClaudeSessionError;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::user_message::{
     ClaudeMessagePriority, ClaudeWriteAttempt, ClaudeWriteDelivery, compose_claude_user_frame,
+    unsent_input,
 };
 
 impl ClaudeInterventions {
@@ -497,7 +497,7 @@ impl ClaudeSteerWriter {
                         stream.release_carried_turn(run_id);
                     }
                 }
-                Err(ClaudeSessionError::InputUnwritable(cause).into())
+                Err(unsent_input(cause))
             }
             ClaudeWriteAttempt::Failed {
                 delivery: ClaudeWriteDelivery::Indeterminate,

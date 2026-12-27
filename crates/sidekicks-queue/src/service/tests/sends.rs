@@ -42,6 +42,7 @@ use sidekicks_session::queue_store::plan_message::{PlanPrompt, SeedMarkdown};
 use sidekicks_session::queue_store::{QueueItemBody, QueueItemRecord, RecordedQueueItemState};
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 use tokio::time::{sleep, timeout};
+use tokio_util::sync::CancellationToken;
 
 use super::{
     DriverCalls, Fixture, HELD_WATCH, WAIT, client_key, fixture, queue_over, recording_driver,
@@ -385,7 +386,11 @@ async fn a_compaction_held_during_a_turn_runs_at_its_end_ahead_of_the_next_start
     let compacting = tokio::spawn({
         let queue = Arc::clone(&at_rest.queue);
         let request = compaction_request(at_rest.session_id);
-        async move { queue.compact_context(request).await }
+        async move {
+            queue
+                .compact_context(request, CancellationToken::new().into())
+                .await
+        }
     });
     timeout(WAIT, rest_compaction.reached)
         .await
@@ -429,9 +434,10 @@ async fn a_compaction_held_during_a_turn_runs_at_its_end_ahead_of_the_next_start
     calls.is_turn_in_flight.store(true, Ordering::SeqCst);
     let held = timeout(
         WAIT,
-        fixture
-            .queue
-            .compact_context(compaction_request(fixture.session_id)),
+        fixture.queue.compact_context(
+            compaction_request(fixture.session_id),
+            CancellationToken::new().into(),
+        ),
     )
     .await
     .expect("the compaction answers")
@@ -519,9 +525,10 @@ async fn a_held_compaction_whose_process_went_opens_it_again_and_runs() {
     calls.is_turn_in_flight.store(true, Ordering::SeqCst);
     let held = timeout(
         WAIT,
-        fixture
-            .queue
-            .compact_context(compaction_request(fixture.session_id)),
+        fixture.queue.compact_context(
+            compaction_request(fixture.session_id),
+            CancellationToken::new().into(),
+        ),
     )
     .await
     .expect("the compaction answers")

@@ -25,6 +25,7 @@ use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::slots::ClaudeSessionSlots;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
+use crate::session::transport::user_message::ClaudeUserFrame;
 use crate::spawn::own_setup::ClaudeConfigAccount;
 
 impl ClaudeSpawnSources {
@@ -178,11 +179,37 @@ impl ClaudeSpawnSources {
         {
             return Ok(ConversationWriter::External);
         }
-        if owner == ConversationWriter::Available
-            && app.is_some_and(|live| live.overlapped_terminal.load(Ordering::Acquire))
+        Ok(app.map_or(owner, |live| live.after_overlap(owner)))
+    }
+}
+
+impl LiveClaudeSession {
+    // This process can still hold history from before the terminal's last turn.
+    fn after_overlap(&self, writer: ConversationWriter) -> ConversationWriter {
+        if writer == ConversationWriter::Available
+            && self.overlapped_terminal.load(Ordering::Acquire)
         {
-            return Ok(ConversationWriter::Reconciling);
+            ConversationWriter::Reconciling
+        } else {
+            writer
         }
-        Ok(owner)
+    }
+
+    /// The observer marks this process even if the terminal exits while the input
+    /// is queued. Once stdin accepts a prefix the frame cannot be recalled.
+    pub(crate) fn guard_writer(self: &Arc<Self>, frame: &mut ClaudeUserFrame) {
+        let process = Arc::downgrade(self);
+        frame.require_current(move |accepted| {
+            if accepted > 0 {
+                return Ok(());
+            }
+            let live = process.upgrade().ok_or(std::io::ErrorKind::BrokenPipe)?;
+            require_desktop_writer(
+                live.session_id,
+                live.after_overlap(ConversationWriter::Available),
+            )
+            .map_err(DriverError::from)
+            .map_err(std::io::Error::other)
+        });
     }
 }

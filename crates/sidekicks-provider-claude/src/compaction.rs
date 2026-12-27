@@ -128,6 +128,12 @@ pub(crate) async fn compact_claude_context(
             stream.forget_compaction_command();
             restarts.start_moves_waiting_for_turn(live);
             drop(wait);
+            // A lost writer or replaced process refused dispatch. Keep the
+            // original refusal so the queue can wait with the same item.
+            let cause = match cause.downcast::<DriverError>() {
+                Ok(refusal) => return Err(refusal),
+                Err(cause) => cause,
+            };
             record_wait_end(
                 live,
                 describe_error(&cause),

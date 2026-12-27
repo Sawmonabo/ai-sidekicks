@@ -96,8 +96,8 @@ pub enum QueueError {
     /// The original order must stand until the provider's receipt or the interrupt settles.
     #[error("the queue is still settling run {0}")]
     SettlementPending(RunId),
-    /// A bridge caller lost its authority while preparing the dispatch.
-    #[error("the bridge call was canceled")]
+    /// The caller canceled or lost authority before dispatch.
+    #[error("the queue request was canceled")]
     Canceled,
     /// The queue stopped before a driver's call it was asked to run.
     #[error("the run queue has stopped")]

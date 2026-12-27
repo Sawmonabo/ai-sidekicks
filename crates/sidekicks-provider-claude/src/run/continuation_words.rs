@@ -2,6 +2,8 @@
 //! own continuation text, sent as the lead's first user message, so the lead picks up its cut work
 //! as Claude Code itself resumes a conversation.
 
+use std::sync::Arc;
+
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -19,7 +21,7 @@ impl ClaudeRunControls {
     /// never drawn as the person's. Fails as the write fails.
     pub(super) async fn write_continuation_words(
         &self,
-        live: &LiveClaudeSession,
+        live: &Arc<LiveClaudeSession>,
         run_id: RunId,
     ) -> Result<(), DriverError> {
         let words = OutboundText {

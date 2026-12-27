@@ -10,6 +10,7 @@ use futures::future::BoxFuture;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use tokio::sync::watch;
 
 use crate::error::QueueError;
@@ -92,6 +93,21 @@ impl QueueSessionLock {
         Ok(hold)
     }
 
+    /// A new caller may leave while waiting for the lock. Once acquired, finish
+    /// the earlier callers' committed interrupt choices even if this caller leaves.
+    pub(crate) async fn hold_before_commit(
+        &self,
+        session_id: SessionId,
+        cancel: &AppendCancellation,
+    ) -> Option<Result<KeyHold<'_, SessionId>, QueueError>> {
+        let hold = cancel.prepare(self.lock.acquire(session_id)).await?;
+        let settled = self.settle(&hold).await;
+        if cancel.is_canceled() {
+            return None;
+        }
+        Some(settled.map(|()| hold))
+    }
+
     /// [`QueueSessionLock::hold_session`], answering how the settle of the unsettled releases went
     /// beside the hold.
     pub(crate) async fn hold_settled(
@@ -99,13 +115,16 @@ impl QueueSessionLock {
         session_id: SessionId,
     ) -> (KeyHold<'_, SessionId>, Result<(), QueueError>) {
         let hold = self.lock.acquire(session_id).await;
-        let Some(unreleased) = self.unreleased.get().and_then(Weak::upgrade) else {
-            return (hold, Ok(()));
-        };
-        let settled = unreleased.settle_unreleased(&hold).await;
-        if settled.is_ok() {
-            lock(&self.deferred).remove(&session_id);
-        }
+        let settled = self.settle(&hold).await;
         (hold, settled)
+    }
+
+    async fn settle(&self, hold: &KeyHold<'_, SessionId>) -> Result<(), QueueError> {
+        let Some(unreleased) = self.unreleased.get().and_then(Weak::upgrade) else {
+            return Ok(());
+        };
+        unreleased.settle_unreleased(hold).await?;
+        lock(&self.deferred).remove(hold.key());
+        Ok(())
     }
 }

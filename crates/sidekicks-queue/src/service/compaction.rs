@@ -46,6 +46,7 @@ use sidekicks_session::run::stored_leg::read_lead_leg;
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_store::events::log_service::admission::AppendCancellation;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -57,7 +58,7 @@ use crate::delivery::{CompactionCall, LeadHoldId};
 use crate::error::QueueError;
 use crate::provider_session::errors::ProviderSessionError;
 use crate::read;
-use crate::send::QueueSendItem;
+use crate::send::{QueueSendItem, SendTarget};
 
 /// Holds a session's provider process up through a compaction, waking it first where it sleeps,
 /// so the idle sleep never stops it under the compaction.
@@ -118,6 +119,12 @@ enum KeyedCall<'queue> {
     Answered(SessionContextCompactResponse),
 }
 
+// Only the caller of a new request can withdraw it. A saved item already belongs to the queue.
+enum CompactionSource<'a> {
+    Manual(&'a AppendCancellation),
+    Held(RunId, LeadHoldId),
+}
+
 /// One compaction's hold on a session's lead, or a refused turn's cut's, which holds it as a
 /// compaction does. Released once its call's end is written; a hold dropped unreleased, its caller
 /// gone, is let go on a task of the queue's own.
@@ -139,10 +146,11 @@ impl RunQueue {
     /// [`KEYED_CALL_RESEND_WINDOW`]. Refuses, before the lead is held,
     /// a session the daemon does not hold, a provider no driver answers or one without compaction;
     /// refuses a process the idle sleep could not wake, and, on the held branch, as `queue_review`
-    /// refuses.
+    /// refuses. Cancellation withdraws this caller before enqueue or driver dispatch.
     pub async fn compact_context(
         &self,
         request: SessionContextCompactRequest,
+        cancel: AppendCancellation,
     ) -> Result<SessionContextCompactResponse, QueueError> {
         let SessionContextCompactRequest {
             session_id,
@@ -158,9 +166,10 @@ impl RunQueue {
                 KeyedCall::Answered(answer) => return Ok(answer),
                 KeyedCall::Again(mut answer) => {
                     // A first call that failed answers nothing, and this one goes on its own.
-                    if let Some(answer) = answer
-                        .wait_for(Option::is_some)
+                    if let Some(answer) = cancel
+                        .prepare(answer.wait_for(Option::is_some))
                         .await
+                        .ok_or(QueueError::Canceled)?
                         .ok()
                         .and_then(|answer| (*answer).clone())
                     {
@@ -173,7 +182,11 @@ impl RunQueue {
         // place. Recheck the receipt and the waiting items after admission.
         let mut prepared: Option<Result<ProviderAccountId, QueueError>> = None;
         let (hold, driver) = loop {
-            let hold = self.session_lock.hold_checked(session_id).await?;
+            let hold = self
+                .session_lock
+                .hold_before_commit(session_id, &cancel)
+                .await
+                .ok_or(QueueError::Canceled)??;
             if let Some(saved) = key.read(&self.pool, session_id).await? {
                 return Ok(held_of(&saved));
             }
@@ -186,27 +199,40 @@ impl RunQueue {
                 break (hold, self.read_compaction_driver(session_id).await?);
             }
             if let Some(admitted) = prepared {
-                let answer = self.hold_compaction(&hold, key, admitted?).await?;
+                let answer = self.hold_compaction(&hold, key, admitted?, cancel).await?;
                 first.answer(&answer);
                 return Ok(answer);
             }
             drop(hold);
-            prepared = Some(self.compaction_account(session_id).await);
+            prepared = Some(
+                cancel
+                    .prepare(self.compaction_account(session_id))
+                    .await
+                    .ok_or(QueueError::Canceled)?,
+            );
         };
         if !self.has_conversation(session_id).await? {
             let answer = no_conversation().into();
             first.answer(&answer);
             return Ok(answer);
         }
-        let (lead, call) = self.hold_lead_for_compaction(&hold).await;
+        let (lead, call) = cancel
+            .prepare(self.hold_lead_for_compaction(&hold))
+            .await
+            .ok_or(QueueError::Canceled)?;
         // Never held across the driver's call, which every send of the session would wait on.
         drop(hold);
-        let answered = self.call_compaction(session_id, &driver, None).await;
+        let answered = self
+            .call_compaction(session_id, &driver, CompactionSource::Manual(&cancel))
+            .await;
         drop(call);
         let fallback = match &answered {
-            Err(error) if is_refused_for_now(error) => {
-                Some(self.compaction_account(session_id).await)
-            }
+            Err(error) if is_refused_for_now(error) => Some(
+                cancel
+                    .prepare(self.compaction_account(session_id))
+                    .await
+                    .unwrap_or(Err(QueueError::Canceled)),
+            ),
             _ => None,
         };
         let (queue_hold, settled) = self.session_lock.hold_settled(session_id).await;
@@ -215,7 +241,10 @@ impl RunQueue {
                 Err(error) => Err(error),
                 Ok(Some(saved)) => Ok(held_of(&saved)),
                 Ok(None) => match settled.and(admitted) {
-                    Ok(account) => self.hold_compaction(&queue_hold, key, account).await,
+                    Ok(account) => {
+                        self.hold_compaction(&queue_hold, key, account, cancel)
+                            .await
+                    }
                     Err(error) => Err(error),
                 },
             },
@@ -386,6 +415,7 @@ impl RunQueue {
         hold: &KeyHold<'_, SessionId>,
         key: SendKey,
         provider_account_id: ProviderAccountId,
+        cancel: AppendCancellation,
     ) -> Result<SessionContextCompactResponse, QueueError> {
         let session_id = *hold.key();
         self.refuse_unchangeable(session_id).await?;
@@ -396,7 +426,17 @@ impl RunQueue {
             provider_account_id,
             run_config,
         };
-        let written = self.sends.send(hold, item, None).await?;
+        let written = self
+            .sends
+            .send(hold, item, Some(SendTarget::Guarded(cancel)))
+            .await
+            .map_err(|error| {
+                if error.is_canceled() {
+                    QueueError::Canceled
+                } else {
+                    error
+                }
+            })?;
         Ok(held_of(&written.item))
     }
 
@@ -463,7 +503,7 @@ impl RunQueue {
         let turn_changed = driver.when_turn_changes(session_id);
         let process_before = driver.session_process_state(&session_id);
         let answered = self
-            .call_compaction(session_id, &driver, Some((run_id, hold_id)))
+            .call_compaction(session_id, &driver, CompactionSource::Held(run_id, hold_id))
             .await;
         let changed = match &answered {
             Err(QueueError::Driver(error)) if is_session_process_unavailable(error) => {
@@ -493,15 +533,25 @@ impl RunQueue {
         &self,
         session_id: SessionId,
         driver: &Arc<dyn ProviderDriver>,
-        queued: Option<(RunId, LeadHoldId)>,
+        source: CompactionSource<'_>,
     ) -> Result<CompactionAnswer, QueueError> {
+        let (cancel, queued) = match source {
+            CompactionSource::Manual(cancel) => (Some(cancel), None),
+            CompactionSource::Held(run, hold) => (None, Some((run, hold))),
+        };
+        // Writer preparation can commit returned terminal history. Only the wait
+        // for a shared wake can be dropped while it runs.
+        QueueError::check_admission(cancel)?;
         self.admission.require_writer(session_id).await?;
-        let _awake = self
-            .awake
-            .hold_awake(session_id)
-            .await
-            .map_err(QueueError::NotAwake)?;
+        let wake = self.awake.hold_awake(session_id);
+        let _awake = match cancel {
+            Some(cancel) => cancel.prepare(wake).await.ok_or(QueueError::Canceled)?,
+            None => wake.await,
+        }
+        .map_err(QueueError::NotAwake)?;
+        QueueError::check_admission(cancel)?;
         self.admission.require_writer(session_id).await?;
+        QueueError::check_admission(cancel)?;
         let params = CompactContextParams {
             session_id,
             run_id: queued.map(|(run, _)| run),

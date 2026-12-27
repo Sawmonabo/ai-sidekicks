@@ -688,7 +688,12 @@ impl ClaudeSessionStream {
     pub(crate) fn guard_turn_speed(self: &Arc<Self>, frame: &mut ClaudeUserFrame) {
         if lock(&self.temporary_speed).is_some() {
             let stream = Arc::clone(self);
-            frame.require_current(move || stream.allows_speed_send());
+            frame.require_current(move |_| {
+                stream
+                    .allows_speed_send()
+                    .then_some(())
+                    .ok_or_else(|| std::io::ErrorKind::BrokenPipe.into())
+            });
         }
     }
 

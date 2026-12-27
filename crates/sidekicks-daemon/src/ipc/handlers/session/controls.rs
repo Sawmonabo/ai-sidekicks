@@ -147,9 +147,15 @@ pub(crate) fn register_session_controls(
     )?;
     let compacting = Arc::clone(&methods);
     registry.register::<SessionContextCompact, _>(
-        move |request: SessionContextCompactRequest, _context: HandlerContext| {
+        move |request: SessionContextCompactRequest, context: HandlerContext| {
             let methods = Arc::clone(&compacting);
-            async move { Ok(methods.run_queue.compact_context(request).await?) }.boxed()
+            async move {
+                Ok(methods
+                    .run_queue
+                    .compact_context(request, context.cancellation.into())
+                    .await?)
+            }
+            .boxed()
         },
     )?;
     let reviewing = Arc::clone(&methods);

@@ -61,12 +61,14 @@ impl LineGuard {
         }
     }
 
-    fn refusal(&self) -> Option<io::Error> {
+    fn refusal(&self, accepted: usize) -> Option<io::Error> {
         match self {
-            Self::Continue(hand, _) if !hand.is_current() => Some(input_closed()),
-            Self::Continue(_, deadline) => {
-                (tokio::time::Instant::now() >= *deadline).then(|| io::ErrorKind::TimedOut.into())
-            }
+            Self::Continue(hand, deadline) => match hand.check(accepted) {
+                Err(error) => Some(error),
+                Ok(false) => Some(input_closed()),
+                Ok(true) => (tokio::time::Instant::now() >= *deadline)
+                    .then(|| io::ErrorKind::TimedOut.into()),
+            },
             Self::Control(current, token) => {
                 (token.is_cancelled() || !current()).then(|| io::ErrorKind::Interrupted.into())
             }
@@ -317,7 +319,7 @@ async fn write_lines<Input>(
             },
         };
         let guard = &line.guard;
-        if let Some(cause) = guard.as_ref().and_then(LineGuard::refusal) {
+        if let Some(cause) = guard.as_ref().and_then(|guard| guard.refusal(0)) {
             answer(&mut line, failed(ClaudeWriteDelivery::Unsent, cause));
             continue;
         }
@@ -364,7 +366,9 @@ async fn write_lines<Input>(
                 break;
             },
             () = lost => Err(LineFailure::Withdrawn(
-                guard.as_ref().and_then(LineGuard::refusal).unwrap_or_else(input_closed)
+                guard.as_ref()
+                    .and_then(|guard| guard.refusal(accepted))
+                    .unwrap_or_else(input_closed)
             )),
             written = write_whole_line(&mut input, &line.bytes, &mut accepted, guard.as_ref(), &closed) => written,
         };
@@ -420,7 +424,7 @@ where
             if needs_verification {
                 return Poll::Ready(None);
             }
-            if let Some(cause) = guard.and_then(LineGuard::refusal) {
+            if let Some(cause) = guard.and_then(|guard| guard.refusal(*written)) {
                 return Poll::Ready(Some(Err(LineFailure::Withdrawn(cause))));
             }
             // A changed task or policy may withdraw an unsent line. Once Claude

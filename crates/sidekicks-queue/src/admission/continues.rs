@@ -134,6 +134,10 @@ impl QueueAdmission {
                 self.release(run_id);
                 return Ok(());
             }
+            if !self.wait_for_lead(session_id, run_id, &mut spend).await? {
+                self.release(run_id);
+                return Ok(());
+            }
             let hold = self.hold_session_for_opening(session_id, run_id).await?;
             if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
                 return Err(RunRefusal::TurnTaken { session_id, run_id }.into());

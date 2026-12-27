@@ -56,7 +56,7 @@ use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::session::transport::user_message::{
     ClaudeContinueWrite, ClaudeUserContentBlock, ClaudeWriteAttempt, ClaudeWriteDelivery,
-    compose_claude_user_frame,
+    compose_claude_user_frame, unsent_input,
 };
 use crate::spawn::legs::assert_claude_session_realization;
 
@@ -747,6 +747,7 @@ impl ClaudeRunStart {
             },
             |_| {},
         ));
+        live.guard_writer(&mut frame);
         if let Some(stream) = &stream {
             stream.guard_turn_speed(&mut frame);
         }
@@ -763,7 +764,7 @@ impl ClaudeRunStart {
                 lock(&self.prompts).record_dropped(session_id, &message_id);
                 self.routes.unbind_run(run_id);
                 self.restarts.start_moves_waiting_for_turn(live);
-                Err(ClaudeSessionError::InputUnwritable(cause).into())
+                Err(unsent_input(cause))
             }
             // Bytes that may have been taken can still start the run's turn, whose end releases
             // the hold, so the run stands as started and nothing is resent; the failure is

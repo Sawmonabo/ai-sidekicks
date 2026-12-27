@@ -215,7 +215,10 @@ async fn restart_on(
     conversation: ClaudeResumedConversation,
 ) -> Result<ForkedBinding, String> {
     relaunch.resume_handle = conversation_id;
-    let answer = restarts.resume(Some(relaunch), false, conversation).await;
+    let answer = restarts
+        .resume(Some(relaunch), false, conversation)
+        .await
+        .map_err(|error| describe_error(&error))?;
     match answer.result {
         DriverResumeResult::Resumed {
             binding_id,
@@ -247,9 +250,14 @@ async fn resume_source(
     relaunch: ResumeSessionParams,
     relaunching: ClaudeRelaunchMark<'_>,
 ) {
-    let answer = restarts
+    let Ok(answer) = restarts
         .resume(Some(relaunch), true, ClaudeResumedConversation::Kept)
-        .await;
+        .await
+    else {
+        drop(relaunching);
+        restarts.report_gone(session_id);
+        return;
+    };
     if !matches!(answer.result, DriverResumeResult::Resumed { .. }) {
         // Let go first, so the session reads down once the resume failed.
         drop(relaunching);

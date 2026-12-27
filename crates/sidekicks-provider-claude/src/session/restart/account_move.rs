@@ -565,28 +565,34 @@ impl ClaudeSessionRestarts {
                 }
             }
         }
-        let answer = self
+        let resumed = self
             .resume(relaunch, true, ClaudeResumedConversation::Kept)
             .await;
         let target = provider_account_id.clone();
-        let relaunched = match &answer.result {
-            DriverResumeResult::Resumed { binding_id, .. } => Ok(ClaudeAccountLanding {
-                binding_id: binding_id.clone(),
-                provider_account_id,
-                previous: previous.clone(),
-                is_replaced: false,
-            }),
-            DriverResumeResult::Failed {
-                failure,
-                provider_failure_detail,
-                ..
-            } => Err(failed_resume_error(
-                failure,
-                provider_failure_detail.as_ref(),
-            )),
-            // The move's relaunch names no live run, so it never defers.
-            DriverResumeResult::Deferred { .. } => {
-                Err(session_process_unavailable(session_id).into())
+        let (answer, relaunched) = match resumed {
+            Err(refusal) => (None, Err(refusal)),
+            Ok(answer) => {
+                let landing = match &answer.result {
+                    DriverResumeResult::Resumed { binding_id, .. } => Ok(ClaudeAccountLanding {
+                        binding_id: binding_id.clone(),
+                        provider_account_id,
+                        previous: previous.clone(),
+                        is_replaced: false,
+                    }),
+                    DriverResumeResult::Failed {
+                        failure,
+                        provider_failure_detail,
+                        ..
+                    } => Err(failed_resume_error(
+                        failure,
+                        provider_failure_detail.as_ref(),
+                    )),
+                    // The move's relaunch names no live run, so it never defers.
+                    DriverResumeResult::Deferred { .. } => {
+                        Err(session_process_unavailable(session_id).into())
+                    }
+                };
+                (Some(answer), landing)
             }
         };
         let is_resumed = relaunched.is_ok();
@@ -612,8 +618,10 @@ impl ClaudeSessionRestarts {
         // A move that was not written leaves the session resumed on its own account.
         let relaunched = moved.and(relaunched);
         let build_change =
-            pending_build.and_then(|pending| pending.change.landed_on(&answer.result));
-        self.record_relaunch(session_id, answer).await?;
+            pending_build.and_then(|pending| pending.change.landed_on(&answer.as_ref()?.result));
+        if let Some(answer) = answer {
+            self.record_relaunch(session_id, answer).await?;
+        }
         drop(relaunching);
         if let Some(change) = &build_change {
             self.post_notice(

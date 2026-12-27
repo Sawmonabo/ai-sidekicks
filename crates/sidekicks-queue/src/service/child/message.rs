@@ -177,7 +177,7 @@ impl RunQueue {
                         message,
                         device_id: None,
                     },
-                    Some(SendTarget::Discussion(cancel)),
+                    Some(SendTarget::Guarded(cancel)),
                 )
                 .await?;
             return Ok(written.item.id);

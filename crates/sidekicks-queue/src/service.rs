@@ -647,8 +647,9 @@ impl RunQueue {
         let canceled = CancellationToken::new();
         let _guard = canceled.clone().drop_guard();
         let sending = self.continues.spawn(async move {
-            let Some(hold) = canceled
-                .run_until_cancelled(queue.session_lock.hold_checked(session_id))
+            let Some(hold) = queue
+                .session_lock
+                .hold_before_commit(session_id, &canceled.clone().into())
                 .await
             else {
                 return Err(QueueError::Stopped);

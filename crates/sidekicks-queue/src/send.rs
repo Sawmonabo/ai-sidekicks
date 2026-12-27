@@ -166,7 +166,7 @@ pub(crate) struct QueueSendsDeps {
 /// The specific destination or prior delivery a send depends on.
 pub(crate) enum SendTarget {
     /// The original caller must still have authority when the message is written.
-    Discussion(AppendCancellation),
+    Guarded(AppendCancellation),
     /// A hand-off can withdraw its seed until this send starts writing.
     Plan(tokio_util::sync::CancellationToken),
     /// Hold the first message to the draft's choice through the enqueue write.
@@ -220,9 +220,9 @@ impl QueueSends {
         let session_id = *hold.key();
         let (mut retries, mut limit, mut first_send, mut canceled, mut retry_turn) =
             (None, None, None, None, None);
-        let mut discussion = None;
+        let mut cancel_before_queue = None;
         match target {
-            Some(SendTarget::Discussion(cancel)) => discussion = Some(cancel),
+            Some(SendTarget::Guarded(cancel)) => cancel_before_queue = Some(cancel),
             Some(SendTarget::Plan(cancel)) => canceled = Some(cancel),
             Some(SendTarget::Retry(item)) => retries = Some(*item),
             Some(SendTarget::Limit(release)) => limit = Some(release),
@@ -298,7 +298,7 @@ impl QueueSends {
             let continues = matches!(route, SendRoute::InterruptedRun);
             let reached = self.deps.admission.reached_limit(session_id).await?;
             let send = RecordedSend {
-                cancel_before_queue: discussion.clone(),
+                cancel_before_queue: cancel_before_queue.clone(),
                 first_send: first_send.clone(),
                 release: limit.clone(),
                 verdict: if let QueueSendItem::PlanMessage { verdict, .. } = &item {

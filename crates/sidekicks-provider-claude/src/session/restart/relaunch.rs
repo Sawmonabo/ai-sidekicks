@@ -19,6 +19,7 @@ use sidekicks_provider::driver::idle_sleep::SessionSleepState;
 use sidekicks_provider::driver::session_control::{
     DriverResumeResult, ProviderBuildChange, ResumeSessionParams,
 };
+use sidekicks_provider::driver::session_messages::DesktopWriterRefusal;
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 use sidekicks_std::mutex_lock::lock;
@@ -241,7 +242,8 @@ impl ClaudeSessionRestarts {
         }
         let answer = self
             .resume(relaunch, is_recorded, ClaudeResumedConversation::Kept)
-            .await;
+            .await
+            .inspect_err(|_| self.report_gone(live.session_id))?;
         Ok(Some((relaunching, answer)))
     }
 
@@ -294,32 +296,49 @@ impl ClaudeSessionRestarts {
     /// at once is taken; the process reports its MCP servers on the status sink the directory
     /// answered for that binding, or, where the session keeps its binding, answered with no cursor
     /// opened. A binding that cannot be opened, or legs that cannot be answered, fail the relaunch
-    /// with no resume. The fresh process starts the conversation as `conversation` says.
+    /// with no resume. A writer refusal closes any opened cursor here and returns the
+    /// original error so a held send can wait. Callers record all other answers.
     pub(crate) async fn resume(
         &self,
         params: Option<ResumeSessionParams>,
         is_recorded: bool,
         conversation: ClaudeResumedConversation,
-    ) -> ClaudeResumeAnswer {
+    ) -> Result<ClaudeResumeAnswer, DriverError> {
         let Some(mut params) = params else {
-            return relaunch_failure(
+            return Ok(relaunch_failure(
                 "The model the session ran on has no name the relaunch can carry.",
-            );
+            ));
         };
         let Some(establishment) = self.establishment.upgrade() else {
-            return relaunch_failure("The Claude Code driver has stopped.");
+            return Ok(relaunch_failure("The Claude Code driver has stopped."));
         };
+        let session_id = params.session_id;
         match self
-            .open_relaunch_legs(params.session_id, params.binding_id.clone(), is_recorded)
+            .open_relaunch_legs(session_id, params.binding_id.clone(), is_recorded)
             .await
         {
             Ok(legs) => params.on_mcp_server_status = legs.on_mcp_server_status,
-            Err(error) => return relaunch_failure_with(&error),
+            Err(error) => return Ok(relaunch_failure_with(&error)),
         }
-        establishment
-            .resume(params, conversation)
-            .await
-            .unwrap_or_else(|error| relaunch_failure_with(&error))
+        match establishment.resume(params, conversation).await {
+            Ok(answer) => Ok(answer),
+            Err(error) if DesktopWriterRefusal::is_among_causes(&error) => {
+                if is_recorded
+                    && let Err(report) = self
+                        .report_relaunch(session_id, relaunch_failure_with(&error).result)
+                        .await
+                {
+                    record_unheard_claude_failure(
+                        DriverDiagnosticKind::ProcessReportFailed,
+                        session_id,
+                        "the record of a refused relaunch",
+                        &report,
+                    );
+                }
+                Err(error)
+            }
+            Err(error) => Ok(relaunch_failure_with(&error)),
+        }
     }
 
     /// Reads a resumed binding's current services, opening its cursor only for a new binding.
@@ -356,7 +375,7 @@ impl ClaudeSessionRestarts {
         let session_id = resume.session_id;
         let answer = self
             .resume(Some(resume), true, ClaudeResumedConversation::Kept)
-            .await;
+            .await?;
         let woken = match &answer.result {
             DriverResumeResult::Resumed { .. } => Ok(SessionSleepState::Awake),
             DriverResumeResult::Deferred { .. } => Ok(SessionSleepState::Asleep),

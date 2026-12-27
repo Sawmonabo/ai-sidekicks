@@ -57,6 +57,7 @@ use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{ClaudeControlRequest, ClaudeControlSubtype};
 use crate::session::transport::user_message::{
     ClaudeUserFrame, ClaudeWriteAttempt, ClaudeWriteDelivery, compose_claude_user_frame,
+    unsent_input,
 };
 
 mod approval;
@@ -84,7 +85,7 @@ pub(crate) enum ClaudeChoiceSettling {
 pub(super) struct ClaudeMessageWriteFailure {
     /// Whether any of the message may have reached the process.
     pub(super) delivery: ClaudeWriteDelivery,
-    /// `provider.unavailable` for a write that never left, `Internal` for one that may have.
+    /// A local refusal for a write that never left, `Internal` for one that may have.
     pub(super) error: DriverError,
 }
 
@@ -749,11 +750,11 @@ impl ClaudeRunControls {
 
     /// Writes one message for `run_id`, a steer into its running turn or not, recorded before the
     /// write since Claude Code may report it taken first; a write that never left is dropped again,
-    /// a run carried over for it let go, and fails `provider.unavailable`, and one that may have
+    /// a run carried over for it let go, and returns its refusal, and one that may have
     /// left fails `Internal`, each failure saying how far the write got.
     pub(super) async fn write_message(
         &self,
-        live: &LiveClaudeSession,
+        live: &Arc<LiveClaudeSession>,
         run_id: RunId,
         frame: ClaudeUserFrame,
         is_steer: bool,
@@ -777,7 +778,7 @@ impl ClaudeRunControls {
                 {
                     stream.release_carried_turn(run_id);
                 }
-                ClaudeSessionError::InputUnwritable(cause).into()
+                unsent_input(cause)
             }
             ClaudeWriteDelivery::Indeterminate => DriverError::Internal(Box::new(cause)),
         };

@@ -3,6 +3,9 @@
 //! the driver's table does not list runs at standard, and a refusal leaves the process on the level
 //! it held; either way the declared state, not the request, says what the process runs at.
 
+use std::io;
+use std::sync::Arc;
+
 use serde_json::json;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
@@ -133,20 +136,35 @@ impl ClaudeRunStart {
     /// task handles its last result. Keep an active turn's speed through a midturn steer.
     pub(crate) async fn write_follow_up(
         &self,
-        live: &LiveClaudeSession,
+        live: &Arc<LiveClaudeSession>,
         mut frame: ClaudeUserFrame,
     ) -> ClaudeWriteAttempt {
         let _hold = hold_claude_permission_sends(live.session_id).await;
-        if let Some(stream) = self.streams.get(live.session_id) {
-            if let Err(error) = stream.prepare_speed_send(live).await {
-                if let Some(hand) = frame.continuation {
-                    hand.finish(Err(ClaudeWriteDelivery::Unsent));
-                }
-                return ClaudeWriteAttempt::Failed {
-                    delivery: ClaudeWriteDelivery::Unsent,
-                    cause: std::io::Error::other(error),
-                };
+        let stream = self.streams.get(live.session_id);
+        let prepared = async {
+            if let Some(stream) = &stream {
+                stream
+                    .prepare_speed_send(live)
+                    .await
+                    .map_err(io::Error::other)?;
             }
+            self.restarts
+                .check_live_writer(live)
+                .await
+                .map_err(io::Error::other)
+        }
+        .await;
+        if let Err(cause) = prepared {
+            if let Some(hand) = frame.continuation {
+                hand.finish(Err(ClaudeWriteDelivery::Unsent));
+            }
+            return ClaudeWriteAttempt::Failed {
+                delivery: ClaudeWriteDelivery::Unsent,
+                cause,
+            };
+        }
+        live.guard_writer(&mut frame);
+        if let Some(stream) = stream {
             stream.guard_turn_speed(&mut frame);
         }
         live.channel.write_user_frame(frame).await
