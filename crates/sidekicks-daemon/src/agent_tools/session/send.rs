@@ -82,6 +82,7 @@ impl SessionToolExecutor {
                 .map_or_else(|| call.session_id.to_string(), SessionDirectoryEntry::label),
             target_name: target.label(),
             is_terminal_caller: call.terminal.is_some(),
+            selected_conversation: target.reference(),
             is_terminal_target: target.origin.is_typed_in_terminal(),
             run_id: call.terminal.is_none().then_some(call.run_id),
             tool_call_id: Some(call.tool_call_id.clone()),
@@ -137,13 +138,10 @@ impl SessionToolExecutor {
         ) {
             return Err(AgentToolError::Refused(result.to_string()));
         }
-        if call.terminal.is_none()
-            && !target.origin.is_typed_in_terminal()
-            && target_session_id != call.session_id
-        {
+        if call.terminal.is_none() && target.has_record && !target.identifies(&call.session_id) {
             links.push(CallbackToolSessionLink {
                 source_session_id: call.session_id,
-                target_session_id,
+                target_session_id: target.hosted_id()?,
                 kind: if started {
                     SessionLinkKind::Started
                 } else {

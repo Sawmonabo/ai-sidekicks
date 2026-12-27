@@ -113,11 +113,13 @@ pub(crate) async fn read_session(
         &listing.unread,
         caller,
         &arguments.session,
-        CallerReference::AnySession,
+        CallerReference::Refused(|name| {
+            format!("{name} is this session. Choose another session to read.")
+        }),
     )
     .map_err(AgentToolError::Refused)?;
     let name = target.name.clone().unwrap_or_else(|| target.id.clone());
-    if target.origin.is_typed_in_terminal() {
+    if !target.has_record {
         return Err(AgentToolError::Refused(typed_in_terminal(&name)));
     }
     let session_id = SessionId::new(&target.id).map_err(AgentToolError::failed)?;

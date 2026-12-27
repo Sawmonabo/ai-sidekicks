@@ -6,6 +6,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::{
     SessionMessageKind, SessionMessageState, SessionWaitEnd,
 };
+use sidekicks_provider::driver::session_messages::TerminalTurn;
 use sidekicks_provider::port::session_message_reading_publisher::{
     SessionMessageReading, SessionMessageReadingPublisher,
 };
@@ -68,11 +69,6 @@ impl SessionMessageService {
         if sends.is_empty() {
             return Ok(());
         }
-        let terminals = if sends.iter().any(|send| send.is_terminal_target) {
-            self.directory.read_entries().await?.entries
-        } else {
-            Vec::new()
-        };
         for send in sends {
             let sender = SessionId::new(&send.source_session_id)
                 .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
@@ -100,11 +96,20 @@ impl SessionMessageService {
             if send.state != SessionMessageState::Delivered {
                 continue;
             }
-            let terminal = terminals
-                .iter()
-                .find(|entry| entry.origin.is_typed_in_terminal() && entry.id == target.to_string())
-                .map(|entry| self.directory.providers.lookup(&entry.provider))
-                .transpose()?;
+            let terminal = if send.is_terminal_target {
+                serde_json::from_str::<TerminalTurn>(&turn_record)
+                    .ok()
+                    .filter(|turn| send.by_person || turn.reference == target)
+                    .and_then(|turn| {
+                        self.directory
+                            .providers
+                            .lookup(&turn.provider)
+                            .ok()
+                            .map(|driver| (driver, turn.reference))
+                    })
+            } else {
+                None
+            };
             let Some(service) = self.own.upgrade() else {
                 break;
             };
@@ -114,8 +119,8 @@ impl SessionMessageService {
                     answer=async{
                         if let Some(run)=run{
                             service.recovered_answer(target,run).await
-                        }else if let Some(driver)=terminal{
-                            Ok(driver.wait_for_terminal_turn(target.to_string(),Some(turn_record.clone())).await?)
+                        }else if let Some((driver, reference))=terminal{
+                            Ok(driver.wait_for_terminal_turn(reference.to_string(),Some(turn_record.clone())).await?)
                         }else{Ok(Some(SessionWaitEnd::NotFound{}))}
                     }=>answer,
                 };

@@ -79,10 +79,9 @@ impl SessionDirectoryListing {
     }
 
     fn caller(&self, call: &CallbackToolInvocation) -> Option<&SessionDirectoryEntry> {
-        let id = call.session_id.to_string();
-        self.entries.iter().find(|entry| {
-            entry.id == id && entry.origin.is_typed_in_terminal() == call.terminal.is_some()
-        })
+        self.entries
+            .iter()
+            .find(|entry| entry.identifies(&call.session_id))
     }
 
     fn provider(&self, call: &CallbackToolInvocation) -> ToolResult<ProviderId> {
@@ -104,17 +103,19 @@ impl SessionDirectoryEntry {
     }
 
     fn session_id(&self) -> ToolResult<SessionId> {
-        SessionId::new(&self.id).map_err(AgentToolError::failed)
+        self.recipient().ok_or_else(|| {
+            AgentToolError::Refused("The receiving conversation has no verified owner.".into())
+        })
     }
 
     fn hosted_id(&self) -> ToolResult<SessionId> {
-        if self.origin.is_typed_in_terminal() {
+        if !self.has_record {
             return Err(AgentToolError::Refused(format!(
                 "{} runs in a terminal and has no session record here.",
                 self.label()
             )));
         }
-        self.session_id()
+        SessionId::new(&self.id).map_err(AgentToolError::failed)
     }
 }
 

@@ -16,16 +16,20 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::Deserialize;
-use sidekicks_platforms::{LocalSocketAddress, PathRules, local_socket_address};
+use sidekicks_platforms::{
+    LocalSocketAddress, PathRules, ProcessRecord, local_socket_address, pin_process_for_inspection,
+};
 use sidekicks_provider::account::credential_home::is_managed_profile;
 use sidekicks_provider::account::errors::ProviderAccountRegistryError;
 use sidekicks_provider::account::registry::ProviderAccountRegistry;
 use sidekicks_provider::account::resolver::credential_home_folders;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::session_messages::conversation_reference;
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_provider::lenient_json::read_lenient;
 use sidekicks_std::file::real_location::resolve_real_location;
+use sidekicks_std::file::run_on_blocking_thread;
 
 use crate::DESCRIPTOR;
 use crate::lifecycle::internal;
@@ -60,6 +64,48 @@ pub(crate) struct ClaudeLiveSession {
     pub(crate) registry_file: PathBuf,
     /// The session's process id, from the file's name.
     pub(crate) process_id: u32,
+}
+
+/// The process that owned a registry entry before preparing the exchange.
+pub(crate) struct TerminalSession {
+    /// The provider's live session record.
+    pub(crate) session: ClaudeLiveSession,
+    /// Its identity, to compare with the connected peer on each write.
+    pub(crate) process: ProcessRecord,
+}
+
+/// Only a unique entry in the original home can receive a message or idle request.
+pub(crate) async fn terminal_session(
+    folders: &[PathBuf],
+    reference: &str,
+) -> io::Result<Option<TerminalSession>> {
+    let mut matches = read_live_sessions(folders)
+        .await
+        .into_iter()
+        .filter(|session| {
+            let Some(home) = session.registry_file.parent().and_then(Path::parent) else {
+                return false;
+            };
+            session.session_id.as_deref().is_some_and(|id| {
+                conversation_reference(&DESCRIPTOR.provider_id(), None, home, id)
+                    .text()
+                    .as_str()
+                    == reference
+            })
+        });
+    let Some(session) = matches.next().filter(|_| matches.next().is_none()) else {
+        return Ok(None);
+    };
+    run_on_blocking_thread(move || {
+        let Some(pin) = pin_process_for_inspection(session.process_id)? else {
+            return Ok(None);
+        };
+        Ok(pin
+            .record()?
+            .map(|process| TerminalSession { session, process }))
+    })
+    .await
+    .map_err(io::Error::from)
 }
 
 /// The fields of a registry file the daemon reads; every other field is skipped unread.

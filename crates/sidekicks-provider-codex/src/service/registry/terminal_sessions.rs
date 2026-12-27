@@ -11,8 +11,11 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::session::controls::methods::{
     TerminalProviderSession, TerminalProviderSessionState,
 };
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::ComposedText;
 use sidekicks_ipc::caller_process::provider_services::ProviderHookOrigin;
+use sidekicks_provider::driver::contract::params_and_results::SharedTerminalSession;
+use sidekicks_provider::driver::session_messages::conversation_reference;
 use tokio_util::sync::CancellationToken;
 
 use super::CodexServiceRegistry;
@@ -125,17 +128,32 @@ impl CodexServiceRegistry {
     /// before any listing. Fails as the read of the service's loaded conversations fails.
     pub(crate) async fn list_terminal_sessions(
         &self,
-    ) -> Result<Vec<TerminalProviderSession>, CodexError> {
-        let listings = join_all(self.terminal_services().into_iter().map(list_on_service)).await;
+    ) -> Result<Vec<SharedTerminalSession>, CodexError> {
+        let services = self.terminal_services();
+        let listings = join_all(services.iter().cloned().map(list_on_service)).await;
         let mut sessions = Vec::new();
-        for listing in listings {
-            sessions.extend(listing?);
+        for (service, listing) in services.into_iter().zip(listings) {
+            sessions.extend(listing?.into_iter().map(|session| SharedTerminalSession {
+                reference: service.conversation_reference(session.thread_id.as_str()),
+                session,
+            }));
         }
         Ok(sessions)
     }
 }
 
 impl CodexService {
+    /// Same native thread in another service or distribution is a separate target.
+    pub(crate) fn conversation_reference(&self, thread: &str) -> SessionId {
+        let place = self.dependencies().guest.as_ref().map(|guest| &guest.place);
+        conversation_reference(
+            &DESCRIPTOR.provider_id(),
+            place,
+            &self.home().codex_home,
+            thread,
+        )
+    }
+
     /// The command hooks installed on the personal service also run for the person's own
     /// turns. Only exempt a live thread whose source on this dial leads to the named terminal.
     /// Read without turns, so the hook never waits for its own turn to finish.

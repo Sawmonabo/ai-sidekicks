@@ -80,9 +80,16 @@ impl ClaudeRunStart {
                     .inspect_err(|_| self.routes.unbind_run(run_id))?;
                 live.record_served_binding(run.binding_id);
                 if let ClaudeDaemonTurnOpening::Peer { inbox, frame } = opening {
-                    crate::inbox::deliver::write_frame(&inbox, &frame, Some((self, &live)))
-                        .await
-                        .inspect_err(|_| self.routes.unbind_run(run_id))?;
+                    crate::inbox::deliver::write_frame(
+                        &crate::inbox::deliver::ClaudeInboxReceiver::Hosted {
+                            inbox: &inbox,
+                            start: self,
+                            live: &live,
+                        },
+                        &frame,
+                    )
+                    .await
+                    .inspect_err(|_| self.routes.unbind_run(run_id))?;
                 }
                 return Ok(sent);
             }

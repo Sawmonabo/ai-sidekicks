@@ -28,6 +28,7 @@ use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_platforms::{ParentProcess, read_parent_process};
 use sidekicks_provider::bearer_token::BearerToken;
 use sidekicks_provider::callback_tools::host::{CallbackToolHost, CallbackToolSpawnRequest};
 use sidekicks_provider::callback_tools::spawn_binding::{
@@ -38,6 +39,7 @@ use sidekicks_provider::driver::callback_tool::{
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_session::directory::lookups::session_exists;
+use sidekicks_std::file::run_on_blocking_thread;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -139,6 +141,54 @@ impl Tools {
         }
     }
 
+    // The authenticated caller may be the provider itself or its tool host. The nearest
+    // listed process owns the call. Neither a supplied native id nor a shared folder proves it.
+    async fn terminal_owner(
+        &self,
+        owner: &Caller,
+        provider: &ProviderId,
+    ) -> Result<(SessionId, SessionId), Failure> {
+        // Standalone listings describe processes in the daemon's native namespace.
+        if owner.place.is_some() {
+            return Err(Failure::forbidden());
+        }
+        let caller = owner.process.clone();
+        let sessions = self
+            .providers
+            .lookup(provider)
+            .map_err(internal)?
+            .list_standalone_terminal_sessions()
+            .await
+            .map_err(internal)?;
+        run_on_blocking_thread(move || {
+            let Some(mut process) = caller.pin()? else {
+                return Ok(None);
+            };
+            // Bound the walk even if a platform reports a cycle.
+            for _ in 0..64 {
+                let mut matches = sessions
+                    .iter()
+                    .filter(|session| session.process_id == Some(process.id()));
+                if let Some(session) = matches.next() {
+                    if matches.next().is_some() || process.record()?.is_none() {
+                        return Ok(None);
+                    }
+                    return Ok(SessionId::new(&session.id)
+                        .ok()
+                        .map(|native| (native, session.reference)));
+                }
+                let ParentProcess::Pinned(parent) = read_parent_process(&process)? else {
+                    return Ok(None);
+                };
+                process = parent;
+            }
+            Ok(None)
+        })
+        .await
+        .map_err(internal)?
+        .ok_or_else(Failure::forbidden)
+    }
+
     /// Issues a process-bound entry without replacing a hosted session's registry.
     pub(super) async fn start(&self, owner: Caller, request: Start) -> Reply {
         let Start {
@@ -153,6 +203,11 @@ impl Tools {
         if descriptor.terminal_tool_level.is_none() || !descriptor.callback_tools_asked {
             return Err(Failure::forbidden());
         }
+        let (native, reference) = self.terminal_owner(&owner, &provider).await?;
+        if native != session_id {
+            return Err(Failure::forbidden());
+        }
+        let session_id = reference;
         let hosted = self
             .reads
             .read(ReadLength::Short, move |reader| {
@@ -224,6 +279,9 @@ impl Tools {
     /// Checks the registered tool and its arguments before calling the shared dispatcher.
     pub(super) async fn run(&self, owner: Caller, request: Run) -> Reply {
         let entry = self.entry(&owner, &request.entry)?;
+        if self.terminal_owner(&owner, &entry.provider).await?.1 != entry.session {
+            return Err(Failure::forbidden());
+        }
         let tool = entry
             .tools
             .iter()

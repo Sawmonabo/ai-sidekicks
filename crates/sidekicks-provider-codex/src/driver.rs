@@ -17,7 +17,6 @@ use sidekicks_contracts::provider::driver::commands::ProviderCommandBindingGroup
 use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
 use sidekicks_contracts::session::controls::methods::SessionCommandAnswer;
-use sidekicks_contracts::session::controls::methods::TerminalProviderSession;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::inspector::{SessionHookListResponse, SessionMemoryReadResponse};
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -36,7 +35,7 @@ use sidekicks_provider::driver::contract::params_and_results::{
     CompactContextParams, GetCapabilitiesResult, LeadBindingCheckParams, LeadReadParams,
     LeadReading, ListModelsParams, ListModesParams, ListProviderCommandsParams, ObservedBinding,
     ProviderCommandsSubscription, ProviderReportedLevel, RespondToRequestParams,
-    SessionProcessState, StartRunParams,
+    SessionProcessState, SharedTerminalSession, StartRunParams,
 };
 use sidekicks_provider::driver::contract::plan_verdict::{
     AnswerPlanParams, PlanVerdictAnswer, answer_plan_holding_no_request,
@@ -813,7 +812,7 @@ impl ProviderDriver for CodexDriver {
 
     fn list_terminal_sessions(
         &self,
-    ) -> BoxFuture<'_, Result<Vec<TerminalProviderSession>, DriverError>> {
+    ) -> BoxFuture<'_, Result<Vec<SharedTerminalSession>, DriverError>> {
         async move { Ok(self.registry.list_terminal_sessions().await?) }.boxed()
     }
 

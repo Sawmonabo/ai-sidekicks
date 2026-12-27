@@ -14,8 +14,6 @@ use std::sync::{Arc, LazyLock};
 
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, join_all, try_join_all};
-use sidekicks_agent::tools::session::SessionReference;
-use sidekicks_agent::tools::session::errors::{SharedNameHolder, shared_name};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::methods::{
     TerminalProviderSession, TerminalProviderSessionState,
@@ -24,12 +22,11 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
-    StandaloneTerminalActivity, StandaloneTerminalSession,
+    SharedTerminalSession, StandaloneTerminalActivity, StandaloneTerminalSession,
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
-use sidekicks_provider::driver::session_messages::{no_session_named, target_unread_reason};
 use sidekicks_provider::port::session_directory_lookup::{DirectoryMatch, SessionDirectoryLookup};
-use sidekicks_session::run::agent::read_session_lead;
+use sidekicks_session::run::stored_leg::read_lead_binding_on;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -39,6 +36,12 @@ use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_
 use sidekicks_store::machine::local::{LocalMachineError, read_local_machine};
 use sidekicks_workspace::project::records::session_project_sql;
 use sidekicks_workspace::project::service::project_name_of;
+use sidekicks_workspace::working_folder::{WorkingFolderReadError, read_working_folder};
+use sidekicks_workspace::wsl::distribution_place;
+
+mod identity;
+pub(crate) use identity::resolve_session_reference;
+use identity::{Conversation, join_conversations};
 
 /// The word `session_update` and `session_group` read as the calling session.
 const THIS_SESSION: &str = "this";
@@ -88,9 +91,13 @@ pub(crate) enum SessionOrigin {
 /// One session a session tool can name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SessionDirectoryEntry {
-    /// The id a model names it by: the session's id, or the provider's id for a session typed in
-    /// a terminal.
+    /// The app session's id where one exists, otherwise a private conversation reference.
     pub(crate) id: String,
+    /// Whether the app holds a session record, even while a terminal owns the live route.
+    pub(crate) has_record: bool,
+    conversation: Option<Conversation>,
+    conflicting_owners: bool,
+    owner_unverified: bool,
     /// Its name; `None` while it is unnamed, which only its id reaches.
     pub(crate) name: Option<String>,
     /// The start of an unnamed session typed in a terminal's first message, which a listing shows
@@ -154,6 +161,9 @@ pub(crate) enum SessionDirectoryError {
     /// The sessions' rows or a lead could not be read.
     #[error("the sessions' rows could not be read")]
     Query(#[from] rusqlite::Error),
+    /// The execution place of a saved conversation could not be read.
+    #[error(transparent)]
+    Folder(#[from] WorkingFolderReadError),
     /// This machine's row could not be read.
     #[error(transparent)]
     LocalMachine(#[from] LocalMachineError),
@@ -166,13 +176,15 @@ pub(crate) enum SessionDirectoryError {
 // and those that run on their own.
 struct DriverTerminalSessions<'registry> {
     provider: &'registry ProviderId,
-    in_service: Result<Vec<TerminalProviderSession>, DriverError>,
+    in_service: Result<Vec<SharedTerminalSession>, DriverError>,
     standalone: Result<Vec<StandaloneTerminalSession>, DriverError>,
 }
 
 // One hosted session's directory facts as its row and its lead's binding give them.
 struct HostedSession {
     id: SessionId,
+    conversation: Option<Conversation>,
+    owner_unverified: bool,
     name: Option<String>,
     state: SessionState,
     project: Option<String>,
@@ -206,6 +218,10 @@ impl SessionDirectory {
             .into_iter()
             .map(|session| SessionDirectoryEntry {
                 id: session.id.to_string(),
+                has_record: true,
+                conversation: session.conversation,
+                owner_unverified: session.owner_unverified,
+                conflicting_owners: false,
                 name: session.name,
                 preview: None,
                 provider: session.provider,
@@ -224,40 +240,59 @@ impl SessionDirectory {
             standalone,
         } in terminal
         {
+            if standalone.is_err() {
+                for entry in &mut entries {
+                    if &entry.provider == provider
+                        && entry.has_record
+                        && entry.reference().is_some()
+                    {
+                        entry.owner_unverified = true;
+                    }
+                }
+            }
             let in_service = self.listed_or_unread(provider, in_service, &mut unread);
             let standalone = self.listed_or_unread(provider, standalone, &mut unread);
-            entries.extend(
-                in_service
-                    .into_iter()
-                    .map(|session: TerminalProviderSession| {
-                        let folder = session.folder.map(|folder| PathBuf::from(folder.as_str()));
-                        let shown = session.name.as_str().to_owned();
-                        let (name, preview) = if session.is_named {
-                            (Some(shown), None)
-                        } else {
-                            // An unnamed session lists by the start of its first message, or by
-                            // its id where it has none, and only its id reaches it.
-                            (None, (shown != session.thread_id.as_str()).then_some(shown))
-                        };
-                        SessionDirectoryEntry {
-                            id: session.thread_id.as_str().to_owned(),
-                            name,
-                            preview,
-                            provider: session.provider,
-                            model: session.model.map(|model| model.as_str().to_owned()),
-                            project: folder.as_deref().map(folder_project_name),
-                            folder,
-                            computer: Arc::clone(&computer),
-                            is_archived: false,
-                            origin: SessionOrigin::SharedService(session.state),
-                        }
-                    }),
-            );
+            entries.extend(in_service.into_iter().map(
+                |SharedTerminalSession { session, reference }| {
+                    let folder = session.folder.map(|folder| PathBuf::from(folder.as_str()));
+                    let shown = session.name.as_str().to_owned();
+                    let (name, preview) = if session.is_named {
+                        (Some(shown), None)
+                    } else {
+                        // An unnamed session lists by the start of its first message, or by
+                        // its id where it has none, and only its id reaches it.
+                        (None, (shown != session.thread_id.as_str()).then_some(shown))
+                    };
+                    SessionDirectoryEntry {
+                        id: reference.to_string(),
+                        has_record: false,
+                        owner_unverified: false,
+                        conflicting_owners: false,
+                        conversation: Some(Conversation::new(
+                            reference,
+                            session.thread_id.as_str().to_owned(),
+                        )),
+                        name,
+                        preview,
+                        provider: session.provider,
+                        model: session.model.map(|model| model.as_str().to_owned()),
+                        project: folder.as_deref().map(folder_project_name),
+                        folder,
+                        computer: Arc::clone(&computer),
+                        is_archived: false,
+                        origin: SessionOrigin::SharedService(session.state),
+                    }
+                },
+            ));
             entries.extend(
                 standalone
                     .into_iter()
                     .map(|session: StandaloneTerminalSession| SessionDirectoryEntry {
-                        id: session.id,
+                        id: session.reference.to_string(),
+                        has_record: false,
+                        owner_unverified: session.process_id.is_none(),
+                        conflicting_owners: false,
+                        conversation: Some(Conversation::new(session.reference, session.id)),
                         name: session.name,
                         preview: None,
                         provider: provider.clone(),
@@ -270,7 +305,10 @@ impl SessionDirectory {
                     }),
             );
         }
-        Ok(SessionDirectoryListing { entries, unread })
+        Ok(SessionDirectoryListing {
+            entries: join_conversations(entries),
+            unread,
+        })
     }
 
     // The sessions `listed` holds; where `provider`'s list failed, none, the failure logged and
@@ -322,7 +360,11 @@ impl SessionDirectory {
                 .map(|(_, driver)| driver.list_terminal_sessions()),
         )
         .await?;
-        Ok(lists.into_iter().flatten().collect())
+        Ok(lists
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.session)
+            .collect())
     }
 
     // Each driver's sessions typed in a terminal in the drivers' order, read together.
@@ -347,9 +389,12 @@ impl SessionDirectory {
 
     // The hosted sessions with a lead, each with its lead's provider and model, in one read.
     async fn read_hosted_sessions(&self) -> Result<Vec<HostedSession>, SessionDirectoryError> {
+        let providers = Arc::clone(&self.providers);
         let read_damaged_from_sequence = Arc::clone(&self.read_damaged_from_sequence);
         self.pool
             .read(ReadLength::Long, move |reader| {
+                let snapshot = reader.unchecked_transaction()?;
+                let reader = &*snapshot;
                 let rows = reader
                     .prepare_cached(&HOSTED_SESSIONS_SQL)?
                     .query_map([], |row| {
@@ -364,11 +409,25 @@ impl SessionDirectory {
                 let mut sessions = Vec::with_capacity(rows.len());
                 for (id, name, state, project) in rows {
                     let read_bound = session_read_bound(&*read_damaged_from_sequence, &id, None);
-                    let Some(lead) = read_session_lead(reader, &id, read_bound)? else {
+                    let Some(snapshot) = read_lead_binding_on(reader, &id, read_bound, None, true)?
+                    else {
                         continue;
+                    };
+                    let lead = snapshot.lead;
+                    let conversation = if let Some(binding) = &snapshot.binding {
+                        let folder = read_working_folder(reader, &id)?;
+                        Conversation::of_binding(
+                            &providers,
+                            binding,
+                            distribution_place(folder.place.as_ref()),
+                        )
+                    } else {
+                        None
                     };
                     sessions.push(HostedSession {
                         id,
+                        owner_unverified: snapshot.binding.is_some() && conversation.is_none(),
+                        conversation,
                         name,
                         state,
                         project,
@@ -394,9 +453,7 @@ impl SessionDirectoryLookup for SessionDirectory {
             Ok(listing
                 .entries
                 .into_iter()
-                .filter(|entry| {
-                    entry.id == target || entry.name.as_deref() == Some(target.as_str())
-                })
+                .filter(|entry| entry.matches_id(&target) || entry.matches_name(&target))
                 .map(|entry| DirectoryMatch {
                     name: entry.name.unwrap_or_else(|| entry.id.clone()),
                     id: entry.id,
@@ -404,67 +461,6 @@ impl SessionDirectoryLookup for SessionDirectory {
                 .collect())
         }
         .boxed()
-    }
-}
-
-/// The session `reference` names for a tool `caller` calls, by the first rule that matches: the
-/// caller itself where the tool refuses it, an id, `"this"` where it names the caller, a name one
-/// session has; a name several share is refused with each holder, and anything else, an address
-/// among it, is a name no session has, or one a provider in `unread` may hold, refused as unread.
-/// An id is matched before any name, and a name is never guessed among several. The error is the
-/// refusal's text for the model.
-pub(crate) fn resolve_session_reference<'directory>(
-    entries: &'directory [SessionDirectoryEntry],
-    unread: &[UnreadTerminalSessions],
-    caller: &SessionId,
-    reference: &SessionReference,
-    caller_reference: CallerReference,
-) -> Result<&'directory SessionDirectoryEntry, String> {
-    let reference = reference.as_str();
-    let caller_id = caller.to_string();
-    let named: Vec<&SessionDirectoryEntry> = entries
-        .iter()
-        .filter(|entry| entry.name.as_deref() == Some(reference))
-        .collect();
-    if let CallerReference::Refused(refusal) = caller_reference {
-        let is_caller =
-            reference == caller_id || matches!(named.as_slice(), [only] if only.id == caller_id);
-        if is_caller {
-            let caller_name = entries
-                .iter()
-                .find(|entry| entry.id == caller_id)
-                .and_then(|entry| entry.name.as_deref())
-                .unwrap_or(caller_id.as_str());
-            return Err(refusal(caller_name));
-        }
-    }
-    if let Some(entry) = entries.iter().find(|entry| entry.id == reference) {
-        return Ok(entry);
-    }
-    if matches!(caller_reference, CallerReference::ThisNamesCaller) && reference == THIS_SESSION {
-        return entries
-            .iter()
-            .find(|entry| entry.id == caller_id)
-            .ok_or_else(|| caller_unlisted(&caller_id));
-    }
-    match named.as_slice() {
-        [only] => Ok(only),
-        [] if unread.is_empty() => Err(no_session_named(reference)),
-        [] => {
-            let causes: Vec<&str> = unread.iter().map(|unread| unread.cause.as_str()).collect();
-            Err(target_unread_reason(&causes.join(", and ")))
-        }
-        several => {
-            let holders: Vec<SharedNameHolder<'_>> = several
-                .iter()
-                .map(|entry| SharedNameHolder {
-                    name: reference,
-                    id: &entry.id,
-                    project: entry.project.as_deref().unwrap_or(NO_PROJECT),
-                })
-                .collect();
-            Err(shared_name(reference, &holders))
-        }
     }
 }
 
@@ -511,7 +507,7 @@ mod tests {
     use sidekicks_provider::driver::contract::MockProviderDriver;
     use sidekicks_provider::driver::contract::error::DriverError;
     use sidekicks_provider::driver::contract::params_and_results::{
-        StandaloneTerminalActivity, StandaloneTerminalSession,
+        SharedTerminalSession, StandaloneTerminalActivity, StandaloneTerminalSession,
     };
     use sidekicks_provider::driver::session_messages::no_session_named;
     use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
@@ -535,6 +531,10 @@ mod tests {
     fn entry(id: &str, name: &str, project: &str) -> SessionDirectoryEntry {
         SessionDirectoryEntry {
             id: id.to_owned(),
+            has_record: true,
+            owner_unverified: false,
+            conversation: None,
+            conflicting_owners: false,
             name: Some(name.to_owned()),
             preview: None,
             provider: provider(0),
@@ -675,6 +675,8 @@ mod tests {
 
         // Killed by a failed terminal list failing the lookup, read as empty and left untold, or
         // dropping the driver's other list.
+        let standalone_id = test_session_id();
+        let shared_id = test_session_id();
         let mut first = MockProviderDriver::new();
         first.expect_list_terminal_sessions().returning(|| {
             async {
@@ -686,9 +688,11 @@ mod tests {
         });
         first
             .expect_list_standalone_terminal_sessions()
-            .returning(|| {
-                async {
+            .returning(move || {
+                async move {
                     Ok(vec![StandaloneTerminalSession {
+                        reference: standalone_id,
+                        process_id: None,
                         id: "s-typed".to_owned(),
                         name: None,
                         folder: Some(PathBuf::from("/work/tax")),
@@ -698,19 +702,22 @@ mod tests {
                 .boxed()
             });
         let mut second = MockProviderDriver::new();
-        second.expect_list_terminal_sessions().returning(|| {
-            async {
+        second.expect_list_terminal_sessions().returning(move || {
+            async move {
                 // An unnamed session, listed by its first message, which no reference reaches.
-                Ok(vec![TerminalProviderSession {
-                    provider: provider(1),
-                    name: ComposedText::new("fix the flaky test".to_owned()).expect("a name"),
-                    is_named: false,
-                    thread_id: ComposedText::new("thread-1".to_owned()).expect("an id"),
-                    state: TerminalProviderSessionState::Idle,
-                    folder: Some(
-                        FilesystemPath::new("/work/shop-api".to_owned()).expect("a folder"),
-                    ),
-                    model: Some(ComposedText::new("gpt-5.5".to_owned()).expect("a model")),
+                Ok(vec![SharedTerminalSession {
+                    reference: shared_id,
+                    session: TerminalProviderSession {
+                        provider: provider(1),
+                        name: ComposedText::new("fix the flaky test".to_owned()).expect("a name"),
+                        is_named: false,
+                        thread_id: ComposedText::new("thread-1".to_owned()).expect("an id"),
+                        state: TerminalProviderSessionState::Idle,
+                        folder: Some(
+                            FilesystemPath::new("/work/shop-api".to_owned()).expect("a folder"),
+                        ),
+                        model: Some(ComposedText::new("gpt-5.5".to_owned()).expect("a model")),
+                    },
                 }])
             }
             .boxed()
@@ -786,7 +793,7 @@ mod tests {
                     SessionOrigin::Hosted,
                 ),
                 (
-                    "s-typed",
+                    standalone_id.text().as_str(),
                     None,
                     None,
                     provider(0),
@@ -798,7 +805,7 @@ mod tests {
                     SessionOrigin::OnItsOwn(StandaloneTerminalActivity::Working),
                 ),
                 (
-                    "thread-1",
+                    shared_id.text().as_str(),
                     None,
                     Some("fix the flaky test"),
                     provider(1),

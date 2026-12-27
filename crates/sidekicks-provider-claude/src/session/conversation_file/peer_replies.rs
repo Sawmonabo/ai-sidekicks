@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use sidekicks_platforms::FileAppendWatch;
+use sidekicks_provider::driver::session_messages::{TerminalTurn, conversation_reference};
 use sidekicks_provider::port::session_message_reading_publisher::{
     SessionMessageReading, SessionMessageReadingPublisher,
 };
@@ -265,7 +266,7 @@ impl ClaudePeerReplies {
             awaited.notices.remove(orig_msg_id);
             remove_message(&mut awaited, &key, &message_id)
         };
-        self.publish(settled.and_then(|message| message.settle(message_id)));
+        self.publish(&key, settled.and_then(|message| message.settle(message_id)));
         // Dropped once the notice settled it, so it forgets nothing still awaited.
         let kept = lock(&self.kept).remove(orig_msg_id);
         drop(kept);
@@ -317,7 +318,7 @@ impl ClaudePeerReplies {
                     .filter_map(|line| message.fold(message_id, line))
                     .collect::<Vec<_>>()
             });
-            self.publish(delivered.into_iter().flatten());
+            self.publish(key, delivered.into_iter().flatten());
         }
     }
 
@@ -357,9 +358,33 @@ impl ClaudePeerReplies {
     }
 
     // Publishes each reading, read from the registration at the call.
-    fn publish(&self, readings: impl IntoIterator<Item = SessionMessageReading>) {
+    fn publish(
+        &self,
+        key: &TranscriptKey,
+        readings: impl IntoIterator<Item = SessionMessageReading>,
+    ) {
         if let Some(publisher) = self.readings.port() {
-            for reading in readings {
+            for mut reading in readings {
+                if let SessionMessageReading::Delivered {
+                    turn_record: Some(turn),
+                    ..
+                }
+                | SessionMessageReading::Answered {
+                    turn_record: turn, ..
+                }
+                | SessionMessageReading::Failed {
+                    turn_record: turn, ..
+                } = &mut reading
+                {
+                    let provider = crate::DESCRIPTOR.provider_id();
+                    let reference = conversation_reference(
+                        &provider,
+                        None,
+                        &key.config_folder,
+                        &key.session_id,
+                    );
+                    *turn = TerminalTurn::record(provider, reference, &key.session_id, turn);
+                }
                 publisher.publish(reading);
             }
         }
@@ -608,7 +633,7 @@ fn fold_chunk(
         }
         delivered
     };
-    replies.publish(delivered);
+    replies.publish(key, delivered);
     true
 }
 

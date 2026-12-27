@@ -1,8 +1,8 @@
 //! The Claude Code sessions a person runs in their own terminal, listed from Claude Code's own
 //! answer, `claude agents --json`, its supported read of session state from outside Claude Code,
 //! with each session's status, what it waits on and a background job's state in Claude Code's
-//! words. The sessions this daemon hosts are left out by the processes it started and the
-//! conversations its bindings name.
+//! words. Only processes started by this daemon are left out.
+//! The session directory joins saved conversations to a terminal in their original home.
 //! Budget: the list is read only when the session directory is read, by `session_list`,
 //! `session_search` and `session_read` and by the send hook's check of a target name, never on a
 //! timer. A read runs one list process per registry home, one after another, and the driver runs
@@ -13,7 +13,7 @@ mod queries;
 
 use std::collections::HashSet;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -24,14 +24,11 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
     StandaloneTerminalActivity, StandaloneTerminalSession,
 };
+use sidekicks_provider::driver::session_messages::conversation_reference;
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_provider::lenient_json::{Lenient, LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
-use sidekicks_provider::runtime_binding::store::{
-    RuntimeBindingStoreError, read_resume_handles_of_provider,
-};
 use sidekicks_provider::spawn_environment::remove_environment_names;
-use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use crate::DESCRIPTOR;
 use crate::lifecycle::{ClaudeDriver, internal};
@@ -122,42 +119,25 @@ enum ClaudeAgentsListError {
 
 /// The sessions Claude Code lists in each of `homes`, in the homes' order and the list's own,
 /// each named by its session id, one with none left out as nothing could address it. A session
-/// whose process `launcher` started and is still running, or whose conversation a binding of the
-/// daemon's names, is the daemon's and left out. Fails as a home's list cannot be run or read,
-/// with Claude Code's own words where it gave any, and as the bindings cannot be read, so a
-/// session missing here is never read as gone.
+/// whose process `launcher` started is left out. Fails as a home's list cannot be run or read.
 pub(crate) async fn read_standalone_sessions(
     sources: &ClaudeSpawnSources,
     homes: &[ClaudeRegistryHome],
     launcher: &ClaudeProcessLauncher,
 ) -> Result<Vec<StandaloneTerminalSession>, DriverError> {
-    let mut rows = Vec::new();
+    let mut sessions = Vec::new();
     for home in homes {
-        rows.extend(
-            list_claude_agents(sources, home)
-                .await
-                .map_err(|error| DriverError::Internal(Box::new(error)))?,
-        );
+        let rows = list_claude_agents(sources, home)
+            .await
+            .map_err(|error| DriverError::Internal(Box::new(error)))?;
+        // A process started before Claude Code listed it is among these.
+        sessions.extend(keep_standalone(
+            rows,
+            home.config_folder(),
+            &launcher.live_process_ids(),
+        ));
     }
-    let listed_ids: Vec<String> = rows
-        .iter()
-        .filter_map(|row| row.session_id.clone())
-        .collect();
-    let provider = DESCRIPTOR.provider_id();
-    let hosted_conversations = sources
-        .pool
-        .read(ReadLength::Long, move |reader| {
-            read_resume_handles_of_provider(reader, &provider, &listed_ids)
-                .map_err(RuntimeBindingStoreError::from)
-        })
-        .await?;
-    // Read after the lists, so a process started before Claude Code listed it is among them.
-    let started_processes = launcher.live_process_ids();
-    Ok(keep_standalone(
-        rows,
-        &hosted_conversations,
-        &started_processes,
-    ))
+    Ok(sessions)
 }
 
 // One run of the list on `home`, ended past its time bound.
@@ -288,26 +268,25 @@ fn parse_agents_list(
     }
 }
 
-// The entries of `rows` a person runs on their own: none whose process is among
-// `started_processes` or whose conversation is among `hosted_conversations`, and none with no
-// session id.
+// Keep the home alongside the provider's id until the directory can match its owner.
 fn keep_standalone(
     rows: Vec<ClaudeAgentsListRow>,
-    hosted_conversations: &HashSet<String>,
+    home: &Path,
     started_processes: &HashSet<u32>,
 ) -> Vec<StandaloneTerminalSession> {
     rows.into_iter()
-        .filter(|row| {
-            !row.pid
-                .and_then(|pid| u32::try_from(pid).ok())
-                .is_some_and(|pid| started_processes.contains(&pid))
-        })
         .filter_map(|row| {
-            let id = row.session_id?;
-            if hosted_conversations.contains(&id) {
+            let id = row.session_id.filter(|id| !id.is_empty())?;
+            let process_id = row
+                .pid
+                .and_then(|pid| u32::try_from(pid).ok())
+                .filter(|pid| *pid != 0);
+            if process_id.is_some_and(|pid| started_processes.contains(&pid)) {
                 return None;
             }
             Some(StandaloneTerminalSession {
+                reference: conversation_reference(&DESCRIPTOR.provider_id(), None, home, &id),
+                process_id,
                 id,
                 name: row.name,
                 folder: row.cwd.map(PathBuf::from),
@@ -342,10 +321,9 @@ mod tests {
         StandaloneTerminalActivity, StandaloneTerminalSession,
     };
 
-    use super::{keep_standalone, parse_agents_list};
+    use super::{DESCRIPTOR, conversation_reference, keep_standalone, parse_agents_list};
 
-    // Killed by `waitingFor` dropped or replaced by words of ours, by a session the daemon's
-    // bindings name or its process started listed, and by a word Claude Code may add read as idle.
+    // The list preserves waiting and unknown status words while excluding our live processes.
     #[test]
     fn an_agents_entry_lists_in_claude_codes_words_and_a_hosted_one_stays_out() {
         let reply = json!([
@@ -362,16 +340,20 @@ mod tests {
         .to_string();
         let rows = parse_agents_list(reply.as_bytes(), String::new()).expect("the reply is a list");
 
-        let listed = keep_standalone(
-            rows,
-            &HashSet::from(["s-hosted".to_owned()]),
-            &HashSet::from([4103]),
-        );
+        let home = PathBuf::from("/config");
+        let listed = keep_standalone(rows, &home, &HashSet::from([4102, 4103]));
 
         assert_eq!(
             listed,
             [
                 StandaloneTerminalSession {
+                    reference: conversation_reference(
+                        &DESCRIPTOR.provider_id(),
+                        None,
+                        &home,
+                        "s-typed"
+                    ),
+                    process_id: Some(4101),
                     id: "s-typed".to_owned(),
                     name: Some("tax".to_owned()),
                     folder: Some(PathBuf::from("/work/tax")),
@@ -380,6 +362,13 @@ mod tests {
                     },
                 },
                 StandaloneTerminalSession {
+                    reference: conversation_reference(
+                        &DESCRIPTOR.provider_id(),
+                        None,
+                        &home,
+                        "s-new"
+                    ),
+                    process_id: Some(4104),
                     id: "s-new".to_owned(),
                     name: None,
                     folder: None,

@@ -82,7 +82,7 @@ pub(crate) async fn search_sessions(
                 CallerReference::AnySession,
             )
             .map_err(AgentToolError::Refused)?;
-            let target = SessionId::new(&target.id).map_err(AgentToolError::failed)?;
+            let target = target.hosted_id()?;
             let relevance = arguments.relevance.unwrap_or_default();
             let list = sources
                 .related

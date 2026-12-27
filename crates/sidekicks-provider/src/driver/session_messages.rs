@@ -4,16 +4,45 @@
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::place::WslPlace;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 pub use sidekicks_contracts::session::messaging::{SessionMessageKind, SessionWaitEnd};
 use sidekicks_contracts::wire::text::FreeFormText;
 
 use crate::driver::contract::error::DriverError;
+use crate::runtime_binding::store::RuntimeBinding;
+
+/// Name a provider conversation without disclosing its configuration folder. This is a
+/// lookup key only. Each action must still verify the live owner before using a native id.
+pub fn conversation_reference(
+    provider: &ProviderId,
+    place: Option<&WslPlace>,
+    home: &Path,
+    native: &str,
+) -> SessionId {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"sidekicks.conversation\0");
+    hash.update(provider.as_str().as_bytes());
+    hash.update(&[0]);
+    if let Some(place) = place {
+        hash.update(place.distro.as_str().as_bytes());
+    }
+    hash.update(&[0]);
+    hash.update(home.as_os_str().as_encoded_bytes());
+    hash.update(&[0]);
+    hash.update(native.as_bytes());
+    let mut bytes = [0; 16];
+    hash.finalize_xof().fill(&mut bytes);
+    SessionId::try_from(uuid::Builder::from_custom_bytes(bytes).into_uuid())
+        .expect("a custom UUID identifies a conversation")
+}
 
 /// How a session message writes a time: on the person's clock, 12-hour, as `3:42 PM`; a
 /// `jiff` `strftime` format.
@@ -69,7 +98,7 @@ pub struct SessionMessageDelivery {
 pub enum SessionMessageTarget {
     /// A session the daemon hosts.
     Hosted(SessionId),
-    /// A session a person typed in a terminal, by the provider's own id for it.
+    /// A session a person typed in a terminal, by its private conversation reference.
     Terminal(String),
 }
 
@@ -122,8 +151,44 @@ pub struct AwaitedSession {
     pub since: jiff::Timestamp,
 }
 
+/// A terminal answer can outlive its listing. Preserve the native thread alongside
+/// its turn, and verify both against the original target before reading after restart.
+#[derive(Serialize, Deserialize)]
+pub struct TerminalTurn {
+    /// The original route, even when a person addressed the conversation by its app id.
+    pub reference: SessionId,
+    /// The provider that received the message.
+    pub provider: ProviderId,
+    /// The native conversation id within its original home.
+    pub conversation: String,
+    /// The provider's own turn identifier.
+    pub turn: String,
+}
+
+impl TerminalTurn {
+    /// The opaque value kept by the delivery receipt and its waits.
+    pub fn record(
+        provider: ProviderId,
+        reference: SessionId,
+        conversation: &str,
+        turn: &str,
+    ) -> String {
+        serde_json::to_string(&Self {
+            provider,
+            reference,
+            conversation: conversation.to_owned(),
+            turn: turn.to_owned(),
+        })
+        .expect("terminal identifiers serialize")
+    }
+}
+
 /// A question on a copy of a terminal conversation and a read of its turn after a restart.
 pub trait TerminalSessionQueries {
+    /// The configuration folder that holds a saved conversation. A binding with unreadable
+    /// recovery data cannot be matched to a terminal by its native id alone.
+    fn conversation_home(&self, binding: &RuntimeBinding) -> Option<PathBuf>;
+
     /// Asks once on a read-only copy. A failure to open the copy or run its turn fails the call.
     fn ask_terminal_session(
         &self,
@@ -142,6 +207,10 @@ pub trait TerminalSessionQueries {
 
 #[cfg(any(test, feature = "test-support"))]
 impl TerminalSessionQueries for super::contract::MockProviderDriver {
+    fn conversation_home(&self, _binding: &RuntimeBinding) -> Option<PathBuf> {
+        None
+    }
+
     fn ask_terminal_session(
         &self,
         _session_id: String,

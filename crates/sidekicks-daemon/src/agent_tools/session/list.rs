@@ -269,11 +269,10 @@ pub(crate) async fn read_listed_sessions(
         .map_err(AgentToolError::failed)?;
     let hosted_ids = entries
         .iter()
-        .filter(|entry| entry.origin == SessionOrigin::Hosted)
+        .filter(|entry| entry.has_record)
         .map(|entry| entry.id.clone())
         .collect();
     let mut facts = line_reads.read_facts(hosted_ids).await?;
-    let caller_id = caller.to_string();
     let sessions = entries
         .into_iter()
         .map(|entry| {
@@ -285,7 +284,7 @@ pub(crate) async fn read_listed_sessions(
             let group = facts.as_ref().and_then(|facts| facts.group.clone());
             let line = line_of(&entry, provider, facts);
             let line = SessionListLine {
-                is_calling_session: entry.id == caller_id,
+                is_calling_session: entry.identifies(caller),
                 ..line
             };
             Ok(ListedSession { entry, group, line })
@@ -303,7 +302,11 @@ fn line_of(
     let (state, last_message, preview) = match facts {
         None => (terminal_state_of(&entry.origin), None, None),
         Some(facts) => (
-            state_of(facts.doing, facts.waiting_on),
+            if entry.origin.is_typed_in_terminal() {
+                terminal_state_of(&entry.origin)
+            } else {
+                state_of(facts.doing, facts.waiting_on)
+            },
             facts
                 .last_reply
                 .filter(|reply| !reply.trim().is_empty())

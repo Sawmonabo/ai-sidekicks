@@ -17,9 +17,7 @@ use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, Provider
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBindingGroup;
 use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
-use sidekicks_contracts::session::controls::methods::{
-    SessionCommandAnswer, TerminalProviderSession,
-};
+use sidekicks_contracts::session::controls::methods::SessionCommandAnswer;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::inspector::{SessionHookListResponse, SessionMemoryReadResponse};
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -37,7 +35,7 @@ use crate::driver::contract::params_and_results::{
     CompactContextParams, GetCapabilitiesResult, LeadBindingCheckParams, LeadReadParams,
     LeadReading, ListModelsParams, ListModesParams, ListProviderCommandsParams, ObservedBinding,
     ProviderCommandsSubscription, ProviderReportedLevel, RespondToRequestParams,
-    SessionProcessState, StandaloneTerminalSession, StartRunParams,
+    SessionProcessState, SharedTerminalSession, StandaloneTerminalSession, StartRunParams,
 };
 use crate::driver::contract::plan_verdict::{AnswerPlanParams, PlanVerdictAnswer};
 use crate::driver::contract::sign_in::{
@@ -831,7 +829,7 @@ pub trait ProviderDriver:
     /// Fails if an enabled service cannot provide its list.
     fn list_terminal_sessions(
         &self,
-    ) -> BoxFuture<'_, Result<Vec<TerminalProviderSession>, DriverError>> {
+    ) -> BoxFuture<'_, Result<Vec<SharedTerminalSession>, DriverError>> {
         Box::pin(async { Ok(Vec::new()) })
     }
 

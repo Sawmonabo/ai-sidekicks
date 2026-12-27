@@ -234,13 +234,19 @@ impl SessionMessageService {
                 "Not sent: {path} does not exist or cannot be read."
             )));
         }
-        if !context.is_terminal_target && !attachments.is_empty() {
+        if (!context.is_terminal_target || context.composer_mentions.is_some())
+            && !attachments.is_empty()
+        {
             let listing = self.directory.read_entries().await?;
             let Some(target) = listing.entries.iter().find(|target| {
-                target.id == target_id.to_string() && !target.origin.is_typed_in_terminal()
+                target.has_record
+                    && target.id == target_id.text().as_str()
+                    && target.origin.is_typed_in_terminal() == context.is_terminal_target
+                    && target.recipient().is_some()
+                    && target.reference() == context.selected_conversation
             }) else {
                 return Ok(SessionSendAnswer::NotSent(
-                    "The receiving session was deleted.".into(),
+                    "The receiving session changed before the files could be copied.".into(),
                 ));
             };
             let driver = self.directory.providers.lookup(&target.provider)?;
@@ -335,7 +341,7 @@ impl SessionMessageService {
         let Some(entry) = listing
             .entries
             .iter()
-            .find(|entry| entry.id == target.to_string())
+            .find(|entry| entry.recipient() == Some(target))
         else {
             return Err(SessionSendError::Refused(format!(
                 "Session {target} not found."
@@ -346,11 +352,11 @@ impl SessionMessageService {
             target_session_id: target,
             sender_name,
             target_name: entry.name.clone().unwrap_or_else(|| entry.id.clone()),
+            selected_conversation: entry.reference(),
             is_terminal_target: entry.origin.is_typed_in_terminal(),
-            is_terminal_caller: listing
-                .entries
-                .iter()
-                .any(|entry| entry.id == sender.to_string() && entry.origin.is_typed_in_terminal()),
+            is_terminal_caller: listing.entries.iter().any(|entry| {
+                entry.recipient() == Some(sender) && entry.origin.is_typed_in_terminal()
+            }),
             run_id: None,
             tool_call_id: None,
             waiting: false,
@@ -385,11 +391,11 @@ impl SessionMessageService {
             target_session_id: key.0,
             sender_name: name.clone(),
             target_name: target.name.clone().unwrap_or_else(|| target.id.clone()),
+            selected_conversation: target.reference(),
             is_terminal_target: false,
-            is_terminal_caller: listing
-                .entries
-                .iter()
-                .any(|entry| entry.id == source.to_string() && entry.origin.is_typed_in_terminal()),
+            is_terminal_caller: listing.entries.iter().any(|entry| {
+                entry.recipient() == Some(source) && entry.origin.is_typed_in_terminal()
+            }),
             run_id: None,
             tool_call_id: Some(key.1.clone()),
             waiting: false,
@@ -440,7 +446,7 @@ impl SessionMessageService {
         };
         let same_target = match target {
             SessionMessageTarget::Hosted(id) => {
-                !send.is_terminal_target && send.target_session_id == *id
+                (!send.is_terminal_target || send.by_person) && send.target_session_id == *id
             }
             SessionMessageTarget::Terminal(id) => {
                 send.is_terminal_target && send.target_session_id.text().as_str() == id
@@ -481,7 +487,7 @@ impl SessionMessageService {
     ) -> Result<(WireInstant, SessionMessageSent), SessionSendError> {
         let delivery = SessionMessageDelivery {
             message_id,
-            target: if context.is_terminal_target {
+            target: if context.is_terminal_target && context.composer_mentions.is_none() {
                 SessionMessageTarget::Terminal(context.target_session_id.to_string())
             } else {
                 SessionMessageTarget::Hosted(context.target_session_id)

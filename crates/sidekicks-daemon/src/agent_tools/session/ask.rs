@@ -88,10 +88,10 @@ impl SessionToolExecutor {
             )
         };
         let result = self.actions.tasks.hold_ask(call, caller, ask).await?;
-        if call.terminal.is_none() && hosted {
+        if call.terminal.is_none() && other.has_record {
             links.push(CallbackToolSessionLink {
                 source_session_id: call.session_id,
-                target_session_id: target,
+                target_session_id: other.hosted_id()?,
                 kind: SessionLinkKind::Asked,
             });
         }

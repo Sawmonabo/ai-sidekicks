@@ -22,7 +22,7 @@ use sidekicks_contracts::provider::settings::{CompactPercent, ProviderVersion};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
 use sidekicks_contracts::session::controls::methods::{
-    PermissionLevel, SessionMode, SessionReviewTarget,
+    PermissionLevel, SessionMode, SessionReviewTarget, TerminalProviderSession,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -346,10 +346,23 @@ pub struct LeadBindingCheckParams {
     pub options: Option<ProviderOptionSettings>,
 }
 
+/// A service's native listing and the private reference used for routing within the daemon.
+#[derive(Clone, Debug)]
+pub struct SharedTerminalSession {
+    /// The reference bound to the service's home and execution place.
+    pub reference: SessionId,
+    /// The provider's own thread id and display facts.
+    pub session: TerminalProviderSession,
+}
+
 /// One session a person typed in a terminal that runs on its own, outside any service the daemon
 /// runs, as the provider's own record of its running sessions names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StandaloneTerminalSession {
+    /// The reference bound to the provider's home and execution place.
+    pub reference: SessionId,
+    /// The native process named by the provider, where it reports one.
+    pub process_id: Option<u32>,
     /// The provider's id for the session.
     pub id: String,
     /// The name other sessions address it by, where the record gives one.

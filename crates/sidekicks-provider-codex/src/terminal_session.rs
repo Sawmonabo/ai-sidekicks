@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_messages::{
-    SessionMessageDelivery, SessionMessageKind, SessionMessageSent,
+    SessionMessageDelivery, SessionMessageKind, SessionMessageSent, TerminalTurn,
 };
 use sidekicks_provider::port::session_message_reading_publisher::{
     SessionMessageReading, SessionMessageReadingPublisher,
@@ -101,29 +101,36 @@ enum TurnEndRetry {
 }
 
 impl CodexServiceRegistry {
-    // A thread id carries no place. With several terminal services, only one may claim it.
+    // For a recorded turn the native id is known even after the thread unloads. Every other
+    // lookup starts with the live listing or the service's reconnect snapshot.
     async fn terminal_service_for_thread(
         &self,
-        thread_id: &str,
-    ) -> Result<Option<Arc<CodexService>>, CodexError> {
-        let mut candidates = self.terminal_services();
-        if candidates.len() <= 1 {
-            return Ok(candidates.pop());
-        }
+        reference: &str,
+        recorded: Option<&str>,
+    ) -> Result<Option<(Arc<CodexService>, String)>, CodexError> {
         let mut matched = None;
-        for service in candidates {
-            let holds_thread = if service.away_for().is_some() {
-                service.terminal_conversations().remembers(thread_id)
+        for service in self.terminal_services() {
+            let ids = if let Some(id) = recorded {
+                vec![id.to_owned()]
+            } else if let Some(away) = service.away_for() {
+                service
+                    .terminal_conversations()
+                    .recall(away)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|session| session.thread_id.as_str().to_owned())
+                    .collect()
+            } else if service.is_serving() {
+                service.terminal_sessions().await?
             } else {
-                service.is_serving()
-                    && service
-                        .terminal_sessions()
-                        .await?
-                        .iter()
-                        .any(|loaded| loaded == thread_id)
+                continue;
             };
-            if holds_thread && matched.replace(service).is_some() {
-                return Ok(None);
+            for id in ids {
+                if service.conversation_reference(&id).text().as_str() == reference
+                    && matched.replace((Arc::clone(&service), id)).is_some()
+                {
+                    return Ok(None);
+                }
             }
         }
         Ok(matched)
@@ -144,9 +151,11 @@ impl CodexServiceRegistry {
         tasks: &TaskTracker,
     ) -> Result<SessionMessageSent, DriverError> {
         let message = delivery;
-        let Some(service) = self.terminal_service_for_thread(thread_id).await? else {
+        let Some((service, native)) = self.terminal_service_for_thread(thread_id, None).await?
+        else {
             return Ok(given_up(thread_id));
         };
+        let thread_id = native.as_str();
         let Some(reach) = service.terminal_reach() else {
             return Ok(given_up(thread_id));
         };
@@ -291,7 +300,14 @@ async fn deliver_and_publish(
         readings,
         SessionMessageReading::Delivered {
             message_id: message_id.clone(),
-            turn_record: reply.as_ref().map(|_| delivered.turn_id.clone()),
+            turn_record: reply.as_ref().map(|_| {
+                TerminalTurn::record(
+                    crate::DESCRIPTOR.provider_id(),
+                    service.conversation_reference(thread_id),
+                    thread_id,
+                    &delivered.turn_id,
+                )
+            }),
         },
     );
     if let Some(ended) = reply {
@@ -322,6 +338,7 @@ async fn publish_turn_end(
     ended: oneshot::Receiver<CodexTerminalTurnEnd>,
     readings: TerminalReadings,
 ) {
+    let reference = service.conversation_reference(&thread_id);
     let end = match ended.await {
         Ok(end) => end,
         // A seat whose connection ended before the turn did leaves the turn's end unread.
@@ -339,6 +356,12 @@ async fn publish_turn_end(
             }
         }
     };
+    let turn_id = TerminalTurn::record(
+        crate::DESCRIPTOR.provider_id(),
+        reference,
+        &thread_id,
+        &turn_id,
+    );
     let reading = match end {
         CodexTerminalTurnEnd::Answered { reply } => SessionMessageReading::Answered {
             turn_record: turn_id,

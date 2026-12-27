@@ -54,6 +54,20 @@ impl SessionMessageService {
                     "A draft's first send must address its own session.".to_owned(),
                 ));
             }
+            let listing = self
+                .directory
+                .read_entries()
+                .await
+                .map_err(SessionSendError::from)
+                .map_err(send_error)?;
+            let entry = listing
+                .entries
+                .iter()
+                .find(|entry| entry.has_record && entry.id == target.text().as_str())
+                .filter(|entry| entry.recipient().is_some() && !entry.identifies(&sender))
+                .ok_or_else(|| {
+                    refused("The receiving conversation has no verified owner.".to_owned())
+                })?;
             queue.check_mentions(&request.mentions).await?;
             let (sender_name, target_name) = self
                 .directory
@@ -72,7 +86,8 @@ impl SessionMessageService {
                 target_session_id: target,
                 sender_name,
                 target_name,
-                is_terminal_target: false,
+                selected_conversation: entry.reference(),
+                is_terminal_target: entry.origin.is_typed_in_terminal(),
                 is_terminal_caller: false,
                 run_id: None,
                 tool_call_id: None,

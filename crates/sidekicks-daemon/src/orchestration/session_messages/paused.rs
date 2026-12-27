@@ -24,7 +24,7 @@ use sidekicks_provider::driver::session_messages::{
 use sidekicks_provider::port::run_pause::ContinuedMessagesError;
 use sidekicks_provider::port::session_message_reading_publisher::SessionMessageArrival;
 use sidekicks_session::directory::lookups::{session_exists, session_exists_statement};
-use sidekicks_session::driver_resolution::{read_session_driver, read_session_provider};
+use sidekicks_session::driver_resolution::read_session_driver;
 use sidekicks_session::links::recorded::{RecordedSessionLink, recorded_session_link_statement};
 use sidekicks_session::messaging::exchanges::{composer_statements, count_message_statement};
 use sidekicks_session::messaging::paused_queue::{
@@ -215,6 +215,7 @@ impl SessionMessageService {
             target_session_id: session,
             sender_name: delivery.sender_name.clone(),
             target_name: session.to_string(),
+            selected_conversation: None,
             is_terminal_target: false,
             is_terminal_caller: false,
             run_id: Some(run),
@@ -269,7 +270,8 @@ impl SessionMessageService {
     ) -> Result<(WireInstant, SessionMessageSent), SessionSendError> {
         let id = delivery.message_id.to_string();
         let target = context.target_session_id;
-        let result = if !context.is_terminal_target && !self.accepting(target).await? {
+        let app_record = !context.is_terminal_target || context.composer_mentions.is_some();
+        let result = if app_record && !self.accepting(target).await? {
             SessionMessageSent::Refused {
                 words: "The receiving session is closed or deleted.".to_owned(),
             }
@@ -281,7 +283,7 @@ impl SessionMessageService {
             if !context.is_terminal_target {
                 self.drain_running(target, None).await?;
             }
-            self.hand_over(delivery.clone(), sender).await?
+            self.hand_over(delivery.clone(), context, sender).await?
         };
         let (state, reason) = initial_state(&result);
         let send = payload_of(delivery, context, state, reason);
@@ -299,32 +301,43 @@ impl SessionMessageService {
 
     async fn hand_over(
         &self,
-        delivery: SessionMessageDelivery,
+        mut delivery: SessionMessageDelivery,
+        context: &SendContext,
         sender: Option<&ToolSender>,
     ) -> Result<SessionMessageSent, SessionSendError> {
-        let provider = match &delivery.target {
-            SessionMessageTarget::Terminal(id) => self
-                .directory
-                .read_entries()
-                .await?
-                .entries
-                .into_iter()
-                .find(|entry| entry.id == *id && entry.origin.is_typed_in_terminal())
-                .map(|entry| entry.provider),
-            SessionMessageTarget::Hosted(id) => read_session_provider::<SessionSendError>(
-                &self.directory.pool,
-                &*self.directory.read_damaged_from_sequence,
-                *id,
-            )
-            .await?
-            .map(|(provider, _)| provider),
-        };
-        let Some(provider) = provider else {
+        let target = context.target_session_id;
+        let listing = self.directory.read_entries().await?;
+        let verified = listing.entries.iter().find(|entry| {
+            let Some(owner) = entry.recipient() else {
+                return false;
+            };
+            let address_matches = if context.composer_mentions.is_some() {
+                entry.has_record && entry.id == target.text().as_str()
+            } else {
+                owner == target
+            };
+            address_matches
+                && entry.origin.is_typed_in_terminal() == context.is_terminal_target
+                && context
+                    .selected_conversation
+                    .is_none_or(|reference| entry.reference() == Some(reference))
+                && (!matches!(&delivery.kind, SessionMessageKind::Message { .. })
+                    || !entry.identifies(&context.sender_session_id))
+        });
+        let Some(entry) = verified else {
             return Ok(SessionMessageSent::Refused {
-                words: "The receiving session was deleted.".to_owned(),
+                words: "The receiving conversation changed or its owner could not be verified."
+                    .into(),
             });
         };
-        let driver = self.directory.providers.lookup(&provider)?;
+        if context.is_terminal_target {
+            // Keep the original app address on a person's receipt and mentions. Only the
+            // driver needs the live route, which it must check against its original home.
+            delivery.target = SessionMessageTarget::Terminal(
+                entry.recipient().expect("verified recipient").to_string(),
+            );
+        }
+        let driver = self.directory.providers.lookup(&entry.provider)?;
         admit_sender(sender).await?;
         let id = delivery.message_id;
         let result = driver.deliver_session_message(delivery).await?;
@@ -407,7 +420,7 @@ impl SessionMessageService {
                 }
             }
             self.states.open(&delivery, context.clone(), None);
-            match self.hand_over(delivery, None).await {
+            match self.hand_over(delivery, &context, None).await {
                 Ok(SessionMessageSent::Queued) => {
                     self.states.close(&send.message_id);
                     break;
@@ -595,7 +608,7 @@ impl SessionMessageService {
                     .collect(),
                 occurred_at,
             ));
-            if sender && receiver {
+            if sender && receiver_exists && source != target {
                 writes.push(recorded_session_link_statement(&RecordedSessionLink {
                     source_session_id: source,
                     target_session_id: target,

@@ -31,6 +31,8 @@ pub(crate) struct SendContext {
     pub(crate) sender_name: String,
     /// Receiver label kept for the sender's progress and answer.
     pub(crate) target_name: String,
+    /// A selected conversation stays fixed while staging files or waiting for admission.
+    pub(crate) selected_conversation: Option<SessionId>,
     /// Whether delivery goes to a terminal session outside the hosted queue.
     pub(crate) is_terminal_target: bool,
     /// Whether the sender has no hosted session log for its side of the exchange.
@@ -55,6 +57,7 @@ impl SendContext {
             target_session_id: send.target_session_id,
             sender_name: send.source_name.clone(),
             target_name: send.target_name.clone(),
+            selected_conversation: None,
             is_terminal_target: send.is_terminal_target,
             is_terminal_caller: send.is_terminal_caller,
             run_id: send.run_id.filter(|_| !send.is_terminal_caller),

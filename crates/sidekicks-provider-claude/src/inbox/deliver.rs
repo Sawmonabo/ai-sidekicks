@@ -16,12 +16,13 @@ use serde_json::{Value, json};
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
-use sidekicks_platforms::connect_socket;
+use sidekicks_platforms::{connect_socket, read_peer_process};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_messages::{
     PERSON_CLOCK_TIME_FORMAT, SessionMessageDelivery, SessionMessageKind, SessionMessageSender,
     SessionMessageSent, SessionMessageTarget, message_with_files, no_session_named,
 };
+use sidekicks_std::file::run_on_blocking_thread;
 use sidekicks_std::mutex_lock::lock;
 use tokio::io::AsyncWriteExt as _;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory as _};
@@ -31,7 +32,7 @@ use crate::inbox::forward::SOCKET_ADDRESS_PREFIX;
 use crate::inbox::held_wait::compose_claude_wait_end_text;
 use crate::inbox::listener::ClaudeSessionInboxes;
 use crate::inbox::receipts::{ELEMENT_CLOSING, ELEMENT_OPENING, HOP_CHAIN_SEPARATOR};
-use crate::live_sessions::{ClaudeLiveSession, read_live_sessions};
+use crate::live_sessions::{TerminalSession, terminal_session};
 use crate::run::start::{ClaudeDaemonTurnOpening, ClaudeRunStart};
 use crate::session::conversation_file::peer_replies::{ClaudePeerReplies, ClaudePeerReplyWait};
 use crate::session::permissions::hold_claude_permission_sends;
@@ -79,7 +80,7 @@ pub(crate) enum ClaudeInboxReceiver<'a> {
         live: &'a Arc<LiveClaudeSession>,
     },
     /// A session the person runs in a terminal, as the live-session registry names it.
-    Terminal(&'a ClaudeLiveSession),
+    Terminal(&'a TerminalSession),
 }
 
 /// A message written whole to its receiver's inbox: sent, which says nothing of its delivery.
@@ -206,13 +207,12 @@ pub(crate) async fn deliver_claude_session_message(
                 .inspect_err(|_| inboxes.hosted.forget(&delivery.message_id.to_string()))
         }
         SessionMessageTarget::Terminal(provider_session_id) => {
-            let sessions = read_live_sessions(&registry_folders.await?).await;
-            match sessions
-                .iter()
-                .find(|session| session.session_id.as_ref() == Some(provider_session_id))
+            match terminal_session(&registry_folders.await?, provider_session_id)
+                .await
+                .map_err(|error| DriverError::Internal(Box::new(error)))?
             {
                 Some(session) => {
-                    let receiver = ClaudeInboxReceiver::Terminal(session);
+                    let receiver = ClaudeInboxReceiver::Terminal(&session);
                     deliver_claude_peer_message(
                         daemon_inbox.as_str(),
                         peer_replies,
@@ -260,7 +260,7 @@ pub(crate) async fn deliver_claude_peer_message(
     let from = format!("{SOCKET_ADDRESS_PREFIX}{daemon_inbox}");
     let frame = compose_message_frame(&from, message);
     match receiver {
-        ClaudeInboxReceiver::Hosted { inbox, start, live } => {
+        ClaudeInboxReceiver::Hosted { start, live, .. } => {
             let _hold = hold_claude_permission_sends(live.session_id).await;
             if let Some(stream) = start.streams.get(live.session_id) {
                 stream
@@ -282,31 +282,30 @@ pub(crate) async fn deliver_claude_peer_message(
                     io::ErrorKind::PermissionDenied.into(),
                 ));
             }
-            write_frame(inbox, &frame, Some((start, live)))
+            write_frame(&receiver, &frame)
                 .await
                 .map_err(ClaudeInboxDeliveryError::Refused)?;
             Ok(ClaudeInboxSent { reply_wait: None })
         }
         ClaudeInboxReceiver::Terminal(session) => {
-            let inbox = session
-                .socket
-                .as_deref()
-                .ok_or(ClaudeInboxDeliveryError::Gone)?;
+            if session.session.socket.is_none() {
+                return Err(ClaudeInboxDeliveryError::Gone);
+            }
             let notice_id = mint_uuid_v7();
             let reply_wait = peer_replies
                 .await_reply(
-                    session,
+                    &session.session,
                     message.message_id.to_string(),
                     notice_id.to_string(),
                 )
                 .await
                 .map_err(ClaudeInboxDeliveryError::ReplyUnawaited)?;
-            write_frame(inbox, &frame, None)
+            write_frame(&receiver, &frame)
                 .await
                 .map_err(ClaudeInboxDeliveryError::Refused)?;
             // The message is in, so the delivery stands; only the wait for its reply is lost.
             if let Err(error) = request_idle_notice(
-                inbox,
+                session,
                 daemon_inbox,
                 &notice_id.to_string(),
                 message.sender_level,
@@ -329,7 +328,7 @@ pub(crate) async fn deliver_claude_peer_message(
 
 /// Requests the next idle transition, including a receiver already idle when the request arrives.
 pub(crate) async fn request_idle_notice(
-    inbox: &Path,
+    session: &TerminalSession,
     daemon_inbox: &str,
     notice_id: &str,
     level: PermissionLevel,
@@ -342,7 +341,7 @@ pub(crate) async fn request_idle_notice(
         "from": format!("{SOCKET_ADDRESS_PREFIX}{daemon_inbox}"),
         "from_mode": sender_mode(level),
     });
-    write_frame(inbox, &request, None).await
+    write_frame(&ClaudeInboxReceiver::Terminal(session), &request).await
 }
 
 // The `user` frame carrying `message` from `from`, under the daemon's id as both its `uuid` and
@@ -429,26 +428,48 @@ fn sender_mode(level: PermissionLevel) -> &'static str {
     }
 }
 
-/// Writes `frame` as one line on a connection of its own to `inbox`, as Claude Code's own sender
+/// Writes `frame` as one line on a connection of its own to the receiver, as Claude Code's own sender
 /// does, and closes it. Claude Code writes nothing back on it.
 pub(crate) async fn write_frame(
-    inbox: &Path,
+    receiver: &ClaudeInboxReceiver<'_>,
     frame: &Value,
-    hosted: Option<(&ClaudeRunStart, &Arc<LiveClaudeSession>)>,
 ) -> io::Result<()> {
     let mut line = serde_json::to_vec(frame).expect("a frame serializes");
     line.push(b'\n');
-    let mut connection = connect_socket(inbox).await?;
+    let mut connection = match receiver {
+        ClaudeInboxReceiver::Hosted { inbox, .. } => connect_socket(inbox).await?,
+        ClaudeInboxReceiver::Terminal(session) => {
+            let socket = session
+                .session
+                .socket
+                .as_deref()
+                .ok_or(io::ErrorKind::NotFound)?;
+            let expected = session.process.clone();
+            let stream = connect_socket(socket).await?;
+            run_on_blocking_thread(move || {
+                let peer = read_peer_process(&stream)?.ok_or(io::ErrorKind::NotConnected)?;
+                if peer
+                    .record()?
+                    .is_none_or(|current| !current.same_process(&expected))
+                {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                Ok::<_, io::Error>(stream)
+            })
+            .await
+            .map_err(io::Error::from)?
+        }
+    };
     // A full socket may wake after a new permission report. Check until
     // the first byte goes out, then finish the same frame.
     let sent = std::future::poll_fn(|cx| {
-        if hosted.is_some_and(|(start, live)| {
-            !start.accepts_frame(live)
+        if let ClaudeInboxReceiver::Hosted { start, live, .. } = receiver
+            && (!start.accepts_frame(live)
                 || start
                     .streams
                     .get(live.session_id)
-                    .is_some_and(|stream| !stream.allows_speed_send())
-        }) {
+                    .is_some_and(|stream| !stream.allows_speed_send()))
+        {
             return std::task::Poll::Ready(Err(io::ErrorKind::PermissionDenied.into()));
         }
         tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(&mut connection), cx, &line)

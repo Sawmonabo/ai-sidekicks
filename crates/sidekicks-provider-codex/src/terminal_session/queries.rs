@@ -1,7 +1,7 @@
 //! Questions run on an ephemeral fork. Waits can resume against the recorded turn even
 //! when the terminal has since moved to another one.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::FutureExt as _;
@@ -9,9 +9,13 @@ use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::account::credential_home::home_path;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::session_messages::{SessionWaitEnd, TerminalSessionQueries};
+use sidekicks_provider::driver::session_messages::{
+    SessionWaitEnd, TerminalSessionQueries, TerminalTurn,
+};
 use sidekicks_provider::run::posture::CURATED_CREDENTIAL_POLICY_REF;
+use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 
 use tokio_util::sync::CancellationToken;
 
@@ -28,6 +32,8 @@ use crate::lifecycle::CodexDriver;
 use crate::lifecycle::naming::lockdown::compose_lockdown_overrides;
 use crate::permission_level::terminal_copy_permissions;
 use crate::service::command_line::compose_own_thread_unload;
+use crate::service::home::CodexConversationHome;
+use crate::service::registry::switching_home;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::routing::read_codex_frame_thread_id;
 use crate::session::detached_conversation::{
@@ -46,13 +52,25 @@ use crate::thread::view::{assert_active_permission_profile, read_turn_id, reques
 use crate::transport::connection::{CODEX_REQUEST_TIMEOUT, CodexAppServerConnection};
 
 impl TerminalSessionQueries for CodexDriver {
+    fn conversation_home(&self, binding: &RuntimeBinding) -> Option<PathBuf> {
+        let root = self.registry.data_folder();
+        Some(
+            match CodexConversationHome::read(&binding.runtime_metadata) {
+                CodexConversationHome::Account => {
+                    home_path(root, &binding.spawn_config.provider_account_id)
+                }
+                CodexConversationHome::Switching => switching_home(root),
+            },
+        )
+    }
+
     fn ask_terminal_session(
         &self,
         session_id: String,
         question: String,
     ) -> BoxFuture<'_, Result<Option<FreeFormText<{ usize::MAX }>>, DriverError>> {
         async move {
-            let service = terminal_service(self, &session_id).await?;
+            let (service, session_id) = terminal_service(self, &session_id, None).await?;
             let (primary, admission) = service.terminal_dispatch()?;
             require_terminal_session(&service, &session_id)
                 .await
@@ -108,9 +126,19 @@ impl TerminalSessionQueries for CodexDriver {
         turn_record: Option<String>,
     ) -> BoxFuture<'_, Result<Option<SessionWaitEnd>, DriverError>> {
         async move {
-            let service = terminal_service(self, &session_id).await?;
-            let turn_id = if let Some(id) = turn_record {
-                id
+            let recorded = turn_record
+                .as_deref()
+                .map(serde_json::from_str::<TerminalTurn>)
+                .transpose()
+                .map_err(|error| DriverError::Internal(Box::new(error)))?;
+            let (service, session_id) = terminal_service(
+                self,
+                &session_id,
+                recorded.as_ref().map(|record| record.conversation.as_str()),
+            )
+            .await?;
+            let turn_id = if let Some(record) = recorded {
+                record.turn
             } else if let Some(latest) =
                 read_codex_newest_turn(service.connection()?.as_ref(), &session_id).await?
             {
@@ -220,10 +248,11 @@ async fn ask_copy(
 async fn terminal_service(
     driver: &CodexDriver,
     thread_id: &str,
-) -> Result<Arc<CodexService>, DriverError> {
+    recorded: Option<&str>,
+) -> Result<(Arc<CodexService>, String), DriverError> {
     driver
         .registry
-        .terminal_service_for_thread(thread_id)
+        .terminal_service_for_thread(thread_id, recorded)
         .await?
         .ok_or_else(|| {
             DriverError::Internal(Box::new(CodexTerminalExchangeError::GivenUp {
