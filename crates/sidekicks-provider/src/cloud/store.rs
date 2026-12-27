@@ -12,14 +12,17 @@ use sidekicks_contracts::cloud::{
 };
 use sidekicks_contracts::event::envelope::DAEMON_SCOPE_SENTINEL_SESSION_ID;
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::SnapshotId;
 use sidekicks_contracts::wire::integer::count_bound;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
-use sidekicks_store::database::stored_column::{closed_word, text_column};
+use sidekicks_store::database::statement::place_value;
+use sidekicks_store::database::stored_column::{closed_word, place_column, text_column};
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 use sidekicks_workspace::project::records::session_project_sql;
@@ -94,6 +97,10 @@ pub struct StoredTask {
 /// The key of a single cloud list call.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct PollGroup {
+    /// The driver which submitted these tasks, independent of the current lead.
+    pub provider: ProviderId,
+    /// The installation serving this session, including its distribution.
+    pub place: Option<Place>,
     /// The submitting account.
     pub account: ProviderAccountId,
     /// Only tasks in this environment are requested together.
@@ -290,13 +297,18 @@ impl CloudStore {
             .read(ReadLength::Short, move |reader| {
                 Ok(reader
                     .prepare_cached(
-                        "SELECT DISTINCT account_id, environment FROM cloud_tasks
-                WHERE (state IS NULL OR state = 'pending') AND environment IS NOT NULL",
+                        "SELECT DISTINCT c.account_id, c.environment, s.place,
+                            json_extract(coalesce(c.submission, c.work), '$.provider')
+                         FROM cloud_tasks c JOIN sessions s ON s.id = c.session_id
+                         WHERE (c.state IS NULL OR c.state = 'pending')
+                            AND c.environment IS NOT NULL",
                     )?
                     .query_map([], |row| {
                         Ok(PollGroup {
                             account: text_column(row, 0, closed_word)?,
                             environment: text_column(row, 1, CloudEnvironmentLabel::new)?,
+                            place: place_column(row, 2)?,
+                            provider: text_column(row, 3, closed_word)?,
                         })
                     })?
                     .collect::<rusqlite::Result<_>>()?)
@@ -310,14 +322,21 @@ impl CloudStore {
             .read(ReadLength::Short, move |reader| {
                 Ok(reader
                     .prepare_cached(
-                        "SELECT task_id, session_id, work IS NULL,
-                  coalesce(submission, json_remove(work, '$.state', '$.bringBack', '$.taskId',
-                     '$.sessionId', '$.kind'))
-                FROM cloud_tasks WHERE account_id = ? AND environment = ?
-                 AND (state IS NULL OR state = 'pending')",
+                        "SELECT c.task_id, c.session_id, c.work IS NULL,
+                            coalesce(c.submission, json_remove(c.work, '$.state', '$.bringBack',
+                                '$.taskId', '$.sessionId', '$.kind'))
+                         FROM cloud_tasks c JOIN sessions s ON s.id = c.session_id
+                         WHERE c.account_id = ? AND c.environment = ? AND s.place IS ?
+                            AND json_extract(coalesce(c.submission, c.work), '$.provider') = ?
+                            AND (c.state IS NULL OR c.state = 'pending')",
                     )?
                     .query_map(
-                        [group.account.as_str(), group.environment.as_str()],
+                        params![
+                            group.account.as_str(),
+                            group.environment.as_str(),
+                            place_value(group.place.as_ref()),
+                            group.provider.as_str(),
+                        ],
                         |row| {
                             Ok(PendingTask {
                                 id: text_column(row, 0, closed_word)?,

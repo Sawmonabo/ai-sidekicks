@@ -511,6 +511,8 @@ impl CloudMethods {
             }
         };
         let group = submission.as_ref().map(|details| PollGroup {
+            provider: details.provider.clone(),
+            place: folder.place,
             account: account.clone(),
             environment: details.environment.clone(),
         });

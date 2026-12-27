@@ -1,4 +1,4 @@
-//! One timer wakes a worker for the tasks sharing an account and environment. It never waits
+//! One timer wakes a worker per installation, account and environment. The timer never waits
 //! on a provider, and slow lists never overlap.
 
 use std::collections::{HashMap, HashSet};
@@ -165,7 +165,7 @@ impl CloudPoller {
         let Some(first) = pending.first() else {
             return Ok(true);
         };
-        let provider = &first.submission.provider;
+        let provider = &group.provider;
         let Some(ProviderCloudTasks::Tasks(driver)) =
             self.providers.lookup(provider)?.cloud_tasks()
         else {
@@ -175,11 +175,13 @@ impl CloudPoller {
         };
         let mut unseen: HashSet<_> = pending.iter().map(|task| &task.id).collect();
         misses.retain(|id, _| unseen.contains(id));
-        unseen.retain(|id| misses.get(*id).is_none_or(|&count| count < MISSING_LIMIT));
+        // Retired IDs must not request another page, but a later page read for a sibling
+        // may still carry their result.
+        let following = |id: &CloudTaskId| misses.get(id).is_none_or(|&n| n < MISSING_LIMIT);
         let mut reports = HashMap::new();
         let mut cursor = None;
         for _ in 0..PAGE_LIMIT {
-            if unseen.is_empty() {
+            if !unseen.iter().any(|id| following(id)) {
                 break;
             }
             let page = driver
@@ -198,7 +200,7 @@ impl CloudPoller {
         }
         if pending
             .iter()
-            .any(|task| task.unlisted && unseen.contains(&task.id))
+            .any(|task| task.unlisted && unseen.contains(&task.id) && following(&task.id))
         {
             let page = driver
                 .list(first.session_id, group.account.clone(), None, None)
@@ -210,6 +212,9 @@ impl CloudPoller {
         let mut done = true;
         for id in unseen {
             let count = misses.entry(id.clone()).or_default();
+            if *count >= MISSING_LIMIT {
+                continue;
+            }
             *count += 1;
             if *count == MISSING_LIMIT {
                 tracing::warn!(
@@ -221,6 +226,11 @@ impl CloudPoller {
         for task in pending {
             if let Some(report) = reports.remove(&task.id) {
                 misses.remove(&task.id);
+                // The task was listed. Keep its previous state and follow the next report.
+                let Some(report) = report else {
+                    done = false;
+                    continue;
+                };
                 if report == TaskReport::Pending {
                     done = false;
                     if !task.unlisted {
@@ -241,13 +251,11 @@ impl CloudPoller {
 fn collect(
     page: TaskPage,
     unseen: &mut HashSet<&CloudTaskId>,
-    reports: &mut HashMap<CloudTaskId, TaskReport>,
+    reports: &mut HashMap<CloudTaskId, Option<TaskReport>>,
 ) -> Option<String> {
     for listed in page.tasks {
-        if let Some(report) = listed.report
-            && unseen.remove(&listed.id)
-        {
-            reports.insert(listed.id, report);
+        if unseen.remove(&listed.id) {
+            reports.insert(listed.id, listed.report);
         }
     }
     page.cursor
