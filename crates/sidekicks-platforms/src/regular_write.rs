@@ -3,7 +3,7 @@
 
 use std::fs::File;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::atomic_write::{Publishing, TEMPORARY_SUFFIX};
@@ -21,7 +21,7 @@ pub(crate) use crate::windows::file_system::write_regular_file;
 #[cfg(target_os = "windows")]
 use crate::windows::private_folder::remove_idle_stage;
 use crate::{
-    AtomicWriteError, ConditionalWrite, EntryIdentity, HeldFolder, RegularFileOpen,
+    AtomicWriteError, ConditionalWrite, EntryIdentity, FileFacts, HeldFolder, RegularFileOpen,
     ReplacementMode, RunFile,
 };
 
@@ -540,6 +540,78 @@ impl HeldFolder {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         remove_selected_file(self, parent, name, file, check)
+    }
+
+    /// Locate one of a retiring directory's final files, including an
+    /// interrupted claim. Refuse a changed file, unsafe parent or occupied
+    /// claim. A completed unlink leaves neither name.
+    pub fn retiring_file_name(
+        &self,
+        parent: &Path,
+        name: &Path,
+        expected: FileFacts,
+    ) -> io::Result<Option<PathBuf>> {
+        self.retiring_file(parent, name, expected)
+            .map(|selected| selected.map(|(path, _, _)| path))
+    }
+
+    fn retiring_file(
+        &self,
+        parent: &Path,
+        name: &Path,
+        expected: FileFacts,
+    ) -> io::Result<Option<(PathBuf, File, FileFacts)>> {
+        let original = self.open_isolated_file(parent, name)?;
+        #[cfg(unix)]
+        {
+            let claim = self.final_claim(expected)?;
+            if let Some((file, facts)) = self.open_isolated_file(parent, &claim)? {
+                // Moving the file can change its status time alone.
+                if original.is_some()
+                    || (FileFacts {
+                        changed: facts.changed,
+                        ..expected
+                    }) != facts
+                {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                return Ok(Some((claim, file, facts)));
+            }
+        }
+        match original {
+            Some((file, facts)) if facts == expected => Ok(Some((name.to_owned(), file, facts))),
+            Some(_) => Err(io::ErrorKind::InvalidData.into()),
+            None => Ok(None),
+        }
+    }
+
+    /// Remove only the original file or its interrupted claim after the
+    /// owner verifies its bytes and remaining siblings. Return false for an
+    /// absent file. Fail if its selection changes or a check refuses.
+    pub fn remove_retiring_file(
+        &self,
+        parent: &Path,
+        name: &Path,
+        expected: FileFacts,
+        check: impl FnOnce(&Path, &File, FileFacts) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let Some((actual, file, facts)) = self.retiring_file(parent, name, expected)? else {
+            return Ok(false);
+        };
+        #[cfg(unix)]
+        {
+            check(&actual, &file, facts)?;
+            self.finish_claim(parent, &actual, &file, facts)?;
+            Ok(true)
+        }
+        #[cfg(target_os = "windows")]
+        self.remove_regular_file_while(parent, &actual, &file, || {
+            check(&actual, &file, facts)?;
+            if crate::file_facts_of(&file)? != facts {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(true)
+        })
     }
 
     /// Flush changes to this folder. Fail on a displaced name or a flush error.

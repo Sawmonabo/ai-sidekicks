@@ -121,7 +121,7 @@ static RETIRE_SQL: LazyLock<String> = LazyLock::new(|| {
     let retired = <&'static str>::from(WorktreeState::Retired);
     format!(
         "UPDATE worktrees
-    SET state = '{retired}', retired_risk_digest = @retired_risk_digest, updated_at = @now
+    SET state = '{retired}', retired_setup = @retired_setup, updated_at = @now
   WHERE id = @worktree_id AND state <> '{retired}'"
     )
 });
@@ -140,6 +140,16 @@ const STAMP_CLEANED_SQL: &str = "UPDATE worktrees
 /// uncleaned retired trees, and the unreleased runs, a read the working folders share.
 pub const WORKTREE_SERVICE_STATEMENT_CAPACITY: usize = 7 + UNRELEASED_RUNS_STATEMENT_CAPACITY;
 
+/// A failed or missing setup read cannot authorize deletion on a later clean status.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum RetiredSetup {
+    /// Every selected checkout entry and Git's staged and committed state.
+    Digest(String),
+    /// The original contents could not be established at retirement.
+    Unverified,
+}
+
 /// What a retirement's write carries beyond the row's own transition.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RecordRetirementOptions {
@@ -152,8 +162,8 @@ pub(crate) struct RecordRetirementOptions {
     /// The folder stays on disk as it is, so the row is stamped cleaned in the same write and no
     /// sweep ever removes it: a retirement because the project was detached.
     pub(crate) is_folder_left_on_disk: bool,
-    /// The digest of what the risk read showed at retirement, which the sweep compares against.
-    pub(crate) retired_risk_digest: Option<String>,
+    /// Only ordinary retirements may rely on the sweep's clean risk read alone.
+    pub(crate) retired_setup: Option<RetiredSetup>,
     /// Statements committed in the same write, after the retirement's own checks.
     pub(crate) transactional_prelude: Vec<WriteStatement>,
 }
@@ -396,21 +406,23 @@ impl WorktreeService {
     /// Retires a tree this daemon just made and could not hand over, for a caller undoing its own
     /// preparation, recording what the risk read shows in the tree, its setup's own output
     /// included; the sweep removes the folder while nothing beyond that has appeared. A failed
-    /// read still retires the tree, recording nothing, so its branch is freed and the sweep keeps
-    /// the folder aside, and the read's failure is then returned, beside the retirement's if that
-    /// failed too.
+    /// read still frees the branch, records that the folder must be kept and returns
+    /// the failure alongside any retirement error.
     pub(crate) async fn retire_unadopted(
         &self,
         row: &WorktreeRow,
         transactional_prelude: Vec<WriteStatement>,
     ) -> Result<WorktreeRetireResponse, WorktreeServiceError> {
         let reading = self.read_risk_digest(row, row.place.as_ref()).await;
-        let retired_risk_digest = reading.as_ref().ok().cloned().flatten();
+        let retired_setup = match &reading {
+            Ok(Some(digest)) => RetiredSetup::Digest(digest.clone()),
+            Ok(None) | Err(_) => RetiredSetup::Unverified,
+        };
         let retirement = self
             .record_retirement(
                 row,
                 RecordRetirementOptions {
-                    retired_risk_digest,
+                    retired_setup: Some(retired_setup),
                     transactional_prelude,
                     ..RecordRetirementOptions::default()
                 },
@@ -708,8 +720,15 @@ impl WorktreeService {
                     text_binding("@worktree_id", worktree_id.as_str()),
                     text_binding("@now", now.as_str()),
                     nullable_text_binding(
-                        "@retired_risk_digest",
-                        options.retired_risk_digest.as_deref(),
+                        "@retired_setup",
+                        options
+                            .retired_setup
+                            .as_ref()
+                            .map(|setup| {
+                                serde_json::to_string(setup)
+                                    .expect("a setup outcome contains only text")
+                            })
+                            .as_deref(),
                     ),
                 ]),
                 expected_row_count: Some(1),

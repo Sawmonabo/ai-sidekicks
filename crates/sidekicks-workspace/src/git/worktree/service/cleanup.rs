@@ -36,8 +36,8 @@ use sidekicks_store::database::stored_column::{StoredJsonFault, optional_text_co
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    RecordRetirementOptions, WORKTREE_ROW_COLUMNS, WorktreeService, WorktreeServiceError,
-    worktree_row_of,
+    RecordRetirementOptions, RetiredSetup, WORKTREE_ROW_COLUMNS, WorktreeService,
+    WorktreeServiceError, worktree_row_of,
 };
 use crate::folder::canonical_path::folder_key;
 use crate::git::branch_name_pattern::last_fatal_line;
@@ -47,7 +47,7 @@ use crate::git::worktree::creation::disk;
 use crate::git::worktree::kept_copy::original::WorktreeSource;
 use crate::git::worktree::naming::is_named_worktree_folder;
 use crate::git::worktree::occupancy::{FolderKeys, OccupancyReadError};
-use crate::git::worktree::put_back::placement::Payload;
+use crate::git::worktree::put_back::placement::{CleanupSource, Payload};
 use crate::git::worktree::removal::{
     FolderProcessHold, FolderProcessOwner, FolderProcessesEndError, end_processes_in_folder,
 };
@@ -109,7 +109,7 @@ static SELECT_SWEEPABLE_SQL: LazyLock<String> = LazyLock::new(|| {
 // owns the folder now, so the retired row leaves it alone.
 static SELECT_UNCLEANED_RETIRED_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT {WORKTREE_ROW_COLUMNS}, wt.retired_risk_digest,
+        "SELECT {WORKTREE_ROW_COLUMNS}, wt.retired_setup,
        wt.cleanup_source, mount.state = '{attached}',
        json_extract(mount.metadata, '{COMMON_DIR_METADATA_PATH}')
   FROM worktrees AS wt JOIN repo_mounts AS mount ON mount.id = wt.repo_mount_id
@@ -222,8 +222,8 @@ pub enum WorktreeCleanupFailure {
 // mount.
 struct RetiredFolderRow {
     row: WorktreeRow,
-    retired_risk_digest: Option<String>,
-    cleanup_source: Option<WorktreeSource>,
+    retired_setup: Option<RetiredSetup>,
+    cleanup_source: Option<CleanupSource>,
     is_mount_attached: bool,
     common: Option<PathBuf>,
 }
@@ -372,10 +372,12 @@ impl WorktreeService {
             registration: registration.clone(),
         };
         if let Some(saved) = &retired.cleanup_source {
-            if saved.registered != registered {
+            if saved.source.registered != registered
+                || matches!(retired.retired_setup, Some(RetiredSetup::Unverified))
+            {
                 return Err(changed());
             }
-            let head = crate::wsl::join(place, &saved.record, "HEAD");
+            let head = crate::wsl::join(place, &saved.source.record, "HEAD");
             if entry_kind(&self.deps.git, place, &head)
                 .await
                 .map_err(WorktreeServiceError::Folder)?
@@ -408,20 +410,21 @@ impl WorktreeService {
         if retired
             .cleanup_source
             .as_ref()
-            .is_some_and(|saved| *saved != source)
+            .is_some_and(|saved| saved.source != source)
         {
             return Err(changed());
         }
-        let keep = match &retired.retired_risk_digest {
-            Some(expected) => setup_digest(&self.deps.git, place, folder).await? != *expected,
-            None => has_new_work(&self.deps.git, place, folder).await?,
+        let (keep, digest) = match &retired.retired_setup {
+            Some(RetiredSetup::Unverified) => (true, None),
+            Some(RetiredSetup::Digest(expected)) => (
+                setup_digest(&self.deps.git, place, folder).await? != *expected,
+                Some(expected.clone()),
+            ),
+            None => (has_new_work(&self.deps.git, place, folder).await?, None),
         };
         if keep && !retired.is_mount_attached {
             self.stamp_cleaned(&row.id).await?;
             return Ok(RetiredFolderOutcome::Kept);
-        }
-        if !keep && retired.cleanup_source.is_none() {
-            self.mark_cleanup_started(row, &source).await?;
         }
         let mut holds = end_processes_in_folder(owners, &folder_key).await?;
         holds.push(Box::new(deletion));
@@ -432,10 +435,22 @@ impl WorktreeService {
                 .map_err(WorktreeCleanupError::KeepAside)?;
             return Ok(RetiredFolderOutcome::Kept);
         }
-        let digest = retired.retired_risk_digest.clone();
+        let cleanup = if let Some(saved) = &retired.cleanup_source {
+            saved.clone()
+        } else {
+            let selected = if let Some(distribution) = distribution_place(place) {
+                let task = Task::SelectCleanup(Box::new(source), folder.into());
+                copies::request(&self.deps.git, distribution, task).await
+            } else {
+                CleanupSource::select(source, folder.into()).await
+            }
+            .map_err(WorktreeCleanupError::Removal)?;
+            self.mark_cleanup_started(row, &selected).await?;
+            selected
+        };
         let index_entries = if let Some(distribution) = distribution_place(place) {
             // The guest may be deleting files after the cleanup pass stops waiting.
-            let task = Task::Clean(Box::new(source), folder.into(), digest);
+            let task = Task::Clean(Box::new(cleanup), folder.into(), digest);
             let git = self.deps.git.clone();
             let distribution = distribution.clone();
             tokio::spawn(async move {
@@ -446,7 +461,7 @@ impl WorktreeService {
             .map_err(|error| WorktreeCleanupError::Removal(error.into()))?
             .map_err(WorktreeCleanupError::Removal)?
         } else {
-            remove_record_and_folder(&self.deps.git, place, source, folder, digest, holds).await?
+            remove_record_and_folder(&self.deps.git, place, cleanup, folder, digest, holds).await?
         };
         self.stamp_cleaned(&row.id).await?;
         Ok(RetiredFolderOutcome::Cleaned { index_entries })
@@ -480,10 +495,10 @@ impl WorktreeService {
     async fn mark_cleanup_started(
         &self,
         row: &WorktreeRow,
-        source: &WorktreeSource,
+        cleanup: &CleanupSource,
     ) -> Result<(), WorktreeServiceError> {
         let worktree_id = row.id.text();
-        let selected = serde_json::to_string(source)
+        let selected = serde_json::to_string(cleanup)
             .map_err(|error| WorktreeServiceError::Folder(io::Error::other(error)))?;
         self.deps
             .writer
@@ -494,7 +509,10 @@ impl WorktreeService {
                     text_binding("@now", WireInstant::now().as_str()),
                     text_binding("@source", &selected),
                     text_binding("@root", row.fs_root.as_str()),
-                    text_binding("@registration", &source.registered.registration.text()),
+                    text_binding(
+                        "@registration",
+                        &cleanup.source.registered.registration.text(),
+                    ),
                 ]),
                 expected_row_count: Some(1),
             }])
@@ -585,11 +603,12 @@ fn is_nothing_to_stop(stderr: &str) -> bool {
 pub(crate) async fn remove_record_and_folder(
     git: &GitRunner,
     place: Option<&Place>,
-    source: WorktreeSource,
+    cleanup: CleanupSource,
     folder: &Path,
     digest: Option<String>,
     holds: Vec<FolderProcessHold>,
 ) -> Result<u64, WorktreeCleanupError> {
+    let source = &cleanup.source;
     let records = hold_records(&source.registered.common)
         .await
         .map_err(WorktreeCleanupError::Record)?;
@@ -631,7 +650,7 @@ pub(crate) async fn remove_record_and_folder(
     run_on_blocking_thread(move || {
         let _holds = (holds, records);
         original.require(&folder, &record)?;
-        checkout.remove_checkout(&folder, &source, payload)?;
+        checkout.remove_checkout(&folder, &cleanup, payload)?;
         Ok(index_entries)
     })
     .await
@@ -641,16 +660,15 @@ pub(crate) async fn remove_record_and_folder(
 /// Finish a cut after unregister on the owning disk. No checkout children
 /// may be selected here. Fail if the original checkout cannot be proven.
 pub(in crate::git::worktree) async fn finish_cleanup(
-    source: WorktreeSource,
+    cleanup: CleanupSource,
     tree: PathBuf,
     holds: Vec<FolderProcessHold>,
 ) -> io::Result<()> {
-    let records = hold_records(&source.registered.common).await?;
+    let records = hold_records(&cleanup.source.registered.common).await?;
     run_on_blocking_thread(move || {
         let _holds = (holds, records);
         let held = HeldFolder::open_stored(&tree, &tree)?;
-        source.finish_record(&tree)?;
-        source.finish_checkout(&tree, &held)
+        cleanup.finish(&tree, &held)
     })
     .await
     .map_err(io::Error::from)
@@ -675,7 +693,9 @@ fn read_uncleaned_retired(
         .query_map([], |row| {
             Ok(RetiredFolderRow {
                 row: worktree_row_of(row)?,
-                retired_risk_digest: row.get(9)?,
+                retired_setup: optional_text_column(row, 9, |text| {
+                    serde_json::from_str(&text).map_err(StoredJsonFault::from)
+                })?,
                 cleanup_source: optional_text_column(row, 10, |text| {
                     serde_json::from_str(&text).map_err(StoredJsonFault::from)
                 })?,

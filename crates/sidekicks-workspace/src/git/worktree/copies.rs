@@ -25,6 +25,7 @@ use super::kept_copy::{
 };
 use super::naming::{is_named_worktree_folder, worktrees_folder};
 use super::path_holds::PathHolds;
+use super::put_back::placement::CleanupSource;
 use super::put_back::undo::undo_put_back;
 use super::put_back::{PutBackMark, PutBackTools, require_sound_restored_tree};
 use super::reads::common_folder_of_record;
@@ -54,8 +55,9 @@ static NAMES: LazyLock<Arc<PathHolds>> = LazyLock::new(Arc::default);
 pub(crate) enum Task {
     Exists(PathBuf),
     SetupDigest(PathBuf),
-    FinishCleanup(Box<WorktreeSource>, PathBuf),
-    Clean(Box<WorktreeSource>, PathBuf, Option<String>),
+    SelectCleanup(Box<WorktreeSource>, PathBuf),
+    FinishCleanup(Box<CleanupSource>, PathBuf),
+    Clean(Box<CleanupSource>, PathBuf, Option<String>),
     Measure(PathBuf),
     Delete(PathBuf, Option<PathBuf>, RemovedWorktreeId, KeptDeletion),
     Verify(PathBuf),
@@ -251,19 +253,29 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
                 .map_err(io::Error::other)?;
             stream.reply(&digest).await
         }
-        Task::FinishCleanup(source, tree) => {
+        Task::SelectCleanup(source, tree) => {
             check_tree(&root, &tree)?;
             require_absolute(&source.registered.common)?;
             require_absolute(&source.record)?;
-            super::service::cleanup::finish_cleanup(*source, tree, Vec::new()).await?;
+            stream
+                .reply(&CleanupSource::select(*source, tree).await?)
+                .await
+        }
+        Task::FinishCleanup(cleanup, tree) => {
+            check_tree(&root, &tree)?;
+            require_absolute(&cleanup.source.registered.common)?;
+            require_absolute(&cleanup.source.record)?;
+            super::service::cleanup::finish_cleanup(*cleanup, tree, Vec::new()).await?;
             stream.reply(&()).await
         }
-        Task::Clean(source, tree, digest) => {
+        Task::Clean(cleanup, tree, digest) => {
             check_tree(&root, &tree)?;
+            require_absolute(&cleanup.source.registered.common)?;
+            require_absolute(&cleanup.source.record)?;
             let count = super::service::cleanup::remove_record_and_folder(
                 git,
                 None,
-                *source,
+                *cleanup,
                 &tree,
                 digest,
                 Vec::new(),

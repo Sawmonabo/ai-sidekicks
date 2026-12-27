@@ -12,7 +12,6 @@ use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_platforms::{
     DirectoryIdentity, EntryIdentity, FileFacts, HeldFolder, entry_identity, file_mode_of,
-    remove_link,
 };
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::file::checked_file_digest;
@@ -39,6 +38,7 @@ use crate::git::worktree::tree_records::ownership::link_facts;
 use crate::git::worktree::tree_records::publication::staged_matches;
 
 mod checkout;
+pub(in super::super) use checkout::CleanupSource;
 mod record;
 
 /// Ownership after the database acknowledges the reservation.
@@ -841,16 +841,18 @@ impl Payload {
             } else if EntryStamp::read(&entry)? != stamp {
                 return Err(changed());
             } else if entry.metadata.is_symlink() {
-                if let Some(expected) = bytes {
-                    let target = std::fs::read_link(&path)?;
-                    if Sha256::digest(target.as_os_str().as_encoded_bytes())[..] != expected
-                        || EntryStamp::read(&entry_identity(&path)?)? != stamp
-                    {
+                held.remove_selected_link(parent, name, stamp.identity, || {
+                    if let Some(expected) = bytes {
+                        let target = std::fs::read_link(&path)?;
+                        if Sha256::digest(target.as_os_str().as_encoded_bytes())[..] != expected {
+                            return Err(changed());
+                        }
+                    }
+                    if EntryStamp::read(&entry_identity(&path)?)? != stamp {
                         return Err(changed());
                     }
-                }
-                held.require_named_entry(parent)?;
-                remove_link(&path)?;
+                    Ok(())
+                })?;
             } else {
                 let (file, facts) = held.open_isolated_file(parent, name)?.ok_or_else(changed)?;
                 if facts.identity != stamp.identity

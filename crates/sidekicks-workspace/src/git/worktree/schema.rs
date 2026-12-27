@@ -106,11 +106,13 @@ CREATE TABLE worktrees (
   -- or its upstream holds. The merged checks run on it once the tip holds no work of its own. NULL
   -- while none was seen, so a branch that only caught up with its base never reads merged.
   own_work_commit       TEXT,
-  -- Failed setup binds every checkout entry, staged object, HEAD and unpushed count.
-  -- Other retirements require a clean risk read before deletion.
-  retired_risk_digest   TEXT,
-  -- The cleanup decision and original registration, checkout and Git links are
-  -- written together before deletion. A retry can finish only those same entries.
+  -- NULL only for ordinary retirements. Unadopted setup stores either a digest
+  -- of checkout contents, staged objects and history, or an unverified outcome
+  -- that always keeps the tree.
+  retired_setup         TEXT CHECK (retired_setup IS NULL OR json_valid(retired_setup)),
+  -- The cleanup decision, original registration, checkout and exact facts and
+  -- digests of HEAD, gitdir, commondir and .git are written together before
+  -- deletion. A retry can finish only those same entries.
   cleanup_started_at    TEXT,
   cleanup_source        TEXT CHECK (cleanup_source IS NULL OR
                                    (cleanup_started_at IS NOT NULL AND json_valid(cleanup_source))),

@@ -21,7 +21,37 @@ use super::{children, discard_open_file, rename_open_file};
 use crate::entry_identity::require_named_entry;
 use crate::regular_write::staging_name;
 use crate::windows::entry_identity::is_junction;
-use crate::{AtomicWriteError, IdentifiedEntry, file_facts_of, open_file_identity};
+use crate::{
+    AtomicWriteError, EntryIdentity, HeldFolder, IdentifiedEntry, file_facts_of, open_file_identity,
+};
+
+impl HeldFolder {
+    /// Pin the selected link itself through the final check and disposition.
+    /// Fail on a changed parent, type or identity without following the link.
+    pub fn remove_selected_link(
+        &self,
+        folder: &Path,
+        name: &Path,
+        identity: EntryIdentity,
+        check: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        crate::held_folder::check_child_name(name.as_os_str())?;
+        let parents = super::hold_parents(folder, name, false)?;
+        let parent = parents.last().expect("the open includes the root folder");
+        crate::regular_write::verify_parent(Some(self), folder, parent)?;
+        let link = File::options()
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(folder.join(name))?;
+        if open_file_identity(&link)? != identity || !link.metadata()?.is_symlink() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        check()?;
+        self.require_named_entry(folder)?;
+        discard_open_file(&link, None, 0)
+    }
+}
 
 /// Keep native junctions distinct from symbolic links. Fail on a changed
 /// entry or any native refusal. Never request additional token privileges.

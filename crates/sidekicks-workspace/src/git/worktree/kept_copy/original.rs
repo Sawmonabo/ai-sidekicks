@@ -13,7 +13,7 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::worktree::lifecycle::RemovedWorktreeId;
 use sidekicks_platforms::{
     EntryIdentity, FileFacts, HeldFolder, RegularFileOpen, entry_changed_at, entry_identity,
-    file_mode, open_regular_file, remove_link, remove_regular_file,
+    file_mode, open_regular_file, remove_regular_file,
 };
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::file::bounded_read::read_within_ceiling;
@@ -853,12 +853,21 @@ impl VerifiedEntry {
         }
         if live.is_folder {
             fs::remove_dir(&path)?;
-        } else if live.metadata.file_type().is_symlink() {
-            remove_link(&path)?;
         } else {
             let parent = path.parent().ok_or_else(changed)?;
             let held = HeldFolder::open_stored(original, parent)?;
             let name = Path::new(path.file_name().ok_or_else(changed)?);
+            if live.metadata.is_symlink() {
+                return held.remove_selected_link(parent, name, current.original.identity, || {
+                    if EntryStamp::read(&entry_identity(&path)?)? != current.original
+                        || EntryStamp::read(&entry_identity(&copy.join(&self.relative))?)?
+                            != current.copy
+                    {
+                        return Err(changed());
+                    }
+                    Ok(())
+                });
+            }
             let (file, facts) = held.open_regular_file(parent, name)?.ok_or_else(changed)?;
             if facts.identity != current.original.identity
                 || !held.remove_regular_file_while(parent, name, &file, || {

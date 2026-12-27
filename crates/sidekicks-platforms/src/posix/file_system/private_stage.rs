@@ -17,7 +17,9 @@ use super::{
     require_entry, unlink_entry,
 };
 use crate::held_file::{AtomicLeftover, LeftoverRemoval};
-use crate::posix::private_folder::{verify_owned_file, verify_private_file, verify_private_parent};
+use crate::posix::private_folder::{
+    verify_owned_file, verify_private_file, verify_private_parent, verify_record_access,
+};
 use crate::regular_write::{StageCheck, StageSelection, WritePermissions, staging_name};
 use crate::{
     AtomicWriteError, ConditionalWrite, EntryIdentity, FileFacts, HeldFolder, RegularFileOpen,
@@ -197,6 +199,45 @@ fn claim_and_remove(
 }
 
 impl HeldFolder {
+    /// Reserve a recoverable name in the same directory without adding a
+    /// child stage that can outlive removal of its last file. Require the
+    /// account to own the directory and exclude other writers. The name
+    /// alone is never proof of the file's identity.
+    pub(crate) fn final_claim(&self, facts: FileFacts) -> io::Result<PathBuf> {
+        verify_record_access(&self.folder)?;
+        Ok(PathBuf::from(retired_name(
+            &self.folder,
+            &self.folder,
+            "",
+            &facts,
+        )?))
+    }
+
+    /// Reuse the exclusive rename and post-claim check. A retry after
+    /// rename already holds the exact claim, so no second stage is needed.
+    pub(crate) fn finish_claim(
+        &self,
+        folder: &Path,
+        name: &Path,
+        file: &File,
+        facts: FileFacts,
+    ) -> io::Result<()> {
+        let claim = self.final_claim(facts)?;
+        let verify = |parent: &File, entry: &Path, moved| {
+            self.require_named_entry(folder)?;
+            verify_record_access(parent)?;
+            require_entry(parent, entry, file)?;
+            verify_facts(facts, crate::file_facts_of(file)?, moved)
+        };
+        let flags = UnlinkatFlags::NoRemoveDir;
+        if name == claim {
+            verify(&self.folder, name, false)?;
+            unlink_entry(&self.folder, name, file, flags)
+        } else {
+            claim_and_remove(&self.folder, name, &self.folder, &claim, flags, verify)
+        }
+    }
+
     /// Dispose of an empty locked copy stage through its original parent.
     /// Fail if it moved, lost privacy or gained any child.
     pub(crate) fn remove_copy_stage(&self, destination: &Self, path: &Path) -> io::Result<()> {
@@ -279,7 +320,7 @@ impl HeldFolder {
         crate::held_folder::check_child_name(name.as_os_str())?;
         self.require_named_entry(folder)?;
         verify_private_parent(&self.folder)?;
-        let facts = socket_facts_at(&self.folder, name)?;
+        let facts = special_facts_at(&self.folder, name, libc::S_IFSOCK)?;
         self.require_named_entry(folder)?;
         Ok(facts)
     }
@@ -299,16 +340,47 @@ impl HeldFolder {
         stage.retire_checked(name, Some(expected), |parent, entry, moved| {
             self.require_named_entry(folder)?;
             verify_private_parent(&self.folder)?;
-            verify_facts(expected, socket_facts_at(parent, entry)?, moved)
+            verify_facts(
+                expected,
+                special_facts_at(parent, entry, libc::S_IFSOCK)?,
+                moved,
+            )
+        })
+    }
+
+    /// Claim a selected symbolic link without following it. Fail on a changed
+    /// name or type, restoring an unexpected entry when the name is still free.
+    pub fn remove_selected_link(
+        &self,
+        folder: &Path,
+        name: &Path,
+        identity: EntryIdentity,
+        check: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        crate::held_folder::check_child_name(name.as_os_str())?;
+        self.require_named_entry(folder)?;
+        let expected = special_facts_at(&self.folder, name, libc::S_IFLNK)?;
+        if expected.identity != identity {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let stage = StagingFolder::create(&self.folder, staging_name()?)?;
+        check()?;
+        stage.retire_checked(name, Some(expected), |parent, entry, moved| {
+            self.require_named_entry(folder)?;
+            verify_facts(
+                expected,
+                special_facts_at(parent, entry, libc::S_IFLNK)?,
+                moved,
+            )
         })
     }
 }
 
-fn socket_facts_at(parent: &File, name: &Path) -> io::Result<FileFacts> {
+fn special_facts_at(parent: &File, name: &Path, kind: libc::mode_t) -> io::Result<FileFacts> {
     use crate::posix::file_facts::nanoseconds;
 
     let entry = fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
-    if entry.st_mode & libc::S_IFMT != libc::S_IFSOCK
+    if entry.st_mode & libc::S_IFMT != kind
         || entry.st_uid != nix::unistd::getuid().as_raw()
         || entry.st_nlink != 1
         || entry.st_dev != nix::sys::stat::fstat(parent)?.st_dev

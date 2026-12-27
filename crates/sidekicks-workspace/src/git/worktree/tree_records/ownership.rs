@@ -334,7 +334,11 @@ impl TreeRegistration {
     /// Require the original repository and record after removal reached
     /// its links. An ambiguous directory still needs the original commondir.
     /// Blocks and fails when either directory or its surviving proof changed.
-    pub(in crate::git::worktree) fn require_record_remnant(&self, path: &Path) -> io::Result<()> {
+    pub(in crate::git::worktree) fn require_record_remnant(
+        &self,
+        path: &Path,
+        held: &sidekicks_platforms::HeldFolder,
+    ) -> io::Result<()> {
         let common = common_folder_of_record(path).ok_or_else(changed)?;
         if self.record_path(common)? != path
             || DirectoryIdentity::read(common)? != self.record.repository
@@ -342,11 +346,13 @@ impl TreeRegistration {
         {
             return Err(changed());
         }
-        let link = link_facts(path, RECORD_COMMONDIR_FILE_NAME)?;
-        if (link.is_some()
-            || self.record.folder.is_ambiguous()
-            || self.record.repository.is_ambiguous())
-            && link != Some(self.record.commondir)
+        let link = held.retiring_file_name(
+            path,
+            Path::new(RECORD_COMMONDIR_FILE_NAME),
+            self.record.commondir,
+        )?;
+        if link.is_none()
+            && (self.record.folder.is_ambiguous() || self.record.repository.is_ambiguous())
         {
             return Err(changed());
         }
