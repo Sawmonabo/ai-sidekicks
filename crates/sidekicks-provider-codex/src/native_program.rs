@@ -9,6 +9,9 @@ use sidekicks_contracts::platform::Arch;
 use sidekicks_platforms::{
     PathRules, PerSystem, ProgramStart, RUNNING_ARCH, is_native_command_path, real_path,
 };
+use sidekicks_provider::installation::UpdateSource;
+use sidekicks_provider::spawned_version::start_resolved_build;
+use sidekicks_std::file::bounded_read::{FileSnapshot, read_within_ceiling};
 
 /// The npm launcher's script, in its package's `bin` folder.
 const LAUNCHER_SCRIPT_NAME: &str = "codex.js";
@@ -34,7 +37,7 @@ const SYSTEM_NAMES: PerSystem<(&str, &str, &str)> = PerSystem {
 const PACKAGE_ROOT_ENVIRONMENT_NAME: &str = "CODEX_MANAGED_PACKAGE_ROOT";
 
 /// The variable naming each package manager that installed Codex, one set to `1`.
-pub(crate) const PACKAGE_MANAGER_ENVIRONMENT_NAMES: [&str; 4] = [
+const PACKAGE_MANAGER_ENVIRONMENT_NAMES: [&str; 4] = [
     "CODEX_MANAGED_BY_NPM",
     "CODEX_MANAGED_BY_BUN",
     "CODEX_MANAGED_BY_PNPM",
@@ -43,10 +46,14 @@ pub(crate) const PACKAGE_MANAGER_ENVIRONMENT_NAMES: [&str; 4] = [
 
 /// The package manager that installed Codex, as its launcher tells them apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PackageManager {
+pub(crate) enum PackageManager {
+    /// Node's package manager.
     Npm,
+    /// Bun's global installation.
     Bun,
+    /// A pnpm install group.
     Pnpm,
+    /// Vite+'s active package record.
     VitePlus,
 }
 
@@ -199,6 +206,33 @@ pub(crate) fn prepare_native_program(
 }
 
 impl PackageManager {
+    /// The launcher alone can supply a package manager for an update. An inherited
+    /// flag on a direct command would also force Codex to update a global package.
+    pub(crate) async fn selected(source: UpdateSource<'_>) -> io::Result<Option<(Self, PathBuf)>> {
+        let variable = |name| PathRules::NATIVE.environment_value(source.login, name);
+        let Some(manager) = [Self::Npm, Self::Bun, Self::Pnpm, Self::VitePlus]
+            .into_iter()
+            .find(|manager| variable(manager.environment_name()).is_some())
+        else {
+            return Ok(None);
+        };
+        let environment = source.login.to_vec();
+        read_within_ceiling(source.path, move |path| {
+            let start = start_resolved_build(path, &environment)?;
+            let native = resolve_codex_native_program(&start, &environment)?;
+            let name = manager.environment_name();
+            let launcher_value =
+                |key| PathRules::NATIVE.environment_value(&native.launcher_environment, key);
+            if launcher_value(name).is_none() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let root =
+                launcher_value(PACKAGE_ROOT_ENVIRONMENT_NAME).ok_or(io::ErrorKind::InvalidData)?;
+            Ok(Some((manager, PathBuf::from(root))))
+        })
+        .await
+    }
+
     // The variable the launcher sets to `1` for this package manager.
     fn environment_name(self) -> &'static str {
         let [npm, bun, pnpm, vite_plus] = PACKAGE_MANAGER_ENVIRONMENT_NAMES;
@@ -297,15 +331,15 @@ fn is_pnpm_install(node_modules: &Path, package_root: &Path) -> bool {
         && contains_launcher(node_modules, package_root)
 }
 
-fn contains_launcher(node_modules: &Path, package_root: &Path) -> bool {
+/// Whether this installation's launcher resolves to the selected package.
+pub(crate) fn contains_launcher(node_modules: &Path, package_root: &Path) -> bool {
     let launcher = node_modules.join("@openai").join(LAUNCHER_PACKAGE_NAME);
     is_native_command_path(&launcher)
         && real_path(&launcher).is_ok_and(|installed| installed == package_root)
 }
 
-// Whether `packages` is a Vite+ packages folder whose active `@openai/codex` install, which its
-// `@openai/codex.json` names by install id, is `package_root`.
-fn is_vite_plus_install(packages: &Path, package_root: &Path) -> bool {
+/// Whether the active Vite+ record names this launcher package.
+pub(crate) fn is_vite_plus_install(packages: &Path, package_root: &Path) -> bool {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct InstallRecord {
@@ -321,16 +355,19 @@ fn is_vite_plus_install(packages: &Path, package_root: &Path) -> bool {
     if !is_native_command_path(&manifest) {
         return false;
     }
-    let Ok(text) = std::fs::read(manifest) else {
+    let Ok(record) = FileSnapshot::read(&manifest, 64 * 1024, |_| Ok(())) else {
         return false;
     };
-    let Ok(record) = serde_json::from_slice::<InstallRecord>(&text) else {
+    let Ok(record) = serde_json::from_slice::<InstallRecord>(&record.bytes) else {
         return false;
     };
     if record.name != "@openai/codex" {
         return false;
     }
     let install_id = record.install_id.unwrap_or_default();
+    if matches!(install_id.as_str(), "." | "..") || install_id.contains(['/', '\\', ':']) {
+        return false;
+    }
     let install = if install_id.starts_with('#') {
         packages
             .join("@openai")

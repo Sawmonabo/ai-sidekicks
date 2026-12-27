@@ -18,7 +18,7 @@ use sidekicks_std::mutex_lock::lock;
 
 use super::CommandTarget;
 use crate::account::credential_home::is_managed_profile;
-use crate::command_search::{VERSION_OUTPUT_BOUND, VERSION_READ_DEADLINE};
+use crate::command_search::{CommandScope, VERSION_OUTPUT_BOUND, VERSION_READ_DEADLINE};
 use crate::driver::ProviderDescriptor;
 use crate::driver::install_table::{
     InstallKindUpdate, LatestVersionAddress, ProviderCommandLookup, ProviderInstallKind,
@@ -32,11 +32,15 @@ pub type ReadUpdate = for<'a> fn(UpdateSource<'a>) -> BoxFuture<'a, io::Result<U
 /// The person's own login environment, home and resolved command.
 #[derive(Clone, Copy)]
 pub struct UpdateSource<'a> {
+    /// The spawner on the host that will perform the update.
+    pub(super) spawner: &'a Spawner,
+    /// The originally selected name, before following shared package links.
+    pub command_path: &'a Path,
     /// The resolved command path.
     pub path: &'a Path,
     /// The checked CLI version, when identified.
     pub version: Option<&'a str>,
-    /// The login shell's values before any provider overrides.
+    /// The selected command's personal environment before installer overrides.
     pub login: &'a [(String, String)],
     /// The person's home.
     pub home: &'a Path,
@@ -45,6 +49,49 @@ pub struct UpdateSource<'a> {
 }
 
 impl UpdateSource<'_> {
+    /// Read bounded output from the package manager on the command's own PATH.
+    /// Resolve the first match, even in a guest. Skipping an excluded match would
+    /// inspect a different manager from the one that the update command starts.
+    pub async fn package_report(
+        &self,
+        command: &'static str,
+        arguments: &[&str],
+        working_folder: &Path,
+    ) -> io::Result<(PathBuf, Vec<u8>)> {
+        let worker = self.spawner.clone();
+        let environment = self.login.to_vec();
+        let program = read_within_ceiling(working_folder, move |folder| {
+            Self::require_native_path(folder)?;
+            let scope = CommandScope::at_launch(&worker)?;
+            let program = sidekicks_platforms::find_executables(command, &environment, folder, &[])
+                .next()
+                .ok_or(io::ErrorKind::NotFound)?;
+            if scope.target(&program)?.is_none() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(program)
+        })
+        .await?;
+        let output = run_program_to_end(
+            self.spawner,
+            ProgramRunRequest {
+                program: program.clone(),
+                arguments: arguments.iter().map(Into::into).collect(),
+                environment: self.login.to_vec(),
+                working_folder: Some(working_folder.to_owned()),
+            },
+            VERSION_READ_DEADLINE,
+            VERSION_OUTPUT_BOUND,
+            None,
+        )
+        .await
+        .map_err(io::Error::other)?;
+        if !output.status.success() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok((program, output.stdout))
+    }
+
     /// Check a profile or policy path on a disk worker before any read that
     /// could follow it into a stopped distribution.
     pub fn require_native_path(path: &Path) -> io::Result<()> {
@@ -170,6 +217,8 @@ impl UpdateReading {
             .command_lookup(PathRules::NATIVE)
             .expect("a resolved build has a command table");
         let source = UpdateSource {
+            spawner,
+            command_path: &target.command_path,
             path: &target.resolved_path,
             version,
             login,

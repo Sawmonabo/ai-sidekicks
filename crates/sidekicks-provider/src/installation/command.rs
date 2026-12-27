@@ -14,6 +14,7 @@ use sidekicks_platforms::{
     PathRules, Spawner, find_executables, read_child_exit, start_child_tree,
 };
 use sidekicks_std::child_run::run_child_to_end;
+use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::output_tail::{OutputTail, read_output_chunks};
 use tokio_util::sync::CancellationToken;
@@ -372,15 +373,30 @@ pub async fn run_installer(
         }) => {
             let home = home.to_owned();
             let data = data.to_owned();
-            let login = environment.clone();
+            let mut login = environment.clone();
             let guard = std::sync::Arc::new(guard);
             let checked = std::sync::Arc::clone(&guard);
+            let worker = spawner.clone();
             let verify: BoxFuture<'static, io::Result<()>> = Box::pin(async move {
+                // A native launcher selects the installer through its own environment.
+                // Reproduce that selection for the policy read. The synchronous launch
+                // below still rechecks the execution identity after the guest grant.
+                if descriptor.command.native_program.is_some() {
+                    let queued = Arc::clone(&checked);
+                    let reader = worker.clone();
+                    login = read_within_ceiling(&checked.target.resolved_path, move |_| {
+                        let _start = queued.prepare(&reader, descriptor, &mut login)?;
+                        Ok(login)
+                    })
+                    .await?;
+                }
                 checked
                     .policy
                     .verify(
                         descriptor,
                         UpdateSource {
+                            spawner: &worker,
+                            command_path: &checked.target.command_path,
                             path: &checked.target.resolved_path,
                             home: &home,
                             data: &data,
