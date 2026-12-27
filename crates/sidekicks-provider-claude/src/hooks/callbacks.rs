@@ -664,10 +664,27 @@ pub(crate) async fn answer_claude_request(
 ) -> bool {
     let answer = serde_json::value::to_raw_value(answer)
         .expect("an answer the daemon composes always serializes");
-    let failure = match channel
+    let mut attempt = channel
         .answer_inbound_request(request_id.clone(), answer)
-        .await
+        .await;
+    // Only a guarded, wholly unsent hook approval can be replaced by a denial.
+    if request_id.tool.is_some()
+        && let ClaudeWriteAttempt::Failed {
+            delivery: ClaudeWriteDelivery::Unsent,
+            cause,
+        } = &attempt
+        && cause.kind() == std::io::ErrorKind::Interrupted
+        && !request_id.withdrawn.is_cancelled()
     {
+        let mut refusal = request_id.clone();
+        refusal.tool = None;
+        let answer = serde_json::value::to_raw_value(&ClaudeHookAnswer::Deny {
+            reason: crate::session::mcp_server_readings::ClaudeMcpGrant::WITHHELD.to_owned(),
+        })
+        .expect("a hook refusal of strings always serializes");
+        attempt = channel.answer_inbound_request(refusal, answer).await;
+    }
+    let failure = match attempt {
         ClaudeWriteAttempt::Written => return !request_id.withdrawn.is_cancelled(),
         ClaudeWriteAttempt::Failed {
             delivery: ClaudeWriteDelivery::Unsent,

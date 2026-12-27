@@ -539,17 +539,14 @@ impl LiveClaudeSession {
     ) -> Option<ClaudeMcpGrant> {
         let (mut grant, unresolved) =
             self.capture_mcp_tool(server, source, call_id, agent_id, delivered)?;
-        // Until status confirms the new settings, the previous binding can
-        // narrow this decision but cannot authorize a fresh automatic allow.
-        if unresolved
-            && grant.tool.binding.is_some()
-            && grant.tool.enabled != Some(false)
-            && grant
-                .checked(self)
-                .await
-                .is_none_or(|tool| tool.enabled == Some(false))
-        {
-            grant.tool.enabled = Some(false);
+        // A missed status is not permission. A current store read may still
+        // prove an explicit grant for this exact tool and registration.
+        if unresolved && grant.tool.binding.is_some() && grant.tool.enabled != Some(false) {
+            match grant.checked(self).await {
+                Some(tool) if tool.decision() == McpToolDecision::Allow => grant.tool = tool,
+                Some(tool) if tool.enabled != Some(false) => {}
+                _ => grant.tool.enabled = Some(false),
+            }
         }
         Some(grant)
     }
@@ -557,20 +554,21 @@ impl LiveClaudeSession {
     /// Answers an override before the never-ask mode can refuse it. Other modes route the
     /// override through the approval gate even when a native allow would skip it.
     pub(crate) async fn mcp_tool_check(
-        &self,
+        self: &Arc<Self>,
         server: Option<&str>,
         source: Option<&str>,
         call_id: Option<&str>,
         agent_id: Option<&str>,
         delivered: Option<&str>,
         mode: ClaudePermissionMode,
-    ) -> Value {
-        let Some(ClaudeMcpGrant { tool, .. }) = self
+    ) -> (Value, Option<ClaudeControlGuard>) {
+        let Some(grant) = self
             .mcp_tool_ask(server, source, call_id, agent_id, delivered)
             .await
         else {
-            return json!({});
+            return (json!({}), None);
         };
+        let tool = &grant.tool;
         let mut decision = tool.decision();
         if decision == McpToolDecision::Provider
             && mode != ClaudePermissionMode::BypassPermissions
@@ -585,26 +583,34 @@ impl LiveClaudeSession {
             decision = McpToolDecision::Ask;
         }
         let refusal = match decision {
-            McpToolDecision::Provider => return json!({}),
+            McpToolDecision::Provider => return (json!({}), None),
             McpToolDecision::Disabled => DISABLED_TOOL_REFUSAL,
             McpToolDecision::Allow if mode == ClaudePermissionMode::DontAsk => {
-                return compose_pre_tool_use_allow(None);
+                let current = Arc::new(grant).answer_guard(self, false).await;
+                return (compose_pre_tool_use_allow(None), Some(current));
             }
             McpToolDecision::Ask if mode == ClaudePermissionMode::DontAsk => ASKING_TOOL_REFUSAL,
             McpToolDecision::Allow | McpToolDecision::Ask => {
-                return json!({"hookSpecificOutput": {
-                    "hookEventName": "PreToolUse", "permissionDecision": "ask"
-                }});
+                return (
+                    json!({"hookSpecificOutput": {
+                        "hookEventName": "PreToolUse", "permissionDecision": "ask"
+                    }}),
+                    None,
+                );
             }
         };
-        serde_json::to_value(ClaudeHookAnswer::Deny {
+        let answer = serde_json::to_value(ClaudeHookAnswer::Deny {
             reason: refusal.to_owned(),
         })
-        .expect("a hook refusal of strings always serializes")
+        .expect("a hook refusal of strings always serializes");
+        (answer, None)
     }
 }
 
 impl ClaudeMcpGrant {
+    /// Deny the original request when an unsent approval lost its authority.
+    pub(crate) const WITHHELD: &'static str = "Could not confirm this tool's current permissions.";
+
     fn on_leg(&self, readings: &ClaudeMcpServerReadings) -> bool {
         let name = &self.tool.server_name;
         readings.available(name)
@@ -717,13 +723,13 @@ impl ClaudeMcpGrant {
         live: &Arc<LiveClaudeSession>,
         saving: bool,
     ) -> ClaudeControlGuard {
-        if self
+        let Some(checked) = self
             .checked(live)
             .await
-            .is_none_or(|tool| !self.permits(&tool, saving))
-        {
+            .filter(|tool| self.permits(tool, saving))
+        else {
             return Arc::new(|| false);
-        }
+        };
         let grant = Arc::clone(self);
         let live = Arc::downgrade(live);
         Arc::new(move || {
@@ -735,7 +741,8 @@ impl ClaudeMcpGrant {
             if let Some(settings) = &readings.overrides {
                 current.apply(settings);
             } else {
-                current.tool.approval_mode = Some(McpApprovalMode::Prompt);
+                // confirm rejects another invalidation or a retired lifetime.
+                current.tool = checked.clone();
             }
             current
                 .confirm(&live, &readings)

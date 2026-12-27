@@ -122,7 +122,7 @@ pub(crate) struct ClaudeRequestSession<'a> {
     /// The process's in-process tool-server calls still running.
     pub(crate) tool_server_calls: &'a ClaudeToolServerCalls,
     /// The process's effective MCP servers and pending tool calls.
-    pub(crate) live: &'a crate::session::state::LiveClaudeSession,
+    pub(crate) live: &'a Arc<crate::session::state::LiveClaudeSession>,
 }
 
 /// Why an answer to a held request could not go back.
@@ -520,10 +520,12 @@ impl ClaudeInboundRequests {
                         .stream
                         .name_server(session.live, id, name, delivered);
                 }
-                let answer = session
+                let (answer, guard) = session
                     .live
                     .mcp_tool_check(server, source, call_id, agent_id, delivered, mode)
                     .await;
+                let mut request_id = request_id;
+                request_id.tool = guard;
                 self.answer(session, request_id, &answer).await;
             }
             Some(RegisteredHook::QuestionBridge) => {

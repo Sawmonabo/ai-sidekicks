@@ -475,7 +475,7 @@ pub(super) async fn write_answer(
         && !withdrawn.is_cancelled()
         && lock(tables).is_pending(session_id, request_id, admission)
     {
-        let reason = "Could not confirm this tool's current permissions.";
+        let reason = crate::session::mcp_server_readings::ClaudeMcpGrant::WITHHELD;
         withheld = saving.then_some(reason);
         let id = ClaudeInboundRequestId::held(request_id.to_owned(), withdrawn.clone());
         attempt = channel
