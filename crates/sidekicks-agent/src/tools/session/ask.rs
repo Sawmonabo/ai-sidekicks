@@ -6,6 +6,7 @@ use std::fmt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::session::name::SESSION_NAME_MAX_LEN;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 
 use crate::tools::gate::CallbackToolGate;
@@ -54,11 +55,11 @@ pub struct SessionAskResult {
 const ANSWER_INTRO: &str = " (copy) answered: ";
 
 impl SessionAskResult {
-    /// The answer alone for a row that already names the session. A task handle stays intact.
-    pub fn visible_answer(result: &str) -> &str {
-        result
-            .split_once(ANSWER_INTRO)
-            .map_or(result, |(_, answer)| answer)
+    /// The exact offset a transcript can use in the completed task, including a name
+    /// containing the introduction itself or characters requiring two UTF-16 code units.
+    pub fn answer_start(name: &str) -> SafeInt<0> {
+        let start = name.encode_utf16().count() + ANSWER_INTRO.encode_utf16().count();
+        SafeInt::from_usize(start)
     }
 }
 

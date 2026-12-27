@@ -506,6 +506,7 @@ impl SessionMessageService {
                 format!("@{name}")
             },
             result: Some(result),
+            task_answer_start: None,
             body: if let SessionWaitEnd::Finished { answer } = end {
                 answer.split_once('\n').map(|(_, rest)| rest.to_owned())
             } else {

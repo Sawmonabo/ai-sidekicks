@@ -335,7 +335,7 @@ impl SessionToolExecutor {
                 self.group(call, &listing, arguments_of(arguments)?).await
             }
             name if name == session::ask::DESCRIPTION.name => {
-                self.ask(call, &listing, arguments_of(arguments)?, links)
+                self.ask(call, &listing, arguments_of(arguments)?, links, row)
                     .await
             }
             name if name == session::start::DESCRIPTION.name => {

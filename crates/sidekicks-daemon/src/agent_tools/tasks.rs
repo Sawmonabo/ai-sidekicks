@@ -11,6 +11,7 @@ use futures::future::BoxFuture;
 use lru::LruCache;
 use rmcp::ErrorData as McpError;
 use rmcp::model::{CallToolResult, ContentBlock};
+use sidekicks_agent::tools::session::ask::SessionAskResult;
 use sidekicks_contracts::event::declared_variants::ToolCallEndCause;
 use sidekicks_contracts::jsonrpc::message::MAX_CALLS_IN_FLIGHT;
 use sidekicks_contracts::provider::id::ProviderId;
@@ -86,10 +87,10 @@ impl BackgroundTasks {
         &self,
         call: &CallbackToolInvocation,
         caller: Caller,
-        ask: impl Future<Output = ToolResult> + Send + 'static,
-    ) -> ToolResult {
+        ask: impl Future<Output = ToolResult<SessionAskResult>> + Send + 'static,
+    ) -> Result<ToolResult<SessionAskResult>, String> {
         if !caller.handles {
-            return ask.await;
+            return Ok(ask.await);
         }
         let request = BackgroundStart {
             id: mint_uuid_v7().to_string(),
@@ -102,33 +103,26 @@ impl BackgroundTasks {
             stop: CancellationToken::new(),
             record_stop: None,
         };
-        match self
-            .hold_call(
-                request,
-                caller,
-                ask,
-                move |answer| match answer {
-                    Ok(body) => BackgroundResult::Completed(body),
-                    Err(AgentToolError::Refused(words) | AgentToolError::Denied(words)) => {
-                        BackgroundResult::Failed(words)
-                    }
-                    Err(AgentToolError::Failed(error)) => {
-                        tracing::error!(
-                            error = error.as_ref() as &(dyn Error + 'static),
-                            "a background question failed"
-                        );
-                        BackgroundResult::Failed(
-                            "The copy could not answer the question.".to_owned(),
-                        )
-                    }
-                },
-                None,
-            )
-            .await
-        {
-            Ok(answer) => answer,
-            Err(handle) => Ok(handle),
-        }
+        self.hold_call(
+            request,
+            caller,
+            ask,
+            move |answer| match answer {
+                Ok(answer) => BackgroundResult::Completed(answer.to_string()),
+                Err(AgentToolError::Refused(words) | AgentToolError::Denied(words)) => {
+                    BackgroundResult::Failed(words)
+                }
+                Err(AgentToolError::Failed(error)) => {
+                    tracing::error!(
+                        error = error.as_ref() as &(dyn Error + 'static),
+                        "a background question failed"
+                    );
+                    BackgroundResult::Failed("The copy could not answer the question.".to_owned())
+                }
+            },
+            None,
+        )
+        .await
     }
 
     /// Resolve the acting provider for waits and long calls. Fail if the run or binding is gone.

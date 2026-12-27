@@ -39,6 +39,16 @@ export function sessionToolOpen(row: ProjectedTranscriptRow, toggled: boolean): 
   return Boolean(answer) !== toggled;
 }
 
+/** Read a held question only from the task that took this opening. A failed task
+ * stores its own error in full, without the introduction to a successful answer. */
+export function sessionTaskAnswerStart(row: ProjectedTranscriptRow): number | undefined {
+  const start = row.sessionTool?.call?.taskAnswerStart;
+  const task = row.toolResult?.payload?.taskId;
+  if (start === undefined || task === undefined || row.toolHandoff?.taskId !== task)
+    return undefined;
+  return row.toolResult?.failed ? 0 : start;
+}
+
 /** Use the delivery the provider reported even when its tool result arrived later. */
 export function sessionToolReading(
   row: ProjectedTranscriptRow,
@@ -46,9 +56,19 @@ export function sessionToolReading(
   clockLocale?: string,
 ): SessionToolReading {
   const reading = deliveryOf(row, directory, clockLocale);
+  const start = sessionTaskAnswerStart(row);
+  const output = row.content?.status === "available" ? row.content.body : undefined;
+  if (start !== undefined && output && output.length > start) {
+    const newline = output.indexOf("\n", start);
+    return {
+      ...reading,
+      failed: row.toolResult?.failed === true,
+      result: output.slice(start, newline < 0 ? output.length : newline),
+      body: newline < 0 ? "" : output.slice(newline + 1),
+    };
+  }
   // A stop or failure can be the only ending of a waiting call. Preserve any actual reply.
   if (!row.toolResult?.failed || reading.failed || reading.reply) return reading;
-  const output = row.content?.status === "available" ? row.content.body : undefined;
   return { ...reading, failed: true, result: toolResultLine(toolRowHeadingOf(row), output) };
 }
 

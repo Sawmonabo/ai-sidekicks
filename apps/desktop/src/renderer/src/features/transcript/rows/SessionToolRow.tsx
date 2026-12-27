@@ -1,3 +1,5 @@
+import { useContext } from "react";
+import { RefusalError } from "#renderer/lib/refusal/contract.js";
 import { Chip } from "#renderer/components/Chip/Chip.js";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
@@ -5,10 +7,12 @@ import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboard
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { useSessionDirectory } from "#renderer/store/session/directory/useSessionDirectory.js";
+import { FullBodyReadsContext } from "./full-body-reads.js";
+import { ToolOutput } from "./bodies/ToolOutput.js";
 import { OutputHeightCut } from "./bodies/OutputHeightCut.js";
 import type { ToolRowProps } from "./card-props.js";
 import { useClippedSubject } from "./hooks/useClippedSubject.js";
-import { sessionToolOpen, sessionToolReading } from "./session-tool.js";
+import { sessionTaskAnswerStart, sessionToolOpen, sessionToolReading } from "./session-tool.js";
 import { toolRowHeadingOf } from "./tool-heading.js";
 import { ToolInput } from "./ToolInput.js";
 import { ToolLine } from "./ToolLine.js";
@@ -32,12 +36,39 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
   const inlineMessage = message !== undefined && message.content?.kind !== "wakeUp";
   const { subjectLine, clipped } = useClippedSubject(subject, inlineMessage);
   const fullRequest = reply && (clipped || reply.request.includes("\n")) ? reply.request : "";
+  const fullReads = useContext(FullBodyReadsContext);
+  const start = sessionTaskAnswerStart(row);
+  const large = start !== undefined && row.content?.status === "large";
+  const unavailable = start !== undefined && row.content?.status === "unavailable" && !failed;
+  const canCopy =
+    row.sessionTool?.call?.taskAnswerStart === undefined ||
+    failed ||
+    (start !== undefined &&
+      (row.content?.status === "available" || (large && fullReads !== undefined)));
   const expandable =
+    large ||
+    unavailable ||
     files.length > 0 ||
     fullRequest !== "" ||
     (body !== "" && (reply !== undefined || !inlineMessage || clipped || body.includes("\n")));
-  const open = (expandable || !!reply) && sessionToolOpen(row, props.density === "collapsed");
+  // A one-line answer has no disclosure. It still owns a copy action.
+  const singleAnswer = word === "SessionAsk" && canCopy && result !== "" && !expandable;
+  const open =
+    singleAnswer ||
+    ((expandable || !!reply) && sessionToolOpen(row, props.density === "collapsed"));
   const copy = useClipboardCopy(() => {
+    if (start !== undefined && row.toolResult) {
+      if (row.content?.status === "available" && row.content.body.length > start) {
+        return { text: row.content.body.slice(start) };
+      }
+      if (large && fullReads) {
+        return fullReads.readFullBody(row.toolResult.id).then((answer) => {
+          if (answer.status === "refused") throw new RefusalError(answer.refusal);
+          if (answer.value.status === "unavailable") throw new Error("Output unavailable");
+          return { text: answer.value.body.slice(start) };
+        });
+      }
+    }
     if (reply) return { text: [reply.firstLine, body].filter(Boolean).join("\n") };
     const includesFirstLine =
       failed || word === "SessionRead" || word === "SessionAsk" || word === "SessionWait";
@@ -63,7 +94,16 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
       onToggle={expandable ? props.onDensityToggle : undefined}
       result={result}
     >
-      {body === "" ? null : (
+      {large || unavailable ? (
+        <ToolOutput
+          content={row.content}
+          sourceId={row.id}
+          largeBodyId={row.toolResult?.id}
+          footnotes={props.footnotes}
+          label="Answer"
+          opening={props.outputOpening}
+        />
+      ) : body === "" ? null : (
         <OutputHeightCut
           opening={props.outputOpening}
           rowKey={row.id}
@@ -80,7 +120,7 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
           ))}
         </div>
       )}
-      <CopyButton look="action" label="Copy output" clipboardCopy={copy} />
+      {canCopy ? <CopyButton look="action" label="Copy output" clipboardCopy={copy} /> : null}
     </ToolLine>
   );
 }

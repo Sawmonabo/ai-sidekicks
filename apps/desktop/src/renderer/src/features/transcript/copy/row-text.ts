@@ -24,7 +24,11 @@ import { UNREAD_BODY_TITLE } from "../rows/bodies/MachineBody.js";
 import { UNAVAILABLE_BODY_TITLE } from "../rows/bodies/UnavailableBody.js";
 import { classifyTranscriptRow, isFoldableCall } from "../rows/kind.js";
 import { type TranscriptRowDensity } from "../rows/renderer.js";
-import { sessionToolReading, sessionToolOpen } from "../rows/session-tool.js";
+import {
+  sessionTaskAnswerStart,
+  sessionToolReading,
+  sessionToolOpen,
+} from "../rows/session-tool.js";
 import {
   isShortToolOutput,
   allowsToolOutput,
@@ -105,6 +109,11 @@ export function readRowBodyText(
   const body = rowBodyOf(toolRow, sources);
   if (body === undefined) {
     return undefined;
+  }
+  const start = sessionTaskAnswerStart(toolRow);
+  if (start !== undefined) {
+    const content = loggedContentOf(toolRow, sources);
+    return content?.status === "available" ? content.body.slice(start) : undefined;
   }
   const output = withoutResidualEscapesInPieces(toolOutputOf(body, toolRow, sources), sources.view);
   return output instanceof Promise ? output.then((stripped) => stripped.text) : output.text;
@@ -215,8 +224,9 @@ function readToolRowText(
   sources: RowTextSources,
 ): SelectedPart | Promise<SelectedPart> {
   if (row.sessionTool !== undefined) {
+    const content = loggedContentOf(row, sources);
     const { word, subject, result, failed, body, files } = sessionToolReading(
-      row,
+      content === undefined ? row : { ...row, content },
       sources.directory,
       sources.clockLocale,
     );
@@ -315,7 +325,13 @@ function rowBodyOf(row: ProjectedTranscriptRow, sources: RowBodySources): RowBod
         : { from: "drawing", text: drawn.text, flavor: drawn.flavor };
     }
     case "tool-call": {
-      if (row.sessionTool || !allowsToolOutput(row)) return undefined;
+      if (row.sessionTool) {
+        return sessionTaskAnswerStart(row) !== undefined &&
+          sessionToolOpen(row, sources.densityOf(row.id) === "collapsed")
+          ? { from: "log" }
+          : undefined;
+      }
+      if (!allowsToolOutput(row)) return undefined;
       const liveText = sources.reveal.publishedTextFor(row.id);
       if (!liveText && toolRowHeadingOf(row).outputId === undefined) return undefined;
       const isOpen =

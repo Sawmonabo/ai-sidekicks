@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::provider::tool_call::ToolCallId;
 use crate::run::id::RunId;
 use crate::typescript::{Definition, TypeScriptModule};
+use crate::wire::integer::SafeInt;
 
 /// The visible input and outcome of one session tool, matched to its provider call by id.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -35,6 +36,15 @@ pub struct SessionToolUpdatedPayload {
     )]
     #[schemars(with = "String")]
     pub body: Option<String>,
+    /// Start of a background question's answer in its successful task output, in UTF-16
+    /// code units. The provider-facing introduction stays in the stored tool result.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<0>")]
+    pub task_answer_start: Option<SafeInt<0>>,
     /// Whether the outcome is a failure.
     pub failed: bool,
 }

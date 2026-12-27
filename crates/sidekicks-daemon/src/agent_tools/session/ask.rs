@@ -5,6 +5,7 @@ use std::sync::Arc;
 use sidekicks_agent::tools::session::ask::{SessionAskArguments, SessionAskResult, not_asked_self};
 use sidekicks_contracts::session::controls::methods::SideQuestionId;
 use sidekicks_contracts::session::links::SessionLinkKind;
+use sidekicks_contracts::session::tool::SessionToolUpdatedPayload;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolSessionLink};
 use sidekicks_provider::driver::session_control::{AskSideQuestionParams, SideQuestionPurpose};
@@ -22,6 +23,7 @@ impl SessionToolExecutor {
         listing: &SessionDirectoryListing,
         request: SessionAskArguments,
         links: &mut Vec<CallbackToolSessionLink>,
+        row: Option<&mut SessionToolUpdatedPayload>,
     ) -> ToolResult {
         let other = listing.resolve(
             call,
@@ -53,6 +55,7 @@ impl SessionToolExecutor {
             )
         };
         let name = other.label();
+        let answer_start = SessionAskResult::answer_start(&name);
         let question = request.question.into_string();
         let cursors = Arc::clone(&self.actions.cursors);
         let invocation = call.clone();
@@ -79,15 +82,28 @@ impl SessionToolExecutor {
             }
             .map_err(tool_error)?
             .ok_or_else(|| AgentToolError::Refused("The copy ended without answering.".into()))?;
-            Ok::<_, AgentToolError>(
-                SessionAskResult {
-                    name,
-                    answer: answer.into_string(),
-                }
-                .to_string(),
-            )
+            Ok::<_, AgentToolError>(SessionAskResult {
+                name,
+                answer: answer.into_string(),
+            })
         };
-        let result = self.actions.tasks.hold_ask(call, caller, ask).await?;
+        let result = match self.actions.tasks.hold_ask(call, caller, ask).await {
+            Ok(answer) => {
+                let answer = answer?;
+                if let Some(row) = row {
+                    super::transcript::record_result(row, &answer.answer);
+                }
+                answer.to_string()
+            }
+            Err(handle) => {
+                // Only the caller receives the handle. The named task already carries the
+                // completion and its content through the original tool row.
+                if let Some(row) = row {
+                    row.task_answer_start = Some(answer_start);
+                }
+                handle
+            }
+        };
         if call.terminal.is_none() && other.has_record {
             links.push(CallbackToolSessionLink {
                 source_session_id: call.session_id,

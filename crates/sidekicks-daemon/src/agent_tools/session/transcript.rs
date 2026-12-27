@@ -39,6 +39,7 @@ impl SessionToolExecutor {
             subject: subject(&call.arguments),
             result: waiting.then(|| "Waiting".to_owned()),
             body: None,
+            task_answer_start: None,
             failed: false,
         };
         self.write_row(call, row.clone()).await?;
@@ -59,24 +60,21 @@ impl SessionToolExecutor {
         row.failed = outcome.is_err();
         let result = match outcome {
             Err(AgentToolError::Failed(_)) => "Failed".into(),
+            // An answer's first line can itself be "Waiting". Only the actual wait
+            // remains open for the separate wake-up event.
+            Ok(_) if tool == ask::DESCRIPTION.name => return self.write_row(call, row).await,
             Ok(_) if row.result.as_deref() == Some("Waiting") => return Ok(()),
-            Ok(_) if row.result.is_some() => return self.write_row(call, row).await,
+            Ok(_) if row.result.is_some() => {
+                return self.write_row(call, row).await;
+            }
             Ok(_) if tool == start::DESCRIPTION.name => "Started".into(),
             Ok(_) if tool == send::DESCRIPTION.name => "Sent".into(),
             Ok(_) if tool == update::DESCRIPTION.name => "Updated".into(),
-            Ok(words) if tool == ask::DESCRIPTION.name => {
-                ask::SessionAskResult::visible_answer(words).to_owned()
-            }
             Ok(words) | Err(AgentToolError::Refused(words) | AgentToolError::Denied(words)) => {
                 words.clone()
             }
         };
-        if let Some((first, rest)) = result.split_once('\n') {
-            row.result = Some(first.to_owned());
-            row.body = Some(rest.to_owned());
-        } else {
-            row.result = Some(result);
-        }
+        record_result(&mut row, &result);
         self.write_row(call, row).await
     }
 
@@ -99,6 +97,16 @@ impl SessionToolExecutor {
             )
             .await?;
         Ok(())
+    }
+}
+
+/// The first line remains visible while the rest can be opened and copied.
+pub(super) fn record_result(row: &mut SessionToolUpdatedPayload, result: &str) {
+    if let Some((first, rest)) = result.split_once('\n') {
+        row.result = Some(first.to_owned());
+        row.body = Some(rest.to_owned());
+    } else {
+        row.result = Some(result.to_owned());
     }
 }
 
