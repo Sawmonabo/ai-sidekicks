@@ -243,14 +243,10 @@ export class HostedPage {
     return this.#streamedSignIn;
   }
 
-  public async prepareStreamedSignIn(): Promise<void> {
-    this.#streamedSignIn = true;
-    await this.ready;
-  }
-
-  public async signIn(origin: string): Promise<void> {
-    await this.ready;
-    await this.contents.loadURL(origin);
+  /** The page stays blank until the service owns its debugger and origin history. */
+  public prepareSignIn(streamed: boolean): void {
+    this.#streamedSignIn = streamed;
+    if (streamed) return;
     if (this.#signIn !== undefined) {
       this.#signIn.focus();
       return;

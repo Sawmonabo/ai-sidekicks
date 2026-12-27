@@ -369,27 +369,38 @@ pub(crate) fn replace(tab: &mut PreviewPage, mut opening: PreviewPage) {
 }
 
 impl Page {
-    /// Collects only origins, including frames outside the page's own origin.
+    /// Read the browser's current keys, including out-of-process frames. A frame's URL
+    /// alone cannot tell whether its data belongs to this origin or a partition.
     pub(crate) async fn origins(&self) -> Result<Vec<Visit>> {
-        let tree = self.send("Page.getFrameTree", json!({})).await?;
-        let mut frames = vec![(&tree["frameTree"], true)];
         let mut origins = Vec::new();
-        while let Some((frame, top_level)) = frames.pop() {
-            if frame["frame"].get("unreachableUrl").is_none()
-                && let Some(url) = frame["frame"]["url"].as_str()
-                && let Ok(url) = Url::parse(url)
-                && web_address_fault(&url).is_none()
-                && let Some(origin) = SiteOrigin::new(url.origin().ascii_serialization())
-            {
-                origins.push(Visit { origin, top_level });
-            }
-            if let Some(children) = frame["childFrames"].as_array() {
-                frames.extend(children.iter().map(|child| (child, false)));
+        for frame in self.snapshots().pending_frames() {
+            let response = self
+                .send("Storage.getStorageKeyForFrame", json!({"frameId":frame}))
+                .await;
+            let reply = match response {
+                Ok(reply) => reply,
+                Err(error) => {
+                    // Opaque frames have no serializable key and a child can disappear mid-read.
+                    tracing::debug!(error = error.as_ref(), "No storage key for this frame");
+                    continue;
+                }
+            };
+            let key = field(&reply, "storageKey")?;
+            let (origin, partition) = if let Some((origin, _)) = key.split_once("/^") {
+                (origin, Some(key.to_owned()))
+            } else if let Some(origin) = key.strip_suffix('/') {
+                (origin, None)
+            } else {
+                continue;
+            };
+            if let Some(origin) = SiteOrigin::new(origin.to_owned()) {
+                origins.push(Visit {
+                    origin,
+                    first_party: partition.is_none(),
+                    partition,
+                });
             }
         }
-        // Stable ordering keeps the main frame if its origin occurs again in a child.
-        origins.sort_by(|a, b| a.origin.as_str().cmp(b.origin.as_str()));
-        origins.dedup_by(|a, b| a.origin == b.origin);
         Ok(origins)
     }
 }

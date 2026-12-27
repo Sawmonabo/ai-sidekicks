@@ -18,6 +18,7 @@ export interface DesktopInstall {
   >;
   readonly link: DaemonLink;
   readonly saveWindows: IdleRestart["saveWindows"];
+  readonly closePreview: () => Promise<void>;
   readonly beforeQuit: () => void;
 }
 
@@ -37,6 +38,7 @@ export async function installRelease(
     if (recovery && copyId && !(await recovery.keepPreviousInstall(copyId))) {
       await saveRecord(folder, { ...record, install }, system);
     }
+    await desktop.closePreview();
     await handOff(feed, desktop);
   } catch (failure) {
     try {

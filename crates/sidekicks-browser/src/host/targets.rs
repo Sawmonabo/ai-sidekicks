@@ -60,7 +60,7 @@ impl<L: PageLink + 'static> Browser<L> {
             Some(
                 self.inner
                     .browsers
-                    .connection(sandboxed, Some(session.id))
+                    .connection(sandboxed, Some(session.id), &lifetime)
                     .await?,
             )
         } else {

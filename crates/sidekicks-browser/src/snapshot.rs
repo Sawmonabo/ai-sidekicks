@@ -62,6 +62,7 @@ struct FrameTree {
 
 #[derive(Default)]
 struct Frame {
+    storage_pending: bool,
     parent: Option<String>,
     seq: u64,
     session: String,
@@ -135,6 +136,7 @@ impl FrameTree {
         }
         let frame = self.frame(id, session, main);
         frame.reset(session, None);
+        frame.storage_pending = true;
         if let Some(parent) = page["parentId"].as_str() {
             frame.parent = Some(parent.to_owned());
         }
@@ -162,6 +164,17 @@ impl FrameTree {
 }
 
 impl Snapshots {
+    /// Only newly committed documents need keys. A title or favicon change is not a visit.
+    pub(crate) fn pending_frames(&self) -> Vec<String> {
+        let mut pending = Vec::new();
+        for (id, frame) in &mut lock(&self.frames).frames {
+            if std::mem::take(&mut frame.storage_pending) {
+                pending.push(id.clone());
+            }
+        }
+        pending
+    }
+
     /// Browser-wide download events carry a frame id, including for cross-site frames.
     pub(crate) fn contains(&self, frame: &str) -> bool {
         lock(&self.frames).frames.contains_key(frame)
@@ -188,7 +201,9 @@ impl Snapshots {
                     params["targetInfo"]["targetId"].as_str(),
                     params["sessionId"].as_str(),
                 ) {
-                    tree.frame(id, session, false).reset(child, None);
+                    let frame = tree.frame(id, session, false);
+                    frame.reset(child, None);
+                    frame.storage_pending = true;
                 }
             }
             "Target.detachedFromTarget" => {

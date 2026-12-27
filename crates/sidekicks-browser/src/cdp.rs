@@ -26,7 +26,8 @@ pub(crate) use children::SignInTarget;
 
 /// A browser operation can fail at either host, in transit or in the page itself.
 pub type Result<T> = std::result::Result<T, sidekicks_workflow::engine::ports::PortError>;
-const PIPE_MESSAGE_LIMIT: usize = 100 * 1024 * 1024;
+/// Chromium bounds a single DevTools message to this many bytes.
+pub(crate) const PIPE_MESSAGE_LIMIT: usize = 100 * 1024 * 1024;
 /// Upper bound for a debugger operation and its completion event.
 pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 type Reply = std::result::Result<Box<RawValue>, String>;
@@ -275,6 +276,9 @@ impl Routing {
                             error = error.as_ref(),
                             "Could not prepare the child debugger"
                         );
+                    }
+                    if !worker {
+                        signals.changed.send_modify(|_| {});
                     }
                     let initialized = if worker {
                         signals.events.install_network(&connection, &child).await

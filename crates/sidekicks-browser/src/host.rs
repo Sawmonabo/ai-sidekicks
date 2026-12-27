@@ -677,6 +677,7 @@ impl<L: PageLink + 'static> Browser<L> {
         let events = Arc::downgrade(page.events());
         tokio::spawn(async move {
             let mut detached = 0;
+            changes.mark_changed();
             while changes.changed().await.is_ok() {
                 let (Some(runtime), Some(session)) = (runtime.upgrade(), session.upgrade()) else {
                     break;
@@ -714,6 +715,12 @@ impl<L: PageLink + 'static> Browser<L> {
                         );
                     }
                 }
+                let browser = Browser {
+                    inner: Arc::clone(&runtime),
+                };
+                if let Err(error) = browser.record_origins(view).await {
+                    tracing::warn!(error = error.as_ref(), "Couldn't keep the page's site list");
+                }
                 let previous = frame.pages[at].load_state;
                 if matches!(previous, PreviewPageLoadState::Failed {}) {
                     continue;
@@ -728,16 +735,6 @@ impl<L: PageLink + 'static> Browser<L> {
                     continue;
                 }
                 view.page.refresh_icon(&mut frame.pages[at]).await;
-                if let Err(error) = async {
-                    runtime
-                        .pages
-                        .visit(&view.page.connection.profile, view.page.origins().await?)
-                        .await
-                }
-                .await
-                {
-                    tracing::warn!(error = error.as_ref(), "Couldn't keep the page's site list");
-                }
                 if frame != session.list() {
                     // A registration arriving during loading was not yet available to the
                     // agent. Re-list after the active tab's committed readiness changes.

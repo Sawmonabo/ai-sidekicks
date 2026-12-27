@@ -48,7 +48,7 @@ export class PreviewPages implements BrowserPlacementBridge {
       if (this.#client) {
         this.#client = undefined;
         for (const page of this.#pages.values()) {
-          if (page.streamedSignIn) this.#discard(page);
+          if (page.sessionId === undefined) this.#discard(page);
           else page.debugger.disconnect();
         }
       }
@@ -117,12 +117,18 @@ export class PreviewPages implements BrowserPlacementBridge {
     if (this.#client === client) page.reportVisibility();
   }
 
-  public async carry(): Promise<void> {
+  /** Return any destructive work to the successful quit, since saving can be canceled. */
+  public async carry(): Promise<(() => Promise<void>) | undefined> {
     const partition = this.#partition;
     if (!partition) return;
-    if (partition.isPersistent()) {
-      await this.#client?.call("preview.page.siteData.carry", {});
-    } else await forgetSavedSites();
+    if (!partition.isPersistent()) return forgetSavedSites;
+    const client = this.#client;
+    if (!client) return;
+    const { settings } = await client.call("machine.settings.read", {});
+    if (client !== this.#client) throw new Error("Preview disconnected while saving.");
+    if (!settings.rememberSiteData) return forgetSavedSites;
+    await client.call("preview.page.siteData.carry", {});
+    return undefined;
   }
 
   public async answer(request: PageHostRequest): Promise<PageHostReply> {
@@ -164,12 +170,15 @@ export class PreviewPages implements BrowserPlacementBridge {
         return { closed: true };
       }
       case "preview.signInPage.open": {
-        const { pageId, origin } = request.params;
+        const { pageId, streamed } = request.params;
         const page = this.#open(partition, pageId, undefined);
         try {
-          if (request.params.streamed) await page.prepareStreamedSignIn();
-          else await page.signIn(origin);
+          await page.ready;
           await this.#report(page, client);
+          if (this.#client !== client || this.#pages.get(pageId) !== page)
+            throw new Error("The sign-in page closed.");
+          // The service attaches the redirect observer before the first navigation.
+          page.prepareSignIn(streamed);
           return { received: true };
         } catch (error) {
           this.#discard(page);
@@ -206,7 +215,11 @@ export class PreviewPages implements BrowserPlacementBridge {
       }
       case "preview.page.siteData.clear": {
         const { origins } = request.params;
-        await partition.clearData(origins === undefined ? undefined : { origins });
+        await partition.clearData(
+          origins === undefined
+            ? undefined
+            : { origins, originMatchingMode: "origin-in-all-contexts" },
+        );
         return { cleared: true };
       }
       default:

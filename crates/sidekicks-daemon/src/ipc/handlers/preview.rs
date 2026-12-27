@@ -200,8 +200,8 @@ pub(crate) fn register(
         let browser = Arc::clone(&browser);
         let host = Arc::clone(&host);
         async move {
-            verify_host(&host, context.transport_id.0)?;
-            browser.carry().await.map_err(failure)
+            let owner = verify_host(&host, context.transport_id.0)?;
+            browser.carry(owner).await.map_err(failure)
         }
         .boxed()
     })?;

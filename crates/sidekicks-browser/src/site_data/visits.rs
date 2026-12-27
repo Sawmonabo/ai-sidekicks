@@ -1,7 +1,8 @@
-//! The origin index includes child frames for listing and clearing. A top-level visit
+//! The origin index includes child frames for listing and clearing. An unpartitioned key
 //! identifies the profile that can export the origin's unpartitioned storage.
 
 use std::borrow::Cow;
+use std::sync::Mutex;
 
 use serde::Serialize;
 use sidekicks_contracts::browser::SiteOrigin;
@@ -12,8 +13,11 @@ use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, json_list_binding, nullable_text_binding, text_binding,
 };
 
+use super::secondary::Baseline;
 use crate::cdp::Result;
-use crate::pages::Store;
+use crate::host::Browser;
+use crate::page_link::PageLink;
+use crate::pages::{LivePage, Store};
 
 pub(super) type Visits = Vec<(SiteOrigin, WireInstant)>;
 
@@ -26,14 +30,14 @@ pub(crate) enum Profile {
     /// A primary browser running with persistence off.
     Ephemeral(String),
     /// A temporary copy for the other sandbox mode.
-    Secondary(String),
+    Secondary(String, Mutex<Baseline>),
 }
 
 impl Profile {
     /// The identity belongs to the actual profile, independent of its sandbox mode.
     pub(crate) fn background(keep: bool, secondary: bool) -> Self {
         if secondary {
-            Self::Secondary(mint_uuid_v7().to_string())
+            Self::Secondary(mint_uuid_v7().to_string(), Mutex::default())
         } else if keep {
             Self::Shared
         } else {
@@ -41,11 +45,19 @@ impl Profile {
         }
     }
 
+    /// A temporary profile is only eligible to return verified changes to its seed.
+    pub(crate) fn secondary(&self) -> Option<&Mutex<Baseline>> {
+        match self {
+            Self::Secondary(_, baseline) => Some(baseline),
+            Self::Desktop | Self::Shared | Self::Ephemeral(_) => None,
+        }
+    }
+
     fn id(&self) -> &str {
         match self {
             Self::Desktop => "desktop",
             Self::Shared => "shared",
-            Self::Ephemeral(id) | Self::Secondary(id) => id,
+            Self::Ephemeral(id) | Self::Secondary(id, _) => id,
         }
     }
 }
@@ -55,17 +67,31 @@ impl Profile {
 pub(crate) struct Visit {
     /// No URL paths, credentials or queries are retained.
     pub(crate) origin: SiteOrigin,
-    /// Only the main document observes this origin as its own site.
-    pub(crate) top_level: bool,
+    /// Chromium reports an unpartitioned key for a first-party document.
+    pub(crate) first_party: bool,
+    /// Keep partitioned keys for removal only, never for exporting unpartitioned data.
+    pub(crate) partition: Option<String>,
 }
 
-impl Visit {
-    /// A committed sign-in document reported by its owning browser.
-    pub(crate) fn top_level(origin: SiteOrigin) -> Self {
-        Self {
-            origin,
-            top_level: true,
+impl<L: PageLink + 'static> Browser<L> {
+    /// Only the registered host can publish visits. Ignore changes from dormant pages.
+    pub(crate) async fn record_origins(&self, view: &LivePage) -> Result<()> {
+        let held = self.inner.data.owner.lock().await;
+        if self.inner.relay.link.transport_id() != view.owner || view.page.connection.closed() {
+            return Ok(());
         }
+        let visits = view.page.origins().await?;
+        if let Some(owner) = view.owner {
+            if *held == Some(owner) {
+                self.inner.pages.visit(&Profile::Desktop, visits).await?;
+            }
+        } else {
+            self.inner
+                .browsers
+                .visit(&view.page.connection, visits)
+                .await?;
+        }
+        Ok(())
     }
 }
 
@@ -75,7 +101,8 @@ impl Store {
         self.writer
             .write(vec![WriteStatement {
                 sql: Cow::Borrowed(
-                    "UPDATE preview_origins SET storage_owner=NULL WHERE storage_owner=@shared",
+                    "UPDATE preview_origins SET storage_owner=NULL
+                     WHERE storage_owner=@shared",
                 ),
                 bindings: StatementBindings::Named(vec![text_binding(
                     "@shared",
@@ -87,24 +114,35 @@ impl Store {
         Ok(())
     }
 
+    /// Settle unchanged as well as changed visits before refreshing a secondary.
+    pub(crate) async fn settled(&self, profile: &Profile) -> Result<()> {
+        self.writer.write(vec![WriteStatement {
+            sql: Cow::Borrowed(
+                "UPDATE preview_origins SET secondary_writer=NULL WHERE secondary_writer=@profile",
+            ),
+            bindings: StatementBindings::Named(vec![text_binding("@profile", profile.id())]),
+            expected_row_count: None,
+        }]).await?;
+        Ok(())
+    }
+
     /// A secondary visit leaves the persistent owner intact until the copy succeeds.
     pub(crate) async fn visit(&self, profile: &Profile, origins: Vec<Visit>) -> Result<()> {
         if origins.is_empty() {
             return Ok(());
         }
-        let secondary = matches!(profile, Profile::Secondary(_));
+        let secondary = profile.secondary().is_some();
         self.writer
             .write(vec![WriteStatement {
                 sql: Cow::Borrowed(
                     "INSERT INTO preview_origins(origin,visited_at,storage_owner,secondary_writer)
                  SELECT value->>'origin',@at,
-                        CASE WHEN value->>'top_level' THEN @owner END,
-                        CASE WHEN value->>'top_level' THEN @secondary END
+                        CASE WHEN value->>'first_party' THEN @owner END,
+                        CASE WHEN value->>'first_party' THEN @secondary END
                  FROM json_each(@origins) WHERE true
                  ON CONFLICT(origin) DO UPDATE SET visited_at=excluded.visited_at,
                     storage_owner=coalesce(excluded.storage_owner,storage_owner),
-                    secondary_writer=CASE WHEN excluded.storage_owner IS NULL
-                        THEN coalesce(excluded.secondary_writer,secondary_writer) END",
+                    secondary_writer=coalesce(excluded.secondary_writer,secondary_writer)",
                 ),
                 bindings: StatementBindings::Named(vec![
                     text_binding("@at", WireInstant::now().as_str()),
@@ -113,28 +151,48 @@ impl Store {
                     nullable_text_binding("@secondary", secondary.then(|| profile.id())),
                 ]),
                 expected_row_count: None,
+            }, WriteStatement {
+                sql: Cow::Borrowed(
+                    "INSERT OR IGNORE INTO preview_partitions(storage_key,origin)
+                     SELECT value->>'partition',value->>'origin' FROM json_each(@origins)
+                     WHERE value->>'partition' IS NOT NULL",
+                ),
+                bindings: StatementBindings::Named(vec![json_list_binding("@origins", &origins)]),
+                expected_row_count: None,
             }])
             .await?;
         Ok(())
     }
 
-    pub(super) async fn visits(
-        &self,
-        profile: Option<&Profile>,
-        target: Option<&Profile>,
-    ) -> Result<Visits> {
+    pub(super) async fn partitions(&self, origins: &[String]) -> Result<Vec<String>> {
+        let origins = serde_json::to_string(origins)?;
+        self.pool
+            .read(ReadLength::Short, move |connection| -> Result<_> {
+                let mut statement = connection.prepare(
+                    "SELECT storage_key FROM preview_partitions
+                 WHERE origin IN (SELECT value FROM json_each(?1))",
+                )?;
+                let mut rows = statement.query([origins])?;
+                let mut keys = Vec::new();
+                while let Some(row) = rows.next()? {
+                    keys.push(row.get(0)?);
+                }
+                Ok(keys)
+            })
+            .await
+    }
+
+    pub(super) async fn visits(&self, profile: Option<&Profile>) -> Result<Visits> {
         let owner = profile.map(|profile| profile.id().to_owned());
-        // Reopening a sign-in must not seed over this secondary's own pending edits.
-        let pending = target.map(|profile| profile.id().to_owned());
         self.pool
             .read(ReadLength::Short, move |connection| -> Result<_> {
                 let mut statement = connection.prepare(
                     "SELECT origin,visited_at FROM preview_origins
-                     WHERE (?1 IS NULL OR storage_owner=?1 OR secondary_writer=?1)
-                       AND (?2 IS NULL OR secondary_writer IS NOT ?2)
+                     WHERE (?1 IS NULL OR storage_owner=?1 OR secondary_writer=?1
+                               OR (?1='desktop' AND desktop_copy))
                      ORDER BY visited_at DESC",
                 )?;
-                let mut rows = statement.query([owner, pending])?;
+                let mut rows = statement.query([owner])?;
                 let mut visits = Vec::new();
                 while let Some(row) = rows.next()? {
                     visits.push((
@@ -147,22 +205,24 @@ impl Store {
             .await
     }
 
-    /// A fresh sandbox copy alone cannot write back. Other handoffs commit together,
-    /// provided no later visit or clear superseded the captured set.
+    /// Only a visit can make a temporary copy eligible to return. Keep that marker until the
+    /// sandbox is settled because an open tab can keep writing after a sign-in closes.
     pub(super) async fn transferred(
         &self,
         visits: &Visits,
         source: &Profile,
         target: &Profile,
     ) -> Result<()> {
-        if matches!(target, Profile::Secondary(_)) {
+        if target.secondary().is_some() || visits.is_empty() {
             return Ok(());
         }
         self.writer
             .write(vec![WriteStatement {
                 sql: Cow::Borrowed(
-                    "UPDATE preview_origins SET storage_owner=@target, secondary_writer=NULL
-                 WHERE (storage_owner=@source OR secondary_writer=@source)
+                    "UPDATE preview_origins SET storage_owner=@target,
+                    desktop_copy=(@source='desktop')
+                 WHERE (storage_owner=@source OR secondary_writer=@source
+                     OR (@source='desktop' AND desktop_copy))
                  AND (origin,visited_at) IN (
                      SELECT value->>0,value->>1 FROM json_each(@visits)
                  )",

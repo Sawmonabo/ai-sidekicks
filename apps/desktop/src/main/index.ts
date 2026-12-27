@@ -587,10 +587,25 @@ function startApplication(
       if (fixtureLaunch === undefined) {
         const stopRetention = followLogRetention(daemonLink, log);
         let handedToInstaller = false;
-        const saveWindows = (signal: AbortSignal, forUpdate = true): Promise<() => void> =>
-          openWindows.prepareClose(signal, forUpdate, helperProcess.flushWaitMs || 5_000, () =>
-            previewPages.carry(),
+        let clearPreview: (() => Promise<void>) | undefined;
+        const saveWindows = async (signal: AbortSignal, forUpdate = true): Promise<() => void> => {
+          let clear: Awaited<ReturnType<typeof previewPages.carry>>;
+          const release = await openWindows.prepareClose(
+            signal,
+            forUpdate,
+            helperProcess.flushWaitMs || 5_000,
+            async () => {
+              clear = await previewPages.carry();
+            },
           );
+          // Only this completed save can schedule an erase. A timed-out carry may
+          // still be finishing after the windows have resumed editing.
+          clearPreview = clear;
+          return () => {
+            clearPreview = undefined;
+            release();
+          };
+        };
         const stopFollowing = (): void => {
           helperProcess.linkedAttention = undefined;
           notifications.dispose();
@@ -600,6 +615,9 @@ function startApplication(
           supervisor,
           link: daemonLink,
           saveWindows,
+          closePreview: async () => {
+            await clearPreview?.();
+          },
           beforeQuit: () => {
             handedToInstaller = true;
             stopFollowing();
@@ -617,7 +635,13 @@ function startApplication(
           {
             prepare: async () => {
               updates.cancelRestart();
-              await saveWindows(new AbortController().signal, false);
+              const release = await saveWindows(new AbortController().signal, false);
+              try {
+                await clearPreview?.();
+              } catch (error) {
+                release();
+                throw error;
+              }
             },
             handedToInstaller: () => handedToInstaller,
             flushWaitMs: () => helperProcess.flushWaitMs,
