@@ -71,9 +71,10 @@ const PRELOAD_NAMESPACES = Object.keys(PRELOAD_NAMESPACE_PRESENCE);
  * Command contributions read the host before React mounts. Preload publishes main's platform
  * synchronously, including for fixture launches. A browser client uses its own keyboard.
  */
-export const HOST_KEYBOARD_CONVENTION: KeyboardConvention = selectKeyboardConvention(
-  readInstalledBridge()?.app.platform ?? readBrowserPlatform(),
-);
+export const HOST_PLATFORM: SupportedPlatform =
+  readInstalledBridge()?.app.platform ?? readBrowserPlatform();
+/** Shortcuts always belong to the device under the person's hands. */
+export const HOST_KEYBOARD_CONVENTION: KeyboardConvention = selectKeyboardConvention(HOST_PLATFORM);
 
 function readBrowserPlatform(): SupportedPlatform {
   if (typeof navigator !== "object") return "linux";

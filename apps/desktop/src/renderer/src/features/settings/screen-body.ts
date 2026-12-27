@@ -22,6 +22,6 @@ import { SettingsScreen } from "./SettingsScreen.js";
  * a render body.
  */
 export function Body(context: ScreenContext): React.ReactNode {
-  const [pages] = useState(() => composeSettingsPages(context.bridge.app.hostWords));
+  const [pages] = useState(() => composeSettingsPages(context.bridge));
   return createElement(SettingsScreen, { context, pages });
 }

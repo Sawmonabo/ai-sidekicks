@@ -15,7 +15,12 @@ import { runningChildrenWords } from "#renderer/lib/child-run-words.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { formatChordForPlatform } from "#renderer/lib/chord/format.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
-import type { ServiceBootStage } from "#renderer/store/window/main-process-state.js";
+import type { MainProcessState } from "#shared/daemon/status-topic.js";
+import { useMachineName } from "#renderer/services/platform/hooks/useMachineName.js";
+import {
+  remoteConnectionWords,
+  type ServiceBootStage,
+} from "#renderer/store/window/main-process-state.js";
 import { WorkingIndicator } from "#renderer/components/WorkingIndicator/WorkingIndicator.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useBindComposerControls } from "#renderer/hooks/useComposerControls.js";
@@ -117,6 +122,12 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
       (stream, refusal) => setFailures((current) => ({ ...current, [stream]: refusal })),
     );
   }, [bridge, sessionId, wireRun, active]);
+  const remote = props.remote;
+  const machine = useMachineName(remote ? bridge.web : undefined);
+  const readOnly =
+    remote?.state === "machineBehind" || remote?.state === "clientBehind"
+      ? remoteConnectionWords(remote.state, machine)
+      : undefined;
   const offline = props.connectionStage !== undefined && props.connectionStage !== "answered";
   const available =
     !offline &&
@@ -153,12 +164,15 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
         bridge={bridge}
         start={active && !stopped ? start : undefined}
         canRetry={props.connectionStage === "notAnswering"}
+        remote={remote}
+        machine={machine}
       />
     );
   }
   if (props.confirmation) return props.confirmation;
   if (
     activity === undefined &&
+    readOnly === undefined &&
     !isChild &&
     props.switchingTo === undefined &&
     !props.questionCount &&
@@ -169,6 +183,7 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
   return (
     <>
       <div className="meridian-working-line" data-stopped={stopped || undefined}>
+        {readOnly && <span>{readOnly}</span>}
         {activity === undefined ? null : (
           <span className="meridian-composer-activity">
             <WorkingIndicator isPaused={stopped} />
@@ -284,6 +299,7 @@ interface WorkingLineProps {
   readonly isChild?: boolean;
   readonly childName?: string | undefined;
   readonly connectionStage?: ServiceBootStage;
+  readonly remote?: MainProcessState["remote"];
   readonly state: RunState | undefined;
   readonly turnId?: string | undefined;
   readonly startedAt: string | undefined;
@@ -379,28 +395,37 @@ function ConnectionLine(props: {
   readonly bridge: PlatformBridge;
   readonly start: number | undefined;
   readonly canRetry: boolean;
+  readonly machine: string;
+  readonly remote: MainProcessState["remote"];
 }): React.JSX.Element {
   const retry = useDaemonStartAction(props.bridge.daemon.requestStart);
   const [failure, setFailure] = useState<Refusal>();
-  const status = props.canRetry ? "Not connected" : "Reconnecting…";
+  const { remote, machine } = props;
+  const action = remote ? remoteConnectionWords(remote.state, machine) : "Connection lost";
+  const retrying = remote?.retrying ?? !props.canRetry;
+  const status = retrying
+    ? "Reconnecting…"
+    : remote && remote.state !== "offline"
+      ? undefined
+      : "Not connected";
   return (
     <>
       <AnnouncedLine
         element="div"
         className="meridian-working-line meridian-working-line--disconnected"
-        words={`Connection lost · ${status}`}
+        words={status ? `${action} · ${status}` : action}
         politeness="assertive"
       >
         <span className="meridian-composer-activity">
-          <WorkingIndicator isPaused={props.canRetry} />
-          <span className="meridian-working-line__action">Connection lost</span>
+          <WorkingIndicator isPaused={!retrying} />
+          <span className="meridian-working-line__action">{action}</span>
         </span>
         {props.start === undefined ? null : <Elapsed start={props.start} stopped={false} />}
-        <span>{status}</span>
+        {status && <span>{status}</span>}
         {props.canRetry ? (
           <span className="meridian-composer-retry">
             <TryAgainButton
-              word="Retry"
+              word={remote?.state === "displaced" ? "Connect here" : "Retry"}
               onPress={() => {
                 setFailure(undefined);
                 void retry().catch((error: unknown) => {

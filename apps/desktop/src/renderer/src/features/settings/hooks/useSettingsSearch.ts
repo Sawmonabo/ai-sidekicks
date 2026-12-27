@@ -17,6 +17,7 @@ import { ProviderSectionsContext } from "#renderer/store/providers/hooks/useProv
 import { updateControlFor } from "../pages/general/controls.js";
 import { resetShortcutsControl } from "../pages/keyboard/controls.js";
 import { useKeyboardRows } from "../pages/keyboard/hooks/useKeyboardRows.js";
+import { deviceControlList } from "../pages/devices/controls.js";
 import { projectControlList } from "../pages/projects/controls.js";
 import { providerControlsFor } from "../pages/providers/targets.js";
 import type { SettingsPageRegistry } from "../pages/registry.js";
@@ -43,6 +44,7 @@ export function useSettingsSearch(
     updateReading,
   }: Pick<ScreenContext, "bridge" | "hasServiceAnswered" | "updateReading">,
   openHit: (hit: SettingsSearchHit) => void,
+  webMachineName: string | undefined,
 ): SettingsSearch {
   const [query, changeQuery] = useState("");
   const [highlight, setHighlight] = useState<SettingsSearchHit>();
@@ -51,7 +53,7 @@ export function useSettingsSearch(
   const clock = useBridgeClock();
   const providers = useContext(ProviderSectionsContext)?.state;
   const enabled = isSearching && hasServiceAnswered;
-  const update = enabled ? updateControlFor(updateReading.reading) : undefined;
+  const update = enabled && updateReading ? updateControlFor(updateReading.reading) : undefined;
   const { changedRows } = useKeyboardRows(enabled && !!pages.descriptorFor("keyboard"));
   const reset = useMemo(() => resetShortcutsControl(changedRows.length), [changedRows.length]);
   const sections =
@@ -70,9 +72,10 @@ export function useSettingsSearch(
         general: update ? [update] : [],
         keyboard: reset ? [reset] : [],
         providers: sections ? providerControlsFor(sections, accounts) : [],
-        projects: projectControlList(projects),
+        projects: projectControlList(projects, bridge.native.openInEditor !== undefined),
+        devices: webMachineName === undefined ? [] : deviceControlList(bridge),
       }),
-    [accounts, pages, projects, sections, update, reset],
+    [accounts, bridge, pages, projects, sections, update, reset, webMachineName],
   );
   // The matcher can become ready after the list opens. Keep a moved highlight on the same
   // destination through rescoring and through late project or account arrivals.

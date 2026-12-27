@@ -6,15 +6,17 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { PreferenceRow } from "#renderer/features/settings/components/PreferenceRow.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
-import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { eraseWarnings } from "#shared/daemon/erase.js";
 import { RUNTIME_CONTROLS } from "../controls.js";
 import { useDataExport } from "./hooks/useDataExport.js";
 import { DeleteConfirm } from "#renderer/features/settings/components/DeleteConfirm.js";
 
 /** The service answers before shutdown. Show every exception until the app starts fresh. */
-export function EraseBlock(): ReactNode {
-  const bridge = usePlatformBridge();
+export function EraseBlock({
+  eraseAll,
+}: {
+  readonly eraseAll: () => Promise<DaemonDataEraseResponse>;
+}): ReactNode {
   const { isRunning, pending } = useDataExport();
   const exporting = isRunning || pending === "choosing";
   const [confirming, setConfirming] = useState(false);
@@ -26,7 +28,7 @@ export function EraseBlock(): ReactNode {
     setConfirming(false);
     setErasing(true);
     try {
-      setResult(await bridge.daemon.requestErase());
+      setResult(await eraseAll());
     } catch (error) {
       setFailure(coerceToRefusal(error, "erase", "erase-failed"));
       setErasing(false);

@@ -19,7 +19,12 @@ import { useMachineSettings } from "#renderer/services/machine-settings/hooks/us
 import { useSettingsFileLoadingDelay } from "../../hooks/useSettingsFileLoadingDelay.js";
 import type { SettingsPageContext } from "../../types.js";
 import { CommitTextModelRow } from "./commit-text/CommitTextModelRow.js";
-import { descriptionLinesOf, GENERAL_CONTROLS, keepAwakeControlOn } from "./controls.js";
+import {
+  crashReportsControl,
+  descriptionLinesOf,
+  GENERAL_CONTROLS,
+  keepAwakeControlOn,
+} from "./controls.js";
 import { EditorChoiceRow } from "./editor/EditorChoiceRow.js";
 import { useProviderModelList, type ProviderModelList } from "./hooks/useProviderModelList.js";
 import { UpdatesBlock } from "./updates/UpdatesBlock.js";
@@ -37,7 +42,8 @@ export function GeneralPage(props: { readonly context: SettingsPageContext }): R
   const isPastLoadingDelay = useSettingsFileLoadingDelay(preferences.snapshot, clock);
   const { settings } = preferences;
   const modelList = useProviderModelList(bridge, clock, settings.commitTextModel);
-  const keepAwakeControl = keepAwakeControlOn(app.hostWords);
+  const keepAwakeControl = keepAwakeControlOn(bridge);
+  const crashReports = crashReportsControl(bridge);
   return (
     <div className="meridian-settings-page">
       <dl className="meridian-settings-page__facts meridian-settings-page__facts--install">
@@ -47,28 +53,34 @@ export function GeneralPage(props: { readonly context: SettingsPageContext }): R
         <SettingsFact control={GENERAL_CONTROLS.platform}>
           <WireFigure value={app.platform} />
         </SettingsFact>
-        <SettingsFact control={GENERAL_CONTROLS.architecture}>
-          <WireFigure value={app.arch} />
-        </SettingsFact>
+        {app.arch !== undefined && (
+          <SettingsFact control={GENERAL_CONTROLS.architecture}>
+            <WireFigure value={app.arch} />
+          </SettingsFact>
+        )}
         <SettingsFact control={GENERAL_CONTROLS.language}>
           <WireFigure value={app.locale} />
         </SettingsFact>
       </dl>
-      <UpdatesBlock
-        navigation={props.context.navigation}
-        reading={updateReading.reading}
-        onReadAgain={updateReading.readAgain}
-        runningVersion={app.version}
-        updater={bridge.update}
-        preferences={preferences}
-        isPastLoadingDelay={isPastLoadingDelay}
-      />
+      {bridge.update && updateReading ? (
+        <UpdatesBlock
+          navigation={props.context.navigation}
+          reading={updateReading.reading}
+          onReadAgain={updateReading.readAgain}
+          runningVersion={app.version}
+          updater={bridge.update}
+          preferences={preferences}
+          isPastLoadingDelay={isPastLoadingDelay}
+        />
+      ) : (
+        <UpdatesBlock preferences={preferences} isPastLoadingDelay={isPastLoadingDelay} />
+      )}
       <section className="meridian-settings-page__block">
         <MachineSettingSwitchRow
           preferences={preferences}
           member="keepCrashReports"
-          control={GENERAL_CONTROLS.keepCrashReports}
-          descriptionLines={descriptionLinesOf(GENERAL_CONTROLS.keepCrashReports)}
+          control={crashReports}
+          descriptionLines={descriptionLinesOf(crashReports)}
           isPastLoadingDelay={isPastLoadingDelay}
         />
       </section>

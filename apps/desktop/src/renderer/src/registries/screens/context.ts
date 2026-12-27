@@ -44,5 +44,5 @@ export interface ScreenContext {
   /** The shared window appearance and its controls, including choices from the View menu. */
   readonly appearance: AppearanceClient;
   /** The shared updater reading behind every window's Settings dot and update controls. */
-  readonly updateReading: UpdateReadingBinding;
+  readonly updateReading: UpdateReadingBinding | undefined;
 }

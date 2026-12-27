@@ -1,0 +1,16 @@
+.meridian-machine-switch {
+  align-self: stretch;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  margin: var(--meridian-space-2) var(--meridian-space-3) 0;
+  padding: var(--meridian-space-1) var(--meridian-space-2);
+  background: var(--meridian-ground);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-md);
+  color: var(--meridian-text);
+  font: inherit;
+  text-overflow: ellipsis;
+}
+.meridian-machine-switch:focus-visible {
+  outline: var(--meridian-leading-edge) solid var(--meridian-focus);
+}

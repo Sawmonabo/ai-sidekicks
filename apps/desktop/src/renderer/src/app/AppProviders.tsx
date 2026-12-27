@@ -10,6 +10,7 @@
 
 import { useInsertionEffect } from "react";
 import { PlatformBridgeProvider } from "#renderer/services/platform/PlatformBridgeProvider.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { BridgeComposition } from "#renderer/services/platform/bridge-context.js";
 import { RealClock } from "#renderer/lib/clock.js";
 import { windowDiagnosticCapture } from "#renderer/lib/diagnostic-capture/capture.js";
@@ -53,6 +54,7 @@ registerFeatureContributions({
 export interface AppProvidersProps {
   /** How to build the bridge. Absent, the console document reads the preload. */
   readonly composition?: BridgeComposition;
+  readonly bridge?: PlatformBridge;
   /** How the console document opens a window a person sees. */
   readonly openWindow: WindowOpener;
   readonly frames: OpenWindowFrames;
@@ -71,6 +73,7 @@ export function AppProviders(props: AppProvidersProps): React.JSX.Element {
   }, []);
   return (
     <PlatformBridgeProvider
+      {...(props.bridge && { bridge: props.bridge })}
       {...(props.composition === undefined ? {} : { composition: props.composition })}
       frames={frames}
       clockToRebind={tripwireRouteClock}

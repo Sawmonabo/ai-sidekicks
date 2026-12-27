@@ -17,9 +17,11 @@ export type WindowRestoreMembers = Pick<
  * main a safe start ended, which rejects with main's refusal.
  */
 export function useWindowRestore(
-  members: WindowRestoreMembers,
+  members: Partial<WindowRestoreMembers>,
   reopen: (windowId: string) => void,
 ): () => Promise<void> {
-  useEffect(() => members.subscribeToReopenRequest(reopen), [members, reopen]);
-  return useCallback(() => members.endSafeStart(), [members]);
+  useEffect(() => members.subscribeToReopenRequest?.(reopen), [members, reopen]);
+  return useCallback(async () => {
+    await members.endSafeStart?.();
+  }, [members]);
 }

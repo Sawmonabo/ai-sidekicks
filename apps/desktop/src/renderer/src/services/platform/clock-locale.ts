@@ -11,7 +11,9 @@ export class ClockLocale {
   #current: string;
 
   /** Starts from `app`'s facts and hears every change main pushes for the life of the window. */
-  public constructor(app: PreloadApi["app"]) {
+  public constructor(
+    app: Pick<PreloadApi["app"], "regionLocale" | "hourCycle" | "subscribeMachineClock">,
+  ) {
     this.#current = clockLocaleFor(app);
     // Built while the window starts rather than in the first row's frame. A later change
     // redraws every row in the same task, so building ahead of it would save nothing.

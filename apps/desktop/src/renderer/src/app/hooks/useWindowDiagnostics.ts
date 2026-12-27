@@ -13,16 +13,15 @@ import type { OpenWindows } from "#renderer/services/window/open-windows.js";
 
 /** Sends the window's diagnostics through `bridge` and listens to every window `openWindows` opens. */
 export function useWindowDiagnostics(bridge: PlatformBridge, openWindows: OpenWindows): void {
-  useEffect(
-    () =>
-      windowDiagnosticCapture.sendThrough((reports) => bridge.app.reportWindowDiagnostics(reports)),
-    [bridge],
-  );
+  useEffect(() => {
+    const report = bridge.app.reportWindowDiagnostics;
+    return report && windowDiagnosticCapture.sendThrough(report);
+  }, [bridge]);
   useEffect(
     () =>
       openWindows.prepareEveryDocument((windowDocument) => {
         const openedWindow = windowDocument.defaultView;
-        if (openedWindow !== null) {
+        if (openedWindow !== null && openedWindow !== window) {
           windowDiagnosticCapture.listenTo(openedWindow, windowDiagnosticRoleOf(openedWindow.name));
         }
       }),

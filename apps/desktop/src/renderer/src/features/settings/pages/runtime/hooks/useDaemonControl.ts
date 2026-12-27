@@ -59,13 +59,15 @@ export function useDaemonControl(
   const [settledCount, setSettledCount] = useState(0);
   const put = useCallback(
     async (control: DaemonControl) => {
+      const run = operations[control];
+      if (!run) return;
       const dispatch = dispatchLatch.claim(bridge, DAEMON_CONTROL_KEY);
       if (dispatch === undefined) {
         return;
       }
       setInFlight(control);
       try {
-        await operations[control]();
+        await run();
         dispatch.settle(() => {
           setSettledCount((previous) => previous + 1);
           onSettled({ control });

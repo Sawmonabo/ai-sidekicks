@@ -1,13 +1,12 @@
-// The front end's bridge: what every host provides. The host capabilities are the preload's
-// `PreloadApi`, implemented by `live-bridge.ts` and `bridge.fixture.ts`, so a namespace added to the
-// preload breaks the fixture at compile time; its daemon members become the daemon's own wire,
-// which the live bridge runs over the port the preload hands the page. This adds what only the
-// renderer has: the transport-reconnect signal, the clock locale held once for every figure, the
-// clipboard copies a paste waits for, and which bridge the window runs against. The registered
-// daemon streams and their kinds live in `services/daemon/session/event/streams.ts`.
-
-import type { DaemonWire, PreloadApi } from "#shared/preload-api.js";
+// Every host implements the same console boundary. Desktop-only controls are absent in the
+// browser. Device capabilities belong to the linked browser, never to the selected machine.
+import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
+import type { ClipboardContent, DaemonWire, PreloadApi } from "#shared/preload-api.js";
+import type { WebPresence } from "../web/bridge/presence.js";
+import type { WebAccount } from "../web/account.js";
+import type { WebMachine } from "../web/channel.js";
 import type { WebFiles } from "../web/files.js";
+import type { WebNotifications } from "../web/notifications.js";
 import type { TransportReconnectSignal } from "../transport/reconnect.js";
 import type { ClockLocale } from "./clock-locale.js";
 import type { PendingClipboardCopies } from "./clipboard/pending-copies.js";
@@ -16,9 +15,34 @@ import type { PendingClipboardCopies } from "./clipboard/pending-copies.js";
 export type PlatformBridgeSource = "live" | "fixture" | "web";
 
 /** The bridge a window holds: the host's capabilities and the signals every host answers. */
-export interface PlatformBridge extends Omit<PreloadApi, "daemon"> {
+export interface PlatformBridge extends Pick<PreloadApi, "machineSettings" | "keyboardMap"> {
+  readonly web?: {
+    readonly account: WebAccount;
+    readonly machine: WebMachine;
+    readonly presence: WebPresence;
+    select(id: MachineId): void;
+    guardSwitch(guard: (commit: () => void) => void): () => void;
+  };
+  readonly files?: WebFiles;
+  readonly webNotifications?: WebNotifications;
+  readonly browser?: PreloadApi["browser"];
+  readonly update?: PreloadApi["update"];
+  readonly native: HostNative;
+  readonly window: Shared<
+    PreloadApi["window"],
+    | "lastUsedWindowId"
+    | "setAppearance"
+    | "subscribeAppearance"
+    | "bringForward"
+    | "subscribeToNavigationRequest"
+  >;
+  readonly app: Shared<
+    PreloadApi["app"],
+    Exclude<keyof PreloadApi["app"], "arch" | "reportWindowDiagnostics" | "freeUnusedMemory">
+  >;
+
   /** The daemon's calls and streams, and main's status topic beside them. */
-  readonly daemon: DaemonWire;
+  readonly daemon: Shared<DaemonWire, "call" | "subscribe" | "openShellInput" | "requestStart">;
   /**
    * The app's one transport-reconnect signal, which every window shares. Not a host capability:
    * the renderer derives it from main's `daemon.status` topic and its own opens. Both halves are
@@ -30,6 +54,28 @@ export interface PlatformBridge extends Omit<PreloadApi, "daemon"> {
   readonly clockLocale: ClockLocale;
   /** The app's late copies still to be written, which a paste in any window waits for. */
   readonly pendingClipboardCopies: PendingClipboardCopies;
-  readonly files?: WebFiles;
   readonly source: PlatformBridgeSource;
 }
+
+type Shared<Members, Keys extends keyof Members> = Pick<Members, Keys> &
+  Partial<Omit<Members, Keys>>;
+
+type ClipboardPieces = Pick<
+  PreloadApi["native"],
+  | "takeClipboardSnapshot"
+  | "dropClipboardPieces"
+  | "sendClipboardPiece"
+  | "copyToClipboardUnlessChanged"
+  | "addClipboardFormatting"
+>;
+
+type HostNative = Shared<
+  Omit<PreloadApi["native"], keyof ClipboardPieces>,
+  "openExternal" | "getNotificationPermission" | "copyToClipboard" | "listEditors"
+> & { saveFile?: WebFiles["saveFile"] } & (
+    | ClipboardPieces
+    | {
+        readClipboardText(): Promise<string>;
+        copyContent(content: ClipboardContent): Promise<void>;
+      }
+  );

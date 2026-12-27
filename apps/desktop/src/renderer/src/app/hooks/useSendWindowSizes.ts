@@ -21,6 +21,7 @@ export function useSendWindowSizes(bridge: PlatformBridge): {
     let current = true;
     const send = async (): Promise<void> => {
       try {
+        if (!bridge.window.setDefaultSizes) return;
         const floor = floorRef.current?.getBoundingClientRect();
         if (!floor || floor.width <= 0 || floor.height <= 0) {
           throw new Error("The console could not measure the window floor.");

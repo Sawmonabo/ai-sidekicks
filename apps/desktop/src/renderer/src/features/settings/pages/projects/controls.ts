@@ -97,9 +97,15 @@ export function projectControls(project: ProjectListEntry) {
 }
 
 /** Include only actions that an attached row can draw in its current state. */
-export function projectControlList(state: ProjectListState): readonly SettingsControl[] {
+export function projectControlList(
+  state: ProjectListState,
+  canOpenEditor: boolean,
+): readonly SettingsControl[] {
   const { active, archived } = settingsProjectRows(state);
-  return [...active, ...archived].flatMap((project) =>
-    Object.values<SettingsControl>(projectControls(project).controls),
-  );
+  return [...active, ...archived].flatMap((project) => {
+    const row = projectControls(project);
+    return Object.values<SettingsControl>(row.controls).filter(
+      (control) => canOpenEditor || row.kind !== "active" || row.controls.editor !== control,
+    );
+  });
 }

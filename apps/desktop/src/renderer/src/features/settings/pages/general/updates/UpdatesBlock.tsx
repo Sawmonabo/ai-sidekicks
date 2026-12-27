@@ -64,8 +64,33 @@ export interface UpdatesBlockProps {
   readonly isPastLoadingDelay: boolean;
 }
 
-/** The app updater and the two independent update preferences. */
-export function UpdatesBlock(props: UpdatesBlockProps): ReactNode {
+/** Machine updates are available even when this browser receives the app from its relay. */
+export function UpdatesBlock(
+  props: UpdatesBlockProps | Pick<UpdatesBlockProps, "preferences" | "isPastLoadingDelay">,
+): ReactNode {
+  return (
+    <section className="meridian-settings-page__block" aria-label={UPDATES_HEADING}>
+      {"reading" in props ? (
+        <InstallUpdates {...props} />
+      ) : (
+        <>
+          <h3 className="meridian-settings-page__section-head">{UPDATES_HEADING}</h3>
+          <p className="meridian-settings-page__aside">
+            This page is the version the relay serves.
+          </p>
+        </>
+      )}
+      <MachineSettingSwitchRow
+        preferences={props.preferences}
+        member="providerUpdatesAutomatic"
+        control={GENERAL_CONTROLS.automaticallyUpdateProviderClis}
+        isPastLoadingDelay={props.isPastLoadingDelay}
+      />
+    </section>
+  );
+}
+
+function InstallUpdates(props: UpdatesBlockProps): ReactNode {
   const { reading, updater, preferences } = props;
   const clock = useClock();
   const clockLocale = useClockLocale();
@@ -86,7 +111,7 @@ export function UpdatesBlock(props: UpdatesBlockProps): ReactNode {
   };
 
   return (
-    <section className="meridian-settings-page__block" aria-label={UPDATES_HEADING}>
+    <>
       <div className="meridian-settings-updates">
         <div className="meridian-settings-updates__status">
           <h3
@@ -178,13 +203,7 @@ export function UpdatesBlock(props: UpdatesBlockProps): ReactNode {
         control={GENERAL_CONTROLS.checkForUpdatesAutomatically}
         isPastLoadingDelay={props.isPastLoadingDelay}
       />
-      <MachineSettingSwitchRow
-        preferences={preferences}
-        member="providerUpdatesAutomatic"
-        control={GENERAL_CONTROLS.automaticallyUpdateProviderClis}
-        isPastLoadingDelay={props.isPastLoadingDelay}
-      />
-    </section>
+    </>
   );
 }
 

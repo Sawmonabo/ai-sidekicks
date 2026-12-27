@@ -117,7 +117,10 @@ export function ProjectRow(props: ProjectRowProps): ReactNode {
               canSubmit={(draft) => draft.trim() !== ""}
               rename={(name) => callDaemon(bridge, "project.rename", { projectId, name })}
             />
-            {repoMountId === null || settings === undefined || editorId === undefined ? null : (
+            {!bridge.native.openInEditor ||
+            repoMountId === null ||
+            settings === undefined ||
+            editorId === undefined ? null : (
               <OpenInEditor
                 control={row.controls.editor}
                 key={repoMountId}
@@ -254,7 +257,7 @@ function OpenInEditor(props: OpenInEditorProps): ReactNode {
     if (reply.status === "refused") return reply;
     const { canonicalRoot, place } = reply.value;
     const ref = reply.fileRefs?.[canonicalRoot];
-    if (ref === undefined) {
+    if (ref === undefined || !bridge.native.openInEditor) {
       return {
         status: "refused",
         refusal: refuse(

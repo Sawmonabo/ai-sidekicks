@@ -7,6 +7,7 @@ import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 export type TryAgainWord =
   | "Try again"
   | "Retry"
+  | "Connect here"
   | "Check again"
   | "Sign in again"
   | "Retry with a faster model";

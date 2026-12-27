@@ -66,8 +66,35 @@ export function mainProcessReportsAreEqual(
     cannotStartsAreEqual(left.cannotStart, right.cannotStart) &&
     cannotStopsAreEqual(left.cannotStop, right.cannotStop) &&
     left.deviceId === right.deviceId &&
+    left.remote?.machineId === right.remote?.machineId &&
+    left.remote?.state === right.remote?.state &&
+    left.remote?.retrying === right.remote?.retrying &&
     daemonConnectionsAreEqual(left.connection, right.connection)
   );
+}
+
+/** Name the failed hop, or the side that requires an update before it can write. */
+export function remoteConnectionWords(
+  state: NonNullable<MainProcessState["remote"]>["state"],
+  machine: string,
+  opening = false,
+): string {
+  switch (state) {
+    case "connected":
+      return "Connected";
+    case "offline":
+      return "Connection lost";
+    case "displaced":
+      return "This device is connected somewhere else too.";
+    case "keyUnverified":
+      return `Could not verify ${machine}’s key.`;
+    case "unreachable":
+      return opening ? `${machine} is not answering.` : `${machine} is not reachable`;
+    case "machineBehind":
+      return `${machine} is behind this app. Read only.`;
+    case "clientBehind":
+      return `This app is behind ${machine}. Read only.`;
+  }
 }
 
 /** Only a service admitted for the current release can uncover a window. */

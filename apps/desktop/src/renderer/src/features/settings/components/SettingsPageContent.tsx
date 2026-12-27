@@ -33,6 +33,7 @@ export function SettingsPageContent(props: SettingsPageContentProps): React.JSX.
 
   const descriptor = props.pages.descriptorFor(pageId);
   const label = SETTINGS_PAGE_LABELS[pageId];
+  const machine = context.webMachineName;
 
   useSettingsControlLanding(bodyRef, isSearchHit ? headingRef : undefined);
 
@@ -43,7 +44,9 @@ export function SettingsPageContent(props: SettingsPageContentProps): React.JSX.
           {label}
         </h2>
         {descriptor === undefined ? null : (
-          <p className="meridian-settings__page-note">{descriptor.note}</p>
+          <p className="meridian-settings__page-note">
+            {machine === undefined ? descriptor.note : remoteNote(pageId, descriptor.note, machine)}
+          </p>
         )}
       </header>
       <div ref={bodyRef}>
@@ -53,4 +56,24 @@ export function SettingsPageContent(props: SettingsPageContentProps): React.JSX.
       </div>
     </article>
   );
+}
+
+/** The account's directory follows a person across machines and devices. */
+function remoteNote(page: SettingsPageId, note: string, machine: string): string {
+  switch (page) {
+    case "devices":
+      return note;
+    case "general":
+      return `What this install is and how it updates itself, kept on this device, and what a new session starts from, kept on ${machine}.`;
+    case "notifications":
+    case "appearance":
+    case "keyboard":
+      return `${note} Kept on this device.`;
+    case "providers":
+    case "mcp-servers":
+    case "projects":
+    case "browser":
+    case "runtime":
+      return `${note} Kept on ${machine}.`;
+  }
 }

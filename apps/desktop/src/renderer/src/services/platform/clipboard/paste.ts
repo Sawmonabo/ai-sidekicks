@@ -13,7 +13,12 @@ export async function pasteInWindow(
   if (!focusField(field)) return;
   const copies = bridge.pendingClipboardCopies;
   if (!copies.isPending) {
-    await bridge.window.paste(windowId);
+    if (bridge.window.paste) await bridge.window.paste(windowId);
+    else if (
+      !("readClipboardText" in bridge.native) ||
+      !deliverHeldPaste(field, { text: await bridge.native.readClipboardText() })
+    )
+      throw new Error("The clipboard could not be pasted.");
     return;
   }
   const settled = await copies.settled();

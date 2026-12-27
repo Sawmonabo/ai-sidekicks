@@ -21,8 +21,8 @@ import {
 /** The daemon verbs the Runtime page drives. */
 export interface DaemonOperations {
   readonly readStatus: () => Promise<DaemonStatusReadResponse>;
-  readonly stop: () => Promise<unknown>;
-  readonly restart: () => Promise<unknown>;
+  readonly stop?: () => Promise<unknown>;
+  readonly restart?: () => Promise<unknown>;
 }
 
 /**

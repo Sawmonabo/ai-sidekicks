@@ -72,3 +72,6 @@ declare module "*?worker&url" {
   const workletUrl: string;
   export default workletUrl;
 }
+
+/** The console release which signed into this browser. */
+declare const __WEB_VERSION__: string;

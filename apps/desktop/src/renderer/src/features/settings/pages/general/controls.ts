@@ -1,4 +1,4 @@
-import type { AppFacts } from "#shared/app-facts.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { UpdateReading } from "#renderer/store/update/reading.js";
 
 import type { SettingsControl } from "../../types.js";
@@ -88,12 +88,22 @@ export function updateControlFor(reading: UpdateReading): SettingsControl | unde
 }
 
 /** The page and its search entry use the same name for this machine. */
-export function keepAwakeControlOn(words: AppFacts["hostWords"]): SettingsControl {
+export function keepAwakeControlOn(bridge: PlatformBridge): SettingsControl {
   return {
     id: "keep-awake",
-    label: `Keep this ${words.device} awake while a sidekick is working`,
+    label: bridge.web
+      ? "Keep the machine awake while a sidekick is working"
+      : `Keep this ${bridge.app.hostWords.device} awake while a sidekick is working`,
     hint: "Closing the lid still puts it to sleep.",
   };
+}
+
+/** Crash reports are kept by this install, even while it is looking at another machine. */
+export function crashReportsControl(bridge: PlatformBridge): SettingsControl {
+  const control = GENERAL_CONTROLS.keepCrashReports;
+  return bridge.web
+    ? { ...control, hint: "Reports stay on this device, with personal data stripped." }
+    : control;
 }
 
 /** A control's hint as the row's one line, or no line where it has none. */
@@ -102,17 +112,17 @@ export function descriptionLinesOf(control: SettingsControl): readonly string[] 
 }
 
 /** Every row the General page draws that search finds, in the page's order. */
-export function generalControlListOn(words: AppFacts["hostWords"]): readonly SettingsControl[] {
+export function generalControlListOn(bridge: PlatformBridge): readonly SettingsControl[] {
   return [
     GENERAL_CONTROLS.version,
     GENERAL_CONTROLS.platform,
-    GENERAL_CONTROLS.architecture,
+    ...(bridge.app.arch === undefined ? [] : [GENERAL_CONTROLS.architecture]),
     GENERAL_CONTROLS.language,
-    GENERAL_CONTROLS.checkForUpdatesAutomatically,
+    ...(bridge.update ? [GENERAL_CONTROLS.checkForUpdatesAutomatically] : []),
     GENERAL_CONTROLS.automaticallyUpdateProviderClis,
-    GENERAL_CONTROLS.keepCrashReports,
+    crashReportsControl(bridge),
     GENERAL_CONTROLS.startOnLastModel,
-    keepAwakeControlOn(words),
+    keepAwakeControlOn(bridge),
     GENERAL_CONTROLS.editor,
     GENERAL_CONTROLS.commitTextModel,
     GENERAL_CONTROLS.defaultCheckout,

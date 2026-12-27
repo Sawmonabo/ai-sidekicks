@@ -16,7 +16,8 @@ export function useViewDrag(
   owner: Window,
 ): ViewDrag {
   const { bridge, frameStore } = context;
-  const native = bridge.app.usesNativeViewDrag === true;
+  const track = bridge.window.trackViewDrag;
+  const native = bridge.app.usesNativeViewDrag === true && track !== undefined;
   const marker = useRef<Element | undefined>(undefined);
   const grip = useRef({ gripX: 0, gripY: 0 });
   const pointer = useRef<PointerDrag | undefined>(undefined);
@@ -115,7 +116,8 @@ export function useViewDrag(
         try {
           const release = gesture.release;
           const placement = { ...gesture.grip, ...(release && { release }) };
-          const hit = await bridge.window.trackViewDrag({
+          if (!track) return;
+          const hit = await track({
             candidates: windows.viewDragCandidates(),
             ...placement,
             ...(drag.floating ? { moving: drag.floating } : {}),
@@ -131,7 +133,7 @@ export function useViewDrag(
             if (!drag.floating) {
               const moving = windows.floatView();
               if (!moving) return;
-              await bridge.window.trackViewDrag({ candidates: [], moving, ...placement });
+              await track({ candidates: [], moving, ...placement });
             }
             target = "desktop";
           }

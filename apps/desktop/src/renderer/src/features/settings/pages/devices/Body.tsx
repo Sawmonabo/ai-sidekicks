@@ -92,7 +92,7 @@ function SignedIn({
   const isPastLoadingDelay = useSettingsFileLoadingDelay(preferences.snapshot, clock);
   const Devices = findSettingsPageBody("devices");
   if (Devices === undefined) return <Passkeys account={account} />;
-  const awake = deviceAwakeControl(bridge.app.hostWords);
+  const awake = deviceAwakeControl(bridge);
   const { remote, link, ports } = DEVICES_CONTROLS;
   return (
     <Suspense fallback={<LoadingNotice clock={clock} title="Loading…" />}>

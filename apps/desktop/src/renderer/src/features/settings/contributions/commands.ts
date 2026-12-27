@@ -6,28 +6,40 @@ import { copyShortText } from "#renderer/services/platform/clipboard/late-copy.j
 
 /** The install's palette actions. Bridge exceptions can carry internal IPC details. */
 export function buildBridgeCommands(bridge: PlatformBridge): readonly CommandDefinition[] {
+  const { update } = bridge;
   return [
     {
       id: "bridge.copyBuildDetails",
       title: "Copy build details",
       group: "Help",
-      keywords: ["version", "platform", "architecture", "locale", "diagnostics", "bug report"],
+      keywords: [
+        "version",
+        "platform",
+        ...(bridge.app.arch === undefined ? [] : ["architecture"]),
+        "locale",
+        "diagnostics",
+        "bug report",
+      ],
       run: async () => {
         const { version, platform, arch, locale } = bridge.app;
         await copyShortText(bridge, {
-          text: `AI Sidekicks ${version} — ${platform}/${arch} — ${locale}`,
+          text: `AI Sidekicks ${version} — ${arch ? `${platform}/${arch}` : platform} — ${locale}`,
         });
       },
     },
-    {
-      id: "bridge.checkForUpdates",
-      title: "Check for updates",
-      group: "Help",
-      keywords: ["update", "upgrade", "release", "version"],
-      run: async () => {
-        await bridge.update.requestCheck();
-      },
-    },
+    ...(update
+      ? [
+          {
+            id: "bridge.checkForUpdates",
+            title: "Check for updates",
+            group: "Help",
+            keywords: ["update", "upgrade", "release", "version"],
+            run: async () => {
+              await update.requestCheck();
+            },
+          },
+        ]
+      : []),
   ].map((command) => ({
     ...command,
     run: async () => {

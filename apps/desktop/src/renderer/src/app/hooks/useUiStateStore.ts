@@ -12,6 +12,7 @@
 
 import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import { MemoryPersistenceAdapter } from "#renderer/store/persistence/memory-adapter.js";
 import { UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
 import { useSubjectScopedResource } from "#renderer/hooks/subject-scoped/useSubjectScopedResource.js";
 import { type SubjectScopedDisposal } from "#renderer/lib/subject-scoped/disposal.js";
@@ -28,7 +29,10 @@ export function useUiStateStore(): UiStateStore {
   const { value: uiStateStore } = useSubjectScopedResource<UiStateStore>(
     bridge,
     undefined,
-    () => UiStateStore.opening({ clock }),
+    () =>
+      bridge.web
+        ? new UiStateStore({ adapter: new MemoryPersistenceAdapter(), clock })
+        : UiStateStore.opening({ clock }),
     UI_STATE_STORE_DISPOSAL,
   );
   return uiStateStore;

@@ -21,6 +21,7 @@
 // The class names are one `as const` array, the union derives from it, and the validator table
 // is keyed by the union, so the two halves cannot drift.
 
+import { isKeyboardMap, isAppearanceChoice } from "#shared/device-preferences.js";
 import { isWireRecord } from "#renderer/lib/wire/record.js";
 import {
   IDENTIFIER_MAX_LENGTH,
@@ -41,6 +42,8 @@ export const PERSISTED_VALUE_CLASSES = [
   "pin",
   "expansion",
   "preference",
+  "keyboard-map",
+  "appearance",
 ] as const;
 
 /** One admitted class. Derived from the enumeration, never restated beside it. */
@@ -175,6 +178,12 @@ const SHAPE_VALIDATORS: Readonly<Record<PersistedValueClass, ShapeValidator>> = 
     ),
     "layout",
   ),
+  "keyboard-map": (value) =>
+    isKeyboardMap(value) ? undefined : invalid("a keyboard map pairs command ids with shortcuts"),
+  appearance: (value) =>
+    isAppearanceChoice(value)
+      ? undefined
+      : invalid("a device appearance must match a supported theme, scheme and text size"),
   "scroll-position": recordOf(isFiniteNumber, "scroll-position"),
   selection: recordOf(isIdentifierString, "selection"),
   pin: recordOf((value) => (value === "pinned" ? undefined : invalid('a pin is "pinned"')), "pin"),

@@ -14,6 +14,7 @@ import { DEFAULT_APPEARANCE_RECORD, type PaintedAppearance } from "#shared/appea
 import { editorEntriesOf } from "#shared/editor-catalog.js";
 import { consoleWindowId } from "#shared/window/frame-name.js";
 import type {
+  PreloadApi,
   KeyboardMap,
   KeyboardMapReading,
   Unsubscribe,
@@ -52,9 +53,9 @@ export interface FixtureBridgeOptions {
   readonly scenario: Scenario;
   /** Every Electron fixture receives native actions. Only a custom title bar opens the menu. */
   readonly applicationMenu?: {
-    readonly subscribeToWindowAction: PlatformBridge["window"]["subscribeToWindowAction"];
-    readonly markLayoutReady: PlatformBridge["window"]["markLayoutReady"];
-    readonly showApplicationMenu?: PlatformBridge["window"]["showApplicationMenu"];
+    readonly subscribeToWindowAction: PreloadApi["window"]["subscribeToWindowAction"];
+    readonly markLayoutReady: PreloadApi["window"]["markLayoutReady"];
+    readonly showApplicationMenu?: PreloadApi["window"]["showApplicationMenu"];
   };
 }
 
@@ -64,7 +65,7 @@ export interface FixtureBridgeOptions {
  * advances.
  */
 export interface FixtureBridge {
-  readonly bridge: PlatformBridge;
+  readonly bridge: PlatformBridge & Pick<PreloadApi, "update">;
   readonly scenarioEngine: ScenarioEngine;
   /**
    * The pieces of the late copies the bridge holds, one for each clipboard, as main holds them,
@@ -98,7 +99,7 @@ export function createFixtureBridge(options: FixtureBridgeOptions): FixtureBridg
     // A fixture's pictures fill the same caches, but only the preload can empty them.
     freeUnusedMemory: () => undefined,
   };
-  const bridge: PlatformBridge = {
+  const bridge: FixtureBridge["bridge"] = {
     daemon: createFixtureDaemon(scenarioEngine),
     browser: {
       onConditions: () => () => undefined,

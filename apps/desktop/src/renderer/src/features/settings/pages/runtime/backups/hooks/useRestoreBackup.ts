@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { backupRecovery } from "../../controls.js";
 import type {
   BackupListEntry,
   DaemonBackupRestoredPayload,
@@ -39,11 +40,12 @@ class BackupRestore {
     backup: BackupListEntry,
     folder: FilePathRef | null | undefined,
   ): Promise<DaemonBackupRestoredPayload | undefined> {
-    if (this.#state.kind === "restoring") return undefined;
+    const recovery = backupRecovery(this.#bridge.daemon);
+    if (!recovery || this.#state.kind === "restoring") return undefined;
     this.#publish({ kind: "restoring" });
     let result: DaemonBackupRestoredPayload;
     try {
-      result = await this.#bridge.daemon.requestRestore(backup, folder);
+      result = await recovery.restore(backup, folder);
     } catch (error) {
       this.#publish({ kind: "failed", refusal: normalizeWireRejection("backup-restore", error) });
       return undefined;

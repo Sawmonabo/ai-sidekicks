@@ -1,0 +1,27 @@
+.meridian-web-start,
+.meridian-web-install {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--meridian-space-2);
+  padding: var(--meridian-space-4);
+  color: var(--meridian-text);
+  background: var(--meridian-ground);
+  font-size: var(--meridian-text-sm);
+}
+.meridian-web-start {
+  flex-direction: column;
+  block-size: 100%;
+  overflow: auto;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.meridian-web-install {
+  position: fixed;
+  inset-inline: var(--meridian-space-3);
+  inset-block-end: calc(var(--meridian-visible-bottom) + var(--meridian-space-3));
+  z-index: 2;
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-md);
+  background: var(--meridian-surface-raised);
+}

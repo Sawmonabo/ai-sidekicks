@@ -21,6 +21,7 @@ import type { WindowStore } from "#renderer/store/window/store.js";
 import { commandContributionRegistry } from "#renderer/registries/commands/contributions.js";
 import { publishCommandRefusalSink } from "#renderer/registries/commands/refusal.js";
 import { publishCommandWindow } from "#renderer/registries/commands/command-window.js";
+import type { Keybinding } from "#renderer/registries/commands/keybinding.js";
 import type { CommandDefinition } from "#renderer/registries/commands/definition.js";
 import { keybindingOverrides } from "#renderer/registries/keybindings/overrides/store.js";
 import type { ScreenRegistry } from "#renderer/registries/screens/registry.js";
@@ -33,6 +34,7 @@ import { useBridgeCommands } from "#renderer/features/settings/index.js";
 /** What the app's commands act through. */
 export interface AppCommandsInput {
   readonly windowStores: WindowStores;
+  readonly allowsWindows?: boolean;
   /** The store of the window used last; `undefined` while no window is open. */
   readonly windowStoreUsedLast: () => WindowStore | undefined;
   /** The document of the window used last, where a feature's command finds its mounted target. */
@@ -52,6 +54,7 @@ export interface AppCommandsInput {
 /** Register the app's commands and hydrate the keyboard map. */
 export function useAppCommands(input: AppCommandsInput): void {
   const {
+    allowsWindows,
     windowStores,
     windowStoreUsedLast,
     documentUsedLast,
@@ -129,31 +132,36 @@ export function useAppCommands(input: AppCommandsInput): void {
       },
       ...bridgeCommands,
     ];
+    const allowed = (id: string): boolean =>
+      allowsWindows !== false ||
+      (id !== "window.new" && id !== "window.close" && id !== "paneLayout.toggleWindow");
     const withdrawCommands = commandContributionRegistry.contribute({
       owner: "app",
-      commands: appCommands,
-      keyBindings: [
-        { chord: "$mod+Shift+n", commandId: "window.new", allowInTextInput: true },
-        { chord: `$mod+${CLOSE_VIEW_KEY}`, commandId: "window.close", allowInTextInput: true },
-        {
-          chord: mac ? "$mod+Alt+ArrowLeft" : "$mod+Alt+Shift+Home",
-          commandId: "window.focusLeft",
-          when: WHEN_SESSION_ACTIVE,
-          allowInTextInput: true,
-        },
-        {
-          chord: mac ? "$mod+Alt+ArrowRight" : "$mod+Alt+Shift+End",
-          commandId: "window.focusRight",
-          when: WHEN_SESSION_ACTIVE,
-          allowInTextInput: true,
-        },
-        {
-          chord: "$mod+Shift+a",
-          commandId: "paneLayout.toggleWindow",
-          when: WHEN_SESSION_ACTIVE,
-          allowInTextInput: true,
-        },
-      ],
+      commands: appCommands.filter((command) => allowed(command.id)),
+      keyBindings: (
+        [
+          { chord: "$mod+Shift+n", commandId: "window.new", allowInTextInput: true },
+          { chord: `$mod+${CLOSE_VIEW_KEY}`, commandId: "window.close", allowInTextInput: true },
+          {
+            chord: mac ? "$mod+Alt+ArrowLeft" : "$mod+Alt+Shift+Home",
+            commandId: "window.focusLeft",
+            when: WHEN_SESSION_ACTIVE,
+            allowInTextInput: true,
+          },
+          {
+            chord: mac ? "$mod+Alt+ArrowRight" : "$mod+Alt+Shift+End",
+            commandId: "window.focusRight",
+            when: WHEN_SESSION_ACTIVE,
+            allowInTextInput: true,
+          },
+          {
+            chord: "$mod+Shift+a",
+            commandId: "paneLayout.toggleWindow",
+            when: WHEN_SESSION_ACTIVE,
+            allowInTextInput: true,
+          },
+        ] satisfies readonly Keybinding[]
+      ).filter((key) => allowed(key.commandId)),
     });
     // Published for as long as the commands are registered.
     const withdrawRefusalSink = publishCommandRefusalSink(() => {
@@ -221,6 +229,7 @@ export function useAppCommands(input: AppCommandsInput): void {
     };
   }, [
     bridgeCommands,
+    allowsWindows,
     windowStores,
     windowStoreUsedLast,
     documentUsedLast,

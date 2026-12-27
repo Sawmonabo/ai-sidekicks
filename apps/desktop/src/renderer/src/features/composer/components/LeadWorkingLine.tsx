@@ -47,7 +47,7 @@ export function LeadWorkingLine(
   },
 ): React.JSX.Element | null {
   const { sessionStore, bridge, sessionContext, dispatchState } = props;
-  const { connection } = useMainProcessState(props.frameStore);
+  const { connection, remote } = useMainProcessState(props.frameStore);
   const stage = connection.kind === "unreported" ? "answered" : serviceBootStageOf(connection);
   const question = useQuestionForMessage();
   const standing = useSessionStore(sessionStore, selectStandingEvents);
@@ -165,6 +165,7 @@ export function LeadWorkingLine(
               : words.slice(0, 1).toUpperCase() + words.slice(1);
   if (
     stage === "answered" &&
+    (remote === undefined || remote.state === "connected") &&
     question === undefined &&
     warnings.length === 0 &&
     providerSwitch === undefined &&
@@ -180,6 +181,7 @@ export function LeadWorkingLine(
     <>
       <WorkingLine
         connectionStage={stage}
+        remote={remote}
         questionCount={question === undefined ? undefined : <QuestionCount />}
         warnings={warnings}
         key={shown?.runId ?? sessionStore.sessionId}

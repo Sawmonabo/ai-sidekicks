@@ -8,6 +8,7 @@
 // settles lets its pieces go. Until a system-clipboard copy has written, given up or failed it is
 // held in the bridge's pending copies, which a paste in this app waits for.
 
+import { queueTaskIn } from "#renderer/lib/queued-task.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import { piecedTextOf, TEXT_PIECE_LENGTH, type PiecedText } from "#renderer/lib/text/pieces.js";
 import { isReadAbandoned } from "#renderer/lib/reads/scope.js";
@@ -63,14 +64,20 @@ export async function copyOnceBuilt<Result>(
 ): Promise<Result> {
   signal?.throwIfAborted();
   const copyId = crypto.randomUUID();
-  const snapshot = bridge.native.takeClipboardSnapshot(copyId, clipboard);
+  const host = bridge.native;
+  const snapshot =
+    "takeClipboardSnapshot" in host ? host.takeClipboardSnapshot(copyId, clipboard) : undefined;
   // A refused read rejects the write that awaits it; a copy that writes nothing waits on none.
-  snapshot.catch(() => undefined);
+  snapshot?.catch(() => undefined);
   let endPending = (_outcome: PendingCopyOutcome): void => undefined;
   let stopObserving: (() => void) | undefined;
   let stopHolding: (() => void) | undefined;
   const drop = (beforeWrite?: true): void => {
-    bridge.native.dropClipboardPieces(copyId, beforeWrite).catch((failure: unknown) => {
+    if ("copyContent" in host) {
+      if (beforeWrite) release();
+      return;
+    }
+    host.dropClipboardPieces(copyId, beforeWrite).catch((failure: unknown) => {
       recordRejectedRequest(LATE_COPY_SOURCE, "clipboard-pieces-not-dropped", failure);
     });
   };
@@ -111,7 +118,10 @@ export async function copyOnceBuilt<Result>(
     };
     // Register only after main has finished every preceding write and sampled the result.
     // A notification about the preceding write must not cancel the next pending copy.
-    if (system && view.navigator.userActivation?.hasBeenActive) {
+    if (system && !snapshot) {
+      system.addEventListener("clipboardchange", changed);
+      listening = true;
+    } else if (snapshot && system && view.navigator.userActivation?.hasBeenActive) {
       void snapshot.then(
         () => {
           if (!stopObserving) return;
@@ -150,6 +160,15 @@ export async function copyOnceBuilt<Result>(
   };
   const write: LateClipboardWrite = async (content) => {
     try {
+      if ("copyContent" in host) {
+        if (released || clipboard || isReadAbandoned(signal)) return false;
+        const whole = wholeContentOf(content);
+        stopObserving?.();
+        await host.copyContent(whole);
+        endPending(whole);
+        return true;
+      }
+      if (!snapshot) return false;
       const since = await snapshot;
       const sent =
         "png" in content
@@ -159,7 +178,7 @@ export async function copyOnceBuilt<Result>(
       const isWritten =
         sent &&
         !isReadAbandoned(signal) &&
-        (await bridge.native.copyToClipboardUnlessChanged(copyId, since));
+        (await host.copyToClipboardUnlessChanged(copyId, since));
       stopObserving?.();
       endPending(isWritten ? wholeContentOf(content) : "failed");
       return isWritten;
@@ -169,10 +188,12 @@ export async function copyOnceBuilt<Result>(
     }
   };
   const addFormatting: LateClipboardFormatting = async (html) => {
+    // A browser cannot conditionally replace an earlier copy. Keep its original flavors.
+    if (!("addClipboardFormatting" in host)) return false;
     return (
       (await send("html", html)) &&
       !isReadAbandoned(signal) &&
-      (await bridge.native.addClipboardFormatting(copyId))
+      (await host.addClipboardFormatting(copyId))
     );
   };
   try {
@@ -280,23 +301,22 @@ async function sendPieces<Part>(
 ): Promise<boolean> {
   let index = 0;
   while (index < parts.length && !isReadAbandoned(signal)) {
-    const accepted = await view.scheduler.postTask(
-      async () => {
-        const hasTime = startSlice();
-        const batch: Promise<boolean>[] = [];
-        while (index < parts.length && !isReadAbandoned(signal)) {
-          const part = parts[index];
-          if (part === undefined) {
-            throw new Error("A clipboard piece is missing.");
-          }
-          batch.push(bridge.native.sendClipboardPiece(pieceOf(part, index)));
-          index += 1;
-          if (batch.length >= 8 || !hasTime()) break;
+    const host = bridge.native;
+    if (!("sendClipboardPiece" in host)) return false;
+    const accepted = await queueTaskIn(view, async () => {
+      const hasTime = startSlice();
+      const batch: Promise<boolean>[] = [];
+      while (index < parts.length && !isReadAbandoned(signal)) {
+        const part = parts[index];
+        if (part === undefined) {
+          throw new Error("A clipboard piece is missing.");
         }
-        return (await Promise.all(batch)).every(Boolean);
-      },
-      { priority: "user-visible" },
-    );
+        batch.push(host.sendClipboardPiece(pieceOf(part, index)));
+        index += 1;
+        if (batch.length >= 8 || !hasTime()) break;
+      }
+      return (await Promise.all(batch)).every(Boolean);
+    });
     if (!accepted) return false;
   }
   return !isReadAbandoned(signal);

@@ -159,68 +159,70 @@ export function DaemonOperationsBlocks(props: DaemonOperationsBlocksProps): Reac
         </section>
       ) : null}
 
-      <section className="meridian-settings-page__block">
-        <h3
-          className="meridian-settings-page__section-head"
-          {...(confirming ? settingsControlAnchor(operationsHeading, "self") : {})}
-        >
-          {operationsHeading.heading}
-        </h3>
-        <p className="meridian-settings-page__aside">{operationsHeading.hint}</p>
-        {confirming === undefined ? (
-          <div className="meridian-settings-page__actions">
-            <button
-              type="button"
-              className="meridian-settings-page__action meridian-action-button"
-              {...settingsControlAnchor(RUNTIME_CONTROLS.stop)}
-              onClick={() => {
-                askToConfirm("stop");
-              }}
-            >
-              {CONTROL_COPY.stop.verb}
-            </button>
-            <button
-              type="button"
-              className="meridian-settings-page__action meridian-action-button"
-              {...settingsControlAnchor(RUNTIME_CONTROLS.restart)}
-              onClick={() => {
-                askToConfirm("restart");
-              }}
-            >
-              {CONTROL_COPY.restart.verb}
-            </button>
-          </div>
-        ) : (
-          renderControlConfirm(
-            confirming,
-            control.inFlight !== undefined,
-            () => {
-              control.put(confirming).catch((error: unknown) => {
-                setControlRefusal(
-                  coerceToRefusal(error, DAEMON_CONTROL_ORIGIN, DAEMON_CONTROL_FAILED),
-                );
+      {props.operations.stop && props.operations.restart && (
+        <section className="meridian-settings-page__block">
+          <h3
+            className="meridian-settings-page__section-head"
+            {...(confirming ? settingsControlAnchor(operationsHeading, "self") : {})}
+          >
+            {operationsHeading.heading}
+          </h3>
+          <p className="meridian-settings-page__aside">{operationsHeading.hint}</p>
+          {confirming === undefined ? (
+            <div className="meridian-settings-page__actions">
+              <button
+                type="button"
+                className="meridian-settings-page__action meridian-action-button"
+                {...settingsControlAnchor(RUNTIME_CONTROLS.stop)}
+                onClick={() => {
+                  askToConfirm("stop");
+                }}
+              >
+                {CONTROL_COPY.stop.verb}
+              </button>
+              <button
+                type="button"
+                className="meridian-settings-page__action meridian-action-button"
+                {...settingsControlAnchor(RUNTIME_CONTROLS.restart)}
+                onClick={() => {
+                  askToConfirm("restart");
+                }}
+              >
+                {CONTROL_COPY.restart.verb}
+              </button>
+            </div>
+          ) : (
+            renderControlConfirm(
+              confirming,
+              control.inFlight !== undefined,
+              () => {
+                control.put(confirming).catch((error: unknown) => {
+                  setControlRefusal(
+                    coerceToRefusal(error, DAEMON_CONTROL_ORIGIN, DAEMON_CONTROL_FAILED),
+                  );
+                  setConfirming(undefined);
+                });
+              },
+              () => {
                 setConfirming(undefined);
-              });
-            },
-            () => {
-              setConfirming(undefined);
-            },
-          )
-        )}
-        {mainProcessState.cannotStop !== undefined ? (
-          <AnnouncedLine
-            element="p"
-            className="meridian-settings-page__state"
-            words={describeFailedStop(mainProcessState.cannotStop)}
-            politeness="assertive"
-            attempt={mainProcessState.cannotStop}
-          />
-        ) : controlRefusal === undefined ? (
-          renderControlSettlement(settlement)
-        ) : (
-          <InlineRefusal {...controlRefusal} />
-        )}
-      </section>
+              },
+            )
+          )}
+          {mainProcessState.cannotStop !== undefined ? (
+            <AnnouncedLine
+              element="p"
+              className="meridian-settings-page__state"
+              words={describeFailedStop(mainProcessState.cannotStop)}
+              politeness="assertive"
+              attempt={mainProcessState.cannotStop}
+            />
+          ) : controlRefusal === undefined ? (
+            renderControlSettlement(settlement)
+          ) : (
+            <InlineRefusal {...controlRefusal} />
+          )}
+        </section>
+      )}
     </>
   );
 }

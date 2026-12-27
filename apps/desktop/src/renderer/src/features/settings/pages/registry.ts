@@ -7,16 +7,21 @@
 
 import { createElement } from "react";
 
-import type { AppFacts } from "#shared/app-facts.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 
 import { KeyedRegistry } from "#renderer/lib/keyed-registry.js";
 import { LoaderBackedBody, type LazyBodyLoader } from "#renderer/components/LazyBody/loader.js";
 import { AppearancePage } from "./appearance/AppearancePage.js";
 import { APPEARANCE_CONTROLS } from "./appearance/controls.js";
 import { MCP_CONTROLS } from "./mcp-servers/controls.js";
-import { NOTIFICATION_CONTROLS, WEB_MOMENTS } from "./notifications/controls.js";
+import {
+  DEVICE_NOTIFICATION_KEYWORDS,
+  NOTIFICATION_CONTROLS,
+  WEB_NOTIFICATION_CONTROLS,
+  WEB_MOMENTS,
+} from "./notifications/controls.js";
 import { BROWSER_CONTROLS } from "./browser/controls.js";
-import { DEVICES_CONTROLS, deviceAwakeControl } from "./devices/controls.js";
+import { deviceControlList } from "./devices/controls.js";
 import { GENERAL_CONTROLS, generalControlListOn } from "./general/controls.js";
 import { GeneralPage } from "./general/GeneralPage.js";
 import { KEYBOARD_CONTROLS } from "./keyboard/controls.js";
@@ -30,7 +35,7 @@ import {
   SHARED_SHELL_CONTROL,
   YOLO_APPROVAL_CONTROLS,
 } from "./providers/controls.js";
-import { CACHE_CHOICES, RUNTIME_CONTROLS } from "./runtime/controls.js";
+import { runtimeControlList, supervisorControls } from "./runtime/controls.js";
 import { RuntimePage } from "./runtime/RuntimePage.js";
 import type { SettingsControl, SettingsPageContext, SettingsPageRender } from "../types.js";
 import { SETTINGS_PAGE_IDS, type SettingsPageId } from "#renderer/routing/settings-page-ids.js";
@@ -205,9 +210,9 @@ export class SettingsPageRegistry {
  * A fresh registry per call, so a second window composes its own set and a suite renders
  * against a registry it owns.
  */
-export function composeSettingsPages(words: AppFacts["hostWords"]): SettingsPageRegistry {
+export function composeSettingsPages(bridge: PlatformBridge): SettingsPageRegistry {
   const registry = new SettingsPageRegistry();
-  for (const page of settingsPagesOn(words)) {
+  for (const page of settingsPagesOn(bridge)) {
     registry.register(page);
   }
   return registry;
@@ -216,13 +221,13 @@ export function composeSettingsPages(words: AppFacts["hostWords"]): SettingsPage
 /**
  * The settings pages in page-list order. Search finds a control by the words drawn on this host.
  */
-export function settingsPagesOn(words: AppFacts["hostWords"]): readonly SettingsPageRegistration[] {
+export function settingsPagesOn(bridge: PlatformBridge): readonly SettingsPageRegistration[] {
   return [
     {
       pageId: "general",
       keywords: ["version", "about", "build", "update", "upgrade"],
       note: "What this install is, how it updates itself, and what a new session starts from.",
-      controls: generalControlListOn(words),
+      controls: generalControlListOn(bridge),
       render: (context) => createElement(GeneralPage, { context }),
     },
     {
@@ -263,7 +268,9 @@ export function settingsPagesOn(words: AppFacts["hostWords"]): readonly Settings
         "sandbox",
         "shared shell",
       ],
-      note: "Manage provider commands, accounts and approvals. Sign-ins stay on this computer.",
+      note: bridge.web
+        ? "Manage provider commands, accounts and approvals."
+        : "Manage provider commands, accounts and approvals. Sign-ins stay on this computer.",
       body: () => import("./providers/body.js"),
     },
     {
@@ -286,9 +293,10 @@ export function settingsPagesOn(words: AppFacts["hostWords"]): readonly Settings
     {
       pageId: "projects",
       keywords: ["repositories", "clone", "worktree", "environment variables", "branch names"],
-      note:
-        "Where cloned repositories go, every project attached to this computer, what happens " +
-        "after a worktree is made, and the environment rows every process starts with.",
+      note: bridge.web
+        ? "Where repositories go, attached projects, worktree setup and environment variables."
+        : "Where cloned repositories go, every project attached to this computer, what happens " +
+          "after a worktree is made, and the environment rows every process starts with.",
       controls: Object.values(PROJECT_CONTROLS),
       body: () => import("./projects/ProjectsPage.js"),
     },
@@ -298,9 +306,10 @@ export function settingsPagesOn(words: AppFacts["hostWords"]): readonly Settings
       // loaded.
       pageId: "browser",
       keywords: ["web", "site data", "cookies", "storage", "clear"],
-      note:
-        "What the browser inside the app remembers, and whether sidekicks can drive it. One set " +
-        "of site data for this computer.",
+      note: bridge.web
+        ? "What the browser inside the app remembers, and whether sidekicks can drive it."
+        : "What the browser inside the app remembers, and whether sidekicks can drive it. One set " +
+          "of site data for this computer.",
       controls: Object.values(BROWSER_CONTROLS),
       body: () => import("./browser/body.js"),
     },
@@ -329,35 +338,36 @@ export function settingsPagesOn(words: AppFacts["hostWords"]): readonly Settings
     },
     {
       pageId: "notifications",
-      keywords: [
-        "alerts",
-        "toasts",
-        "mute",
-        "attention",
-        "interruptions",
-        "webhook",
-        "mail server",
-        "signing secret",
-        "Microsoft",
-        "password",
-        "badges",
-        "do not disturb",
-      ],
+      keywords: bridge.webNotifications
+        ? DEVICE_NOTIFICATION_KEYWORDS
+        : [
+            ...DEVICE_NOTIFICATION_KEYWORDS,
+            "webhook",
+            "mail server",
+            "signing secret",
+            "Microsoft",
+            "password",
+          ],
       note: "When the app tells you something is waiting.",
-      controls: Object.values(NOTIFICATION_CONTROLS).flatMap((control) =>
-        control === NOTIFICATION_CONTROLS.address ? [control, ...WEB_MOMENTS] : [control],
-      ),
+      controls: bridge.webNotifications
+        ? WEB_NOTIFICATION_CONTROLS
+        : Object.values(NOTIFICATION_CONTROLS).flatMap((control) =>
+            control === NOTIFICATION_CONTROLS.address ? [control, ...WEB_MOMENTS] : [control],
+          ),
       body: () => import("./notifications/Body.js"),
     },
     {
       pageId: "runtime",
-      keywords: ["background service", "runtime", "restart", "stop", "connection"],
+      keywords: [
+        "background service",
+        "runtime",
+        ...(supervisorControls(bridge.daemon) ? ["restart", "stop"] : []),
+        "connection",
+      ],
       note:
         "The background service that runs sidekicks, the folders it can reach, what it keeps, " +
         "and the port it listens on.",
-      controls: Object.values(RUNTIME_CONTROLS).flatMap((control) =>
-        control === RUNTIME_CONTROLS.cacheCheck ? [control, ...CACHE_CHOICES] : [control],
-      ),
+      controls: runtimeControlList(bridge),
       render: (context) => createElement(RuntimePage, { context }),
     },
     {
@@ -372,7 +382,8 @@ export function settingsPagesOn(words: AppFacts["hostWords"]): readonly Settings
         "shared ports",
       ],
       note: "Computers and devices linked to reach sessions remotely.",
-      controls: [...Object.values(DEVICES_CONTROLS), deviceAwakeControl(words)],
+      // A browser follows the signed machine name with the other live search rows.
+      controls: bridge.web ? [] : deviceControlList(bridge),
       body: () => import("./devices/Body.js"),
     },
   ];

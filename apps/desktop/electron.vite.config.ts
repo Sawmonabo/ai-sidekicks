@@ -32,13 +32,17 @@
 // only to admit the HMR websocket: each WebAssembly worker's on its script, the page's on every
 // other response. `strictPort` holds because the policy names that port.
 
-import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { defineConfig, type ElectronViteConfigFnObject } from "electron-vite";
 import type { Plugin } from "vitest/config";
 
+import {
+  PARSER_THREAD_WORKER_ENTRY,
+  parserThreadWorkerPlugin,
+  workerPackageBuildsPlugin,
+} from "./build/renderer-plugins.ts";
 import { clearThirdPartyNotices, thirdPartyNoticesPlugins } from "./build/third-party-notices.ts";
 import {
   DIAGRAM_WORKER_BUNDLE_NAME,
@@ -125,14 +129,6 @@ const STRETCH_PROCESSOR_ENTRY = "services/voice/call/processor.ts";
 const MARKDOWN_WORKER_ENTRY = "components/Markdown/worker/entry.ts";
 
 /**
- * The worker Sätteri's browser build names for work it runs off its caller's thread. The markdown
- * worker and the page's parser run every parse on their own thread and never start one, so it is
- * built as one line that throws (`parserThreadWorkerPlugin`) rather than the 202 kB the parser's
- * thread runtime takes, in the page's bundle as in the workers'.
- */
-const PARSER_THREAD_WORKER_ENTRY = "@bruits/satteri-wasm32-wasi/wasi-worker-browser.mjs";
-
-/**
  * Each worker's bundle name, by its entry under the renderer's source root, or under
  * `node_modules/` for a library's own worker. A worker is built as `assets/<name>-<hash>.js` and
  * writes its notices to `<name>.txt`; the protocol handler knows the scripts of the workers that
@@ -171,61 +167,6 @@ function workerBundleNameOf(entryModuleIds: readonly string[]): string {
     throw new Error(`the worker ${entry} has no bundle name in electron.vite.config.ts`);
   }
   return bundleName;
-}
-
-/**
- * Packages whose `browser` build reaches for the document as it loads and which publish a `worker`
- * build without it. A worker's bundle is resolved by the page's conditions, which pick the
- * `browser` build, and a worker has no document: `decode-named-character-reference`, which the
- * markdown worker's markdown writer imports, makes an element as it loads.
- */
-const PACKAGES_WITH_WORKER_BUILDS: readonly string[] = ["decode-named-character-reference"];
-
-/**
- * Resolves each package `PACKAGES_WITH_WORKER_BUILDS` names to its `worker` export, for a worker's
- * bundle. Throws for a package that publishes none.
- */
-function workerPackageBuildsPlugin(): Plugin {
-  return {
-    name: "worker-package-builds",
-    enforce: "pre",
-    async resolveId(source, importer, options) {
-      if (!PACKAGES_WITH_WORKER_BUILDS.includes(source)) {
-        return null;
-      }
-      const browserBuild = await this.resolve(source, importer, { ...options, skipSelf: true });
-      if (browserBuild === null) {
-        return null;
-      }
-      // The package's builds sit beside its `package.json`, which its exports do not name.
-      const packageDirectory = path.dirname(browserBuild.id);
-      const manifest = JSON.parse(
-        await readFile(path.join(packageDirectory, "package.json"), "utf8"),
-      ) as { readonly exports?: { readonly worker?: string } };
-      const workerBuild = manifest.exports?.worker;
-      if (workerBuild === undefined) {
-        throw new Error(`${source} publishes no worker build beside ${browserBuild.id}`);
-      }
-      return path.join(packageDirectory, workerBuild);
-    },
-  };
-}
-
-/**
- * Builds Sätteri's thread worker as a module that throws as it loads, so a parse that ever started
- * a thread fails the parse and reaches its parser's error path instead of waiting on a worker that
- * never answers.
- */
-function parserThreadWorkerPlugin(): Plugin {
-  return {
-    name: "markdown-parser-thread-worker",
-    enforce: "pre",
-    load(id) {
-      return id.endsWith(`/node_modules/${PARSER_THREAD_WORKER_ENTRY}`)
-        ? 'throw new Error("The markdown parser started a thread, which the app never asks for");'
-        : null;
-    },
-  };
 }
 
 /** The scripts of the workers that run WebAssembly as the dev server serves them, from source. */

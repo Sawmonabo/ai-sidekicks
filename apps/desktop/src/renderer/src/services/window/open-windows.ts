@@ -124,7 +124,10 @@ export class OpenWindows {
     for (const prepare of this.#documentPreparations) {
       prepare(opened.document);
     }
-    const mirror = new StylesheetMirror(this.#options.consoleDocument, opened.document);
+    const mirror =
+      opened.document === this.#options.consoleDocument
+        ? undefined
+        : new StylesheetMirror(this.#options.consoleDocument, opened.document);
     const onFocus = (): void => {
       this.#bringForward(windowId);
     };
@@ -143,7 +146,7 @@ export class OpenWindows {
       release: () => {
         opened.removeEventListener("focus", onFocus);
         opened.removeEventListener("pagehide", onPageHide);
-        mirror.disconnect();
+        mirror?.disconnect();
         this.#options.frames.release(opened);
       },
     });
@@ -163,7 +166,8 @@ export class OpenWindows {
       return;
     }
     this.#forget(windowId);
-    held.openWindow.window.close();
+    if (held.openWindow.window.document !== this.#options.consoleDocument)
+      held.openWindow.window.close();
   }
 
   /** Close every window; the console document's own teardown. */

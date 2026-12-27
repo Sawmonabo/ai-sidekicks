@@ -74,6 +74,7 @@ export interface AppWindowsProps {
 export function AppWindows(props: AppWindowsProps): React.JSX.Element {
   const { bridge, openWindows } = props;
   const consoleDocument = document;
+  const [appTitle] = useState(() => consoleDocument.title);
   useWindowDiagnostics(bridge, openWindows);
 
   // Opening the database connection returns at once, so first paint waits on no storage.
@@ -96,7 +97,7 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
         pictureCacheByteCap(bridge.app.physicalMemoryBytes),
         startDiagramWorker,
         () => {
-          bridge.app.freeUnusedMemory();
+          bridge.app.freeUnusedMemory?.();
         },
       ),
   );
@@ -161,11 +162,21 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
     windowStoreUsedLast,
     documentUsedLast,
     keyboardMap: bridge.keyboardMap,
+    allowsWindows: !bridge.web,
     appearance,
     screenRegistry,
     lastSettingsPage,
   });
 
+  useEffect(
+    () =>
+      bridge.web?.guardSwitch((commit) => {
+        const owner = windowStores.lastConsole()?.store;
+        if (owner) owner.leaveGuard.leave(DEFAULT_ROUTE, commit);
+        else commit();
+      }),
+    [bridge, windowStores],
+  );
   const layout = useKeptWindowLayout({
     sizesReady,
     openWindows,
@@ -176,7 +187,7 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
   });
   useEffect(() => {
     if (!sizesReady) return undefined;
-    return bridge.window.subscribeToWindowAction(async (action) => {
+    return bridge.window.subscribeToWindowAction?.(async (action) => {
       try {
         if (action === "new") windowStores.newWindow();
         else if (action === "close") windowStores.closeCurrent();
@@ -234,7 +245,7 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
                   bridge={bridge}
                   appStores={appStores}
                   appearance={appearance}
-                  appTitle={consoleDocument.title}
+                  appTitle={appTitle}
                   hasServiceAnswered={hasAppAnswered}
                 />
               ))}

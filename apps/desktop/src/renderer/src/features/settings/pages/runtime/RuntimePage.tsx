@@ -30,7 +30,7 @@ import { PackageCache } from "./PackageCache.js";
 import { RuntimeLimits } from "./RuntimeLimits.js";
 import { useRuntimeConfig } from "./hooks/useRuntimeResource.js";
 import { WorkflowPort } from "./WorkflowPort.js";
-import { RUNTIME_CONTROLS } from "./controls.js";
+import { backupRecovery, RUNTIME_CONTROLS, supervisorControls } from "./controls.js";
 import type { DaemonOperations } from "./daemon-status-read.js";
 import { MountedFoldersBlock } from "./mounted-folders/MountedFoldersBlock.js";
 
@@ -48,25 +48,27 @@ export function RuntimePage(props: RuntimePageProps): ReactNode {
   const operations = useMemo<DaemonOperations>(
     () => ({
       readStatus: async () => unwrapDaemonReply(await callDaemon(bridge, "daemon.status.read", {})),
-      stop: () => bridge.daemon.requestStop(),
-      restart: () => bridge.daemon.requestRestart(),
+      ...supervisorControls(bridge.daemon),
     }),
     [bridge],
   );
+  const available = props.operations ?? operations;
   return (
     <section className="meridian-settings-page" aria-label="Runtime">
-      <section className="meridian-settings-page__block">
-        <dl className="meridian-settings-page__facts">
-          {renderSupervisorFacts(props.context.mainProcessState, clock)}
-        </dl>
-      </section>
+      {available.stop && available.restart && (
+        <section className="meridian-settings-page__block">
+          <dl className="meridian-settings-page__facts">
+            {renderSupervisorFacts(props.context.mainProcessState, clock)}
+          </dl>
+        </section>
+      )}
 
-      <DaemonOperationsBlocks context={props.context} operations={props.operations ?? operations} />
+      <DaemonOperationsBlocks context={props.context} operations={available} />
       {mainProcessState.connection.kind === "connected" ? (
         <ConnectedRuntime context={props.context} />
-      ) : (
+      ) : backupRecovery(bridge.daemon) ? (
         <BackupsBlock context={props.context} />
-      )}
+      ) : null}
     </section>
   );
 }
@@ -81,8 +83,10 @@ function ConnectedRuntime({ context }: { readonly context: SettingsPageContext }
         <PackageCache config={config} />
       </RetentionBlock>
       <BackupsBlock context={context} />
-      <ExportBlock />
-      <EraseBlock />
+      {context.bridge.native.exportData && <ExportBlock />}
+      {context.bridge.daemon.requestErase && (
+        <EraseBlock eraseAll={context.bridge.daemon.requestErase} />
+      )}
       <WorkflowPort config={config} />
       <RuntimeLimits config={config} />
     </>

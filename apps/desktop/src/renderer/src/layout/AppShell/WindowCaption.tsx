@@ -19,7 +19,7 @@ export function WindowCaption({
   const owner = useOwnerWindow();
   const bridge = usePlatformBridge();
   const showMenu = useCallback(() => {
-    bridge.window.showApplicationMenu(windowId).catch((error: unknown) => {
+    bridge.window.showApplicationMenu?.(windowId).catch((error: unknown) => {
       recordRejectedRequest("layout/WindowCaption", "open-application-menu", error);
     });
   }, [bridge, windowId]);

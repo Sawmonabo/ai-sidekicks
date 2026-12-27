@@ -3,13 +3,16 @@
 
 import { describe, expect, it } from "vitest";
 import type { ClipboardContent } from "#shared/preload-api.js";
-import { createFixtureBridge } from "#renderer/services/platform/bridge.fixture.js";
+import {
+  createFixtureBridge,
+  type FixtureBridge,
+} from "#renderer/services/platform/bridge.fixture.js";
 import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { CommandDefinition } from "#renderer/registries/commands/definition.js";
 import { buildBridgeCommands } from "./commands.js";
 import { FIRST_RUN_SCENARIO } from "#fixtures/scenarios/first-run.js";
 
-function fixtureBridge(): PlatformBridge {
+function fixtureBridge(): FixtureBridge["bridge"] {
   return createFixtureBridge({ scenario: FIRST_RUN_SCENARIO }).bridge;
 }
 

@@ -33,6 +33,8 @@ export interface SettingsControl {
  */
 export interface SettingsPageContext {
   readonly bridge: PlatformBridge;
+  /** The name in the signed directory, only on a browser visiting a machine. */
+  readonly webMachineName?: string | undefined;
   /** Follow a link to the session or workflow holding an update. */
   readonly navigation: RouteNavigation;
   /** Renderer-local page navigation — the deep-link grammar's other half. */
@@ -82,7 +84,7 @@ export interface SettingsPageContext {
    * The app binds one subscription for every rail's Settings dot and the General page's
    * update block.
    */
-  readonly updateReading: UpdateReadingBinding;
+  readonly updateReading: UpdateReadingBinding | undefined;
 }
 
 /** How the page table draws a page from its context, as a screen's and a pane's render do. */

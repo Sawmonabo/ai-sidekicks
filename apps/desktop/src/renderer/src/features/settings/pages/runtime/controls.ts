@@ -1,4 +1,5 @@
 import type { PackageCacheClearTarget } from "@ai-sidekicks/contracts/daemon/config";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { SettingsControl } from "../../types.js";
 
 const CACHE_HEADING = "Package cache";
@@ -114,3 +115,36 @@ export const RUNTIME_CONTROLS: Readonly<
   traces: { id: "traces", label: "Record traces" },
   providerMessages: { id: "provider-messages", label: "Record raw provider messages" },
 };
+
+/** A link can read service status even without that computer's supervisor. */
+export function supervisorControls(daemon: PlatformBridge["daemon"]) {
+  return daemon.requestStop && daemon.requestRestart
+    ? { stop: daemon.requestStop, restart: daemon.requestRestart }
+    : undefined;
+}
+
+/** Restore stops the service, so it requires the install's offline backup reader too. */
+export function backupRecovery(daemon: PlatformBridge["daemon"]) {
+  return daemon.requestRestore && daemon.readBackups
+    ? { restore: daemon.requestRestore, read: daemon.readBackups }
+    : undefined;
+}
+
+/** Expose only those Runtime controls a host can draw. */
+export function runtimeControlList(bridge: PlatformBridge): readonly SettingsControl[] {
+  const supervisor = supervisorControls(bridge.daemon);
+  const recovery = backupRecovery(bridge.daemon);
+  return Object.values(RUNTIME_CONTROLS).flatMap((control) => {
+    if (
+      !supervisor &&
+      (control === RUNTIME_CONTROLS.state ||
+        control === RUNTIME_CONTROLS.stop ||
+        control === RUNTIME_CONTROLS.restart)
+    )
+      return [];
+    if (!recovery && control === RUNTIME_CONTROLS.restore) return [];
+    if (!bridge.native.exportData && control === RUNTIME_CONTROLS.exportAllData) return [];
+    if (!bridge.daemon.requestErase && control === RUNTIME_CONTROLS.eraseAllData) return [];
+    return control === RUNTIME_CONTROLS.cacheCheck ? [control, ...CACHE_CHOICES] : [control];
+  });
+}

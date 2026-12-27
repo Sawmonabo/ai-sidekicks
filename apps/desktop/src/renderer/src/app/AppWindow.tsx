@@ -72,7 +72,7 @@ import { windowMountPoint } from "./window/document.js";
 
 /** The stores every window shares, which the app keeps for as long as it runs. */
 export interface AppStores {
-  readonly updateReading: UpdateReadingBinding;
+  readonly updateReading: UpdateReadingBinding | undefined;
   readonly sessionStoreRegistry: SessionStoreRegistry;
   readonly uiStateStore: UiStateStore;
   readonly draftStore: DraftStore;
@@ -100,7 +100,7 @@ export interface AppWindowProps {
  */
 export function AppWindow(props: AppWindowProps): React.JSX.Element {
   const ownerWindow = props.openWindow.window;
-  return createPortal(
+  const body = (
     <OwnerWindowProvider window={ownerWindow}>
       <WindowClockProvider frames={ownerWindow}>
         <AlignmentWorkerProvider>
@@ -108,10 +108,11 @@ export function AppWindow(props: AppWindowProps): React.JSX.Element {
         </AlignmentWorkerProvider>
         <WindowHoverLabel />
       </WindowClockProvider>
-    </OwnerWindowProvider>,
-    windowMountPoint(ownerWindow.document),
-    props.openWindow.windowId,
+    </OwnerWindowProvider>
   );
+  return props.bridge.web
+    ? body
+    : createPortal(body, windowMountPoint(ownerWindow.document), props.openWindow.windowId);
 }
 
 /** The window's title, its console, and its boot cover until the service has answered. */
@@ -119,6 +120,7 @@ function WindowBody(props: AppWindowProps): React.JSX.Element {
   const { frameStore, hasServiceAnswered } = props;
   const clock = useClock();
   const cover = useBootCover(frameStore, hasServiceAnswered);
+  const remote = useWindowStore(frameStore, (state) => state.mainProcessState.remote);
   return (
     <div className="meridian-window" data-caption={props.bridge.app.drawsWindowTitle}>
       <AttentionProvider
@@ -135,8 +137,12 @@ function WindowBody(props: AppWindowProps): React.JSX.Element {
         <BootCover
           cover={cover}
           requestStart={props.bridge.daemon.requestStart}
-          requestRestart={props.bridge.daemon.requestRestart}
-          recovery={<OfflineRestore frameStore={frameStore} />}
+          {...(props.bridge.web
+            ? { browser: { web: props.bridge.web, remote } }
+            : {
+                requestRestart: props.bridge.daemon.requestRestart,
+                recovery: <OfflineRestore frameStore={frameStore} />,
+              })}
         />
       )}
     </div>
@@ -226,7 +232,8 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
           : windows.commandWindow()?.store === frameStore,
         canCloseView: layout.views.length > 1,
         isOnScreen: (id) => windows.showing(id) !== undefined,
-        canOpenInNewWindow: (id) => windows.showing(id)?.store.getState().layout.views.length !== 1,
+        canOpenInNewWindow: (id) =>
+          !bridge.web && windows.showing(id)?.store.getState().layout.views.length !== 1,
         openBeside: (id, cursor) => windows.openBeside(frameStore, id, cursor),
         openInNewWindow: (id) => windows.openInNewWindow(id),
         closeView: () => windows.closeView(frameStore),
@@ -268,11 +275,13 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
                 lastSettingsPage={appStores.lastSettingsPage}
                 palette={palette}
                 readBoundChord={readBoundChord}
-                isUpdateStaged={isUpdateStaged(updateReading.reading)}
+                isUpdateStaged={
+                  updateReading !== undefined && isUpdateStaged(updateReading.reading)
+                }
                 isUnderBootCover={!hasServiceAnswered}
                 onWindowFloorChange={(floor) => {
                   bridge.window
-                    .setMinimumSize(props.openWindow.windowId, floor)
+                    .setMinimumSize?.(props.openWindow.windowId, floor)
                     .catch((failure: unknown) => {
                       recordRejectedRequest("app/AppWindow", "minimum-size-not-set", failure);
                     });
@@ -302,7 +311,7 @@ function WindowTitle({
   const route = useWindowStore(frameStore, (state) => state.route);
   const pane = useWindowStore(frameStore, (state) => state.detachedPane?.kind);
   const title = useWindowTitle(openWindow.window, route, appTitle, bridge, pane);
-  return bridge.app.drawsWindowTitle ? (
+  return bridge.app.drawsWindowTitle && bridge.window.showApplicationMenu ? (
     <WindowCaption appTitle={appTitle} title={title} windowId={openWindow.windowId} />
   ) : null;
 }

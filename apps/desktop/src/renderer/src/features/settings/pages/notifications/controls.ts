@@ -39,7 +39,7 @@ export const NOTIFICATION_CONTROLS: Readonly<
     heading: COMPUTER_HEADING,
     id: "notify-outside-app",
     label: "Notify me outside the app",
-    hint: "Posted while the app is not in front; a workflow's Notify step posts either way.",
+    hint: "Posted when the app is out of view. A workflow's Notify step posts either way.",
   },
   waitingOnYou: {
     heading: COMPUTER_HEADING,
@@ -101,6 +101,22 @@ export const NOTIFICATION_CONTROLS: Readonly<
   after: { id: "email-after", label: "After", heading: EMAIL_HEADING },
   testEmail: { id: "test-email", label: "Send a test email", heading: EMAIL_HEADING },
 };
+
+/** The browser owns only its own switches. Delivery addresses are machine settings. */
+export const DEVICE_NOTIFICATION_KEYWORDS: readonly string[] = [
+  "alerts",
+  "toasts",
+  "mute",
+  "attention",
+  "interruptions",
+  "badges",
+  "do not disturb",
+];
+
+export const DEVICE_HEADING = "On this device";
+export const WEB_NOTIFICATION_CONTROLS: readonly SettingsControl[] = (
+  ["appIconCount", "notifyOutsideApp", ...NOTIFICATION_KINDS] as const
+).map((field) => ({ ...NOTIFICATION_CONTROLS[field], heading: DEVICE_HEADING }));
 
 /** The web address has a second set of delivery switches with the same visible names. */
 export const WEB_MOMENTS = NOTIFICATION_KINDS.map((kind) => {

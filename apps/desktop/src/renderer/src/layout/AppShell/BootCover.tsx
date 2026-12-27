@@ -9,6 +9,9 @@ import "./BootCover.css";
 
 import { useState, type ReactNode } from "react";
 
+import { MachineSwitch } from "#renderer/components/MachineSwitch/MachineSwitch.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { useMachineName } from "#renderer/services/platform/hooks/useMachineName.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
@@ -24,6 +27,7 @@ import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import {
   describeCannotStart,
+  remoteConnectionWords,
   WAITING_FOR_WORK,
 } from "#renderer/store/window/main-process-state.js";
 import { NOT_ANSWERING_MESSAGE, type MainProcessState } from "#shared/daemon/status-topic.js";
@@ -40,7 +44,11 @@ export interface BootCoverProps {
   readonly recovery?: ReactNode;
   /** Asks main to start the service again with a full set of attempts: the card's `Retry`. */
   readonly requestStart: DaemonStartCall;
-  readonly requestRestart: (waitId: string) => Promise<void>;
+  readonly requestRestart?: ((waitId: string) => Promise<void>) | undefined;
+  readonly browser?: {
+    readonly web: NonNullable<PlatformBridge["web"]>;
+    readonly remote: MainProcessState["remote"];
+  };
 }
 
 /** The boot cover, holding the working line or the not-answering card, fading once answered. */
@@ -54,33 +62,77 @@ export function BootCover(props: BootCoverProps): React.JSX.Element {
       data-fading={cover.isFading ? "" : undefined}
       data-not-answering={cover.content.kind === "notAnswering" ? "" : undefined}
       inert={cover.isFading}
-      aria-busy={cover.content.kind === "working"}
+      aria-busy={
+        props.browser ? props.browser.remote === undefined : cover.content.kind === "working"
+      }
       onTransitionEnd={cover.onTransitionEnd}
       onTransitionCancel={cover.onTransitionEnd}
     >
       <LiveAnnouncerProvider clock={clock}>
-        {/* The first working line stands; the card, a failure, is said even when drawn first. */}
-        <StandingContent>
-          {cover.content.kind === "working" ? (
-            <WorkingLine line={cover.content.line} spokenLine={cover.content.spokenLine} />
-          ) : null}
-        </StandingContent>
-        {cover.content.kind === "waitingForWork" ? (
-          <RestartCard
-            key={cover.content.waitId}
-            wait={cover.content}
-            restart={props.requestRestart}
-          />
-        ) : null}
-        {cover.content.kind === "notAnswering" ? (
-          <NotAnsweringCard
-            cannotStart={cover.content.cannotStart}
-            recovery={props.recovery}
-            requestStart={props.requestStart}
-          />
-        ) : null}
+        {props.browser ? (
+          <BrowserConnection {...props.browser} />
+        ) : (
+          <>
+            {/* The first working line stands; the card, a failure, is said even when drawn first. */}
+            <StandingContent>
+              {cover.content.kind === "working" ? (
+                <WorkingLine line={cover.content.line} spokenLine={cover.content.spokenLine} />
+              ) : null}
+            </StandingContent>
+            {cover.content.kind === "waitingForWork" && props.requestRestart ? (
+              <RestartCard
+                key={cover.content.waitId}
+                wait={cover.content}
+                restart={props.requestRestart}
+              />
+            ) : null}
+            {cover.content.kind === "notAnswering" ? (
+              <NotAnsweringCard
+                cannotStart={cover.content.cannotStart}
+                recovery={props.recovery}
+                requestStart={props.requestStart}
+              />
+            ) : null}
+          </>
+        )}
       </LiveAnnouncerProvider>
     </div>
+  );
+}
+
+/** Keep the machine switch reachable before the first answer, even after a lost connection. */
+function BrowserConnection({
+  web,
+  remote,
+}: NonNullable<BootCoverProps["browser"]>): React.JSX.Element {
+  const { account, machine } = web;
+  const name = useMachineName(web);
+  const state = remote?.state;
+  const waiting =
+    state === "offline" ||
+    state === "unreachable" ||
+    state === "displaced" ||
+    state === "keyUnverified";
+  const words = waiting ? remoteConnectionWords(state, name, true) : `Connecting to ${name}…`;
+  return (
+    <>
+      <MachineSwitch directory={account} machineId={machine.machineId} select={web.select} />
+      {waiting ? null : <WorkingIndicator />}
+      <div className="meridian-boot-cover__card-line">
+        <AnnouncedLine element="span" words={words} politeness="polite">
+          {words}
+        </AnnouncedLine>{" "}
+        {waiting ? (
+          <button
+            type="button"
+            className="meridian-clickable-word"
+            onClick={() => machine.reconnect()}
+          >
+            {state === "displaced" ? "Connect here" : "Retry"}
+          </button>
+        ) : null}
+      </div>
+    </>
   );
 }
 
@@ -91,7 +143,7 @@ function RestartCard({
   restart,
 }: {
   readonly wait: Extract<DrawnBootCover["content"], { kind: "waitingForWork" }>;
-  readonly restart: BootCoverProps["requestRestart"];
+  readonly restart: NonNullable<BootCoverProps["requestRestart"]>;
 }): React.JSX.Element {
   const [request, setRequest] = useState<"ready" | "pending" | "failed">("ready");
   return (

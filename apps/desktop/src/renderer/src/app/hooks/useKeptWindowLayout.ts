@@ -111,6 +111,13 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
     const retries = new ReadRetries(clock);
     const stopPreparing = openWindows.prepareEveryDocument(prepareWindowDocument);
     const windowUsedLast = bridge.window.lastUsedWindowId;
+    if (bridge.web) {
+      openWindows.open(windowUsedLast);
+      return () => {
+        stopPreparing();
+        openWindows.closeAll();
+      };
+    }
     const consoleLocation = consoleDocument.location;
     restoredIds.current = new Set();
     windowStores.savedPanes.begin();
@@ -162,7 +169,8 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
 
   // Subscribe before releasing New windows, so a launch link reaches its own destination
   // before a picker becomes current. A fixture can finish its layout without taking a link.
-  const layoutReady = sizesReady && (isLayoutKept || isSafeStart || didRestoreFail);
+  const layoutReady =
+    sizesReady && (bridge.web !== undefined || isLayoutKept || isSafeStart || didRestoreFail);
   useEffect(() => {
     if (!layoutReady) return undefined;
     const unsubscribe = bridge.window.subscribeToNavigationRequest((request) => {
@@ -181,7 +189,7 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
         },
       });
     });
-    void bridge.window.markLayoutReady().catch((failure: unknown) => {
+    void bridge.window.markLayoutReady?.().catch((failure: unknown) => {
       recordRejectedRequest(KEPT_WINDOW_LAYOUT_SOURCE, "layout-ready-failed", failure);
     });
     return unsubscribe;

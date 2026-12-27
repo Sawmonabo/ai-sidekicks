@@ -22,7 +22,7 @@ import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatform
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 import type { FilePathRef } from "#shared/preload-api.js";
-import { RUNTIME_CONTROLS } from "../controls.js";
+import { backupRecovery, RUNTIME_CONTROLS } from "../controls.js";
 import { TerminalDisconnectNotice } from "../TerminalDisconnectNotice.js";
 import { BackupDetails, backupTime } from "./BackupDetails.js";
 import { BackupFolderPicker } from "./BackupFolderPicker.js";
@@ -42,6 +42,7 @@ export function RestoreBackups(props: {
   readonly onRestored?: (words: string, keptParts: boolean) => void;
 }): React.JSX.Element {
   const bridge = usePlatformBridge();
+  const recovery = backupRecovery(bridge.daemon);
   const clock = useClock();
   const locale = useClockLocale();
   const { operation, state } = useRestoreBackup(bridge);
@@ -62,12 +63,12 @@ export function RestoreBackups(props: {
     bridge,
     isBrowsing ? (folder ?? "configured") : undefined,
     () =>
-      isBrowsing
+      isBrowsing && recovery
         ? new PushDrivenRead<OfflineBackupListing>({
             clock,
             origin: "backup-list",
             shouldRetryFailedReads: true,
-            read: (signal) => bridge.daemon.readBackups(folder, signal),
+            read: (signal) => recovery.read(folder, signal),
             subscribe: () => () => undefined,
           })
         : undefined,
@@ -94,6 +95,7 @@ export function RestoreBackups(props: {
       );
     });
   };
+  if (!recovery) return <div className="meridian-settings-page__actions">{props.children}</div>;
   const disabled = props.disabled === true || isRestoring;
   return (
     <div className="meridian-settings-restore">

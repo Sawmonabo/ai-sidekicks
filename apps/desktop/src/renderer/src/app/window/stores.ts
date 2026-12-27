@@ -17,7 +17,7 @@ import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected
 import { railDestinationFor, routeSessionId, sessionRoute } from "#renderer/routing/readers.js";
 import { isViewRoute, type SessionView } from "#renderer/store/window/layout/views.js";
 import { PaneOpenRequests } from "#renderer/store/window/pane-open-requests.js";
-import { formatRoute, type AppRoute, parseRoute } from "#renderer/routing/routes.js";
+import { DEFAULT_ROUTE, formatRoute, type AppRoute, parseRoute } from "#renderer/routing/routes.js";
 import {
   WindowNotOpenedError,
   type OpenWindow,
@@ -304,7 +304,8 @@ export class WindowStores {
       store.removeView(toClose);
       return;
     }
-    this.#windows.close(current.openWindow.windowId);
+    if (current.openWindow.window === window) store.navigate(DEFAULT_ROUTE);
+    else this.#windows.close(current.openWindow.windowId);
   }
 
   /** Only the focused session of each window offers a pane to detach. */

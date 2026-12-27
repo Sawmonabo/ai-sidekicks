@@ -16,22 +16,38 @@ export interface UpdateReadingBinding {
  * effect, never in a render body. The sequencing between the subscription and the
  * opening read is the holder's, not this hook's.
  */
-export function useUpdateReading(updater: UpdaterCalls, clock: Clock): UpdateReadingBinding {
-  const holder = useMemo(() => new UpdaterReadingHolder(updater, clock), [updater, clock]);
+export function useUpdateReading(updater: UpdaterCalls, clock: Clock): UpdateReadingBinding;
+export function useUpdateReading(
+  updater: UpdaterCalls | undefined,
+  clock: Clock,
+): UpdateReadingBinding | undefined;
+export function useUpdateReading(
+  updater: UpdaterCalls | undefined,
+  clock: Clock,
+): UpdateReadingBinding | undefined {
+  const holder = useMemo(
+    () => updater && new UpdaterReadingHolder(updater, clock),
+    [updater, clock],
+  );
   useEffect(() => {
+    if (!holder) return;
     holder.open();
     return () => {
       holder.close();
     };
   }, [holder]);
   const subscribe = useCallback(
-    (onStoreChange: () => void) => holder.subscribe(onStoreChange),
+    (onStoreChange: () => void) => holder?.subscribe(onStoreChange) ?? unsubscribeIdle,
     [holder],
   );
-  const read = useCallback(() => holder.snapshot(), [holder]);
-  const { reading } = useSyncExternalStore(subscribe, read, read);
+  const read = useCallback(() => holder?.snapshot(), [holder]);
+  const reading = useSyncExternalStore(subscribe, read, read)?.reading;
   const readAgain = useCallback(() => {
-    holder.readAgain();
+    holder?.readAgain();
   }, [holder]);
-  return { reading, readAgain };
+  return reading && { reading, readAgain };
+}
+
+function unsubscribeIdle(): void {
+  return undefined;
 }
