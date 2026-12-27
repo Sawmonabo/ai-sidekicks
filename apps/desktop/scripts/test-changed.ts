@@ -24,7 +24,7 @@
 // Module resolution anchors on the package root, the cwd of a package script.
 
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import process from "node:process";
@@ -135,6 +135,11 @@ async function unitProjectsClaiming(
     const selected = new Set<string>();
     for (const file of files) {
       const absolutePath = path.resolve(packageRoot, file);
+      // A project glob can match even a deleted file.
+      if (!statSync(absolutePath, { throwIfNoEntry: false })?.isFile()) {
+        process.stderr.write(`${LOG_PREFIX} \`${file}\` is not an existing test file.\n${USAGE}\n`);
+        process.exit(MISUSE_EXIT_CODE);
+      }
       const owners = unitProjects.filter((project) => project.matchesTestGlob(absolutePath));
       if (owners.length === 0) {
         process.stderr.write(
