@@ -8,12 +8,14 @@ use crate::run::read::RunStateReader;
 use rusqlite::{Connection, OptionalExtension, named_params};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::machine::settings::LastLeadModel;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::events::usage::{LowerCreditChoice, UsagePhase};
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::account::resolver::credential_guard;
 use sidekicks_provider::port::run_host::{RunHostError, UsageLead, UsageReading, UsageWrite};
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -27,11 +29,41 @@ use sidekicks_store::events::session::read::{readable_event_sql, session_read_bo
 
 use super::RunEngine;
 use super::errors::RunEngineError;
+use crate::budget::spend::unpriced_permission_checks;
 use crate::queue_store::no_live_lead_run_statement;
 use crate::run::agent::{SessionLead, lead_binding_guard, read_lead_revision};
 use crate::run::stored_leg::runtime_payer_guard;
 
 impl RunEngine {
+    /// Two processes can lose the same session's cost feed. Record only the first
+    /// notice, even when a process is replaced or the session is reopened.
+    pub(crate) async fn record_unpriced_checks(
+        &self,
+        session: SessionId,
+    ) -> Result<FreeFormText<EVENT_FIELD_MAX_LEN>, RunEngineError> {
+        let hold = SESSION_APPEND_LOCK.acquire(session).await;
+        let bound = session_read_bound(&*self.read_damaged_from_sequence, &session, None);
+        let previous = self
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, RunEngineError>(unpriced_permission_checks(reader, session, bound)?)
+            })
+            .await?;
+        if let Some(id) = previous {
+            return Ok(id);
+        }
+        let draft = notice_draft(
+            session,
+            SessionNotice::UnpricedPermissionChecks {
+                session_id: session,
+            },
+        )?;
+        Ok(self
+            .append(draft, Vec::new(), Vec::new(), Some(&hold))
+            .await?
+            .id)
+    }
+
     /// Read the notice for this payer and idle runtime. Publish only against that exact
     /// snapshot. The actor keeps its send and payer holds through the resulting append.
     pub(super) async fn session_usage_notice(

@@ -254,6 +254,12 @@ pub enum MainCheckoutOperation {
 #[garde(allow_unvalidated)]
 #[garde(custom(|notice: &Self, (): &()| notice.names_one_crash_loop_cause()))]
 pub enum SessionNotice {
+    /// A billed permission check may be missing from the session's receipt. No count
+    /// or price is available. Only the Cost section shows this notice.
+    UnpricedPermissionChecks {
+        /// The session in which the checks ran.
+        session_id: SessionId,
+    },
     /// The operating system reported a memory stop for one command's process tree.
     ToolMemoryCapReached {
         /// The session running the tool.
@@ -665,7 +671,8 @@ impl SessionNotice {
                     )))
                 }
             }
-            Self::ToolMemoryCapReached { .. }
+            Self::UnpricedPermissionChecks { .. }
+            | Self::ToolMemoryCapReached { .. }
             | Self::ToolMemoryCapUnavailable { .. }
             | Self::WorkflowCommand { .. }
             | Self::ConversationReloaded { .. }

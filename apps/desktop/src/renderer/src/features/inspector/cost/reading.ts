@@ -11,6 +11,7 @@ export interface CostLine {
   readonly quantity?: string;
   readonly amount?: string;
   readonly heading?: boolean;
+  readonly explanation?: string;
   readonly key: string;
 }
 
@@ -59,6 +60,13 @@ export function costLines(
         key: `${id}-subtotal`,
       });
     }
+  }
+  if (receipt.hasUnpricedPermissionChecks) {
+    lines.push({
+      name: "Unpriced requests",
+      explanation: "Permission checks made while the cost feed was down.",
+      key: "permission-checks",
+    });
   }
   lines.push({
     name: "Total",

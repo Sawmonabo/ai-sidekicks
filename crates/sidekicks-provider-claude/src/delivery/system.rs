@@ -136,6 +136,13 @@ pub(crate) fn read_claude_refusal_without_fallback(
     })
 }
 
+/// The positive billing sentence in Claude Code's non-interactive warning.
+/// The notices about pending acknowledgment and denied actions don't say this.
+pub(crate) fn reports_billed_checks(text: &ClaudeProviderWords) -> bool {
+    text.as_str()
+        .contains("Auto mode works for now, and its classifier requests are billed as before.")
+}
+
 /// The words of an `informational` frame Claude Code sent at level `warning`.
 pub(crate) fn read_claude_warning(frame: &Map<String, Value>) -> Option<ClaudeProviderWords> {
     (frame.get("level").and_then(Value::as_str) == Some("warning"))

@@ -18,9 +18,6 @@ use sidekicks_contracts::event::usage::ModelRerouteScope;
 use sidekicks_contracts::run::failure_cause::TooLongTurnCutFailureCause;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
-use sidekicks_contracts::session::controls::events::{
-    ProviderWarningSource, SessionNotice, SessionNoticePostedPayload,
-};
 use sidekicks_contracts::session::events::SessionProviderStatusReportedPayload;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::diagnostics::{
@@ -101,6 +98,8 @@ pub(crate) struct ClaudeFrameAfter {
     /// The frame was Claude Code's drop of the session's own `/compact` before its turn started,
     /// which let the command's hold on the turn go with no turn of its own to settle.
     pub(crate) is_command_hold_released: bool,
+    /// The provider's warning about billed classifier requests reached the session.
+    pub(crate) reports_billed_checks: bool,
 }
 
 /// Turns each delivered frame of every session into the run engine's deliveries.
@@ -535,22 +534,7 @@ impl ClaudeDeliveryStream {
             ClaudeWireFrameKind::SystemApiError => mark_retries_spent(session, members),
             ClaudeWireFrameKind::SystemInformational => {
                 if let Some(text) = read_claude_warning(&members) {
-                    let notice =
-                        SessionNoticePostedPayload::Notice(SessionNotice::ProviderWarning {
-                            session_id: session.session_id,
-                            source: ProviderWarningSource::Warning,
-                            text: Some(text),
-                            details: None,
-                        });
-                    self.send(
-                        session,
-                        InboundDelivery::SessionNotice {
-                            session_id: session.session_id,
-                            notice,
-                        },
-                        Some(frame_kind),
-                    )
-                    .await;
+                    after.reports_billed_checks = self.send_warning(session, text, frame_kind).await;
                 }
             }
             ClaudeWireFrameKind::SystemModelRefusalFallback

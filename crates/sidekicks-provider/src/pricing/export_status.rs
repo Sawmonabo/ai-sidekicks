@@ -67,6 +67,7 @@ struct TrackerState {
 struct PendingCheck {
     id: u64,
     job: ScheduledJobHandle,
+    on_stop: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl ExportStatusTracker {
@@ -142,7 +143,7 @@ impl ExportStatusTracker {
                     if let Some(shared) = shared.upgrade() {
                         let mut state = lock(&shared);
                         if state.check.as_ref().is_some_and(|check| check.id == id) {
-                            state.check = None;
+                            let on_stop = state.check.take().and_then(|check| check.on_stop);
                             state.status.send_if_modified(|published| {
                                 let was_stopped = published.status == Some(ExportStatus::Stopped);
                                 if !was_stopped {
@@ -151,6 +152,10 @@ impl ExportStatusTracker {
                                 }
                                 !was_stopped
                             });
+                            drop(state);
+                            if let Some(report) = on_stop {
+                                report();
+                            }
                         }
                     }
                     Ok(())
@@ -158,8 +163,28 @@ impl ExportStatusTracker {
                 .boxed()
             },
         )?;
-        state.check = Some(PendingCheck { id, job });
+        state.check = Some(PendingCheck {
+            id,
+            job,
+            on_stop: None,
+        });
         Ok(())
+    }
+
+    /// Report an existing stop or the one this process is already checking for.
+    /// Coalesce reports on that check. An intervening export cancels it together
+    /// with its report. Nothing here can arm a check for a later turn.
+    pub fn on_current_export_gap(&self, report: impl FnOnce() + Send + 'static) {
+        let mut state = lock(&self.state);
+        let stopped = state.status.borrow().status == Some(ExportStatus::Stopped);
+        if stopped {
+            drop(state);
+            report();
+        } else if let Some(check) = &mut state.check
+            && check.on_stop.is_none()
+        {
+            check.on_stop = Some(Box::new(report));
+        }
     }
 
     /// Arms one wake two export intervals out, which runs `wake` and leaves the status as it is;

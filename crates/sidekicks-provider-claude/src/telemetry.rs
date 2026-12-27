@@ -11,7 +11,8 @@
 
 use std::collections::HashMap;
 use std::error::Error;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use futures::future::{BoxFuture, ready};
@@ -44,6 +45,7 @@ use self::records::{
 };
 use self::requests::{ClaudeHelperRequest, ClaudeProcessRequests, OPEN_REQUESTS_KEPT};
 use crate::DESCRIPTOR;
+use crate::delivery::stream::ClaudeDeliveryStream;
 use crate::pricing::{ClaudeResultPricing, price_claude_rows, recorded_for_price};
 use crate::run::routes::ClaudeRunRoutes;
 use crate::session::errors::record_unheard_claude_failure;
@@ -75,6 +77,9 @@ pub(crate) struct ClaudeProcessExport {
     routes: Arc<ClaudeRunRoutes>,
     account: ClaudeProcessAccount,
     tracker: ExportStatusTracker,
+    // Only this process's posted billing warning enables an outage report.
+    billed_checks: OnceLock<Weak<ClaudeDeliveryStream>>,
+    reported_or_filing: Arc<AtomicBool>,
     // Taken once at stream end, or by the registration if setup failed.
     reads: Mutex<Option<CancellationToken>>,
     _filing: TaskTrackerToken,
@@ -147,6 +152,8 @@ impl ClaudeExports {
             reads: Mutex::new(Some(reads)),
             _filing: self.filings.token(),
             tracker: ExportStatusTracker::new(Arc::clone(&self.scheduler), CLAUDE_EXPORT_INTERVAL),
+            billed_checks: OnceLock::new(),
+            reported_or_filing: Arc::default(),
             requests: Mutex::new(ClaudeProcessRequests::new(
                 CLAUDE_EXPORT_INTERVAL,
                 OPEN_REQUESTS_KEPT,
@@ -171,33 +178,71 @@ impl ClaudeExports {
         lock(&self.processes).get(&holder).cloned()
     }
 
+    /// Only the actual provider warning is evidence. A new process has to
+    /// report billing again even when it resumes the same conversation.
+    pub(crate) fn billed_checks(
+        &self,
+        holder: TelemetryHolderId,
+        delivery: &Arc<ClaudeDeliveryStream>,
+    ) {
+        if let Some(process) = self.process(holder) {
+            process
+                .billed_checks
+                .get_or_init(|| Arc::downgrade(delivery));
+            if lock(&process.requests).reviewed_request {
+                process.observe_outage(&self.filings);
+            }
+        }
+    }
+
     /// `holder`'s stream showed a frame of a message metered as `delta`: its message is kept as
     /// the twin of a record no `result` states, and its region for the helper requests priced
     /// after it.
-    pub(crate) fn streamed(&self, holder: TelemetryHolderId, delta: &MeteredUsageDelta) {
+    pub(crate) fn streamed(
+        &self,
+        holder: TelemetryHolderId,
+        delta: &MeteredUsageDelta,
+        is_reviewed: bool,
+    ) {
         if let Some(process) = self.process(holder) {
-            lock(&process.requests).streamed(
+            let mut requests = lock(&process.requests);
+            let first_reviewed = is_reviewed && !requests.reviewed_request;
+            requests.reviewed_request |= is_reviewed;
+            requests.streamed(
                 delta.request.request_key.as_ref().map(BoundedText::as_str),
                 delta.request.model_id.as_ref(),
                 &delta.axis_deltas,
                 delta.request.processing_region.clone(),
                 Instant::now(),
             );
+            drop(requests);
+            if first_reviewed {
+                process.observe_outage(&self.filings);
+            }
         }
     }
 
-    /// `holder` wrote a lead `result` now: the requests that ended before it are stated by it, and
-    /// its export status takes the turn it ends, which made a request where it streamed usage.
-    pub(crate) fn result_stated(&self, holder: TelemetryHolderId) {
+    /// A lead result ends this turn's export check. Only a result with
+    /// model usage can settle the amounts still held for pairing.
+    pub(crate) fn result_received(&self, holder: TelemetryHolderId, has_usage: bool) {
         let Some(process) = self.process(holder) else {
             return;
         };
         let now = Instant::now();
-        let made_request_since = lock(&process.requests).result_stated(read_unix_time_ms(), now);
+        let (reviewed, made_request_since) = {
+            let mut requests = lock(&process.requests);
+            (
+                requests.reviewed_request,
+                requests.result_received(read_unix_time_ms(), now, has_usage),
+            )
+        };
         let settled = process.tracker.turn_settled(
             made_request_since.is_some(),
             made_request_since.unwrap_or(now),
         );
+        if reviewed {
+            process.observe_outage(&self.filings);
+        }
         if let Err(error) = settled {
             // Only a stopped scheduler refuses, and the daemon is stopping with it.
             tracing::debug!(
@@ -309,6 +354,33 @@ impl ClaudeExports {
 }
 
 impl ClaudeProcessExport {
+    // A gap can already be confirmed when a Reviewed turn starts, or its
+    // settlement can arm the first check. Let that same check decide.
+    fn observe_outage(&self, filings: &TaskTracker) {
+        let Some(delivery) = self.billed_checks.get() else {
+            return;
+        };
+        if self.reported_or_filing.load(Ordering::Acquire) {
+            return;
+        }
+        let session_id = self.session_id;
+        let delivery = Weak::clone(delivery);
+        let reporting = Arc::clone(&self.reported_or_filing);
+        let filings = filings.clone();
+        self.tracker.on_current_export_gap(move || {
+            let Some(delivery) = delivery.upgrade() else {
+                return;
+            };
+            if !reporting.swap(true, Ordering::AcqRel) {
+                filings.spawn(async move {
+                    if !delivery.report_unpriced_checks(session_id).await {
+                        reporting.store(false, Ordering::Release);
+                    }
+                });
+            }
+        });
+    }
+
     fn meter_batch(&self, decided: Vec<ClaudeHelperRequest>) -> Vec<MeteredUsage> {
         let mut batch = Vec::with_capacity(decided.len());
         for helper in decided {

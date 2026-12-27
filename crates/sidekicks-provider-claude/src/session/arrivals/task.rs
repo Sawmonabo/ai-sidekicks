@@ -36,6 +36,7 @@ use crate::delivery::requests::{ClaudeInboundRequests, ClaudeRequestSession};
 use crate::delivery::reviewer::ClaudeReviewerCapture;
 use crate::delivery::stream::daemon_ends::ClaudeStreamDialogPorts;
 use crate::delivery::stream::{ClaudeDeliveryStream, ClaudeSessionStream, ClaudeSessionStreams};
+use crate::event_normalizer::is_claude_result_frame_kind;
 use crate::goals::ClaudeGoalCommands;
 use crate::goals::endings::ClaudeGoalEndings;
 use crate::hooks::callbacks::helper_calls::{route_helper_start, route_message_target};
@@ -307,19 +308,23 @@ impl ClaudeSessionTask {
                 self.close_remaining_commands(&helper);
             }
         }
-        let lead_costs = (observation.subagent_id.is_none())
-            .then(|| observation.model_costs.clone())
-            .flatten();
+        let is_lead_result =
+            observation.subagent_id.is_none() && is_claude_result_frame_kind(frame_kind);
+        let lead_costs = observation.model_costs.clone();
+        let exports = &services.exports;
         let holder = self.export_holder();
+        let is_reviewed = self.level() == Some(PermissionLevel::Reviewed);
         for reading in &routed.routed.metered {
-            services.exports.streamed(holder, &reading.delta);
+            exports.streamed(holder, &reading.delta, is_reviewed);
         }
         let lead = routed.turn_at_read.lead.clone();
-        let is_reviewed = self.level() == Some(PermissionLevel::Reviewed);
         let after = services
             .delivery
             .take_frame(&self.stream, routed, is_reviewed)
             .await;
+        if after.reports_billed_checks {
+            exports.billed_checks(holder, &services.delivery);
+        }
         if live.launch_held.has_pending_changes() {
             services.restarts.waiting_changes().report(live).await;
         }
@@ -369,14 +374,15 @@ impl ClaudeSessionTask {
             let live = Arc::clone(live);
             tokio::spawn(async move { live.read_mcp_status().await });
         }
-        // Claude Code states each model's spend at every lead `result`, a steer's mid-turn one too.
-        if let Some(model_costs) = lead_costs {
-            services.exports.result_stated(holder);
-            let thread_id = &live.provider_session_id;
-            let delivery = &services.delivery;
-            delivery
-                .price_result(&self.stream, model_costs, lead, thread_id)
-                .await;
+        // A result without model figures leaves the pending charges open.
+        if is_lead_result {
+            exports.result_received(holder, lead_costs.is_some());
+            if let Some(costs) = lead_costs {
+                services
+                    .delivery
+                    .price_result(&self.stream, costs, lead, &live.provider_session_id)
+                    .await;
+            }
         }
         is_set_aside
     }

@@ -3,6 +3,10 @@
 //! came from.
 
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::session::controls::events::{
+    ProviderWarningSource, SessionNotice, SessionNoticePostedPayload,
+};
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::delivery_dispatch::dispatch_delivery;
 use sidekicks_provider::driver::reorder_buffer::ReorderBufferedEvent;
 use sidekicks_provider::run::delivery::{
@@ -14,6 +18,7 @@ use super::{ClaudeDeliveryStream, ClaudeSessionStream, bound};
 use crate::delivery::claude_delivery_origin;
 use crate::delivery::run_readings::{ClaudeMessageKey, ClaudeRow, ClaudeRowDelivery};
 use crate::delivery::streamed_blocks::ClaudeStreamedPiece;
+use crate::delivery::system::{ClaudeProviderWords, reports_billed_checks};
 use crate::run::routes::ClaudeBoundRun;
 
 impl ClaudeDeliveryStream {
@@ -126,6 +131,48 @@ impl ClaudeDeliveryStream {
             marker,
         };
         self.send(session, delivery, wire).await;
+    }
+
+    // Preserve the provider's own words even when a warning also changes cost reporting.
+    pub(super) async fn send_warning(
+        &self,
+        session: &ClaudeSessionStream,
+        text: ClaudeProviderWords,
+        frame_kind: &str,
+    ) -> bool {
+        let billed = reports_billed_checks(&text);
+        let notice = SessionNoticePostedPayload::Notice(SessionNotice::ProviderWarning {
+            session_id: session.session_id,
+            source: ProviderWarningSource::Warning,
+            text: Some(text),
+            details: None,
+        });
+        let posted = self
+            .send(
+                session,
+                InboundDelivery::SessionNotice {
+                    session_id: session.session_id,
+                    notice,
+                },
+                Some(frame_kind),
+            )
+            .await;
+        billed && matches!(posted, Some(InboundOutcome::Appended { .. }))
+    }
+
+    /// This report can follow the process's final result. It changes only the
+    /// original session's receipt and carries no payment amount or payer.
+    pub(crate) async fn report_unpriced_checks(&self, session_id: SessionId) -> bool {
+        let notice = SessionNoticePostedPayload::Notice(SessionNotice::UnpricedPermissionChecks {
+            session_id,
+        });
+        let outcome = dispatch_delivery(
+            &*self.dependencies.dispatch,
+            claude_delivery_origin(None, None),
+            InboundDelivery::SessionNotice { session_id, notice },
+        )
+        .await;
+        matches!(outcome, Some(InboundOutcome::Appended { .. }))
     }
 
     // Hands one delivery to the run engine and waits for its outcome.

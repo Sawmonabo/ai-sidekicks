@@ -8,7 +8,9 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_session::budget::limits::{SessionLimits, read_session_limits};
-use sidekicks_session::budget::spend::{SessionSpendReadError, read_session_spend};
+use sidekicks_session::budget::spend::{
+    SessionSpendReadError, read_session_spend, unpriced_permission_checks,
+};
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_session::run::agent::read_session_lead;
 use sidekicks_std::keyed_lock::KeyedLock;
@@ -137,6 +139,8 @@ impl BudgetAccountant {
                 {
                     providers[..=index].rotate_right(1);
                 }
+                let has_unpriced_permission_checks = !only_limited
+                    && unpriced_permission_checks(&snapshot, session_id, bound)?.is_some();
                 snapshot.commit()?;
                 Ok(Some(SessionCostReceipt {
                     session_total: SessionBudgetState {
@@ -147,6 +151,7 @@ impl BudgetAccountant {
                         agent_spend: spend.agent_spend,
                     },
                     providers,
+                    has_unpriced_permission_checks,
                 }))
             })
             .await

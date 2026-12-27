@@ -89,6 +89,8 @@ pub(crate) struct ClaudeProcessRequests {
     region: Option<BoundedText<1, EVENT_FIELD_MAX_LEN>>,
     interactions: VecDeque<ClaudeInteraction>,
     made_request_since: Option<Instant>,
+    /// At least one metered frame of this turn ran at Reviewed.
+    pub(super) reviewed_request: bool,
     is_overflow_logged: bool,
 }
 
@@ -110,6 +112,7 @@ impl ClaudeProcessRequests {
             region: None,
             interactions: VecDeque::new(),
             made_request_since: None,
+            reviewed_request: false,
             is_overflow_logged: false,
         }
     }
@@ -156,17 +159,24 @@ impl ClaudeProcessRequests {
         });
     }
 
-    /// The process wrote a lead `result` at `at_ms` by the wall clock and `at` by the runtime's,
-    /// stating every request that ended before it; answers since when the turn it ends streamed a
-    /// message with usage, `None` where it streamed none.
-    pub(crate) fn result_stated(&mut self, at_ms: u64, at: Instant) -> Option<Instant> {
-        self.results.push_back(StatedResult {
-            at_ms,
-            at,
-            ordinal: self.results_stated,
-        });
-        self.results_stated += 1;
-        self.streamed.clear();
+    /// Begin a fresh turn even if the result omitted the model figures.
+    /// Only a stated result changes the pairing of spans with known usage.
+    pub(crate) fn result_received(
+        &mut self,
+        at_ms: u64,
+        at: Instant,
+        has_usage: bool,
+    ) -> Option<Instant> {
+        if has_usage {
+            self.results.push_back(StatedResult {
+                at_ms,
+                at,
+                ordinal: self.results_stated,
+            });
+            self.results_stated += 1;
+            self.streamed.clear();
+        }
+        self.reviewed_request = false;
         self.made_request_since.take()
     }
 

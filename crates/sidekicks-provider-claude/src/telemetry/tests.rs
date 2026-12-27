@@ -277,7 +277,7 @@ async fn a_call_after_the_last_result_is_priced_once_at_the_process_end() {
         .expect("the turn is free");
     let first_at = wall_after_step();
     std::thread::sleep(WALL_STEP);
-    register.exports.result_stated(holder);
+    register.exports.result_received(holder, true);
     let second_at = wall_after_step();
     let third_at = wall_after_step();
     let first_frame = UsageAxisCounts {
@@ -293,10 +293,10 @@ async fn a_call_after_the_last_result_is_priced_once_at_the_process_end() {
     };
     register
         .exports
-        .streamed(holder, &streamed_frame("msg-2", first_frame));
+        .streamed(holder, &streamed_frame("msg-2", first_frame), false);
     register
         .exports
-        .streamed(holder, &streamed_frame("msg-2", second_frame));
+        .streamed(holder, &streamed_frame("msg-2", second_frame), false);
 
     register
         .export(

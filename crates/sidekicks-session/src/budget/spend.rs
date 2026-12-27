@@ -7,10 +7,11 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use rusqlite::{Connection, named_params};
+use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::tree::AgentTreeMember;
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::cost::{
     AgentSpend, SessionCostReceiptAccountRow, SessionCostReceiptProvider,
@@ -18,18 +19,48 @@ use sidekicks_contracts::session::cost::{
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_store::database::stored_column::{
     closed_word, optional_safe_int_column, optional_text_column, safe_int_column, text_column,
 };
+use sidekicks_store::events::session::read::readable_event_sql;
 use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 
 use crate::agent_tree::store::read_child_handle;
 use crate::run::agent::queued_run_agent_sql;
 use crate::usage_record::reads::TOKEN_COUNT_SUM_SQL;
 
-/// The statements the spend fold prepares on the read pool: the session's priced rows and its runs
-/// with the member each belongs to.
-pub const SESSION_SPEND_STATEMENT_CAPACITY: usize = 2;
+/// The spend fold reads the session's prices, runs and permission check notice.
+pub const SESSION_SPEND_STATEMENT_CAPACITY: usize = 3;
+
+/// The first cost-feed outage affecting billed permission checks, if any.
+/// A missing price on a known request is a separate case with a real token row.
+/// Fails if the notice or its stored id cannot be read.
+pub fn unpriced_permission_checks(
+    reader: &Connection,
+    session: SessionId,
+    bound: i64,
+) -> rusqlite::Result<Option<FreeFormText<EVENT_FIELD_MAX_LEN>>> {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT notice.id FROM session_events AS notice
+         WHERE notice.session_id = @session AND notice.type = '{posted}'
+           AND {readable}
+           AND CASE WHEN json_valid(notice.payload) THEN
+                   json_extract(notice.payload, '$.kind') = 'unpricedPermissionChecks' END
+         ORDER BY notice.sequence LIMIT 1",
+            posted = SessionEventType::SessionNoticePosted.as_str(),
+            readable = readable_event_sql("notice"),
+        )
+    });
+    reader
+        .prepare_cached(&SQL)?
+        .query_row(
+            named_params! {"@session":session.text().as_str(),"@read_bound":bound},
+            |row| text_column(row, 0, FreeFormText::new),
+        )
+        .optional()
+}
 
 // Each token row's first pair, by its `usage.cost.updated` row's place in the log, with the run of
 // the token row it names: a row is priced once, so a later pair naming it again counts nothing.

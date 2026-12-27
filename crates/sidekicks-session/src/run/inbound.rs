@@ -1,18 +1,8 @@
-//! The run engine's inbound dispatch: where each provider delivery is attributed to its execution
-//! before anything is written. A turn boundary moves its binding to the next run position, and so
-//! does a steer of one of the person's messages once its row is written; a steer of a message the
-//! person never sent writes nothing and moves nothing. A lifecycle event, steer, child run, parent
-//! correction, marker, live state, unstamped row or permission ask from the execution before an
-//! undo's cut is absorbed there; one for a run already ended, a parent correction aside, which
-//! lands on an ended run, is absorbed by the refusal of its own write, with a diagnostic unless it
-//! is the provider's end of a turn the daemon interrupted or belongs to a helper refused at its
-//! setup, and so is a piece of a reply or of reasoning once no turn of its ended run is open; any
-//! other row is appended, stamped with its source pair when it is late, a reasoning update among
-//! them with its body. A session notice or session row belongs to no execution and is appended as
-//! it is, and so is a run's row that lands after its run, unstamped, whatever its binding's cursor
-//! holds, unless the log shows its tool call opened in a turn an undo superseded: then it is
-//! absorbed. A provider's move of the rest of the session onto another model lands the lead's
-//! binding on that model in the move's own write.
+//! Attribute provider deliveries to their execution before writing them. Turn boundaries
+//! and delivered steers advance the epoch. Absorb frames from before an undo and pieces
+//! from ended runs. An after-run tool row still belongs to its opening turn. Session notices
+//! and session rows are independent of execution. A session reroute moves the lead binding
+//! in the same write.
 
 use std::error::Error;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -26,7 +16,9 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::events::RunStateChangeState;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
-use sidekicks_contracts::session::controls::events::RunSafetyBufferingUpdatedPayload;
+use sidekicks_contracts::session::controls::events::{
+    RunSafetyBufferingUpdatedPayload, SessionNotice, SessionNoticePostedPayload,
+};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::turn_attribution::EpochPosition;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -269,6 +261,13 @@ impl RunInboundDispatch {
             reroute_leg,
             piece_of,
         } = append;
+        if let SessionEvent::SessionNoticePosted(SessionNoticePostedPayload::Notice(
+            SessionNotice::UnpricedPermissionChecks { .. },
+        )) = &event
+        {
+            let event_id = self.engine.record_unpriced_checks(session_id).await?;
+            return Ok(InboundOutcome::Appended { event_id });
+        }
         if let SessionEvent::SessionGoalUpdated(goal) = event {
             let event_id = self
                 .engine

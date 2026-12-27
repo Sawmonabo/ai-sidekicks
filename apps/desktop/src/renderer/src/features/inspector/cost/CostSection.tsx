@@ -121,6 +121,10 @@ export function CostSection({
       {rows.map((row) =>
         row.heading ? (
           <h4 key={row.key}>{row.name}</h4>
+        ) : row.explanation ? (
+          <HoverLabel key={row.key} text={row.explanation} textRole="description">
+            <span className="meridian-cost__note">{row.name}</span>
+          </HoverLabel>
         ) : (
           <div className="meridian-cost__row" key={row.key}>
             <HoverLabel text={row.name} textRole="visible-text">

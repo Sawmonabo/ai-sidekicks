@@ -153,6 +153,8 @@ pub struct SessionCostReceipt {
     /// The session's committed spend and limits.
     #[garde(dive)]
     pub session_total: SessionBudgetState,
+    /// The provider reported billed permission checks while the cost feed was down.
+    pub has_unpriced_permission_checks: bool,
     /// The providers the session spent on.
     pub providers: Vec<SessionCostReceiptProvider>,
 }
