@@ -13,7 +13,7 @@ import { NOT_DELIVERED_WORDS } from "#renderer/lib/not-delivered-words.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { drawsWaitingRow } from "../item-words.js";
 import type { QueueFeed } from "../reading.js";
-import { notDeliveredReasonLine } from "../waiting-rows.js";
+import { deliveryFailure } from "../waiting-rows.js";
 
 /** Says each send failure that arrives while the feed is mounted, once. */
 export function useAnnounceSendFailures(
@@ -79,11 +79,8 @@ export function useAnnounceSendFailures(
       }
       held.add(item.id);
       if (previous && !previous.has(item.id)) {
-        const reasonLine = notDeliveredReasonLine(item.notDeliveredReason);
-        announce(
-          reasonLine === undefined ? NOT_DELIVERED_WORDS : `${NOT_DELIVERED_WORDS}. ${reasonLine}`,
-          "assertive",
-        );
+        const { heading, reason } = deliveryFailure(item.notDeliveredReason);
+        announce(reason === undefined ? heading : `${heading}. ${reason}`, "assertive");
       }
     }
   }, [items, phase, announce]);

@@ -72,13 +72,21 @@ static SELECT_TERMINAL_SINCE_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// Builds the end of each message waiting for a run a Stop settles, for that run's write: one the
-/// run's provider took, among the given ids, is admitted into the run, and every other ends as the
-/// Stop ends it.
+/// A positive provider receipt authorizes admission. Unreadable items
+/// stay out of automatic delivery and the returned draft.
+#[derive(Default)]
+pub struct WaitingReceipts {
+    /// Messages the provider took.
+    pub taken: Vec<QueueItemId>,
+    /// Messages whose delivery could not be confirmed or excluded.
+    pub unreadable: Vec<QueueItemId>,
+}
+
+/// Build the end of each message in the same write as its run's stop.
 pub type WaitingMessagesEnd = fn(
     &[QueueItemRecord],
     RunId,
-    &[QueueItemId],
+    &WaitingReceipts,
     &WireInstant,
 ) -> Result<RunWriteCompanions, SessionEventDraftError>;
 
@@ -103,8 +111,8 @@ pub(super) enum SettleCaller<'detail> {
     Stop {
         /// The builder of the messages' ends.
         end_waiting: WaitingMessagesEnd,
-        /// The waiting messages the run's provider took, by its own record.
-        taken: &'detail [QueueItemId],
+        /// The provider's delivery evidence for waiting messages.
+        receipts: &'detail WaitingReceipts,
     },
 }
 
@@ -504,8 +512,8 @@ impl RunEngine {
     /// `decide_stop_settlement` decides, a run it leaves returned as it is, as
     /// [`RunEngine::settle_run_after_restart`] settles a run, except that its open turns end with
     /// `daemonStop`, no run ends failed with words, and the messages waiting for the run end in its
-    /// write as `end_waiting` builds them from those the attempt read and `taken`, the ones the
-    /// run's provider took, guarded last on no message waiting that it did not read. Any refusal
+    /// write as `end_waiting` builds them from those the attempt read and the provider receipts,
+    /// guarded last on no message waiting that it did not read. Any refusal
     /// of the write, a message queued or one that left since the read among them, reads the run,
     /// its facts and its messages again once. Fails as [`RunEngine::transition`] does, the second
     /// refusal returned.
@@ -513,7 +521,7 @@ impl RunEngine {
         &self,
         run: &LiveRun,
         end_waiting: WaitingMessagesEnd,
-        taken: &[QueueItemId],
+        receipts: &WaitingReceipts,
         hold: Option<&SessionAppendHold>,
     ) -> Result<RunRead, RunEngineError> {
         // The Stop's table reads no lead's stop for a helper, so no stopping read is taken.
@@ -521,7 +529,10 @@ impl RunEngine {
             run,
             decide_stop_settlement,
             false,
-            &SettleCaller::Stop { end_waiting, taken },
+            &SettleCaller::Stop {
+                end_waiting,
+                receipts,
+            },
             hold,
         )
         .await
@@ -674,10 +685,13 @@ impl RunEngine {
                 add_caller_companions(&mut companions, added.clone());
                 false
             }
-            SettleCaller::Stop { end_waiting, taken } => {
+            SettleCaller::Stop {
+                end_waiting,
+                receipts,
+            } => {
                 add_caller_companions(
                     &mut companions,
-                    end_waiting(&waiting_items, run_id, taken, &WireInstant::now())?,
+                    end_waiting(&waiting_items, run_id, receipts, &WireInstant::now())?,
                 );
                 true
             }

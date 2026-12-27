@@ -10,6 +10,7 @@ import type { QueueItemNotDeliveredReason } from "@ai-sidekicks/contracts/run/qu
 
 import { codeWords } from "#renderer/lib/code-words.js";
 import { readCompactionNotApplied } from "#renderer/lib/compaction.js";
+import { NOT_DELIVERED_WORDS } from "#renderer/lib/not-delivered-words.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import type { ReorderDrag } from "#renderer/lib/reorder-drag.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
@@ -103,24 +104,29 @@ export class WaitingRowsChannel {
   }
 }
 
-/**
- * The reason line under a waiting row whose delivery failed, the same for every kind of item:
- * `Blocked by hook` with the hook's own words, where it gave any, for one the person's prompt hook
- * blocked, the cause for a compaction that did not compact where one is known, `Timed out` for a
- * message past the delivery timeout, and the provider's own words for a failed delivery where it
- * gave any.
- */
-export function notDeliveredReasonLine(reason: QueueItemNotDeliveredReason): string | undefined {
-  switch (reason.kind) {
-    case "refusedByHook":
-      return blockedByHookLine(reason.words);
-    case "notCompacted":
-      return readCompactionNotApplied(reason.compaction).cause;
-    case "timedOut":
-      return codeWords(reason.kind);
-    case "failed":
-      return reason.providerFailureDetail;
+/** The row and its announcement must agree on whether retry could repeat a message. */
+export function deliveryFailure(reason: QueueItemNotDeliveredReason | undefined): {
+  readonly heading: string;
+  readonly reason: string | undefined;
+} {
+  if (
+    reason?.kind === "failed" &&
+    (reason.cause === "providerRecordUnreadable" || reason.cause === "notReturned")
+  ) {
+    return {
+      heading: "Delivery unconfirmed",
+      reason: [
+        "The provider may have received this message. Retry sends it again.",
+        reason.providerFailureDetail,
+      ]
+        .filter(Boolean)
+        .join(" "),
+    };
   }
+  return {
+    heading: NOT_DELIVERED_WORDS,
+    reason: reason === undefined ? undefined : notDeliveredReasonLine(reason),
+  };
 }
 
 /** The feed's waiting rows channel; `undefined` outside a feed, where no row waits. */
@@ -131,4 +137,24 @@ export const WaitingRowsContext: Context<WaitingRowsChannel | undefined> = creat
 /** The prompt hook's refusal, including its own words when it sent any. */
 export function blockedByHookLine(hookWords: string | undefined): string {
   return hookWords === undefined ? "Blocked by hook" : `Blocked by hook · ${hookWords}`;
+}
+
+/**
+ * The reason line under a waiting row whose delivery failed, the same for every kind of item:
+ * `Blocked by hook` with the hook's own words, where it gave any, for one the person's prompt hook
+ * blocked, the cause for a compaction that did not compact where one is known, `Timed out` for a
+ * message past the delivery timeout, and the provider's own words for a failed delivery where it
+ * gave any.
+ */
+function notDeliveredReasonLine(reason: QueueItemNotDeliveredReason): string | undefined {
+  switch (reason.kind) {
+    case "refusedByHook":
+      return blockedByHookLine(reason.words);
+    case "notCompacted":
+      return readCompactionNotApplied(reason.compaction).cause;
+    case "timedOut":
+      return codeWords(reason.kind);
+    case "failed":
+      return reason.providerFailureDetail;
+  }
 }

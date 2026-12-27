@@ -135,7 +135,9 @@ impl AgentBridge {
                     RecordedQueueItemState::NotDelivered {
                         reason:
                             QueueItemNotDeliveredReason::Failed {
-                                cause: QueueItemDeliveryFailureCause::NotReturned,
+                                cause:
+                                    QueueItemDeliveryFailureCause::NotReturned
+                                    | QueueItemDeliveryFailureCause::ProviderRecordUnreadable,
                                 ..
                             },
                     } => {

@@ -7,9 +7,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::provider_choice::{
     AgentRunRefusalChoiceRequestedPayload, AgentRunUsageCreditsChoiceRequestedPayload,
 };
-use sidekicks_contracts::run::queue::{
-    AgentQueueItemCanceledPayload, AgentQueueItemCanceledState, QueueItemId,
-};
+use sidekicks_contracts::run::queue::{AgentQueueItemCanceledPayload, AgentQueueItemCanceledState};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -26,6 +24,7 @@ use crate::queue_store::test_items::{insert_item, words};
 use crate::queue_store::{
     QueueItemBody, QueueItemExit, QueueItemOutcome, QueueItemRecord, leave_queued_statement,
 };
+use crate::run::engine::settle::WaitingReceipts;
 use crate::run::engine::test_fixture::{append, insert_run, stored_run_state, test_engine};
 use crate::run::read::{LiveRun, RunRead};
 use crate::run::state_change::RunWriteCompanions;
@@ -150,7 +149,8 @@ async fn a_stop_ends_a_run_and_its_waiting_messages_in_one_write(#[case] case: S
     };
 
     let paused = engine.restart_facts_pause().arm();
-    let mut settling = Box::pin(engine.settle_run_at_stop(&run, cancel_waiting, &[], None));
+    let receipts = WaitingReceipts::default();
+    let mut settling = Box::pin(engine.settle_run_at_stop(&run, cancel_waiting, &receipts, None));
     tokio::select! {
         settled = &mut settling => panic!("the settle passed its pause: {settled:?}"),
         reached = paused.reached => reached.expect("the settle holds after its read"),
@@ -323,7 +323,7 @@ fn owned(expected: &[(&str, Option<&str>)]) -> Vec<(String, Option<String>)> {
 fn cancel_waiting(
     items: &[QueueItemRecord],
     _run_id: RunId,
-    _taken: &[QueueItemId],
+    _receipts: &WaitingReceipts,
     now: &WireInstant,
 ) -> Result<RunWriteCompanions, SessionEventDraftError> {
     let mut companions = RunWriteCompanions::default();

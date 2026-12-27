@@ -12,6 +12,7 @@ use sidekicks_provider::driver::message_handing::PlanHandMoment;
 use sidekicks_provider::driver::run_control::FindTakenMessagesParams;
 use sidekicks_queue::delivery::QueueDelivery;
 use sidekicks_session::queue_store::{QueueItemBody, QueueItemRecord};
+use sidekicks_session::run::engine::settle::WaitingReceipts;
 use sidekicks_session::run::read::LiveRun;
 
 /// The queue ids whose provider record can settle a pending delivery.
@@ -21,16 +22,6 @@ pub(crate) struct WaitingMessages {
     messages: Vec<QueueItemId>,
     builds: Vec<QueueItemId>,
     seeds: Vec<QueueItemId>,
-}
-
-/// Recovery cannot leave an unanswered write to an in-memory hand that no
-/// longer exists. Uncertain messages stay out of automatic delivery.
-#[derive(Default)]
-pub(crate) struct Receipts {
-    /// Items the provider took.
-    pub(crate) taken: Vec<QueueItemId>,
-    /// Items whose record could not be read.
-    pub(crate) unreadable: Vec<QueueItemId>,
 }
 
 impl WaitingMessages {
@@ -77,12 +68,25 @@ impl WaitingMessages {
         })
     }
 
+    /// The driver was unavailable. It cannot prove that any handoff failed.
+    pub(crate) fn unreadable(self) -> WaitingReceipts {
+        WaitingReceipts {
+            taken: Vec::new(),
+            unreadable: self
+                .messages
+                .into_iter()
+                .chain(self.builds)
+                .chain(self.seeds)
+                .collect(),
+        }
+    }
+
     /// A continue, a build steer and a seed opening each need their own receipt.
     pub(crate) async fn read(
         self,
         driver: &dyn ProviderDriver,
         retry: Option<&QueueDelivery>,
-    ) -> Receipts {
+    ) -> WaitingReceipts {
         let Self {
             session_id,
             run_id,
@@ -94,7 +98,7 @@ impl WaitingMessages {
         {
             builds.clear();
         }
-        let mut receipts = Receipts::default();
+        let mut receipts = WaitingReceipts::default();
         let continuation = (!messages.is_empty()).then_some((messages, None));
         for (ids, kind) in continuation
             .into_iter()

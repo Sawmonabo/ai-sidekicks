@@ -22,7 +22,6 @@ use sidekicks_approval::store::ApprovalRequestReader;
 use sidekicks_artifact::plans::service::{PlanError, PlansService};
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -30,7 +29,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_queue::delivery::QueueDelivery;
-use sidekicks_queue::delivery::run_end::{seed_opening_ends, stop_message_ends_with_taken};
+use sidekicks_queue::delivery::run_end::{seed_opening_ends, stop_message_ends_with_receipts};
 use sidekicks_session::driver_resolution::{LiveRunDriverError, read_run_driver};
 use sidekicks_session::interventions::store::{
     InterruptedRequest, read_interrupted_requests, settle_request_after_restart,
@@ -38,6 +37,7 @@ use sidekicks_session::interventions::store::{
 use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord};
 use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::engine::errors::RunEngineError;
+use sidekicks_session::run::engine::settle::WaitingReceipts;
 use sidekicks_session::run::pause::read_is_continued_with_no_turn;
 use sidekicks_session::run::provider_choice::run_end::{
     read_ended_runs_with_open_choices, settle_open_choices_of_ended_run,
@@ -492,10 +492,10 @@ impl RestartSettle {
                 waiting.retain(|item| item.body.is_hand_off_seed());
             }
         }
-        let taken = self.read_taken(live_run, &waiting).await?;
+        let receipts = self.read_receipts(live_run, &waiting).await?;
         match end {
             LiveRunsEnd::AfterRestart(provider_words) => {
-                let companions = seed_opening_ends(&waiting, run_id, &taken)?;
+                let companions = seed_opening_ends(&waiting, run_id, &receipts.taken)?;
                 engine
                     .settle_run_after_restart(
                         live_run,
@@ -508,24 +508,24 @@ impl RestartSettle {
             }
             LiveRunsEnd::AtStop => {
                 engine
-                    .settle_run_at_stop(live_run, stop_message_ends_with_taken, &taken, hold)
+                    .settle_run_at_stop(live_run, stop_message_ends_with_receipts, &receipts, hold)
                     .await
             }
         }
     }
 
     // Only a positive record admits an item. No driver means no confirmed delivery.
-    async fn read_taken(
+    async fn read_receipts(
         &self,
         live_run: &LiveRun,
         waiting: &[QueueItemRecord],
-    ) -> Result<Vec<QueueItemId>, RunEngineError> {
+    ) -> Result<WaitingReceipts, RunEngineError> {
         if waiting.is_empty() {
-            return Ok(Vec::new());
+            return Ok(WaitingReceipts::default());
         }
         let (session_id, run_id) = (live_run.run.session_id, live_run.run_id);
         let Some(messages) = WaitingMessages::of(&self.deps.delivery, live_run, waiting) else {
-            return Ok(Vec::new());
+            return Ok(WaitingReceipts::default());
         };
         let driver =
             match read_run_driver::<TakenAskError>(&self.deps.reads, &self.deps.providers, run_id)
@@ -539,12 +539,12 @@ impl RestartSettle {
                         error = &unasked as &(dyn Error + 'static),
                         "no driver can confirm delivery before the run ends"
                     );
-                    return Ok(Vec::new());
+                    return Ok(messages.unreadable());
                 }
                 Err(TakenAskError::Read(failure)) => return Err(failure.into()),
                 Err(TakenAskError::Pool(failure)) => return Err(failure.into()),
             };
-        Ok(messages.read(driver.as_ref(), None).await.taken)
+        Ok(messages.read(driver.as_ref(), None).await)
     }
 
     /// Settle the startup snapshot once. Only a session still closed for its rebuild

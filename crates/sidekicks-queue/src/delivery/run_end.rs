@@ -125,19 +125,23 @@ pub fn stop_message_ends(
     ends_at_stop(items, outcome_of, now)
 }
 
-/// The ends of `items`, the messages waiting for `run_id` as the person's stop of the service
-/// settles it, as [`stop_message_ends`] builds them, except that each of `taken`, those the run's
-/// provider took by its own record, is admitted into the run, so none goes back into the draft.
-/// Fails when an item's event cannot be drafted.
-pub fn stop_message_ends_with_taken(
+/// A stop admits confirmed messages and returns only messages the provider did
+/// not take. Unreadable receipts require an explicit decision. Fails if an item's
+/// event cannot be drafted.
+pub fn stop_message_ends_with_receipts(
     items: &[QueueItemRecord],
     run_id: RunId,
-    taken: &[QueueItemId],
+    receipts: &sidekicks_session::run::engine::settle::WaitingReceipts,
     now: &WireInstant,
 ) -> Result<RunWriteCompanions, SessionEventDraftError> {
     let outcome_of = |item: &QueueItemRecord| {
-        if taken.contains(&item.id) {
+        if receipts.taken.contains(&item.id) {
             QueueItemOutcome::Admitted { run_id }
+        } else if receipts.unreadable.contains(&item.id) {
+            failed_delivery(
+                QueueItemDeliveryFailureCause::ProviderRecordUnreadable,
+                None,
+            )
         } else {
             returned_message_outcome(item)
         }

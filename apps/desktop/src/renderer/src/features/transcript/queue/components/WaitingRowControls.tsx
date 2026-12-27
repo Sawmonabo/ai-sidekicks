@@ -22,12 +22,11 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { refusedActCause } from "#renderer/lib/code-words.js";
-import { NOT_DELIVERED_WORDS } from "#renderer/lib/not-delivered-words.js";
 import { commandFailedLine } from "#renderer/registries/commands/refusal.js";
 import type { GlyphName } from "#renderer/styles/glyphs.js";
 import type { WaitingRow } from "../placement.js";
 import {
-  notDeliveredReasonLine,
+  deliveryFailure,
   type WaitingRowAct,
   type WaitingRowRefusal,
   type WaitingRows,
@@ -227,8 +226,7 @@ function DeliveryNotice(props: WaitingRowControlsProps): React.JSX.Element | nul
   }
   const queued = item?.state === RETRYABLE_STATE ? item : undefined;
   const isPending = queued !== undefined && queue.pendingItemIds.has(queued.id);
-  const reason =
-    queued === undefined ? undefined : notDeliveredReasonLine(queued.notDeliveredReason);
+  const { heading, reason } = deliveryFailure(queued?.notDeliveredReason);
   const reasons = failed?.reasons ?? (reason === undefined ? [] : [reason]);
   const retry =
     failed?.retry ??
@@ -254,7 +252,7 @@ function DeliveryNotice(props: WaitingRowControlsProps): React.JSX.Element | nul
   return (
     <>
       <p className="meridian-waiting-row__notice">
-        <span className="meridian-waiting-row__not-delivered">{NOT_DELIVERED_WORDS}</span> ·{" "}
+        <span className="meridian-waiting-row__not-delivered">{heading}</span> ·{" "}
         <TryAgainButton word="Retry" disabled={locked || isPending || offline} onPress={retry} />
         {edit === undefined ? null : (
           <>
