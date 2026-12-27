@@ -52,40 +52,54 @@ impl InstantJob for SessionMessageService {
     ) -> BoxFuture<'static, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
         Box::pin(async move {
             let mut failure = None;
-            for due in self.reminders.due_by(Timestamp::try_from(instant)?).await? {
-                if self.stop.is_cancelled() {
-                    return Ok(());
+            // Freeze the cutoff for this pass. A failed delivery stays for retry without
+            // preventing other overdue notes, even those with the very same deadline.
+            let through = Timestamp::try_from(instant)?.max(Timestamp::now());
+            let mut after = None;
+            loop {
+                let page = self.reminders.due_by(through, after).await?;
+                if page.is_empty() {
+                    break;
                 }
-                let when = |time: &sidekicks_contracts::wire::instant::WireInstant| {
-                    time.timestamp()
-                        .expect("a stored reminder has a time")
-                        .to_zoned(TimeZone::system())
-                };
-                let message = SessionMessageKind::Reminder {
-                    set_at: when(&due.set_at),
-                    due_at: when(&due.due_at),
-                    note: due.note.into_string(),
-                };
-                match self
-                    .arrive(
-                        due.session_id,
-                        false,
-                        sidekicks_session::messaging::paused_queue::MessageSource::Hosted(
+                for key in &page {
+                    if self.stop.is_cancelled() {
+                        return Ok(());
+                    }
+                    let Some(due) = self.reminders.read(key.id).await? else {
+                        continue;
+                    };
+                    let when = |time: &sidekicks_contracts::wire::instant::WireInstant| {
+                        time.timestamp()
+                            .expect("a stored reminder has a time")
+                            .to_zoned(TimeZone::system())
+                    };
+                    let message = SessionMessageKind::Reminder {
+                        set_at: when(&due.set_at),
+                        due_at: when(&due.due_at),
+                        note: due.note.into_string(),
+                    };
+                    match self
+                        .arrive(
                             due.session_id,
-                        ),
-                        "Reminder".into(),
-                        message,
-                        due.id.message_id(),
-                    )
-                    .await
-                {
-                    Ok(()) => {
-                        self.reminders.remove(due.id).await?;
-                    }
-                    Err(error) => {
-                        failure = Some(error);
+                            false,
+                            sidekicks_session::messaging::paused_queue::MessageSource::Hosted(
+                                due.session_id,
+                            ),
+                            "Reminder".into(),
+                            message,
+                            due.id.message_id(),
+                        )
+                        .await
+                    {
+                        Ok(()) => {
+                            self.reminders.remove(due.id).await?;
+                        }
+                        Err(error) => {
+                            failure = Some(error);
+                        }
                     }
                 }
+                after = page.into_iter().next_back();
             }
             if let Some(error) = failure {
                 return Err(error.into());

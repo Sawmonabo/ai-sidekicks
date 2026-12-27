@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use rusqlite::{Row, named_params};
+use rusqlite::{OptionalExtension as _, Row, named_params};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -19,8 +19,7 @@ use uuid::Uuid;
 use crate::directory::lookups::write_while_session_exists;
 use crate::messaging::SessionMessagingError;
 
-/// The statements the store's reads run: the earliest due, those due by an instant, and a
-/// session's reminders.
+/// The earliest due, one page of scheduled reminders, and one note by ID.
 pub const SESSION_REMINDER_STORE_STATEMENT_CAPACITY: usize = 3;
 
 /// Deletes every reminder of the session the `@sessionId` parameter names: the purge of it.
@@ -30,14 +29,17 @@ pub const DELETE_SESSION_REMINDERS_SQL: &str =
 const INSERT_SQL: &str = "INSERT INTO session_reminders (id, session_id, note, set_at, due_at)
   VALUES (@id, @sessionId, @note, @setAt, @dueAt)";
 
-const SELECT_EARLIEST_DUE_SQL: &str = "SELECT MIN(due_at) FROM session_reminders";
+const SELECT_EARLIEST_DUE_SQL: &str =
+    "SELECT MIN(due_at) FROM session_reminders INDEXED BY idx_session_reminders_due";
 
 // Every stored instant has one fixed form, so text order is time order.
-const SELECT_DUE_BY_SQL: &str = "SELECT id, session_id, note, set_at, due_at
-  FROM session_reminders WHERE due_at <= @at ORDER BY due_at, id";
+const SELECT_DUE_BY_SQL: &str = "SELECT due_at, id
+  FROM session_reminders INDEXED BY idx_session_reminders_due
+  WHERE (due_at, id) > (@afterTime, @afterId) AND due_at <= @at
+  ORDER BY due_at, id LIMIT 64";
 
-const SELECT_OF_SESSION_SQL: &str = "SELECT id, session_id, note, set_at, due_at
-  FROM session_reminders WHERE session_id = @sessionId ORDER BY due_at, id";
+const SELECT_REMINDER_SQL: &str = "SELECT id, session_id, note, set_at, due_at
+  FROM session_reminders WHERE id = @id";
 
 const DELETE_SQL: &str = "DELETE FROM session_reminders WHERE id = @id";
 
@@ -60,6 +62,14 @@ impl SessionReminderId {
     fn stored_text(self) -> String {
         self.0.hyphenated().to_string()
     }
+}
+
+/// One scheduling index entry. Its two keys also resume a scan after removal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DueReminder {
+    due_at: WireInstant,
+    /// The identity to use when reading and delivering this note.
+    pub id: SessionReminderId,
 }
 
 /// One reminder a session set.
@@ -151,40 +161,51 @@ impl SessionReminderStore {
             .await
     }
 
-    /// Every reminder due at or before `at`, earliest first, each naming when it was set and when
-    /// it was due. Fails with [`SessionMessagingError::InstantOutOfRange`] for an instant before
-    /// the year 0000, and as [`SessionReminderStore::earliest_due`] does.
+    /// Reads the next page through `at`, in time and ID order. Only the covering index
+    /// is read. Fails for an out-of-range instant or as [`Self::earliest_due`] does.
     pub async fn due_by(
         &self,
         at: jiff::Timestamp,
-    ) -> Result<Vec<SessionReminder>, SessionMessagingError> {
+        after: Option<DueReminder>,
+    ) -> Result<Vec<DueReminder>, SessionMessagingError> {
         let at = stored_instant(at)?;
         self.pool
             .read(ReadLength::Short, move |connection| {
+                let (time, id) = after.as_ref().map_or_else(
+                    || ("", String::new()),
+                    |key| (key.due_at.as_str(), key.id.stored_text()),
+                );
                 connection
                     .prepare_cached(SELECT_DUE_BY_SQL)?
-                    .query_map(named_params! { "@at": at.as_str() }, reminder_of_row)?
+                    .query_map(
+                        named_params! { "@at": at.as_str(), "@afterTime": time, "@afterId": id },
+                        |row| {
+                            Ok(DueReminder {
+                                due_at: text_column(row, 0, WireInstant::try_from)?,
+                                id: SessionReminderId(text_column(row, 1, |id| {
+                                    Uuid::parse_str(&id)
+                                })?),
+                            })
+                        },
+                    )?
                     .collect::<rusqlite::Result<Vec<_>>>()
                     .map_err(SessionMessagingError::from)
             })
             .await
     }
 
-    /// `session_id`'s reminders, earliest due first. Fails as
-    /// [`SessionReminderStore::earliest_due`] does.
-    pub async fn reminders_of(
+    /// Loads one complete note for delivery, or `None` if it was removed since the
+    /// schedule read. Fails as [`Self::earliest_due`] does.
+    pub async fn read(
         &self,
-        session_id: SessionId,
-    ) -> Result<Vec<SessionReminder>, SessionMessagingError> {
+        id: SessionReminderId,
+    ) -> Result<Option<SessionReminder>, SessionMessagingError> {
         self.pool
             .read(ReadLength::Short, move |connection| {
                 connection
-                    .prepare_cached(SELECT_OF_SESSION_SQL)?
-                    .query_map(
-                        named_params! { "@sessionId": session_id.text().as_str() },
-                        reminder_of_row,
-                    )?
-                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .prepare_cached(SELECT_REMINDER_SQL)?
+                    .query_row(named_params! { "@id": id.stored_text() }, reminder_of_row)
+                    .optional()
                     .map_err(SessionMessagingError::from)
             })
             .await
@@ -214,7 +235,7 @@ fn stored_instant(timestamp: jiff::Timestamp) -> Result<WireInstant, SessionMess
     WireInstant::from_timestamp(timestamp).ok_or(SessionMessagingError::InstantOutOfRange)
 }
 
-// A reminder from a row in the columns every read of reminders selects, in their order.
+// Read the durable payload only for the reminder being delivered.
 fn reminder_of_row(row: &Row<'_>) -> rusqlite::Result<SessionReminder> {
     Ok(SessionReminder {
         id: SessionReminderId(text_column(row, 0, |text| Uuid::parse_str(&text))?),
@@ -291,20 +312,27 @@ mod tests {
 
         let (reopened, _writer) = open_store(&database).await;
         let kept = reopened
-            .reminders_of(session)
+            .read(set.id)
             .await
-            .expect("the session's reminders read");
-        assert_eq!(kept, vec![set.clone()]);
-        assert_ne!(kept[0].set_at, kept[0].due_at);
+            .expect("the reminder reads")
+            .expect("the reminder was kept");
+        assert_eq!(kept, set);
+        assert_ne!(kept.set_at, kept.due_at);
         assert_eq!(
             reopened.earliest_due().await.expect("the earliest reads"),
             Some(set.due_at.clone())
         );
 
-        let at_due = reopened.due_by(due).await.expect("the due read runs");
-        assert_eq!(at_due, vec![set]);
+        let at_due = reopened.due_by(due, None).await.expect("the due read runs");
+        assert_eq!(
+            at_due,
+            vec![super::DueReminder {
+                due_at: set.due_at,
+                id: set.id
+            }]
+        );
         let before = reopened
-            .due_by(due - SignedDuration::from_millis(1))
+            .due_by(due - SignedDuration::from_millis(1), None)
             .await
             .expect("the due read runs");
         assert_eq!(before, Vec::new());

@@ -97,7 +97,8 @@ CREATE TABLE session_peer_deliveries (
   -- original request digest moves into the immutable delivery binding.
   start_digest   TEXT,
   creation_result TEXT,
-  binding        TEXT CHECK ((binding IS NOT NULL AND json_valid(binding) AND start_digest IS NULL) OR
+  binding        TEXT CHECK ((binding IS NOT NULL AND json_valid(binding)
+                     AND start_digest IS NULL) OR
                    (binding IS NULL AND start_digest IS NOT NULL AND attempted = 1 AND finished = 1
                      AND terminal_state IS NULL AND terminal_turn IS NULL)),
   terminal_state TEXT,
@@ -181,18 +182,18 @@ CREATE TABLE session_waits (
 -- The calls waiting on a session, which its finish or its need of the person wakes.
 CREATE INDEX idx_session_waits_awaited ON session_waits(awaited_session_id);
 
--- Each reminder a session set, kept until it fires, so one due while the daemon was down fires
--- when it is back, naming both when it was set and when it was due.
+-- A reminder's durable row owns the complete note until delivery or session deletion.
 CREATE TABLE session_reminders (
-  id          TEXT PRIMARY KEY,   -- minted, so two reminders set in one millisecond stay two
+  id          TEXT PRIMARY KEY CHECK (length(CAST(id AS BLOB)) <= 36),
   session_id  TEXT NOT NULL,
-  note        TEXT NOT NULL,      -- the session's own words for what to do when it wakes
+  note        TEXT NOT NULL,
   set_at      TEXT NOT NULL,
-  due_at      TEXT NOT NULL       -- RFC 3339 UTC, ms precision, so text order is time order
+  due_at      TEXT NOT NULL CHECK (length(CAST(due_at AS BLOB)) <= 24)
 ) STRICT;
 
--- The earliest due of all, which the scheduler's one timer is armed at, and those now due.
-CREATE INDEX idx_session_reminders_due ON session_reminders(due_at);
+-- The timer and overdue scan use this covering index. UTC milliseconds and the minted
+-- UUID take 60 bytes together. The ID orders simultaneous reminders across page boundaries.
+CREATE INDEX idx_session_reminders_due ON session_reminders(due_at, id);
 CREATE INDEX idx_session_reminders_session ON session_reminders(session_id);
 
 -- A tool outcome or a link to a posted result. Its summary and files stay in the event.

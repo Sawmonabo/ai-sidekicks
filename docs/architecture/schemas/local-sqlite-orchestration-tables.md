@@ -295,17 +295,18 @@ CREATE TABLE session_waits (
 
 CREATE INDEX idx_session_waits_awaited ON session_waits(awaited_session_id);  -- the calls a session's finish or its need of the person wakes
 
--- Each reminder a session set, kept until it fires, so one due while the daemon was down fires when
--- it is back, naming both when it was set and when it was due.
+-- A reminder's durable row owns the complete note until delivery or session deletion.
 CREATE TABLE session_reminders (
-  id          TEXT PRIMARY KEY,   -- minted, so two reminders set in one millisecond stay two
+  id          TEXT PRIMARY KEY CHECK (length(CAST(id AS BLOB)) <= 36),
   session_id  TEXT NOT NULL,
-  note        TEXT NOT NULL,      -- the session's own words for what to do when it wakes
+  note        TEXT NOT NULL,
   set_at      TEXT NOT NULL,
-  due_at      TEXT NOT NULL       -- RFC 3339 UTC, ms precision, so text order is time order
+  due_at      TEXT NOT NULL CHECK (length(CAST(due_at AS BLOB)) <= 24)
 ) STRICT;
 
-CREATE INDEX idx_session_reminders_due ON session_reminders(due_at);  -- the earliest due, which the scheduler's one timer is armed at, and those now due
+-- The timer and overdue scan use this covering index. UTC milliseconds and the minted
+-- UUID take 60 bytes together. The ID orders simultaneous reminders across page boundaries.
+CREATE INDEX idx_session_reminders_due ON session_reminders(due_at, id);
 CREATE INDEX idx_session_reminders_session ON session_reminders(session_id);
 ```
 
