@@ -77,38 +77,34 @@ impl Calls {
             _ => {}
         }
         if let Some(end) = active.frame(method, members).await {
-            // Keep settlement alive if the session task is replaced during this write.
-            let (local_stop, settlement) = {
-                let _route = lock(&self.0);
-                (
-                    active.stopping.is_cancelled(),
-                    active.tasks.spawn(active.finish(end)),
-                )
-            };
-            if let Err(error) = settlement.await {
-                tracing::error!(%error, "the call ended before its duration could be saved");
-            }
-            if !local_stop {
-                self.remove(&active);
-            }
+            // Mark the terminal frame in order. The actor must not wait for
+            // storage or a stop request whose answer is still on this route.
+            let _route = lock(&self.0);
+            let local_stop = active.stopping.is_cancelled();
+            let settlement = active.finish(end);
+            let tasks = active.tasks.clone();
+            tasks.spawn(async move {
+                settlement.await;
+                if !local_stop && let Some(route) = active.route.upgrade() {
+                    route.remove(&active);
+                }
+            });
         }
     }
 }
 
 impl Active {
-    async fn fail(self: &Arc<Self>, message: &str) {
-        if !self.begin_stop() {
+    // The receiving actor must remain free to deliver the native close.
+    fn fail(self: &Arc<Self>, message: NonEmptyText) {
+        if !self.begin_stop(Some(message)) {
             return;
         }
-        *lock(&self.failure) = Some(failure(message));
-        let (stopped, ()) =
-            tokio::join!(self.send_stop(), self.finish(End::Error(failure(message))));
-        if let Err(error) = stopped {
-            tracing::warn!(%error, "the failed call did not accept a stop");
-        }
-        if let Some(route) = self.route.upgrade() {
-            route.remove(self);
-        }
+        let active = Arc::clone(self);
+        self.tasks.spawn(async move {
+            if let Err(error) = active.complete_stop(true).await {
+                tracing::warn!(%error, "the failed call did not confirm a stop");
+            }
+        });
     }
 
     async fn frame(self: &Arc<Self>, method: &str, members: &Map<String, Value>) -> Option<End> {
@@ -128,19 +124,20 @@ impl Active {
                     .started(model, model.and_then(voices::minute_rate));
             }
             THREAD_REALTIME_CLOSED_METHOD => {
-                return Some(if let Some(error) = lock(&self.failure).take() {
-                    End::Error(error)
-                } else if self.stopping.is_cancelled() {
+                return Some(if self.stopping.is_cancelled() {
                     End::Stopped
                 } else {
                     End::Closed(read_non_empty_string(members, "reason").map(str::to_owned))
                 });
             }
             THREAD_REALTIME_ERROR_METHOD => {
-                return Some(End::Error(
-                    read_non_empty_text(members, "message")
-                        .unwrap_or_else(|| failure("The voice service failed.")),
-                ));
+                let message = read_non_empty_text(members, "message")
+                    .unwrap_or_else(|| failure("The voice service failed."));
+                if !self.call.has_started() {
+                    // A rejected negotiation need not produce a separate close.
+                    return Some(End::Error(message));
+                }
+                self.fail(message);
             }
             THREAD_REALTIME_TRANSCRIPT_DELTA_METHOD => {
                 if read_non_empty_string(members, "role") == Some("user")
@@ -152,6 +149,9 @@ impl Active {
             THREAD_REALTIME_ITEM_COMPLETED_METHOD => {
                 let item = members.get("item")?.as_object()?;
                 if read_non_empty_string(item, "type") == Some("transcriptSegment")
+                    && item
+                        .get("realtimeSessionId")
+                        .is_none_or(|id| id.as_str() == Some(self.id.as_str()))
                     && read_non_empty_string(item, "role") == Some("assistant")
                     && let Some(id) = read_non_empty_string(item, "id")
                 {
@@ -170,10 +170,7 @@ impl Active {
                 };
                 if let Err(error) = self.call.settled(text.to_owned(), id.as_deref()).await {
                     tracing::error!(%error,"could not store a spoken message");
-                    let active = Arc::clone(self);
-                    self.tasks.spawn(async move {
-                        active.fail("The spoken message could not be saved.").await;
-                    });
+                    self.fail(failure("The spoken message could not be saved."));
                 }
             }
             ITEM_COMPLETED_METHOD | ITEM_STARTED_METHOD | TURN_COMPLETED_METHOD => {
@@ -203,9 +200,7 @@ impl Active {
                             && active.live()
                         {
                             tracing::warn!(%error, "could not speak the completed answer");
-                            active
-                                .fail("The voice service could not speak the answer.")
-                                .await;
+                            active.fail(failure("The voice service could not speak the answer."));
                         }
                     });
                 }

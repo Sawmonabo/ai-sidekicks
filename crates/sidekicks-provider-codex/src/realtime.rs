@@ -395,7 +395,7 @@ impl Active {
 
     // Exactly one local sender owns the thread-only stop, including when an answer
     // fails concurrently. Keep its route until that sender returns.
-    fn begin_stop(self: &Arc<Self>) -> bool {
+    fn begin_stop(self: &Arc<Self>, failure: Option<NonEmptyText>) -> bool {
         let Some(route) = self.route.upgrade() else {
             return false;
         };
@@ -403,8 +403,17 @@ impl Active {
         if !current
             .as_ref()
             .is_some_and(|active| Arc::ptr_eq(active, self))
-            || self.stopping.is_cancelled()
         {
+            return false;
+        }
+        if let Some(message) = failure {
+            let mut first = lock(&self.failure);
+            if first.is_none() {
+                self.answer(Err(start_failed(message.as_str())));
+                *first = Some(message);
+            }
+        }
+        if self.stopping.is_cancelled() {
             return false;
         }
         self.stopping.cancel();
@@ -418,12 +427,18 @@ impl Active {
     }
 
     async fn stop(self: &Arc<Self>, accepted: bool) -> Result<(), DriverError> {
-        if !self.begin_stop() {
+        if !self.begin_stop(None) {
             return self.wait_for_close().await;
         }
+        self.complete_stop(accepted).await
+    }
+
+    async fn complete_stop(self: &Arc<Self>, accepted: bool) -> Result<(), DriverError> {
         let result = self.stop_original(accepted).await;
         if !self.closed.is_cancelled() {
-            self.finish(End::Stopped).await;
+            // A local deadline releases the media hold but cannot confirm a
+            // native close to another caller joining this stop.
+            self.settle(End::Stopped).await;
         }
         if let Some(route) = self.route.upgrade() {
             route.remove(self);
@@ -434,14 +449,23 @@ impl Active {
     // The stop reply only acknowledges submission. A started call can still be running,
     // even if the offer failed its final account check after the peer was accepted.
     async fn stop_original(&self, accepted: bool) -> Result<(), DriverError> {
+        if self.closed.is_cancelled() {
+            return Ok(());
+        }
         let result = self.send_stop().await;
         if self.closed.is_cancelled() {
             return Ok(());
         }
-        result?;
         if accepted || self.call.has_started() {
-            self.wait_for_close().await?;
+            // A runtime failure may already be closing, even if a subsequent
+            // stop was refused. Only a native close confirms the old route is done.
+            let closed = self.wait_for_close().await;
+            if closed.is_err() {
+                result?;
+            }
+            return closed;
         }
+        result?;
         Ok(())
     }
 
@@ -470,6 +494,16 @@ impl Active {
     }
 
     fn finish(&self, end: End) -> impl Future<Output = ()> + Send + use<> {
+        let closed = self.closed.clone();
+        let settlement = self.settle(end);
+        async move {
+            settlement.await;
+            closed.cancel();
+        }
+    }
+
+    fn settle(&self, end: End) -> impl Future<Output = ()> + Send + use<> {
+        let end = lock(&self.failure).clone().map_or(end, End::Error);
         let message = match &end {
             End::Error(message) => message.as_str(),
             End::Closed(Some(reason)) => reason,
@@ -480,12 +514,10 @@ impl Active {
         self.stopping.cancel();
         self.answer(Err(start_failed(message)));
         let settlement = self.call.end(end);
-        let closed = self.closed.clone();
         async move {
             if let Err(error) = settlement.await {
                 tracing::error!(%error,"could not record a voice call's time");
             }
-            closed.cancel();
         }
     }
 }

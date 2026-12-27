@@ -124,15 +124,16 @@ export class Conversation {
     else this.#clearCapture();
   }
 
-  dispose(): void {
-    if (this.#disposed) return;
+  dispose(): Promise<boolean> | undefined {
+    if (this.#disposed) return undefined;
     this.#disposed = true;
     this.#clearCapture();
-    this.#peer?.dispose();
+    const stopped = this.#peer?.dispose();
     for (const { playback } of this.#queue) playback?.dispose();
     this.#queue.length = 0;
     for (const track of this.#output.stream.getTracks()) track.stop();
     void this.#context.close();
+    return stopped;
   }
 
   #record(frame: CaptureMessage): void {
@@ -211,7 +212,7 @@ export class Conversation {
     // Only an intentional release can be retried. Never replay a request that may already
     // have reached the peer, or one the person was still holding.
     const held = this.#queue.slice(this.#playing ? 1 : 0).map((request) => request.speech);
-    this.dispose();
+    void this.dispose();
     this.#ended(failure, held);
   }
 }

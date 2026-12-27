@@ -77,6 +77,7 @@ export class VoiceController {
   #dictation: Dictation | undefined;
   #binding: VoiceBinding | undefined;
   #call: Conversation | undefined;
+  #ending: Promise<boolean> | undefined;
   #retry: (() => void) | undefined;
   #commands: Promise<VoiceState | undefined> | undefined;
   #stateFailure: string | undefined;
@@ -219,6 +220,7 @@ export class VoiceController {
     )
       return;
     this.checkBinding(press.sessionId, press.binding);
+    this.#ending = undefined;
     this.#binding = press.binding;
     this.dismiss(press.sessionId);
     this.#publish({ press });
@@ -307,7 +309,7 @@ export class VoiceController {
 
   endCall(sessionId: SessionId): void {
     if (this.kindFor(sessionId) !== "call" || !this.#call) return;
-    this.#close();
+    this.#close(sessionId);
     this.#publish({ ...IDLE, selection: this.#reading.selection });
   }
 
@@ -364,15 +366,33 @@ export class VoiceController {
     this.#publish({ ...IDLE, selection });
   }
 
-  #close(): void {
+  #close(explicitEnd?: SessionId): void {
     const recording = this.#dictation;
     this.#dictation = undefined;
     recording?.cancel();
     const call = this.#call;
     this.#call = undefined;
-    call?.dispose();
-    this.#binding = undefined;
+    const stopped = call?.dispose();
     this.#retry = undefined;
+    this.#ending = undefined;
+    if (explicitEnd === undefined || !stopped) {
+      this.#binding = undefined;
+      return;
+    }
+    // Keep the old binding through settlement. A new press, selection or
+    // sign-in retires this notice without delaying release of local audio.
+    this.#ending = stopped;
+    void stopped.then((confirmed) => {
+      if (this.#ending !== stopped) return;
+      this.#ending = undefined;
+      this.#binding = undefined;
+      if (!confirmed && this.kindFor(explicitEnd) === "call") {
+        this.report(explicitEnd, {
+          reason: "notice",
+          words: "Audio stopped here. Couldn’t confirm that the call ended.",
+        });
+      }
+    });
   }
 
   #publish(change: Partial<VoiceReading>): void {
@@ -426,6 +446,7 @@ export class VoiceController {
     held: HeldSpeech[] = [],
   ): Conversation {
     if (this.#call) return this.#call;
+    this.#ending = undefined;
     const press = { sessionId, clock, kind, binding };
     const target = this.#target(press, () => this.#call === call);
     const call: Conversation = new Conversation(

@@ -3,7 +3,7 @@ import { VOICE_CALL_STREAM } from "#shared/daemon/streams.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
 import { isWireRecord } from "#renderer/lib/wire/record.js";
 import type { ScheduledHandle } from "#renderer/lib/clock.js";
-import { callDaemon } from "../../daemon/reply.js";
+import { answerLost, callDaemon } from "../../daemon/reply.js";
 import { openObservedSubscription } from "../../transport/observed-subscription.js";
 import { startFailure, type RecordingTarget, type VoiceFailure } from "../recording.js";
 
@@ -16,7 +16,7 @@ export class CallPeer {
   #peer: RTCPeerConnection | undefined;
   #timeout: ScheduledHandle | undefined;
   #release: Unsubscribe | undefined;
-  #operationId: string | undefined;
+  #operation: Promise<string | undefined> | undefined;
   #connected = false;
   #retried = false;
   #disposed = false;
@@ -81,16 +81,19 @@ export class CallPeer {
         return;
       }
       const operationId = crypto.randomUUID();
-      const reply = await callDaemon(bridge, "voice.call.start", {
+      const opening = callDaemon(bridge, "voice.call.start", {
         binding: this.#target.binding,
         operationId,
         sessionId,
         offerSdp,
       });
-      if (this.#peer !== current) {
-        if (reply.status === "served") this.#stop(operationId);
-        return;
-      }
+      // An explicit end while the offer is pending owns the late stop too.
+      // Keep only the operation ID once the answer arrives.
+      this.#operation = opening.then((answer) =>
+        answer.status === "served" || answerLost(answer) ? operationId : undefined,
+      );
+      const reply = await opening;
+      if (this.#peer !== current) return;
       if (reply.status === "refused") {
         const { code } = reply.refusal;
         this.#failed(
@@ -99,7 +102,6 @@ export class CallPeer {
         );
         return;
       }
-      this.#operationId = operationId;
       const release = openObservedSubscription(bridge.transportReconnect, () =>
         bridge.daemon.subscribe(
           VOICE_CALL_STREAM,
@@ -128,16 +130,10 @@ export class CallPeer {
     this.#speaker.muted = true;
   }
 
-  dispose(): void {
-    if (this.#disposed) return;
+  dispose(): Promise<boolean> | undefined {
+    if (this.#disposed) return undefined;
     this.#disposed = true;
-    this.#closePeer();
-  }
-
-  #stop(operationId: string): void {
-    void callDaemon(this.#target.bridge, "voice.call.stop", { operationId }).then((answer) => {
-      if (answer.status === "refused") this.#target.onFailure(startFailure(answer.refusal.code));
-    });
+    return this.#closePeer();
   }
 
   #receive(frame: VoiceCallFrame): void {
@@ -152,7 +148,7 @@ export class CallPeer {
         this.#target.onWords("", "");
         break;
       case "ended":
-        this.#operationId = undefined;
+        this.#operation = undefined;
         if (frame.cause === "stopped") this.#events.ended();
         else
           this.#failed(undefined, frame.cause === "closed" && frame.reason === "transport_closed");
@@ -165,7 +161,7 @@ export class CallPeer {
     // A fresh offer is needed even when the first start failed before returning an answer.
     if (retry && !this.#connected && !this.#retried && failure.reason === "notSent") {
       this.#retried = true;
-      this.#closePeer();
+      void this.#closePeer();
       void this.connect();
     } else this.#events.ended(failure);
   }
@@ -175,7 +171,7 @@ export class CallPeer {
     this.#timeout = undefined;
   }
 
-  #closePeer(): void {
+  #closePeer(): Promise<boolean> | undefined {
     this.#clearTimeout();
     const peer = this.#peer;
     this.#peer = undefined;
@@ -184,10 +180,14 @@ export class CallPeer {
     this.#speaker.pause();
     this.#speaker.srcObject = null;
     peer?.close();
-    if (this.#operationId) {
-      this.#stop(this.#operationId);
-      this.#operationId = undefined;
-    }
+    const operation = this.#operation;
+    this.#operation = undefined;
+    const { bridge } = this.#target;
+    return operation?.then(async (operationId) => {
+      if (!operationId) return true;
+      const answer = await callDaemon(bridge, "voice.call.stop", { operationId });
+      return answer.status === "served";
+    });
   }
 }
 
