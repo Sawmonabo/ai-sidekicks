@@ -6,7 +6,7 @@ import {
   type WebContents,
   type WebContentsView,
 } from "electron";
-import type { PreviewInputMessageId, PreviewPageId } from "@ai-sidekicks/contracts/preview/methods";
+import type { PreviewPageId } from "@ai-sidekicks/contracts/preview/methods";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { webAddressFault } from "@ai-sidekicks/contracts/web-address/rule";
 import { PageKeys } from "./keys.js";
@@ -53,7 +53,6 @@ export class HostedPage {
   readonly debugger: PageDebugger;
   #placement: Placement | undefined;
   #signIn: BaseWindow | undefined;
-  #relayed: PreviewInputMessageId | undefined;
   #closed = false;
   #frozen = false;
   #motion = false;
@@ -81,9 +80,6 @@ export class HostedPage {
       onFailure,
       bounds: () => this.#pageBounds(),
       onConditions: () => this.#conditions(),
-      onInput: (id) => {
-        this.#relayed = String(id) as PreviewInputMessageId;
-      },
     });
     contents.setWindowOpenHandler(({ url }) => {
       if (sessionId !== undefined && allowedAddress(url)) {
@@ -105,8 +101,7 @@ export class HostedPage {
     });
     const localInput = (): void => {
       this.#inputGeneration++;
-      if (!this.#relayed) return;
-      this.#relayed = undefined;
+      if (!this.debugger.localInput()) return;
       void client()
         ?.call("preview.page.localInput.report", { pageId })
         .catch(() => {
@@ -187,7 +182,7 @@ export class HostedPage {
     installPageMenu(
       contents,
       options.copyLink,
-      () => this.#relayed !== undefined,
+      () => this.debugger.relayed !== undefined,
       onFailure,
       sessionId === undefined
         ? undefined
@@ -210,9 +205,6 @@ export class HostedPage {
   }
   public get contents(): WebContents {
     return this.#view.webContents;
-  }
-  public get relayed(): PreviewInputMessageId | undefined {
-    return this.#relayed;
   }
 
   public async signIn(origin: string): Promise<void> {

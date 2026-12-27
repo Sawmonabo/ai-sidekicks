@@ -166,6 +166,11 @@ impl FrameTree {
 }
 
 impl Snapshots {
+    /// Browser-wide download events carry a frame id, including for cross-site frames.
+    pub(crate) fn contains(&self, frame: &str) -> bool {
+        lock(&self.frames).frames.contains_key(frame)
+    }
+
     /// Frame numbers survive same-document navigation and are never reused after a detach.
     pub(crate) fn observe(&self, session: &str, method: &str, params: &Value) {
         let mut tree = lock(&self.frames);

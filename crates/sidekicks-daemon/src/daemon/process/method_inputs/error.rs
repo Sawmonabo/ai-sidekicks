@@ -16,6 +16,9 @@ use crate::daemon::process::shell_table::ShellTableStartError;
 /// Why the method tables' services could not be built.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum MethodInputsError {
+    /// Preview could not establish its private download folder.
+    #[error("the Preview download folder could not be prepared")]
+    Preview(#[source] sidekicks_workflow::engine::ports::PortError),
     /// The last voice selection could not be settled.
     #[error("the previous voice session could not be ended")]
     Voice(#[source] sidekicks_ipc::registry::HandlerError),

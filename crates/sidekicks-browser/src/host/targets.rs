@@ -129,7 +129,7 @@ impl<L: PageLink + 'static> Browser<L> {
         };
         let ready = async {
             let page = &prepared.view.page;
-            page.own_downloads(session);
+            page.input_owner().session.get_or_init(|| session.id);
             page.commands(admission)
                 .prepare_display(tab.zoom_factor)
                 .await?;

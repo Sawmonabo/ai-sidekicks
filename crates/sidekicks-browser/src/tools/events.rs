@@ -358,7 +358,8 @@ impl Events {
                     held.session == session && held.params["frameId"] == params["frameId"]
                 });
             }
-            "Page.fileChooserOpened" => {
+            // Native picker requests intercepted by Chromium have no file input to answer.
+            "Page.fileChooserOpened" if params["backendNodeId"].is_u64() => {
                 *lock(&self.chooser) = Some(Registration::open(session, params))
             }
             "Page.frameNavigated"

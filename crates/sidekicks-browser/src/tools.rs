@@ -673,6 +673,7 @@ impl<L: PageLink + 'static> Browser<L> {
             }
             return Err(expired);
         }
+        let action = page.input_owner().begin();
         let events = page.events();
         let _answered;
         match name {
@@ -744,7 +745,9 @@ impl<L: PageLink + 'static> Browser<L> {
                         .answer(page, &args, &paths, admission, &mut output)
                         .await?;
                 } else {
-                    let intercept = if page.headless.is_none() && name == "browser_click" {
+                    let intercept = if page.headless.is_none()
+                        && matches!(name, "browser_click" | "browser_press_key" | "browser_type")
+                    {
                         Some(
                             Cleanup::with_release(
                                 page,
@@ -794,8 +797,21 @@ impl<L: PageLink + 'static> Browser<L> {
                 return Err(error);
             }
         }
-        for path in session.saved.take() {
-            output.result(format_args!("Downloaded file saved to {}", path.display()));
+        let pending = action.pending();
+        let lifetime = page.connection.lifetime();
+        drop(live);
+        for file in pending {
+            tokio::select! {
+                result = file => match result {
+                    Ok(path) => output.result(format_args!("Downloaded file saved to {}", path.display())),
+                    Err(_) => output.result("The download didn't complete."),
+                },
+                () = admission.cancel.cancelled() => return Err(Expired.into()),
+                () = lifetime.cancelled() => {
+                    output.result("The browser closed before confirming the download.");
+                    break;
+                }
+            }
         }
         Ok(output.finish())
     }

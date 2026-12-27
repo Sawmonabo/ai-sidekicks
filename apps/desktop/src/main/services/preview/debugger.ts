@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Rectangle, WebContents } from "electron";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { MAX_MESSAGE_BYTES } from "@ai-sidekicks/contracts/jsonrpc/framing";
-import type { PreviewPageId } from "@ai-sidekicks/contracts/preview/methods";
+import type { PreviewInputMessageId, PreviewPageId } from "@ai-sidekicks/contracts/preview/methods";
 import type { PreviewDebuggerTargetId } from "@ai-sidekicks/contracts/preview/page-host";
 import type { PreviewConditions } from "#shared/preview.js";
 import { describeFailure } from "#shared/failure-message.js";
@@ -67,7 +67,6 @@ interface DebuggerOptions {
   readonly client: () => MainDaemonClient | undefined;
   readonly bounds: () => Rectangle;
   readonly onConditions: () => void;
-  readonly onInput: (id: number) => void;
   readonly onFailure: (message: string) => void;
 }
 
@@ -86,6 +85,9 @@ export class PageDebugger {
   readonly #pending: { message: string; bytes: number }[] = [];
   #sending = false;
   #epoch = 0;
+  #inputCount = 0;
+  #transfers = new AbortController();
+  #relayed: PreviewInputMessageId | null | undefined;
 
   public constructor(options: DebuggerOptions) {
     this.#options = options;
@@ -101,6 +103,11 @@ export class PageDebugger {
       // A native attach on the page debugger also emits a root event. Only the
       // accepted attach reply establishes its owner. Never relay unrelated events.
       if (!sessionId) return;
+      if (
+        method === "Page.fileChooserOpened" &&
+        (this.#relayed === null || this.#relayed === undefined)
+      )
+        return;
       const parent = this.#sessions.get(sessionId);
       if (!parent || parent.epoch !== parent.client.#epoch) return;
       if (method === "Target.attachedToTarget") {
@@ -160,6 +167,10 @@ export class PageDebugger {
 
   #reset(): void {
     this.#epoch++;
+    this.#inputCount = 0;
+    this.#relayed = undefined;
+    this.#transfers.abort();
+    this.#transfers = new AbortController();
     this.#pending.length = 0;
     this.#outstanding = 0;
     const targetId = this.#target;
@@ -257,12 +268,12 @@ export class PageDebugger {
     if (!contents.isDestroyed() && contents.debugger.isAttached()) contents.debugger.detach();
   }
 
-  public dispatch(message: string): void {
+  public dispatch(message: string, inputId: PreviewInputMessageId | undefined): void {
     const command = JSON.parse(message) as Command;
     const { id, sessionId } = command;
     const reply = sessionId === undefined ? { id } : { id, sessionId };
     const epoch = this.#epoch;
-    void this.#execute(command).then(
+    void this.#execute(command, inputId).then(
       (result: unknown) => {
         if (this.#epoch === epoch) this.#report({ ...reply, result: result ?? {} });
       },
@@ -531,7 +542,7 @@ export class PageDebugger {
     throw new Error("This command is outside the Preview browser.");
   }
 
-  async #execute(command: Command): Promise<unknown> {
+  async #execute(command: Command, inputId: PreviewInputMessageId | undefined): Promise<unknown> {
     if (this.#target === undefined) throw new Error("This page is not attached.");
     if (command.method === "Emulation.setVisibleSize")
       throw new Error("Preview cannot change the native view size through the debugger.");
@@ -541,11 +552,11 @@ export class PageDebugger {
     if (sessionId !== undefined) {
       const own = this.#sessions.get(sessionId);
       if (own?.client === this && own.epoch === this.#epoch)
-        return this.#pageCommand(own, sessionId, command);
+        return this.#pageCommand(own, sessionId, command, inputId);
       for (const page of this.#targets()) {
         const item = page.#sessions.get(sessionId);
         if (item?.client === this && item.epoch === this.#epoch)
-          return page.#pageCommand(item, sessionId, command);
+          return page.#pageCommand(item, sessionId, command, inputId);
       }
     }
     throw new Error("This command is outside the Preview page.");
@@ -554,7 +565,8 @@ export class PageDebugger {
   async #pageCommand(
     item: Attachment,
     sessionId: string,
-    { id, method, params = {} }: Command,
+    { method, params = {} }: Command,
+    message: PreviewInputMessageId | undefined,
   ): Promise<unknown> {
     const { contents } = this.#options;
     const channel = contents.debugger;
@@ -638,14 +650,37 @@ export class PageDebugger {
     ) {
       throw new Error("This gesture is unavailable while Preview is fitted to a requested size.");
     }
-    if (method.startsWith("Input.") && method !== "Input.setInterceptDrags")
-      this.#options.onInput(id);
     const scale = this.#held?.scale ?? 1;
-    return channel.sendCommand(
-      method,
-      scale === 1 ? params : fittedInput(method, params, scale),
-      sessionId,
-    );
+    const input = scale === 1 ? params : fittedInput(method, params, scale);
+    if (message === undefined) return channel.sendCommand(method, input, sessionId);
+    const epoch = this.#epoch;
+    const prior = this.#relayed;
+    this.#relayed = message;
+    this.#inputCount++;
+    try {
+      return await channel.sendCommand(method, input, sessionId);
+    } catch (error) {
+      if (epoch === this.#epoch && this.#relayed === message) this.#relayed = prior;
+      throw error;
+    } finally {
+      if (epoch === this.#epoch) this.#inputCount--;
+    }
+  }
+
+  /** A local press during dispatch belongs to neither party. */
+  public localInput(): boolean {
+    const notify = this.#relayed !== undefined && this.#relayed !== null;
+    this.#relayed = this.#inputCount > 0 ? null : undefined;
+    return notify;
+  }
+
+  /** Undefined means the system save dialog. Null means keep it without crediting a caller. */
+  public get relayed(): PreviewInputMessageId | null | undefined {
+    return this.#relayed;
+  }
+
+  public get transferSignal(): AbortSignal {
+    return this.#transfers.signal;
   }
 
   public async fill(): Promise<void> {

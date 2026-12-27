@@ -68,8 +68,6 @@ pub(crate) struct LivePage {
 pub(crate) struct Session {
     /// Listeners and active local routes for the session.
     pub(crate) servers: crate::dev_servers::Servers,
-    /// Completed downloads awaiting a tool result.
-    pub(crate) saved: Arc<crate::saves::SavedFiles>,
     /// Network routes and offline emulation, shared only within this session.
     pub(crate) network: Arc<crate::tools::network::Settings>,
     /// The session owning these pages.
@@ -176,7 +174,6 @@ impl Store {
         }
         Ok(Arc::new(Session {
             servers: crate::dev_servers::Servers::default(),
-            saved: Arc::default(),
             network: Arc::default(),
             id,
             updates: watch::channel(frame).0,

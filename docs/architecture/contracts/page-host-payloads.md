@@ -50,7 +50,7 @@ The Preview pane and the machine-wide Browser page are served by two daemon JSON
 | `preview.page.localInput.report` | main → daemon | `mutation` | `PreviewPageLocalInputReportRequest` → `PreviewReceivedResponse` | A press or key at the machine reached the page, sent once after each relayed input to it, so the page's next download or picker call is the person's at the machine |
 | `preview.page.size.report` | main → daemon | `mutation` | `PreviewPageSizeReportRequest` → `PreviewReceivedResponse` | Main started or stopped holding an agent's size for a page — `Fill pane`, the session's end — so the relay refuses the scroll and pinch gestures only while a size is held |
 | `preview.page.siteData.carry` | main → daemon | `mutation` | `EmptyPayload` → `PreviewPageSiteDataCarryResponse` | Main's orderly quit, which waits on the answer for a bounded time: the daemon reads main's cookies and storage before it answers, so the background browser takes over with the desktop's logins |
-| `preview.page.download.report` | main → daemon | `mutation` | `PreviewPageDownloadReportRequest` → `PreviewPageDownloadReportResponse` | A download a relayed input owns, which main's `will-download` handler wrote under an id it minted, reported in its end state, `completed`, `cancelled` or `interrupted`, or `lowDiskSpace` where main canceled it because it would leave under `PREVIEW_STAGING_FREE_SPACE_FLOOR_BYTES` (2 GiB) free on the staging folder's volume, which the service turns into the owning device's `saveCanceled`, with the last relayed input main carried to the page; the service sends a completed one to the device that owns it, or holds it, keeps a completed one an agent's or a workflow step's input owns, or none does, in the session's browser-output folder, and refuses and deletes one that did not complete |
+| `preview.page.download.report` | main → daemon | `mutation` | `PreviewPageDownloadReportRequest` → `PreviewPageDownloadReportResponse` | A download a relayed input owns, which main's `will-download` handler wrote under an id it minted, reported as `started` while paused, then in its end state, `completed`, `cancelled` or `interrupted`, or `lowDiskSpace` where main canceled it because it would leave under `PREVIEW_STAGING_FREE_SPACE_FLOOR_BYTES` (2 GiB) free on the staging folder's volume, which the service turns into the owning device's `saveCanceled`, with the last relayed input main carried to the page unless a local press overlapped it. The service sends a completed one to the device that owns it, or holds it, keeps a completed one an agent's or a workflow step's input owns, or none does, in the session's browser-output folder, and refuses and deletes one that did not complete |
 | `preview.save.read` | main → its own daemon | `query` | `PreviewSaveReadRequest` → `PreviewSaveReadResponse` | A desktop app reaching another machine: one part of a save its own service kept for it, which main writes to the path the system save dialog chose |
 | `preview.page.edit` | daemon → main | `mutation` | `PreviewPageEditRequest` → `PreviewMenuEditResponse` | A device's `Paste` with its text, `Select all`, or `Cut`'s removal from that menu, naming the menu by its message id, which main answers with `webContents.insertText(text)`, `selectAll()` or `delete()` in the frame holding focus while that menu is still the page's current one, and otherwise refuses with `preview.editRefused`, changing nothing; the service hands that refusal back to the device as `preview.screencast.edit`'s |
 | `preview.page.cookie.list` | daemon → main | `query` | `PreviewPageCookieListRequest` → `PreviewPageCookieListResponse` | The desktop host's cookies, each a `PreviewCookie`, when the headless host takes over |
@@ -492,6 +492,7 @@ interface PreviewReceivedResponse {
 // The one event main holds back is a `Page.fileChooserOpened` a press at the machine may have raised.
 interface PreviewPageDebuggerMessageRequest {
   pageId: string;
+  inputId?: string; // only on an input command, independent of the connection’s debugger sequence
   message: string;
 }
 // The menu a press main relayed raised, named by that relayed message's id; main sends none where
@@ -542,21 +543,22 @@ interface PreviewMenuTriggerSet {
   hasShiftF10Press: boolean;
 }
 // A download a relayed input owns, which main's `will-download` handler wrote to
-// `<staging folder>/<fileId>`, reported once the item is done in any state; the service resolves
+// `<staging folder>/<fileId>`. Main registers the start before resuming and reports the same
+// page, input, file id and name at completion. The service resolves
 // `fileId` inside its folder itself and refuses one that is not an id main minted with
 // `preview.filePathRefused`.
 interface PreviewPageDownloadReportRequest {
   pageId: string;
-  messageId: string; // the last relayed input main carried to the page, which owns the download
+  messageId?: string; // the last relayed input, absent if a local press overlapped it
   fileId: string; // a random id main minted for this download
   fileName: string; // the item's own name, which Chromium has already cleaned
   // DownloadItem's `done` state, or `lowDiskSpace` where main canceled the download because it
   // would leave under `PREVIEW_STAGING_FREE_SPACE_FLOOR_BYTES` free on the staging folder's volume
-  state: "completed" | "cancelled" | "interrupted" | "lowDiskSpace";
+  state: "started" | "completed" | "cancelled" | "interrupted" | "lowDiskSpace";
 }
-// `accepted`: the service took the file, to send or to hold for the device whose press it was, which
+// `accepted` registers the start or accepts a finished file to send or hold for its owner, which
 // says nothing yet about its delivery, or, where no person started it, to keep in the session's
-// browser-output folder. `refused`: it did not complete; the service has deleted the file.
+// browser-output folder. On `refused`, main removes its staged file, if any.
 interface PreviewPageDownloadReportResponse {
   verdict: "accepted" | "refused";
 }

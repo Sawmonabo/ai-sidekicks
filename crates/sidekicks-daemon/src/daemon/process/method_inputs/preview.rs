@@ -7,15 +7,19 @@ use sidekicks_ipc::registry::MethodRegistryBuilder;
 use std::sync::Arc;
 
 /// Opens the shared browser and registers the local client before workflows are prepared.
-pub(super) fn register(
+pub(super) async fn register(
     builder: &mut MethodRegistryBuilder,
     page_host: Arc<PageHostRole>,
     start: &MethodInputsStart<'_>,
 ) -> Result<Arc<Browser<PageHostRole>>, MethodInputsError> {
+    let staging = sidekicks_browser::saves::Staging::start(start.data_folder.path())
+        .await
+        .map_err(MethodInputsError::Preview)?;
     let browser = Arc::new(Browser::new(
         Arc::clone(&page_host),
         sidekicks_browser::headless::Launch {
             folder: start.data_folder.path().join("browser"),
+            staging,
             headroom: start.artifacts.memory_gate.headroom_bytes(),
             spawner: start.spawner.clone(),
             environment: start.base_environment.clone(),
@@ -25,11 +29,6 @@ pub(super) fn register(
         Arc::clone(&start.database.pool),
         Arc::clone(&start.database.writer),
     ));
-    crate::ipc::handlers::preview::register(
-        builder,
-        Arc::clone(&browser),
-        page_host,
-        start.data_folder.path().join("preview-staging"),
-    )?;
+    crate::ipc::handlers::preview::register(builder, Arc::clone(&browser), page_host)?;
     Ok(browser)
 }

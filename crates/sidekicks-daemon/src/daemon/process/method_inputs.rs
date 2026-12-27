@@ -100,7 +100,7 @@ pub(crate) async fn register_method_inputs(
     page_host: Arc<crate::ipc::local_gateway::page_host::PageHostRole>,
     start: MethodInputsStart<'_>,
 ) -> Result<Option<MethodInputs>, MethodInputsError> {
-    let browser = preview::register(builder, page_host, &start)?;
+    let browser = preview::register(builder, page_host, &start).await?;
     let launch_workflows = prepare_workflows(&start, browser.clone());
     let cloud = cloud::CloudStart::new(&start)?;
     let attention::Notifications {

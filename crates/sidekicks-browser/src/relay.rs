@@ -20,7 +20,7 @@ struct NativeView {
     target: String,
     connection: Weak<Connection>,
     held_size: bool,
-    local_input: bool,
+    input: Weak<crate::input_owner::Owner>,
 }
 
 impl Drop for NativeView {
@@ -67,7 +67,7 @@ impl<L: PageLink + 'static> Relay<L> {
                 target: request.target_id.as_str().to_owned(),
                 connection: Weak::new(),
                 held_size: false,
-                local_input: true,
+                input: Weak::new(),
             },
         );
     }
@@ -89,13 +89,22 @@ impl<L: PageLink + 'static> Relay<L> {
         Ok(())
     }
 
-    /// Returns ownership of the next picker to the person at this machine.
-    pub(crate) fn local_input(&self, owner: u64, id: &PreviewPageId) {
-        if let Some(view) = lock(&self.views)
-            .get_mut(id)
+    /// Route download reports without acquiring the page lock held by the active tool.
+    pub(crate) fn input(
+        &self,
+        owner: u64,
+        id: &PreviewPageId,
+    ) -> Option<Arc<crate::input_owner::Owner>> {
+        lock(&self.views)
+            .get(id)
             .filter(|view| view.owner == owner)
-        {
-            view.local_input = true;
+            .and_then(|view| view.input.upgrade())
+    }
+
+    /// A local event overlapping a relayed action leaves subsequent saves unclaimed.
+    pub(crate) fn local_input(&self, owner: u64, id: &PreviewPageId) {
+        if let Some(input) = self.input(owner, id) {
+            input.local();
         }
     }
 
@@ -143,12 +152,16 @@ impl<L: PageLink + 'static> Relay<L> {
         };
         let link = Arc::clone(&self.link);
         let connection = Connection::new(
-            Box::new(move |message, check| {
+            Box::new(move |message, input_id, check| {
                 let link = Arc::clone(&link);
                 let page_id = id.clone();
                 Box::pin(async move {
                     link.call_checked::<PreviewPageDebuggerSend>(
-                        &PreviewPageDebuggerMessageRequest { page_id, message },
+                        &PreviewPageDebuggerMessageRequest {
+                            page_id,
+                            input_id,
+                            message,
+                        },
                         || {
                             if link.transport_id() != Some(owner) {
                                 return Err(PageLinkError::ConnectionClosed.into());
@@ -170,7 +183,16 @@ impl<L: PageLink + 'static> Relay<L> {
                 .ok_or(PageLinkError::ConnectionClosed)?;
             view.connection = Arc::downgrade(&connection);
         }
-        Ok((connection.attach(target).await?, rejoined))
+        let page = connection.attach(target).await?;
+        let mut views = lock(&self.views);
+        let view = views
+            .get_mut(&request.page_id)
+            .filter(|view| {
+                view.owner == owner && view.connection.ptr_eq(&Arc::downgrade(&connection))
+            })
+            .ok_or(PageLinkError::ConnectionClosed)?;
+        view.input = Arc::downgrade(page.input_owner());
+        Ok((page, rejoined))
     }
 
     /// Removes a native target after its view has closed.

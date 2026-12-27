@@ -9,6 +9,8 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
+use sidekicks_contracts::preview::screencast::PreviewInputMessageId;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::{PipeChildReader, PipeChildWriter};
 use sidekicks_std::mutex_lock::lock;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -25,8 +27,9 @@ pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 type Reply = std::result::Result<Box<RawValue>, String>;
 type BeforeSend<'a> = Box<dyn FnOnce() -> Result<()> + Send + 'a>;
 /// Sends one complete debugger message, without its transport framing.
-pub(crate) type SendFrame =
-    dyn for<'a> Fn(String, BeforeSend<'a>) -> BoxFuture<'a, Result<()>> + Send + Sync;
+pub(crate) type SendFrame = dyn for<'a> Fn(String, Option<PreviewInputMessageId>, BeforeSend<'a>) -> BoxFuture<'a, Result<()>>
+    + Send
+    + Sync;
 
 /// Only waits for capacity are cancelable. An accepted command still owns its reply.
 pub(crate) struct Dispatch<'a> {
@@ -106,6 +109,7 @@ impl Drop for Connection {
 }
 
 struct Signals {
+    input: Arc<crate::input_owner::Owner>,
     snapshots: crate::snapshot::Snapshots,
     events: Arc<crate::tools::events::Events>,
     loads: watch::Sender<VecDeque<Load>>,
@@ -147,7 +151,18 @@ impl Routing {
             Some((connection, downloads)),
         ) = (frame.method, frame.params, self.downloads.get())
         {
-            return downloads.observe(connection, method, &serde_json::from_str(params.get())?);
+            let event: Value = serde_json::from_str(params.get())?;
+            let owner = if method == "Browser.downloadWillBegin" {
+                let frame = field(&event, "frameId")?;
+                lock(&self.loads)
+                    .values()
+                    .filter_map(Weak::upgrade)
+                    .find(|load| load.snapshots.contains(frame))
+                    .map(|load| Arc::clone(&load.input))
+            } else {
+                None
+            };
+            return downloads.observe(connection, method, &event, owner.as_deref());
         }
         if let Some(id) = frame.id {
             if let Some(reply) = lock(&self.replies).remove(&id) {
@@ -290,7 +305,7 @@ impl Connection {
     pub(crate) fn pipe(reader: PipeChildReader, mut writer: PipeChildWriter) -> Arc<Self> {
         let (outbound, mut messages) = mpsc::channel::<String>(8);
         let connection = Self::new(
-            Box::new(move |message, check| {
+            Box::new(move |message, _input, check| {
                 let outbound = outbound.clone();
                 Box::pin(async move {
                     let slot = outbound
@@ -326,11 +341,11 @@ impl Connection {
     }
 
     /// Associates pipe-only download events with this browser's session table.
-    pub(crate) fn downloads(self: &Arc<Self>, data: std::path::PathBuf) {
+    pub(crate) fn downloads(self: &Arc<Self>, staging: crate::saves::Staging) {
         self.routing.downloads.get_or_init(|| {
             (
                 Arc::downgrade(self),
-                Arc::new(crate::saves::Downloads::new(data)),
+                Arc::new(crate::saves::Downloads::new(staging)),
             )
         });
     }
@@ -394,14 +409,30 @@ impl Connection {
                 id,
                 routing: &self.routing,
             };
+            let input = (method.starts_with("Input.") && method != "Input.setInterceptDrags"
+                || method == "DOM.setFileInputFiles"
+                || params["userGesture"] == true)
+                .then(|| {
+                    PreviewInputMessageId::new(mint_uuid_v7().to_string()).expect("input UUID")
+                });
             (self.write)(
                 message,
+                input.clone(),
                 Box::new(|| {
                     if self.closed() {
                         return Err("The browser closed.".into());
                     }
                     dispatch.accept()?;
-                    accepted()
+                    accepted()?;
+                    if let Some(input) = input
+                        && let Some(session) = session
+                        && let Some(load) = lock(&self.routing.loads)
+                            .get(session)
+                            .and_then(Weak::upgrade)
+                    {
+                        load.input.sent(input);
+                    }
+                    Ok(())
                 }),
             )
             .await?;
@@ -430,6 +461,7 @@ impl Connection {
             .await?;
         let session = field(&answer, "sessionId")?.to_owned();
         let load = Arc::new(Signals {
+            input: Arc::default(),
             snapshots: crate::snapshot::Snapshots::default(),
             events: Arc::new(crate::tools::events::Events::new(self, session.clone())),
             loads: watch::channel(VecDeque::new()).0,
@@ -507,20 +539,15 @@ pub(crate) struct Page {
 
 impl Drop for Page {
     fn drop(&mut self) {
-        if let Some((_, downloads)) = self.connection.routing.downloads.get() {
-            downloads.remove(&self.target);
-        }
         let owner = Arc::downgrade(&self.load);
         lock(&self.connection.routing.loads).retain(|_, entry| !entry.ptr_eq(&owner));
     }
 }
 
 impl Page {
-    /// Associates the top-level download frame with the session that owns the tab.
-    pub(crate) fn own_downloads(&self, session: &crate::pages::Session) {
-        if let Some((_, downloads)) = self.connection.routing.downloads.get() {
-            downloads.register(&self.target, session.id, &session.saved);
-        }
+    /// One action at a time owns the inputs across this page's frames.
+    pub(crate) fn input_owner(&self) -> &Arc<crate::input_owner::Owner> {
+        &self.load.input
     }
 
     /// The current frame and element reference readings.

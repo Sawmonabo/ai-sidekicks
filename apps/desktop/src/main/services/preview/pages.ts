@@ -68,7 +68,8 @@ export class PreviewPages implements BrowserPlacementBridge {
           event.preventDefault();
           return;
         }
-        if (page.relayed === undefined) {
+        const messageId = page.debugger.relayed;
+        if (messageId === undefined) {
           item.setSaveDialogOptions({ title: "Save download", defaultPath: item.getFilename() });
           return;
         }
@@ -80,7 +81,8 @@ export class PreviewPages implements BrowserPlacementBridge {
           client: this.#client,
           folder: this.#folder,
           pageId: page.pageId,
-          messageId: page.relayed,
+          messageId,
+          signal: page.debugger.transferSignal,
           onFailure: this.#options.onFailure,
         });
       });
@@ -155,7 +157,7 @@ export class PreviewPages implements BrowserPlacementBridge {
       case "preview.page.debugger.send": {
         const page = this.#pages.get(request.params.pageId);
         if (!page) throw new Error("The Preview page closed.");
-        page.debugger.dispatch(request.params.message);
+        page.debugger.dispatch(request.params.message, request.params.inputId);
         return { received: true };
       }
       case "preview.page.cookie.list":

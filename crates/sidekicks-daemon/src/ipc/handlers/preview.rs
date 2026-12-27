@@ -2,7 +2,6 @@
 
 pub(crate) mod marks;
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
@@ -74,7 +73,6 @@ pub(crate) fn register(
     registry: &mut MethodRegistryBuilder,
     browser: Arc<Browser<PageHostRole>>,
     host: Arc<PageHostRole>,
-    staging: PathBuf,
 ) -> Result<(), RegistrationError> {
     let lists = Arc::clone(&browser);
     registry.register_subscription::<PreviewPageSubscribe, _>(
@@ -136,18 +134,12 @@ pub(crate) fn register(
     method!(BrowserSiteDataClear, clear, _request);
 
     let link = Arc::clone(&host);
+    let staging = browser.staging_folder().to_owned();
     registry.register::<PreviewPageStagingFolderRead, _>(move |_, context| {
         let link = Arc::clone(&link);
         let staging = staging.clone();
         async move {
             verify_host(&link, context.transport_id.0)?;
-            let path = staging.clone();
-            tokio::task::spawn_blocking(move || {
-                sidekicks_platforms::create_missing_private_folders(&path)
-            })
-            .await
-            .map_err(|error| HandlerError::Internal(error.into()))?
-            .map_err(|error| HandlerError::Internal(error.into()))?;
             let folder = FilesystemPath::new(staging.to_string_lossy().into_owned())
                 .map_err(|error| HandlerError::Internal(error.into()))?;
             Ok(PreviewPageStagingFolderReadResponse { folder })
@@ -188,8 +180,8 @@ pub(crate) fn register(
         let browser = Arc::clone(&files);
         let host = Arc::clone(&link);
         async move {
-            verify_host(&host, context.transport_id.0)?;
-            browser.download(request).await.map_err(failure)
+            let owner = verify_host(&host, context.transport_id.0)?;
+            browser.download(owner, request).await.map_err(failure)
         }
         .boxed()
     })?;

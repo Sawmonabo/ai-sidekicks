@@ -1,36 +1,29 @@
-//! Browser downloads are staged under ids, independent of the suggested name. An agent's
-//! files expire with its session and appear only in that session's tool results.
+//! Attach a transfer to the action that started it and settle only that action's receipt.
 
-use std::collections::{HashMap, VecDeque};
+mod staging;
+
+use std::collections::{HashMap, hash_map::Entry};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Mutex, Weak};
 
 use serde_json::{Value, json};
+use sidekicks_contracts::preview::screencast::PreviewInputMessageId;
 use sidekicks_contracts::preview::staging::{
     PREVIEW_STAGING_FREE_SPACE_FLOOR_BYTES, PreviewDownloadState, PreviewDownloadVerdict,
     PreviewPageDownloadReportRequest, PreviewPageDownloadReportResponse,
 };
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_platforms::{create_missing_private_folders, volume_free_bytes};
+use sidekicks_platforms::volume_free_bytes;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::data_folder::session_storage_folder;
 
 use crate::cdp::{Connection, Result, field};
 use crate::host::Browser;
+use crate::input_owner::{Owner, Receipt};
 use crate::page_link::PageLink;
 use crate::pages::Refusal;
 
-/// Paths awaiting the next browser tool result on one session.
-#[derive(Default)]
-pub(crate) struct SavedFiles(Mutex<VecDeque<PathBuf>>);
-
-impl SavedFiles {
-    /// Takes only the notices. The files remain in the session's storage.
-    pub(crate) fn take(&self) -> Vec<PathBuf> {
-        lock(&self.0).drain(..).collect()
-    }
-}
+pub use staging::Staging;
 
 /// Browser output is separate from workspace writes and published artifacts.
 pub(crate) fn output_folder(data: &Path, id: SessionId) -> PathBuf {
@@ -40,70 +33,68 @@ pub(crate) fn output_folder(data: &Path, id: SessionId) -> PathBuf {
 struct Download {
     name: String,
     session: SessionId,
-    notices: Weak<SavedFiles>,
+    receipt: Option<Receipt>,
 }
 
-/// The headless browser's download owner lookup is by frame, never by the currently selected tab.
+impl Download {
+    async fn finish(self, staging: &Staging, id: &str) -> Result<()> {
+        let saved = staging.finish(id, self.session, self.name).await;
+        if saved.is_err() {
+            staging.discard(id).await?;
+        }
+        let path = saved?;
+        if let Some(receipt) = self.receipt {
+            drop(receipt.send(path));
+        }
+        Ok(())
+    }
+}
+
+/// The headless browser routes the beginning by frame, all later events by download id.
 pub(crate) struct Downloads {
-    data: PathBuf,
-    pages: Mutex<HashMap<String, (SessionId, Weak<SavedFiles>)>>,
+    staging: Staging,
     active: Mutex<HashMap<String, Download>>,
 }
 
 impl Downloads {
     /// One set per background browser, across all of its tabs.
-    pub(crate) fn new(data: PathBuf) -> Self {
+    pub(crate) fn new(staging: Staging) -> Self {
         Self {
-            data,
-            pages: Mutex::default(),
+            staging,
             active: Mutex::default(),
         }
     }
 
-    /// Registers a frame in the session owning its page.
-    pub(crate) fn register(&self, frame: &str, id: SessionId, notices: &Arc<SavedFiles>) {
-        lock(&self.pages).insert(frame.to_owned(), (id, Arc::downgrade(notices)));
-    }
-
-    /// Stops attributing downloads to a departed frame.
-    pub(crate) fn remove(&self, frame: &str) {
-        lock(&self.pages).remove(frame);
-    }
-
     /// Routes progress without blocking the debugger reader on a disk access.
     pub(crate) fn observe(
-        self: &Arc<Self>,
+        &self,
         connection: &Weak<Connection>,
         method: &str,
         params: &Value,
+        owner: Option<&Owner>,
     ) -> Result<()> {
         let guid = field(params, "guid")?;
         check_id(guid)?;
-        if method == "Browser.downloadWillBegin" {
-            let frame = field(params, "frameId")?;
-            if let Some((session, notices)) = lock(&self.pages).get(frame).cloned() {
-                lock(&self.active).insert(
-                    guid.to_owned(),
-                    Download {
-                        name: field(params, "suggestedFilename")?.to_owned(),
-                        session,
-                        notices,
-                    },
-                );
-            }
+        if method == "Browser.downloadWillBegin"
+            && let Some(owner) = owner
+            && let Some(&session) = owner.session.get()
+            && let Entry::Vacant(entry) = lock(&self.active).entry(guid.to_owned())
+        {
+            entry.insert(Download {
+                name: field(params, "suggestedFilename")?.to_owned(),
+                session,
+                receipt: owner.started(None),
+            });
         }
         let state = params["state"].as_str().unwrap_or("inProgress");
         if state == "inProgress" {
             let Some(connection) = connection.upgrade() else {
                 return Ok(());
             };
-            let folder = self.data.join("preview-staging");
+            let folder = self.staging.folder().to_owned();
             let id = guid.to_owned();
             let owned = lock(&self.active).contains_key(guid);
-            let remaining = params["totalBytes"]
-                .as_u64()
-                .unwrap_or(0)
-                .saturating_sub(params["receivedBytes"].as_u64().unwrap_or(0));
+            let remaining = remaining_bytes(params);
             tokio::spawn(async move {
                 let check = tokio::task::spawn_blocking(move || volume_free_bytes(&folder)).await;
                 let enough = matches!(check,Ok(Ok(free)) if free.saturating_sub(remaining)>=PREVIEW_STAGING_FREE_SPACE_FLOOR_BYTES);
@@ -120,12 +111,12 @@ impl Downloads {
         let download = lock(&self.active).remove(guid);
         let complete = state == "completed";
         let id = guid.to_owned();
-        let data = self.data.clone();
+        let staging = self.staging.clone();
         tokio::spawn(async move {
             let result = if complete && let Some(download) = download {
-                finish(&data, &id, &download).await
+                download.finish(&staging, &id).await
             } else {
-                discard(&data, &id).await
+                staging.discard(&id).await
             };
             if let Err(error) = result {
                 tracing::warn!(error = error.as_ref(), "Couldn't finish a browser download");
@@ -135,6 +126,19 @@ impl Downloads {
     }
 }
 
+// CDP reports doubles, even for exact byte counts. Round the remaining
+// reservation up and saturate above the largest representable volume.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Nonnegative integral doubles saturate to the volume counter's range."
+)]
+fn remaining_bytes(progress: &Value) -> u64 {
+    let total = progress["totalBytes"].as_f64().unwrap_or_default();
+    let received = progress["receivedBytes"].as_f64().unwrap_or_default();
+    (total - received).max(0.0).ceil() as u64
+}
+
 fn check_id(id: &str) -> Result<()> {
     if !uuid::Uuid::parse_str(id).is_ok_and(|value| value.hyphenated().to_string() == id) {
         return Err(Refusal::FilePath.into());
@@ -142,79 +146,88 @@ fn check_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-async fn discard(data: &Path, id: &str) -> Result<()> {
-    for name in [id.to_owned(), format!("{id}.crdownload")] {
-        match tokio::fs::remove_file(data.join("preview-staging").join(name)).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
+/// Active downloads live on the page that accepted their first report. A new
+/// attachment cannot finish an item started on the old connection.
+#[derive(Default)]
+pub(crate) struct Desktop(Mutex<HashMap<String, NativeItem>>);
+
+struct NativeItem {
+    message: Option<PreviewInputMessageId>,
+    download: Download,
 }
 
-async fn finish(data: &Path, id: &str, download: &Download) -> Result<()> {
-    let source = data.join("preview-staging").join(id);
-    let name = download.name.clone();
-    let folder = output_folder(data, download.session);
-    let target = tokio::task::spawn_blocking(move || -> Result<_> {
-        let metadata = source.symlink_metadata()?;
-        if !metadata.is_file() {
-            return Err(Refusal::FilePath.into());
-        }
-        if volume_free_bytes(&source)? < PREVIEW_STAGING_FREE_SPACE_FLOOR_BYTES {
-            std::fs::remove_file(&source)?;
-            return Err("Insufficient free space to finish this download.".into());
-        }
-        create_missing_private_folders(&folder)?;
-        let name = if Path::new(&name).file_name() == Some(name.as_ref())
-            && !name.contains(['/', '\\', ':'])
-        {
-            name
-        } else {
-            "download".to_owned()
+impl Desktop {
+    fn begin(
+        &self,
+        owner: &Owner,
+        report: PreviewPageDownloadReportRequest,
+    ) -> PreviewDownloadVerdict {
+        let Some(&session) = owner.session.get() else {
+            return PreviewDownloadVerdict::Refused;
         };
-        let mut target = folder.join(&name);
-        if target.try_exists()? {
-            target = folder.join(format!("{}-{name}", mint_uuid_v7()));
-        }
-        std::fs::hard_link(&source, &target)?;
-        std::fs::remove_file(source)?;
-        Ok(target)
-    })
-    .await??;
-    if let Some(notices) = download.notices.upgrade() {
-        let mut files = lock(&notices.0);
-        if files.len() == 64 {
-            files.pop_front();
-        }
-        files.push_back(target);
+        let mut active = lock(&self.0);
+        let Entry::Vacant(entry) = active.entry(report.file_id.as_str().to_owned()) else {
+            return PreviewDownloadVerdict::Refused;
+        };
+        let receipt = report
+            .message_id
+            .as_ref()
+            .and_then(|message| owner.started(Some(message)));
+        entry.insert(NativeItem {
+            message: report.message_id,
+            download: Download {
+                session,
+                name: report.file_name.as_str().to_owned(),
+                receipt,
+            },
+        });
+        PreviewDownloadVerdict::Accepted
     }
-    Ok(())
+
+    fn take(&self, report: &PreviewPageDownloadReportRequest) -> Option<Download> {
+        let mut active = lock(&self.0);
+        let item = active.get(report.file_id.as_str())?;
+        if item.message != report.message_id || item.download.name != report.file_name.as_str() {
+            return None;
+        }
+        active
+            .remove(report.file_id.as_str())
+            .map(|item| item.download)
+    }
 }
 
 impl<L: PageLink + 'static> Browser<L> {
-    /// Accepts main's terminal report for one staged file, scoped by the owning page.
+    /// The exact same folder supplied to the background browser.
+    pub fn staging_folder(&self) -> &Path {
+        self.inner.browsers.staging().folder()
+    }
+
+    /// Register before resuming an item and settle only that page's original transfer.
     pub async fn download(
         &self,
+        transport: u64,
         report: PreviewPageDownloadReportRequest,
     ) -> Result<PreviewPageDownloadReportResponse> {
-        let id = report.file_id.as_str();
-        check_id(id)?;
-        let data = &self.inner.tools.data_folder;
-        let verdict = if report.state == PreviewDownloadState::Completed
-            && let Some(session) = self.inner.pages.owner(report.page_id).await?
-        {
-            let tab = self.inner.pages.session(session).await?;
-            let download = Download {
-                name: report.file_name.as_str().to_owned(),
-                session,
-                notices: Arc::downgrade(&tab.saved),
-            };
-            finish(data, id, &download).await?;
-            PreviewDownloadVerdict::Accepted
+        check_id(report.file_id.as_str())?;
+        let staging = self.inner.browsers.staging();
+        let verdict = if let Some(owner) = self.inner.relay.input(transport, &report.page_id) {
+            if report.state == PreviewDownloadState::Started {
+                owner.desktop.begin(&owner, report)
+            } else if let Some(download) = owner.desktop.take(&report) {
+                let id = report.file_id.as_str();
+                if report.state == PreviewDownloadState::Completed
+                    && self.inner.pages.owner(report.page_id).await? == Some(download.session)
+                {
+                    download.finish(staging, id).await?;
+                    PreviewDownloadVerdict::Accepted
+                } else {
+                    staging.discard(id).await?;
+                    PreviewDownloadVerdict::Refused
+                }
+            } else {
+                PreviewDownloadVerdict::Refused
+            }
         } else {
-            discard(data, id).await?;
             PreviewDownloadVerdict::Refused
         };
         Ok(PreviewPageDownloadReportResponse { verdict })

@@ -58,6 +58,14 @@ pub struct PreviewPageTargetReportRequest {
 pub struct PreviewPageDebuggerMessageRequest {
     /// The page.
     pub page_id: PreviewPageId,
+    /// Only on an input command. Main returns this id with a download it starts.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "PreviewInputMessageId")]
+    pub input_id: Option<PreviewInputMessageId>,
     /// The message's JSON text.
     pub message: String,
 }
@@ -439,7 +447,7 @@ methods! {
             result: PreviewPageSiteDataCarryResponse,
             refusals: [],
         },
-        /// Main reports a relayed download in its end state.
+        /// Main reports a relayed download at its start and in its end state.
         PreviewPageDownloadReport = mutation "preview.page.download.report" {
             mutating: true,
             params: PreviewPageDownloadReportRequest,

@@ -55,11 +55,12 @@ pub struct PreviewPageStagingFolderReadResponse {
     pub folder: FilesystemPath,
 }
 
-/// The state a relayed download ended in: Electron's download item's own when done, or the one main
-/// reports for a download it canceled at the free-space floor.
+/// Main reports the start and exactly one terminal state of the same download.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum PreviewDownloadState {
+    /// Main has paused this item while the daemon records the initiating input.
+    Started,
     /// Every byte was written.
     Completed,
     /// The download was canceled; the wire carries Electron's British spelling of the word.
@@ -74,7 +75,7 @@ pub enum PreviewDownloadState {
 }
 
 /// A download a relayed input owns, which main wrote to `<staging folder>/<fileId>` and reports
-/// once it is done in any state. The daemon resolves `fileId` inside its folder itself and refuses
+/// before it resumes and once it is done in any state. The daemon resolves `fileId` inside its folder itself and refuses
 /// one main did not mint with `preview.filePathRefused`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -82,8 +83,14 @@ pub enum PreviewDownloadState {
 pub struct PreviewPageDownloadReportRequest {
     /// The page.
     pub page_id: PreviewPageId,
-    /// The last relayed input main carried to the page, which owns the download.
-    pub message_id: PreviewInputMessageId,
+    /// The last relayed input, absent when a local press overlapped it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "PreviewInputMessageId")]
+    pub message_id: Option<PreviewInputMessageId>,
     /// The id main minted for the download.
     pub file_id: PreviewStagedFileId,
     /// The item's own name, which Chromium has already cleaned.
@@ -96,9 +103,9 @@ pub struct PreviewPageDownloadReportRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum PreviewDownloadVerdict {
-    /// The daemon accepted the completed file for its owner, including a session's browser output.
+    /// The daemon registered the start or accepted the completed file for its owner.
     Accepted,
-    /// The download did not complete, or the page had already gone away.
+    /// The transfer was not admitted, did not complete, or its page had gone away.
     Refused,
 }
 

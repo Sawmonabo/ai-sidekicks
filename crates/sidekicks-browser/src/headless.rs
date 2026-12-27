@@ -64,6 +64,8 @@ static SWITCHES: LazyLock<Vec<String>> = LazyLock::new(|| {
 pub struct Launch {
     /// Browser-owned data under the daemon folder.
     pub folder: PathBuf,
+    /// Incoming transfers shared with the desktop host for this daemon lifetime.
+    pub staging: crate::saves::Staging,
     /// Headroom reserved for the system, in bytes.
     pub headroom: u64,
     /// The daemon's lasting spawner thread.
@@ -132,6 +134,11 @@ impl Running {
 }
 
 impl Browsers {
+    /// One destination for both browser transports until the daemon stops.
+    pub(crate) fn staging(&self) -> &crate::saves::Staging {
+        &self.launch.staging
+    }
+
     /// Starts only the idle listener until the first page needs a process.
     pub(crate) fn new(launch: Launch, pages: Arc<crate::pages::Store>) -> Arc<Self> {
         let browsers = Arc::new(Self {
@@ -459,19 +466,8 @@ impl Browsers {
                 .call(None, "Browser.getVersion", json!({}))
                 .await?;
             let version: GetVersionReturns = serde_json::from_value(answer)?;
-            let data = self
-                .launch
-                .folder
-                .parent()
-                .expect("browser data folder")
-                .to_owned();
-            let staging = data.join("preview-staging");
-            let folder = staging.clone();
-            tokio::task::spawn_blocking(move || {
-                sidekicks_platforms::create_missing_private_folders(&folder)
-            })
-            .await??;
-            connection.downloads(data);
+            let staging = self.launch.staging.folder();
+            connection.downloads(self.launch.staging.clone());
             connection
                 .call(
                     None,
