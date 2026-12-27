@@ -5,9 +5,11 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::attention::AttentionId;
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
+use crate::place::Place;
 use crate::provider::id::ProviderId;
 use crate::provider::settings::{ProviderPlaceRequest, ProviderVersion};
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
@@ -19,6 +21,31 @@ ts_constants! {
     pub const PROVIDER_INSTALL_FAILURE_REASON_MAX_LEN: usize = 4096;
     /// The longest installer command a failed install shows.
     pub const PROVIDER_INSTALL_COMMAND_MAX_LEN: usize = 1024;
+}
+
+/// Settings checks the current command. A notification also names the specific release offered.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct ProviderInstallUpdateRequest {
+    /// The provider.
+    pub provider: ProviderId,
+    /// The same place as the command's reading.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "Place")]
+    pub place: Option<Place>,
+    /// The available build's attention id, absent on a request from Settings.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "AttentionId")]
+    pub offer_id: Option<AttentionId>,
 }
 
 /// Where one provider's install in one place has got to. The install runs the provider's own
@@ -181,7 +208,7 @@ methods! {
         /// Updates a provider's command in one place.
         ProviderInstallUpdateStart = mutation "provider.installUpdate.start" {
             mutating: true,
-            params: ProviderPlaceRequest,
+            params: ProviderInstallUpdateRequest,
             result: EmptyPayload,
             refusals: [
                 ProviderNotFound,
@@ -191,6 +218,7 @@ methods! {
                 ProviderDistributionNeedsWsl2,
                 ProviderNotInstalled,
                 ProviderNoBuildForSystem,
+                ProviderUpdateOfferChanged,
             ],
         },
         /// Streams a provider's update in one place, its last outcome first.
@@ -217,6 +245,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
           a provider's command in one place.",
     definitions: &[
         Definition::read::<ProviderInstallProgress>(),
+        Definition::read::<ProviderInstallUpdateRequest>(),
         Definition::read::<ProviderInstallUpdateProgress>(),
     ],
     constants: TS_CONSTANTS,

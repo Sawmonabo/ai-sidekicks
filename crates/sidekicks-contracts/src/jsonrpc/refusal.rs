@@ -462,11 +462,9 @@ refusal_codes! {
     /// A per-place provider call named a WSL distribution that is not on this computer, naming it
     /// (`data.fields`: `distro`).
     ProviderDistributionNotFound = "provider.distributionNotFound" (InvalidArgument, 422);
-    /// `provider.install.start` or `provider.installUpdate.start` named a place the provider ships
-    /// no build for.
+    /// An install or update targeted a place the provider ships no build for.
     ProviderNoBuildForSystem = "provider.noBuildForSystem" (FailedPrecondition, 409);
-    /// A provider id no registered driver answers to, such as a session made by a provider this
-    /// build lacks.
+    /// No registered driver answers to this provider id.
     ProviderNotFound = "provider.notFound" (NotFound, 404);
     /// The provider's command is not installed, so a setting that needs it cannot be turned on:
     /// availability for new sessions, the shared terminal service, and the terminal plugin.
@@ -500,6 +498,8 @@ refusal_codes! {
     ProviderTimeout = "provider.timeout" (DeadlineExceeded, 504);
     /// Provider driver is currently unavailable.
     ProviderUnavailable = "provider.unavailable" (Unavailable, 503);
+    /// An update offer no longer matches the selected command or release.
+    ProviderUpdateOfferChanged = "provider.updateOfferChanged" (FailedPrecondition, 409);
     /// `question.resolve` was sent an answer its question cannot take, naming the question's page
     /// (`data.fields`: `page`) and why (`data.fields.reason`: `secretOnPlain`, `pathOnPlain`,
     /// `labelNotOffered`, `severalOnSingle`, `textOnChoice`, `notANumber`, `notAWholeNumber`,

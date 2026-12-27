@@ -616,6 +616,7 @@ Transcript codes ride the daemon JSON-RPC wire with notional HTTP statuses.
 | `provider.distributionNotFound` | A per-place provider call, `provider.probe`, `provider.install.start`, `provider.install.subscribe`, `provider.install.stop`, `provider.installUpdate.start`, `provider.installUpdate.subscribe`, `provider.terminalPlugin.update` or a place arm of `provider.update`, named a WSL distribution that is not on this computer, writing nothing; `data.fields` is `DistributionRefusalDetails`, whose `distro` names it as the request gave it | `invalidArgument` | 422 |
 | `provider.distributionNeedsWsl2` | The same calls named a WSL distribution that runs on WSL 1, where no session runs, writing nothing; `data.fields` is `DistributionRefusalDetails` | `failedPrecondition` | 409 |
 | `provider.noBuildForSystem` | `provider.install.start` or `provider.installUpdate.start` named a place the provider ships no build for, writing nothing | `failedPrecondition` | 409 |
+| `provider.updateOfferChanged` | `provider.installUpdate.start` named an offer that no longer matches the selected command or release. The service started no update. | `failedPrecondition` | 409 |
 | `provider.place.required` | A per-place provider call with no `place` on a Windows computer where a WSL 2 distribution is; nothing is written | `invalidArgument` | 422 |
 | `provider.place.notOffered` | A per-place provider call naming a `place` on macOS or Linux, which offer none; nothing is written | `invalidArgument` | 422 |
 

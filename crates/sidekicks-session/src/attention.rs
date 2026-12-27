@@ -15,6 +15,7 @@ pub(crate) mod gate;
 pub(crate) mod moment;
 pub mod projection;
 pub(crate) mod provider_build;
+pub use provider_build::provider_build_moment_id;
 pub mod read;
 pub mod rebuild;
 pub mod retention;

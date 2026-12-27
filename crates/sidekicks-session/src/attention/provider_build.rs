@@ -24,7 +24,7 @@ use crate::attention::read::AttentionReadError;
 
 /// The same release on two commands has two independent actions. Use the storage
 /// place so adding a Windows label leaves the native command's identity intact.
-pub(crate) fn provider_build_moment_id(
+pub fn provider_build_moment_id(
     provider: &ProviderId,
     place: Option<&Place>,
     command_path: &str,

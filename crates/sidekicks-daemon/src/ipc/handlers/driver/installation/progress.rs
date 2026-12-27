@@ -1,5 +1,6 @@
 //! One job owns the command in a place. A reconnect joins its current progress.
 
+use std::io;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
@@ -9,9 +10,12 @@ use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::install::{
     ProviderInstallProgress, ProviderInstallStart, ProviderInstallStop, ProviderInstallSubscribe,
-    ProviderInstallUpdateProgress, ProviderInstallUpdateStart, ProviderInstallUpdateSubscribe,
+    ProviderInstallUpdateProgress, ProviderInstallUpdateRequest, ProviderInstallUpdateStart,
+    ProviderInstallUpdateSubscribe,
 };
-use sidekicks_contracts::provider::settings::{ProviderInstallation, ProviderPlaceRequest};
+use sidekicks_contracts::provider::settings::{
+    ProviderInstallation, ProviderPlaceRequest, ProviderVersion,
+};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
@@ -19,7 +23,9 @@ use sidekicks_ipc::registry::{
 use sidekicks_ipc::stream::feed::Feed;
 use sidekicks_ipc::stream::latest_value::watch_changes;
 use sidekicks_platforms::wsl;
+use sidekicks_provider::build_record::write_observation;
 use sidekicks_provider::installation::{native_installation, read_update, record_update};
+use sidekicks_session::attention::provider_build_moment_id;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use tokio::sync::watch;
@@ -106,10 +112,15 @@ impl Installations {
         )?;
         let updates = Arc::clone(self);
         registry.register::<ProviderInstallUpdateStart, _>(
-            move |request: ProviderPlaceRequest, _context: HandlerContext| {
+            move |request: ProviderInstallUpdateRequest, _context: HandlerContext| {
                 let updates = Arc::clone(&updates);
                 async move {
-                    let key = updates.key(request).await?;
+                    let key = updates
+                        .key(ProviderPlaceRequest {
+                            provider: request.provider,
+                            place: request.place,
+                        })
+                        .await?;
                     if updates.lookup(&key)?.is_none() {
                         return Err(DomainError::new(
                             "No build is offered for this system.",
@@ -130,7 +141,8 @@ impl Installations {
                     let Some(ProviderInstallation::Installed {
                         raw_version,
                         parsed_version,
-                        ..
+                        latest_version,
+                        can_update,
                     }) = installation
                     else {
                         return Err(DomainError::new(
@@ -139,11 +151,37 @@ impl Installations {
                         )
                         .into());
                     };
+                    let offered = if let Some(id) = request.offer_id {
+                        let Some((_, version)) =
+                            target
+                                .as_ref()
+                                .zip(latest_version)
+                                .filter(|(target, version)| {
+                                    can_update
+                                        && provider_build_moment_id(
+                                            &key.0,
+                                            key.1.as_ref(),
+                                            &target.command_path.to_string_lossy(),
+                                            version.as_str(),
+                                        ) == id
+                                })
+                        else {
+                            return Err(DomainError::new(
+                                "This update changed. Check the command in Settings.",
+                                RefusalCode::ProviderUpdateOfferChanged,
+                            )
+                            .into());
+                        };
+                        Some(version)
+                    } else {
+                        None
+                    };
                     updates.launch(
                         key,
                         Some(UpdateRequest::Manual {
                             version: parsed_version.or(raw_version),
                             target,
+                            offered,
                         }),
                     )?;
                     Ok(EmptyPayload {})
@@ -245,6 +283,45 @@ impl Installations {
         }
     }
 
+    // An automatic failure can leave the same release available for a manual retry.
+    // Publish that offer and its outcome together, only while the command still names it.
+    async fn save_update(
+        &self,
+        key: &Key,
+        requested_release: Option<&ProviderVersion>,
+        outcome: &mut ProviderInstallUpdateProgress,
+    ) -> io::Result<()> {
+        let mut change = None;
+        if let Some(release) = requested_release
+            && matches!(
+                outcome,
+                ProviderInstallUpdateProgress::NotUpdated { .. }
+                    | ProviderInstallUpdateProgress::NeedsAdministrator { .. }
+            )
+            && let Some(row) = self.stored(key).await.map_err(io::Error::other)?
+            && let Some(command) = row.target
+            && let ProviderInstallation::Installed {
+                can_update: true,
+                latest_version: Some(current),
+                ..
+            } = row.installation
+        {
+            if &current != release {
+                *outcome = ProviderInstallUpdateProgress::Cleared {
+                    provider: key.0.clone(),
+                };
+                return Ok(());
+            }
+            change = self.build_change(key, &command, release, None).await?;
+        }
+        let settled = (!matches!(outcome, ProviderInstallUpdateProgress::Cleared { .. }))
+            .then_some(&*outcome);
+        let statement = record_update(&key.0, key.1.as_ref(), settled);
+        write_observation(&self.writer, &self.readers, vec![statement], change)
+            .await
+            .map_err(io::Error::other)
+    }
+
     /// Starts a job once. A second caller joins the existing progress.
     pub(super) fn launch(
         self: &Arc<Self>,
@@ -279,6 +356,10 @@ impl Installations {
         let service = Arc::clone(self);
         tokio::spawn(async move {
             let (outcome, _guard) = if let Some(request) = update {
+                let requested_release = match &request {
+                    UpdateRequest::Automatic { latest, .. } => Some(latest.clone()),
+                    UpdateRequest::Manual { offered, .. } => offered.clone(),
+                };
                 let mut target = request.target();
                 let Some(mut outcome) = stop
                     .run_until_cancelled(service.update(&key, lookup, request, &mut target))
@@ -304,11 +385,10 @@ impl Installations {
                     match service.confirm_update_target(&key, &target).await {
                         Ok(true) => {
                             service.retain_verified_advice(&key, &target, &mut outcome);
-                            let settled =
-                                (!matches!(outcome, ProviderInstallUpdateProgress::Cleared { .. }))
-                                    .then_some(&outcome);
-                            let statement = record_update(&key.0, key.1.as_ref(), settled);
-                            if let Err(error) = service.writer.write(vec![statement]).await {
+                            if let Err(error) = service
+                                .save_update(&key, requested_release.as_ref(), &mut outcome)
+                                .await
+                            {
                                 tracing::error!(
                                     error = &error as &dyn std::error::Error,
                                     "the provider update result could not be stored"

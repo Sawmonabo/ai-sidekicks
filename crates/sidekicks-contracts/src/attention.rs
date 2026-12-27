@@ -238,7 +238,7 @@ macro_rules! attention_item {
             /// `plan:<planId>` or `session:<sessionId>`, and for a Notify step, which is also its
             /// entry's id, `notify:` and 32 hex digits of the BLAKE3 hash of its run, node and
             /// execution index. A provider's build, also its entry's id, is `providerBuild:` and 32
-            /// hex digits of the BLAKE3 hash of the provider and the build. The daemon mints each
+            /// hex digits of the BLAKE3 hash of the installation and build. The daemon mints each
             /// form within the 64 bytes a banner's tag and a push's collapse id hold.
             pub moment_id: AttentionId,
             /// The session.

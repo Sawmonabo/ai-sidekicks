@@ -14,6 +14,7 @@ use sidekicks_platforms::wsl::{self, is_live, running_distributions};
 use sidekicks_provider::build_record::{BuildChange, write_observation};
 use sidekicks_provider::installation::{
     MarkerAnswer, MarkerEtag, StoredPlaceReading, is_newer, record_check, record_marker,
+    record_update,
 };
 use sidekicks_provider::wsl::CommandCheck;
 use sidekicks_std::mutex_lock::lock;
@@ -451,6 +452,9 @@ impl Installations {
         };
         let mut statements = Vec::new();
         let withdraw = latest_version.is_some() && *latest_version != available;
+        if withdraw {
+            statements.push(record_update(&key.0, key.1.as_ref(), None));
+        }
         if *latest_version != available {
             latest_version.clone_from(&available);
             statements.push(record_check(
@@ -484,6 +488,9 @@ impl Installations {
             write_observation(&self.writer, &self.readers, statements, record)
                 .await
                 .map_err(io::Error::other)?;
+            if withdraw {
+                self.clear_settled_update(key);
+            }
             self.changes.send_replace(());
         }
         Ok(reading)

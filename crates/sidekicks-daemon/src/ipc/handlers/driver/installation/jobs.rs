@@ -33,6 +33,7 @@ pub(super) enum UpdateRequest {
     Manual {
         target: Option<CommandTarget>,
         version: Option<ProviderVersion>,
+        offered: Option<ProviderVersion>,
     },
     Automatic {
         current: Box<Installed>,
@@ -282,7 +283,7 @@ impl Installations {
         };
         expected.command = Some(current.build.target.clone());
         // A channel, route or version may have changed during the marker request.
-        let mut latest = match request {
+        let (mut latest, offered) = match request {
             UpdateRequest::Automatic {
                 current: original,
                 latest,
@@ -292,9 +293,16 @@ impl Installations {
                 {
                     return Update::Cleared { provider };
                 }
-                Some(latest)
+                (Some(latest), None)
             }
-            UpdateRequest::Manual { .. } => None,
+            UpdateRequest::Manual {
+                version, offered, ..
+            } => {
+                if offered.is_some() && version != current.display_version {
+                    return Update::Cleared { provider };
+                }
+                (None, offered)
+            }
         };
         let before = current.display_version.clone();
         if !current.build.update.manual {
@@ -311,7 +319,9 @@ impl Installations {
         ) {
             expected.advice = Some(current.build.update.clone());
         }
-        if latest.is_none() && !matches!(update.command, ProviderUpdateCommand::Shown(_)) {
+        if latest.is_none()
+            && (offered.is_some() || !matches!(update.command, ProviderUpdateCommand::Shown(_)))
+        {
             match self.marker(key, &current).await {
                 Ok(
                     MarkerReading::Available {
@@ -319,6 +329,12 @@ impl Installations {
                     }
                     | MarkerReading::Uncompared(release),
                 ) => {
+                    if offered
+                        .as_ref()
+                        .is_some_and(|expected| expected != &release)
+                    {
+                        return Update::Cleared { provider };
+                    }
                     latest = Some(release);
                 }
                 Ok(MarkerReading::Replaced) => {
@@ -332,10 +348,11 @@ impl Installations {
                     return Update::Current { provider, version };
                 }
                 Err(error)
-                    if matches!(
-                        update.command,
-                        ProviderUpdateCommand::InstallerAtRelease { .. }
-                    ) =>
+                    if offered.is_some()
+                        || matches!(
+                            update.command,
+                            ProviderUpdateCommand::InstallerAtRelease { .. }
+                        ) =>
                 {
                     return fail(before, &error.to_string(), None);
                 }
