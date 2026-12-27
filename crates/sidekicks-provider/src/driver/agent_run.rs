@@ -24,7 +24,7 @@ use crate::callback_tools::tasks;
 use crate::driver::contract::error::{DriverError, read_provider_words};
 use crate::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
 use crate::driver::error_causes::{read_provider_failure_words, session_process_unavailable};
-use crate::driver::run_control::ResumeRunParams;
+use crate::driver::run_control::{OverrideDenialParams, ResumeRunParams};
 use crate::driver::session_control::{
     CreateSessionParams, DriverGoalResult, DriverResumeResult, ProviderSessionHandle,
     ResumeSessionParams, SessionGoalTarget,
@@ -700,6 +700,42 @@ impl<Parts> AgentRuns<Parts> {
         let routes = lock(&self.routes);
         let binding = routes.runs.get(&run_id)?;
         Some(Arc::clone(&routes.agents.get(&binding.agent_id)?.parts))
+    }
+
+    /// Resolves a reviewer's override on the exact process and binding selected by admission.
+    /// An independent agent that closed while the press was in flight loses its route.
+    pub fn approval_conversation(
+        &self,
+        params: &OverrideDenialParams,
+        lead: &Arc<Parts>,
+    ) -> Result<Arc<Parts>, DriverError> {
+        let Some(owner) = &params.independent else {
+            return Ok(Arc::clone(lead));
+        };
+        let unavailable = || session_process_unavailable(params.session_id);
+        if owner.opening.as_ref().is_some_and(|opening| {
+            params.helper_parent.is_some()
+                || opening.agent_id != owner.agent_id
+                || opening.binding_id != owner.binding_id
+        }) {
+            return Err(unavailable().into());
+        }
+        let routes = lock(&self.routes);
+        let run = routes
+            .runs
+            .get(&owner.run_id)
+            .filter(|run| run.agent_id == owner.agent_id && run.binding_id == owner.binding_id)
+            .ok_or_else(unavailable)?;
+        let live = routes
+            .agents
+            .get(&run.agent_id)
+            .filter(|live| {
+                live.session_id == params.session_id
+                    && live.handle.resume_handle == run.handle.resume_handle
+                    && Some(&live.handle.resume_handle) == params.resume_handle.as_ref()
+            })
+            .ok_or_else(unavailable)?;
+        Ok(Arc::clone(&live.parts))
     }
 
     /// Checks the run route the driver resolved before it releases a pause. A helper can

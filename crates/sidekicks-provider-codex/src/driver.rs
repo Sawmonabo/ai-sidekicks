@@ -270,16 +270,7 @@ impl ProviderDriver for CodexDriver {
         &self,
         params: OverrideDenialParams,
     ) -> BoxFuture<'_, Result<DenialOverrideOutcome, DriverError>> {
-        async move {
-            let parts = self.run_parts(params.run_id)?;
-            if let Some(target) = parts.controls.override_denial(params).await?
-                && let Err(error) = parts.peer_delivery.continue_after_approval(target).await
-            {
-                return Ok(DenialOverrideOutcome::ContinuationFailed(error.into()));
-            }
-            Ok(DenialOverrideOutcome::Delivered)
-        }
-        .boxed()
+        self.approve_denial(params).boxed()
     }
 
     fn pause_run(&self, params: PauseRunParams) -> BoxFuture<'_, Result<(), DriverError>> {

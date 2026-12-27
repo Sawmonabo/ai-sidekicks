@@ -289,7 +289,7 @@ impl ProviderDriver for ClaudeDriver {
         params: OverrideDenialParams,
     ) -> BoxFuture<'_, Result<DenialOverrideOutcome, DriverError>> {
         async move {
-            let parts = self.run_parts(params.run_id)?;
+            let parts = self.agents.approval_conversation(&params, self.parts()?)?;
             parts.run_controls.override_denial(&params).await?;
             Ok(DenialOverrideOutcome::Delivered)
         }

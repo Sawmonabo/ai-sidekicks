@@ -46,6 +46,7 @@ import {
 import type { ApprovalDraft } from "../answers.js";
 import { approvalSummaryLine, type ApprovalPlace } from "../summary.js";
 import {
+  approvalSubject,
   APPROVAL_ACTION_BLOCK_LABELS,
   APPROVAL_CATEGORY_LABELS,
   APPROVAL_STATE_LABELS,
@@ -398,6 +399,12 @@ function approvalTitle(record: ApprovalProjectionRow, editedAction?: string): Re
   const action = record.action;
   if (record.terminal?.action === "list") return "Share terminal details";
   if (record.terminal?.action === "read") return "Share terminal output";
+  if (action?.toolServer !== undefined)
+    return (
+      <>
+        Run <WireFigure value={approvalSubject(record)} truncate />
+      </>
+    );
   if (action?.kind === "commandInput") return <InputTitle record={record} />;
   if (action?.kind === "command" && record.category === "toolExecution") {
     const command = editedAction ?? action.targets[0];
@@ -486,7 +493,7 @@ function ruleFor(
 }
 
 function allowLabelFor(record: ApprovalProjectionRow): string {
-  return `Always allow ${record.subject} ${RULE_SCOPE_LABELS.session}`;
+  return `Always allow ${approvalSubject(record)} ${RULE_SCOPE_LABELS.session}`;
 }
 
 /**
@@ -545,9 +552,11 @@ function allowArrowFor(
       },
       {
         label:
-          record.projectCommandPrefix === undefined
-            ? `Always in ${RULE_SCOPE_LABELS.project}`
-            : `Always allow commands starting with ${record.projectCommandPrefix} in ${RULE_SCOPE_LABELS.project}`,
+          record.action?.toolServer !== undefined
+            ? `Always allow ${approvalSubject(record)} in ${RULE_SCOPE_LABELS.project}`
+            : record.projectCommandPrefix === undefined
+              ? `Always in ${RULE_SCOPE_LABELS.project}`
+              : `Always allow commands starting with ${record.projectCommandPrefix} in ${RULE_SCOPE_LABELS.project}`,
         isFacePress: false,
         onPress: () => {
           answer("approved", ruleFor(record, "project", "allow"));

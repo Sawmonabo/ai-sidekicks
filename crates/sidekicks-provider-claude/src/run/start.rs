@@ -60,6 +60,7 @@ use crate::session::transport::user_message::{
 };
 use crate::spawn::legs::assert_claude_session_realization;
 
+mod approval;
 mod commands;
 mod daemon;
 mod settings;

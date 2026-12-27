@@ -239,12 +239,26 @@ impl ClaudeRunControls {
                 .await;
             claude_code_run.ok_or(refusal)?
         };
-        // Written into the turn running, it is a steer and opens no turn of its own.
+        self.steer_lead(session_id, lead, &text, message_uuid, target, command)
+            .await
+    }
+
+    /// Write to the exact running turn, without opening a replacement if it ends.
+    pub(super) async fn steer_lead(
+        &self,
+        session_id: SessionId,
+        lead: crate::run::routes::ClaudeBoundRun,
+        text: &OutboundText,
+        message_uuid: String,
+        target: Option<ClaudeNarrationTarget>,
+        command: Option<(&'static str, Option<AgentId>)>,
+    ) -> Result<(), DriverError> {
+        let independent = command.and_then(|(_, agent)| agent);
         let live = self.start.live_session(session_id)?;
         if independent.is_some_and(|agent| agent != live.agent_id) {
             return Err(session_process_unavailable(session_id).into());
         }
-        let mut frame = compose_claude_user_frame(&text, message_uuid, Vec::new());
+        let mut frame = compose_claude_user_frame(text, message_uuid, Vec::new());
         if let Some(target) = target {
             let start = self.start.clone();
             let run_id = lead.run_id;

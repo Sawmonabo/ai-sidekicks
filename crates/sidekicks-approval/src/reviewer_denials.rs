@@ -34,6 +34,7 @@ use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -41,18 +42,21 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
-use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::{ProviderDriver, error::DriverError};
 use sidekicks_provider::driver::error_causes::RequestUnanswered;
 use sidekicks_provider::driver::registry::ProviderRegistry;
-use sidekicks_provider::driver::run_control::{DenialOverrideOutcome, OverrideDenialParams};
+use sidekicks_provider::driver::run_control::{
+    ApprovalAgent, DenialOverrideOutcome, OverrideDenialParams,
+};
 use sidekicks_provider::port::reviewer_denial::{
     DenialIntake, OpeningDelivery, ProviderReviewerDenial, ReviewerDenialPort,
 };
+use sidekicks_provider::runtime_binding::store::{RuntimeBinding, read_binding};
 use sidekicks_session::changes::refuse_unchangeable_session;
 use sidekicks_session::run::agent::{
     RUN_AGENT_STATEMENT_CAPACITY, RunAgentReadError, RunAgentReader,
 };
-use sidekicks_session::run::read::{RunProvider, RunStateReader, read_run_provider};
+use sidekicks_session::run::read::{RunStateReader, read_run_provider};
 use sidekicks_session::run::transitions::is_run_terminal_event_type;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::keyed_wait::KeyedWaits;
@@ -77,7 +81,7 @@ use crate::refusals::{reviewer_denial_not_found, reviewer_denial_not_overridable
 
 /// The statements [`ReviewerDenials`] prepares on a read connection: the blocked call's row, the
 /// session's state, the block, its override, the run and its provider, and the run's agent.
-pub const REVIEWER_DENIALS_STATEMENT_CAPACITY: usize = 7 + RUN_AGENT_STATEMENT_CAPACITY;
+pub const REVIEWER_DENIALS_STATEMENT_CAPACITY: usize = 8 + RUN_AGENT_STATEMENT_CAPACITY;
 
 // The blocked call's own row: the newest opening of the call in the block's run, outside every
 // range its session skipped. A provider may reuse a call's key in a later run or after a cut.
@@ -176,10 +180,39 @@ enum HeldPress {
 /// The block a press names, as stored.
 struct StoredDenial {
     run_id: RunId,
-    parent_run_id: Option<RunId>,
     is_overridable: bool,
     provider_denial: String,
-    run_provider: Option<RunProvider>,
+}
+
+struct DeniedConversation {
+    binding: RuntimeBinding,
+    helper_parent: Option<RunId>,
+    independent: Option<ApprovalAgent>,
+}
+
+/// One serialized press. Admission selects the current binding of the original conversation
+/// before the driver receives it, so a lost reply is held against the actual sender.
+pub struct ApprovalDispatch {
+    records: Arc<ReviewerDenials>,
+    denial_id: ReviewerDenialId,
+    binding_id: RuntimeBindingId,
+    /// The original provider's driver.
+    pub driver: Arc<dyn ProviderDriver>,
+    /// The recorded denial and the conversation it belongs to.
+    pub params: OverrideDenialParams,
+}
+
+impl ApprovalDispatch {
+    /// Send once on the selected binding, retaining an uncertain receipt until its release.
+    pub async fn send(self) -> Result<DenialOverrideOutcome, DriverError> {
+        let binding_id = self
+            .params
+            .independent
+            .as_ref()
+            .map_or(self.binding_id, |owner| owner.binding_id.clone());
+        lock(&self.records.held_presses).insert(self.denial_id, HeldPress::Pending { binding_id });
+        self.driver.override_denial(self.params).await
+    }
 }
 
 /// What a press read: the session's state, the block and its earlier override.
@@ -242,6 +275,9 @@ pub enum DenialOverrideError {
     /// The read pool did not run the read.
     #[error(transparent)]
     Pool(#[from] DatabaseReadError),
+    /// The original run's agent or account could not be read.
+    #[error(transparent)]
+    Owner(#[from] RunAgentReadError),
     /// The stored record of the block is not JSON.
     #[error("the stored record of the block is not JSON")]
     StoredDenial(#[source] serde_json::Error),
@@ -451,10 +487,14 @@ impl ReviewerDenials {
     /// driver's refusal; a press whose request got no answer answers that refusal, and so does
     /// every later press until the process it went to has ended. An interrupted send holds the
     /// same reservation even if its caller stopped before the driver answered.
-    pub async fn override_denial(
-        &self,
+    pub async fn override_denial<SendApproval>(
+        self: &Arc<Self>,
         request: &ApprovalDenialOverrideRequest,
-    ) -> Result<ApprovalDenialOverrideResponse, DenialOverrideError> {
+        dispatch: impl FnOnce(ApprovalDispatch) -> SendApproval,
+    ) -> Result<ApprovalDenialOverrideResponse, DenialOverrideError>
+    where
+        SendApproval: Future<Output = Result<DenialOverrideOutcome, DriverError>>,
+    {
         let session_id = request.session_id;
         let denial_id = request.denial_id;
         let _press_hold = self.presses.acquire(denial_id).await;
@@ -505,29 +545,38 @@ impl ReviewerDenials {
             }
             None => {}
         }
-        let Some(run_provider) = denial.run_provider else {
-            return Err(DenialOverrideError::NoBinding {
-                run_id: denial.run_id,
-            });
-        };
-        let driver = self.providers.lookup(&run_provider.provider)?;
+        // A recorded or already accepted press needs no route, even after a restart.
+        let run_id = denial.run_id;
+        let DeniedConversation {
+            binding,
+            helper_parent,
+            independent,
+        } = self
+            .reads
+            .read(ReadLength::Short, move |reader| {
+                let snapshot = reader.unchecked_transaction()?;
+                read_denied_conversation(&snapshot, session_id, run_id, denial_id)
+            })
+            .await?;
+        let driver = self.providers.lookup(&binding.provider_name)?;
         let provider_denial = RawValue::from_string(denial.provider_denial)
             .map_err(DenialOverrideError::StoredDenial)?;
-        // Written before the send, so a release that lands before the answer drops it.
-        lock(&self.held_presses).insert(
+        let sent = dispatch(ApprovalDispatch {
+            records: Arc::clone(self),
             denial_id,
-            HeldPress::Pending {
-                binding_id: run_provider.binding_id,
-            },
-        );
-        let sent = driver
-            .override_denial(OverrideDenialParams {
+            driver,
+            binding_id: binding.id,
+            params: OverrideDenialParams {
                 session_id,
                 run_id: denial.run_id,
-                parent_run_id: denial.parent_run_id,
+                helper_parent,
+                independent,
+                account: binding.spawn_config.provider_account_id,
+                resume_handle: binding.resume_handle,
                 provider_denial,
-            })
-            .await;
+            },
+        })
+        .await;
         match sent {
             Ok(outcome) => {
                 let receipt = self
@@ -686,7 +735,7 @@ fn read_blocked_call(
     Ok(BlockedCallRead::Waiting { agent_id })
 }
 
-// The session's state, the block under it with its run's provider, and its earlier override.
+// The session's state, the block under it and its earlier override.
 fn read_press(
     reader: &Connection,
     session_id: SessionId,
@@ -702,29 +751,13 @@ fn read_press(
     let denial = reader
         .prepare_cached(&SELECT_DENIAL_SQL)?
         .query_row(key, |row| {
-            Ok((
-                text_column(row, 0, |text| RunId::new(&text))?,
-                row.get::<_, bool>(1)?,
-                row.get::<_, String>(2)?,
-            ))
+            Ok(StoredDenial {
+                run_id: text_column(row, 0, |text| RunId::new(&text))?,
+                is_overridable: row.get(1)?,
+                provider_denial: row.get(2)?,
+            })
         })
         .optional()?;
-    let denial = match denial {
-        Some((run_id, is_overridable, provider_denial)) => {
-            let run = RunStateReader::new(reader)
-                .read_run_parentage(&run_id)?
-                .filter(|run| run.session_id == session_id)
-                .ok_or_else(|| reviewer_denial_not_found(session_id, denial_id))?;
-            Some(StoredDenial {
-                run_provider: read_run_provider(reader, &run_id)?,
-                run_id,
-                parent_run_id: run.parent_run_id,
-                is_overridable,
-                provider_denial,
-            })
-        }
-        None => None,
-    };
     let overridden_at = reader
         .prepare_cached(&SELECT_OVERRIDE_SQL)?
         .query_row(key, |row| text_column(row, 0, WireInstant::try_from))
@@ -733,6 +766,60 @@ fn read_press(
         session_state,
         denial,
         overridden_at,
+    })
+}
+
+// Only a native child shares the conversation above it. A workflow or bridge can also
+// have a parent run, but its own binding names the process that must receive the approval.
+fn read_denied_conversation(
+    reader: &Connection,
+    session_id: SessionId,
+    run_id: RunId,
+    denial_id: ReviewerDenialId,
+) -> Result<DeniedConversation, DenialOverrideError> {
+    let missing = || DenialOverrideError::NoBinding { run_id };
+    let run = RunStateReader::new(reader)
+        .read_run_parentage(&run_id)?
+        .filter(|run| run.session_id == session_id)
+        .ok_or_else(|| reviewer_denial_not_found(session_id, denial_id))?;
+    let provider = read_run_provider(reader, &run_id)?.ok_or_else(missing)?;
+    let binding = read_binding(reader, &provider.binding_id)?.ok_or_else(missing)?;
+    let helper_parent = match (run.reached_by, run.parent_run_id) {
+        (Some(ChildRunProvenance::ProviderSubagent), Some(parent)) => Some(parent),
+        (Some(ChildRunProvenance::BridgeRun | ChildRunProvenance::WorkflowStep), Some(_))
+            if provider.independent_owner == Some(run_id) =>
+        {
+            None
+        }
+        (None, None) if provider.independent_owner.is_none() && binding.run_id == run_id => None,
+        _ => return Err(missing()),
+    };
+    let agents = RunAgentReader::new(reader);
+    if agents.read_admitted_account(&session_id, &binding.run_id)?
+        != binding.spawn_config.provider_account_id
+    {
+        return Err(
+            sidekicks_provider::driver::error_causes::session_process_unavailable(session_id)
+                .into(),
+        );
+    }
+    let independent = if let Some(owner) = provider.independent_owner {
+        if binding.run_id != owner {
+            return Err(missing());
+        }
+        Some(ApprovalAgent {
+            agent_id: agents.read_agent(&session_id, &owner)?,
+            run_id: owner,
+            binding_id: binding.id.clone(),
+            opening: None,
+        })
+    } else {
+        None
+    };
+    Ok(DeniedConversation {
+        binding,
+        independent,
+        helper_parent,
     })
 }
 

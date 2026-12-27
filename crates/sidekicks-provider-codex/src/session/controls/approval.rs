@@ -4,12 +4,15 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_provider::driver::run_control::OverrideDenialParams;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::error_causes::session_process_unavailable;
+use sidekicks_provider::driver::run_control::{DenialOverrideOutcome, OverrideDenialParams};
 
 use super::{CodexSessionControls, IdleApproval, IdleConversation};
 use crate::app_server_protocol::{
     THREAD_APPROVE_GUARDIAN_DENIED_ACTION_METHOD, ThreadApproveGuardianDeniedActionParams,
 };
+use crate::lifecycle::CodexDriver;
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
 use crate::service::hook_listing::HookAdmission;
 use crate::session::calls::{CodexSessionReading, call_codex_session, wait_for_codex_turns};
@@ -18,6 +21,42 @@ use crate::session::establishment::mcp_read::CodexCall;
 use crate::session::inbound::{CodexHelperReopen, CodexSessionCall, CodexSessionInboundSender};
 use crate::thread::view::request_thread_reading;
 use crate::transport::connection::CODEX_REQUEST_TIMEOUT;
+
+impl CodexDriver {
+    /// Resolve the independent route before Codex accepts the one-use override. An idle
+    /// agent already has a queue admission and cannot use the session lead's opener.
+    pub(crate) async fn approve_denial(
+        &self,
+        params: OverrideDenialParams,
+    ) -> Result<DenialOverrideOutcome, DriverError> {
+        let parts = self.agents.approval_conversation(&params, self.parts()?)?;
+        let opening = if let Some(owner) = &params.independent
+            && let Some(binding) = &owner.opening
+        {
+            let handle = self
+                .agents
+                .opened_handle(owner.run_id, &binding.binding_id)
+                .ok_or_else(|| session_process_unavailable(params.session_id))?;
+            Some((owner.run_id, binding.clone(), handle))
+        } else {
+            None
+        };
+        if let Some(target) = parts.controls.override_denial(params).await? {
+            let continued = if let Some((run_id, binding, handle)) = opening {
+                parts
+                    .run_start
+                    .start_approved_turn(run_id, &binding, Arc::new(target), Some(handle))
+                    .await
+            } else {
+                parts.peer_delivery.continue_after_approval(target).await
+            };
+            if let Err(error) = continued {
+                return Ok(DenialOverrideOutcome::ContinuationFailed(error.into()));
+            }
+        }
+        Ok(DenialOverrideOutcome::Delivered)
+    }
+}
 
 impl CodexSessionControls {
     /// Sends `Allow once` for a block Codex's reviewer made, with the review Codex sent as the
@@ -61,7 +100,10 @@ impl CodexSessionControls {
             cause: None,
         };
         let is_helper = thread_id != initial.thread_id;
-        if params.parent_run_id.is_some() != is_helper {
+        if params.helper_parent.is_some() != is_helper
+            || params.account != initial.provider_account_id
+            || params.resume_handle.as_ref() != Some(&initial.thread_id)
+        {
             return Err(changed());
         }
         let connection = initial.connection?;
@@ -98,12 +140,22 @@ impl CodexSessionControls {
             hook_admission.verify(&reading.service)?;
             reading
         };
+        if !is_helper && let Some(owner) = &params.independent {
+            let matches = if owner.opening.is_some() {
+                !reading.is_turn_in_flight
+            } else {
+                reading.is_turn_in_flight && reading.live_turn_runs.contains(&owner.run_id)
+            };
+            if !matches {
+                return Err(changed());
+            }
+        }
         let sent = send_approval(
             reading,
             thread_id.clone(),
             event,
             &inbound,
-            params.parent_run_id,
+            params.helper_parent,
             hook_admission,
         )
         .await;

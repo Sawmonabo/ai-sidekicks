@@ -6,6 +6,7 @@ use std::sync::Arc;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_provider::driver::run_control::{DaemonTurnBinding, approval_retry_message};
+use sidekicks_provider::driver::session_control::ProviderSessionHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::record::{CodexTurnBegin, CodexTurnKind, CodexTurnRequest};
@@ -20,13 +21,14 @@ use crate::session::slots::no_live_session_refusal;
 use crate::session::state::{CodexSessionRecord, CodexTurnMessage};
 
 impl CodexRunStart {
-    /// Start the approved lead's turn on the live binding. A lost admission, refused
+    /// Start the approved agent's turn on the live binding. A lost admission, refused
     /// start or uncertain receipt has the same effect on the run as any other opening.
     pub(crate) async fn start_approved_turn(
         self: &Arc<Self>,
         run_id: RunId,
         binding: &DaemonTurnBinding,
         target: Arc<IdleApproval>,
+        agent_opening: Option<Arc<ProviderSessionHandle>>,
     ) -> Result<(), CodexError> {
         let route = CodexRunBinding {
             session_id: target.conversation.session_id,
@@ -54,7 +56,7 @@ impl CodexRunStart {
             grants: Vec::new(),
             peer_guard: None,
             approval: Some(target),
-            agent_opening: None,
+            agent_opening,
             delivery: Some(binding.delivery.clone()),
             run_id,
             binding_id: binding.binding_id.clone(),

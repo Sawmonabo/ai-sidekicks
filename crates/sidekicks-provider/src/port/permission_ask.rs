@@ -478,6 +478,11 @@ impl From<&ProviderAskAction> for ApprovalAction {
         Self {
             kind: ToolCallActionKind::from(action),
             targets: action.targets().into_iter().map(str::to_owned).collect(),
+            tool_word: if let ProviderAskAction::Tool { tool_name } = action {
+                crate::tool_call_action::tool_word(tool_name)
+            } else {
+                None
+            },
             tool_server: None,
         }
     }

@@ -661,7 +661,10 @@ mod tests {
         let allow = controls.override_denial(OverrideDenialParams {
             session_id: session.task.record.session_id,
             run_id: new_run_id(),
-            parent_run_id: Some(new_run_id()),
+            account: session.task.record.provider_account_id.clone(),
+            resume_handle: Some(TEST_THREAD.to_owned()),
+            independent: None,
+            helper_parent: Some(new_run_id()),
             provider_denial: RawValue::from_string(denial.to_string()).expect("the denial is JSON"),
         });
         let task = &mut session.task;
@@ -737,7 +740,10 @@ mod tests {
         let allow_idle = controls.override_denial(OverrideDenialParams {
             session_id: session.task.record.session_id,
             run_id: new_run_id(),
-            parent_run_id: None,
+            account: session.task.record.provider_account_id.clone(),
+            resume_handle: Some(TEST_THREAD.to_owned()),
+            independent: None,
+            helper_parent: None,
             provider_denial: RawValue::from_string(idle_denial.to_string())
                 .expect("the denial is JSON"),
         });

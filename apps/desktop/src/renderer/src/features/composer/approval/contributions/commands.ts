@@ -9,6 +9,7 @@ import type {
   ApprovalResolveRequest,
 } from "@ai-sidekicks/contracts/approval";
 
+import { approvalSubject } from "#renderer/lib/approval-vocabulary.js";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { ApprovalDraft } from "../answers.js";
 import {
@@ -102,7 +103,7 @@ function answerRow(
   name: string,
   record: ApprovalProjectionRow,
 ): ApprovalCommandRow {
-  return { kind, record, name, title: `${name} · ${record.subject}` };
+  return { kind, record, name, title: `${name} · ${approvalSubject(record)}` };
 }
 
 /**

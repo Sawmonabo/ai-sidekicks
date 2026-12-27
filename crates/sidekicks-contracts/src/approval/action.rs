@@ -4,8 +4,10 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::event::version::EVENT_FIELD_MAX_LEN;
 use crate::mcp::server::McpServerBindingRef;
 use crate::provider::tool_call::ToolCallActionKind;
+use crate::wire::text::FreeFormText;
 
 /// How a provider asks for a corrected subject when it must decline the original call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -29,6 +31,14 @@ pub struct ApprovalAction {
     /// name as the one entry; each path a file change touches as an entry of its own; a search's
     /// pattern, then the folder it searches where the provider named one.
     pub targets: Vec<String>,
+    /// The tool word used in the transcript. The literal target still governs authorization.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<EVENT_FIELD_MAX_LEN>")]
+    pub tool_word: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
     /// The binding reported for this tool call. Absent for tools outside server governance.
     #[serde(
         default,

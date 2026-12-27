@@ -322,17 +322,37 @@ pub enum WithdrawQueuedMessageResult {
     AwaitingReceipt {},
 }
 
+/// The independent conversation that owns a denial. A new turn must be admitted by the
+/// queue before the driver can send anything to a resting agent.
+#[derive(Clone)]
+pub struct ApprovalAgent {
+    /// The agent whose original binding identified this conversation.
+    pub agent_id: AgentId,
+    /// The run currently holding the same conversation.
+    pub run_id: RunId,
+    /// The exact binding of that run.
+    pub binding_id: RuntimeBindingId,
+    /// Present only for a new turn on the idle conversation.
+    pub opening: Option<DaemonTurnBinding>,
+}
+
 /// Params of `override_denial`: `Allow once` on a block by the provider's own reviewer, addressed
 /// to the run the block was made in, which may have ended. The denial is the provider's own record
 /// of the block, as the daemon kept it, relayed back unchanged.
-#[derive(Debug)]
+#[derive(Clone)]
 pub struct OverrideDenialParams {
     /// The session.
     pub session_id: SessionId,
     /// The run the block was made in.
     pub run_id: RunId,
-    /// The run that launched this helper. A retired helper cannot grant the lead permission.
-    pub parent_run_id: Option<RunId>,
+    /// Only a provider-native helper has a parent within its provider conversation.
+    pub helper_parent: Option<RunId>,
+    /// Absent only on the session lead and its native helpers.
+    pub independent: Option<ApprovalAgent>,
+    /// The original binding's account and conversation must still agree with the live process.
+    pub account: ProviderAccountId,
+    /// The provider's own conversation handle, if one was recorded.
+    pub resume_handle: Option<String>,
     /// The provider's own record of the block.
     pub provider_denial: Box<RawValue>,
 }
@@ -509,7 +529,7 @@ pub struct DaemonTurnBinding {
     pub delivery: crate::run::posture::RunDelivery,
     /// The runtime binding.
     pub binding_id: RuntimeBindingId,
-    /// The session's lead agent.
+    /// The agent that owns the conversation.
     pub agent_id: AgentId,
     /// The session's own bound on the steps one turn may take, read as the binding opens; `None`
     /// where the person set none.

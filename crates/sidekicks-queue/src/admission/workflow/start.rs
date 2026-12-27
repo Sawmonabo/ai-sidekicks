@@ -32,7 +32,7 @@ use sidekicks_workflow::engine::ports::attached::AgentStepTools;
 use sidekicks_workflow::engine::ports::{AgentStepRefusal, PortError};
 
 use super::{QueueAdmission, WorkflowTurn};
-use crate::admission::agent::AgentStart;
+use crate::admission::agent::{AgentInput, AgentStart};
 use crate::recorder::{RecordedSend, SendRoute};
 use crate::send::continue_words;
 
@@ -228,14 +228,8 @@ impl WorkflowTurn {
             })
             .await?;
         let workflow_run_id = self.opening.step.workflow_run_id;
-        let turn = Arc::new(AgentStart {
-            task_grant: None,
-            admission: Arc::clone(&self.admission),
-            driver: Arc::clone(&self.driver),
-            session_id: self.session_id,
-            run_id: self.run_id,
-            agent: self.agent.clone(),
-            message: if is_continue
+        let message = Arc::new(
+            if is_continue
                 && self
                     .admission
                     .interrupt_trigger(self.session_id, self.run_id)
@@ -247,6 +241,15 @@ impl WorkflowTurn {
             } else {
                 self.message.clone()
             },
+        );
+        let turn = Arc::new(AgentStart {
+            task_grant: None,
+            admission: Arc::clone(&self.admission),
+            driver: Arc::clone(&self.driver),
+            session_id: self.session_id,
+            run_id: self.run_id,
+            agent: self.agent.clone(),
+            input: AgentInput::Message(Arc::clone(&message)),
             prepared: Arc::clone(prepared),
             working_folder: PathBuf::from(self.opening.working_folder.as_str()),
             parent: self.parent,
@@ -255,11 +258,11 @@ impl WorkflowTurn {
         });
         turn.start(is_continue).await?;
         if matches!(
-            turn.message.state,
+            message.state,
             sidekicks_session::queue_store::RecordedQueueItemState::Queued
         ) {
             self.admission
-                .record_admitted(&turn.message, self.run_id)
+                .record_admitted(&message, self.run_id)
                 .await?;
         }
         Ok(())

@@ -578,7 +578,7 @@ impl CodexPeerDelivery {
                     match input {
                         IdleTurn::Approval(target) => {
                             run_start
-                                .start_approved_turn(run_id, &binding, target)
+                                .start_approved_turn(run_id, &binding, target, None)
                                 .await
                                 .map_err(DriverError::from)?;
                         }

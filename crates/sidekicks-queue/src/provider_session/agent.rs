@@ -35,6 +35,7 @@ use sidekicks_workspace::working_folder::read_working_folder;
 
 use super::errors::ProviderSessionError;
 use super::{ProviderSessions, spawn_config_of};
+use crate::admission::agent::AgentOpening;
 
 // Read the lead snapshot committed at birth or on another Try it. Its folder and
 // memory switch follow the session across a move or a restart.
@@ -156,8 +157,12 @@ impl ProviderSessions {
         agent: &AgentSubscribeEntry,
         opening: &SessionProviderOpening,
         working_folder: PathBuf,
-        origin: RecoveryOrigin,
+        source: AgentOpening<'_>,
     ) -> Result<RuntimeBindingId, PortError> {
+        let (origin, expected_handle) = match source {
+            AgentOpening::Message(origin) => (origin, None),
+            AgentOpening::Approval(handle) => (RecoveryOrigin::RunStart, Some(handle)),
+        };
         let mut session = opening.create_params.clone();
         let session_id = session.session_id;
         let account = session.provider_account_id.clone();
@@ -180,8 +185,16 @@ impl ProviderSessions {
             agent.agent_id,
             provider.clone(),
         )
-        .await?
-        .and_then(stored_agent_handle);
+        .await?;
+        if let Some(handle) = expected_handle
+            && !resume.as_ref().is_some_and(|leg| {
+                leg.resume_handle.as_deref() == Some(handle)
+                    && leg.spawn_config.provider_account_id == account
+            })
+        {
+            return Err("the agent's approved conversation is no longer available".into());
+        }
+        let resume = resume.and_then(stored_agent_handle);
         // The level may have changed while the account was busy. The transition
         // hold now keeps this opening stable while its process is selected.
         let posture = self
@@ -239,6 +252,11 @@ impl ProviderSessions {
                 return Err(error.into());
             }
         };
+        if expected_handle.is_some_and(|expected| expected != handle.resume_handle) {
+            cursors.forget_binding(&binding_id);
+            driver.close_agent_run(run_id).await?;
+            return Err("the agent opened a different conversation".into());
+        }
         if let Err(unrecorded) = cursors
             .record_opened_binding(CreateRuntimeBindingInput {
                 id: binding_id.clone(),

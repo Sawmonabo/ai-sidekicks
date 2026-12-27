@@ -427,6 +427,12 @@ impl ApprovalRules {
                 .map(|row| RememberedRule {
                     rule_id: row.rule_id,
                     category: row.category,
+                    tool_word: row.tool_server.as_ref().and_then(|_| {
+                        sidekicks_provider::tool_call_action::tool_word(
+                            row.remembered_scope.pattern.as_str(),
+                        )
+                    }),
+                    tool_server: row.tool_server,
                     scope: row.remembered_scope,
                     granted_at: row.granted_at,
                 })

@@ -6,6 +6,7 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import {
+  approvalSubject,
   RULE_SCOPE_LABELS,
   RULE_SENSE_LABELS,
   WAITING_CHANGE_LINE,
@@ -50,7 +51,7 @@ export function RememberedRules(
         const failure = props.failures?.get(rule.ruleId);
         return (
           <li key={rule.ruleId} className="meridian-remembered-rules__row">
-            <RuleLine scope={rule.scope} />
+            <RuleLine scope={rule.scope} subject={approvalSubject(rule)} />
             <button
               type="button"
               className="meridian-clickable-word"
@@ -78,10 +79,16 @@ export function RememberedRules(
   );
 }
 
-function RuleLine({ scope }: { readonly scope: RememberedScope }): React.JSX.Element {
+function RuleLine({
+  scope,
+  subject = scope.pattern,
+}: {
+  readonly scope: RememberedScope;
+  readonly subject?: string;
+}): React.JSX.Element {
   return (
     <span className="meridian-remembered-rules__line">
-      {RULE_SENSE_LABELS[scope.sense]} <WireFigure value={scope.pattern} truncate />
+      {RULE_SENSE_LABELS[scope.sense]} <WireFigure value={subject} truncate />
       {" · "}
       {RULE_SCOPE_LABELS[scope.kind]}
     </span>

@@ -265,11 +265,13 @@ impl Fixture {
     async fn press(&self, denial_id: ReviewerDenialId) -> Result<WireInstant, DenialOverrideError> {
         tokio::time::timeout(
             ANSWER_WAIT,
-            self.denials
-                .override_denial(&ApprovalDenialOverrideRequest {
+            self.denials.override_denial(
+                &ApprovalDenialOverrideRequest {
                     session_id: self.session_id,
                     denial_id,
-                }),
+                },
+                crate::reviewer_denials::ApprovalDispatch::send,
+            ),
         )
         .await
         .expect("the press is answered")

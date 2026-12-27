@@ -7,7 +7,7 @@ import type { ApprovalProjectionRow } from "@ai-sidekicks/contracts/approval";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
-import { APPROVAL_CATEGORY_LABELS } from "#renderer/lib/approval-vocabulary.js";
+import { APPROVAL_CATEGORY_LABELS, approvalSubject } from "#renderer/lib/approval-vocabulary.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 
 import { findApprovalCardAction } from "../components/ApprovalCard.js";
@@ -39,7 +39,7 @@ export function useApprovalArrivalAnnouncement(
     const who = name === undefined ? "" : ` from ${name}`;
     announce(
       arrived.length === 1
-        ? `Approval needed${who}: ${APPROVAL_CATEGORY_LABELS[first.category]}.`
+        ? `Approval needed${who}: ${first.action?.toolServer === undefined ? APPROVAL_CATEGORY_LABELS[first.category] : approvalSubject(first)}.`
         : `${formatCount(arrived.length)} approvals needed.`,
     );
     if (!ownerDocument.hasFocus() || !mayFocus?.() || !cardRootRef.current) {

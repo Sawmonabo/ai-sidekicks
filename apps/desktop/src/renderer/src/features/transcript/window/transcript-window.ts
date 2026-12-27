@@ -458,7 +458,9 @@ class WindowAccumulation {
       const request = row.payload as unknown as ApprovalRequestedPayload;
       const action = request.resourceDescriptor?.["action"] as ApprovalAction | undefined;
       if (request.toolCallId === undefined || action?.kind === "commandInput") return row;
-      const binding = action?.toolServer;
+      // The event keeps the provider action and its server side by side. Only the
+      // approval list projects them into one typed action.
+      const binding = request.resourceDescriptor?.["toolServer"] as ApprovalAction["toolServer"];
       const position = this.#sessionTools.approvalPosition(
         callKey(row, row.runId, request.toolCallId),
         binding?.scope === "connector" ? undefined : binding?.serverName,

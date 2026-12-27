@@ -18,7 +18,6 @@ use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
-use sidekicks_provider::driver::ports::LeadWake;
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_queue::error::driver_failure_answer;
 use sidekicks_queue::service::RunQueue;
@@ -109,13 +108,11 @@ pub(crate) fn register_approval_methods(
     registry.register::<ApprovalDenialOverride, _>(move |request, _context: HandlerContext| {
         let sources = Arc::clone(&override_sources);
         async move {
-            let overridden = sources
+            sources
                 .queue
-                .run_with_lead_free(request.session_id, LeadWake::IfNeeded, |_| {
-                    sources.reviewer_denials.override_denial(&request)
-                })
-                .await?;
-            overridden.map_err(denial_override_answer)
+                .override_denial(Arc::clone(&sources.reviewer_denials), request)
+                .await
+                .map_err(denial_override_answer)
         }
         .boxed()
     })
@@ -132,6 +129,7 @@ fn denial_override_answer(error: DenialOverrideError) -> HandlerError {
         )) => HandlerError::Refused(refusal.into()),
         DenialOverrideError::Driver(driver) => driver_failure_answer(driver),
         fault @ (DenialOverrideError::Read(_)
+        | DenialOverrideError::Owner(_)
         | DenialOverrideError::Pool(_)
         | DenialOverrideError::StoredDenial(_)
         | DenialOverrideError::NoBinding { .. }

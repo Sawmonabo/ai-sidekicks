@@ -62,6 +62,10 @@ use crate::error::QueueError;
 use crate::provider_session::errors::ProviderSessionError;
 use crate::read;
 
+mod approval;
+
+use approval::ApprovalTurn;
+
 /// The provider conversation that created a native helper, even if its original turn ended.
 pub(crate) enum HelperParent {
     /// The session lead and the account its next turn would use.
@@ -113,6 +117,31 @@ pub(super) struct BridgeBinding {
     driver: Arc<dyn ProviderDriver>,
 }
 
+/// A reviewer override can resume only the exact conversation that requested it.
+pub(crate) enum AgentOpening<'a> {
+    /// An ordinary opening or a continuation of the last turn.
+    Message(RecoveryOrigin),
+    /// A new turn admitted for a reviewer override.
+    Approval(&'a str),
+}
+
+/// A person's message has a delivery receipt. A reviewer override has only its own press.
+pub(super) enum AgentInput {
+    /// An opening with a queue delivery receipt.
+    Message(Arc<QueueItemRecord>),
+    /// The daemon's narration for an accepted retry.
+    Approval(Arc<ApprovalTurn>),
+}
+
+impl AgentInput {
+    fn message(&self) -> Option<&QueueItemRecord> {
+        match self {
+            Self::Message(message) => Some(message),
+            Self::Approval(_) => None,
+        }
+    }
+}
+
 /// The opening the provider receives after its memory admission.
 pub(super) struct AgentStart {
     pub(super) admission: Arc<QueueAdmission>,
@@ -123,7 +152,7 @@ pub(super) struct AgentStart {
     pub(super) parent: RunId,
     pub(super) workflow_run_id: Option<WorkflowRunId>,
     pub(super) origin: OutboundTextOrigin,
-    pub(super) message: QueueItemRecord,
+    pub(super) input: AgentInput,
     /// An interrupted run may resume with a different first waiting message.
     pub(super) task_grant: Option<Box<BridgeGrant>>,
     pub(super) working_folder: PathBuf,
@@ -380,7 +409,7 @@ impl QueueAdmission {
         let admission = Arc::clone(self);
         self.tasks.spawn(async move {
             let result = admission
-                .start_dispatch(session_id, run_id, parent, dispatch)
+                .start_dispatch(session_id, run_id, parent, dispatch, None)
                 .await;
             if let Err(error) = result {
                 let state = read::run_state(&admission.deps.pool, run_id).await;
@@ -423,14 +452,18 @@ impl QueueAdmission {
         run_id: RunId,
         parent: RunId,
         dispatch: Option<Dispatch>,
+        approval: Option<Arc<ApprovalTurn>>,
     ) -> Result<(), QueueError> {
+        let task_run = approval
+            .as_ref()
+            .map_or(run_id, |approval| approval.original_run);
         let (agent, task) = self
             .deps
             .pool
             .read(ReadLength::Short, move |reader| {
                 Ok::<_, QueueError>((
                     RunAgentReader::new(reader).read_agent(&session_id, &run_id)?,
-                    QueueItemReader::new(reader).bridge_task(&session_id, &run_id)?,
+                    QueueItemReader::new(reader).bridge_task(&session_id, &task_run)?,
                 ))
             })
             .await?;
@@ -537,8 +570,8 @@ impl QueueAdmission {
             self.release(run_id);
             return Ok(());
         }
-        let message = {
-            let _hold = self.deps.session_lock.hold_session(session_id).await;
+        let input = {
+            let hold = self.deps.session_lock.hold_session(session_id).await;
             // A queued start and a recovered start take ownership from the same durable
             // receipt. A later message from the person also keeps an open conversation.
             let agent_id = agent.agent_id;
@@ -557,9 +590,22 @@ impl QueueAdmission {
             if task.is_some() && !keep {
                 return Err(QueueError::Canceled);
             }
-            let Some(message) = self.take_opening(self.pending_reservation(run_id), &candidates)
-            else {
+            let input = if let Some(approval) = approval {
+                AgentInput::Approval(approval)
+            } else if let Some(message) =
+                self.take_opening(self.pending_reservation(run_id), &candidates)
+            {
+                AgentInput::Message(Arc::new(message))
+            } else {
                 self.release(run_id);
+                // A restart before an approval reached its driver leaves no person message
+                // to replay. Retire that empty opening so a later press can retry the denial.
+                if candidates.is_empty()
+                    && read::run_state(&self.deps.pool, run_id).await? == Some(RunState::Queued)
+                {
+                    self.stop_emptied_run(&hold, run_id, Vec::new(), Vec::new())
+                        .await?;
+                }
                 return Ok(());
             };
             if keep {
@@ -568,7 +614,7 @@ impl QueueAdmission {
                     .entry((session_id, agent_id))
                     .or_default();
             }
-            message
+            input
         };
         let turn = Arc::new(AgentStart {
             admission: Arc::clone(self),
@@ -578,17 +624,20 @@ impl QueueAdmission {
             run_id,
             parent,
             workflow_run_id,
-            origin: message.body.as_message().map_or(
-                OutboundTextOrigin::HumanText,
-                QueueMessageBody::provider_origin,
-            ),
+            origin: match &input {
+                AgentInput::Message(message) => message.body.as_message().map_or(
+                    OutboundTextOrigin::HumanText,
+                    QueueMessageBody::provider_origin,
+                ),
+                AgentInput::Approval(_) => OutboundTextOrigin::SystemNarration,
+            },
             task_grant: task.and_then(|task| task.grant).filter(|_| {
-                message
-                    .body
-                    .as_message()
+                input
+                    .message()
+                    .and_then(|message| message.body.as_message())
                     .is_none_or(|message| message.bridge_task.is_none())
             }),
-            message,
+            input,
             working_folder,
             prepared,
         });
@@ -603,9 +652,11 @@ impl QueueAdmission {
                 self.release(run_id);
                 return Ok(());
             }
-            if read::run_state(&self.deps.pool, run_id).await? == Some(RunState::Failed) {
+            if let Some(message) = turn.input.message()
+                && read::run_state(&self.deps.pool, run_id).await? == Some(RunState::Failed)
+            {
                 self.record_failed_opening(
-                    &turn.message,
+                    message,
                     error.as_ref(),
                     QueueItemDeliveryFailureCause::StartFailed,
                 )
@@ -614,7 +665,9 @@ impl QueueAdmission {
             return Err(QueueError::AgentStart(error));
         }
         // If recording fails the run's end settles this same opening. Nothing hands it twice.
-        self.record_admitted(&turn.message, run_id).await?;
+        if let Some(message) = turn.input.message() {
+            self.record_admitted(message, run_id).await?;
+        }
         self.deps.openings.remove(run_id);
         Ok(())
     }
@@ -673,7 +726,10 @@ impl AgentStart {
                 .boxed()
             }),
         };
-        let opening_words = opening_words(&self.message.body);
+        let opening_words = self
+            .input
+            .message()
+            .and_then(|message| opening_words(&message.body));
         if is_continue {
             deps.engine
                 .continue_run(RunContinueRequest {
@@ -697,9 +753,9 @@ impl AgentStart {
 
     fn grants(&self) -> impl Iterator<Item = &BridgeGrant> {
         self.task_grant.as_deref().into_iter().chain(
-            self.message
-                .body
-                .as_message()
+            self.input
+                .message()
+                .and_then(|message| message.body.as_message())
                 .and_then(QueueMessageBody::bridge_grant),
         )
     }
@@ -707,11 +763,19 @@ impl AgentStart {
     async fn open(&self, origin: RecoveryOrigin) -> Result<ExecutionPosture, PortError> {
         let deps = &self.admission.deps;
         let prepared = &self.prepared;
-        let OpeningItem::Ready(item) = DriverOpening::of(&self.message)
-            .ok_or("the agent's opening is not a message")?
-            .item
-        else {
-            return Err("a plan hand-off must open on the lead".into());
+        let (opening, message) = match &self.input {
+            AgentInput::Message(message) => {
+                let OpeningItem::Ready(item) = DriverOpening::of(message)
+                    .ok_or("the agent's opening is not a message")?
+                    .item
+                else {
+                    return Err("a plan hand-off must open on the lead".into());
+                };
+                (AgentOpening::Message(origin), Some((message.id, item)))
+            }
+            AgentInput::Approval(approval) => {
+                (AgentOpening::Approval(&approval.resume_handle), None)
+            }
         };
         for grant in self.grants() {
             grant.verify_opening(&self.agent, &prepared.create_params)?;
@@ -724,7 +788,7 @@ impl AgentStart {
                 &self.agent,
                 prepared,
                 self.working_folder.clone(),
-                origin,
+                opening,
             )
             .await?;
         // Bind the new run before releasing the old one so the provider always has an owner.
@@ -744,13 +808,25 @@ impl AgentStart {
         }
         let session = &prepared.create_params;
         let step_bound = read_step_bound(&deps.pool, self.session_id).await?;
+        for grant in self.grants() {
+            grant.verify_live(
+                &deps.providers,
+                self.driver.as_ref(),
+                self.session_id,
+                &self.agent,
+            )?;
+        }
+        if let AgentInput::Approval(approval) = &self.input {
+            return approval.open(self, binding_id, step_bound).await;
+        }
+        let (message_id, item) = message.ok_or("the agent has no opening item")?;
         let mut params = StartRunParams {
             run_id: self.run_id,
             opening: RunOpening {
                 session_id: self.session_id,
                 binding_id,
                 agent_id: self.agent.agent_id,
-                message_id: self.message.id,
+                message_id,
                 item,
             },
             origin: self.origin,
@@ -766,14 +842,6 @@ impl AgentStart {
             step_bound,
         };
         let delivery = prepare_delivery(self.grants(), &deps.provider_sessions, &mut params)?;
-        for grant in self.grants() {
-            grant.verify_live(
-                &deps.providers,
-                self.driver.as_ref(),
-                self.session_id,
-                &self.agent,
-            )?;
-        }
         self.driver.start_run(params).await?;
         Ok(delivery.sent().ok_or(ProviderSessionError::NoPosture {
             session_id: self.session_id,

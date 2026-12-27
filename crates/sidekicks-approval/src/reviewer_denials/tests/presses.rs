@@ -20,6 +20,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::unanswered;
 use sidekicks_provider::driver::run_control::DenialOverrideOutcome;
 use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
+use sidekicks_provider::driver::test_registry::bind_run_to_first_provider;
 use sidekicks_provider::port::reviewer_denial::ReviewerDenialPort as _;
 use sidekicks_store::database::writer::test_file::test_session_id;
 
@@ -95,12 +96,13 @@ async fn a_refused_press_never_reaches_the_driver(
 
     let refused = tokio::time::timeout(
         ANSWER_WAIT,
-        fixture
-            .denials
-            .override_denial(&ApprovalDenialOverrideRequest {
+        fixture.denials.override_denial(
+            &ApprovalDenialOverrideRequest {
                 session_id,
                 denial_id,
-            }),
+            },
+            crate::reviewer_denials::ApprovalDispatch::send,
+        ),
     )
     .await
     .expect("the press is answered")
@@ -270,14 +272,13 @@ async fn a_press_reaches_the_blocked_runs_own_provider_with_the_whole_record() {
     let handed: Arc<Mutex<Vec<(RunId, String)>>> = Arc::default();
     let fixture = Fixture::new(MockProviderDriver::new(), driver_recording(&handed)).await;
     let helper_run = fixture.queue_run().await;
+    let binding = bind_run_to_first_provider(&fixture.database, helper_run);
     fixture
         .database
         .reader()
         .execute(
-            "INSERT INTO runtime_bindings (id, run_id, provider_name, contract_version,
-               cli_version_raw, created_at, updated_at)
-             VALUES ('helper-binding', ?1, ?2, '1.0.0', '1.0.0', '', '')",
-            params![helper_run.text().as_str(), STAND_IN_PROVIDERS[1].id],
+            "UPDATE runtime_bindings SET provider_name = ?1 WHERE id = ?2",
+            params![STAND_IN_PROVIDERS[1].id, binding.as_str()],
         )
         .expect("the test binds the helper's run to the second provider");
     fixture.open_call(helper_run, "call-1").await;

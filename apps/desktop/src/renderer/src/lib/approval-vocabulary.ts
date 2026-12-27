@@ -4,11 +4,29 @@
 
 import type {
   ApprovalCategory,
+  ApprovalProjectionRow,
   ApprovalState,
+  RememberedRule,
   RememberedRuleSense,
   RememberedScopeKind,
 } from "@ai-sidekicks/contracts/approval";
 import type { ToolCallActionKind } from "@ai-sidekicks/contracts/provider/tool-call";
+
+import { toolDisplayName } from "./tool-labels.js";
+
+/** The same tool word and server on the card, its answers and the remembered rule.
+ * Only labels use these words. Answers keep the exact subject the daemon supplied.
+ */
+export function approvalSubject(record: ApprovalProjectionRow | RememberedRule): string {
+  const target = "subject" in record ? record.action : record;
+  if (target?.toolServer === undefined)
+    return "subject" in record ? record.subject : record.scope.pattern;
+  return toolDisplayName({
+    word: target.toolWord ?? "Tool",
+    server: target.toolServer.serverName,
+    family: undefined,
+  });
+}
 
 /** When a pending level or revocation will take effect. */
 export const WAITING_CHANGE_LINE = "Applies when background work ends";
