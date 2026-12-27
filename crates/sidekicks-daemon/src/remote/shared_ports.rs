@@ -89,6 +89,13 @@ struct SharedPortList {
     listening_follow: Option<CancellationToken>,
 }
 
+/// Both lifetimes are fixed synchronously at dispatch, before the handler can wait.
+struct PortChange {
+    port: Port,
+    caller: CancellationToken,
+    removed: CancellationToken,
+}
+
 impl SharedPorts {
     /// The list as the table keeps it, each port with a fresh close signal; `listening_source`
     /// says what listens on each port while anyone reads the list. Fails with
@@ -127,16 +134,21 @@ impl SharedPorts {
         }))
     }
 
-    /// Shares `port` and answers when it was shared: strictly later than every port already on
+    fn change(&self, port: Port, caller: &CancellationToken) -> PortChange {
+        PortChange {
+            port,
+            caller: caller.clone(),
+            removed: lock(&self.list).removed.clone(),
+        }
+    }
+
+    /// Shares the port and answers when it was shared: strictly later than every port already on
     /// the list, so the list's order is the order added even when the clock steps back. Fails with
     /// cancellation before admission, a duplicate port or a failed write. Once admitted
     /// the change runs through publication even if the caller disconnects.
-    pub(crate) async fn add(
-        &self,
-        port: Port,
-        cancel: &CancellationToken,
-    ) -> Result<WireInstant, SharedPortChangeError> {
-        let _change = self.admit_change(cancel).await?;
+    async fn add(&self, change: PortChange) -> Result<WireInstant, SharedPortChangeError> {
+        let port = change.port;
+        let _change = self.admit_change(change).await?;
         let newest = {
             let list = lock(&self.list);
             if list.position(port).is_some() {
@@ -161,12 +173,9 @@ impl SharedPorts {
 
     /// Stops sharing `port` and closes every connection open on it; a port that is not shared
     /// changes nothing. Cancellation before admission or a failed write leaves the list unchanged.
-    pub(crate) async fn remove(
-        &self,
-        port: Port,
-        cancel: &CancellationToken,
-    ) -> Result<(), SharedPortChangeError> {
-        let _change = self.admit_change(cancel).await?;
+    async fn remove(&self, change: PortChange) -> Result<(), SharedPortChangeError> {
+        let port = change.port;
+        let _change = self.admit_change(change).await?;
         if lock(&self.list).position(port).is_none() {
             return Ok(());
         }
@@ -191,14 +200,14 @@ impl SharedPorts {
     // the change lock without acquiring the account lock in reverse order.
     async fn admit_change(
         &self,
-        cancel: &CancellationToken,
+        change: PortChange,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>, SharedPortChangeError> {
-        let removed = lock(&self.list).removed.clone();
-        let held = cancel
+        let held = change
+            .caller
             .run_until_cancelled(self.changes.lock())
             .await
             .ok_or(SharedPortChangeError::Canceled)?;
-        if cancel.is_cancelled() || removed.is_cancelled() {
+        if change.caller.is_cancelled() || change.removed.is_cancelled() {
             return Err(SharedPortChangeError::Canceled);
         }
         Ok(held)
@@ -433,7 +442,7 @@ mod tests {
         let (listener, listened_port) = listener_on((Ipv4Addr::LOCALHOST, 0).into());
         writer.end(Arc::new(io::Error::other("the test ended the writer")));
         let added = shared_ports
-            .add(listened_port, &CancellationToken::new())
+            .add(shared_ports.change(listened_port, &CancellationToken::new()))
             .await;
         assert!(matches!(added, Err(SharedPortChangeError::Write(_))));
 
@@ -463,7 +472,7 @@ mod tests {
         let shared_ports = open_shared_ports(&database, open_writer(&database).await).await;
         let (listener, listened_port) = listener_on((Ipv6Addr::LOCALHOST, 0).into());
         shared_ports
-            .add(listened_port, &CancellationToken::new())
+            .add(shared_ports.change(listened_port, &CancellationToken::new()))
             .await
             .expect("the port is shared");
 
@@ -491,7 +500,7 @@ mod tests {
         let (_first_listener, first_port) = listener_on((Ipv4Addr::LOCALHOST, 0).into());
         let (_second_listener, second_port) = listener_on((Ipv4Addr::LOCALHOST, 0).into());
         shared_ports
-            .add(first_port, &CancellationToken::new())
+            .add(shared_ports.change(first_port, &CancellationToken::new()))
             .await
             .expect("the port is shared");
         drop(shared_ports);
@@ -507,7 +516,7 @@ mod tests {
         let (_second_stream, second_closed) = connect(first_port).await;
 
         shared_ports
-            .remove(first_port, &CancellationToken::new())
+            .remove(shared_ports.change(first_port, &CancellationToken::new()))
             .await
             .expect("the port stops being shared");
         for closed in [&first_closed, &second_closed] {
@@ -517,11 +526,11 @@ mod tests {
         }
 
         shared_ports
-            .add(first_port, &CancellationToken::new())
+            .add(shared_ports.change(first_port, &CancellationToken::new()))
             .await
             .expect("the port is shared again");
         shared_ports
-            .add(second_port, &CancellationToken::new())
+            .add(shared_ports.change(second_port, &CancellationToken::new()))
             .await
             .expect("a second port is shared");
         let (_readded_stream, readded_closed) = connect(first_port).await;

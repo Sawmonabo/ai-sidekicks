@@ -31,41 +31,34 @@ pub(crate) fn register_shared_port_methods(
     shared_ports: Arc<SharedPorts>,
 ) -> Result<(), RegistrationError> {
     super::tunnel::register(registry, &shared_ports)?;
+    let changes = Arc::clone(&shared_ports);
+    let admit = move |context: &HandlerContext, request: &PreviewPortRequest| {
+        Ok(changes.change(request.port, &context.cancellation))
+    };
     let adding = Arc::clone(&shared_ports);
-    registry.register::<PreviewPortShareAdd, _>(
-        move |request: PreviewPortRequest, context: HandlerContext| {
-            let shared_ports = Arc::clone(&adding);
-            async move {
-                let added_at = shared_ports
-                    .add(request.port, &context.cancellation)
-                    .await
-                    .map_err(change_failure)?;
-                Ok(PreviewPortShareAddResponse {
-                    port: request.port,
-                    added_at,
-                })
-            }
-            .boxed()
-        },
-    )?;
+    registry.register_ordered::<PreviewPortShareAdd, _, _, _>(admit.clone(), move |change| {
+        let shared_ports = Arc::clone(&adding);
+        async move {
+            let port = change.port;
+            let added_at = shared_ports.add(change).await.map_err(change_failure)?;
+            Ok(PreviewPortShareAddResponse { port, added_at })
+        }
+        .boxed()
+    })?;
 
     let removing = Arc::clone(&shared_ports);
-    registry.register::<PreviewPortShareRemove, _>(
-        move |request: PreviewPortRequest, context: HandlerContext| {
-            let shared_ports = Arc::clone(&removing);
-            async move {
-                shared_ports
-                    .remove(request.port, &context.cancellation)
-                    .await
-                    .map_err(change_failure)?;
-                Ok(PreviewPortShareRemoveResponse {
-                    port: request.port,
-                    removed: True::default(),
-                })
-            }
-            .boxed()
-        },
-    )?;
+    registry.register_ordered::<PreviewPortShareRemove, _, _, _>(admit, move |change| {
+        let shared_ports = Arc::clone(&removing);
+        async move {
+            let port = change.port;
+            shared_ports.remove(change).await.map_err(change_failure)?;
+            Ok(PreviewPortShareRemoveResponse {
+                port,
+                removed: True::default(),
+            })
+        }
+        .boxed()
+    })?;
 
     let following = shared_ports;
     registry.register_subscription::<PreviewPortShareSubscribe, _>(
