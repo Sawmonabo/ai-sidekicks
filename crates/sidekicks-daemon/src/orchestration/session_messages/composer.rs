@@ -61,6 +61,7 @@ impl SessionMessageService {
             self.receipt(queue_item_id, &from, &to, MessageSource::Hosted(sender))
                 .await
                 .map_err(send_error)?
+                .and_then(|prior| prior.recorded)
                 .ok_or_else(|| refused("The original delivery could not be confirmed.".into()))?
         } else {
             queue.refuse_unchangeable(sender).await?;

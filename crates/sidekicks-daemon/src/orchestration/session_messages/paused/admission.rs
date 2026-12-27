@@ -68,6 +68,7 @@ impl SessionMessageService {
                 self.drain_running(target).await?;
                 self.receipt(id, &delivery.sender, &delivery.target, context.source)
                     .await?
+                    .and_then(|prior| prior.recorded)
                     .map(|(_, result)| result)
                     .ok_or(SessionSendError::Denied)
             }

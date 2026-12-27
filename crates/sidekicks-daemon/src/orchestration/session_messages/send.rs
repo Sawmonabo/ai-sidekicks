@@ -32,7 +32,9 @@ use sidekicks_provider::driver::session_messages::{
     SessionMessageTarget,
 };
 use sidekicks_session::messaging::SessionMessagingError;
-use sidekicks_session::messaging::paused_queue::{MessageSource, read_message_receipt};
+use sidekicks_session::messaging::paused_queue::{
+    MessageSource, has_message_key, read_message_receipt,
+};
 use sidekicks_session::messaging::receipts;
 use sidekicks_session::working_folder::SessionWorkingFolders;
 use sidekicks_std::keyed_lock::KeyHold;
@@ -43,6 +45,12 @@ use sidekicks_store::events::log_service::admission::AppendCancellation;
 use super::SessionMessageService;
 use super::states::SendContext;
 use crate::orchestration::session_directory::{SessionDirectoryEntry, SessionDirectoryError};
+
+/// A discarded arrival consumes its key without proving an outcome.
+/// Internal notifications need only the key. A replay also requires a result.
+pub(super) struct PreviousDelivery {
+    pub(super) recorded: Option<(WireInstant, SessionMessageSent)>,
+}
 
 /// A notification uses the existing delivery holds when it answers an open send.
 pub(super) struct Arrival {
@@ -649,7 +657,7 @@ impl SessionMessageService {
         sender: &SessionMessageSender,
         target: &SessionMessageTarget,
         origin: MessageSource,
-    ) -> Result<Option<(WireInstant, SessionMessageSent)>, SessionSendError> {
+    ) -> Result<Option<PreviousDelivery>, SessionSendError> {
         let Some(source) = sender.session_id() else {
             return Ok(None);
         };
@@ -663,71 +671,71 @@ impl SessionMessageService {
             }
             _ => None,
         };
-        let prior = self
-            .directory
+        let by_person = matches!(sender, SessionMessageSender::Person(_));
+        let target = target.clone();
+        self.directory
             .pool
             .read(ReadLength::Short, move |reader| {
-                // Deleting the session being waited on leaves only the caller's copy
-                // of its wake. A crash after posting can precede removal of the wait.
+                // Deleting a target can leave only the caller's copy of its wake.
+                // Skipping a damaged original cannot authorize a fresh delivery.
                 let id = message_id.to_string();
                 for log in sender_log.into_iter().chain(receiver_log) {
-                    if let Some(receipt) = read_message_receipt(reader, log, &id)? {
-                        return Ok::<_, SessionSendError>(Some(receipt));
+                    let Some((created_at, send)) = read_message_receipt(reader, log, &id)? else {
+                        if has_message_key(reader, log, &id)? {
+                            return Ok(Some(PreviousDelivery { recorded: None }));
+                        }
+                        continue;
+                    };
+                    let same_target = match &target {
+                        SessionMessageTarget::Hosted(id) => {
+                            (!send.is_terminal_target || send.by_person)
+                                && send.target_session_id == *id
+                        }
+                        SessionMessageTarget::Caller {
+                            session_id,
+                            conversation,
+                        } => {
+                            !send.is_terminal_target
+                                && send.target_session_id == *session_id
+                                && send.receiver_conversation == Some(*conversation)
+                                && matches!(
+                                    send.content,
+                                    Some(SessionMessageKind::TaskResult { .. })
+                                )
+                        }
+                        SessionMessageTarget::Terminal(id) => {
+                            send.is_terminal_target && send.target_session_id.text().as_str() == id
+                        }
+                    };
+                    if !same_target
+                        || send.message_id != id
+                        || send.source_session_id != source.text().as_str()
+                        || send.sender_origin != origin.origin()
+                        || send.by_person != by_person
+                    {
+                        return Err(SessionSendError::Refused(
+                            "This message ID already belongs to another delivery.".to_owned(),
+                        ));
                     }
+                    let result = outcome(send.state, send.reason);
+                    return Ok(Some(PreviousDelivery {
+                        recorded: Some((created_at, result)),
+                    }));
                 }
-                Ok(None)
-            })
-            .await?;
-        let Some((created_at, send)) = prior else {
-            if let SessionMessageTarget::Terminal(address) = target {
-                let target = SessionId::new(address)
+                let SessionMessageTarget::Terminal(address) = target else {
+                    return Ok(None);
+                };
+                let target = SessionId::new(&address)
                     .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
-                return self
-                    .directory
-                    .pool
-                    .read(ReadLength::Short, move |reader| {
-                        Ok(receipts::terminal(
-                            reader,
-                            &message_id.to_string(),
-                            source,
-                            target,
-                            origin.origin(),
-                        )?
-                        .map(|(time, state)| (time, outcome(state, None))))
-                    })
-                    .await;
-            }
-            return Ok(None);
-        };
-        let same_target = match target {
-            SessionMessageTarget::Hosted(id) => {
-                (!send.is_terminal_target || send.by_person) && send.target_session_id == *id
-            }
-            SessionMessageTarget::Caller {
-                session_id,
-                conversation,
-            } => {
-                !send.is_terminal_target
-                    && send.target_session_id == *session_id
-                    && send.receiver_conversation == Some(*conversation)
-                    && matches!(send.content, Some(SessionMessageKind::TaskResult { .. }))
-            }
-            SessionMessageTarget::Terminal(id) => {
-                send.is_terminal_target && send.target_session_id.text().as_str() == id
-            }
-        };
-        if !same_target
-            || send.message_id != message_id.to_string()
-            || send.source_session_id != source.text().as_str()
-            || send.sender_origin != origin.origin()
-            || send.by_person != matches!(sender, SessionMessageSender::Person(_))
-        {
-            return Err(SessionSendError::Refused(
-                "This message ID already belongs to another delivery.".to_owned(),
-            ));
-        }
-        let result = outcome(send.state, send.reason);
-        Ok(Some((created_at, result)))
+                Ok(
+                    receipts::terminal(reader, &id, source, target, origin.origin())?.map(
+                        |(time, state)| PreviousDelivery {
+                            recorded: Some((time, outcome(state, None))),
+                        },
+                    ),
+                )
+            })
+            .await
     }
 
     async fn dispatch(
