@@ -18,6 +18,7 @@ use super::ports::{RecordingAsks, RecordingSnapshotPoints};
 use crate::definitions::kept_values::{
     WORKFLOW_KEPT_VALUE_STORE_STATEMENT_CAPACITY, WorkflowKeptValueStore,
 };
+use crate::definitions::store::cleanup::CleanupRequests;
 use crate::engine::deadlines::{ENGINE_DEADLINE_STATEMENT_CAPACITY, EngineDeadlines};
 use crate::engine::event_record::EngineRecorder;
 use crate::engine::ports::kept_payloads::KeptPayloads;
@@ -106,6 +107,7 @@ impl DaemonLife {
         let (inbox, received) = mpsc::channel(4);
         let tick = EngineTick::new(EngineTickDependencies {
             version_changes: Arc::default(),
+            cleanup: CleanupRequests::default(),
             dispatch,
             event_log: Arc::clone(&log.service),
             pool: Arc::new(DatabaseReadPool::new(

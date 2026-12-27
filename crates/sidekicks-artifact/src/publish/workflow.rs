@@ -12,13 +12,13 @@ use serde_json::json;
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::artifacts::manifest::ArtifactType;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::id::{UuidText, mint_uuid_v7};
 use sidekicks_contracts::workflow::definition::item::WorkflowBinaryRef;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{
-    StatementBindings, WriteStatement, json_list_binding, text_binding,
+    StatementBindings, WriteStatement, json_list_binding, nullable_text_binding, text_binding,
 };
 use sidekicks_store::database::stored_column::{
     closed_word, returned_text, safe_int_column, text_column, unsigned_integer_column,
@@ -291,10 +291,18 @@ impl StepPayloadArtifacts for WorkflowPayloads {
     fn delete<'call>(
         &'call self,
         artifact_id: &'call ArtifactId,
+        owner: Option<WorkflowRunId>,
     ) -> BoxFuture<'call, Result<(), PortError>> {
         Box::pin(async move {
-            let statements =
-                remove_step_payloads("id = @id", text_binding("@id", artifact_id.text().as_str()));
+            let owner = owner.map(|run| run.text());
+            let statements = remove_step_payloads(
+                "id = @id AND
+                 (@owner IS NULL OR json_extract(metadata, '$.workflowRunId') = @owner)",
+                vec![
+                    text_binding("@id", artifact_id.text().as_str()),
+                    nullable_text_binding("@owner", owner.as_ref().map(UuidText::as_str)),
+                ],
+            );
             let removed = self.writer.write(statements).await?;
             for row in &removed[0].rows {
                 self.reclaim(returned_text(row, 0)?).await?;
@@ -334,9 +342,8 @@ impl RunPayloadCleanup for WorkflowPayloads {
         // Values explicitly kept by a workflow outlive the producing run. Saved files and
         // attachments have their own manifests, even when their bytes share a storage key.
         remove_step_payloads(
-            "json_extract(metadata, '$.workflowRunId') IN (SELECT value FROM json_each(@runs))
-             AND id NOT IN (SELECT artifact_id FROM workflow_node_state WHERE artifact_id IS NOT NULL)",
-            json_list_binding("@runs", &runs),
+            "json_extract(metadata, '$.workflowRunId') IN (SELECT value FROM json_each(@runs))",
+            vec![json_list_binding("@runs", &runs)],
         )
     }
 
@@ -356,13 +363,18 @@ impl RunPayloadCleanup for WorkflowPayloads {
 // Step payloads and tab snapshots are always JSON, with no preview pages.
 fn remove_step_payloads(
     condition: &str,
-    binding: (Cow<'static, str>, rusqlite::types::Value),
+    mut bindings: Vec<(Cow<'static, str>, rusqlite::types::Value)>,
 ) -> Vec<WriteStatement> {
-    let selection = format!("{STEP_MANIFEST} AND {condition}");
-    let bindings = StatementBindings::Named(vec![
-        binding,
-        text_binding("@kind", <&'static str>::from(ArtifactType::WorkflowOutput)),
-    ]);
+    let selection = format!(
+        "{STEP_MANIFEST} AND {condition}
+           AND NOT EXISTS (SELECT 1 FROM workflow_node_state AS kept
+                           WHERE kept.artifact_id = artifact_manifests.id)"
+    );
+    bindings.push(text_binding(
+        "@kind",
+        <&'static str>::from(ArtifactType::WorkflowOutput),
+    ));
+    let bindings = StatementBindings::Named(bindings);
     [
         format!(
             "DELETE FROM artifact_payload_refs WHERE manifest_id IN

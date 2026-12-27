@@ -1,6 +1,4 @@
-//! A workflow's soft delete: the workflow marked deleted, its triggers disarmed and its kept
-//! values and draft deleted in one write, its versions kept for the runs pinned to them, then the
-//! artifacts its kept values named deleted.
+//! Soft deletion retains versions pinned by runs and schedules cleanup with the edit.
 
 use std::borrow::Cow;
 
@@ -13,11 +11,10 @@ use sidekicks_contracts::workflow::definition::methods::WorkflowDefinitionDelete
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::writer::WriteError;
 
+use super::cleanup;
 use super::{WorkflowDefinitionStore, WorkflowDefinitionStoreError, retire_webhook};
 use crate::definitions::drafts::clear_workflow_draft_statement;
-use crate::definitions::kept_values::{
-    KeptArtifactReads, KeptArtifactsLeftBehind, clear_kept_values_statements, remove_dropped,
-};
+use crate::definitions::kept_values::clear_kept_values_statements;
 use crate::not_found::WorkflowNotFound;
 
 const SOFT_DELETE_SQL: &str = "UPDATE workflow_definitions SET deleted_at = @at, updated_at = @at
@@ -28,18 +25,13 @@ const COUNT_PINNED_RUNS_SQL: &str = "SELECT COUNT(*) FROM workflow_runs
     SELECT id FROM workflow_versions WHERE definition_id = @definition_id
   )";
 
-// Where the kept values' statements start, and the position of the pinned runs' count, among a
-// delete's statements.
-const KEPT_VALUES_WRITE_INDEX: usize = 3;
+// Position of the pinned run count after disarming, clearing values and dropping the draft.
 const PINNED_RUN_COUNT_INDEX: usize = 6;
 
 impl WorkflowDefinitionStore {
-    /// Marks the workflow deleted, disarms its triggers, and deletes its kept values and its draft,
-    /// in one write; its versions stay, so the runs pinned to them still read, and the reply counts
-    /// those runs. Once the write commits, the artifacts the deleted kept values named are deleted.
-    /// Fails with [`WorkflowDefinitionStoreError::NotFound`] for a workflow not in the library,
-    /// and with [`WorkflowDefinitionStoreError::KeptArtifactsLeftBehind`], the delete kept, when
-    /// an artifact could not be deleted.
+    /// Marks the workflow deleted, disarms its triggers, clears its values and draft, and queues
+    /// cleanup in one write. Returns the number of runs that still read its versions.
+    /// Fails if the workflow is missing or the write fails.
     pub(crate) async fn delete(
         &self,
         definition_id: WorkflowDefinitionId,
@@ -61,10 +53,7 @@ impl WorkflowDefinitionStore {
             expected_row_count: Some(1),
         }];
         statements.extend(crate::triggers::disarm_statements(definition_id));
-        let clear = clear_kept_values_statements(definition_id);
-        let mut kept_reads = KeptArtifactReads::default();
-        kept_reads.extend_at(KEPT_VALUES_WRITE_INDEX, clear.reads);
-        statements.extend(clear.statements);
+        statements.extend(clear_kept_values_statements(definition_id));
         statements.extend([
             clear_workflow_draft_statement(Some(definition_id)),
             WriteStatement {
@@ -74,8 +63,12 @@ impl WorkflowDefinitionStore {
             },
         ]);
         statements.extend(retire_webhook(definition_id, None));
+        statements.push(cleanup::prune_statement(definition_id, None));
         let publication = self.version_changes.acquire(definition_id).await;
-        let result = self.writer.write(statements).await;
+        let result = self
+            .writer
+            .write_then(statements, self.cleanup.on_commit())
+            .await;
         drop(publication);
         let results = match result {
             Ok(results) => results,
@@ -95,31 +88,17 @@ impl WorkflowDefinitionStore {
             _ => None,
         }
         .expect("a count of rows is a safe integer");
-        let deleted = WorkflowDefinitionDeleteResponse {
+        Ok(WorkflowDefinitionDeleteResponse {
             definition_id,
             deleted: True::default(),
             retained_run_count,
-        };
-        let left_behind =
-            remove_dropped(&*self.payloads, &kept_reads.unnamed_artifact_ids(&results)).await;
-        let cleanup = self.packages.prune(&self.pool, definition_id).await;
-        if left_behind.is_empty() {
-            cleanup.map_err(WorkflowDefinitionStoreError::CodeCleanup)?;
-            Ok(deleted)
-        } else {
-            if let Err(error) = cleanup {
-                tracing::error!(%error, "removing installed code for the deleted workflow failed");
-            }
-            Err(WorkflowDefinitionStoreError::KeptArtifactsLeftBehind {
-                deleted,
-                left_behind: KeptArtifactsLeftBehind(left_behind),
-            })
-        }
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use futures::FutureExt as _;
     use rusqlite::params;
     use sidekicks_contracts::artifacts::id::ArtifactId;
     use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -129,6 +108,7 @@ mod tests {
     use sidekicks_store::database::writer::test_file::TestDatabase;
 
     use crate::definitions::store::tests::{SHELL_LINE_LIMIT, open_stores};
+    use crate::engine::ports::kept_payloads::KeptPayloads;
     use crate::schema::schema_parts;
     use crate::test_rows::insert_workflow_version;
 
@@ -136,13 +116,12 @@ mod tests {
     const VERSION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e91";
     const RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e92";
 
-    /// A deleted workflow's value kept as an artifact has that artifact deleted once the delete
-    /// commits. Mutation: the `remove_dropped` call in `delete` dropped, which leaves the artifact
-    /// undeleted.
+    /// The committed deletion releases the kept artifact through the engine's cleanup page.
     #[tokio::test]
     async fn a_deleted_workflows_kept_artifact_is_deleted() {
         let database = TestDatabase::new(schema_parts());
-        let (store, _drafts, payloads) = open_stores(&database, SHELL_LINE_LIMIT).await;
+        let (store, _drafts) = open_stores(&database, SHELL_LINE_LIMIT).await;
+        let payloads = KeptPayloads::default();
         let rows = database.reader();
         insert_workflow_version(&rows, DEFINITION_ID, VERSION_ID, "Nightly");
         let artifact_id =
@@ -168,7 +147,17 @@ mod tests {
         store
             .delete(WorkflowDefinitionId::new(DEFINITION_ID).expect("the test's definition id"))
             .await
-            .expect("the delete commits and removes its kept artifact");
+            .expect("the delete commits");
+        store
+            .cleanup
+            .ready
+            .notified()
+            .now_or_never()
+            .expect("the commit wakes cleanup");
+        store
+            .cleanup
+            .drain(0, &store.pool, &store.writer, &payloads, &store.packages)
+            .await;
 
         assert_eq!(payloads.deletes(), [artifact_id]);
     }

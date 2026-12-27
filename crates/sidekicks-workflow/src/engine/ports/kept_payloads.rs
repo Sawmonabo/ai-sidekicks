@@ -229,6 +229,7 @@ impl StepPayloadArtifacts for KeptPayloads {
     fn delete<'call>(
         &'call self,
         artifact_id: &'call ArtifactId,
+        _owner: Option<WorkflowRunId>,
     ) -> BoxFuture<'call, Result<(), PortError>> {
         self.deletes
             .lock()

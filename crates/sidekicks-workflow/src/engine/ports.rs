@@ -490,12 +490,12 @@ pub trait StepPayloadArtifacts: Send + Sync {
         artifact_id: &'call ArtifactId,
     ) -> BoxFuture<'call, Result<Vec<u8>, PortError>>;
 
-    /// Deletes `artifact_id`, a stored payload no row will name; an artifact that is not
-    /// stored, such as one whose write never ran, counts as deleted. Fails when the artifact
-    /// cannot be removed.
+    /// Removes an unreferenced step payload, matching its original run when supplied.
+    /// Missing, retained or differently owned artifacts stay untouched. Fails on a store error.
     fn delete<'call>(
         &'call self,
         artifact_id: &'call ArtifactId,
+        owner: Option<WorkflowRunId>,
     ) -> BoxFuture<'call, Result<(), PortError>>;
 }
 
@@ -794,6 +794,7 @@ impl StepPayloadArtifacts for RefusingPorts {
     fn delete<'call>(
         &'call self,
         _artifact_id: &'call ArtifactId,
+        _owner: Option<WorkflowRunId>,
     ) -> BoxFuture<'call, Result<(), PortError>> {
         Box::pin(async { Err(REFUSED_PORT_CALL.into()) })
     }

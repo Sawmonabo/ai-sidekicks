@@ -461,7 +461,11 @@ impl RunReloader {
                 continue;
             }
             let (artifact_id, workflow_run_id) = left;
-            let deleted = match self.payloads.delete(&artifact_id).await {
+            let deleted = match self
+                .payloads
+                .delete(&artifact_id, Some(workflow_run_id))
+                .await
+            {
                 Ok(()) => forget_payloads(&self.writer, &[artifact_id])
                     .await
                     .map_err(|error| Box::new(error) as PortError),

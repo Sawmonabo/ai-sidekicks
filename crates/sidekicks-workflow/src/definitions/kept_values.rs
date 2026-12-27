@@ -32,6 +32,7 @@ use sidekicks_store::database::stored_column::{
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 
 use crate::definitions::library::{created_definition_statement, definition_was_created};
+use crate::definitions::store::cleanup::CleanupRequests;
 use crate::engine::ports::{PortError, StepPayloadArtifacts};
 use crate::not_found::WorkflowNotFound;
 
@@ -60,14 +61,13 @@ const UPSERT_KEPT_VALUE_SQL: &str = "INSERT INTO workflow_node_state
 const DELETE_KEPT_VALUES_SQL: &str =
     "DELETE FROM workflow_node_state WHERE definition_id = @definition_id AND node_id = ''";
 
-// The artifact of each kept name `@keys` lists, or of every name when it is NULL, that is kept in
-// one; a write that drops those values reads it first, inside itself.
-const DROPPED_KEPT_ARTIFACTS_SQL: &str = "SELECT artifact_id FROM workflow_node_state
-  WHERE definition_id = @definition_id AND node_id = '' AND artifact_id IS NOT NULL
-    AND (@keys IS NULL OR key IN (SELECT value FROM json_each(@keys)))";
+// A clear or delete retains the artifact IDs in the same transaction that drops their names.
+const RETIRE_KEPT_ARTIFACTS_SQL: &str = "INSERT INTO workflow_definition_removals
+    (definition_id, artifact_id, kept_by_run_id)
+  SELECT definition_id, artifact_id, kept_by_run_id FROM workflow_node_state
+  WHERE definition_id = @definition_id AND node_id = '' AND artifact_id IS NOT NULL";
 
-/// Why kept values were not read or cleared; a refused write keeps nothing, and a clear whose
-/// artifacts were left behind stands.
+/// Why kept values were not read or cleared.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum WorkflowKeptValueError {
     /// The workflow is not in the library, or for a clear was never created
@@ -90,22 +90,7 @@ pub(crate) enum WorkflowKeptValueError {
     /// A kept value's artifact does not hold the one item it was written as.
     #[error("a kept value's artifact does not read as its one item")]
     PayloadItem(#[source] serde_json::Error),
-    /// The clear committed, but an artifact a cleared value named could not be deleted.
-    #[error("the kept values were cleared, but artifacts they named were left behind")]
-    ArtifactsLeftBehind {
-        /// The committed clear's answer.
-        cleared: WorkflowKeptValueClearResponse,
-        /// Each artifact left behind, beside why.
-        #[source]
-        left_behind: KeptArtifactsLeftBehind,
-    },
 }
-
-/// The artifacts of values a committed write dropped that could not be deleted, each beside its
-/// error; the write stands.
-#[derive(Debug, thiserror::Error)]
-#[error("{} artifacts of dropped kept values could not be deleted", .0.len())]
-pub(crate) struct KeptArtifactsLeftBehind(pub(crate) Vec<(ArtifactId, PortError)>);
 
 /// The statements of a write that drops kept values: the read of the artifacts the dropped values
 /// name, first, then the statements that drop them.
@@ -165,46 +150,20 @@ impl KeptArtifactReads {
 
 /// The statements that delete every value a workflow keeps, for a clear or a delete to run in
 /// its write.
-pub(crate) fn clear_kept_values_statements(definition_id: WorkflowDefinitionId) -> KeptValueWrite {
-    KeptValueWrite {
-        statements: vec![
-            dropped_kept_artifacts_statement(definition_id, None),
-            WriteStatement {
-                sql: Cow::Borrowed(DELETE_KEPT_VALUES_SQL),
-                bindings: StatementBindings::Named(vec![text_binding(
-                    "@definition_id",
-                    definition_id.text().as_str(),
-                )]),
-                expected_row_count: None,
-            },
-        ],
-        reads: KeptArtifactReads {
-            dropped_reads: vec![0],
-            kept_artifacts: Vec::new(),
-        },
-    }
-}
-
-/// The read, run inside a write before it drops kept values, of the artifact of each value the
-/// workflow `definition_id` keeps under one of `keys`, or under any name for `None`, kept in one.
-fn dropped_kept_artifacts_statement(
+pub(crate) fn clear_kept_values_statements(
     definition_id: WorkflowDefinitionId,
-    keys: Option<&[&str]>,
-) -> WriteStatement {
-    WriteStatement {
-        sql: Cow::Borrowed(DROPPED_KEPT_ARTIFACTS_SQL),
-        bindings: StatementBindings::Named(vec![
-            text_binding("@definition_id", definition_id.text().as_str()),
-            match keys {
-                Some(keys) => json_list_binding("@keys", &keys),
-                None => (Cow::Borrowed("@keys"), SqlValue::Null),
-            },
-        ]),
+) -> [WriteStatement; 2] {
+    [RETIRE_KEPT_ARTIFACTS_SQL, DELETE_KEPT_VALUES_SQL].map(|sql| WriteStatement {
+        sql: Cow::Borrowed(sql),
+        bindings: StatementBindings::Named(vec![text_binding(
+            "@definition_id",
+            definition_id.text().as_str(),
+        )]),
         expected_row_count: None,
-    }
+    })
 }
 
-// The artifact each row of a committed `dropped_kept_artifacts_statement` names.
+// The artifact each replaced value named before the write.
 fn dropped_artifact_ids(result: &StatementResult) -> Vec<ArtifactId> {
     result
         .rows
@@ -225,7 +184,7 @@ pub(crate) async fn remove_dropped(
 ) -> Vec<(ArtifactId, PortError)> {
     let mut left_behind = Vec::new();
     for artifact_id in ids {
-        if let Err(removal) = payloads.delete(artifact_id).await {
+        if let Err(removal) = payloads.delete(artifact_id, None).await {
             left_behind.push((*artifact_id, removal));
         }
     }
@@ -258,10 +217,18 @@ pub(crate) fn kept_value_statements<'value>(
         .collect();
     let definition_text = definition_id.text();
     let run_text = run_id.text();
-    let mut statements = vec![dropped_kept_artifacts_statement(
-        definition_id,
-        Some(&names),
-    )];
+    let mut statements = vec![WriteStatement {
+        sql: Cow::Borrowed(
+            "SELECT artifact_id FROM workflow_node_state
+            WHERE definition_id = @definition_id AND node_id = '' AND artifact_id IS NOT NULL
+              AND key IN (SELECT value FROM json_each(@keys))",
+        ),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@definition_id", definition_text.as_str()),
+            json_list_binding("@keys", &names),
+        ]),
+        expected_row_count: None,
+    }];
     statements.extend(
         values
             .into_iter()
@@ -358,45 +325,33 @@ impl WorkflowKeptValueStore {
         Ok(kept_values)
     }
 
-    /// Deletes every value the workflow keeps and counts them, then deletes the artifacts the
-    /// cleared values named. Fails with [`WorkflowKeptValueError::NotFound`] for a workflow never
-    /// created, and with [`WorkflowKeptValueError::ArtifactsLeftBehind`], the clear kept, when an
-    /// artifact could not be deleted.
+    /// Clears every kept value and queues its artifacts in one write. Fails on a missing
+    /// definition or a failed write. Restart resumes unfinished artifact cleanup.
     pub(crate) async fn clear(
         &self,
         definition_id: WorkflowDefinitionId,
+        cleanup: &CleanupRequests,
     ) -> Result<WorkflowKeptValueClearResponse, WorkflowKeptValueError> {
-        let clear = clear_kept_values_statements(definition_id);
-        // The clear's statements follow the check that the workflow was created: its read, then
-        // its delete.
-        let mut reads = KeptArtifactReads::default();
-        reads.extend_at(1, clear.reads);
         let mut statements = vec![created_definition_statement(definition_id)];
-        statements.extend(clear.statements);
-        let results = match self.writer.write(statements).await {
+        statements.extend(clear_kept_values_statements(definition_id));
+        let results = match self
+            .writer
+            .write_then(statements, cleanup.on_commit())
+            .await
+        {
             Ok(results) => results,
             Err(WriteError::Refused { .. }) => {
                 return Err(WorkflowNotFound::Definition { definition_id }.into());
             }
             Err(error) => return Err(error.into()),
         };
-        let cleared = WorkflowKeptValueClearResponse {
+        Ok(WorkflowKeptValueClearResponse {
             definition_id,
             cleared_count: SafeInt::new(
                 u64::try_from(results[2].row_count).expect("a row count fits in 64 bits"),
             )
             .expect("a row count is a safe integer"),
-        };
-        let left_behind =
-            remove_dropped(&*self.payloads, &reads.unnamed_artifact_ids(&results)).await;
-        if left_behind.is_empty() {
-            Ok(cleared)
-        } else {
-            Err(WorkflowKeptValueError::ArtifactsLeftBehind {
-                cleared,
-                left_behind: KeptArtifactsLeftBehind(left_behind),
-            })
-        }
+        })
     }
 }
 
@@ -433,10 +388,7 @@ impl From<WorkflowKeptValueError> for HandlerError {
             | WorkflowKeptValueError::Database(_)
             | WorkflowKeptValueError::Pool(_)
             | WorkflowKeptValueError::Payload(_)
-            | WorkflowKeptValueError::PayloadItem(_)
-            | WorkflowKeptValueError::ArtifactsLeftBehind { .. }) => {
-                Self::Internal(Box::new(fault))
-            }
+            | WorkflowKeptValueError::PayloadItem(_)) => Self::Internal(Box::new(fault)),
         }
     }
 }
@@ -458,7 +410,7 @@ mod tests {
     use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
 
     use super::{
-        WORKFLOW_KEPT_VALUE_STORE_STATEMENT_CAPACITY, WorkflowKeptValueStore,
+        CleanupRequests, WORKFLOW_KEPT_VALUE_STORE_STATEMENT_CAPACITY, WorkflowKeptValueStore,
         kept_value_statements, remove_dropped,
     };
     use crate::engine::ports::StepPayloadArtifacts;
@@ -473,7 +425,7 @@ mod tests {
     /// A workflow's kept values over a test database, written through its writer, with the
     /// payload store their artifacts are deleted through.
     struct KeptHarness {
-        _database: TestDatabase,
+        database: TestDatabase,
         writer: Arc<DatabaseWriter>,
         payloads: Arc<KeptPayloads>,
         store: WorkflowKeptValueStore,
@@ -498,7 +450,7 @@ mod tests {
                 Arc::clone(&payloads) as Arc<dyn StepPayloadArtifacts>,
             );
             Self {
-                _database: database,
+                database,
                 writer,
                 payloads,
                 store,
@@ -570,12 +522,30 @@ mod tests {
             .write(&[("body", artifact_reference(named), None)])
             .await;
 
+        let cleanup = CleanupRequests::default();
         let cleared = harness
             .store
-            .clear(definition_id())
+            .clear(definition_id(), &cleanup)
             .await
             .expect("the inline value is cleared");
         assert_eq!(cleared.cleared_count.get(), 1);
+        let packages = crate::packages::test_packages(
+            harness
+                .database
+                .path()
+                .parent()
+                .expect("the database folder")
+                .to_owned(),
+        );
+        cleanup
+            .drain(
+                0,
+                &harness.store.pool,
+                &harness.writer,
+                &*harness.payloads,
+                &packages,
+            )
+            .await;
         assert_eq!(harness.payloads.deletes(), []);
     }
 }

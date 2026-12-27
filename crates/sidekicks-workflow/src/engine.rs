@@ -208,7 +208,6 @@ impl WorkflowEngine {
             Arc::clone(&kinds),
             offers_callback,
             shell_lines,
-            Arc::clone(&ports.payloads),
             Arc::clone(&packages),
         ));
         let kept_values = Arc::new(WorkflowKeptValueStore::new(
@@ -284,6 +283,7 @@ impl WorkflowEngine {
         );
         let tick = EngineTick::new(EngineTickDependencies {
             version_changes: Arc::clone(&definitions.version_changes),
+            cleanup: definitions.cleanup.clone(),
             dispatch,
             event_log,
             pool,
@@ -327,6 +327,7 @@ impl WorkflowEngine {
 
     /// Recovers the sessions with unfinished work after the queue has resumed their agent runs.
     pub async fn recover(&self, writable: impl Fn(&SessionId) -> bool) -> Result<(), PortError> {
+        self.definitions.cleanup.ready.notify_one();
         for session_id in self.reloader.sessions_with_work().await? {
             if writable(&session_id) {
                 self.recover_session(session_id).await?;

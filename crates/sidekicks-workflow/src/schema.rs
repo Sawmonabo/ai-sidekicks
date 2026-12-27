@@ -287,6 +287,18 @@ CREATE TABLE workflow_run_removals (
   storage         TEXT NOT NULL CHECK(json_valid(storage) AND json_type(storage) = 'object')
 ) STRICT;
 
+-- A committed library edit leaves the exact work to finish after a failure or restart.
+-- NULL artifact_id asks for pruning against the current version and unfinished runs.
+CREATE TABLE workflow_definition_removals (
+  position       INTEGER PRIMARY KEY AUTOINCREMENT,
+  definition_id  TEXT NOT NULL REFERENCES workflow_definitions(id),
+  artifact_id    TEXT,
+  kept_by_run_id TEXT,
+  CHECK((artifact_id IS NULL) = (kept_by_run_id IS NULL))
+) STRICT;
+CREATE UNIQUE INDEX idx_workflow_definition_prune ON workflow_definition_removals(definition_id)
+  WHERE artifact_id IS NULL;
+
 -- ---------------------------------------------------------------------------
 -- A successful start records its answer in the same transaction as the run. Reconnecting
 -- replays the original answer even if the run has since ended or been deleted. A session
@@ -629,6 +641,8 @@ CREATE TABLE workflow_node_state (
   CHECK(kept_by_run_id IS NULL OR node_id = ''),
   CHECK(artifact_id IS NULL OR kept_by_run_id IS NOT NULL)
 ) STRICT;
+CREATE INDEX idx_workflow_node_state_artifact ON workflow_node_state(artifact_id)
+  WHERE artifact_id IS NOT NULL;
 CREATE UNIQUE INDEX idx_workflow_node_state_start ON workflow_node_state(key)
   WHERE node_id <> '' AND key GLOB 'start:*';
 CREATE INDEX idx_workflow_node_state_chain

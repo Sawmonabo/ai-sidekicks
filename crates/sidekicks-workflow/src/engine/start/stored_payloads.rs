@@ -122,7 +122,11 @@ impl<'start> StartPayloads<'start> {
     pub(crate) async fn discard(self) -> Vec<(ArtifactId, PortError)> {
         let mut left = Vec::new();
         for artifact_id in self.stored {
-            match self.payloads.delete(&artifact_id).await {
+            match self
+                .payloads
+                .delete(&artifact_id, Some(self.workflow_run_id))
+                .await
+            {
                 Ok(()) => {
                     if let Err(error) = forget_payloads(self.writer, &[artifact_id]).await {
                         left.push((artifact_id, Box::new(error) as PortError));

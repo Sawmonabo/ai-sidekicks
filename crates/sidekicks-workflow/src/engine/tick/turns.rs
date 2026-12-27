@@ -36,6 +36,7 @@ use super::dispatch::{StepDispatch, fill_step_failure};
 use super::live_runs::{LiveRun, LiveStep, TurnAsk};
 use super::walk::{WalkReady, WalkTurn};
 use super::{ParkedAgentRun, ReadyStep, StepReport, StepReportKind, StepSettlement};
+use crate::definitions::store::cleanup::CleanupRequests;
 use crate::engine::chain::KeepGoingIntake;
 use crate::engine::deadlines::EngineDeadlines;
 use crate::engine::event_record::EngineRecorder;
@@ -98,6 +99,8 @@ pub(crate) enum EngineTickInput {
 
 /// What an [`EngineTick`] drives runs through, reads, writes and is woken by.
 pub(crate) struct EngineTickDependencies {
+    /// A committed edit or restart wakes the engine to release retired definition data.
+    pub(crate) cleanup: CleanupRequests,
     /// A re-pin holds its selected definition current through the turn's write.
     pub(crate) version_changes: Arc<KeyedLock<WorkflowDefinitionId>>,
     /// The one dispatch every run's steps go through.
@@ -134,6 +137,7 @@ pub(crate) struct EngineTickDependencies {
 
 /// The engine's tick: the live runs and the one loop that drives them.
 pub(crate) struct EngineTick {
+    cleanup: CleanupRequests,
     version_changes: Arc<KeyedLock<WorkflowDefinitionId>>,
     dispatch: StepDispatch,
     appender: SessionEventAppender,
@@ -244,6 +248,7 @@ impl EngineTick {
     /// The tick over `dependencies`, with no live run.
     pub(crate) fn new(dependencies: EngineTickDependencies) -> Self {
         let EngineTickDependencies {
+            cleanup,
             version_changes,
             dispatch,
             event_log,
@@ -262,6 +267,7 @@ impl EngineTick {
             release,
         } = dependencies;
         Self {
+            cleanup,
             version_changes,
             dispatch,
             appender: SessionEventAppender::new(event_log, SESSION_EVENT_VERSION.clone()),
@@ -289,12 +295,14 @@ impl EngineTick {
         }
     }
 
-    /// Runs turns until the inbox closes: waits for a report, a retry come due, a pause point's end
-    /// or an input unless a run holds a next batch, takes what is queued up to the turn's bound,
-    /// every retry come due and every point ended, reaps each ended run's sweep, and runs the turn.
-    /// Once the inbox closes, it waits for every active point to end, raising no card, so no
-    /// capture is cut short, and for every run's sweep under way.
+    /// Drives turns and pending definition cleanup until the inbox closes or shutdown begins.
+    /// Takes queued reports and inputs up to the turn's bound, every retry due and every pause
+    /// point ended, and reaps ended runs' sweeps. Shutdown waits for active captures and run
+    /// sweeps. The next startup resumes any unfinished definition cleanup.
     pub(crate) async fn run(mut self, stop: tokio_util::sync::CancellationToken) {
+        // One outstanding page. A notification while it runs waits for the next page.
+        let mut cleanup = JoinSet::<i64>::new();
+        let mut after = 0;
         let mut reports = Vec::with_capacity(TURN_REPORT_LIMIT);
         let mut inputs = Vec::new();
         let mut due = Vec::new();
@@ -303,21 +311,41 @@ impl EngineTick {
             if stop.is_cancelled() {
                 break;
             }
-            // A pinned step or an at-once failure has no driver to wake the loop.
-            if self.batched.is_empty() {
-                tokio::select! {
-                    () = stop.cancelled() => break 'turns,
-                    _ = self.reports.recv_many(&mut reports, TURN_REPORT_LIMIT) => {}
-                    Some(timer) = self.retries.join_next(), if !self.retries.is_empty() => {
-                        due.extend(retry_due(timer));
-                    }
-                    Some(point) = self.pause_points.join_next_with_id(),
-                        if !self.pause_points.is_empty() => ended.push(point),
-                    input = self.inbox.recv() => match input {
-                        Some(input) => inputs.push(input),
-                        None => break 'turns,
-                    },
+            tokio::select! {
+                () = stop.cancelled() => break 'turns,
+                // A pinned step or an at-once failure has no driver to wake the loop.
+                () = std::future::ready(()), if !self.batched.is_empty() => {}
+                () = self.cleanup.ready.notified(), if cleanup.is_empty() => {
+                    let requests = self.cleanup.clone();
+                    let pool = Arc::clone(&self.pool);
+                    let writer = Arc::clone(&self.writer);
+                    let payloads = Arc::clone(&self.payloads);
+                    let packages = Arc::clone(&self.release.packages);
+                    cleanup.spawn(async move {
+                        requests.drain(after, &pool, &writer, &*payloads, &packages).await
+                    });
+                    continue;
                 }
+                Some(result) = cleanup.join_next(), if !cleanup.is_empty() => {
+                    match result {
+                        Ok(position) => after = position,
+                        Err(error) => tracing::warn!(
+                            error = &error as &(dyn Error + 'static),
+                            "workflow definition cleanup stopped"
+                        ),
+                    }
+                    continue;
+                }
+                _ = self.reports.recv_many(&mut reports, TURN_REPORT_LIMIT) => {}
+                Some(timer) = self.retries.join_next(), if !self.retries.is_empty() => {
+                    due.extend(retry_due(timer));
+                }
+                Some(point) = self.pause_points.join_next_with_id(),
+                    if !self.pause_points.is_empty() => ended.push(point),
+                input = self.inbox.recv() => match input {
+                    Some(input) => inputs.push(input),
+                    None => break 'turns,
+                },
             }
             while reports.len() < TURN_REPORT_LIMIT
                 && let Ok(report) = self.reports.try_recv()
@@ -364,6 +392,7 @@ impl EngineTick {
         while let Some(swept) = self.released_sweeps.join_next().await {
             released_run_swept(swept);
         }
+        cleanup.shutdown().await;
     }
 
     /// The pause point whose task `ended`, its task's entry removed; a capture that failed, or

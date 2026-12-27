@@ -26,8 +26,8 @@ use sidekicks_contracts::workflow::definition::item::WorkflowPinnedItem;
 use sidekicks_contracts::workflow::definition::layout::WorkflowLayoutError;
 use sidekicks_contracts::workflow::definition::methods::{
     WorkflowBuilderSave, WorkflowCreateOrigin, WorkflowDefinitionCreateRequest,
-    WorkflowDefinitionCreateResponse, WorkflowDefinitionDeleteResponse,
-    WorkflowDefinitionUpdateRequest, WorkflowDefinitionUpdateResponse,
+    WorkflowDefinitionCreateResponse, WorkflowDefinitionUpdateRequest,
+    WorkflowDefinitionUpdateResponse,
 };
 use sidekicks_contracts::workflow::definition::versions::WorkflowVersionSavedBy;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
@@ -47,25 +47,24 @@ use tokio::task::JoinError;
 use crate::definitions::content_hash::{WorkflowDocumentHash, hash_workflow_body};
 use crate::definitions::drafts::clear_workflow_draft_statement;
 use crate::definitions::errors::{DefinitionRefusal, name_taken, refuse_unless_empty};
-use crate::definitions::kept_values::KeptArtifactsLeftBehind;
 use crate::definitions::library::{WorkflowLibrary, name_holder_statement};
 use crate::definitions::store::settings::{canvas_json, stored_pin_data_json};
 use crate::definitions::stored_document::parse_stored_pin_data;
 use crate::definitions::versions::history::WorkflowVersions;
-use crate::engine::ports::{PortError, StepPayloadArtifacts};
 use crate::expressions::save_check::DocumentReferences;
 use crate::kinds::NodeKindTable;
 use crate::kinds::code::Program;
 use crate::not_found::{WorkflowNotFound, WorkflowVersionAddress};
 use crate::packages::{CodePackages, locks::CodeLocks};
 
+pub(crate) mod cleanup;
 mod deletion;
 mod params;
 mod settings;
 mod validation;
 
-/// The latest version for a refused save and the current document for a pin.
-pub const WORKFLOW_DEFINITION_STORE_STATEMENT_CAPACITY: usize = 2;
+/// Latest version, current document for a pin and pending cleanup page.
+pub const WORKFLOW_DEFINITION_STORE_STATEMENT_CAPACITY: usize = 3;
 
 // A permission level is left to the column's default, so a new workflow starts at `yolo`; the
 // provider is the prefill the create's caller passes.
@@ -176,8 +175,7 @@ impl WorkflowSaveAuthor {
     }
 }
 
-/// Why a write to the library was not kept; a refused write leaves nothing behind, and a delete
-/// whose kept artifacts were left behind stands.
+/// Why a write to the library was not kept.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum WorkflowDefinitionStoreError {
     /// The document breaks a rule or names a held name (`workflow.definition.refused`), or the
@@ -213,19 +211,6 @@ pub(crate) enum WorkflowDefinitionStoreError {
     /// The contract check a tool binding is read through could not be built.
     #[error("the check of a tool binding could not be built")]
     BindingCheck(#[from] ReceivedCheckError),
-    /// The save or delete committed, but an installed version could not be removed.
-    #[error("the workflow change was saved, but unused code folders were left behind")]
-    CodeCleanup(#[source] PortError),
-    /// The delete committed, but an artifact one of the workflow's kept values named could not be
-    /// deleted.
-    #[error("the workflow was deleted, but artifacts its kept values named were left behind")]
-    KeptArtifactsLeftBehind {
-        /// The committed delete's answer.
-        deleted: WorkflowDefinitionDeleteResponse,
-        /// Each artifact left behind, beside why.
-        #[source]
-        left_behind: KeptArtifactsLeftBehind,
-    },
 }
 
 /// Writes the workflow library, reading through the daemon's read pool and writing through its
@@ -239,8 +224,8 @@ pub(crate) struct WorkflowDefinitionStore {
     node_kinds: Arc<NodeKindTable>,
     offers_callback: Box<dyn Fn(&str) -> bool + Send + Sync>,
     shell_line_bound: Arc<ShellLineReadingBound>,
-    /// The store a deleted workflow's kept artifacts are deleted through.
-    payloads: Arc<dyn StepPayloadArtifacts>,
+    /// The engine resumes these requests after a committed edit or restart.
+    pub(crate) cleanup: cleanup::CleanupRequests,
     packages: Arc<CodePackages>,
     /// Serializes publication and retirement of a version with a parked run joining it.
     pub(crate) version_changes: Arc<KeyedLock<WorkflowDefinitionId>>,
@@ -268,14 +253,13 @@ struct SavedVersion {
 
 impl WorkflowDefinitionStore {
     /// Checks saves against the node kinds, the machine's callback tools and the shell line
-    /// bound. Deleting a workflow removes its kept artifacts through `payloads`.
+    /// bound. Deleting a workflow queues its kept artifacts for removal.
     pub(crate) fn new(
         pool: Arc<DatabaseReadPool>,
         writer: Arc<DatabaseWriter>,
         node_kinds: Arc<NodeKindTable>,
         offers_callback: Box<dyn Fn(&str) -> bool + Send + Sync>,
         shell_line_bound: Arc<ShellLineReadingBound>,
-        payloads: Arc<dyn StepPayloadArtifacts>,
         packages: Arc<CodePackages>,
     ) -> Self {
         Self {
@@ -284,7 +268,7 @@ impl WorkflowDefinitionStore {
             node_kinds,
             offers_callback,
             shell_line_bound,
-            payloads,
+            cleanup: cleanup::CleanupRequests::default(),
             packages,
             version_changes: Arc::default(),
             changes: watch::Sender::new(()),
@@ -589,9 +573,16 @@ impl WorkflowDefinitionStore {
         if author.is_user() && request.builder_save == Some(WorkflowBuilderSave::Draft) {
             statements.push(clear_workflow_draft_statement(Some(definition_id)));
         }
+        statements.push(cleanup::prune_statement(
+            definition_id,
+            Some(workflow_version_id),
+        ));
         let publication = self.version_changes.acquire(definition_id).await;
         crate::agent_tools::admit(cancel.as_ref()).map_err(DefinitionRefusal::Expired)?;
-        let result = self.writer.write(statements).await;
+        let result = self
+            .writer
+            .write_then(statements, self.cleanup.on_commit())
+            .await;
         drop(publication);
         let results = match result {
             Ok(results) => results,
@@ -611,10 +602,6 @@ impl WorkflowDefinitionStore {
         if saved.workflow_version_id == workflow_version_id {
             self.changes_for_clients.webhook(Some(definition_id));
             self.changes.send_replace(());
-            self.packages
-                .prune(&self.pool, definition_id)
-                .await
-                .map_err(WorkflowDefinitionStoreError::CodeCleanup)?;
         }
         Ok(WorkflowDefinitionUpdateResponse {
             package_warnings: locks.warnings(&document.nodes),

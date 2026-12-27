@@ -121,11 +121,7 @@ impl From<WorkflowDefinitionStoreError> for HandlerError {
             | WorkflowDefinitionStoreError::Layout(_)
             | WorkflowDefinitionStoreError::LayoutInterrupted(_)
             | WorkflowDefinitionStoreError::ShellLineReading(_)
-            | WorkflowDefinitionStoreError::BindingCheck(_)
-            | WorkflowDefinitionStoreError::CodeCleanup(_)
-            | WorkflowDefinitionStoreError::KeptArtifactsLeftBehind { .. }) => {
-                Self::Internal(Box::new(fault))
-            }
+            | WorkflowDefinitionStoreError::BindingCheck(_)) => Self::Internal(Box::new(fault)),
         }
     }
 }

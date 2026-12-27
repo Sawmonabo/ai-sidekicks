@@ -184,6 +184,18 @@ CREATE TABLE workflow_run_removals (
   storage         TEXT NOT NULL CHECK(json_valid(storage) AND json_type(storage) = 'object')
 ) STRICT;
 
+-- A committed library edit leaves the exact work to finish after a failure or restart.
+-- NULL artifact_id asks for pruning against the current version and unfinished runs.
+CREATE TABLE workflow_definition_removals (
+  position       INTEGER PRIMARY KEY AUTOINCREMENT,
+  definition_id  TEXT NOT NULL REFERENCES workflow_definitions(id),
+  artifact_id    TEXT,
+  kept_by_run_id TEXT,
+  CHECK((artifact_id IS NULL) = (kept_by_run_id IS NULL))
+) STRICT;
+CREATE UNIQUE INDEX idx_workflow_definition_prune ON workflow_definition_removals(definition_id)
+  WHERE artifact_id IS NULL;
+
 -- Each artifact id a run reserves before it stores a payload under it, ahead of the write that
 -- names the payload: a start's, before its run's row, and a turn's, before the turn's write (a turn
 -- reserves a block of ids in one write at its first payload over the inline cap). A start's run
@@ -409,11 +421,11 @@ CREATE TABLE workflow_webhook_receipts (
 -- when. A value over 64 KiB is kept as a file and read back the same way, by the rule a step's payload over
 -- the inline bound follows; artifact_id names that file, so a value is never told apart by its shape. Kept
 -- values belong to the workflow, not to a version: saving, restoring or duplicating a version leaves them, a
--- duplicate starts with none, and `workflow.keptValue.clear` or deleting the workflow removes them. The write
--- that replaces, clears or deletes a value reads its artifact_id first, inside itself, and the artifact is
--- removed right after that write commits, as is the file of a value a step of a deleted workflow kept, which
--- keeps no row; a removal that fails is recorded beside the run's turn or answered beside the clear or delete,
--- and no sweep follows.
+-- duplicate starts with none, and `workflow.keptValue.clear` or deleting the workflow removes them.
+-- A run removes artifacts of values it replaced or could no longer keep after deletion and records
+-- failures beside its committed turn. Clear and delete put artifact and run IDs in
+-- workflow_definition_removals before dropping their names. Cleanup resumes after restart and
+-- leaves artifacts that another value still names.
 -- The overlap slot (waiting) and paused starts (start:*) store the version and original occurrence.
 -- A webhook release checks the saved version and current start policy, independent of token rotation.
 CREATE TABLE workflow_node_state (
@@ -429,6 +441,8 @@ CREATE TABLE workflow_node_state (
   CHECK(kept_by_run_id IS NULL OR node_id = ''),
   CHECK(artifact_id IS NULL OR kept_by_run_id IS NOT NULL)
 ) STRICT;
+CREATE INDEX idx_workflow_node_state_artifact ON workflow_node_state(artifact_id)
+  WHERE artifact_id IS NOT NULL;
 
 -- ========================================================================
 -- 10. workflow_secrets — one row per workflow secret (MUTABLE TRUTH)

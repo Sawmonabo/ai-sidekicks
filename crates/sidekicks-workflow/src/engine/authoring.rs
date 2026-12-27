@@ -121,9 +121,11 @@ impl WorkflowEngine {
             }
             .boxed()
         })?;
+        let cleanup = definitions.cleanup.clone();
         builder.register::<WorkflowKeptValueClear, _>(move |request, _| {
             let store = Arc::clone(&kept_values);
-            async move { Ok(store.clear(request.definition_id).await?) }.boxed()
+            let cleanup = cleanup.clone();
+            async move { Ok(store.clear(request.definition_id, &cleanup).await?) }.boxed()
         })?;
         let providers = Arc::clone(definitions);
         builder.register::<WorkflowProviderUpdate, _>(move |request, _| {
