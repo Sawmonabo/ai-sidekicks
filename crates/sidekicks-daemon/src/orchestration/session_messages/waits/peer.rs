@@ -6,11 +6,13 @@ use sidekicks_contracts::session::peer::SessionPeerWait;
 use sidekicks_contracts::session::peer::wait::{PeerWaitRequest, PeerWaitResponse, PeerWaitTurn};
 use sidekicks_provider::driver::import::terminal::{TurnPosition, turn_key};
 use sidekicks_session::messaging::waits::PeerWait;
+use tokio_util::sync::CancellationToken;
 
-use super::{SessionId, SessionMessageService, SessionSendError, SessionWaitEnd};
+use super::{HostedWait, SessionId, SessionMessageService, SessionSendError, SessionWaitEnd};
+use crate::hosted_account::RemoteGrant;
 use crate::orchestration::session_directory::reported::scoped_id;
 use crate::orchestration::session_messages::peers::Endpoint;
-use crate::remote::relay::client::State;
+use crate::remote::relay::client::RemoteClient;
 
 const ACCESS_ENDED: &str = "Access to the other computer ended.";
 
@@ -66,13 +68,11 @@ impl SessionMessageService {
                     },
                 }));
             }
-            driver
-                .wait_for_terminal_turn(session.to_string(), Some(record.as_record()))
-                .await?
+            driver.wait_for_terminal_turn(session, record).await?
         } else {
             match request.continuation {
                 Some(PeerWaitTurn::Hosted { run_id }) => {
-                    self.observe_hosted(session, Some(run_id), false, None)
+                    self.observe_hosted(session, HostedWait::Peer(run_id))
                         .await?
                 }
                 Some(PeerWaitTurn::Terminal { .. }) => return Ok(missing()),
@@ -174,57 +174,11 @@ impl SessionMessageService {
                     .ok_or_else(lost)?;
                 if let Ok(client) = control.machine_client(&grant, &peer.machine, &cancel).await {
                     drop(control);
-                    let mut status = client.status.clone();
-                    let result = async {
-                        loop {
-                            let generation = {
-                                let Ok(reading) = status
-                                    .wait_for(|r| !matches!(r.state, State::Connecting(_)))
-                                    .await
-                                else {
-                                    return Ok(None);
-                                };
-                                if !matches!(reading.state, State::Connected(_)) {
-                                    return Err(lost());
-                                }
-                                reading.generation
-                            };
-                            if !endpoint.current(&grant) {
-                                return Err(lost());
-                            }
-                            match client
-                                .rpc
-                                .call_current_cancel_on_drop::<SessionPeerWait>(&request, &cancel)
-                                .await
-                            {
-                                Ok(PeerWaitResponse::Ended { end }) if endpoint.current(&grant) => {
-                                    return Ok(Some(end));
-                                }
-                                Err(ClientError::Unavailable { .. }) => {
-                                    if status
-                                        .wait_for(|r| {
-                                            r.generation != generation
-                                                || matches!(r.state, State::Refused(_))
-                                        })
-                                        .await
-                                        .is_err()
-                                    {
-                                        return Ok(None);
-                                    }
-                                }
-                                _ => {
-                                    return Err(SessionSendError::Refused(
-                                        "The other computer could not read this turn.".into(),
-                                    ));
-                                }
-                            }
-                        }
-                    };
                     let end = tokio::select! {
                         biased;
-                        ()=cancel.cancelled()=>return Err(lost()),
-                        ()=grant.until_disabled(&peer.machine)=>None,
-                        end=result=>end?,
+                        () = cancel.cancelled() => return Err(lost()),
+                        () = grant.until_disabled(&peer.machine) => None,
+                        end = read_turn(&grant, &endpoint, &client, &request, &cancel) => end?,
                     };
                     if end.is_some() {
                         return Ok(end);
@@ -236,9 +190,42 @@ impl SessionMessageService {
             // reading or a new client registration may release this wait.
             drop(control);
             tokio::select! {
-                ()=cancel.cancelled()=>return Err(lost()),
-                result=change.changed()=>if result.is_err(){return Ok(None)},
+                () = cancel.cancelled() => return Err(lost()),
+                result = change.changed() => if result.is_err() { return Ok(None) },
             }
         }
     }
+}
+
+// Resume only the pinned turn. The caller keeps the registration and owns
+// cancellation across losses of this machine client.
+async fn read_turn(
+    grant: &RemoteGrant,
+    endpoint: &Endpoint,
+    client: &RemoteClient,
+    request: &PeerWaitRequest,
+    cancel: &CancellationToken,
+) -> Result<Option<SessionWaitEnd>, SessionSendError> {
+    let mut status = client.status.clone();
+    let mut failed = None;
+    while let Ok(connected) = endpoint
+        .connected_generation(grant, &mut status, failed)
+        .await
+    {
+        let generation = connected.ok_or_else(|| SessionSendError::Refused(ACCESS_ENDED.into()))?;
+        match client
+            .rpc
+            .call_current_cancel_on_drop::<SessionPeerWait>(request, cancel)
+            .await
+        {
+            Ok(PeerWaitResponse::Ended { end }) if endpoint.current(grant) => return Ok(Some(end)),
+            Err(ClientError::Unavailable { .. }) => failed = Some(generation),
+            _ => {
+                return Err(SessionSendError::Refused(
+                    "The other computer could not read this turn.".into(),
+                ));
+            }
+        }
+    }
+    Ok(None)
 }

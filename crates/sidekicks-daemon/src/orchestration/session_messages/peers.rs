@@ -13,12 +13,14 @@ use sidekicks_session::messaging::paused_queue::{MessageSource, is_open_send};
 use sidekicks_session::messaging::peers::{self, Binding, Delivery};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::WriteStatement;
+use tokio::sync::watch;
 
 use super::SessionMessageService;
 use super::send::SessionSendError;
 use super::states::{SendContext, StopOrigins};
 use crate::hosted_account::RemoteGrant;
 use crate::orchestration::session_directory::reported::scoped_id;
+use crate::remote::relay::client::{ConnectionStatus, State as Connection};
 
 pub(crate) mod files;
 mod follow;
@@ -85,6 +87,28 @@ impl Endpoint {
         key: [u8; 32],
     ) -> Option<Self> {
         Self::of(grant, machine).filter(|endpoint| endpoint.key == key)
+    }
+
+    /// Wait for a usable connection, skipping the generation that just failed.
+    /// A refusal ends this selection. A closed watch releases the client so a
+    /// durable observer can resume when the registration is available again.
+    pub(crate) async fn connected_generation(
+        &self,
+        grant: &RemoteGrant,
+        status: &mut watch::Receiver<ConnectionStatus>,
+        failed: Option<u64>,
+    ) -> Result<Option<u64>, watch::error::RecvError> {
+        let reading = status
+            .wait_for(|reading| match &reading.state {
+                Connection::Connecting(_) => false,
+                Connection::Connected(_) => Some(reading.generation) != failed,
+                Connection::Refused(_) => true,
+            })
+            .await?;
+        Ok(
+            (matches!(reading.state, Connection::Connected(_)) && self.current(grant))
+                .then_some(reading.generation),
+        )
     }
 
     fn matches(&self, binding: &Binding) -> bool {

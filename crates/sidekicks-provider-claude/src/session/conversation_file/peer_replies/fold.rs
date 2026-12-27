@@ -294,13 +294,12 @@ fn read_uuid(text: &str) -> Option<Uuid> {
     Uuid::parse_str(text).ok()
 }
 
-/// Reads the named turn or the latest one, following only its own reply chain. The second value
+/// Reads the named turn, following only its own reply chain. The second value
 /// tells a wait whether the session has already gone on to a later turn.
 pub(crate) async fn read_terminal_turn(
     file: &Path,
-    turn_record: Option<&str>,
+    turn: &str,
 ) -> std::io::Result<(SessionWaitEnd, bool)> {
-    let mut current = turn_record.map(str::to_owned);
     let mut awaited = AwaitedMessage::new(0);
     let mut advanced = false;
     active_chain(file, None)
@@ -317,29 +316,19 @@ pub(crate) async fn read_terminal_turn(
             if line.entry.is_sidechain == Some(true) {
                 return ControlFlow::Continue(());
             }
-            if line.starts_turn() {
-                if turn_record.is_none() {
-                    current.clone_from(&line.entry.uuid);
-                    awaited.reread();
-                } else if !matches!(awaited.turn, TurnReading::Unseen) {
-                    advanced = true;
-                    return ControlFlow::Break(());
-                }
+            if line.starts_turn() && !matches!(awaited.turn, TurnReading::Unseen) {
+                advanced = true;
+                return ControlFlow::Break(());
             }
-            if let Some(id) = &current {
-                let _read = awaited.fold(id, &line);
-            }
+            let _read = awaited.fold(turn, &line);
             ControlFlow::Continue(())
         })
         .await?;
-    let end = match current.and_then(|id| awaited.settle(id)) {
+    let end = match awaited.settle(turn.to_owned()) {
         Some(SessionMessageReading::Answered { answer, .. }) => SessionWaitEnd::Finished {
             answer: answer.unwrap_or_default(),
         },
         Some(SessionMessageReading::Failed { notice, .. }) => SessionWaitEnd::Failed { notice },
-        _ if turn_record.is_none() => SessionWaitEnd::Finished {
-            answer: String::new(),
-        },
         _ => SessionWaitEnd::Failed {
             notice: "Claude Code has no record of that turn.".to_owned(),
         },

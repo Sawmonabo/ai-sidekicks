@@ -276,16 +276,16 @@ impl Owner {
             State::Connected(_) => None,
             State::Refused(_) => return None,
         };
-        if let Some(at) = start {
-            let _ready = timeout_at(
-                at + LINK_REOPEN_WINDOW,
-                status.wait_for(|value| !matches!(value.state, State::Connecting(_))),
+        if let Some(at) = start
+            && !matches!(
+                timeout_at(
+                    at + LINK_REOPEN_WINDOW,
+                    computer.connected_generation(&grant, &mut status, None),
+                )
+                .await,
+                Ok(Ok(Some(_)))
             )
-            .await
-            .ok()?
-            .ok()?;
-        }
-        if !matches!(status.borrow().state, State::Connected(_)) {
+        {
             return None;
         }
         let owner = Arc::new(Self {

@@ -21,7 +21,7 @@ use sidekicks_store::events::session::read::session_read_bound;
 use super::SessionMessageService;
 use super::send::SessionSendError;
 use super::states::SendContext;
-use super::waits::read_outcome;
+use super::waits::HostedWait;
 
 impl SessionMessageService {
     /// Track the chain through the whole run, even when the message joined a running turn.
@@ -52,7 +52,10 @@ impl SessionMessageService {
                 match live {
                     Ok(false) => break,
                     Err(error) => {
-                        tracing::error!(%error,"could not follow the incoming session chain");
+                        tracing::error!(
+                            error = &error as &(dyn std::error::Error + 'static),
+                            "could not follow the incoming session chain"
+                        );
                         break;
                     }
                     Ok(true) => {}
@@ -109,7 +112,10 @@ impl SessionMessageService {
                             None => return,
                             Some(Ok(())) => {}
                             Some(Err(error)) => {
-                                tracing::warn!(%error, "could not confirm a session message after restart");
+                                tracing::warn!(
+                                    error = &error as &(dyn std::error::Error + 'static),
+                                    "could not confirm a session message after restart"
+                                );
                                 continue;
                             }
                         }
@@ -292,20 +298,16 @@ impl SessionMessageService {
         tokio::spawn(async move {
             let answer = async {
                 if let Some(run) = run {
-                    return service.recovered_answer(target, run).await;
+                    return service.observe_hosted(target, HostedWait::Reply(run)).await;
                 }
                 if send.is_terminal_target
                     && let Ok(turn) = serde_json::from_str::<TerminalTurn>(&turn_record)
-                    && Some(turn.reference) == send.receiver_conversation
-                    && (send.by_person || turn.reference == target)
+                    && let Some(reference) = send.receiver_conversation
+                    && turn.reference == reference
+                    && (send.by_person || reference == target)
                 {
                     let driver = service.directory.providers.lookup(&turn.provider)?;
-                    return Ok(driver
-                        .wait_for_terminal_turn(
-                            turn.reference.to_string(),
-                            Some(turn_record.clone()),
-                        )
-                        .await?);
+                    return Ok(driver.wait_for_terminal_turn(reference, turn).await?);
                 }
                 Ok(None)
             };
@@ -332,38 +334,14 @@ impl SessionMessageService {
                     ),
                 ) => return,
                 Err(error) => {
-                    tracing::warn!(%error, "could not read a session reply after restart");
+                    tracing::warn!(
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "could not read a session reply after restart"
+                    );
                     return;
                 }
             };
             service.publish(reading);
         });
-    }
-
-    async fn recovered_answer(
-        &self,
-        session: SessionId,
-        run: RunId,
-    ) -> Result<Option<SessionWaitEnd>, SessionSendError> {
-        let mut changed = self.log.change_count(&session);
-        let mut deleted = self.log.change_count(&DAEMON_SCOPE_SENTINEL_SESSION_ID);
-        loop {
-            let bound =
-                session_read_bound(&*self.directory.read_damaged_from_sequence, &session, None);
-            let (_, end) = self
-                .directory
-                .pool
-                .read(ReadLength::Short, move |reader| {
-                    read_outcome(reader, session, bound, Some(run), false)
-                })
-                .await?;
-            if !matches!(end, None | Some(SessionWaitEnd::NeedsPerson { .. })) {
-                return Ok(end);
-            }
-            tokio::select! {
-                result=changed.changed()=>if result.is_err(){return Ok(None)},
-                result=deleted.changed()=>if result.is_err(){return Ok(None)},
-            }
-        }
     }
 }

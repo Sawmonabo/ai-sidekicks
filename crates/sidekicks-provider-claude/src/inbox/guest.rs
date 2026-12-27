@@ -101,14 +101,14 @@ pub(crate) enum TerminalOperation {
         /// Selected position in its active transcript.
         position: sidekicks_provider::driver::import::terminal::TurnPosition,
     },
-    /// Read the specific turn requested, or the latest when not specified.
+    /// Follow the pinned turn in this conversation.
     Turn {
         /// The terminal's selected configuration home.
         folder: PathBuf,
         /// Provider's own conversation id.
         session: String,
-        /// Turn from the delivery receipt, when known.
-        turn: Option<String>,
+        /// Turn from the delivery receipt or wait selection.
+        turn: String,
     },
     /// Stream a stable original record to the desktop's import mapper on return.
     Return {
@@ -254,7 +254,7 @@ pub(crate) fn serve(spawner: &Spawner, mut stream: WslStream) -> BoxFuture<'_, i
                         let file = find_claude_conversation_file(&folder, &session)
                             .await?
                             .ok_or(io::ErrorKind::NotFound)?;
-                        let end = peer_replies::read_terminal_turn(&file, turn.as_deref()).await?;
+                        let end = peer_replies::read_terminal_turn(&file, &turn).await?;
                         stream.reply(&end).await
                     }
                     TerminalOperation::History {

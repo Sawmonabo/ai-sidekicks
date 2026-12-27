@@ -164,34 +164,17 @@ impl TerminalSessionQueries for CodexDriver {
 
     fn wait_for_terminal_turn(
         &self,
-        session_id: String,
-        turn_record: Option<String>,
+        reference: SessionId,
+        turn: TerminalTurn,
     ) -> BoxFuture<'_, Result<Option<SessionWaitEnd>, DriverError>> {
         async move {
-            let recorded = turn_record
-                .as_deref()
-                .map(serde_json::from_str::<TerminalTurn>)
-                .transpose()
-                .map_err(|error| DriverError::Internal(Box::new(error)))?;
-            let (service, session_id) = terminal_service(
-                self,
-                &session_id,
-                recorded.as_ref().map(|record| record.conversation.as_str()),
-            )
-            .await?;
-            let turn_id = if let Some(record) = recorded {
-                record.turn
-            } else if let Some(latest) =
-                read_codex_newest_turn(service.connection()?.as_ref(), &session_id).await?
-            {
-                latest.id
-            } else {
-                return Ok(Some(SessionWaitEnd::Finished {
-                    answer: String::new(),
-                }));
-            };
+            if !turn.belongs_to(reference, &crate::DESCRIPTOR.provider_id()) {
+                return Err(gone(&reference.to_string()));
+            }
+            let (service, session_id) =
+                terminal_service(self, &reference.to_string(), Some(&turn.conversation)).await?;
             Ok(
-                match await_turn_end_again(&self.registry, service, &session_id, &turn_id).await {
+                match await_turn_end_again(&self.registry, service, &session_id, &turn.turn).await {
                     TurnEndReread::Ended(CodexTerminalTurnEnd::Answered { reply }) => {
                         Some(SessionWaitEnd::Finished {
                             answer: reply.unwrap_or_default(),
@@ -296,11 +279,13 @@ async fn terminal_service(
         .registry
         .terminal_service_for_thread(thread_id, recorded)
         .await?
-        .ok_or_else(|| {
-            DriverError::Internal(Box::new(CodexTerminalExchangeError::GivenUp {
-                thread_id: thread_id.to_owned(),
-            }))
-        })
+        .ok_or_else(|| gone(thread_id))
+}
+
+fn gone(id: &str) -> DriverError {
+    DriverError::Internal(Box::new(CodexTerminalExchangeError::GivenUp {
+        thread_id: id.to_owned(),
+    }))
 }
 
 async fn fork_terminal(

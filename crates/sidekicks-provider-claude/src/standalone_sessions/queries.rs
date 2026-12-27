@@ -302,28 +302,18 @@ impl TerminalSessionQueries for ClaudeDriver {
 
     fn wait_for_terminal_turn(
         &self,
-        session_id: String,
-        turn_record: Option<String>,
+        reference: SessionId,
+        turn: TerminalTurn,
     ) -> BoxFuture<'_, Result<Option<SessionWaitEnd>, DriverError>> {
         async move {
-            let recorded = turn_record
-                .as_deref()
-                .map(serde_json::from_str::<TerminalTurn>)
-                .transpose()
-                .map_err(internal)?;
-            if recorded.as_ref().is_some_and(|record| {
-                record.provider != crate::DESCRIPTOR.provider_id()
-                    || record.reference.text().as_str() != session_id
-            }) {
+            if !turn.belongs_to(reference, &crate::DESCRIPTOR.provider_id()) {
                 return Err(gone());
             }
-            let conversation = recorded.as_ref().map(|record| record.conversation.as_str());
             let target = self
-                .terminal_entry(&session_id, conversation)
+                .terminal_entry(&reference.to_string(), Some(&turn.conversation))
                 .await?
                 .ok_or_else(gone)?;
-            let turn_record = recorded.as_ref().map(|record| record.turn.as_str());
-            let (end, advanced) = target.turn(turn_record).await?;
+            let (end, advanced) = target.turn(&turn.turn).await?;
             if advanced {
                 return Ok(Some(end));
             }
@@ -358,7 +348,7 @@ impl TerminalSessionQueries for ClaudeDriver {
             if idle.await.is_err() {
                 return Ok(None);
             }
-            let (end, _) = target.turn(turn_record).await?;
+            let (end, _) = target.turn(&turn.turn).await?;
             Ok(Some(end))
         }
         .boxed()
@@ -542,14 +532,14 @@ impl TerminalEntry {
         }))
     }
 
-    async fn turn(&self, turn: Option<&str>) -> Result<(SessionWaitEnd, bool), DriverError> {
+    async fn turn(&self, turn: &str) -> Result<(SessionWaitEnd, bool), DriverError> {
         let folder = self.home.config_folder();
         if let Some(guest) = &self.guest {
             return guest
                 .request(TerminalOperation::Turn {
                     folder: folder.to_owned(),
                     session: self.native.clone(),
-                    turn: turn.map(str::to_owned),
+                    turn: turn.to_owned(),
                 })
                 .await
                 .map_err(internal);

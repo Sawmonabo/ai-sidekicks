@@ -239,6 +239,11 @@ pub struct TerminalTurn {
 }
 
 impl TerminalTurn {
+    /// Check the selected route before the driver looks up the original conversation.
+    pub fn belongs_to(&self, reference: SessionId, provider: &ProviderId) -> bool {
+        self.reference == reference && &self.provider == provider
+    }
+
     /// The opaque value kept by the delivery receipt and its waits.
     pub fn record(
         provider: ProviderId,
@@ -387,12 +392,12 @@ pub trait TerminalSessionQueries {
         position: super::import::terminal::TurnPosition,
     ) -> BoxFuture<'_, Result<Option<TerminalTurn>, DriverError>>;
 
-    /// Reads the given terminal turn or the current one, waiting for its end. A daemon stop
+    /// Reads only the turn pinned for the selected session. A daemon stop
     /// leaves the wait open with no result. A failed provider read fails the call.
     fn wait_for_terminal_turn(
         &self,
-        session_id: String,
-        turn_record: Option<String>,
+        reference: SessionId,
+        turn: TerminalTurn,
     ) -> BoxFuture<'_, Result<Option<SessionWaitEnd>, DriverError>>;
 }
 
@@ -428,8 +433,8 @@ impl TerminalSessionQueries for super::contract::MockProviderDriver {
 
     fn wait_for_terminal_turn(
         &self,
-        _session_id: String,
-        _turn_record: Option<String>,
+        _reference: SessionId,
+        _turn: TerminalTurn,
     ) -> BoxFuture<'_, Result<Option<SessionWaitEnd>, DriverError>> {
         unreachable!("terminal waits need a terminal session")
     }

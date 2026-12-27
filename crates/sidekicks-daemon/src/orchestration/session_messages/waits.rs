@@ -47,6 +47,22 @@ mod peer;
 pub(super) type WaitKey = (SessionId, ToolCallId, Option<RunId>);
 type WaitResult = Result<SessionWaitWording, SessionSendError>;
 
+/// Waits can answer when a person is needed. A recovered send must follow
+/// its original run through that pause to publish the eventual answer.
+pub(super) enum HostedWait<'a> {
+    /// Register the first observed lead turn unless delivery will name it.
+    Local {
+        key: &'a WaitKey,
+        target: &'a WaitTarget,
+        run: Option<RunId>,
+        waiting_for_delivery: bool,
+    },
+    /// A remote observer already selected this run before registration.
+    Peer(RunId),
+    /// An existing delivery receipt identifies this exact run.
+    Reply(RunId),
+}
+
 /// Only the original waiting tool call can acquire this receiving turn.
 pub(super) fn wait_receipt(
     context: &SendContext,
@@ -151,7 +167,10 @@ impl Drop for WaitTicket {
                     let _delivery = service.deliveries.acquire(key.0).await;
                     if let Err(error) = service.waits.remove_call(&key.0, &key.1, key.2, wake).await
                     {
-                        tracing::error!(%error,"canceling a session wait failed");
+                        tracing::error!(
+                            error = &error as &(dyn std::error::Error + 'static),
+                            "canceling a session wait failed"
+                        );
                     }
                 });
             }
@@ -279,7 +298,10 @@ impl SessionMessageService {
                 },
             };
             if let Err(error) = service.complete(key, target, end).await {
-                tracing::error!(%error,"the session wait could not be answered");
+                tracing::error!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "the session wait could not be answered"
+                );
             }
         });
     }
@@ -347,14 +369,15 @@ impl SessionMessageService {
             }
             let driver = self.directory.providers.lookup(provider)?;
             let record = match turn {
-                Some(record)
-                    if serde_json::from_str::<TerminalTurn>(&record).is_ok_and(|stored| {
-                        stored.reference == session && &stored.provider == provider
-                    }) =>
-                {
-                    record
+                Some(record) => {
+                    let Some(turn) = serde_json::from_str::<TerminalTurn>(&record)
+                        .ok()
+                        .filter(|turn| turn.belongs_to(session, provider))
+                    else {
+                        return Ok(Some(SessionWaitEnd::NotFound {}));
+                    };
+                    turn
                 }
-                Some(_) => return Ok(Some(SessionWaitEnd::NotFound {})),
                 None => {
                     let Some(latest) = driver
                         .terminal_wait_turn(session, TurnPosition::Latest(1))
@@ -364,22 +387,29 @@ impl SessionMessageService {
                             answer: String::new(),
                         }));
                     };
-                    let record = latest.as_record();
-                    self.waits.bind_turn(key.0, &key.1, target, &record).await?;
-                    record
+                    self.waits
+                        .bind_turn(key.0, &key.1, target, &latest.as_record())
+                        .await?;
+                    latest
                 }
             };
-            return Ok(driver
-                .wait_for_terminal_turn(session.to_string(), Some(record))
-                .await?);
+            return Ok(driver.wait_for_terminal_turn(session, record).await?);
         }
         let exact = turn
             .as_deref()
             .map(RunId::new)
             .transpose()
             .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
-        self.observe_hosted(session, exact, waiting_for_delivery, Some((key, target)))
-            .await
+        self.observe_hosted(
+            session,
+            HostedWait::Local {
+                key,
+                target,
+                run: exact,
+                waiting_for_delivery,
+            },
+        )
+        .await
     }
 
     async fn hosted_outcome(
@@ -397,13 +427,19 @@ impl SessionMessageService {
             .await
     }
 
-    async fn observe_hosted(
+    pub(super) async fn observe_hosted(
         &self,
         session: SessionId,
-        mut exact: Option<RunId>,
-        waiting_for_delivery: bool,
-        local: Option<(&WaitKey, &WaitTarget)>,
+        watch: HostedWait<'_>,
     ) -> Result<Option<SessionWaitEnd>, SessionSendError> {
+        let (mut exact, waiting_for_delivery) = match watch {
+            HostedWait::Local {
+                run,
+                waiting_for_delivery,
+                ..
+            } => (run, waiting_for_delivery),
+            HostedWait::Peer(id) | HostedWait::Reply(id) => (Some(id), false),
+        };
         let mut changed = self.log.change_count(&session);
         let mut deleted = self.log.change_count(&DAEMON_SCOPE_SENTINEL_SESSION_ID);
         loop {
@@ -413,14 +449,17 @@ impl SessionMessageService {
             if exact.is_none()
                 && !waiting_for_delivery
                 && let Some(id) = run
-                && let Some((key, target)) = local
+                && let HostedWait::Local { key, target, .. } = watch
             {
                 self.waits
                     .bind_turn(key.0, &key.1, target, id.text().as_str())
                     .await?;
             }
-            if end.is_some() {
-                return Ok(end);
+            match end {
+                None => {}
+                Some(SessionWaitEnd::NeedsPerson { .. })
+                    if matches!(watch, HostedWait::Reply(_)) => {}
+                _ => return Ok(end),
             }
             exact = run;
             tokio::select! {

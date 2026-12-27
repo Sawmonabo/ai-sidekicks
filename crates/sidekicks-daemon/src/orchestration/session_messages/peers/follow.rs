@@ -1,7 +1,6 @@
 //! Release a pending address only from the current account reading. Serialize
 //! submissions per computer, but let previous receipts wait independently.
 
-use sidekicks_contracts::jsonrpc::message::MAX_CALLS_IN_FLIGHT;
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc,
@@ -10,6 +9,7 @@ use std::sync::{
 
 use futures::stream::{FuturesUnordered, StreamExt as _};
 use sidekicks_client::error::ClientError;
+use sidekicks_contracts::jsonrpc::message::MAX_CALLS_IN_FLIGHT;
 use sidekicks_contracts::session::peer::send::PeerReceiptRequest;
 use sidekicks_contracts::session::peer::{SessionPeerReceipt, SessionPeerSend};
 use sidekicks_session::messaging::paused_queue::held_for;
@@ -21,7 +21,6 @@ use super::{
     Delivery, Endpoint, MessageSource, PeerReceipt, QueueItemId, ReadLength, RemoteGrant,
     SendContext, SessionMessageService, SessionSendError, State, failed, peers,
 };
-use crate::remote::relay::client::State as Connection;
 
 impl SessionMessageService {
     async fn pending_routes(&self) -> Result<Vec<QueueItemId>, SessionSendError> {
@@ -186,27 +185,17 @@ impl SessionMessageService {
         let route = row.binding.route;
         let mut submitted = row.attempted;
         let mut after = None;
-        while endpoint.current(grant) {
-            if status
-                .wait_for(|value| !matches!(value.state, Connection::Connecting(_)))
-                .await
-                .is_err()
-            {
-                break;
-            }
-            let generation = {
-                let reading = status.borrow_and_update();
-                if !matches!(reading.state, Connection::Connected(_)) {
-                    break;
-                }
-                reading.generation
-            };
+        let mut failed_generation = None;
+        while let Ok(Some(generation)) = endpoint
+            .connected_generation(grant, &mut status, failed_generation.take())
+            .await
+        {
             let reading_receipt = submitted;
             let reply = if submitted {
                 let query = PeerReceiptRequest { route, after };
                 client
                     .rpc
-                    .call_current::<SessionPeerReceipt>(&query, cancel)
+                    .call_current_cancel_on_drop::<SessionPeerReceipt>(&query, cancel)
                     .await
             } else {
                 let Some(message) = self.envelope(row).await? else {
@@ -219,16 +208,7 @@ impl SessionMessageService {
                     .await
                 {
                     if matches!(error, ClientError::Unavailable { .. }) {
-                        if status
-                            .wait_for(|reading| {
-                                reading.generation != generation
-                                    || matches!(reading.state, Connection::Refused(_))
-                            })
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
+                        failed_generation = Some(generation);
                         continue;
                     }
                     return self
@@ -266,16 +246,7 @@ impl SessionMessageService {
                 Ok(PeerReceipt::Missing) => break,
                 Ok(value) => value,
                 Err(ClientError::Unavailable { .. }) => {
-                    if status
-                        .wait_for(|reading| {
-                            reading.generation != generation
-                                || matches!(reading.state, Connection::Refused(_))
-                        })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
+                    failed_generation = Some(generation);
                     after = None;
                     continue;
                 }

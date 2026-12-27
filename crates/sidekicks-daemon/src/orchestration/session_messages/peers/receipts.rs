@@ -90,7 +90,7 @@ impl SessionMessageService {
                     .directory
                     .providers
                     .lookup(&terminal.provider)?
-                    .wait_for_terminal_turn(row.local.to_string(), Some(turn.clone()))
+                    .wait_for_terminal_turn(row.local, terminal)
                     .await?;
                 Some(end.ok_or(SessionSendError::Denied)?)
             } else {
