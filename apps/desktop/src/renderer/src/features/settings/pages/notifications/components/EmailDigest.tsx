@@ -79,11 +79,12 @@ export function EmailDigest(props: {
     microsoft ? password : signIn,
   ]);
   const hasServer = known || (needsServer && mailServer.length > 0);
+  const credentials = delivery?.credentials.state === "read" ? delivery.credentials : undefined;
   const configured =
     waiting === undefined &&
-    delivery !== undefined &&
+    credentials !== undefined &&
     hasServer &&
-    (microsoft ? delivery.signIn === "signedIn" : delivery.passwordSaved);
+    (microsoft ? credentials.signIn === "signedIn" : credentials.passwordSaved);
   const reason =
     needsServer && !hasServer
       ? "Add the mail server first."
@@ -176,11 +177,11 @@ export function EmailDigest(props: {
         </div>
       )}
       <NotificationRow file={file} control={microsoft ? signIn : password} waiting={waiting}>
-        {delivery &&
+        {credentials &&
           (microsoft ? (
             <MailAccount
               sendTo={sendTo}
-              signIn={delivery.signIn}
+              signIn={credentials.signIn}
               refresh={refresh}
               disabled={locked || !hasServer}
               onSignOut={turnOff}
@@ -189,9 +190,10 @@ export function EmailDigest(props: {
             <DeliverySecret
               control={NOTIFICATION_CONTROLS.password}
               disabled={locked || !hasServer}
-              saved={delivery.passwordSaved ? "Saved" : null}
+              saved={credentials.passwordSaved ? "Saved" : null}
               save={async (password) => {
                 const reply = await callDaemon(bridge, "attention.mailPassword.update", {
+                  expected: settings,
                   password,
                 });
                 if (reply.status === "refused") return reply.refusal;
@@ -199,7 +201,9 @@ export function EmailDigest(props: {
                 return undefined;
               }}
               remove={async () => {
-                const reply = await callDaemon(bridge, "attention.mailPassword.delete", {});
+                const reply = await callDaemon(bridge, "attention.mailPassword.delete", {
+                  expected: settings,
+                });
                 if (reply.status === "refused") return reply.refusal;
                 turnOff();
                 refresh();
@@ -222,10 +226,13 @@ export function EmailDigest(props: {
           }}
         />
       </NotificationRow>
-      <NotificationRow file={file} control={NOTIFICATION_CONTROLS.testEmail} waiting={waiting}>
+      <NotificationRow
+        file={file}
+        control={NOTIFICATION_CONTROLS.testEmail}
+        waiting={delivery ? undefined : waiting}
+      >
         {delivery && (
           <DeliveryTest
-            key={`test:${delivery.signIn}:${String(delivery.passwordSaved)}`}
             bridge={bridge}
             channel="emailDigest"
             lastOutcome={delivery.lastOutcome}

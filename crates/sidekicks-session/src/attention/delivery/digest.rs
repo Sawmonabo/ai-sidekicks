@@ -11,7 +11,7 @@ use sidekicks_contracts::attention::{
     AttentionDeliveryChannel, AttentionDeliveryMissing, AttentionDeliveryNotConfiguredDetails,
     AttentionDeliveryOutcome, AttentionDeliveryRefusalStage, AttentionDeliveryResult,
     AttentionDeliverySecret, AttentionDeliveryStoreUnavailableCause, AttentionDeliveryTestResponse,
-    AttentionEmailDigestDelivery,
+    AttentionEmailDigestDelivery, AttentionMailCredentials, AttentionMailSignIn,
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::{EmailDigestSettings, MachineSettings};
@@ -156,45 +156,89 @@ impl EmailDigest {
         tokio::spawn(Arc::clone(self).run(settings, stop))
     }
 
-    /// Reads the current mailbox, the server directory and the last scheduled delivery.
-    pub async fn delivery(&self) -> Result<AttentionEmailDigestDelivery, DigestError> {
-        let _held = self.secrets.lock().await;
-        let settings = self.settings().await?;
-        let sign_in = self
-            .account_status(settings.send_to.as_ref().map(|to| to.as_str()))
-            .await?
-            .0;
-        let password_saved = match mail_server::resolve(&settings) {
-            Ok(server) if !server.is_microsoft() => self.has_password(&server).await?,
-            Ok(_) | Err(_) => false,
-        };
+    /// Returns the directory and last scheduled outcome even if this mailbox cannot be read.
+    /// Fails when the outcome cannot be read from storage.
+    pub async fn delivery(
+        &self,
+        expected: &EmailDigestSettings,
+    ) -> Result<AttentionEmailDigestDelivery, DigestError> {
+        let credentials = self.credentials(expected).await;
         let (known_mail_domains, microsoft_mail_domains) = mail_server::domains();
         Ok(AttentionEmailDigestDelivery {
-            password_saved,
-            sign_in,
+            credentials,
             known_mail_domains,
             microsoft_mail_domains,
             last_outcome: self.outcome().await?.last_outcome,
         })
     }
 
-    /// Saves a write-only password bound to the recipient and outgoing service.
-    pub async fn save_password(
+    async fn credentials(&self, expected: &EmailDigestSettings) -> AttentionMailCredentials {
+        let _held = self.secrets.lock().await;
+        let Ok(settings) = self.settings().await else {
+            return AttentionMailCredentials::SettingsUnavailable {};
+        };
+        if !settings.same_mailbox(expected) {
+            return AttentionMailCredentials::MailboxChanged {};
+        }
+        let status = match mail_server::resolve(&settings) {
+            Ok(server) if server.is_microsoft() => self
+                .account_status(Some(server.send_to))
+                .await
+                .map(|(sign_in, _)| (sign_in, false)),
+            Ok(server) => self
+                .has_password(&server)
+                .await
+                .map(|saved| (AttentionMailSignIn::SignedOut, saved)),
+            Err(_) => Ok((AttentionMailSignIn::SignedOut, false)),
+        };
+        match status {
+            Ok((sign_in, password_saved)) => AttentionMailCredentials::Read {
+                sign_in,
+                password_saved,
+            },
+            Err(refusal) => AttentionMailCredentials::Unavailable {
+                cause: refusal.cause(),
+            },
+        }
+    }
+
+    // Reject an obsolete selection before canceling any send. Recheck after waiting for
+    // the secret lock, then bind the password to the reviewed recipient and transport only.
+    async fn password_edit(
         &self,
-        password: AttentionDeliverySecret,
-    ) -> Result<(), DigestError> {
-        let _held = self.stop_attempt().await;
-        let settings = self.settings().await?;
-        let server = mail_server::resolve(&settings).map_err(not_configured)?;
+        expected: &EmailDigestSettings,
+    ) -> Result<(MutexGuard<'_, ()>, String), DigestError> {
+        let selected = self.check_mailbox(expected).await?;
+        let server = mail_server::resolve(&selected).map_err(not_configured)?;
         if server.is_microsoft() {
             return Err(not_configured(AttentionDeliveryMissing::SignIn));
         }
+        let held = self.stop_attempt().await;
+        self.check_mailbox(expected).await?;
+        Ok((held, mailbox_key(&server)))
+    }
+
+    async fn check_mailbox(
+        &self,
+        expected: &EmailDigestSettings,
+    ) -> Result<EmailDigestSettings, DigestError> {
+        let selected = self.settings().await?;
+        if selected.same_mailbox(expected) {
+            Ok(selected)
+        } else {
+            Err(not_configured(AttentionDeliveryMissing::MailboxChanged))
+        }
+    }
+
+    /// Saves a write-only password. Refuses a changed or incomplete mailbox and a failed write.
+    pub async fn save_password(
+        &self,
+        expected: &EmailDigestSettings,
+        password: AttentionDeliverySecret,
+    ) -> Result<(), DigestError> {
+        let (_held, key) = self.password_edit(expected).await?;
         let password = SecretString::from(password.into_string());
-        let secret = SecretString::from(format!(
-            "{}{}",
-            mailbox_key(&server),
-            password.expose_secret()
-        ));
+        let secret = SecretString::from(format!("{key}{}", password.expose_secret()));
         self.keychain
             .write_verified(MAIL_PASSWORD_ACCOUNT, &secret)
             .await?;
@@ -202,10 +246,19 @@ impl EmailDigest {
         Ok(())
     }
 
-    /// Cancels a send before dropping its outcome and the password it used.
-    pub async fn remove_password(&self) -> Result<(), DigestError> {
-        let _held = self.stop_attempt().await;
-        drop(self.keychain.read(MAIL_PASSWORD_ACCOUNT).await?);
+    /// Cancels a send before removing its outcome and password. Refuses a changed mailbox,
+    /// an unrelated password, or a failed read or removal.
+    pub async fn remove_password(&self, expected: &EmailDigestSettings) -> Result<(), DigestError> {
+        let (_held, key) = self.password_edit(expected).await?;
+        if self
+            .keychain
+            .read(MAIL_PASSWORD_ACCOUNT)
+            .await?
+            .is_some_and(|secret| !secret.expose_secret().starts_with(&key))
+        {
+            return Err(not_configured(AttentionDeliveryMissing::MailboxChanged));
+        }
+        self.check_mailbox(expected).await?;
         self.remove_outcome().await?;
         self.keychain.remove(MAIL_PASSWORD_ACCOUNT).await?;
         self.changed.notify_one();

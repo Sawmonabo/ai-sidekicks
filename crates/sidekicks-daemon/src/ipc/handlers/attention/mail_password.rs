@@ -5,6 +5,7 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use sidekicks_contracts::attention::{
     AttentionMailPasswordDelete, AttentionMailPasswordUpdate, AttentionMailPasswordUpdateRequest,
+    AttentionMailboxRequest,
 };
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_ipc::registry::{HandlerContext, MethodRegistryBuilder, RegistrationError};
@@ -20,7 +21,9 @@ pub(super) fn register_mail_password_methods(
         move |request: AttentionMailPasswordUpdateRequest, _context: HandlerContext| {
             let digest = Arc::clone(&save);
             async move {
-                digest.save_password(request.password).await?;
+                digest
+                    .save_password(&request.expected, request.password)
+                    .await?;
                 Ok(EmptyPayload {})
             }
             .boxed()
@@ -28,10 +31,10 @@ pub(super) fn register_mail_password_methods(
     )?;
     let remove = Arc::clone(digest);
     builder.register::<AttentionMailPasswordDelete, _>(
-        move |_request: EmptyPayload, _context: HandlerContext| {
+        move |request: AttentionMailboxRequest, _context: HandlerContext| {
             let digest = Arc::clone(&remove);
             async move {
-                digest.remove_password().await?;
+                digest.remove_password(&request.expected).await?;
                 Ok(EmptyPayload {})
             }
             .boxed()

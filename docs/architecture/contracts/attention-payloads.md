@@ -170,9 +170,19 @@ interface AttentionDeliveryOutcome {
   httpStatus: number | null; // null where the address gave no answer
   undelivered: number;
 }
+interface AttentionMailboxRequest {
+  // The recipient and transport the person reviewed. The interval and switch do not identify it.
+  expected: EmailDigestSettings;
+}
 interface AttentionDeliveryListResponse {
-  // `host`: the saved address's scheme and host, null exactly when nothing is saved.
-  webAddress: { saved: boolean; host: string | null; lastOutcome: AttentionDeliveryOutcome | null };
+  // A keychain failure affects only its own field. Both last outcomes stay visible.
+  webAddress: {
+    address:
+      | { state: "empty" }
+      | { state: "saved"; host: string } // scheme and host only
+      | { state: "unavailable"; cause: "locked" | "unavailable" };
+    lastOutcome: AttentionDeliveryOutcome | null;
+  };
   // `knownMailDomains`: the service's mail-server table's keys, aliases and domains, so the page
   // draws `Mail server`, `Port` and `User name` only when the address's domain, as it is typed, is
   // not in the table, matching its domain the way the service's lookup does. `signIn`: the
@@ -181,8 +191,11 @@ interface AttentionDeliveryListResponse {
   // once the address's resolved mail server is Microsoft's (a typed `Mail server` is Microsoft's
   // when it is or ends in `.office365.com`, `.outlook.com` or `.hotmail.com`).
   emailDigest: {
-    passwordSaved: boolean;
-    signIn: "signedOut" | "signedIn" | "refused";
+    credentials:
+      | { state: "read"; passwordSaved: boolean; signIn: "signedOut" | "signedIn" | "refused" }
+      | { state: "unavailable"; cause: "locked" | "unavailable" }
+      | { state: "mailboxChanged" }
+      | { state: "settingsUnavailable" };
     knownMailDomains: string[];
     microsoftMailDomains: string[];
     lastOutcome: AttentionDeliveryOutcome | null;
@@ -204,7 +217,7 @@ interface AttentionDeliveryTestRequest {
 interface AttentionDeliveryTestResponse {
   outcome: AttentionDeliveryOutcome;
 }
-interface AttentionMailPasswordUpdateRequest {
+interface AttentionMailPasswordUpdateRequest extends AttentionMailboxRequest {
   // Bound to this recipient, server, port and user name. A missing address or server, or a
   // server requiring Microsoft sign-in, refuses the save as attention.delivery.notConfigured.
   password: string; // sealed in the credential store or secrets.json, never read back
@@ -236,7 +249,7 @@ interface AttentionWebAddressSecretRotateResponse {
 // `attention.webAddress.delete` waits for the attempt in flight, then removes the channel's outcome
 // row and drops every waiting message, uncounted, then removes the address and its signing secret.
 // Refusals: `attention.delivery.storeUnavailable` (`cause: locked | unavailable`),
-// `attention.delivery.notConfigured` (`missing: address | password | mailServer | signIn`; also
+// `attention.delivery.notConfigured` (`missing: address | password | mailServer | signIn | mailboxChanged`; also
 // `secret.rotate` with no address saved), `attention.delivery.signInUnsupported` (`signIn` where the
 // resolved mail server is not Microsoft's), `attention.delivery.signInFailed` (`signIn` that cannot
 // be started) and `attention.webAddress.notAnAddress` (`update` on text that is no address).
@@ -253,10 +266,10 @@ Plan-016's attention surface is exposed as the `attention.*` methods below, all 
 | `attention.subscribe` | `subscription` | `AttentionSubscribeRequest` | `SubscribeAcknowledgmentResponse`, then `AttentionProjection` emissions |
 | `attention.banner.settle` | `mutation` | `AttentionBannerSettleRequest` | `EmptyPayload` |
 | `attention.seen.update` | `mutation` | `AttentionSeenUpdateRequest` | `EmptyPayload` |
-| `attention.delivery.list` | `query` | `EmptyPayload` | `AttentionDeliveryListResponse` |
+| `attention.delivery.list` | `query` | `AttentionMailboxRequest` | `AttentionDeliveryListResponse` |
 | `attention.delivery.test` | `mutation` | `AttentionDeliveryTestRequest` | `AttentionDeliveryTestResponse` |
 | `attention.mailPassword.update` | `mutation` | `AttentionMailPasswordUpdateRequest` | `EmptyPayload` |
-| `attention.mailPassword.delete` | `mutation` | `EmptyPayload` | `EmptyPayload` |
+| `attention.mailPassword.delete` | `mutation` | `AttentionMailboxRequest` | `EmptyPayload` |
 | `attention.mailAccount.signIn` | `mutation` | `EmptyPayload` | `AttentionMailAccountSignInResponse` |
 | `attention.mailAccount.signOut` | `mutation` | `EmptyPayload` | `EmptyPayload` |
 | `attention.webAddress.update` | `mutation` | `AttentionWebAddressUpdateRequest` | `AttentionWebAddressUpdateResponse` |
@@ -265,6 +278,6 @@ Plan-016's attention surface is exposed as the `attention.*` methods below, all 
 
 **One live feed.** `attention.subscribe` is a live read in the manner of `agent.command.subscribe`: its first emission is the whole projection and each later one follows a change, so the bell, the list, the app icon's count and the operating-system notification read one feed, the main process holding its own subscription beside the renderer's. `attention.banner.settle` is called by the main process alone, including the windowless process the daemon starts to post a banner while no app runs, which settles the entry and exits.
 
-**The preferences are the machine's settings file's.** No `attention.*` verb carries a notification preference, and the daemon keeps none of its own. `Notify me outside the app`, the four kinds beneath it (`Waiting on you`, `Finished`, `Failed`, `Notify steps`, each on by default), the web address's switch and kinds, and the email digest's settings other than its password are this device's, kept in the machine's settings file (settings-payloads.md §Settings Surface Reads And Writes); the daemon reads them, with the session's mute, each time it writes an entry, and no preference gates a withdrawal.
+**The preferences are the machine's settings file's.** The daemon keeps no notification preferences of its own. The delivery list and mail password methods compare `expected` with the saved recipient, server, port and user name. A mismatch leaves the credentials untouched. The list reports `mailboxChanged` for the mail credential alone and a password change returns `attention.delivery.notConfigured` with `missing: mailboxChanged`. `Notify me outside the app`, the four kinds beneath it (`Waiting on you`, `Finished`, `Failed`, `Notify steps`, each on by default), the web address's switch and kinds, and the email digest's settings other than its password are this device's, kept in the machine's settings file (settings-payloads.md §Settings Surface Reads And Writes); the daemon reads them, with the session's mute, each time it writes an entry, and no preference gates a withdrawal.
 
 **Delivery off this screen is the machine's own.** `Email me what I have not seen` is off by default. When on, the service sends at most one email per period — an hour, four hours or a day, a day by default — through the person's own mail account, sent through `lettre` over TLS only (TLS from the start where the server's entry is marked secure, else STARTTLS, required, on its port or 587), so a server that will not encrypt is refused before the password is written; the map from an address's domain to its mail server is Nodemailer's maintained well-known services list (MIT-0), carried as data. It lists each `Waiting on you` still unresolved and each `Finished`, `Failed` or Notify-step moment whose session or run has not been opened since, each once, never a muted session's `Finished` or `Failed`, and names each session or run, its state, its time and its `sidekicks://` address, never what was said. `Send to a web address` is off by default. When on, the service sends one Standard Webhooks-signed JSON `POST` per moment of the kinds picked for it (`text`, `kind`, `state`, `subject`, `momentId`, `at`, `machine`, `link` and `content`, equal to `text`; never what was said), never for a muted session's `Finished` or `Failed` and nothing for a withdrawal, and only while no console window is in front on any device, except that a workflow's Notify step always sends. The address is saved only with an `http` or `https` scheme and a host; success is a 2xx answer within 15 s and a redirect is a failure; a failed send is retried at 5 s, 5 min and 30 min, a try the keychain refuses, or one whose signing secret is missing or damaged, counting as `storeUnavailable` with its cause, with at most 100 waiting, the oldest dropped and counted past that, and turning the switch off drops what waits without counting it. The mail password, the address and its signing secret are sealed in the operating system's credential store, or in the daemon's `secrets.json` file on Linux and on a Mac whose secrets are in it; the address is shown back as its scheme and host only. A push to another of the person's devices is sealed on this machine and sent through `device.push.send` ([Spec-027](../../specs/027-remote-control.md)); the control plane keeps no notification queue, filter or preference. The Rust types live in `crates/sidekicks-contracts/src/attention.rs`; the generated TypeScript keeps `crates/sidekicks-contracts/js/src/generated/attention.ts`, per the api-payload-contracts.md §Source-of-Truth Policy.

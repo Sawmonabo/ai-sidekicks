@@ -138,7 +138,9 @@ export function wireDetailsExtension(code: string, source: unknown): RefusalExte
       ? "detail"
       : code === PROJECT_CLONE_REFUSED_CODE
         ? "line"
-        : "cause";
+        : code === "attention.delivery.notConfigured"
+          ? "missing"
+          : "cause";
   const rawCause = readGuardedProperty(source, causeKey);
   const cause = readCause(rawCause);
   const signOutOutcome = readSignOutOutcome(source);

@@ -7,17 +7,25 @@ import { parseInstant } from "#renderer/lib/instant.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { formatCount, UNREADABLE_FIGURE } from "#renderer/lib/wire/figures.js";
 
+/** The service's two keychain refusal causes have different remedies. */
+export function keychainWords(cause: string | undefined): string {
+  return cause === "locked" ? "The keychain is locked." : "The keychain could not be opened.";
+}
+
+/** No credential can be used after a recipient or server change without another review. */
+export const MAILBOX_CHANGED = "Mailbox changed · review the address and server";
+
 /** None of a delivery request or the receiving server's prose belongs in a refusal. */
 export function refusalWords(refusal: ExtendedRefusal): string {
   switch (refusal.code) {
     case "attention.webAddress.notAnAddress":
       return "Not a web address.";
     case "attention.delivery.storeUnavailable":
-      return refusal.cause === "locked"
-        ? "The keychain is locked."
-        : "The keychain could not be opened.";
+      return keychainWords(refusal.cause);
     case "attention.delivery.notConfigured":
-      return "Finish setting up this delivery first.";
+      return refusal.cause === "mailboxChanged"
+        ? MAILBOX_CHANGED
+        : "Finish setting up this delivery first.";
     default:
       return "The background service could not complete this request.";
   }

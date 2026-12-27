@@ -6,14 +6,15 @@
 use secrecy::{ExposeSecret as _, SecretString};
 use sidekicks_contracts::attention::{
     AttentionDeliveryChannel, AttentionDeliveryMissing, AttentionDeliveryNotConfiguredDetails,
-    AttentionDeliverySecret, AttentionWebAddressDelivery, AttentionWebAddressSecretRotateResponse,
-    AttentionWebAddressUpdateResponse,
+    AttentionDeliverySecret, AttentionWebAddressDelivery, AttentionWebAddressReading,
+    AttentionWebAddressSecretRotateResponse, AttentionWebAddressUpdateResponse,
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::web_address::WebAddress;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_store::credential_store::KeychainRefusal;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 use sidekicks_store::database::writer::WriteError;
 use sidekicks_store::machine::local::LocalMachineError;
@@ -88,11 +89,7 @@ impl WebAddressSender {
             .into());
         };
         let _held = self.lock_secrets().await;
-        let is_address_held = self
-            .accounts()
-            .await?
-            .iter()
-            .any(|account| account == WEB_ADDRESS_ACCOUNT);
+        let is_address_held = self.has_address().await.map_err(store_unavailable)?;
         let signing_secret = if is_address_held {
             None
         } else {
@@ -118,12 +115,7 @@ impl WebAddressSender {
         &self,
     ) -> Result<AttentionWebAddressSecretRotateResponse, WebAddressCallError> {
         let _held = self.lock_secrets().await;
-        if !self
-            .accounts()
-            .await?
-            .iter()
-            .any(|account| account == WEB_ADDRESS_ACCOUNT)
-        {
+        if !self.has_address().await.map_err(store_unavailable)? {
             return Err(address_not_configured().into());
         }
         Ok(AttentionWebAddressSecretRotateResponse {
@@ -169,30 +161,35 @@ impl WebAddressSender {
         Ok(())
     }
 
-    /// The address's public host and last delivery. Refuses an unavailable keychain.
+    /// Preserve the last outcome even when the keychain cannot be opened. A database read
+    /// failure still prevents the delivery list from being read.
     pub async fn delivery(&self) -> Result<AttentionWebAddressDelivery, WebAddressCallError> {
         let held = self.lock_secrets().await;
-        let accounts = self.accounts().await?;
-        let host = if accounts
-            .iter()
-            .any(|account| account == WEB_ADDRESS_ACCOUNT)
-        {
-            self.keychain
-                .read(WEB_ADDRESS_ACCOUNT)
-                .await
-                .map_err(store_unavailable)?
-                .and_then(|address| WebAddress::new(address.expose_secret()))
-                .map(|address| shown_host(&address))
-        } else {
-            None
+        let address = match self.address_host().await {
+            Ok(Some(host)) => AttentionWebAddressReading::Saved { host },
+            Ok(None) => AttentionWebAddressReading::Empty {},
+            Err(refusal) => AttentionWebAddressReading::Unavailable {
+                cause: refusal.cause(),
+            },
         };
         drop(held);
         let outcomes = self.read_outcomes().await?;
         Ok(AttentionWebAddressDelivery {
-            saved: host.is_some(),
-            host,
+            address,
             last_outcome: outcomes.web_address.last_outcome,
         })
+    }
+
+    async fn address_host(&self) -> Result<Option<NonEmptyText>, KeychainRefusal> {
+        if !self.has_address().await? {
+            return Ok(None);
+        }
+        Ok(self
+            .keychain
+            .read(WEB_ADDRESS_ACCOUNT)
+            .await?
+            .and_then(|address| WebAddress::new(address.expose_secret()))
+            .map(|address| shown_host(&address)))
     }
 
     /// Both channels' outcome rows.
@@ -204,9 +201,13 @@ impl WebAddressSender {
             .await
     }
 
-    // Every account the delivery secrets' keychain holds.
-    async fn accounts(&self) -> Result<Vec<String>, WebAddressCallError> {
-        Ok(self.keychain.accounts().await.map_err(store_unavailable)?)
+    async fn has_address(&self) -> Result<bool, KeychainRefusal> {
+        Ok(self
+            .keychain
+            .accounts()
+            .await?
+            .iter()
+            .any(|account| account == WEB_ADDRESS_ACCOUNT))
     }
 
     // Mints a signing secret and keeps it, returning its text.

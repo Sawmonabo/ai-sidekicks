@@ -30,8 +30,9 @@ pub use delivery::{
     AttentionDeliveryStoreUnavailableDetails, AttentionDeliveryTestRequest,
     AttentionDeliveryTestResponse, AttentionEmailDigestDelivery,
     AttentionMailAccountSignInCompletedPayload, AttentionMailAccountSignInResponse,
-    AttentionMailPasswordUpdateRequest, AttentionMailSignIn, AttentionMailSignInOutcome,
-    AttentionMailSignInReason, AttentionWebAddressDelivery,
+    AttentionMailCredentials, AttentionMailPasswordUpdateRequest, AttentionMailSignIn,
+    AttentionMailSignInOutcome, AttentionMailSignInReason, AttentionMailboxRequest,
+    AttentionWebAddressDelivery, AttentionWebAddressReading,
     AttentionWebAddressSecretRotateResponse, AttentionWebAddressUpdateRequest,
     AttentionWebAddressUpdateResponse, MailDomain,
 };
@@ -502,9 +503,9 @@ methods! {
         /// What each delivery channel last did.
         AttentionDeliveryList = query "attention.delivery.list" {
             mutating: false,
-            params: EmptyPayload,
+            params: AttentionMailboxRequest,
             result: AttentionDeliveryListResponse,
-            refusals: [AttentionDeliveryStoreUnavailable],
+            refusals: [],
         },
         /// Sends one test message on a channel.
         AttentionDeliveryTest = mutation "attention.delivery.test" {
@@ -523,9 +524,9 @@ methods! {
         /// Removes the mail password.
         AttentionMailPasswordDelete = mutation "attention.mailPassword.delete" {
             mutating: true,
-            params: EmptyPayload,
+            params: AttentionMailboxRequest,
             result: EmptyPayload,
-            refusals: [AttentionDeliveryStoreUnavailable],
+            refusals: [AttentionDeliveryStoreUnavailable, AttentionDeliveryNotConfigured],
         },
         /// Begins a Microsoft sign-in for the configured mailbox.
         AttentionMailAccountSignIn = mutation "attention.mailAccount.signIn" {
@@ -597,6 +598,9 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AttentionDeliveryResult>(),
         Definition::read::<AttentionDeliveryStoreUnavailableCause>(),
         Definition::read::<AttentionDeliveryOutcome>(),
+        Definition::read::<AttentionMailboxRequest>(),
+        Definition::read::<AttentionMailCredentials>(),
+        Definition::read::<AttentionWebAddressReading>(),
         Definition::read::<AttentionWebAddressDelivery>(),
         Definition::read::<AttentionEmailDigestDelivery>(),
         Definition::read::<AttentionDeliveryListResponse>(),

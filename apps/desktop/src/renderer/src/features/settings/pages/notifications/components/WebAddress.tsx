@@ -31,9 +31,10 @@ export function WebAddress(props: {
   const chooseEnabled = (value: boolean): void =>
     preferences.choose("notifications", { field: "webAddress", value });
   const control = NOTIFICATION_CONTROLS.webAddress;
+  const saved = delivery?.address.state === "saved" ? delivery.address : undefined;
   const address = useSettingsPrerequisite(
     NOTIFICATION_CONTROLS.address,
-    delivery?.saved ? [] : [NOTIFICATION_CONTROLS.signingSecret],
+    saved ? [] : [NOTIFICATION_CONTROLS.signingSecret],
   );
   const [secret, setSecret] = useState<string>();
   const [rotating, setRotating] = useState(false);
@@ -67,11 +68,13 @@ export function WebAddress(props: {
         <PreferenceToggleRow
           control={control}
           descriptionLines={
-            delivery?.saved === false ? [control.hint, "Save an address first."] : [control.hint]
+            delivery?.address.state === "empty"
+              ? [control.hint, "Save an address first."]
+              : [control.hint]
           }
           checked={settings.enabled}
           checkedByDefault={MACHINE_SETTINGS_DEFAULTS.notifications.webAddress.enabled}
-          isPending={disabled || (!delivery?.saved && !settings.enabled)}
+          isPending={disabled || (!saved && !settings.enabled)}
           onCheckedChange={chooseEnabled}
         />
       </NotificationRow>
@@ -80,7 +83,7 @@ export function WebAddress(props: {
           <DeliverySecret
             control={address}
             disabled={disabled || rotating}
-            saved={delivery.host === null ? null : `${delivery.host}/…`}
+            saved={saved === undefined ? null : `${saved.host}/…`}
             save={async (address) => {
               const reply = await callDaemon(bridge, "attention.webAddress.update", { address });
               if (reply.status === "refused") return reply.refusal;
@@ -124,7 +127,7 @@ export function WebAddress(props: {
           </NotificationRow>
         ))}
       </div>
-      {delivery?.saved && (
+      {saved && (
         <>
           <div className="meridian-delivery-fields">
             <span>{NOTIFICATION_CONTROLS.signingSecret.heading}</span>
@@ -142,7 +145,7 @@ export function WebAddress(props: {
               </>
             )}
             <Rotation
-              key={JSON.stringify([delivery.host, revision])}
+              key={JSON.stringify([saved.host, revision])}
               disabled={disabled || rotating}
               rotate={() => void rotate()}
             />
@@ -156,14 +159,18 @@ export function WebAddress(props: {
           )}
         </>
       )}
-      <NotificationRow file={file} control={NOTIFICATION_CONTROLS.testMessage} waiting={waiting}>
+      <NotificationRow
+        file={file}
+        control={NOTIFICATION_CONTROLS.testMessage}
+        waiting={delivery ? undefined : waiting}
+      >
         {delivery && (
           <DeliveryTest
             key={revision}
             bridge={bridge}
             channel="webAddress"
             lastOutcome={delivery.lastOutcome}
-            disabled={disabled || rotating || !delivery.saved}
+            disabled={disabled || rotating || !saved}
             refresh={refresh}
           />
         )}

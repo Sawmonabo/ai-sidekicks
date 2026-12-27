@@ -5,6 +5,7 @@ import { MachineSettingRow } from "#renderer/features/settings/components/Machin
 import { PreferenceRow } from "#renderer/features/settings/components/PreferenceRow.js";
 import type { SettingsControl } from "#renderer/features/settings/types.js";
 import type { MachineSettingsBinding } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
+import { MAILBOX_CHANGED } from "../outcome.js";
 import type { NotificationField } from "#renderer/services/machine-settings/snapshot.js";
 
 /** One settings reading and one loading delay for the whole page. */
@@ -39,11 +40,7 @@ export function NotificationRow(props: {
       isPastLoadingDelay={isPastLoadingDelay}
       {...(own?.code === "attention.delivery.notConfigured" && {
         renderWriteRefusal: () => (
-          <InlineRefusal
-            isQuiet
-            code={own.code}
-            detail="Mailbox changed · review the address and server"
-          />
+          <InlineRefusal isQuiet code={own.code} detail={MAILBOX_CHANGED} />
         ),
       })}
       renderControlRow={() =>

@@ -6,6 +6,7 @@ use strum::{IntoStaticStr, VariantArray};
 
 use super::ATTENTION_DELIVERY_SECRET_MAX_LEN;
 use crate::keychain::KeychainRefusalCause;
+use crate::machine::settings::EmailDigestSettings;
 use crate::session::event_cursor::EventCursor;
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::{BoundedInt, SafeInt};
@@ -189,8 +190,19 @@ pub struct AttentionDeliveryOutcome {
     pub undelivered: SafeInt<0>,
 }
 
-/// What the web address last did. The address is shown back as its scheme and host only, present
-/// exactly when an address is saved; neither the address nor its signing secret is ever sent.
+/// The public part of a saved address. A refused read proves nothing about whether it exists.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "camelCase", deny_unknown_fields)]
+pub enum AttentionWebAddressReading {
+    /// Only the scheme and host may leave the service.
+    Saved { host: NonEmptyText },
+    /// No address has been saved.
+    Empty {},
+    /// The keychain refused the read.
+    Unavailable { cause: KeychainRefusalCause },
+}
+
+/// What the web address last did, independently of access to the address itself.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -198,31 +210,16 @@ pub struct AttentionDeliveryOutcome {
     if delivery.last_outcome.as_ref().is_some_and(|outcome| outcome.stage.is_some()) {
         return Err(garde::Error::new("web addresses never carry a mail stage"));
     }
-    if delivery.saved == delivery.host.is_some() {
-        Ok(())
-    } else {
-        Err(garde::Error::new("host is present exactly when an address is saved"))
-    }
+    Ok(())
 }))]
 #[schemars(extend(
-    "if" = {
-        "type": "object",
-        "properties": { "saved": { "const": false } },
-        "required": ["saved"],
-    },
-    "then" = { "type": "object", "properties": { "host": { "type": "null" } } },
-    "else" = { "type": "object", "properties": { "host": { "type": "string" } } },
     "allOf" = [{ "type": "object", "properties": { "lastOutcome": {
         "not": { "type": "object", "properties": { "stage": true }, "required": ["stage"] }
     } } }],
 ))]
 pub struct AttentionWebAddressDelivery {
-    /// Whether an address is saved.
-    pub saved: bool,
-    /// The saved address's scheme and host, or `null` when nothing is saved.
-    #[serde(deserialize_with = "nullable")]
-    #[schemars(with = "NullableSchema<NonEmptyText>")]
-    pub host: Option<NonEmptyText>,
+    /// The address reading from the credential store.
+    pub address: AttentionWebAddressReading,
     /// Its last attempt, or `null`.
     #[serde(deserialize_with = "nullable")]
     #[schemars(with = "NullableSchema<AttentionDeliveryOutcome>")]
@@ -247,6 +244,37 @@ pub enum AttentionMailSignIn {
     Refused,
 }
 
+/// The account that the person reviewed for listing or removing a password.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct AttentionMailboxRequest {
+    /// Only the recipient and transport fields are compared.
+    pub expected: EmailDigestSettings,
+}
+
+/// Only the selected mailbox's credential status, never the password or token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum AttentionMailCredentials {
+    /// Credentials for the recipient and transport currently displayed.
+    Read {
+        sign_in: AttentionMailSignIn,
+        password_saved: bool,
+    },
+    /// The keychain refused the read.
+    Unavailable { cause: KeychainRefusalCause },
+    /// The saved recipient or transport changed since the window's settings read.
+    MailboxChanged {},
+    /// The machine's current mailbox could not be read.
+    SettingsUnavailable {},
+}
+
 /// What the email digest last did; the mail password is never sent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -266,14 +294,12 @@ pub enum AttentionMailSignIn {
     } } }],
 ))]
 pub struct AttentionEmailDigestDelivery {
-    /// The saved Microsoft account's state.
-    pub sign_in: AttentionMailSignIn,
+    /// The current credential reading for this mailbox.
+    pub credentials: AttentionMailCredentials,
     /// Domains and aliases the service already knows how to reach.
     pub known_mail_domains: Vec<MailDomain>,
     /// Domains and aliases that use Microsoft sign-in.
     pub microsoft_mail_domains: Vec<MailDomain>,
-    /// Whether a mail password is saved.
-    pub password_saved: bool,
     /// Its last attempt, or `null`.
     #[serde(deserialize_with = "nullable")]
     #[schemars(with = "NullableSchema<AttentionDeliveryOutcome>")]
@@ -322,6 +348,8 @@ pub type AttentionDeliverySecret = FreeFormText<ATTENTION_DELIVERY_SECRET_MAX_LE
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct AttentionMailPasswordUpdateRequest {
+    /// The recipient and transport reviewed before entering the password.
+    pub expected: EmailDigestSettings,
     /// The password.
     pub password: AttentionDeliverySecret,
 }
