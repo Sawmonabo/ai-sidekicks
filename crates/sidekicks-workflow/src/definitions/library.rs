@@ -621,6 +621,7 @@ fn library_entry_from_row(row: &Row<'_>) -> rusqlite::Result<WorkflowDefinitionS
             WorkflowVersionId::new(&text)
         })?,
         content_hash: text_column(row, column(row, "content_hash")?, closed_word)?,
+        argument_hint: crate::kinds::chat_argument_hint(&trigger),
         trigger_kind: trigger.kind,
         last_run,
         last_terminal_run_failed: optional_text_column(

@@ -420,6 +420,7 @@ impl Harness {
                 sandbox_background_browser: false,
                 node_run: node_run_record,
                 retried_workflow_run_id: None,
+                retried_mode: None,
                 pin_data: started_pin_data(&base.pins),
                 pin_data_ref: None,
                 reused_steps: node_run

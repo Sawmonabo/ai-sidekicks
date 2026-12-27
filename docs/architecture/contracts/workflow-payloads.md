@@ -38,6 +38,8 @@ interface WorkflowDefinitionSummary {
   // The facts a catalog row shows beside the name, so the table needs no second read per row.
   // The kind of the document's one trigger.
   triggerKind: WorkflowNodeKindId;
+  // The chat trigger’s argument hint for /workflow run completion.
+  argumentHint?: string;
   // The most recently started run, absent where the definition has never run.
   lastRun?: { workflowRunId: WorkflowRunId; status: WorkflowRunStatus; startedAt: string };
   // True only when the most recent finish was a failure. Parked runs have no finish yet.
@@ -167,9 +169,10 @@ type WorkflowRun = {
   definitionId: WorkflowDefinitionId;
   workflowVersionId: string;
   // How the run was started and by whom, which the run row and the run header both read.
-  // `startedBy` carries the message anchor on a chat-borne start, which is how a run links back to
-  // the message that started it. `triggerKind` is the kind of trigger node that started it, which
-  // the header's trigger fact reads.
+  // On a chat start, `startedBy.messageAnchorCursor` points to the progress row. The read uses
+  // the recorded anchor or the sequence of this run’s workflow.run.started in the same session
+  // when available. Automatic results replace that row in place.
+  // `triggerKind` is the kind of trigger node the header shows.
   mode: WorkflowRunMode;
   triggerKind: WorkflowTriggerKind;
   startedBy: WorkflowStartedBy;
@@ -459,6 +462,9 @@ interface WorkflowRunStartedPayload extends WorkflowRunEventPayload {
   nodeRun?: WorkflowNodeRun;
   // the run a retry (workflow.run.retry) retries; present exactly in `retry` mode
   retriedWorkflowRunId?: WorkflowRunId;
+  // Only a retry records how the first run started. Each retry carries that mode forward
+  // so deleting a predecessor cannot change whether the result belongs in chat.
+  retriedMode?: Exclude<WorkflowRunMode, "retry">;
   // by node id, the pins as the run started, inline within the inline cap; absent where it has none
   pinData?: Record<string, WorkflowPinnedItem[]>;
   // those pins as one stored payload, its item count the nodes pinned, past the cap; never both
@@ -493,7 +499,14 @@ type WorkflowRunChainPlace =
 interface WorkflowResultsPostedPayload {
   sessionId: SessionId;
   workflowRunId: WorkflowRunId;
-  summary?: string; // the run's summary line as the post found it; absent where the run wrote none
+  name: string; // from the version the run used
+  status: WorkflowRunStatus;
+  durationMs: number;
+  // A chat or agent start, including a retry of either, replaces its progress row at the end.
+  // Each explicit post gets a separate row in the requesting session.
+  automatic: boolean;
+  files: Array<{ artifactId: ArtifactId; mimeType: string; fileName: string; size: number }>;
+  summary?: string; // the last settled summary, falling back to a reported failure cause
 }
 // workflow.version.created names a definition rather than a run — no run exists when a version is
 // written — so it carries the definition and the version alone (Spec-005 §Workflow Lifecycle).

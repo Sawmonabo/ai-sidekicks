@@ -35,7 +35,7 @@ use super::{
 };
 use crate::engine::partial_run::plan_retry;
 use crate::not_found::WorkflowNotFound;
-use crate::runs::record::FIRST_NON_RETRY_MODE_SQL;
+use crate::runs::record::{FIRST_NON_RETRY_MODE_SQL, run_start_sql};
 use crate::runs::step_payload::read_step_payload;
 
 // The source run's version, session, status and trigger, how the first run of its retries that is
@@ -49,20 +49,27 @@ static SOURCE_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
     (SELECT mount.project_id FROM workspaces AS workspace
        JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
       WHERE workspace.workflow_run_id = run.id),
-    {started}'$.pinData'{started_end},
-    {started}'$.pinDataRef'{started_end},
+    {pins}, {reference},
     COALESCE(receipt.own_folder, 0)
   FROM workflow_runs AS run
   LEFT JOIN workflow_run_receipts AS receipt ON receipt.workflow_run_id = run.id
   WHERE run.id = @run_id",
         first_mode = FIRST_NON_RETRY_MODE_SQL.as_str(),
-        started = "(SELECT json_extract(event.payload, ",
-        started_end = ") FROM session_events AS event
-      WHERE event.session_id = run.session_id AND event.workflow_run_id = run.id
-        AND event.type = 'workflow.run.started'
-      ORDER BY event.sequence LIMIT 1)",
+        pins = run_start_sql(
+            "json_extract(event.payload, '$.pinData')",
+            "run.session_id",
+            "run.id"
+        ),
+        reference = run_start_sql(
+            "json_extract(event.payload, '$.pinDataRef')",
+            "run.session_id",
+            "run.id"
+        ),
     )
 });
+
+static SOURCE_START_SQL: LazyLock<String> =
+    LazyLock::new(|| format!("SELECT {}", run_start_sql("event.payload", "?1", "?2")));
 
 // The status of a node's latest step in a run: its last execution, then its last attempt.
 const LATEST_STEP_STATUS_SQL: &str = "SELECT status FROM workflow_steps
@@ -136,11 +143,7 @@ impl WorkflowRunStarter {
                     .map_err(WorkflowRunStartError::SourceRun)?
                     .ok_or_else(|| DomainError::from(WorkflowNotFound::Run { workflow_run_id }))?;
                 let started: WorkflowRunStartedPayload = connection
-                    .prepare_cached(
-                        "SELECT payload FROM session_events
-                  WHERE session_id = ?1 AND workflow_run_id = ?2 AND type = 'workflow.run.started'
-                  ORDER BY sequence LIMIT 1",
-                    )?
+                    .prepare_cached(SOURCE_START_SQL.as_str())?
                     .query_row(
                         [
                             source.session_id.text().as_str(),

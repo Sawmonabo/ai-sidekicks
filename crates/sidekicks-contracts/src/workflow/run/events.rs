@@ -120,10 +120,13 @@ workflow_run_event! {
         ],
         "if" = { "properties": { "mode": { "const": "retry" } }, "required": ["mode"] },
         "then" = {
-            "properties": { "retriedWorkflowRunId": true },
+            "properties": {
+                "retriedWorkflowRunId": true,
+                "retriedMode": { "not": { "const": "retry" } }
+            },
             "required": ["retriedWorkflowRunId"]
         },
-        "else" = { "not": { "required": ["retriedWorkflowRunId"] } },
+        "else" = { "properties": { "retriedWorkflowRunId": false, "retriedMode": false } },
         "not" = {
             "properties": { "pinData": true, "pinDataRef": true },
             "required": ["pinData", "pinDataRef"]
@@ -173,6 +176,15 @@ workflow_run_event! {
         )]
         #[schemars(with = "WorkflowRunId")]
         pub retried_workflow_run_id: Option<WorkflowRunId>,
+        /// How the first run in this retry chain started. A missing origin never grants a
+        /// retry permission to post results into a conversation.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "WorkflowRunMode")]
+        pub retried_mode: Option<WorkflowRunMode>,
         /// The test data pinned onto its nodes by node id as the run started, which it gives in
         /// place of running them for its whole life; absent where it honors no pin.
         #[serde(
@@ -224,6 +236,13 @@ fn names_its_input_and_retried_run(payload: &WorkflowRunStartedPayload) -> garde
     if is_retry != payload.retried_workflow_run_id.is_some() {
         return Err(garde::Error::new(
             "a retry's start names the run it retries, and no other run's start names one",
+        ));
+    }
+    if let Some(mode) = payload.retried_mode
+        && (!is_retry || mode == WorkflowRunMode::Retry)
+    {
+        return Err(garde::Error::new(
+            "only a retry can record the original run's non-retry mode",
         ));
     }
     if payload.input_ref.is_some() || payload.node_run.is_some() || is_retry {
@@ -635,6 +654,7 @@ mod tests {
             "definitionId": "018f0000-0000-7000-8000-000000000005",
             "workflowVersionId": "018f0000-0000-7000-8000-000000000006",
             "mode": mode,
+            "sandboxBackgroundBrowser": false,
             "startedBy": {"kind": "schedule"},
             "trigger": {"kind": "trigger.manual", "nodeId": "start"},
             "chain": {"kind": "starts"},

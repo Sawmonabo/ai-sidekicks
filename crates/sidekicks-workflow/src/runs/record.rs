@@ -8,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension as _, Row, named_params};
 use sidekicks_contracts::agent::definition::AgentResolvedConfiguration;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
+use sidekicks_contracts::session::event_cursor::encode_event_cursor;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -76,17 +77,39 @@ pub(crate) const RUN_EPOCH_SQL: &str = "COALESCE((
       AND type = 'workflow.run.resumed'
     ORDER BY sequence DESC LIMIT 1), 0)";
 
-/// A scalar subquery answering how the run `@run_id`, or the first run before it that is not a
-/// retry, followed back through each retry's retried run, was started; `NULL` for a chain of
-/// retries whose first run is gone.
+/// One scalar read of a retained start in its own session. All arguments are SQL expressions.
+pub(crate) fn run_start_sql(column: &str, session: &str, run: &str) -> String {
+    format!(
+        "(SELECT {column} FROM session_events AS event
+            WHERE event.session_id = {session} AND event.workflow_run_id = {run}
+              AND event.type = 'workflow.run.started' AND {}
+            ORDER BY event.sequence LIMIT 1)",
+        outside_skipped_ranges_sql("event"),
+    )
+}
+
+/// A retry retains its original mode on its own start, even after an earlier run is removed.
+/// If that fact was absent, follow retained predecessors in this session only. UNION closes
+/// cycles in damaged data. Unknown origins grant no automatic post.
 pub(crate) static FIRST_NON_RETRY_MODE_SQL: LazyLock<String> = LazyLock::new(|| {
     let retry = <&'static str>::from(WorkflowRunMode::Retry);
+    let recorded = run_start_sql(
+        "json_extract(event.payload, '$.retriedMode')",
+        "item.session_id",
+        "item.id",
+    );
+    let origin = format!(
+        "CASE WHEN item.mode = '{retry}' THEN COALESCE({recorded}, item.mode) ELSE item.mode END"
+    );
     format!(
-        "(WITH RECURSIVE retried(mode, retried_run_id) AS (
-         SELECT mode, retried_run_id FROM workflow_runs WHERE id = @run_id
-       UNION ALL
-         SELECT earlier.mode, earlier.retried_run_id
-           FROM workflow_runs AS earlier JOIN retried ON earlier.id = retried.retried_run_id)
+        "(WITH RECURSIVE retried(session_id, mode, retried_run_id) AS (
+         SELECT item.session_id, {origin}, item.retried_run_id
+           FROM workflow_runs AS item WHERE item.id = @run_id
+       UNION
+         SELECT item.session_id, {origin}, item.retried_run_id
+           FROM workflow_runs AS item JOIN retried
+             ON item.id = retried.retried_run_id AND item.session_id = retried.session_id
+          WHERE retried.mode = '{retry}')
      SELECT mode FROM retried WHERE mode <> '{retry}' LIMIT 1)"
     )
 });
@@ -452,16 +475,46 @@ pub(crate) const RUN_COLUMNS: &str = "run.id AS run_id, run.session_id AS run_se
   run.started_at AS run_started_at, run.finished_at AS run_finished_at,
   run.error_json AS run_error_json, run.summary AS run_summary, run.kept AS run_kept";
 
-/// The run [`RUN_COLUMNS`] read on `row`. Fails with
+/// A chat command's progress row is its start event. Its position is assigned only at append.
+/// Select it beside one run or a page of results, never over the whole set being counted.
+pub(crate) static CHAT_ORIGIN: LazyLock<String> = LazyLock::new(|| {
+    let chat = <&'static str>::from(WorkflowRunMode::Chat);
+    format!(
+        "CASE WHEN run.mode = '{chat}' THEN {} END AS chat_origin",
+        run_start_sql("event.sequence", "run.session_id", "run.id")
+    )
+});
+
+/// The run [`RUN_COLUMNS`] and [`CHAT_ORIGIN`] read on `row`. Fails with
 /// `rusqlite::Error::FromSqlConversionFailure` for a stored value that does not read as its type.
 pub(crate) fn stored_run_from_row(row: &Row<'_>) -> rusqlite::Result<StoredWorkflowRun> {
+    let session_id = text_column(row, column(row, "run_session_id")?, |text| {
+        SessionId::new(&text)
+    })?;
+    let mut started_by = json_column(row, "run_started_by")?;
+    if let WorkflowStartedBy::Chat {
+        session_id: source,
+        message_anchor_cursor,
+    } = &mut started_by
+        && *source == session_id
+        && message_anchor_cursor.is_none()
+    {
+        let index = column(row, "chat_origin")?;
+        if let Some(sequence) = row.get::<_, Option<i64>>(index)? {
+            *message_anchor_cursor = Some(encode_event_cursor(sequence).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    index,
+                    rusqlite::types::Type::Integer,
+                    Box::new(error),
+                )
+            })?);
+        }
+    }
     Ok(StoredWorkflowRun {
         workflow_run_id: text_column(row, column(row, "run_id")?, |text| {
             WorkflowRunId::new(&text)
         })?,
-        session_id: text_column(row, column(row, "run_session_id")?, |text| {
-            SessionId::new(&text)
-        })?,
+        session_id,
         definition_id: text_column(row, column(row, "run_definition_id")?, |text| {
             WorkflowDefinitionId::new(&text)
         })?,
@@ -472,7 +525,7 @@ pub(crate) fn stored_run_from_row(row: &Row<'_>) -> rusqlite::Result<StoredWorkf
         mode: text_column(row, column(row, "run_mode")?, closed_word)?,
         trigger_kind: text_column(row, column(row, "run_trigger_kind")?, closed_word)?,
         node_run: optional_json_column(row, "run_node_run")?,
-        started_by: json_column(row, "run_started_by")?,
+        started_by,
         keep: row.get(column(row, "run_kept")?)?,
         started_at: text_column(row, column(row, "run_started_at")?, WireInstant::try_from)?,
         finished_at: optional_text_column(

@@ -1,9 +1,29 @@
 //! Entry points use the items the run prepared, including any declared inputs.
 
 use serde_json::{Value, json};
+use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_contracts::workflow::definition::document::WorkflowTriggerNode;
+use sidekicks_contracts::workflow::definition::expression_template::{TemplateText, read_template};
 use sidekicks_contracts::workflow::run::trigger::WorkflowTriggerKind;
 
 use super::{NodeKind, PassThroughExecutor};
+
+const CHAT_ARGUMENT_HINT: &str = "question";
+
+/// The literal hint a person can read before the run has any values to evaluate.
+pub(crate) fn chat_argument_hint(trigger: &WorkflowTriggerNode) -> Option<NonEmptyText> {
+    if trigger.kind.0.as_str() != "trigger.chat" {
+        return None;
+    }
+    let hint = match trigger.params.as_map().get("argumentHint") {
+        None => CHAT_ARGUMENT_HINT,
+        Some(value) => match read_template(value.0.as_str()?) {
+            Ok(TemplateText::Literal(text)) => text,
+            Ok(TemplateText::Expression(_)) | Err(_) => return None,
+        },
+    };
+    NonEmptyText::new(hint.trim().to_owned())
+}
 
 /// The catalog and editor fields of all the ways a run starts.
 pub(super) fn kinds() -> [NodeKind; 8] {
@@ -90,7 +110,7 @@ pub(super) fn kinds() -> [NodeKind; 8] {
             "message-square",
             vec![
                 json!({"id":"argumentHint","type":"string","label":"Argument hint",
-                    "default":"question"}),
+                    "default":CHAT_ARGUMENT_HINT}),
             ],
         ),
         trigger(

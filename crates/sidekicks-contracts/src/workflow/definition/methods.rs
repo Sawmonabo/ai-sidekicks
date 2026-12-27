@@ -401,6 +401,14 @@ pub struct WorkflowDefinitionSummary {
     pub content_hash: WorkflowContentHash,
     /// The kind of the document's one trigger.
     pub trigger_kind: WorkflowNodeKindId,
+    /// The chat trigger's literal argument hint for name completion.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "NonEmptyText")]
+    pub argument_hint: Option<NonEmptyText>,
     /// The most recently started run, absent where the workflow never ran.
     #[serde(
         default,

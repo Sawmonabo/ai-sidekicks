@@ -409,7 +409,8 @@ class WindowAccumulation {
   #pairWorkflow(row: ProjectedTranscriptRow): ProjectedTranscriptRow {
     if (row.type === "workflow.run.started") {
       const start = projectedPayload(row) as unknown as WorkflowRunStartedPayload;
-      if (start.mode !== "chat" && start.mode !== "agent" && start.mode !== "retry") return row;
+      const mode = start.mode === "retry" ? start.retriedMode : start.mode;
+      if (mode !== "chat" && mode !== "agent") return row;
       this.#workflowStarts.set(start.workflowRunId, this.#rows.length);
       return { ...row, workflow: { kind: "progress", start, sequence: row.sequence } };
     }

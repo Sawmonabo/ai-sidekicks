@@ -30,7 +30,7 @@ use crate::runs::attention::WAIT_ORDER_SQL;
 use crate::runs::cost::{execution_cost, run_costs, run_totals};
 use crate::runs::invalid_cursor::{UnresolvableCursorReason, WorkflowCursorUnresolvable};
 use crate::runs::record::{
-    RUN_COLUMNS, RUN_EPOCH_SQL, STEP_COLUMNS, StoredInstantBound, StoredWorkflowRun,
+    CHAT_ORIGIN, RUN_COLUMNS, RUN_EPOCH_SQL, STEP_COLUMNS, StoredInstantBound, StoredWorkflowRun,
     StoredWorkflowStep, chain_question_waiting_condition, column, queued_steps_sql,
     stored_instant_bound, stored_run_from_row, stored_step_from_row,
 };
@@ -88,7 +88,7 @@ const FIX_SENT: &str = "EXISTS (
 
 static READ_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
     let selected = format!(
-        r#"SELECT {RUN_COLUMNS}, {LIVE_STEP_COLUMNS}, {RUN_EPOCH_SQL} AS epoch,
+        r#"SELECT {RUN_COLUMNS}, {origin}, {LIVE_STEP_COLUMNS}, {RUN_EPOCH_SQL} AS epoch,
         json_extract(version.definition_body, '$.edges') AS edges,
         root.id AS root_run_id, root_version.definition_id AS root_definition_id,
         json_extract(root_version.definition_body, '$.name') AS root_workflow_name,
@@ -107,6 +107,7 @@ static READ_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
         ON answer.workflow_run_id = run.id AND answer.node_id IS NULL
       {live}
       WHERE run.id = @run_id"#,
+        origin = CHAT_ORIGIN.as_str(),
         live = LIVE_STEP.as_str(),
         chain_wait = chain_question_waiting_condition("run.id"),
     );
@@ -205,9 +206,11 @@ fn step_rows(selected: &str, join: &str, position: &str) -> String {
 
 static SUMMARY_COLUMNS: LazyLock<String> = LazyLock::new(|| {
     format!(
-  "(SELECT COUNT(*) FROM workflow_steps AS step WHERE step.workflow_run_id = run.id)
-   AS step_count, {LIVE_STEP_COLUMNS}, live.wait_cause AS waiting_cause, live.resume_at AS waiting_resume_at"
-)
+        "{origin}, (SELECT COUNT(*) FROM workflow_steps AS step WHERE step.workflow_run_id = run.id)
+          AS step_count, {LIVE_STEP_COLUMNS}, live.wait_cause AS waiting_cause,
+          live.resume_at AS waiting_resume_at",
+        origin = CHAT_ORIGIN.as_str(),
+    )
 });
 
 static RUN_SUMMARY_SQL: LazyLock<String> = LazyLock::new(|| {

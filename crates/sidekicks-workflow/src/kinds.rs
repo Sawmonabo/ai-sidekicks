@@ -50,6 +50,8 @@ mod rows;
 mod shell;
 mod triggers;
 
+pub(crate) use triggers::chat_argument_hint;
+
 /// The param holding a command step's shell line.
 pub(crate) const COMMAND_PARAM: &str = "command";
 

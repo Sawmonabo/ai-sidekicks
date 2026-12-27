@@ -633,6 +633,7 @@ impl WorkflowRunStarter {
         }
         let (pin_data, pin_data_ref) = started_pins(stored, &trigger_step, &checked.pins).await?;
         let retried_run_id = retried.map(|retried| retried.workflow_run_id);
+        let retried_mode = retried.and_then(|retried| retried.first_mode);
         // The limit is read at each joining start, so a changed setting holds the next one.
         let chain_ask_after = match chain {
             WorkflowRunChainPlace::Joins { .. } => self.run_limits.chain_ask_after_runs(),
@@ -674,6 +675,7 @@ impl WorkflowRunStarter {
                 sandbox_background_browser: checked.sandbox_background_browser,
                 node_run,
                 retried_workflow_run_id: retried_run_id,
+                retried_mode,
                 pin_data,
                 pin_data_ref,
                 reused_steps: replayed
@@ -773,7 +775,7 @@ impl WorkflowRunStarter {
                     workflow_version_id,
                     workflow_name: checked.workflow_name,
                     mode,
-                    retried_mode: retried.and_then(|retried| retried.first_mode),
+                    retried_mode,
                     trigger: checked.trigger_node,
                     tools: Arc::clone(&checked.graph.tools),
                     nodes: checked.nodes,
