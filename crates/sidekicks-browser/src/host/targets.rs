@@ -109,7 +109,7 @@ impl<L: PageLink + 'static> Browser<L> {
                     "Target.createTarget",
                     json!({"url":"about:blank"}),
                     admission,
-                    || {},
+                    || Ok(()),
                 )
                 .await?;
             let target = field(&reply, "targetId")?.to_owned();
@@ -254,7 +254,7 @@ impl<L: PageLink + 'static> Browser<L> {
                     "Target.closeTarget",
                     json!({"targetId":view.page.target}),
                     admission,
-                    || {},
+                    || Ok(()),
                 )
                 .await?;
         }

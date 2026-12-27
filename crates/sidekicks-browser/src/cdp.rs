@@ -198,7 +198,7 @@ impl Routing {
                 load.snapshots.observe(session, method, &params);
             }
             if method != "Page.lifecycleEvent" {
-                load.events.observe(method, params)?;
+                load.events.observe(session, method, params)?;
                 return Ok(());
             }
             if let (Some(loader), Some(name)) =
@@ -360,7 +360,7 @@ impl Connection {
         method: &str,
         params: Value,
     ) -> Result<Value> {
-        self.call_checked(session, method, params, None, || {})
+        self.call_checked(session, method, params, None, || Ok(()))
             .await
     }
 
@@ -372,7 +372,7 @@ impl Connection {
         method: &str,
         params: Value,
         admission: Option<&Admission<'_>>,
-        accepted: impl FnOnce() + Send,
+        accepted: impl FnOnce() -> Result<()> + Send,
     ) -> Result<Value> {
         let dispatch = Dispatch::new(admission);
         let call = async {
@@ -399,8 +399,7 @@ impl Connection {
                         return Err("The browser closed.".into());
                     }
                     dispatch.accept()?;
-                    accepted();
-                    Ok(())
+                    accepted()
                 }),
             )
             .await?;
@@ -573,7 +572,7 @@ impl Commands<'_> {
         params: Value,
     ) -> Result<Value> {
         self.connection
-            .call_checked(session, method, params, self.admission, || {})
+            .call_checked(session, method, params, self.admission, || Ok(()))
             .await
     }
 

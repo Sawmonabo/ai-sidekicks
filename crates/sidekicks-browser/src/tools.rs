@@ -65,6 +65,7 @@ impl Cleanup {
                     method,
                     parameters: Some(release),
                 });
+                Ok(())
             })
             .await;
         if let Err(error) = result {
@@ -76,10 +77,10 @@ impl Cleanup {
         Ok(cleanup.expect("an accepted change owns its release"))
     }
 
-    fn new(page: &Page, method: &'static str, params: Value) -> Self {
+    fn new(page: &Page, session: String, method: &'static str, params: Value) -> Self {
         Self {
             connection: Arc::clone(&page.connection),
-            session: page.session.clone(),
+            session,
             method,
             parameters: Some(params),
         }
@@ -94,6 +95,7 @@ impl Cleanup {
         self.connection
             .call_checked(Some(&self.session), self.method, params, admission, || {
                 self.parameters = None;
+                Ok(())
             })
             .await?;
         Ok(())
@@ -144,7 +146,7 @@ pub enum ToolTarget {
     Page(ToolSelection),
 }
 
-/// A call's page and, for WebMCP, the registration offered before approval.
+/// A call’s page and any specific registration, dialog or chooser offered before approval.
 /// Receivers expire with the document or registration, even on same-name replacement.
 #[derive(Clone)]
 pub struct ToolSelection {
@@ -154,7 +156,7 @@ pub struct ToolSelection {
     host: CancellationToken,
     needs_document: bool,
     document: Option<events::Document>,
-    registration: Option<watch::Receiver<(Uuid, Value)>>,
+    registration: Option<watch::Receiver<events::Registration>>,
 }
 
 impl ToolSelection {
@@ -168,7 +170,7 @@ impl ToolSelection {
     pub fn identity(&self) -> Uuid {
         self.registration
             .as_ref()
-            .map(|held| held.borrow().0)
+            .map(|held| held.borrow().identity)
             .or_else(|| self.document.as_ref().map(events::Document::identity))
             .unwrap_or_else(mint_uuid_v7)
     }
@@ -511,7 +513,7 @@ impl<L: PageLink + 'static> Browser<L> {
             };
             Some(registration)
         } else {
-            None
+            events::Modal::for_tool(name).and_then(|modal| modal.opening(events.as_ref()?))
         };
         let selection = ToolSelection {
             // A failed page can still be closed or navigated to an explicit URL.
@@ -557,16 +559,7 @@ impl<L: PageLink + 'static> Browser<L> {
         arguments: Map<String, Value>,
         admission: Admission<'_>,
     ) -> Option<CallToolResult> {
-        let timeout = if name == "browser_wait_for" {
-            arguments
-                .get("time")
-                .and_then(Value::as_f64)
-                .and_then(|value| Duration::try_from_secs_f64(value).ok())
-                .unwrap_or_default()
-                .saturating_add(Duration::from_secs(60))
-        } else {
-            Duration::from_secs(60)
-        };
+        let timeout = Duration::from_secs(60);
         let execute = self.execute(session, mode, name, Value::Object(arguments), &admission);
         let message = match tokio::time::timeout(timeout, execute).await {
             Ok(Ok(content)) => return Some(CallToolResult::success(content)),
@@ -608,8 +601,10 @@ impl<L: PageLink + 'static> Browser<L> {
         }
         // A formerly released tab could have acquired a new document during
         // approval. Only this call's own restore may supply its missing handle.
+        let modal = events::Modal::for_tool(name);
         if builtin.is_some()
             && name != BROWSER_CALL_PAGE_TOOL
+            && modal.is_none()
             && let Some((tab, target)) = admission.target
             && let Some(view) = live.get(tab)
             && view.page.events().document().identity() != target
@@ -677,6 +672,7 @@ impl<L: PageLink + 'static> Browser<L> {
             return Err(expired);
         }
         let events = page.events();
+        let _answered;
         match name {
             BROWSER_LIST_PAGE_TOOLS => {
                 output.result(serde_json::to_string_pretty(&page_tools(page, &tab))?);
@@ -703,6 +699,7 @@ impl<L: PageLink + 'static> Browser<L> {
                     .await?;
             }
             "browser_take_screenshot" => output.screenshot(page, &args, admission).await?,
+            "browser_wait_for" => actions::wait(page, &args, admission, &mut output).await?,
             "browser_evaluate" => {
                 output
                     .text_or_file(&args, actions::evaluate(page, &args, admission).await?)
@@ -719,31 +716,37 @@ impl<L: PageLink + 'static> Browser<L> {
             "browser_snapshot" | "browser_navigate" | "browser_navigate_back" => {}
             _ => {
                 let paths = if args["paths"].is_array() {
-                    self.uploads(id, &args["paths"]).await?
+                    admission.wait(self.uploads(id, &args["paths"])).await??
                 } else {
                     Vec::new()
                 };
                 admission.check()?;
-                let intercept = if name == "browser_click" {
-                    Some(
-                        Cleanup::with_release(
-                            page,
-                            &page.session,
-                            "Page.setInterceptFileChooserDialog",
-                            json!({"enabled":true}),
-                            json!({"enabled":false}),
-                            admission,
-                        )
-                        .await?,
-                    )
+                if let Some(modal) = modal {
+                    _answered = modal
+                        .answer(page, &args, &paths, admission, &mut output)
+                        .await?;
                 } else {
-                    None
-                };
-                let action = actions::perform(page, name, &args, &paths, admission).await;
-                if let Some(guard) = intercept {
-                    guard.finish().await?;
+                    let intercept = if name == "browser_click" {
+                        Some(
+                            Cleanup::with_release(
+                                page,
+                                &page.session,
+                                "Page.setInterceptFileChooserDialog",
+                                json!({"enabled":true}),
+                                json!({"enabled":false}),
+                                admission,
+                            )
+                            .await?,
+                        )
+                    } else {
+                        None
+                    };
+                    let action = actions::perform(page, name, &args, &paths, admission).await;
+                    if let Some(guard) = intercept {
+                        guard.finish().await?;
+                    }
+                    output.code(action?);
                 }
-                output.code(action?);
             }
         }
         if name == "browser_snapshot" || output.acted() {

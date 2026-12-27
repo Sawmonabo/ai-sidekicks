@@ -7,9 +7,12 @@ use std::time::Duration;
 use regex::Regex;
 use serde_json::{Value, json};
 
-use super::output::quoted;
+use super::output::{Output, quoted};
 use super::{Admission, Cleanup};
 use crate::cdp::{Connection, Page, Result, field};
+
+const ACTION_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_WAIT_SECONDS: f64 = 30.0;
 
 const HIT_TARGET: &str = r"async function(){
     if (!this.isConnected || this.matches(':disabled,[aria-disabled=true]')) return null;
@@ -132,7 +135,7 @@ impl<'a> Element<'a> {
             }
             Err("The selected element is not actionable.".into())
         };
-        tokio::time::timeout(Duration::from_secs(5), wait)
+        tokio::time::timeout(ACTION_TIMEOUT, wait)
             .await
             .map_err(|_elapsed| "The element did not become actionable in time.")?
     }
@@ -408,37 +411,53 @@ async fn field_value(page: &Page, args: &Value, admission: &Admission<'_>) -> Re
     Ok(format!("await page.{locator}.{action};"))
 }
 
-async fn wait(page: &Page, args: &Value, admission: &Admission<'_>) -> Result<String> {
-    if let Some(seconds) = args["time"].as_f64() {
-        admission
-            .wait(tokio::time::sleep(Duration::try_from_secs_f64(seconds)?))
-            .await?;
-    }
-    for (name, visible) in [("text", true), ("textGone", false)] {
-        if let Some(text) = args[name].as_str() {
-            let value = serde_json::to_string(text)?;
-            let expression = format!("document.body.innerText.includes({value})");
-            loop {
-                let reply = page
-                    .commands(Some(admission))
-                    .send(
-                        "Runtime.evaluate",
-                        json!({"expression":expression,"returnByValue":true}),
-                    )
-                    .await?;
-                if reply["result"]["value"].as_bool() == Some(visible) {
-                    break;
-                }
-                admission
-                    .wait(tokio::time::sleep(Duration::from_millis(100)))
-                    .await?;
-            }
+pub(super) async fn wait(
+    page: &Page,
+    args: &Value,
+    admission: &Admission<'_>,
+    output: &mut Output,
+) -> Result<()> {
+    let requested = args["time"].as_f64().filter(|time| *time != 0.0);
+    let seconds = requested.map(|time| time.min(MAX_WAIT_SECONDS));
+    let duration = seconds.map(Duration::try_from_secs_f64).transpose()?;
+    let text = args["text"].as_str().filter(|text| !text.is_empty());
+    let gone = args["textGone"].as_str().filter(|text| !text.is_empty());
+    if text.is_some() || gone.is_some() {
+        let timeout = duration.unwrap_or(ACTION_TIMEOUT);
+        let commands = page.commands(Some(admission));
+        let visible = admission
+            .wait(tokio::time::timeout(
+                timeout,
+                commands.wait_for_text(text, gone),
+            ))
+            .await?
+            .map_err(|_| format!("Timeout {}ms exceeded.", timeout.as_millis()))??;
+        let (matched, state) = if visible {
+            (text, "visible")
+        } else {
+            (gone, "hidden")
+        };
+        let matched = matched.ok_or("The page returned an unexpected text condition.")?;
+        output.result(format_args!("Waited for {matched}"));
+        output.code(format_args!(
+            "await page.getByText({}).first().waitFor({{ state: '{state}' }});",
+            serde_json::to_string(matched)?
+        ));
+    } else if let (Some(requested), Some(seconds), Some(duration)) = (requested, seconds, duration)
+    {
+        admission.wait(tokio::time::sleep(duration)).await?;
+        if requested > MAX_WAIT_SECONDS {
+            output.result(format_args!("Waited for {seconds} seconds (requested {requested}, maximum is {MAX_WAIT_SECONDS})"));
+        } else {
+            output.result(format_args!("Waited for {seconds} seconds"));
         }
+        output.code(format_args!(
+            "await new Promise(f => setTimeout(f, {seconds} * 1000));"
+        ));
+    } else {
+        return Err("Either time, text or textGone must be provided".into());
     }
-    Ok(format!(
-        "await page.waitForTimeout({});",
-        args["time"].as_f64().unwrap_or_default() * 1000.0
-    ))
+    Ok(())
 }
 
 pub(super) async fn perform(
@@ -449,7 +468,6 @@ pub(super) async fn perform(
     admission: &Admission<'_>,
 ) -> Result<String> {
     match name {
-        "browser_wait_for" => return wait(page, args, admission).await,
         "browser_resize" => {
             let (width, height) = (
                 args["width"].as_u64().ok_or("Width must be positive.")?,
@@ -463,19 +481,6 @@ pub(super) async fn perform(
                 .await?;
             return Ok(format!(
                 "await page.setViewportSize({{ width: {width}, height: {height} }});"
-            ));
-        }
-        "browser_handle_dialog" => {
-            page.commands(Some(admission))
-                .send("Page.handleJavaScriptDialog", args.clone())
-                .await?;
-            return Ok(format!(
-                "await dialog.{}();",
-                if args["accept"] == true {
-                    "accept"
-                } else {
-                    "dismiss"
-                }
             ));
         }
         "browser_emulate_media" => {
@@ -498,19 +503,6 @@ pub(super) async fn perform(
                 )
                 .await?;
             return Ok(format!("await page.emulateMedia({args});"));
-        }
-        "browser_file_upload" => {
-            let chooser = page.events().chooser()?;
-            page.commands(Some(admission))
-                .send(
-                    "DOM.setFileInputFiles",
-                    json!({"files":paths,"backendNodeId":chooser["backendNodeId"]}),
-                )
-                .await?;
-            return Ok(format!(
-                "await fileChooser.setFiles({});",
-                serde_json::to_string(paths)?
-            ));
         }
         "browser_fill_form" => {
             let mut code = Vec::new();

@@ -25,6 +25,16 @@ const RENDER: &str = r"function(json) {
 const SELECT: &str = r"function(selector) {
     return this.querySelector(this.parseSelector(selector), this.document, true);
 }";
+const WAIT_FOR_TEXT: &str = r"function({text, gone}) {
+    const visible = value => {
+        const selector = this.parseSelector('internal:text=' + JSON.stringify(value) + 'i');
+        const first = this.querySelector(selector, this.document, false);
+        return first && this.utils.isElementVisible(first);
+    };
+    if (text && visible(text)) return true;
+    if (gone && !visible(gone)) return false;
+    return null;
+}";
 const LOCATOR: &str = r"function(selector) {
     const element = this.querySelector(this.parseSelector(selector), this.document, true);
     return element && this.utils.asLocator('javascript', this.generateSelectorSimple(element));
@@ -287,6 +297,31 @@ impl Commands<'_> {
             .await?;
         let reading = self.function(&script, RENDER, tree, true).await?;
         Ok(field(&reading, "value")?.to_owned())
+    }
+
+    /// Check both first matches in one utility-world read. True means the requested
+    /// text is visible, false means the disappearing text is hidden or absent.
+    pub(crate) async fn wait_for_text(
+        &self,
+        text: Option<&str>,
+        gone: Option<&str>,
+    ) -> Result<bool> {
+        let script = self.main_script().await?;
+        loop {
+            let reply = self
+                .function(
+                    &script,
+                    WAIT_FOR_TEXT,
+                    json!({ "text": text, "gone": gone }),
+                    true,
+                )
+                .await?;
+            match reply.get("value") {
+                Some(Value::Bool(visible)) => return Ok(*visible),
+                Some(Value::Null) => tokio::time::sleep(Duration::from_millis(100)).await,
+                _ => return Err("The page could not check the requested text.".into()),
+            }
+        }
     }
 
     /// The hit targets for a sheet, including viewport boxes in each frame.

@@ -89,6 +89,132 @@ struct Observers {
     changed: Box<dyn Fn() + Send + Sync>,
 }
 
+/// One registration or modal opening, including its owning debugger session.
+pub(super) struct Registration {
+    /// Included in approval recovery so a later opening needs a fresh grant.
+    pub(super) identity: Uuid,
+    session: String,
+    params: Value,
+}
+
+impl Registration {
+    fn open(session: &str, params: Value) -> watch::Sender<Self> {
+        watch::channel(Self {
+            identity: mint_uuid_v7(),
+            session: session.to_owned(),
+            params,
+        })
+        .0
+    }
+
+    fn check(&self, admission: &super::Admission<'_>) -> Result<()> {
+        if admission.target.map(|(_, identity)| identity) == Some(self.identity) {
+            Ok(())
+        } else {
+            Err(super::Expired.into())
+        }
+    }
+
+    fn renew(&mut self) {
+        self.identity = mint_uuid_v7();
+    }
+}
+
+/// A modal remains selectable until the debugger accepts an answer or the opening expires.
+type Opening = Mutex<Option<watch::Sender<Registration>>>;
+
+/// Each answer tool handles one kind of opening.
+#[derive(Clone, Copy)]
+pub(super) enum Modal {
+    Dialog,
+    Chooser,
+}
+
+impl Modal {
+    /// The registration to capture before seeking approval.
+    pub(super) fn for_tool(name: &str) -> Option<Self> {
+        match name {
+            "browser_handle_dialog" => Some(Self::Dialog),
+            "browser_file_upload" => Some(Self::Chooser),
+            _ => None,
+        }
+    }
+
+    fn slot(self, events: &Events) -> &Opening {
+        match self {
+            Self::Dialog => &events.dialog,
+            Self::Chooser => &events.chooser,
+        }
+    }
+
+    /// Subscribe without consuming this opening.
+    pub(super) fn opening(self, events: &Events) -> Option<watch::Receiver<Registration>> {
+        lock(self.slot(events))
+            .as_ref()
+            .map(watch::Sender::subscribe)
+    }
+
+    /// Take only the exact opening at the transport's acceptance point. Keep its
+    /// watcher alive for the accepted call's result while holding the tab lock.
+    pub(super) async fn answer(
+        self,
+        page: &Page,
+        args: &Value,
+        paths: &[String],
+        admission: &super::Admission<'_>,
+        output: &mut super::Output,
+    ) -> Result<watch::Sender<Registration>> {
+        let events = page.events();
+        let slot = self.slot(events);
+        let opening = self.opening(events).ok_or(match self {
+            Self::Dialog => "No dialog visible",
+            Self::Chooser => "No file chooser visible",
+        })?;
+        let (session, identity, method, params) = {
+            let held = opening.borrow();
+            held.check(admission)?;
+            let (method, params) = match self {
+                Self::Dialog => ("Page.handleJavaScriptDialog", args.clone()),
+                Self::Chooser => {
+                    let node = held.params["backendNodeId"]
+                        .as_u64()
+                        .ok_or("The chooser has no file input.")?;
+                    (
+                        "DOM.setFileInputFiles",
+                        json!({"files":paths, "backendNodeId":node}),
+                    )
+                }
+            };
+            (held.session.clone(), held.identity, method, params)
+        };
+        let mut answered = None;
+        page.connection
+            .call_checked(Some(&session), method, params, Some(admission), || {
+                answered = Some(
+                    lock(slot)
+                        .take_if(|entry| entry.borrow().identity == identity)
+                        .ok_or(super::Expired)?,
+                );
+                Ok(())
+            })
+            .await?;
+        match self {
+            Self::Dialog => {
+                if args["accept"] == true {
+                    output.code("await dialog.accept();");
+                } else {
+                    output.code("await dialog.dismiss();");
+                }
+            }
+            Self::Chooser => output.code(format_args!(
+                "await fileChooser.setFiles({});",
+                serde_json::to_string(paths)?
+            )),
+        }
+        Ok(answered.expect("an accepted answer owns its opening"))
+    }
+}
+
 /// One page's bounded record of console, dialog, network and dynamic tool events.
 pub(crate) struct Events {
     connection: Weak<Connection>,
@@ -96,13 +222,13 @@ pub(crate) struct Events {
     session: String,
     observers: OnceLock<Observers>,
     paused: Arc<Semaphore>,
-    tools: Mutex<BTreeMap<String, watch::Sender<(Uuid, Value)>>>,
+    tools: Mutex<BTreeMap<String, Vec<watch::Sender<Registration>>>>,
     document: watch::Sender<MainFrame>,
-    replies: broadcast::Sender<Value>,
+    replies: broadcast::Sender<(String, Value)>,
     console: Mutex<VecDeque<(String, String)>>,
     requests: Mutex<VecDeque<Request>>,
-    dialog: Mutex<Option<Value>>,
-    chooser: Mutex<Option<Value>>,
+    dialog: Opening,
+    chooser: Opening,
 }
 
 struct Request {
@@ -176,39 +302,63 @@ impl Events {
     }
 
     /// Records a single debugger event, without waiting on a command.
-    pub(crate) fn observe(&self, method: &str, params: Value) -> Result<()> {
+    pub(crate) fn observe(&self, session: &str, method: &str, params: Value) -> Result<()> {
         match method {
             "WebMCP.toolsAdded" | "WebMCP.toolsRemoved" => {
+                let mut changed = false;
                 {
                     let mut tools = lock(&self.tools);
                     for tool in params["tools"].as_array().into_iter().flatten() {
                         let name = field(tool, "name")?;
+                        let frame = field(tool, "frameId")?;
                         if method == "WebMCP.toolsAdded" {
-                            // Replacing this registration closes its pending admissions.
-                            tools.insert(
-                                name.to_owned(),
-                                watch::channel((mint_uuid_v7(), tool.clone())).0,
-                            );
-                        } else if tools.get(name).is_some_and(|kept| {
-                            let kept = &kept.borrow().1;
-                            kept["frameId"] == tool["frameId"] && kept["toolId"] == tool["toolId"]
-                        }) {
-                            tools.remove(name);
+                            let entries = tools.entry(name.to_owned()).or_default();
+                            // The most recent frame wins. Replacing a registration in
+                            // that frame retires it. Shadowed frames remain discoverable,
+                            // but an approval from before shadowing cannot be reused.
+                            entries.retain(|entry| entry.borrow().params["frameId"] != frame);
+                            if let Some(previous) = entries.last() {
+                                previous.send_modify(Registration::renew);
+                            }
+                            entries.push(Registration::open(session, tool.clone()));
+                            changed = true;
+                        } else if let Some(entries) = tools.get_mut(name) {
+                            let removed = |entry: &watch::Sender<Registration>| {
+                                let held = entry.borrow();
+                                held.session == session
+                                    && held.params["frameId"] == frame
+                                    && held.params["toolId"] == tool["toolId"]
+                            };
+                            changed |= entries.last().is_some_and(removed);
+                            entries.retain(|entry| !removed(entry));
+                            if entries.is_empty() {
+                                tools.remove(name);
+                            }
                         }
                     }
                 }
-                if let Some(session) = self.observers.get() {
+                if changed && let Some(session) = self.observers.get() {
                     (session.changed)();
                 }
             }
             "WebMCP.toolResponded" => {
-                drop(self.replies.send(params));
+                drop(self.replies.send((session.to_owned(), params)));
             }
-            "Page.javascriptDialogOpening" => *lock(&self.dialog) = Some(params),
-            "Page.javascriptDialogClosed" => *lock(&self.dialog) = None,
-            "Page.fileChooserOpened" => *lock(&self.chooser) = Some(params),
-            "Page.frameNavigated" if params["frame"].get("parentId").is_none() => {
-                *lock(&self.chooser) = None;
+            "Page.javascriptDialogOpening" => {
+                *lock(&self.dialog) = Some(Registration::open(session, params))
+            }
+            "Page.javascriptDialogClosed" => {
+                lock(&self.dialog).take_if(|entry| {
+                    let held = entry.borrow();
+                    held.session == session && held.params["frameId"] == params["frameId"]
+                });
+            }
+            "Page.fileChooserOpened" => {
+                *lock(&self.chooser) = Some(Registration::open(session, params))
+            }
+            "Page.frameNavigated"
+                if self.session == session && params["frame"].get("parentId").is_none() =>
+            {
                 lock(&self.console).clear();
                 let frame = &params["frame"];
                 self.forget_document(field(frame, "id")?, Some(frame));
@@ -218,21 +368,38 @@ impl Events {
                 // Keep registrations but a new approval must cover the changed URL.
                 let frame = field(&params, "frameId")?;
                 let tools = lock(&self.tools);
-                let main = self.document.send_if_modified(|current| {
-                    if current.id.as_deref() != Some(frame) {
-                        return false;
-                    }
-                    *current = MainFrame::observed(frame, &params);
-                    true
-                });
-                for tool in tools.values() {
-                    if main || tool.borrow().1["frameId"] == frame {
-                        tool.send_modify(|(identity, _)| *identity = mint_uuid_v7());
-                    }
+                let dialog = lock(&self.dialog);
+                let chooser = lock(&self.chooser);
+                let main = self.session == session
+                    && self.document.send_if_modified(|current| {
+                        if current.id.as_deref() != Some(frame) {
+                            return false;
+                        }
+                        *current = MainFrame::observed(frame, &params);
+                        true
+                    });
+                for target in tools
+                    .values()
+                    .flatten()
+                    .chain(dialog.iter())
+                    .chain(chooser.iter())
+                {
+                    target.send_if_modified(|entry| {
+                        if main || entry.params["frameId"] == frame {
+                            entry.renew();
+                            true
+                        } else {
+                            false
+                        }
+                    });
                 }
             }
             "Page.frameNavigated" => self.forget_document(field(&params["frame"], "id")?, None),
             "Page.frameDetached" => self.forget_document(field(&params, "frameId")?, None),
+            "Target.detachedFromTarget" => {
+                let child = field(&params, "sessionId")?;
+                self.forget(None, |entry| entry.session == child);
+            }
             "Runtime.consoleAPICalled" | "Runtime.exceptionThrown" => {
                 let mut console = lock(&self.console);
                 if console.len() == RECORD_LIMIT {
@@ -324,17 +491,31 @@ impl Events {
     }
 
     fn forget_document(&self, id: &str, main: Option<&Value>) {
-        let changed = {
+        self.forget(main.map(|frame| MainFrame::observed(id, frame)), |entry| {
+            main.is_some() || entry.params["frameId"] == id
+        });
+    }
+
+    fn forget(&self, main: Option<MainFrame>, removed: impl Fn(&Registration) -> bool) {
+        let mut changed = false;
+        {
+            // Publish the new document together with the retirement of its old
+            // registrations. No selection can subscribe to an old one afterward.
             let mut tools = lock(&self.tools);
-            let before = tools.len();
+            let mut dialog = lock(&self.dialog);
+            let mut chooser = lock(&self.chooser);
             if let Some(frame) = main {
-                self.document.send_replace(MainFrame::observed(id, frame));
-                tools.clear();
-            } else {
-                tools.retain(|_, tool| tool.borrow().1["frameId"] != id);
+                self.document.send_replace(frame);
             }
-            tools.len() != before
-        };
+            tools.retain(|_, entries| {
+                changed |= entries.last().is_some_and(|entry| removed(&entry.borrow()));
+                entries.retain(|entry| !removed(&entry.borrow()));
+                !entries.is_empty()
+            });
+            for opening in [&mut dialog, &mut chooser] {
+                drop(opening.take_if(|entry| removed(&entry.borrow())));
+            }
+        }
         if changed && let Some(session) = self.observers.get() {
             (session.changed)();
         }
@@ -347,15 +528,18 @@ impl Events {
         }
     }
 
-    pub(super) fn registration(&self, name: &str) -> Option<watch::Receiver<(Uuid, Value)>> {
-        lock(&self.tools).get(name).map(watch::Sender::subscribe)
+    pub(super) fn registration(&self, name: &str) -> Option<watch::Receiver<Registration>> {
+        lock(&self.tools)
+            .get(name)?
+            .last()
+            .map(watch::Sender::subscribe)
     }
 
     pub(super) fn tools(&self) -> Vec<Tool> {
         lock(&self.tools)
             .values()
             .filter_map(|entry| {
-                let entry = &entry.borrow().1;
+                let entry = &entry.last()?.borrow().params;
                 let name = entry["name"].as_str()?;
                 let schema = entry["inputSchema"]
                     .as_object()
@@ -380,8 +564,10 @@ impl Events {
         admission: &super::Admission<'_>,
     ) -> Result<String> {
         let registration = self.registration(name).ok_or(super::Expired)?;
-        let params = {
-            let tool = &registration.borrow().1;
+        let (session, params) = {
+            let held = registration.borrow();
+            held.check(admission)?;
+            let tool = &held.params;
             let mut params = json!({"frameId":field(tool, "frameId")?, "input":input});
             if tool.get("toolId").is_some() {
                 params["toolId"] = field(tool, "toolId")?.into();
@@ -390,19 +576,23 @@ impl Events {
                 // an ID-based call by name after a registration changes.
                 params["toolName"] = name.into();
             }
-            params
+            (held.session.clone(), params)
         };
         let mut replies = self.replies.subscribe();
         let invocation = page
             .commands(Some(admission))
-            .send("WebMCP.invokeTool", params)
+            .call(Some(&session), "WebMCP.invokeTool", params)
             .await?;
         let id = field(&invocation, "invocationId")?;
-        let cleanup =
-            super::Cleanup::new(page, "WebMCP.cancelInvocation", json!({"invocationId":id}));
+        let cleanup = super::Cleanup::new(
+            page,
+            session,
+            "WebMCP.cancelInvocation",
+            json!({"invocationId":id}),
+        );
         loop {
-            let reply = replies.recv().await?;
-            if reply["invocationId"] != id {
+            let (source, reply) = replies.recv().await?;
+            if source != cleanup.session || reply["invocationId"] != id {
                 continue;
             }
             cleanup.complete();
@@ -419,17 +609,12 @@ impl Events {
         }
     }
 
-    pub(super) fn chooser(&self) -> Result<Value> {
-        lock(&self.chooser)
-            .take()
-            .ok_or_else(|| "No file chooser is open.".into())
-    }
-
     pub(super) fn modal(&self) -> Option<String> {
         if let Some(dialog) = lock(&self.dialog).as_ref() {
+            let held = dialog.borrow();
             return Some(format!(
                 "- {}: {} (browser_handle_dialog)",
-                dialog["type"], dialog["message"]
+                held.params["type"], held.params["message"]
             ));
         }
         lock(&self.chooser)
