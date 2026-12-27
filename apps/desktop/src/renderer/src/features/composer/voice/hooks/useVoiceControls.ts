@@ -11,7 +11,7 @@ import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js
 import { draftLineIn } from "../../draft-line/caret.js";
 import { composerDraftKey } from "../../draft-line/draft-key.js";
 import type { DraftLineCaret } from "../../draft-line/send/controller-contract.js";
-import type { SpokenInsertion } from "#renderer/services/voice/controller.js";
+import type { SpeechPress, SpokenInsertion } from "#renderer/services/voice/controller.js";
 import { insertSpeech } from "../words.js";
 import { useVoice } from "./useVoice.js";
 
@@ -56,8 +56,8 @@ export function useVoiceControls(
       return () => line.removeEventListener("input", dismiss);
     }
     let first: SpokenInsertion | undefined;
-    let touch: number | undefined;
-    let held = false;
+    let touch: { pointerId: number; press: SpeechPress | undefined } | undefined;
+    let held: SpeechPress | undefined;
     let escaped = false;
     let touched = false;
     let mounted = true;
@@ -66,7 +66,7 @@ export function useVoiceControls(
       start: line.selectionStart,
       end: line.selectionEnd,
     });
-    const begin = (picked: VoiceMode, insert: SpokenInsertion): void => {
+    const begin = (picked: VoiceMode, insert: SpokenInsertion): SpeechPress | undefined => {
       const here = () =>
         mounted &&
         line.isConnected &&
@@ -81,10 +81,10 @@ export function useVoiceControls(
         !owner.document.hasFocus() ||
         value.kindFor(sessionId) !== kind
       )
-        return;
+        return undefined;
       value.silence(sessionId);
       const original = draftStore.read(key);
-      value.begin({
+      const press: SpeechPress = {
         binding,
         composer,
         clock,
@@ -92,7 +92,9 @@ export function useVoiceControls(
         sessionId,
         mode: picked,
         insert,
-        isCurrent: () => here() && (kind === "call" || draftStore.read(key) === original),
+        isCurrent: () =>
+          here() &&
+          (kind === "call" ? owner.document.hasFocus() : draftStore.read(key) === original),
         commit: (words) => {
           if (!here() || kind !== "dictation") return;
           const now = draftStore.read(key);
@@ -123,7 +125,9 @@ export function useVoiceControls(
               : undefined,
           );
         },
-      });
+      };
+      value.begin(press);
+      return press;
     };
 
     const consume = (event: Event): void => {
@@ -182,7 +186,6 @@ export function useVoiceControls(
         line.selectionEnd !== line.selectionStart
       )
         return;
-      held = true;
       draftStore.write(key, starting.text);
       if (kind === "call") {
         const restored = draftStore.read(key);
@@ -196,17 +199,11 @@ export function useVoiceControls(
             : undefined,
         );
       }
-      begin("hold", starting);
-    };
-    const release = (): void => {
-      held = false;
-      first = undefined;
-      const press = value.snapshot().press;
-      if (press?.composer === composer && press.mode === "hold") value.stop(press);
+      held = begin("hold", starting);
     };
     const blur = (): void => {
       escaped = false;
-      held = false;
+      held = undefined;
       first = undefined;
       touch = undefined;
       const press = value.snapshot().press;
@@ -215,9 +212,11 @@ export function useVoiceControls(
     const keyUp = (event: KeyboardEvent): void => {
       if (!event.isTrusted) return;
       if (event.key === "Escape") escaped = false;
-      if ((event.code === "Space" || event.key === " ") && touch === undefined) {
-        if (held) release();
-        else first = undefined;
+      if (event.code === "Space" || event.key === " ") {
+        // A hold can finish at its limit before the key or pointer comes up.
+        if (held) value.stop(held);
+        held = undefined;
+        first = undefined;
       }
     };
     const touchStart = (event: PointerEvent): void => {
@@ -244,15 +243,17 @@ export function useVoiceControls(
       if (!button?.isConnected) return;
       consume(event);
       touched = true;
-      touch = event.pointerId;
-      button.setPointerCapture(touch);
-      begin("hold", current());
+      first = undefined;
+      button.setPointerCapture(event.pointerId);
+      touch = { pointerId: event.pointerId, press: begin("hold", current()) };
     };
     const touchEnd = (event: PointerEvent): void => {
-      if (event.pointerId !== touch) return;
+      if (!touch || event.pointerId !== touch.pointerId) return;
+      const { press } = touch;
       touch = undefined;
-      if (event.type === "pointerup") release();
-      else blur();
+      if (!press) return;
+      if (event.type === "pointerup") value.stop(press);
+      else value.cancel(press);
     };
     const click = (event: MouseEvent): void => {
       if (

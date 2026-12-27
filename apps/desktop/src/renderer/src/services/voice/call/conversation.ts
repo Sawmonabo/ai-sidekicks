@@ -55,8 +55,8 @@ export class Conversation {
         },
         ended: (failure) => this.#finish(failure),
       });
-    } catch (error) {
-      this.#finish(captureFailure(error));
+    } catch {
+      this.#drop();
       return;
     }
     void this.#context
@@ -69,7 +69,7 @@ export class Conversation {
     this.#peer?.silence();
   }
 
-  async begin(mode: VoiceMode): Promise<void> {
+  async begin(mode: VoiceMode, isCurrent: () => boolean): Promise<void> {
     if (this.#microphone || this.#disposed) return;
     this.#mode = mode;
     if (mode === "hold") {
@@ -90,7 +90,10 @@ export class Conversation {
         this.#hold.playback = new Playback(this.#context, this.#target.clock, () => this.#drop());
     }
     const microphone = new Microphone(this.#context, (frame) => {
-      if (this.#microphone === microphone) this.#record(frame);
+      if (this.#microphone !== microphone) return;
+      // Focus or the active binding can change while the worklet drains a release.
+      if (frame.kind === "finished" && !isCurrent()) this.cancel();
+      else this.#record(frame);
     });
     this.#microphone = microphone;
     try {
@@ -143,8 +146,7 @@ export class Conversation {
         if (frame.samples) this.#hold?.speech.add(frame.samples, frame.level);
         break;
       case "limit":
-        this.cancel();
-        this.#target.onFailure({ reason: "tooLong" });
+        this.stop();
         break;
       case "noSound":
         if (!this.#peer) this.#finish({ reason: "noSound" });
@@ -209,11 +211,16 @@ export class Conversation {
 
   #finish(failure?: VoiceFailure): void {
     if (this.#disposed) return;
-    // Only an intentional release can be retried. Never replay a request that may already
+    // Only a released hold can be retried. Never replay a request that may already
     // have reached the peer, or one the person was still holding.
     const held = this.#queue.slice(this.#playing ? 1 : 0).map((request) => request.speech);
     void this.dispose();
-    this.#ended(failure, held);
+    this.#ended(
+      failure?.reason === "notSent"
+        ? { reason: "callFailed", wasConnected: this.#connected }
+        : failure,
+      held,
+    );
   }
 }
 

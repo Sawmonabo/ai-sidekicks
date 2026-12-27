@@ -227,7 +227,7 @@ export class VoiceController {
     if (this.#disposed) return;
     try {
       if (press.kind === "call") {
-        void this.#conversation(press).begin(press.mode);
+        void this.#conversation(press)?.begin(press.mode, press.isCurrent);
         return;
       }
       const target = this.#target(press, () => this.#dictation === recording);
@@ -444,28 +444,34 @@ export class VoiceController {
       binding,
     }: Pick<SpeechPress, "sessionId" | "clock" | "kind" | "binding">,
     held: HeldSpeech[] = [],
-  ): Conversation {
+  ): Conversation | undefined {
     if (this.#call) return this.#call;
     this.#ending = undefined;
     const press = { sessionId, clock, kind, binding };
-    const target = this.#target(press, () => this.#call === call);
-    const call: Conversation = new Conversation(
-      target,
-      held,
-      () => {
-        if (this.#call === call) this.#publish({ call: "connected" });
-      },
-      (failure, requests) => {
-        if (this.#call !== call) return;
-        this.#call = undefined;
-        this.#publish({ interim: "", press: undefined, listening: undefined, call: undefined });
-        if (failure?.reason === "notSent") {
-          this.report(press.sessionId, failure, () =>
-            this.#conversation(press, requests).connect(),
-          );
-        } else if (failure) this.report(press.sessionId, failure);
-      },
-    );
+    const ended = (failure: VoiceFailure | undefined, requests: HeldSpeech[]): void => {
+      this.#call = undefined;
+      this.#publish({ interim: "", press: undefined, listening: undefined, call: undefined });
+      if (failure?.reason === "callFailed") {
+        this.report(sessionId, failure, () => this.#conversation(press, requests)?.connect());
+      } else if (failure) this.report(sessionId, failure);
+    };
+    let call: Conversation;
+    const current = () => this.#call === call;
+    try {
+      call = new Conversation(
+        this.#target(press, current),
+        held,
+        () => {
+          if (current()) this.#publish({ call: "connected" });
+        },
+        (failure, requests) => {
+          if (current()) ended(failure, requests);
+        },
+      );
+    } catch {
+      ended({ reason: "callFailed", wasConnected: false }, held);
+      return undefined;
+    }
     this.#call = call;
     this.#publish({ call: "connecting" });
     return call;

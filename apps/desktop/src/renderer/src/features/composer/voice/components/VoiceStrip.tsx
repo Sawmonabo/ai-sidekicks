@@ -1,6 +1,5 @@
 import { useSyncExternalStore } from "react";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
-import type { VoiceKind } from "@ai-sidekicks/contracts/voice";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
@@ -57,7 +56,7 @@ export function VoiceStrip({
           : kind && ready
             ? voiceHint(kind, mode)
             : "Voice isn’t available in this session";
-  const failure = issue && describeNotice(issue, name ?? provider?.name ?? "this account", kind);
+  const failure = issue && describeNotice(issue, name ?? provider?.name ?? "this account");
   const line = failure && active ? `${status} · ${failure}` : (failure ?? status);
   const pressed = active && state.press !== undefined;
   const toggle = pressed
@@ -127,7 +126,7 @@ export function VoiceStrip({
   );
 }
 
-function describeNotice(notice: VoiceNotice, account: string, kind: VoiceKind | undefined): string {
+function describeNotice(notice: VoiceNotice, account: string): string {
   switch (notice.reason) {
     case "notice":
       return notice.words;
@@ -136,11 +135,11 @@ function describeNotice(notice: VoiceNotice, account: string, kind: VoiceKind | 
     case "noSpeech":
       return "No speech heard";
     case "notSent":
-      return kind === "call" ? "Live call disconnected" : "Couldn't send dictation";
+      return "Couldn't send dictation";
+    case "callFailed":
+      return notice.wasConnected ? "Call disconnected" : "Couldn't start the call";
     case "unavailable":
       return "This voice action isn’t available";
-    case "tooLong":
-      return "Hold ended after 2 minutes · Try a shorter message";
     case "notOn":
       return "Voice is off";
     case "notEntitled":
