@@ -13,7 +13,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::refusals::AgentQueueItemChangeRefusedReason;
 use sidekicks_contracts::run::queue::summary::LeadTurnRetry;
 use sidekicks_contracts::run::queue::{
-    FirstSendDestination, MessageContent, PlanMessage, PlanMessageKind, QueueItemId, SessionMention,
+    FirstSendDestination, MessageContent, PlanMessage, PlanMessageKind, QueueItemId,
 };
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
@@ -64,8 +64,6 @@ const SEND_ATTEMPTS: usize = 3;
 /// One message as a person's send writes it: its new id, what it carries, the key it was sent
 /// under and the account a run it opens is admitted against.
 pub(crate) struct QueueSendMessage {
-    /// The sessions this message mentions.
-    pub(crate) mentions: Vec<SessionMention>,
     /// The new item.
     pub(crate) item_id: QueueItemId,
     /// The account the run this message opens is admitted against, resolved before the send.
@@ -300,11 +298,6 @@ impl QueueSends {
                 } else {
                     None
                 },
-                mentions: if let QueueSendItem::Message { message, .. } = &item {
-                    message.mentions.clone()
-                } else {
-                    Vec::new()
-                },
                 spend_limit: if matches!(item, QueueSendItem::Message { .. }) {
                     reached
                 } else {
@@ -535,13 +528,10 @@ impl QueueSends {
                 let run_id = replaces
                     .target_run_id
                     .ok_or_else(|| queue_item_not_found(replaces_queue_item_id))?;
-                let mentions = message.mentions.clone();
                 let item = QueueSendItem::person(message, device_id);
                 let attachments = self.read_attachments(session_id, &item).await?;
                 let item = new_item(session_id, &item, run_id, Some(replaces.id), false);
-                let edited = self
-                    .edit(hold, &replaces, item, attachments, mentions)
-                    .await;
+                let edited = self.edit(hold, &replaces, item, attachments).await;
                 // What was taken back goes again, edited or not.
                 self.deps.lifecycle.hand_or_continue(hold, run_id).await?;
                 Ok(WrittenSend {
@@ -623,7 +613,6 @@ impl QueueSends {
             first_send: None,
             release,
             verdict: None,
-            mentions: Vec::new(),
             spend_limit: if item.device_id.is_some() {
                 self.deps.admission.reached_limit(session_id).await?
             } else {
@@ -652,7 +641,6 @@ impl QueueSends {
         replaces: &QueueItemRecord,
         item: NewQueueItem,
         attachments: Vec<MessageAttachmentSummary>,
-        mentions: Vec<SessionMention>,
     ) -> Result<QueueItemRecord, QueueError> {
         let run_id = item.target_run_id;
         if self.deps.delivery.is_reserved(replaces) {
@@ -682,7 +670,6 @@ impl QueueSends {
             first_send: None,
             release: None,
             verdict: None,
-            mentions,
             spend_limit: self.deps.admission.reached_limit(*hold.key()).await?,
             item,
             route: SendRoute::Edit {

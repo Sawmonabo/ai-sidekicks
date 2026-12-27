@@ -24,7 +24,7 @@ use crate::method::methods;
 use crate::provider::driver::commands::McpConnectionOrigin;
 use crate::release_manifest::Sha256Hex;
 use crate::repo::mount::WorkspaceId;
-use crate::run::queue::{QueueItemId, QueuedAgentPick, QueuedSkillPick};
+use crate::run::queue::{QueueItemId, QueuedAgentPick, QueuedSkillPick, SessionMention};
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::Never;
@@ -42,6 +42,12 @@ use crate::wire::text::{BoundedText, NonEmptyText};
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionDraftExtras {
+    /// Opening addresses retained when failed presses and queue returns share a draft.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipients: Vec<SessionMention>,
+    /// The exact session names and identities chosen with these words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<SessionMention>,
     /// Relative paths picked in the text, for display only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_mentions: Vec<FilesystemPath>,
@@ -87,6 +93,8 @@ impl SessionDraftExtras {
     /// Whether nothing rides with the words: every member absent or an empty list.
     pub fn is_empty(&self) -> bool {
         let Self {
+            recipients,
+            mentions,
             file_mentions,
             agents,
             attachments,
@@ -98,6 +106,8 @@ impl SessionDraftExtras {
             .as_ref()
             .is_none_or(|attachments| attachments.0.is_empty())
             && skills.as_ref().is_none_or(Vec::is_empty)
+            && recipients.is_empty()
+            && mentions.is_empty()
             && file_mentions.is_empty()
             && agents.is_empty()
             && output_speed_for_turn.is_none()

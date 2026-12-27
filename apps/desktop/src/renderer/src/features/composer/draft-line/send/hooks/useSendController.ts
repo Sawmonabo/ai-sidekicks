@@ -159,7 +159,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
               request.fileMentions,
             );
       draftStore.clear(draftKey);
-      const taken = heldDraft.clearSent(draftExtras);
+      const taken = heldDraft.clearSent(draftExtras, request.to);
       if (edit !== undefined) {
         composerRequests.publishEdit(undefined);
       }
@@ -433,7 +433,19 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
           return;
         }
       }
-      const { workspaceId: _workspace, agents: _agents, ...extras } = heldDraft.extrasFor(body);
+      const {
+        workspaceId: _workspace,
+        agents: _agents,
+        recipients,
+        ...extras
+      } = heldDraft.extrasFor(body);
+      if (recipients?.length) {
+        settle(
+          issueSettlementIdentity("send"),
+          composerRefusal("stale-session", "Send failed · An edit can’t change the recipient"),
+        );
+        return;
+      }
       if (!carriesNothing(body, extras)) {
         await edit.resend({ content: body, ...extras });
       }

@@ -59,7 +59,7 @@ export class DraftReturns {
       return undefined;
     return sameDraft(draft, {
       text: range.part.words,
-      extras: "childHandle" in request ? {} : request,
+      extras: range.part.sent?.extras ?? ("childHandle" in request ? {} : request),
     })
       ? send
       : undefined;

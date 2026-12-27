@@ -23,6 +23,7 @@ pub fn words(text: &str) -> QueueMessageBody {
         attachments: None,
         skills: None,
         skill_picks: None,
+        mentions: Vec::new(),
         file_mentions: Vec::new(),
         agent_picks: Vec::new(),
         answers_question_id: None,

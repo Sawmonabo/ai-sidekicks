@@ -409,6 +409,7 @@ pub fn returned_draft(
             attachments: resend.attachments.clone(),
             skills: None,
             skill_picks: resend.skills.clone(),
+            mentions: resend.mentions.clone(),
             file_mentions: resend.file_mentions.clone(),
             agent_picks: Vec::new(),
             answers_question_id: None,

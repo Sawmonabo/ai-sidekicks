@@ -20,7 +20,7 @@ use sidekicks_contracts::run::queue::{
     AgentQueueItemCanceledState, AgentQueueItemCreatedPayload, AgentQueueItemNotDeliveredPayload,
     AgentQueueItemNotDeliveredState, AgentQueueItemSupersededPayload,
     AgentQueueItemSupersededState, FirstSendDestination, MessageContent, MessageText, PlanMessage,
-    QueueItemId, QueueItemQueuedState, SessionMention, UserMessageSentPayload,
+    QueueItemId, QueueItemQueuedState, UserMessageSentPayload,
 };
 use sidekicks_contracts::run::queued::{
     AgentRunQueuedNewState, AgentRunQueuedPayload, ChildRunProvenance, RunQueuedSessionAgentPayload,
@@ -113,8 +113,6 @@ pub(crate) struct RecordedSend {
     pub(crate) release: Option<LimitRelease>,
     /// The plan verdict to commit only if this send lands.
     pub(crate) verdict: Option<Box<PlanVerdictWrite>>,
-    /// The sessions the person named in the message.
-    pub(crate) mentions: Vec<SessionMention>,
     /// The row to insert.
     pub(crate) item: NewQueueItem,
     /// Where it goes.
@@ -265,7 +263,6 @@ impl QueueRecorder {
             first_send,
             release,
             verdict,
-            mentions,
             spend_limit,
             item,
             route,
@@ -381,7 +378,10 @@ impl QueueRecorder {
             QueueItemBody::Message(body) if item.device_id.is_some() => {
                 statements.extend(composer_statements(
                     item.session_id,
-                    mentions.iter().map(|mention| mention.session_id).collect(),
+                    body.mentions
+                        .iter()
+                        .map(|mention| mention.session_id)
+                        .collect(),
                     item.now.as_str(),
                 ));
                 preceding_events.extend(item_events);
@@ -401,7 +401,6 @@ impl QueueRecorder {
                     first_words,
                     body.answers_question_id,
                     None,
-                    mentions,
                     attachments,
                 )?
             }
@@ -415,7 +414,6 @@ impl QueueRecorder {
                     message_first_words(words, &[]),
                     None,
                     Some(plan_message.clone()),
-                    Vec::new(),
                     Vec::new(),
                 )?
             }
@@ -840,20 +838,17 @@ fn sent_message_draft(
     first_words: MessageContent,
     answers_question_id: Option<QuestionId>,
     plan_message: Option<PlanMessage>,
-    mentions: Vec<SessionMention>,
     attachments: Vec<MessageAttachmentSummary>,
 ) -> Result<(SessionEventDraft, Option<FreeFormText<EVENT_FIELD_MAX_LEN>>), QueueRecordError> {
     let device_id = item
         .device_id
         .clone()
         .expect("a message and a plan message name the device they are sent for");
+    let body = item.body.as_message();
     let sent = UserMessageSentPayload {
         attachments,
-        mentions,
-        file_mentions: match &item.body {
-            QueueItemBody::Message(body) => body.file_mentions.clone(),
-            _ => Vec::new(),
-        },
+        mentions: body.map_or_else(Vec::new, |body| body.mentions.clone()),
+        file_mentions: body.map_or_else(Vec::new, |body| body.file_mentions.clone()),
         session_id: item.session_id,
         queue_item_id: Some(item.id),
         client_idempotency_key: item

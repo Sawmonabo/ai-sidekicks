@@ -283,7 +283,6 @@ fn live_send(item: NewQueueItem, retries: Option<QueueItemRecord>) -> RecordedSe
         first_send: None,
         release: None,
         verdict: None,
-        mentions: Vec::new(),
         spend_limit: None,
         item,
         route: SendRoute::LiveRun,

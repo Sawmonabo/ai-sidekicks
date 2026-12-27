@@ -67,13 +67,14 @@ impl SessionMessageService {
     pub(crate) async fn send_composed(
         &self,
         request: AgentQueueItemCreateRequest,
-        target: SessionId,
         queue_item_id: QueueItemId,
         device_id: DeviceId,
         queue: &RunQueue,
     ) -> Result<AgentQueueItemCreateResponse, HandlerError> {
         let sender = request.session_id;
-        if request.retry_turn.is_some() {
+        let recipient = request.to.as_ref().ok_or_else(recipient_changed)?;
+        let target = recipient.session_id;
+        if request.retry_turn.is_some() || request.replaces_queue_item_id.is_some() {
             return Err(refused(
                 "Retry the turn in its original session.".to_owned(),
             ));
@@ -107,9 +108,7 @@ impl SessionMessageService {
                 .iter()
                 .find(|entry| entry.has_record && entry.id == target.text().as_str())
                 .filter(|entry| entry.recipient().is_some() && !entry.identifies(&sender))
-                .ok_or_else(|| {
-                    refused("The receiving conversation has no verified owner.".to_owned())
-                })?;
+                .ok_or_else(recipient_changed)?;
             queue.check_mentions(&request.mentions).await?;
             let (sender_name, target_name) = self
                 .directory
@@ -143,23 +142,12 @@ impl SessionMessageService {
                 ),
                 composer_attachments: ids,
             };
-            let content = request.content.as_str();
-            // Both plain and quoted relative files have a reserved prefix. A session name
-            // with either prefix gets an extra @, even when it already had an escape.
-            let bare = context.target_name.trim_start_matches('@');
-            let name = if bare.starts_with("./") || bare.starts_with("\"./") {
-                format!("@@{}", context.target_name)
-            } else {
-                format!("@{}", context.target_name)
-            };
-            let addressed = format!("{name} · {target}");
-            let body = content
-                .strip_prefix(&addressed)
-                .or_else(|| content.strip_prefix(&name))
-                .filter(|remainder| {
-                    remainder.is_empty() || remainder.starts_with(char::is_whitespace)
-                })
-                .map_or(content, str::trim_start);
+            let body = addressed_body(
+                request.content.as_str(),
+                recipient.text.as_str(),
+                &context.target_name,
+                target,
+            )?;
             if body.is_empty() && context.composer_attachments.is_empty() {
                 return Err(refused("Write a message or attach a file.".to_owned()));
             }
@@ -215,6 +203,50 @@ impl SessionMessageService {
             },
         })
     }
+}
+
+// Compare the entire selected token before copying files. A shorter current title must
+// never consume just the first word of the old address.
+fn addressed_body<'a>(
+    content: &'a str,
+    token: &str,
+    title: &str,
+    target: SessionId,
+) -> Result<&'a str, HandlerError> {
+    let bare = title.trim_start_matches('@');
+    let prefix = if bare.starts_with("./") || bare.starts_with("\"./") {
+        "@@"
+    } else {
+        "@"
+    };
+    let name = format!("{prefix}{title}");
+    let tail = content.strip_prefix(token).ok_or_else(recipient_changed)?;
+    let suffix = tail.strip_prefix(" · ").and_then(|words| {
+        let id = words
+            .split_whitespace()
+            .next()?
+            .trim_end_matches([',', ';', ':', '!', '?', ')', '.']);
+        SessionId::new(id).ok()
+    });
+    if (token != name && token != format!("{name} · {target}"))
+        || (token == name && suffix.is_some())
+        || !(tail.is_empty()
+            || tail.starts_with(char::is_whitespace)
+            || tail.starts_with([',', ';', ':', '!', '?', ')'])
+            || tail
+                .strip_prefix('.')
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace)))
+    {
+        return Err(recipient_changed());
+    }
+    Ok(tail.trim_start())
+}
+
+fn recipient_changed() -> HandlerError {
+    let words = "Choose the receiving session again";
+    DomainError::new(words, RefusalCode::SessionChangeRefused)
+        .with_detail(serde_json::json!({ "fallbackAction": words }))
+        .into()
 }
 
 // Read only the two hosted sessions. Terminal discovery would probe every running provider

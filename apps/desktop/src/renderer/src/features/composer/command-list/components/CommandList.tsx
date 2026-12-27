@@ -240,8 +240,13 @@ function CommandPicker(
           const before = text.slice(0, mention.start) + entry.text + " ";
           const value = before + text.slice(mention.end);
           if (!insert(value)) return;
-          if (entry.path !== undefined)
+          if (entry.sessionId !== undefined) {
+            const pick = { sessionId: entry.sessionId, text: entry.text };
+            if (mention.start === 0) heldDraft.chooseRecipient(value, pick);
+            else heldDraft.updateMentions(value, { mentions: [pick] });
+          } else if (entry.path !== undefined) {
             heldDraft.updateMentions(value, { fileMentions: [entry.path] });
+          }
           queueMicrotask(() => {
             const line = region.current === null ? null : draftLineIn(region.current);
             if (line?.value === value) line.setSelectionRange(before.length, before.length);

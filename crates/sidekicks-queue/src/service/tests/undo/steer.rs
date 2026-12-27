@@ -271,6 +271,7 @@ fn edited() -> SessionRestoreResend {
         content: MessageText::new(EDITED_WORDS.to_owned()).expect("a test message"),
         attachments: None,
         skills: None,
+        mentions: Vec::new(),
         file_mentions: Vec::new(),
         output_speed_for_turn: None,
     }

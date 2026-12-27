@@ -20,6 +20,7 @@ export const COMPOSER_REFUSAL_CODES = [
   "identifier-unparsable",
   "command-unexecutable",
   "ambiguous-session",
+  "stale-session",
   "reading-sessions",
 ] as const;
 

@@ -369,16 +369,15 @@ interface SessionPendingWorkingFolderChangedPayload {
 // message or review reaches the person's other devices, and Send needs no upload step because the
 // file was already copied. Typed unsent text is NEVER written to renderer-local storage.
 
-// The unsent draft, whole: its words and what rides with them, in the shapes
-// `agent.queueItem.create` takes ([Run Control Payload Contracts](run-control-payloads.md)), so a
-// draft sends again as it was. A draft the person saved and one a Stop or an interrupt's return to
-// the draft put back read the same: a lead message taken back joins the draft whole, its words on
-// their own line ahead of the held words, its files and skill picks after the held ones, and its
-// turn speed and repository only where the held draft names none; a file or a skill pick both
-// already hold is kept once, at its first place. `attachments` holds a returned message's files by
-// artifact id: they stay the artifacts they are, never moved into the staged set, and go out as
-// `agent.queueItem.create`'s `attachments` ids on the next send.
+// The draft keeps the words and the picks used by `agent.queueItem.create`
+// ([Run Control Payload Contracts](run-control-payloads.md)). A Stop or interrupt puts a lead
+// message back on its own line ahead of the held words. Returned files and skills follow the
+// held ones, keeping each once at its first position. Files keep their artifact IDs for the
+// next send without moving back into staging. Returned speed and repository fill only missing
+// settings. The same draft shape holds typed and returned messages.
 interface SessionDraftExtras {
+  recipients?: SessionMention[]; // merged returns can hold conflicting addresses, blocking send
+  mentions?: SessionMention[]; // selected session links still present in the words
   attachments?: ArtifactId[]; // the files, in staging order
   fileMentions?: string[]; // picked relative paths still present in the text, for display only
   agents?: QueuedAgentPick[]; // explicit saved bindings that still appear in the draft

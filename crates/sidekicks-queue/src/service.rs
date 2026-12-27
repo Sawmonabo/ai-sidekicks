@@ -521,7 +521,6 @@ impl RunQueue {
             }
             let undo = staged_edit.map(|_| key.clone());
             let message = QueueSendMessage {
-                mentions: request.mentions,
                 item_id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is an id"),
                 provider_account_id,
                 run_config,
@@ -530,6 +529,7 @@ impl RunQueue {
                     bridge_task: None,
                     agent_message: None,
                     content: request.content,
+                    mentions: request.mentions,
                     file_mentions: request.file_mentions,
                     agent_picks: request.agents,
                     attachments: request.attachments,

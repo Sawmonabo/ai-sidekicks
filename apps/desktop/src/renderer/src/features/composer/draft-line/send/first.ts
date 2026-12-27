@@ -120,7 +120,7 @@ export async function sendFirstMessage(
   const caret = lineCaret.read();
   const copies = staging.takePending();
   draftStore.clear(draftId);
-  const taken = heldDraft.clearSent(extras);
+  const taken = heldDraft.clearSent(extras, prepared.request.to);
   const row = {
     key,
     content,

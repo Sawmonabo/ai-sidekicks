@@ -24,7 +24,8 @@ use crate::release_manifest::Sha256Hex;
 use crate::run::control::{AgentRunRecoveryPreviewRequest, RunRecoveryUndo};
 use crate::run::id::RunId;
 use crate::run::queue::{
-    MessageText, QueueItemId, QueuedSkillPick, add_words_or_a_file_rule, check_words_or_a_file,
+    MessageText, QueueItemId, QueuedSkillPick, SessionMention, add_words_or_a_file_rule,
+    check_words_or_a_file,
 };
 use crate::session::event_cursor::EventCursor;
 use crate::session::id::SessionId;
@@ -433,6 +434,9 @@ impl Default for SessionRestorePreviewResponse {
 }))]
 #[schemars(transform = add_words_or_a_file_rule)]
 pub struct SessionRestoreResend {
+    /// The exact session names and identities chosen with these words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<SessionMention>,
     /// Relative paths picked in the text, for display only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_mentions: Vec<FilesystemPath>,

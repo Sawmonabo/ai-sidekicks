@@ -54,9 +54,9 @@ export function fileLabels(paths: Iterable<string>): ReadonlyMap<string, string>
 }
 
 /** Escape the file prefix in session names, including names that already start with escapes. */
-export function sessionMention(name: string): string {
+export function sessionMention(name: string, id?: SessionId): string {
   const bare = name.replace(/^@+/u, "");
-  return (opensWithFile("@" + bare) ? "@@" : "@") + name;
+  return (opensWithFile("@" + bare) ? "@@" : "@") + name + (id ? " · " + id : "");
 }
 
 /** The word at the caret that can open the picker, excluding the inside of a picked path. */
@@ -98,7 +98,7 @@ export function sessionMentions(
     .filter((entry) => entry.sessionId !== sender)
     .map((entry) => {
       const name = sessionDisplayTitleOf(entry).text;
-      const text = sessionMention(name) + (shared.has(name) ? " · " + entry.sessionId : "");
+      const text = sessionMention(name, shared.has(name) ? entry.sessionId : undefined);
       return { id: entry.sessionId, text, name, activity: entry.activity };
     });
 }
@@ -107,9 +107,12 @@ export function sessionMentions(
 export function* matchedMentions<Entry extends { readonly text: string }>(
   text: string,
   candidates: readonly Entry[],
+  picked: readonly Entry[] = [],
 ): Generator<{ start: number; entry: Entry }> {
   let end = 0;
-  const names = candidates.toSorted((first, second) => second.text.length - first.text.length);
+  // A selected short name still owns its words if a longer title now matches the prose.
+  const longest = (first: Entry, second: Entry): number => second.text.length - first.text.length;
+  const names = picked.toSorted(longest).concat(candidates.toSorted(longest));
   for (const start of mentionStarts(text)) {
     if (start < end) continue;
     const entry = names.find(({ text: token }) => matchesMention(text, start, token));

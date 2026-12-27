@@ -5,6 +5,7 @@ import type {
 import type { Place } from "@ai-sidekicks/contracts/place";
 import type { ProviderAccountId } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { QueuedSkillPick } from "@ai-sidekicks/contracts/run/queue";
 import type { SessionServerPrompt } from "@ai-sidekicks/contracts/session/controls/methods";
 import type { SkillListEntry } from "@ai-sidekicks/contracts/skill";
@@ -41,7 +42,12 @@ export type CommandListEntry = Row &
         readonly form: AgentDefinitionCallForm;
       }
     | { readonly source: "prompt"; readonly prompt: SessionServerPrompt }
-    | { readonly source: "argument"; readonly text: string; readonly path?: string }
+    | {
+        readonly source: "argument";
+        readonly text: string;
+        readonly path?: string;
+        readonly sessionId?: SessionId;
+      }
   );
 
 /** The command list's inputs at the instant of a read. */

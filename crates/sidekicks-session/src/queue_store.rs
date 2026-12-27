@@ -22,7 +22,7 @@ use sidekicks_contracts::run::intervention::InterventionId;
 use sidekicks_contracts::run::queue::hand_back::QueueItemHandBackReason;
 use sidekicks_contracts::run::queue::{
     MessageContent, MessageText, PlanMessage, PlanMessageKind, QueueItemId,
-    QueueItemNotDeliveredReason, QueueItemState, QueuedAgentPick, QueuedSkillPick,
+    QueueItemNotDeliveredReason, QueueItemState, QueuedAgentPick, QueuedSkillPick, SessionMention,
 };
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
@@ -329,6 +329,9 @@ pub struct HelperFollowup {
 pub struct QueueMessageBody {
     /// The words; blank on a message of files alone.
     pub content: MessageText,
+    /// The exact session names and identities chosen with these words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<SessionMention>,
     /// Relative paths picked for display in the message, never opened or attached.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_mentions: Vec<FilesystemPath>,
@@ -370,6 +373,7 @@ impl QueueMessageBody {
     pub fn words(content: MessageContent) -> Self {
         Self {
             content: content.into(),
+            mentions: Vec::new(),
             file_mentions: Vec::new(),
             agent_picks: Vec::new(),
             followup: None,

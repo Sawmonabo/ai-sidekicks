@@ -177,10 +177,8 @@ export class SessionRestore {
     }
     const { request } = question;
     if (
-      request.scope !== "files" &&
-      !reading.edit &&
       !question.hasDraft &&
-      this.#sessionStore.composerRequests.hasDraft()
+      this.#addsToDraft(request, question.preview, reading.edit, question.recovery)
     ) {
       this.#publish({ ...reading, question: { ...question, hasDraft: true } });
       return;
@@ -408,6 +406,20 @@ export class SessionRestore {
     }
   }
 
+  #addsToDraft(
+    { scope }: SessionRestorePreviewRequest,
+    preview: SessionRestorePreviewResponse,
+    edit: boolean | undefined,
+    recovery: RestoreQuestion["recovery"],
+  ): boolean {
+    return (
+      scope !== "files" &&
+      !edit &&
+      (!recovery || preview.undoneMessageCount > 0) &&
+      this.#sessionStore.composerRequests.hasDraft()
+    );
+  }
+
   #question(
     params: SessionRestorePreviewRequest,
     preview: SessionRestorePreviewResponse,
@@ -423,7 +435,7 @@ export class SessionRestore {
         comparedFiles: preview.comparedFiles,
         stops: preview.stops,
       },
-      hasDraft: params.scope !== "files" && !edit && this.#sessionStore.composerRequests.hasDraft(),
+      hasDraft: this.#addsToDraft(params, preview, edit, recovery),
       interrupted: false,
       ...(recovery === undefined ? {} : { recovery }),
     };
@@ -528,6 +540,7 @@ export function returnedDraft(
 ): DraftHandBack {
   const files = [...new Map(result.draftFiles.map((file) => [file.artifactId, file])).values()];
   const skills = result.draft.flatMap((message) => message.skills ?? []);
+  const mentions = result.draft.flatMap((message) => message.mentions ?? []);
   const fileMentions = [...new Set(result.draft.flatMap((message) => message.fileMentions ?? []))];
   const outputSpeedForTurn = result.draft.findLast(
     (message) => message.outputSpeedForTurn !== undefined,
@@ -544,6 +557,7 @@ export function returnedDraft(
       extras: {
         ...(files.length === 0 ? {} : { attachments: files.map((file) => file.artifactId) }),
         ...(skills.length === 0 ? {} : { skills }),
+        ...(mentions.length === 0 ? {} : { mentions }),
         ...(fileMentions.length === 0 ? {} : { fileMentions }),
         ...(outputSpeedForTurn === undefined ? {} : { outputSpeedForTurn }),
       },

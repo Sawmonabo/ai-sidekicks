@@ -3,9 +3,13 @@
 // Of what rides with the words, files removed since the last shared draft stay removed, and
 // the held draft's speed and repository stand, this composer's filling in only where it named none.
 
-import { pickedFiles } from "#renderer/store/session/mentions.js";
+import { matchedMentions, pickedFiles } from "#renderer/store/session/mentions.js";
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
-import type { QueuedAgentPick, QueuedSkillPick } from "@ai-sidekicks/contracts/run/queue";
+import type {
+  QueuedAgentPick,
+  QueuedSkillPick,
+  SessionMention,
+} from "@ai-sidekicks/contracts/run/queue";
 import type { SessionDraft, SessionDraftExtras } from "@ai-sidekicks/contracts/session/draft";
 import { wordsAheadOf } from "../draft-line/returned-words.js";
 
@@ -68,14 +72,27 @@ export function orderedAttachments(
   return ordered;
 }
 
-/** Keep explicit file and binding choices only while their complete spelling remains. */
+/** Keep explicit choices only while their complete spelling remains. */
 export function withPickedMentions(
   extras: SessionDraftExtras,
   text: string,
   ...added: readonly (SessionDraftExtras | undefined)[]
 ): SessionDraftExtras {
   const sources = [extras, ...added];
-  if (!sources.some((source) => source?.fileMentions || source?.agents)) return extras;
+  if (
+    !sources.some(
+      (source) => source?.recipients || source?.mentions || source?.fileMentions || source?.agents,
+    )
+  )
+    return extras;
+  const recipients = sessionPicks(
+    text,
+    sources.flatMap((source) => source?.recipients ?? []),
+  );
+  const mentions = sessionPicks(
+    text,
+    sources.flatMap((source) => source?.mentions ?? []),
+  );
   const paths = sources.flatMap((source) => source?.fileMentions ?? []);
   const fileMentions = paths.length ? pickedFiles(text, paths) : [];
   const selected = new Map<string, QueuedAgentPick>();
@@ -90,19 +107,29 @@ export function withPickedMentions(
     }
   }
   if (
+    sameList(recipients.map(mentionKey), (extras.recipients ?? []).map(mentionKey)) &&
+    sameList(mentions.map(mentionKey), (extras.mentions ?? []).map(mentionKey)) &&
     sameList(fileMentions, extras.fileMentions ?? []) &&
     sameList([...agents].map(agentPickKey), (extras.agents ?? []).map(agentPickKey))
   )
     return extras;
-  const { fileMentions: _removed, agents: _dropped, ...rest } = extras;
+  const {
+    recipients: _recipients,
+    mentions: _mentions,
+    fileMentions: _removed,
+    agents: _dropped,
+    ...rest
+  } = extras;
   return {
     ...rest,
+    ...(recipients.length ? { recipients } : {}),
+    ...(mentions.length ? { mentions } : {}),
     ...(fileMentions.length ? { fileMentions } : {}),
     ...(agents.size ? { agents: [...agents] } : {}),
   };
 }
 
-/** A consumed choice cannot grant another send even if the same words are still present. */
+/** Release consumed agent and file picks. Keep the identity of an address in edited words. */
 export function unsentMentions(
   text: string,
   extras: SessionDraftExtras,
@@ -125,7 +152,12 @@ export function unsentMentions(
     taken.has(agentPickKey(pick)) ? (retained.get(pick.form.text) ?? []) : pick,
   );
   const fileMentions = (extras.fileMentions ?? []).filter((path) => !removedPaths.has(path));
-  return withPickedMentions({}, text, { agents, fileMentions });
+  return withPickedMentions({}, text, {
+    agents,
+    fileMentions,
+    mentions: extras.mentions ?? [],
+    recipients: extras.recipients ?? [],
+  });
 }
 
 /** Whether two drafts carry the same words and the same extras. */
@@ -136,6 +168,14 @@ export function sameDraft(left: SessionDraft, right: SessionDraft): boolean {
     sameList(
       (leftExtras.agents ?? []).map(agentPickKey),
       (rightExtras.agents ?? []).map(agentPickKey),
+    ) &&
+    sameList(
+      (leftExtras.recipients ?? []).map(mentionKey),
+      (rightExtras.recipients ?? []).map(mentionKey),
+    ) &&
+    sameList(
+      (leftExtras.mentions ?? []).map(mentionKey),
+      (rightExtras.mentions ?? []).map(mentionKey),
     ) &&
     sameList(leftExtras.fileMentions ?? [], rightExtras.fileMentions ?? []) &&
     sameList(leftExtras.attachments ?? [], rightExtras.attachments ?? []) &&
@@ -160,6 +200,8 @@ export function mergeExtras(
     previous?.attachments,
     (id) => id,
   );
+  const recipients = retainedPicks(held.recipients, own.recipients, undefined, mentionKey);
+  const mentions = retainedPicks(held.mentions, own.mentions, undefined, mentionKey);
   const agents = retainedPicks(held.agents, own.agents, previous?.agents, agentPickKey);
   const fileMentions = [...new Set([...(held.fileMentions ?? []), ...(own.fileMentions ?? [])])];
   const skills = retainedPicks(held.skills, own.skills, previous?.skills, skillPickKey);
@@ -173,12 +215,30 @@ export function mergeExtras(
       : (held.workspaceId ?? own.workspaceId);
   return {
     ...(attachments.length === 0 ? {} : { attachments }),
+    ...(recipients.length === 0 ? {} : { recipients }),
+    ...(mentions.length === 0 ? {} : { mentions }),
     ...(agents.length === 0 ? {} : { agents }),
     ...(fileMentions.length === 0 ? {} : { fileMentions }),
     ...(skills.length === 0 ? {} : { skills }),
     ...(outputSpeedForTurn === undefined ? {} : { outputSpeedForTurn }),
     ...(workspaceId === undefined ? {} : { workspaceId }),
   };
+}
+
+function mentionKey(pick: SessionMention): string {
+  return JSON.stringify([pick.sessionId, pick.text]);
+}
+
+// Keep conflicting choices from separate returns. Only the person can resolve them.
+function sessionPicks(text: string, entries: SessionMention[]): SessionMention[] {
+  if (!entries.length) return [];
+  const tokens = new Set<string>();
+  for (const { entry } of matchedMentions(text, entries)) tokens.add(entry.text);
+  return [
+    ...new Map(
+      entries.filter((pick) => tokens.has(pick.text)).map((pick) => [mentionKey(pick), pick]),
+    ).values(),
+  ];
 }
 
 /** Only the service's return revision establishes that a prefix was added to the shared line.

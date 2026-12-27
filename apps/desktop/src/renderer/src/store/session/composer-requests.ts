@@ -158,7 +158,7 @@ export type MessageEdit = {
       readonly resend?: never;
       readonly original: Pick<
         SessionDraftExtras,
-        "skills" | "agents" | "outputSpeedForTurn" | "workspaceId" | "fileMentions"
+        "skills" | "agents" | "outputSpeedForTurn" | "workspaceId" | "fileMentions" | "mentions"
       >;
       readonly leave?: never;
     }

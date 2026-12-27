@@ -155,7 +155,7 @@ function editComposition(
   return held.valueOf(EDIT, () => {
     const draftStore = new DraftStore({ maximumDraftCount: 1 });
     const heldDraft = new ComposerHeldDraft({ draftKey, draftStore });
-    const { skills, outputSpeedForTurn, fileMentions } = edit.original;
+    const { skills, outputSpeedForTurn, fileMentions, mentions } = edit.original;
     const agents = edit.queueItemId === undefined ? undefined : edit.original.agents;
     const workspaceId = edit.queueItemId === undefined ? undefined : edit.original.workspaceId;
     const attachments = edit.attachments.map((file) => file.artifactId);
@@ -164,6 +164,7 @@ function editComposition(
       ...(workspaceId === undefined ? {} : { workspaceId }),
       ...(skills === undefined ? {} : { skills }),
       ...(agents === undefined ? {} : { agents }),
+      ...(mentions === undefined ? {} : { mentions }),
       ...(fileMentions === undefined ? {} : { fileMentions }),
       ...(outputSpeedForTurn === undefined ? {} : { outputSpeedForTurn }),
     };

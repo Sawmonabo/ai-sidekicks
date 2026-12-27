@@ -108,10 +108,12 @@ static JOIN_RETURNED_DRAFT_SQL: LazyLock<String> = LazyLock::new(|| {
 // Merge each list of picks in draft order, keeping the first of repeated picks.
 fn extras_lists_sql(held: &str, returned: &str) -> String {
     format!(
-        "json_object('attachments', {attachments}, 'skills', {skills}, 'fileMentions', {paths})",
+        "json_object('attachments', {attachments}, 'skills', {skills}, 'fileMentions', {paths},
+                    'mentions', {mentions})",
         attachments = joined_list_sql(held, returned, "$.attachments"),
         skills = joined_list_sql(held, returned, "$.skills"),
         paths = joined_list_sql(held, returned, "$.fileMentions"),
+        mentions = joined_list_sql(held, returned, "$.mentions"),
     )
 }
 
@@ -480,6 +482,11 @@ pub fn draft_of_messages(messages: &[&QueueMessageBody]) -> SessionDraft {
     let extras = SessionDraftExtras {
         // A returned input must never transfer permission from the earlier turn.
         agents: Vec::new(),
+        recipients: Vec::new(),
+        mentions: messages
+            .iter()
+            .flat_map(|message| message.mentions.iter().cloned())
+            .collect(),
         file_mentions: messages
             .iter()
             .flat_map(|message| message.file_mentions.iter().cloned())

@@ -161,7 +161,6 @@ impl RunQueue {
             let mut body = QueueMessageBody::words(message.content);
             body.agent_message = Some(Box::new(target.route));
             let message = QueueSendMessage {
-                mentions: Vec::new(),
                 item_id: QueueItemId::try_from(mint_uuid_v7())
                     .expect("a minted UUID is an item id"),
                 provider_account_id,

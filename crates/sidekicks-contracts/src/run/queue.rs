@@ -278,8 +278,8 @@ pub struct AgentQueueItemCreateRequest {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::wire::present"
     )]
-    #[schemars(with = "SessionId")]
-    pub to: Option<SessionId>,
+    #[schemars(with = "SessionMention")]
+    pub to: Option<SessionMention>,
     /// Sessions mentioned in the words, apart from the addressee.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<SessionMention>,

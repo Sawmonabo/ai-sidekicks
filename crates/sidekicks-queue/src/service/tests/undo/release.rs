@@ -563,6 +563,7 @@ async fn resend_of(
         content: MessageText::new(text.to_owned()).expect("a test message"),
         attachments: None,
         skills: None,
+        mentions: Vec::new(),
         file_mentions: Vec::new(),
         output_speed_for_turn: None,
     };

@@ -51,6 +51,7 @@ export function useMentionEntries(
       source: "argument",
       group: "Sessions",
       key: "session:" + id,
+      sessionId: id,
       text,
       name: text,
       description: activity === "waiting" ? "waiting on you" : activity,

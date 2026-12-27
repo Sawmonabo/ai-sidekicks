@@ -70,7 +70,7 @@ export class ComposerSendRouter {
     if (carriesNothing(text, extras)) {
       return { outcome: "empty" };
     }
-    const slashOutcome = this.#resolveSlashPrefix(text);
+    const slashOutcome = extras.recipients?.length ? undefined : this.#resolveSlashPrefix(text);
     if (slashOutcome !== undefined) {
       return slashOutcome;
     }
@@ -105,43 +105,40 @@ export class ComposerSendRouter {
     | { outcome: "queue"; request: Omit<AgentQueueItemCreateRequest, "sessionId"> } {
     const directory = body.includes("@") ? this.#calls.directory?.() : undefined;
     if (
-      body.startsWith("@") &&
-      !opensWithFile(body) &&
-      directory !== undefined &&
-      directory.status !== "served"
+      ((body.startsWith("@") && !opensWithFile(body)) || extras.recipients?.length) &&
+      directory?.status !== "served"
     ) {
       return {
         outcome: "refused",
         refusal: composerRefusal(
           "reading-sessions",
-          directory.status === "failed"
+          directory?.status === "failed"
             ? "Send failed · Couldn’t read sessions"
             : "Send failed · Still reading sessions",
         ),
       };
     }
-    const addresses =
-      directory === undefined
-        ? {}
-        : addressMessage(
-            body,
-            sessionMentions(directory, sessionId),
-            extras.replacesQueueItemId === undefined,
-          );
-    if (addresses === undefined) {
+    const { recipients: _recipients, mentions: _picks, ...carried } = extras;
+    const addresses = addressMessage(
+      body,
+      directory ? sessionMentions(directory, sessionId) : [],
+      extras.replacesQueueItemId === undefined,
+      extras,
+    );
+    if (addresses === "ambiguous" || addresses === "stale") {
       return {
         outcome: "refused",
-        refusal: composerRefusal(
-          "ambiguous-session",
-          "Send failed · Several sessions share that name",
-        ),
+        refusal:
+          addresses === "ambiguous"
+            ? composerRefusal("ambiguous-session", "Send failed · Several sessions share that name")
+            : composerRefusal("stale-session", "Send failed · Choose the receiving session again"),
       };
     }
     const request = {
       ...addresses,
       clientIdempotencyKey: this.#mintIdempotencyKey(),
       content: body,
-      ...extras,
+      ...carried,
     };
     return { outcome: "queue", request };
   }

@@ -5,24 +5,23 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 ## Plan-002 — Queue Steer Pause Resume
 
 ```ts
-// The daemon-minted handle of a provider's own helper in its session, minted once from the
-// provider's own helper id and kept across every run of that helper. Opaque, and resolved only by
-// the daemon, whose parent-to-child index minted it.
+// The daemon's parent-to-child index mints this opaque handle once per provider helper ID
+// in a session. Only the daemon resolves it across all runs of that helper.
 type ChildHandle = string & { readonly __brand: "ChildHandle" };
+type SessionMention = { sessionId: SessionId; text: string }; // exact @name including any · ID
 
-// `agent.queueItem.create` sends a message to the lead whether or not a turn is running.
+// `agent.queueItem.create` sends to the lead even mid-turn unless an opening address selects a peer.
 interface AgentQueueItemCreateRequest {
   sessionId: SessionId;
-  to?: SessionId; // another session receives this as its own row
-  // Each named session writes a `mentioned` link. An unknown id refuses with `session.notFound`.
-  mentions?: { sessionId: SessionId; text: string }[];
+  to?: SessionMention; // own row in the receiving session, refused if the address no longer matches
+  mentions?: SessionMention[]; // `mentioned` links only, unknown IDs return `session.notFound`
   // Queue and `user.message.sent` labels only. No file access or changes to provider input.
   fileMentions?: string[];
   agents?: QueuedAgentPick[]; // explicit cross-provider selections for this submission only
   // Binds the run to a repository without changing the order set by `agent.queueItem.reorder`.
   workspaceId?: WorkspaceId;
-  // A UUID scoped to the destination (`to` or `sessionId`). After a lost reply, repeating the
-  // request with this key returns the saved item. The queue and `user.message.sent` echo the key.
+  // A UUID scoped to `to.sessionId` or otherwise `sessionId`. A retry after a lost reply returns
+  // the saved item. The queue and `user.message.sent` echo the key.
   clientIdempotencyKey: string;
   // Blank only with attachments. A file-only message reaches the provider without a words block.
   // The daemon writes `firstWords: string` on `user.message.sent` for every screen to use. For
@@ -161,6 +160,7 @@ type QueueItemSummary =
 // A queued message: its words and files, and the child whose queue holds it.
 type QueueMessageSummary = QueueItemByState<{
   content: string;
+  mentions?: SessionMention[]; // saved links for edits, retries and returns to the draft
   fileMentions?: string[]; // retained across retries, edits and restarts
   agents?: QueuedAgentPick[]; // only while queued for an edit
   skills?: QueuedSkillPick[];
@@ -390,7 +390,7 @@ interface SessionRestoreRequest {
 }
 type SessionRestoreResend = { content: string } & Omit<
   SessionDraftExtras,
-  "workspaceId" | "agents"
+  "workspaceId" | "agents" | "recipients"
 >;
 type SessionRestoreOutcome =
   | {

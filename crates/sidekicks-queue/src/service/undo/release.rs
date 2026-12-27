@@ -104,7 +104,7 @@ impl RunQueue {
                 retry_turn: None,
                 first_send: None,
                 to: None,
-                mentions: Vec::new(),
+                mentions: resend.mentions.clone(),
                 workspace_id: None,
                 client_idempotency_key: undo_key.clone(),
                 content: resend.content.clone(),

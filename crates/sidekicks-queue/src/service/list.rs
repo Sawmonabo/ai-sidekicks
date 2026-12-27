@@ -85,7 +85,6 @@ impl RunQueue {
             || request.replaces_queue_item_id.is_some()
             || request.to.is_some()
             || request.answers_question_id.is_some()
-            || !request.mentions.is_empty()
             || request.client_idempotency_key.as_str() != turn.run_id.text().as_str()
         {
             return Err(refused());
@@ -116,6 +115,7 @@ impl RunQueue {
             || &input.provider != provider
             || request.content.as_str() != draft.text
             || request.attachments != draft.extras.attachments
+            || request.mentions != draft.extras.mentions
             || request.skills != draft.extras.skills
             || request.workspace_id != draft.extras.workspace_id
         {

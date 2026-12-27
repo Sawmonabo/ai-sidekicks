@@ -11,13 +11,14 @@ import {
 } from "@ai-sidekicks/contracts/session/draft";
 import type { MessageAttachmentSummary } from "@ai-sidekicks/contracts/artifacts/attachment-reference";
 import type { WorkflowRunStartRequest } from "@ai-sidekicks/contracts/workflow/run/control";
-import type { QueuedSkillPick } from "@ai-sidekicks/contracts/run/queue";
+import type { QueuedSkillPick, SessionMention } from "@ai-sidekicks/contracts/run/queue";
 
 import type { Clock, ScheduledHandle } from "#renderer/lib/clock.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import { refuse } from "#renderer/lib/refusal/contract.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
+import { matchesMention } from "#renderer/store/session/mentions.js";
 import { pendingSaves, UnsavedDraft } from "#renderer/store/persistence/flush.js";
 import type { SessionDraftFrame } from "#renderer/services/daemon/session-draft.js";
 import type { DraftEntry, DraftStore } from "#renderer/store/drafts.js";
@@ -276,10 +277,35 @@ export class ComposerHeldDraft {
     return this.#draftStore.read(this.#draftKey) === this.#returnedEntry ? caret : undefined;
   }
 
+  /** Only an explicit choice can replace a stale address with the same spelling. */
+  public chooseRecipient(text: string, pick: SessionMention): void {
+    const { recipients = [], ...rest } = this.#reading.extras;
+    const extras = withPickedMentions(rest, text, {
+      recipients: [...recipients.filter((entry) => entry.text !== pick.text), pick],
+    });
+    this.#publish({ ...this.#reading, extras });
+    this.#armPause();
+  }
+
   /** Remove a choice as soon as its last complete mention disappears. */
   public updateMentions(text: string, picked?: SessionDraftExtras): void {
     const { extras } = this.#reading;
-    const next = withPickedMentions(extras, text, picked);
+    let next = withPickedMentions(extras, text, picked);
+    const replaced = this.#draftStore.read(this.#draftKey)?.replaced;
+    // Typing before an address turns it into an inline mention. A service prepend
+    // carries no input selection and must never authorize a different destination.
+    const [recipient, other] = next.recipients ?? [];
+    if (
+      !picked &&
+      replaced?.start === 0 &&
+      replaced.end === 0 &&
+      recipient &&
+      !other &&
+      !matchesMention(text, 0, recipient.text)
+    ) {
+      const { recipients: _moved, ...rest } = next;
+      next = withPickedMentions(rest, text, { mentions: [recipient] });
+    }
     if (picked) this.#returns.keepPicks(picked);
     if (next === extras) return;
     this.#publish({ ...this.#reading, extras: next });
@@ -403,7 +429,7 @@ export class ComposerHeldDraft {
   }
 
   /** Keep newer picks and files. Return what this press took so a refusal can restore it. */
-  public clearSent(sent: SessionDraftExtras): SentDraftExtras {
+  public clearSent(sent: SessionDraftExtras, recipient?: SessionMention): SentDraftExtras {
     this.#forgetReturns();
     const { extras, files } = this.#reading;
     const sentFiles = new Set(sent.attachments ?? []);
@@ -437,7 +463,7 @@ export class ComposerHeldDraft {
     });
     this.saveNow();
     return {
-      extras: sent,
+      extras: recipient ? { ...sent, recipients: [recipient] } : sent,
       files: files.filter((file) => sentFiles.has(file.artifactId)),
       callFormByPick,
     };

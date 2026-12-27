@@ -126,10 +126,8 @@ pub(crate) fn register_run_queue(
             let request = request.clone();
             let id = submission_id(&request.client_idempotency_key);
             Ok(ordered_send(Arc::clone(&messages), id, async move {
-                if let Some(target) = request.to {
-                    return messages
-                        .send_composed(request, target, id, device_id, &queue)
-                        .await;
+                if request.to.is_some() {
+                    return messages.send_composed(request, id, device_id, &queue).await;
                 }
                 Ok(queue.create(request, device_id).await?)
             }))
@@ -155,10 +153,10 @@ pub(crate) fn register_run_queue(
                     queue.steer_receipt(&request, &device).await?
                 }
                 AgentQueueItemReceiptRequest::Message { request } => {
-                    if let Some(target) = request.to {
+                    if let Some(recipient) = &request.to {
                         let digest = RunQueue::addressed_digest(&request, &device);
                         let prior = messages
-                            .composed_receipt(&request, target, id, digest.as_str())
+                            .composed_receipt(&request, recipient.session_id, id, digest.as_str())
                             .await?;
                         match prior {
                             Some((_, SessionMessageSent::Sent | SessionMessageSent::Queued)) => {
