@@ -1,9 +1,9 @@
 //! A single discovery loop serves the active session views and pages that hold a local route.
 //! One read per place shares process inspection and HTTP probes across projects.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -34,24 +34,13 @@ use crate::pages::Session;
 
 mod discovery;
 mod forward;
+mod shared;
 
 use discovery::{Candidate, Endpoint, Scope};
 pub use discovery::{ReadListeners, serve};
 use forward::{Forwards, Route};
-
-/// A native socket from the latest scan. It need not serve HTTP or belong to a project.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NativeListener {
-    /// Original bind, before wildcard resolution.
-    pub address: SocketAddr,
-    /// Recognized from the listener's process when available.
-    pub framework: Option<&'static str>,
-}
-
-struct SharedPorts {
-    listed: watch::Receiver<Vec<Port>>,
-    stop: CancellationToken,
-}
+use shared::SharedPorts;
+pub use shared::{PortListening, PortListeningSink, SharedListener};
 
 type Roots = dyn Fn(&SessionId) -> (Vec<TerminalId>, Vec<u32>) + Send + Sync;
 type Projects = HashMap<Option<WslPlace>, Vec<(Observation, Scope)>>;
@@ -74,8 +63,7 @@ pub type ServerReading = Option<std::result::Result<PreviewDevServerListFrame, i
 /// The places being watched and the connections shared across the browser hosts.
 pub(crate) struct Discovery {
     roots: OnceLock<Box<Roots>>,
-    shared: Mutex<Option<SharedPorts>>,
-    listeners: watch::Sender<Vec<NativeListener>>,
+    shared: SharedPorts,
     forwards: Forwards,
     wake: Notify,
     spawner: Spawner,
@@ -204,60 +192,56 @@ impl Discovery {
             spawner,
             stop,
             roots: OnceLock::new(),
-            shared: Mutex::new(None),
-            listeners: watch::Sender::new(Vec::new()),
+            shared: SharedPorts::default(),
             wake: Notify::new(),
             forwards: Forwards::default(),
         }
-    }
-
-    fn listed(&self) -> Vec<Port> {
-        lock(&self.shared)
-            .as_ref()
-            .filter(|shared| !shared.stop.is_cancelled())
-            .map_or_else(Vec::new, |shared| shared.listed.borrow().clone())
     }
 
     async fn scan(
         &self,
         place: Option<&WslPlace>,
         scopes: Vec<Scope>,
-        observing: bool,
-    ) -> io::Result<Vec<Vec<Candidate>>> {
-        let request = ReadListeners(scopes);
-        let Some(place) = place else {
-            let observation = observing.then(|| discovery::NativeScan {
-                ports: self.listed().into_iter().collect(),
-                readings: self.listeners.clone(),
-            });
-            if request.0.is_empty()
-                && observation
-                    .as_ref()
-                    .is_none_or(|view| view.ports.is_empty())
-            {
-                return Ok(Vec::new());
-            }
-            return request.read(false, observation).await;
+        observing: Option<&HashSet<Port>>,
+    ) -> io::Result<discovery::Scan> {
+        let request = ReadListeners {
+            scopes,
+            ports: observing.cloned().unwrap_or_default(),
         };
-        let groups: Vec<Vec<Candidate>> = if observing {
-            let Some(groups) = tokio::time::timeout(
+        let Some(place) = place else {
+            return request.read(false).await;
+        };
+        let scan: discovery::Scan = if observing.is_some() {
+            let Some(scan) = tokio::time::timeout(
                 Duration::from_secs(30),
                 wsl::request_if_running(&self.spawner, place, &request),
             )
             .await??
             else {
-                return Ok(vec![Vec::new(); request.0.len()]);
+                return Ok(discovery::Scan {
+                    groups: vec![Vec::new(); request.scopes.len()],
+                    listeners: Vec::new(),
+                });
             };
-            groups
+            scan
         } else {
             wsl::request(&self.spawner, place, &request).await?
         };
-        if groups.len() != request.0.len()
-            || groups.iter().flatten().any(|candidate| !candidate.valid())
+        if scan.groups.len() != request.scopes.len()
+            || scan
+                .groups
+                .iter()
+                .flatten()
+                .any(|candidate| !candidate.valid())
+            || scan.listeners.iter().any(|listener| {
+                !Endpoint::shared_address(listener.address)
+                    || Port::new(listener.address.port())
+                        .is_none_or(|port| !request.ports.contains(&port))
+            })
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok(groups)
+        Ok(scan)
     }
 
     fn scope(&self, session: &Session, folder: SessionWorkingFolder) -> (Option<WslPlace>, Scope) {
@@ -313,62 +297,6 @@ impl<L: PageLink + 'static> Browser<L> {
                     break;
                 };
                 active = running;
-            }
-        });
-    }
-
-    /// Shares native readings from the existing discovery loop with the one active shared-port
-    /// list. Only listed ports need a scan when no project is being observed.
-    pub fn follow_listeners(
-        &self,
-        mut listed: watch::Receiver<Vec<Port>>,
-        stop: CancellationToken,
-        publish: impl Fn(&[Port], &[NativeListener]) + Send + 'static,
-    ) {
-        let discovery = &self.inner.discovery;
-        {
-            let mut follow = lock(&discovery.shared);
-            if stop.is_cancelled() {
-                return;
-            }
-            *follow = Some(SharedPorts {
-                listed: listed.clone(),
-                stop: stop.clone(),
-            });
-        }
-        let mut readings = discovery.listeners.subscribe();
-        // Release the ports reader before publishing. The sink may lock the owner of its sender.
-        let current = listed.borrow_and_update().clone();
-        if !current.is_empty() {
-            publish(&current, &readings.borrow_and_update());
-            discovery.wake.notify_one();
-        }
-        let browser = self.clone();
-        tokio::spawn(async move {
-            let discovery = &browser.inner.discovery;
-            loop {
-                tokio::select! {
-                    biased;
-                    () = discovery.stop.cancelled() => break,
-                    () = stop.cancelled() => break,
-                    result = listed.changed() => {
-                        if result.is_err() {
-                            break;
-                        }
-                        let current = listed.borrow_and_update().clone();
-                        publish(&current, &readings.borrow_and_update());
-                        discovery.wake.notify_one();
-                    }
-                    result = readings.changed() => {
-                        if result.is_err() {
-                            break;
-                        }
-                        let current = listed.borrow().clone();
-                        if !current.is_empty() {
-                            publish(&current, &readings.borrow_and_update());
-                        }
-                    }
-                }
             }
         });
     }
@@ -447,26 +375,15 @@ impl<L: PageLink + 'static> Browser<L> {
                 .push((Observation { session, tracked }, scope));
         }
         let discovery = &self.inner.discovery;
-        if !discovery.listed().is_empty() {
-            projects.entry(None).or_default();
-        } else if !projects.contains_key(&None) {
-            discovery.listeners.send_if_modified(|rows| {
-                let changed = !rows.is_empty();
-                rows.clear();
-                changed
-            });
-        }
-        let running = retry || !projects.is_empty();
-        stream::iter(projects)
-            .for_each_concurrent(4, |(place, entries)| async move {
+        let active = !projects.is_empty();
+        let plan = discovery.plan(&mut projects);
+        let running = retry || active || plan.following();
+        let ports = &plan.ports;
+        let scans = stream::iter(projects)
+            .map(|(place, entries)| async move {
                 let (sessions, scopes): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
-                let groups = match self
-                    .inner
-                    .discovery
-                    .scan(place.as_ref(), scopes, true)
-                    .await
-                {
-                    Ok(groups) => groups,
+                let scan = match discovery.scan(place.as_ref(), scopes, Some(ports)).await {
+                    Ok(scan) => scan,
                     Err(error) => {
                         for observation in sessions {
                             observation.session.servers.failed(error.kind());
@@ -475,11 +392,11 @@ impl<L: PageLink + 'static> Browser<L> {
                             error = &error as &dyn std::error::Error,
                             "Preview couldn't read listening sockets"
                         );
-                        return;
+                        return None;
                     }
                 };
                 for (Observation { session, tracked }, candidates) in
-                    sessions.into_iter().zip(groups)
+                    sessions.into_iter().zip(scan.groups)
                 {
                     session.servers.publish(candidates);
                     for (id, expected) in tracked {
@@ -508,7 +425,12 @@ impl<L: PageLink + 'static> Browser<L> {
                         }
                     }
                 }
+                Some((place, scan.listeners))
             })
+            .buffer_unordered(4)
+            .collect::<Vec<_>>()
+            .await;
+        plan.publish(&discovery.spawner, scans.into_iter().collect())
             .await;
         running
     }
@@ -547,8 +469,9 @@ impl<L: PageLink + 'static> Browser<L> {
             .unwrap_or(displayed);
         scope.requested.push(port);
         let rows = discovery
-            .scan(place.as_ref(), vec![scope], false)
+            .scan(place.as_ref(), vec![scope], None)
             .await?
+            .groups
             .pop()
             .expect("one session");
         let matching = rows.iter().filter(|candidate| {

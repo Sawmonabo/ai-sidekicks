@@ -22,11 +22,11 @@ use sidekicks_ipc::registry::{HandlerContext, HandlerError, TransportId};
 use sidekicks_ipc::stream::feed::{Feed, SendGate};
 use sidekicks_std::mutex_lock::lock;
 use tokio::io::{AsyncRead as _, AsyncWrite as _, ReadBuf};
-use tokio::net::TcpStream;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use super::super::loopback::PortStream;
 use super::{Authority, Opening, closed, invalid_offset};
 
 pub(super) struct Connection {
@@ -39,7 +39,7 @@ pub(super) struct Connection {
 }
 
 struct State {
-    socket: Option<TcpStream>,
+    socket: Option<PortStream>,
     link: Option<Link>,
     detached_until: Option<Instant>,
     // Client to server. The client retains anything not yet written.
@@ -71,7 +71,7 @@ struct Output {
 impl Connection {
     pub(super) fn new(
         id: PortTunnelId,
-        socket: TcpStream,
+        socket: PortStream,
         authority: Authority,
         end: CancellationToken,
     ) -> Arc<Self> {

@@ -5,12 +5,13 @@
 //! A change to the list runs one at a time under the change lock, in one order: the table is
 //! written, memory follows, a removed port's signal fires, then every reader gets the new list. A
 //! failed write so changes nothing, and no reader sees a list the table does not hold. Memory and
-//! the readers sit under a second lock no holder keeps across an await, so a connect answers from
-//! memory at once, even while a change waits on its write.
+//! the readers sit under a second lock no holder keeps across an await. A connect checks the
+//! current grant before discovery and keeps the same cancellation token through the dial.
 
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use jiff::{SignedDuration, Timestamp};
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::preview::port::{PreviewPortShareListFrame, PreviewSharedPort};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::Port;
@@ -21,12 +22,8 @@ use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::remote::shared_ports::listening::{
-    PortListeningReadings, PortListeningSink, SharedPortListeningSource,
-};
-use crate::remote::shared_ports::loopback::{
-    SharedPortConnectError, SharedPortConnection, connect_loopback, is_reached_by_loopback_connect,
-};
+use crate::remote::shared_ports::listening::{PortListeningReadings, SharedPortListeningSource};
+use crate::remote::shared_ports::loopback::{SharedPortConnectError, SharedPortConnection};
 use crate::remote::shared_ports::store::{
     SharedPortsReadError, delete_every_shared_port, delete_shared_port, insert_shared_port,
     read_shared_ports,
@@ -68,17 +65,18 @@ pub(crate) struct SharedPorts {
 struct SharedPort {
     port: Port,
     added_at: WireInstant,
+    place: OnceLock<Place>,
     /// Fired when the port stops being shared; every open connection on it holds a child.
     closed: CancellationToken,
 }
 
 struct SharedPortList {
     /// The shared ports, in the order they were added.
-    ports: Vec<SharedPort>,
+    ports: Vec<Arc<SharedPort>>,
     /// What the listening source last read, cleared when a new follow starts.
     listening: PortListeningReadings,
     /// The listed ports the listening source follows.
-    listed: watch::Sender<Vec<Port>>,
+    listed: watch::Sender<Arc<[Port]>>,
     /// Each reader's outlet.
     readers: LatestValueOutlets<PreviewPortShareListFrame>,
     /// Stops the listening source's follow, held while any reader reads the list.
@@ -94,13 +92,16 @@ impl SharedPorts {
         writer: Arc<DatabaseWriter>,
         listening_source: Arc<dyn SharedPortListeningSource>,
     ) -> Result<Arc<Self>, SharedPortsReadError> {
-        let ports: Vec<SharedPort> = read_shared_ports(reads)
+        let ports: Vec<Arc<SharedPort>> = read_shared_ports(reads)
             .await?
             .into_iter()
-            .map(|stored| SharedPort {
-                port: stored.port,
-                added_at: stored.added_at,
-                closed: CancellationToken::new(),
+            .map(|stored| {
+                Arc::new(SharedPort {
+                    place: stored.place.map_or_else(OnceLock::new, OnceLock::from),
+                    port: stored.port,
+                    added_at: stored.added_at,
+                    closed: CancellationToken::new(),
+                })
             })
             .collect();
         let listed = watch::Sender::new(ports.iter().map(|shared| shared.port).collect());
@@ -139,11 +140,12 @@ impl SharedPorts {
         let added_at = added_after(newest);
         insert_shared_port(&self.writer, port, &added_at).await?;
         let mut list = lock(&self.list);
-        list.ports.push(SharedPort {
+        list.ports.push(Arc::new(SharedPort {
+            place: OnceLock::new(),
             port,
             added_at: added_at.clone(),
             closed: CancellationToken::new(),
-        });
+        }));
         list.announce_list();
         Ok(added_at)
     }
@@ -164,6 +166,7 @@ impl SharedPorts {
                 .position(port)
                 .expect("only a change removes a port, and the change lock is held");
             list.ports.remove(index).closed.cancel();
+            list.listening.remove(&port);
             list.announce_list();
         }
         tracing::info!(
@@ -185,6 +188,7 @@ impl SharedPorts {
         delete_every_shared_port(&self.writer).await?;
         {
             let mut list = lock(&self.list);
+            list.listening.clear();
             for shared in list.ports.drain(..) {
                 shared.closed.cancel();
             }
@@ -202,19 +206,19 @@ impl SharedPorts {
         &self,
         port: Port,
     ) -> Result<SharedPortConnection, SharedPortConnectError> {
-        let closed = {
+        let shared = {
             let list = lock(&self.list);
             list.position(port)
-                .map(|index| list.ports[index].closed.child_token())
+                .map(|index| Arc::clone(&list.ports[index]))
         };
-        let Some(closed) = closed else {
+        let Some(shared) = shared else {
             tracing::info!(
                 port = port.get(),
                 "a connection to a port that is not shared was refused"
             );
             return Err(SharedPortConnectError::NotShared { port });
         };
-        connect_loopback(port, closed).await
+        self.connect_loopback(&shared).await
     }
 
     /// Sends the list as it stands through `outlet`, then every later list, until the answered
@@ -256,26 +260,6 @@ impl SharedPorts {
             }
         }
     }
-
-    // Takes the readings of the follow `stop` ends, none once it ended.
-    fn listening_sink(self: &Arc<Self>, stop: CancellationToken) -> PortListeningSink {
-        let shared_ports: Weak<Self> = Arc::downgrade(self);
-        Arc::new(move |readings: PortListeningReadings| {
-            if let Some(shared_ports) = shared_ports.upgrade() {
-                let mut list = lock(&shared_ports.list);
-                if stop.is_cancelled() {
-                    return;
-                }
-                let before = list.frame();
-                list.listening = readings;
-                // A changed reading the frame does not show, such as one at an address the
-                // connect does not reach, sends nothing.
-                if list.frame() != before {
-                    list.announce_frame();
-                }
-            }
-        })
-    }
 }
 
 impl SharedPortList {
@@ -288,10 +272,7 @@ impl SharedPortList {
             .ports
             .iter()
             .map(|shared| {
-                let listener = self
-                    .listening
-                    .get(&shared.port)
-                    .filter(|listener| is_reached_by_loopback_connect(listener.bound_address));
+                let listener = self.listening.get(&shared.port);
                 PreviewSharedPort {
                     port: shared.port,
                     framework: listener.and_then(|listener| listener.framework.clone()),
@@ -363,10 +344,19 @@ mod tests {
     impl SharedPortListeningSource for NoListeners {
         fn follow(
             &self,
-            _listed: watch::Receiver<Vec<Port>>,
+            _listed: watch::Receiver<Arc<[Port]>>,
             _sink: PortListeningSink,
             _stop: CancellationToken,
         ) {
+        }
+        fn resolve(
+            &self,
+            _port: Port,
+        ) -> futures::future::BoxFuture<
+            '_,
+            io::Result<Option<sidekicks_browser::dev_servers::SharedListener>>,
+        > {
+            Box::pin(async { Ok(None) })
         }
     }
 
@@ -438,7 +428,9 @@ mod tests {
             .connect(listened_port)
             .await
             .expect("the shared port's server is reached");
-        let (stream, _closed) = connection.into_parts();
+        let (tokio_util::either::Either::Left(stream), _closed) = connection.into_parts() else {
+            panic!("a native socket was expected")
+        };
         assert_eq!(
             stream.peer_addr().expect("the stream has a peer"),
             listener.local_addr().expect("the listener has an address")

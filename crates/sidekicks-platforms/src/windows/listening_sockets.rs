@@ -49,7 +49,8 @@ pub(crate) fn owner(address: SocketAddr) -> io::Result<Owner> {
     Ok(found)
 }
 
-fn is_relay(path: &Path) -> bool {
+/// Only recognize WSL relay programs in their Windows installation folders.
+pub(crate) fn is_relay(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };

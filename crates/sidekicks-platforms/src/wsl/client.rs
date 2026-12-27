@@ -534,7 +534,7 @@ pub fn server_disconnect(spawner: &Spawner, place: &WslPlace) -> Option<Cancella
     Some(live_channel(spawner, place)?.disconnect_token())
 }
 
-fn live_channel(spawner: &Spawner, place: &WslPlace) -> Option<Arc<Channel>> {
+pub(super) fn live_channel(spawner: &Spawner, place: &WslPlace) -> Option<Arc<Channel>> {
     let host = spawner.distributions.host.get()?;
     if host.shutdown.is_cancelled() {
         return None;

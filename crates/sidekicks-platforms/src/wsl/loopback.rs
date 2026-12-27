@@ -45,6 +45,21 @@ fn localhost(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// A Windows relay is a route to a guest, never an independent native dev server.
+/// Only identify it from the same pinned process used by listener discovery.
+pub fn is_relay(process: &crate::PinnedProcess) -> io::Result<bool> {
+    #[cfg(windows)]
+    {
+        let path = crate::read_program_path(process)?.ok_or(io::ErrorKind::NotConnected)?;
+        Ok(crate::windows::listening_sockets::is_relay(&path))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = process;
+        Ok(false)
+    }
+}
+
 /// The exact user-owned listener selected by discovery in one place.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct Endpoint {
@@ -57,6 +72,12 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    /// A shared port admits only the standard loopback address of its family. Discovery
+    /// resolves wildcard binds before this check. Preview's wider local set stays separate.
+    pub fn shared_address(address: SocketAddr) -> bool {
+        address.port() != 0 && address == SocketAddr::new(localhost(address.ip()), address.port())
+    }
+
     /// Only canonical local destinations and an identified process can be forwarded.
     pub fn is_valid(self) -> bool {
         let ip = self.address.ip();
@@ -96,15 +117,17 @@ impl Endpoint {
         }
     }
 
-    /// Open an existing guest's selected listener without booting it on a local connect.
+    /// Do not boot a distribution. Unlike discovery, an active connection keeps it running.
     pub async fn connect(self, spawner: &Spawner, place: &WslPlace) -> io::Result<WslStream> {
-        let stream = super::observe(spawner, place, &Request(Target::Listener(self)))
-            .await?
-            .ok_or(io::ErrorKind::NotConnected)?;
+        let channel =
+            super::client::live_channel(spawner, place).ok_or(io::ErrorKind::NotConnected)?;
+        let stream = channel
+            .open(&Request(Target::Listener(self)), false)
+            .await?;
         connected(stream).await
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     async fn verify(self) -> io::Result<()> {
         tokio::task::spawn_blocking(move || {
             let process = crate::pin_process_for_inspection(self.process)?
@@ -114,10 +137,16 @@ impl Endpoint {
             } else {
                 ListenerAddresses::guest()?
             };
+            #[cfg(target_os = "linux")]
+            let listeners = crate::linux::listening_sockets::listeners_for(Some(self.process))?;
+            #[cfg(windows)]
+            let listeners = crate::read_listening_sockets()?;
             if !self.is_valid()
-                || !crate::linux::listening_sockets::listeners_for(Some(self.process))?
-                    .iter()
-                    .any(|socket| addresses.resolve(socket.address) == Some(self.address))
+                || is_relay(&process)?
+                || !listeners.iter().any(|socket| {
+                    socket.process_id == self.process
+                        && addresses.resolve(socket.address) == Some(self.address)
+                })
                 || process
                     .record()?
                     .is_none_or(|record| record.start() != self.started)
@@ -130,17 +159,26 @@ impl Endpoint {
     }
 
     async fn accept(self) -> io::Result<TcpStream> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             self.verify().await?;
             let socket = TcpStream::connect(self.address).await?;
             self.verify().await?;
             Ok(socket)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             Err(io::ErrorKind::Unsupported.into())
         }
+    }
+
+    /// Connect only to the selected native listener. A mirrored guest or relay taking the
+    /// same port after discovery cannot receive the payload meant for a Windows process.
+    pub async fn connect_native(self) -> io::Result<TcpStream> {
+        if !Self::shared_address(self.address) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.accept().await
     }
 }
 

@@ -106,6 +106,9 @@ CREATE TABLE trusted_devices (
 CREATE TABLE shared_ports (
   port      INTEGER PRIMARY KEY
             CHECK(port BETWEEN 1 AND 65535),
+  -- First unambiguous location on Windows, kept until unshare. NULL before resolution
+  -- and on single-place hosts. A listening process may change within the same place.
+  place     TEXT CHECK(place IS NULL OR json_valid(place)),
   added_at  TEXT NOT NULL
 ) STRICT;
 ```

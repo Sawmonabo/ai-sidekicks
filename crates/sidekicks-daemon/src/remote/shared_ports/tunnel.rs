@@ -90,6 +90,7 @@ impl SharedPorts {
         let slot = registration.reserve(authority.peer.id())?;
         let (socket, end) = tokio::select! {
             biased;
+            () = context.cancellation.cancelled() => return Err(HandlerError::Canceled),
             () = authority.revoked() => return Err(closed()),
             connection = self.connect(port) => connection.map_err(connect_error)?.into_parts(),
         };
@@ -254,14 +255,14 @@ pub(super) fn register(
 fn connect_error(error: SharedPortConnectError) -> HandlerError {
     match error {
         SharedPortConnectError::NotShared { port } => port_not_shared(port).into(),
-        SharedPortConnectError::Unreachable { .. } | SharedPortConnectError::TimedOut => {
-            DomainError::new(
-                "Couldn't connect to the shared port",
-                RefusalCode::PreviewPortUnreachable,
-            )
-            .with_source(error)
-            .into()
-        }
+        SharedPortConnectError::Unreachable { .. }
+        | SharedPortConnectError::Listener(_)
+        | SharedPortConnectError::TimedOut => DomainError::new(
+            "Couldn't connect to the shared port",
+            RefusalCode::PreviewPortUnreachable,
+        )
+        .with_source(error)
+        .into(),
     }
 }
 

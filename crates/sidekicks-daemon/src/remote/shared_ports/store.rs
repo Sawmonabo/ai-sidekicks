@@ -4,18 +4,23 @@
 use std::borrow::Cow;
 
 use rusqlite::types::Value;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::wire::instant::{NotAnInstant, WireInstant};
 use sidekicks_contracts::wire::integer::Port;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, place_value, text_binding,
+};
+use sidekicks_store::database::stored_column::place_column;
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 
 /// The statements the shared ports read through the read pool, for the pool's statement cache.
 pub(crate) const SHARED_PORTS_STATEMENT_CAPACITY: usize = 1;
 
-const SELECT_SHARED_PORTS_SQL: &str = "SELECT port, added_at FROM shared_ports ORDER BY added_at";
+const SELECT_SHARED_PORTS_SQL: &str =
+    "SELECT port, added_at, place FROM shared_ports ORDER BY added_at";
 
 const INSERT_SHARED_PORT_SQL: &str =
     "INSERT INTO shared_ports (port, added_at) VALUES (@port, @addedAt)";
@@ -31,6 +36,8 @@ pub(crate) struct StoredSharedPort {
     pub(crate) port: Port,
     /// When it was shared.
     pub(crate) added_at: WireInstant,
+    /// The resolved Windows host or distribution, if one was selected.
+    pub(crate) place: Option<Place>,
 }
 
 /// Why the stored list could not be read.
@@ -60,15 +67,20 @@ pub(crate) async fn read_shared_ports(
             let mut statement = connection.prepare_cached(SELECT_SHARED_PORTS_SQL)?;
             let rows = statement
                 .query_map([], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        place_column(row, 2)?,
+                    ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok::<_, SharedPortsReadError>(rows)
         })
         .await?;
     rows.into_iter()
-        .map(|(port, added_at)| {
+        .map(|(port, added_at, place)| {
             Ok(StoredSharedPort {
+                place,
                 port: u16::try_from(port)
                     .ok()
                     .and_then(Port::new)
@@ -98,6 +110,21 @@ pub(crate) async fn insert_shared_port(
         }])
         .await?;
     Ok(())
+}
+
+/// A canceled wait may still commit. Permit an identical repeat, never a different location.
+pub(super) fn remember_place(port: Port, place: &Place) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(
+            "UPDATE shared_ports SET place = @place
+             WHERE port = @port AND (place IS NULL OR place = @place)",
+        ),
+        bindings: StatementBindings::Named(vec![
+            port_binding(port),
+            (Cow::Borrowed("@place"), place_value(Some(place))),
+        ]),
+        expected_row_count: Some(1),
+    }
 }
 
 /// Removes `port`'s row. Fails as [`DatabaseWriter::write`] does, refused when no row holds it.

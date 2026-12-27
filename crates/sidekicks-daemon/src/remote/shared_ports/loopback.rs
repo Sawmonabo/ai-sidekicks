@@ -4,14 +4,21 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use sidekicks_contracts::wire::integer::Port;
+use sidekicks_platforms::wsl::WslStream;
 use tokio::net::TcpStream;
+use tokio_util::either::Either;
 use tokio_util::sync::CancellationToken;
 
-/// How long both loopback attempts together may take: Linux waits about two minutes on a
-/// listener whose backlog is full, macOS refuses at once.
+use super::{SharedPort, SharedPorts};
+
+/// A shared port carries raw TCP with the same half-close and credit rules in either place.
+pub(crate) type PortStream = Either<TcpStream, WslStream>;
+
+/// Bound discovery and dialing together, including listeners with a full backlog.
 const LOOPBACK_CONNECT_LIMIT: Duration = Duration::from_secs(10);
 
 /// An open connection to a shared port's server, with the signal that fires when the port stops
@@ -19,7 +26,7 @@ const LOOPBACK_CONNECT_LIMIT: Duration = Duration::from_secs(10);
 /// the signal fires, by dropping the stream.
 #[derive(Debug)]
 pub(crate) struct SharedPortConnection {
-    stream: TcpStream,
+    stream: PortStream,
     closed: CancellationToken,
 }
 
@@ -41,58 +48,63 @@ pub(crate) enum SharedPortConnectError {
         /// Why `127.0.0.1` failed.
         ipv4: io::Error,
     },
+    /// The identified listener could not be selected, kept, or reached.
+    #[error("the shared port's listener is unavailable")]
+    Listener(#[from] io::Error),
     /// The loopback attempts took longer than their limit together.
     #[error("the connection to the shared port took longer than its limit")]
     TimedOut,
 }
 
-/// Whether a listener bound to `address` is one the loopback connect reaches: this machine's
-/// loopback addresses, every address, or IPv4's loopback as IPv6 writes it. Never the rest of
-/// `127.0.0.0/8`, which the connect does not dial.
-pub(crate) fn is_reached_by_loopback_connect(address: IpAddr) -> bool {
-    const IPV4_LOOPBACK_AS_IPV6: Ipv6Addr = Ipv4Addr::LOCALHOST.to_ipv6_mapped();
-    match address {
-        IpAddr::V4(address) => address == Ipv4Addr::LOCALHOST || address == Ipv4Addr::UNSPECIFIED,
-        IpAddr::V6(address) => {
-            address == Ipv6Addr::LOCALHOST
-                || address == Ipv6Addr::UNSPECIFIED
-                || address == IPV4_LOOPBACK_AS_IPV6
-        }
-    }
-}
-
-/// Connects to `port` on `[::1]`, then on `127.0.0.1` after any failure there, one after the other
-/// within one limit, with no-delay set on the stream that opens, and hands it over with `closed`.
-/// A dev server binds `localhost`, which lists `::1` first on macOS and Linux, and a refused
-/// family answers in under a millisecond, so racing the two buys nothing. The one case it loses:
-/// on Linux a `[::1]` listener whose backlog is full holds the whole limit, so a second server on
-/// the same port on `127.0.0.1` alone is never tried. Fails with `NotShared` on removal,
-/// `Unreachable` on refusal or `TimedOut` on timeout.
-pub(super) async fn connect_loopback(
-    port: Port,
-    closed: CancellationToken,
-) -> Result<SharedPortConnection, SharedPortConnectError> {
-    let attempts = async {
-        let ipv6 = match connect_without_delay(Ipv6Addr::LOCALHOST.into(), port).await {
-            Ok(stream) => return Ok(stream),
-            Err(error) => error,
+impl SharedPorts {
+    /// Resolve and dial under one deadline and close signal. Only single-place hosts try
+    /// both local families. A selected listener is final, even if its connect fails.
+    pub(super) async fn connect_loopback(
+        &self,
+        shared: &Arc<SharedPort>,
+    ) -> Result<SharedPortConnection, SharedPortConnectError> {
+        let closed = shared.closed.child_token();
+        let port = shared.port;
+        let attempts = async {
+            let selected = self.listening_source.resolve(port).await?;
+            if let Some(listener) = selected {
+                if shared.place.get().is_none() {
+                    self.remember(vec![(Arc::clone(shared), listener.place().clone())])
+                        .await
+                        .map_err(io::Error::other)?;
+                }
+                if shared.place.get() != Some(listener.place()) || closed.is_cancelled() {
+                    return Err(io::Error::from(io::ErrorKind::NotConnected).into());
+                }
+                return Ok(listener.connect().await?);
+            }
+            if shared.place.get().is_some() {
+                return Err(io::Error::from(io::ErrorKind::NotConnected).into());
+            }
+            let ipv6 = match connect_without_delay(Ipv6Addr::LOCALHOST.into(), port).await {
+                Ok(stream) => return Ok(Either::Left(stream)),
+                Err(error) => error,
+            };
+            connect_without_delay(Ipv4Addr::LOCALHOST.into(), port)
+                .await
+                .map(Either::Left)
+                .map_err(|ipv4| SharedPortConnectError::Unreachable { ipv6, ipv4 })
         };
-        connect_without_delay(Ipv4Addr::LOCALHOST.into(), port)
-            .await
-            .map_err(|ipv4| SharedPortConnectError::Unreachable { ipv6, ipv4 })
-    };
-    let stream = closed
-        .run_until_cancelled(tokio::time::timeout(LOOPBACK_CONNECT_LIMIT, attempts))
-        .await
-        .ok_or(SharedPortConnectError::NotShared { port })?
-        .map_err(|_elapsed| SharedPortConnectError::TimedOut)??;
-    Ok(SharedPortConnection { stream, closed })
+        let stream = tokio::select! {
+            biased;
+            () = closed.cancelled() => return Err(SharedPortConnectError::NotShared {port}),
+            answer = tokio::time::timeout(LOOPBACK_CONNECT_LIMIT, attempts) => {
+                answer.map_err(|_elapsed| SharedPortConnectError::TimedOut)??
+            }
+        };
+        Ok(SharedPortConnection { stream, closed })
+    }
 }
 
 impl SharedPortConnection {
     /// The stream and its close signal, for the forward's owner to pump one and watch the other.
     /// The signal is this connection's own: canceling it ends nothing else on the port.
-    pub(crate) fn into_parts(self) -> (TcpStream, CancellationToken) {
+    pub(crate) fn into_parts(self) -> (PortStream, CancellationToken) {
         (self.stream, self.closed)
     }
 }
