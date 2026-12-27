@@ -5,6 +5,7 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -20,8 +21,90 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::ComposedText;
 use sidekicks_ipc::domain_error::DomainError;
 
+use crate::driver::child_records::DaemonChildRecords;
+use crate::driver::contract::error::DriverError;
+use crate::port::agent_hook::HookDispatch;
+use crate::run::posture::CredentialDenyPath;
+
+/// The provider process and declaration that authorize a private resource read.
+#[derive(Clone)]
+pub struct McpResourceTarget {
+    /// The binding the session serves this name from.
+    pub binding: McpServerBindingRef,
+    /// The transport and values selected for this read.
+    pub reach: McpServerReach,
+    /// Only a live program registration may authorize another copy.
+    pub program: Option<McpResourceProgram>,
+}
+
+/// A private copy must keep its original authority across waits for another copy or a helper.
+#[derive(Clone)]
+pub struct McpResourceProgram {
+    /// Whether the original provider leg still admits this program and level.
+    pub current: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Protection required before handing the helper the server's command and environment.
+    pub sandbox: Option<McpProgramSandbox>,
+}
+
+/// The same working root and credential policy protect workflow and resource programs.
+#[derive(Clone)]
+pub struct McpProgramSandbox {
+    /// The writable root, independent of the server's starting directory.
+    pub working_folder: PathBuf,
+    /// The configured provider command in a distribution.
+    pub guest_command: Option<String>,
+    /// Native process tracking for recovery and shutdown.
+    pub records: Arc<dyn DaemonChildRecords>,
+    /// The credential paths on the machine running the program.
+    pub deny_paths: Vec<CredentialDenyPath>,
+}
+
+/// Authority to start a new transport after waiting for a worker or distribution.
+#[derive(Clone)]
+pub enum McpServerOpening {
+    /// The hook's original handler, account and deadline.
+    Hook(HookDispatch),
+    /// The provider's live permission for a private program.
+    Resource(Arc<dyn Fn() -> bool + Send + Sync>),
+}
+
+impl McpServerOpening {
+    /// Check live evidence immediately before sending the command.
+    pub fn check(&self) -> Result<(), &'static str> {
+        match self {
+            Self::Hook(hook) => hook.check(),
+            Self::Resource(current) if current() => Ok(()),
+            Self::Resource(_) => Err("The tool server changed before startup."),
+        }
+    }
+
+    /// Recheck any stored authority after an asynchronous wait.
+    pub async fn verify(&self) -> Result<(), DriverError> {
+        match self {
+            Self::Hook(hook) => hook.verify().await,
+            Self::Resource(_) => self
+                .check()
+                .map_err(|error| DriverError::Internal(error.into())),
+        }
+    }
+
+    /// Hook deadlines can end a blocked guest launch. Resource calls own their outer cancellation.
+    pub(crate) async fn cancelled_or_expired(&self) {
+        match self {
+            Self::Hook(hook) => hook.cancelled_or_expired().await,
+            Self::Resource(_) => std::future::pending().await,
+        }
+    }
+}
+
+impl fmt::Debug for McpResourceTarget {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.reach.fmt(formatter)
+    }
+}
+
 /// Where a session's server's resources come from, as its driver answers.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum McpResourceSource {
     /// The provider listed them itself.
     Listed {
@@ -31,12 +114,7 @@ pub enum McpResourceSource {
         complete: bool,
     },
     /// The daemon reads them itself, reaching the server as the provider does.
-    Reach {
-        /// The binding the session serves the server from.
-        binding: McpServerBindingRef,
-        /// How the server is reached.
-        reach: Box<McpServerReach>,
-    },
+    Reach(Box<McpResourceTarget>),
     /// The provider holds the server's sign-in or makes its credentials itself, which the daemon
     /// never reads, so the daemon cannot reach it.
     SignedInByProvider,
@@ -66,17 +144,12 @@ pub enum McpResourceContent {
 }
 
 /// Where a session's server's resource content comes from, as its driver answers.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum McpResourceReadSource {
     /// The provider read it itself.
     Read(Vec<McpResourceContent>),
     /// The daemon reads it itself over the same reach the list uses.
-    Reach {
-        /// The binding the session serves the server from.
-        binding: McpServerBindingRef,
-        /// How the server is reached.
-        reach: Box<McpServerReach>,
-    },
+    Reach(Box<McpResourceTarget>),
     /// The provider holds the server's sign-in; the daemon never reads it.
     SignedInByProvider,
 }

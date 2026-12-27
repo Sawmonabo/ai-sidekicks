@@ -36,6 +36,7 @@ use sidekicks_contracts::question::QuestionClose;
 use sidekicks_contracts::release_manifest::ReleaseVersion;
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::mcp_server::resources::McpServerOpening;
 use sidekicks_provider::driver::mcp_server::status::McpToolAnnotations;
 use sidekicks_provider::mcp::elicitation_form::{
     compose_elicitation_result, is_supported_elicitation,
@@ -124,7 +125,7 @@ pub(crate) struct McpConnectionScope {
     pub(crate) binding: Option<sidekicks_contracts::mcp::server::McpServerBindingRef>,
     /// A workflow must still be using the declaration under which it opened this connection.
     pub(super) workflow: Option<Arc<WorkflowGrant>>,
-    /// The provider's protection for a workflow server launched at Sandboxed.
+    /// The provider's protection for a server launched at Sandboxed.
     pub(super) sandbox: Option<McpServerSandbox>,
     /// A guest connection stays in the distribution in which the session opened it.
     pub(crate) distribution: Option<(
@@ -138,8 +139,8 @@ pub(crate) struct McpConnectionScope {
     /// The producer that authorized the handshake and any startup listing.
     pub(super) opening_registration: Option<RuntimeBindingId>,
     /// Only the startup path uses this admission. A shared transport must not
-    /// retain the hook that first opened it.
-    pub(super) opening_hook: Option<sidekicks_provider::port::agent_hook::HookDispatch>,
+    /// retain the caller that first opened it.
+    pub(super) opening: Option<McpServerOpening>,
     /// The client's one HTTP client, which a server at an address is reached through.
     pub(crate) http: reqwest::Client,
     /// The listeners of each session's prompts.

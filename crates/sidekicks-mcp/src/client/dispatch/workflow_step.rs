@@ -9,7 +9,9 @@ use futures::future::BoxFuture;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_platforms::{PathRules, Spawner};
 use sidekicks_provider::driver::child_records::DaemonChildRecords;
-use sidekicks_provider::driver::mcp_server::resources::{McpServerLaunch, McpServerReach};
+use sidekicks_provider::driver::mcp_server::resources::{
+    McpProgramSandbox, McpServerLaunch, McpServerReach,
+};
 use sidekicks_provider::port::agent_hook::HookDispatch;
 use sidekicks_provider::port::tool_server_route::FrontedConnection;
 use sidekicks_provider::run::posture::{CURATED_CREDENTIAL_POLICY_REF, ExecutionPostureService};
@@ -283,10 +285,12 @@ impl WorkflowTools {
             scope.sandbox = Some(McpServerSandbox {
                 driver,
                 provider: binding.provider().clone(),
-                working_folder: target.working_folder.to_owned(),
-                records: Arc::clone(&services.records),
-                guest_command: guest.as_ref().and_then(|home| home.command.clone()),
-                deny_paths: guest.map_or(policy.deny_paths, |home| home.deny_paths.clone()),
+                policy: McpProgramSandbox {
+                    working_folder: target.working_folder.to_owned(),
+                    records: Arc::clone(&services.records),
+                    guest_command: guest.as_ref().and_then(|home| home.command.clone()),
+                    deny_paths: guest.map_or(policy.deny_paths, |home| home.deny_paths.clone()),
+                },
             });
         }
         if !server.lifetime.is_current() {

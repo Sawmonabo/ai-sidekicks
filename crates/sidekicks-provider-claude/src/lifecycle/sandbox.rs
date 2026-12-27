@@ -28,6 +28,7 @@ use sidekicks_provider::driver::command_sandbox::{
     BrokerOverlay, GuestStepServices, SandboxCommand, SandboxInput, SandboxRequest, StepCommands,
     TEMPORARY_FOLDER_VARIABLES, sandbox_environment,
 };
+use sidekicks_provider::driver::mcp_server::resources::McpProgramSandbox;
 use sidekicks_std::missing_entry::is_missing_entry;
 use sidekicks_workspace::git::GIT_ENTRY_NAME;
 use tempfile::TempDir;
@@ -44,6 +45,7 @@ use crate::session::settings_file::{
     ClaudeSettingsFiles, find_claude_setting, read_claude_managed_settings,
     read_claude_settings_file, refuse_unread_settings,
 };
+use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 
 type SandboxError = Box<dyn Error + Send + Sync>;
 
@@ -127,6 +129,18 @@ fn selected_shell(environment: &[(String, String)]) -> io::Result<PathBuf> {
     {
         Some(shell) if !shell.is_empty() => Ok(PathBuf::from(shell)),
         _ => command_shell(),
+    }
+}
+
+impl ClaudeDriver {
+    /// A second server copy inherits the same root and credential exclusions as the live leg.
+    pub(crate) fn resource_sandbox(&self, legs: &ClaudeSpawnBoundLegs) -> McpProgramSandbox {
+        McpProgramSandbox {
+            working_folder: legs.working_directory.clone(),
+            guest_command: legs.guest.as_ref().and_then(|home| home.command.clone()),
+            records: Arc::clone(&self.sandbox.records),
+            deny_paths: legs.credential_deny_paths.clone(),
+        }
     }
 }
 

@@ -20,7 +20,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::Spawner;
-use sidekicks_provider::driver::mcp_server::resources::McpServerReach;
+use sidekicks_provider::driver::mcp_server::resources::{McpServerOpening, McpServerReach};
 use sidekicks_provider::driver::mcp_server::status::{
     McpBindingLifetime, McpListedTool, McpServerReading, McpServerStatusEmission,
     McpServerStatusProducer, McpServerStatusSink, McpToolAnnotations,
@@ -551,7 +551,7 @@ impl ConfiguredServer {
         scope.changed = Some(Arc::clone(&self.changed));
         scope.route = Some(Arc::clone(&self.route));
         scope.opening_registration = registration.clone();
-        scope.opening_hook = hook.cloned();
+        scope.opening = hook.cloned().map(McpServerOpening::Hook);
         let opening = McpServerConnection::reach(
             scope,
             self.server.reach.clone(),

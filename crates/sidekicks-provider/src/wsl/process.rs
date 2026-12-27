@@ -35,8 +35,8 @@ use crate::command::channel::guest::ChildRegistration;
 use crate::driver::child_records::DaemonChildRecords;
 use crate::driver::command_sandbox::StepCommands;
 use crate::driver::command_sandbox::stdio::StdioSandbox;
+use crate::driver::mcp_server::resources::McpServerOpening;
 use crate::driver::{ProviderAccountFolders, ProviderDescriptor};
-use crate::port::agent_hook::HookDispatch;
 use crate::start_lock::{ServiceStartLock, check_and_clear_socket};
 
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -138,7 +138,7 @@ pub struct GuestStart(CancellationToken);
 
 enum LaunchTarget<'a> {
     Provider(GuestExecutable),
-    Tool(Option<&'a HookDispatch>),
+    Tool(Option<&'a McpServerOpening>),
 }
 
 // Drop the tree before releasing the reservation, including on failed delivery from the
@@ -242,17 +242,17 @@ impl GuestStart {
     }
 }
 
-/// Starts a configured tool on the distribution's search path. A withdrawn hook
+/// Starts a configured tool on the distribution's search path. A withdrawn grant
 /// cannot send the command or complete its launch after a wait for the guest.
 pub async fn launch_tool(
     spawner: &Spawner,
     place: &WslPlace,
     command: GuestCommand,
-    hook: Option<&HookDispatch>,
+    opening: Option<&McpServerOpening>,
 ) -> io::Result<GuestChild> {
     let cancelled = async {
-        match hook {
-            Some(hook) => hook.cancelled_or_expired().await,
+        match opening {
+            Some(opening) => opening.cancelled_or_expired().await,
             None => pending().await,
         }
     };
@@ -264,7 +264,7 @@ pub async fn launch_tool(
     };
     launch_on_stream(
         stream,
-        LaunchTarget::Tool(hook),
+        LaunchTarget::Tool(opening),
         command,
         None,
         GuestLaunchCheck::default(),
@@ -334,9 +334,9 @@ async fn launch_on_stream(
 ) -> io::Result<GuestChild> {
     tokio::time::timeout(LAUNCH_TIMEOUT, async {
         tokio::pin!(cancelled);
-        let (selected, hook) = match target {
+        let (selected, opening) = match target {
             LaunchTarget::Provider(selected) => (Some(selected), None),
-            LaunchTarget::Tool(hook) => (None, hook),
+            LaunchTarget::Tool(opening) => (None, opening),
         };
         let frames = async {
             let prepare = async {
@@ -364,8 +364,8 @@ async fn launch_on_stream(
                 result = prepare => result?,
             }
             let secret = secret.map(|(variable, value)| (variable, value.expose_secret()));
-            if let Some(hook) = hook {
-                hook.check().map_err(io::Error::other)?;
+            if let Some(opening) = opening {
+                opening.check().map_err(io::Error::other)?;
             }
             tokio::select! {
                 biased;
@@ -373,13 +373,13 @@ async fn launch_on_stream(
                 result = stream.reply(&secret) => result,
             }
         };
-        if let Some(hook) = hook {
+        if let Some(opening) = opening {
             // A stream can stall halfway through either frame. Recheck ownership
             // before the first byte and each time the transport becomes writable.
             tokio::pin!(frames);
             let mut checking = None;
             poll_fn(|context| {
-                let check = checking.get_or_insert_with(|| Box::pin(hook.verify()));
+                let check = checking.get_or_insert_with(|| Box::pin(opening.verify()));
                 std::task::ready!(check.as_mut().poll(context)).map_err(io::Error::other)?;
                 checking = None;
                 frames.as_mut().poll(context)

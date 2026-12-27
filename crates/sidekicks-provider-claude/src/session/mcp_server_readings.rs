@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::text::ComposedText;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
@@ -26,7 +27,9 @@ use sidekicks_std::mutex_lock::lock;
 
 use crate::DESCRIPTOR;
 use crate::session::errors::record_unheard_claude_failure;
+use crate::session::permission_level::claude_level_of_mode;
 use crate::session::state::{ClaudeToolCallThread, LiveClaudeSession};
+use crate::session::transport::channel::ClaudeControlGuard;
 use crate::session::transport::control::ClaudeControlRequest;
 use crate::session::transport::mcp_status::ClaudeMcpStatusReply;
 use crate::tools::normalize_claude_mcp_status_reply;
@@ -51,6 +54,7 @@ pub(crate) struct ClaudeMcpServerReadings {
     blocked_for_runs: BTreeSet<McpServerName>,
     // A status refresh alone cannot undo a switch that requires a new process.
     blocked_until_relaunch: BTreeSet<McpServerName>,
+    programs: BTreeSet<String>,
     fronted: HashMap<McpServerName, McpServerReach>,
     installed: BTreeSet<String>,
     overrides: Option<McpToolOverrides>,
@@ -90,6 +94,58 @@ impl LiveClaudeSession {
         let enabled = readings.last_readings.get(name.as_str())? != &McpServerReading::SwitchedOff
             && !readings.blocked_for_runs.contains(name);
         Some((readings.bindings.get(name)?.clone(), enabled))
+    }
+
+    /// A config read cannot turn a remote connection into permission to launch a program.
+    /// Retain the process, payer, level and declaration that actually reported this server.
+    pub(crate) fn resource_program_grant(
+        self: &Arc<Self>,
+        name: &McpServerName,
+        binding: &McpServerBindingRef,
+    ) -> Option<(PermissionLevel, ClaudeControlGuard)> {
+        let payer = self.account.watch_admission()?;
+        let (mode, changes) = self.permission_mode.callback_mode()?;
+        let level = lock(&self.settings)
+            .execution_posture
+            .as_ref()?
+            .permission_level();
+        if claude_level_of_mode(mode)
+            .0
+            .is_some_and(|reported| reported != level)
+        {
+            return None;
+        }
+        let name = name.clone();
+        let binding = binding.clone();
+        let live = Arc::downgrade(self);
+        let lifetime = lock(&self.mcp_server_readings)
+            .lifetimes
+            .get(&name)?
+            .clone();
+        let current = move || {
+            let Some(live) = live.upgrade() else {
+                return false;
+            };
+            if !matches!(payer.has_changed(), Ok(false))
+                || !matches!(changes.has_changed(), Ok(false))
+                || !lifetime.is_current()
+                || lock(&live.settings)
+                    .execution_posture
+                    .as_ref()
+                    .is_none_or(|posture| posture.permission_level() != level)
+            {
+                return false;
+            }
+            let readings = lock(&live.mcp_server_readings);
+            !readings.is_ended
+                && readings.programs.contains(name.as_str())
+                && readings.last_readings.get(name.as_str())
+                    == Some(&McpServerReading::Observed(McpServerStatus::Connected))
+                && !readings.blocked_for_runs.contains(&name)
+                && readings.lifetimes.get(&name) == Some(&lifetime)
+                && readings.bindings.get(&name) == Some(&binding)
+        };
+        current().then(|| (level, Arc::new(current) as ClaudeControlGuard))
     }
 
     /// Blocks calls immediately when a committed switch cannot reach the live process.

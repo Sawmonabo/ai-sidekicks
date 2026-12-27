@@ -134,6 +134,7 @@ impl LiveClaudeSession {
             }
             readings.lifetimes.clone_from(&lifetimes);
             readings.bindings.clone_from(&bindings);
+            readings.programs = reply.stdio_server_names().map(str::to_owned).collect();
             blocked.extend(readings.blocked_until_relaunch.iter().cloned());
             readings.blocked_for_runs.clone_from(&blocked);
             readings.overrides.clone_from(&overrides);

@@ -32,16 +32,14 @@ use sidekicks_platforms::{
     wrap_group_child_command,
 };
 use sidekicks_provider::child_ending::ChildEnds;
-use sidekicks_provider::driver::child_records::DaemonChildRecords;
 pub use sidekicks_provider::driver::command_sandbox::stdio::STDIO_SERVER_MODE;
 use sidekicks_provider::driver::command_sandbox::stdio::{
     StdioHelper, StdioSandbox, apply_server_environment,
 };
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::mcp_server::names_windows_program;
-use sidekicks_provider::port::agent_hook::HookDispatch;
+use sidekicks_provider::driver::mcp_server::resources::{McpProgramSandbox, McpServerOpening};
 use sidekicks_provider::process_exit::compose_process_exit;
-use sidekicks_provider::run::posture::CredentialDenyPath;
 use sidekicks_provider::spawn_environment::{
     ProviderEnvironmentRequest, SpawnEnvironmentError, build_conversation_command_environment,
     remove_environment_names,
@@ -94,21 +92,15 @@ pub(crate) struct McpStdioServer {
     pub(crate) startup_timeout: Option<Duration>,
 }
 
-/// The sandbox required by this workflow connection, in the run's own place.
+/// The original driver and policy for a protected local server.
 #[derive(Clone)]
 pub(super) struct McpServerSandbox {
     /// The binding's driver, used for native starts.
     pub(super) driver: Arc<dyn ProviderDriver>,
-    /// The run's writable root, independent of the entry's starting directory.
-    pub(super) working_folder: PathBuf,
-    /// Which driver to use in the distribution and whose sandbox to name in a refusal.
+    /// The provider whose sandbox applies in the guest.
     pub(super) provider: ProviderId,
-    /// The provider program configured for the distribution.
-    pub(super) guest_command: Option<String>,
-    /// Tracks native server trees for shutdown and recovery.
-    pub(super) records: Arc<dyn DaemonChildRecords>,
-    /// The credential paths of the machine where the server runs.
-    pub(super) deny_paths: Vec<CredentialDenyPath>,
+    /// Protection in the provider's own place.
+    pub(super) policy: McpProgramSandbox,
 }
 
 struct ServerPipes {
@@ -127,9 +119,9 @@ impl McpServerSandbox {
     ) -> io::Result<ServerPipes> {
         let sandbox = StdioSandbox {
             helper: StdioHelper::Server,
-            working_folder: self.working_folder,
-            guest_command: self.guest_command,
-            deny_paths: self.deny_paths,
+            working_folder: self.policy.working_folder,
+            guest_command: self.policy.guest_command,
+            deny_paths: self.policy.deny_paths,
             profiles,
         };
         let child = sandbox
@@ -138,7 +130,7 @@ impl McpServerSandbox {
                 scope.distribution.as_ref().map(|(place, _)| place),
                 self.driver.as_ref(),
                 spawner,
-                &self.records,
+                &self.policy.records,
             )
             .await?;
         Ok(ServerPipes {
@@ -165,12 +157,12 @@ impl ServerPipes {
         server: McpStdioServer,
         server_name: McpServerName,
         scrubber: StreamScrubber,
-        hook: Option<HookDispatch>,
+        opening: Option<McpServerOpening>,
     ) -> io::Result<Self> {
         let daemon_pid = std::process::id();
-        let verify = hook
+        let verify = opening
             .clone()
-            .map(|hook| async move { hook.verify().await.map_err(io::Error::other) }.boxed());
+            .map(|opening| async move { opening.verify().await.map_err(io::Error::other) }.boxed());
         spawner
             .run_checked(verify, move || {
                 let program = find_server_program(&server)?;
@@ -185,8 +177,8 @@ impl ServerPipes {
                 if let Some(working_folder) = &server.working_folder {
                     command.current_dir(working_folder);
                 }
-                if let Some(hook) = hook {
-                    hook.check().map_err(io::Error::other)?;
+                if let Some(opening) = opening {
+                    opening.check().map_err(io::Error::other)?;
                 }
                 let mut child = wrap_group_child_command(command, daemon_pid).spawn()?;
                 let output = child.inner_mut().stdout().take();
@@ -208,11 +200,27 @@ impl ServerPipes {
             .await?
     }
 
-    async fn send_server(&mut self, server: McpStdioServer) -> io::Result<()> {
+    async fn send_server(
+        &mut self,
+        server: McpStdioServer,
+        opening: Option<&McpServerOpening>,
+    ) -> io::Result<()> {
         self.read_ready().await?;
         let mut frame = serde_json::to_vec(&server)?;
         frame.push(b'\n');
-        self.input.write_all(&frame).await?;
+        // The helper starts the program only when it receives the entire line. A stalled
+        // write must not complete that line after the original registration is gone.
+        {
+            let write = self.input.write_all(&frame);
+            tokio::pin!(write);
+            std::future::poll_fn(|context| {
+                if let Some(opening) = opening {
+                    opening.check().map_err(io::Error::other)?;
+                }
+                write.as_mut().poll(context)
+            })
+            .await?;
+        }
         self.input.flush().await?;
         self.read_ready().await
     }
@@ -325,9 +333,10 @@ impl McpServerConnection {
             environment,
             ..server
         };
-        let hook = scope.opening_hook.take();
-        if let Some(hook) = &hook {
-            hook.check()
+        let opening = scope.opening.take();
+        if let Some(opening) = &opening {
+            opening
+                .check()
                 .map_err(io::Error::other)
                 .map_err(McpConnectionError::Start)?;
         }
@@ -335,7 +344,10 @@ impl McpServerConnection {
             let mut pipes = start
                 .launch(sandbox.start(spawner, &scope, scrubber, sandbox_profiles))
                 .await?;
-            if let Err(error) = start.launch(pipes.send_server(server)).await {
+            if let Err(error) = start
+                .launch(pipes.send_server(server, opening.as_ref()))
+                .await
+            {
                 drop((pipes.input, pipes.output));
                 start.hold(pipes.process);
                 return Err(start.end_failed_start(error).await);
@@ -356,7 +368,7 @@ impl McpServerConnection {
                 files: Vec::new(),
             };
             let child = start
-                .launch(wsl::launch_tool(spawner, place, command, hook.as_ref()))
+                .launch(wsl::launch_tool(spawner, place, command, opening.as_ref()))
                 .await?;
             let process = StdioProcess::observed(
                 child.ends,
@@ -377,7 +389,7 @@ impl McpServerConnection {
                     server,
                     scope.server_name.clone(),
                     scrubber,
-                    hook,
+                    opening,
                 ))
                 .await?
         };

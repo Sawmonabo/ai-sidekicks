@@ -6,13 +6,15 @@
 //! headers from a program is the provider's to reach, never the daemon's.
 
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
-use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::resources::{
-    McpResourceReadSource, McpResourceSource, McpServerLaunch, McpServerReach, not_a_session_server,
+    McpResourceProgram, McpResourceReadSource, McpResourceSource, McpResourceTarget,
+    McpServerLaunch, McpServerReach, not_a_session_server,
 };
 
 use crate::lifecycle::ClaudeDriver;
@@ -32,10 +34,7 @@ impl ClaudeDriver {
     ) -> Result<McpResourceSource, DriverError> {
         Ok(
             match self.reach_session_server(session_id, server_name).await? {
-                Some((binding, reach)) => McpResourceSource::Reach {
-                    binding,
-                    reach: Box::new(reach),
-                },
+                Some(target) => McpResourceSource::Reach(Box::new(target)),
                 None => McpResourceSource::SignedInByProvider,
             },
         )
@@ -50,10 +49,7 @@ impl ClaudeDriver {
     ) -> Result<McpResourceReadSource, DriverError> {
         Ok(
             match self.reach_session_server(session_id, server_name).await? {
-                Some((binding, reach)) => McpResourceReadSource::Reach {
-                    binding,
-                    reach: Box::new(reach),
-                },
+                Some(target) => McpResourceReadSource::Reach(Box::new(target)),
                 None => McpResourceReadSource::SignedInByProvider,
             },
         )
@@ -68,17 +64,23 @@ impl ClaudeDriver {
         &self,
         session_id: SessionId,
         server_name: McpServerName,
-    ) -> Result<Option<(McpServerBindingRef, McpServerReach)>, DriverError> {
+    ) -> Result<Option<McpResourceTarget>, DriverError> {
         let live = self.parts()?.run_start.live_session(session_id)?;
         let binding = live
             .mcp_binding(&server_name)
             .and_then(|(binding, enabled)| enabled.then_some(binding))
             .ok_or_else(|| DriverError::from(not_a_session_server(&server_name)))?;
         if let Some(reach) = live.fronted_reach(&server_name) {
-            return Ok(Some((binding, reach)));
+            return Ok(Some(McpResourceTarget {
+                binding,
+                reach,
+                program: None,
+            }));
         }
+        let grant = live.resource_program_grant(&server_name, &binding);
+        let sandboxed = matches!(grant, Some((PermissionLevel::Sandboxed, _)));
         let launch = McpServerLaunch {
-            sandboxed: false,
+            sandboxed,
             guest: live.spawn_bound_legs.guest.clone(),
             binding: binding.clone(),
             root_folder: None,
@@ -86,7 +88,25 @@ impl ClaudeDriver {
             working_folder: live.spawn_bound_legs.working_directory.clone(),
             environment: live.spawn_bound_legs.spawn_environment.clone(),
         };
-        Ok(self.read_reach(launch).await?.map(|reach| (binding, reach)))
+        let Some(reach) = self.read_reach(launch).await? else {
+            return Ok(None);
+        };
+        let program = if matches!(reach, McpServerReach::Stdio { .. }) {
+            let (_, current) = grant
+                .filter(|(_, current)| current())
+                .ok_or_else(|| DriverError::from(not_a_session_server(&server_name)))?;
+            Some(McpResourceProgram {
+                current,
+                sandbox: sandboxed.then(|| self.resource_sandbox(&live.spawn_bound_legs)),
+            })
+        } else {
+            None
+        };
+        Ok(Some(McpResourceTarget {
+            binding,
+            reach,
+            program,
+        }))
     }
 
     /// The same entry and variable expansion a live session uses, also for a workflow
