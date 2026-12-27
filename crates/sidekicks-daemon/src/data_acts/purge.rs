@@ -214,6 +214,10 @@ pub(crate) struct SessionPurgeReport {
 
 /// What the purge deletes through.
 pub(crate) struct SessionPurgeDeps {
+    /// The page owner retires a session's active downloads and held saves during purge.
+    pub(crate) preview: std::sync::Weak<
+        sidekicks_browser::host::Browser<crate::ipc::local_gateway::page_host::PageHostRole>,
+    >,
     /// Closes deliveries that need either end of this session's log.
     pub(crate) messages:
         std::sync::Weak<crate::orchestration::session_messages::SessionMessageService>,
@@ -363,6 +367,12 @@ impl SessionPurge {
             .end_hand_off(session_id)
             .await
             .map_err(SessionPurgeError::Withdrawal)?;
+        if let Some(preview) = deps.preview.upgrade() {
+            preview
+                .purge_session(session_id)
+                .await
+                .map_err(|error| SessionPurgeError::StorageFolder(io::Error::other(error)))?;
+        }
         let _transition = deps.transition_lock.acquire(session_id).await;
         deps.list_feed.refresh([session_id]);
         deps.project_list_feed.refresh_sessions(&[session_id]);

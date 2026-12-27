@@ -10,10 +10,9 @@ use sidekicks_queue::provider_session::auto_memory::SessionInspector;
 use sidekicks_queue::run_token_limit::RunTokenLimitReader;
 use sidekicks_queue::service::answer_continue::HaltedRunRecord;
 use sidekicks_session::agent_tree::lookup::StoredAgentTreeLookup;
-use sidekicks_session::changes::UnarchivedCreateListener;
-use sidekicks_session::create::fork::SessionForks;
 use sidekicks_session::groups::service::SessionGroupService;
 use sidekicks_session::run::held_tool_calls::StoredHeldToolCalls;
+use sidekicks_session::{changes::UnarchivedCreateListener, create::fork::SessionForks};
 use sidekicks_std::{keyed_lock::KeyedLock, port_registration::PortRegistration};
 use sidekicks_store::credential_store::service::KeychainService;
 use sidekicks_workspace::clone::service::CloneAttachedListener;
@@ -595,6 +594,7 @@ pub(crate) async fn register_method_inputs(
         recovery,
         restart_settle,
     } = build_recovery_services(RecoveryServiceStart {
+        preview: Arc::downgrade(&browser),
         messages: Arc::clone(&session_messages),
         database,
         reads: &reads,

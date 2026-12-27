@@ -4,7 +4,7 @@
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use sidekicks_contracts::preview::staging::PREVIEW_STAGING_FREE_SPACE_FLOOR_BYTES;
 use sidekicks_contracts::session::id::SessionId;
@@ -26,9 +26,10 @@ pub struct Staging(Arc<Incoming>);
 
 struct Incoming {
     data: PathBuf,
+    root: PathBuf,
+    queue: super::delivery::Queue,
     path: PathBuf,
     held: HeldFolder,
-    folders: Mutex<()>,
 }
 
 impl Staging {
@@ -69,12 +70,23 @@ impl Staging {
             held.require_named_entry(&path)?;
             Ok(Self(Arc::new(Incoming {
                 data,
+                queue: super::delivery::Queue::open(&root)?,
+                root,
                 path,
                 held,
-                folders: Mutex::new(()),
             })))
         })
         .await?
+    }
+
+    /// Shared across page hosts and device subscriptions.
+    pub(crate) fn queue(&self) -> &super::delivery::Queue {
+        &self.0.queue
+    }
+
+    /// Parent of both this generation and retained receipts.
+    pub(crate) fn root(&self) -> &Path {
+        &self.0.root
     }
 
     /// Chromium writes each item directly under this folder's random file id.
@@ -106,10 +118,16 @@ impl Staging {
         id: &str,
         session: SessionId,
         name: String,
+        ended: &tokio_util::sync::CancellationToken,
     ) -> Result<PathBuf> {
+        let ended = ended.clone();
         let incoming = Arc::clone(&self.0);
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || {
+            let _commit = lock(&incoming.queue.last);
+            if ended.is_cancelled() {
+                return Err(Refusal::NoSession.into());
+            }
             let source = incoming.path.join(&id);
             let (_original, facts) = incoming
                 .held
@@ -129,14 +147,10 @@ impl Staging {
                 "download".to_owned()
             };
             let session_folder = incoming.path.join(session.text().as_str());
-            // Don't let a concurrent completion remove the empty session folder
-            // between selecting it and giving this transfer a child.
-            let folders = lock(&incoming.folders);
             create_missing_private_folders(&session_folder)?;
             let parent = HeldFolder::open_stored(&incoming.path, &session_folder)?;
             let file_folder = session_folder.join(&id);
             let file = parent.create_held_private_child(&session_folder, id.as_ref())?;
-            drop(folders);
             let staged = file_folder.join("download");
             let published = (|| -> Result<PathBuf> {
                 fs::rename(&source, &staged)?;
@@ -162,18 +176,6 @@ impl Staging {
                 tracing::warn!(
                     error = &error as &dyn std::error::Error,
                     "Couldn't remove a staged download"
-                );
-            }
-            let _folders = lock(&incoming.folders);
-            if let Err(error) = parent.remove_empty(&session_folder)
-                && !matches!(
-                    error.kind(),
-                    ErrorKind::DirectoryNotEmpty | ErrorKind::NotFound
-                )
-            {
-                tracing::debug!(
-                    error = &error as &dyn std::error::Error,
-                    "Couldn't release a download folder"
                 );
             }
             published

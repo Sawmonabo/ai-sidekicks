@@ -41,6 +41,10 @@ use crate::daemon::process::stored_data::{
 /// What the recovery services are built from: the handles the start keeps using afterward, lent,
 /// and the ones the recovery pass takes, owned.
 pub(super) struct RecoveryServiceStart<'start> {
+    /// The page owner retires a session's active downloads and held saves during purge.
+    pub(super) preview: std::sync::Weak<
+        sidekicks_browser::host::Browser<crate::ipc::local_gateway::page_host::PageHostRole>,
+    >,
     /// Settles undelivered messages before a purge removes their source events.
     pub(super) messages: Arc<crate::orchestration::session_messages::SessionMessageService>,
     /// The open database file.
@@ -108,6 +112,7 @@ pub(super) fn build_recovery_services(
 ) -> Result<RecoveryServices, MethodInputsError> {
     let RecoveryServiceStart {
         messages,
+        preview,
         database,
         reads,
         writer,
@@ -165,6 +170,7 @@ pub(super) fn build_recovery_services(
         })) as Arc<dyn ResumedRunsIngress>)?;
     let stored = build_stored_data_methods(StoredDataMethodsStart {
         messages,
+        preview,
         database,
         repo,
         data_folder,

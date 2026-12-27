@@ -35,6 +35,10 @@ use crate::data_acts::purge::{SessionPurge, SessionPurgeDeps};
 /// What the stored data's methods are built from: the services the start has built, and the two
 /// recovery services the start's recovery pass shares with damaged history.
 pub(crate) struct StoredDataMethodsStart<'start> {
+    /// The page owner retires a session's active downloads and held saves during purge.
+    pub(crate) preview: std::sync::Weak<
+        sidekicks_browser::host::Browser<crate::ipc::local_gateway::page_host::PageHostRole>,
+    >,
     /// Settles undelivered messages before a purge removes their source events.
     pub(crate) messages: Arc<crate::orchestration::session_messages::SessionMessageService>,
     /// The open database file.
@@ -93,6 +97,7 @@ pub(crate) struct StoredDataMethods {
 pub(crate) fn build_stored_data_methods(start: StoredDataMethodsStart<'_>) -> StoredDataMethods {
     let StoredDataMethodsStart {
         messages,
+        preview,
         database,
         repo,
         data_folder,
@@ -115,6 +120,7 @@ pub(crate) fn build_stored_data_methods(start: StoredDataMethodsStart<'_>) -> St
     } = start;
     let purge = Arc::new(SessionPurge::new(SessionPurgeDeps {
         messages: Arc::downgrade(&messages),
+        preview,
         writer: Arc::clone(&database.writer),
         reads: Arc::clone(&database.pool),
         event_log: Arc::clone(&database.event_log),

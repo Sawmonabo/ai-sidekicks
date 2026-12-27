@@ -49,6 +49,7 @@ impl<L: PageLink + 'static> Browser<L> {
         navigating: bool,
         admission: Option<&Admission<'_>>,
     ) -> Result<Option<Prepared>> {
+        session.check_active()?;
         let id = &tab.page_id;
         let owner = self.inner.relay.link.transport_id();
         let lifetime = self.inner.relay.link.page_lifetime(owner)?;
@@ -129,7 +130,9 @@ impl<L: PageLink + 'static> Browser<L> {
         };
         let ready = async {
             let page = &prepared.view.page;
-            page.input_owner().session.get_or_init(|| session.id);
+            page.input_owner()
+                .files
+                .attach(self.staging(), Some(session.id), id);
             page.commands(admission)
                 .prepare_display(tab.zoom_factor)
                 .await?;
@@ -241,6 +244,7 @@ impl<L: PageLink + 'static> Browser<L> {
         view: &LivePage,
         admission: Option<&Admission<'_>>,
     ) -> Result<()> {
+        crate::choosers::picker::release(&view.page).await;
         if let Some(owner) = view.owner {
             if !view.page.connection.closed() && Some(owner) == self.inner.relay.link.transport_id()
             {

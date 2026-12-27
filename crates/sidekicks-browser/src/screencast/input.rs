@@ -36,7 +36,8 @@ pub(crate) struct DeviceInput {
     pub(crate) viewer: super::Viewer,
     /// The id the calling device gets back.
     pub(crate) message_id: PreviewInputMessageId,
-    pub(super) watching: Weak<Watching>,
+    /// The exact subscription which issued this input.
+    pub(crate) watching: Weak<Watching>,
     cancel: CancellationToken,
     pub(super) geometry: Geometry,
     pub(super) trigger: Option<Trigger>,

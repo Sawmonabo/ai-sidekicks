@@ -74,6 +74,10 @@ export class PreviewPages implements BrowserPlacementBridge {
           return;
         }
         const messageId = page.debugger.relayed;
+        if (messageId === undefined && page.streamedSignIn) {
+          event.preventDefault();
+          return;
+        }
         if (messageId === undefined) {
           item.once("done", page.holdDownload());
           item.setSaveDialogOptions({ title: "Save download", defaultPath: item.getFilename() });

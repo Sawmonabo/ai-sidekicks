@@ -54,6 +54,17 @@ struct SignIn {
 }
 
 impl SiteData {
+    /// Only active sign-ins for the authenticated connection may own a temporary upload.
+    pub(crate) async fn sign_ins_of(&self, viewer: &Viewer) -> Vec<Arc<Mutex<Option<Page>>>> {
+        self.sign_ins
+            .lock()
+            .await
+            .values()
+            .filter(|entry| entry.viewer.as_ref() == Some(viewer))
+            .map(|entry| Arc::clone(&entry.page))
+            .collect()
+    }
+
     /// Never look up a sessionless view by page id alone.
     pub(crate) async fn sign_in(
         &self,
@@ -589,6 +600,9 @@ impl<L: PageLink + 'static> Browser<L> {
             page.headless = Some(crate::host::viewport::Headless::default());
             page
         };
+        page.input_owner()
+            .files
+            .attach(self.staging(), None, &page_id);
         let debugger = page.connection.lifetime();
         let closed = CancellationToken::new();
         let entry = Arc::new(Mutex::new(Some(page)));
@@ -654,6 +668,8 @@ impl<L: PageLink + 'static> Browser<L> {
         if let Some(entry) = entry {
             entry.closed.cancel();
             if let Some(page) = entry.page.lock().await.take() {
+                crate::choosers::picker::release(&page).await;
+                let cleanup = self.staging().end_sign_in(id).await;
                 if let Some(owner) = entry.owner {
                     if self.inner.relay.link.transport_id() == Some(owner) {
                         self.inner.relay.close_sign_in(owner, id.clone()).await?;
@@ -663,6 +679,7 @@ impl<L: PageLink + 'static> Browser<L> {
                         .call(None, "Target.closeTarget", json!({"targetId":page.target}))
                         .await?;
                 }
+                cleanup?;
             }
         }
         Ok(PreviewPageCloseResponse {

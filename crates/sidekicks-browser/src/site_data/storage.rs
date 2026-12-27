@@ -124,6 +124,13 @@ async fn transfer(source: &Inspector, target: &Inspector, visits: &Visits) -> Re
     for (origin, _) in visits {
         let origin = origin.as_str();
         let mut saved = source.storage(origin, None).await?;
+        if let Some(databases) = saved["indexedDB"].as_array_mut() {
+            databases.retain(|db| {
+                !db["name"]
+                    .as_str()
+                    .is_some_and(crate::choosers::picker::transient_database)
+            });
+        }
         if saved["localStorage"].as_array().is_none_or(Vec::is_empty)
             && saved["indexedDB"].as_array().is_none_or(Vec::is_empty)
         {

@@ -71,14 +71,17 @@ impl<L: PageLink + 'static> Browser<L> {
             let page = self
                 .ensure(&session, &mut live, tab, None, false, None)
                 .await?;
-            page.events().cast.subscribe(viewer, request, host).await
+            page.events()
+                .cast
+                .subscribe(viewer, request, host, self.staging())
+                .await
         } else {
             let entry = self.inner.data.sign_in(id, &viewer).await?;
             let page = entry.lock().await;
             let page = page.as_ref().ok_or(Refusal::NoPage)?;
             page.events()
                 .cast
-                .subscribe(viewer, request, page.connection.lifetime())
+                .subscribe(viewer, request, page.connection.lifetime(), self.staging())
                 .await
         }
     }

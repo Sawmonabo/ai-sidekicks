@@ -36,7 +36,7 @@ impl Feed for Pictures {
             if gate.ready().await.is_err() {
                 return Ok(None);
             }
-            Ok(self.0.next().await)
+            self.0.next().await.map_err(failure)
         }
         .boxed()
     }

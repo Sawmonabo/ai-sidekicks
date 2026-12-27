@@ -1,5 +1,6 @@
 //! Preview's session tabs, browser preferences and connection-bound desktop reports.
 
+mod files;
 pub(crate) mod marks;
 mod screencast;
 
@@ -77,6 +78,8 @@ pub(crate) fn register(
     registry: &mut MethodRegistryBuilder,
     browser: Arc<Browser<PageHostRole>>,
     host: Arc<PageHostRole>,
+    attachments: Arc<dyn sidekicks_provider::driver::attachments::AttachmentResolver>,
+    pipeline: Arc<sidekicks_artifact::validation::ArtifactPipeline>,
 ) -> Result<(), RegistrationError> {
     let lists = Arc::clone(&browser);
     registry.register_subscription::<PreviewPageSubscribe, _>(
@@ -133,6 +136,7 @@ pub(crate) fn register(
     method!(BrowserChromiumFetch, fetch, _request);
     method!(BrowserSiteDataList, sites, _request);
     screencast::register(registry, &browser)?;
+    files::register(registry, &browser, attachments, pipeline)?;
     method!(BrowserCookieClear, clear_cookies, request, request);
     method!(BrowserSiteDataForget, forget, request, request);
     method!(BrowserSiteDataClear, clear, _request);

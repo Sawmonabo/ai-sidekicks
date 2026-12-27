@@ -1,12 +1,11 @@
 //! The page lock admits one tool at a time. A download started during its inputs
 //! keeps its own reply channel, even after the lock passes to a later action.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use sidekicks_contracts::preview::screencast::PreviewInputMessageId;
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
 
@@ -35,10 +34,14 @@ struct Last {
 /// Kept by one live target. Child frames share this same page owner.
 #[derive(Default)]
 pub(crate) struct Owner {
-    /// No session for a temporary login or site-data page.
-    pub(crate) session: OnceLock<SessionId>,
     /// Paused or writing items reported by the native debugger's host.
     pub(crate) desktop: crate::saves::Desktop,
+    /// Chooser awaiting a reply, and files belonging to this document.
+    pub(crate) files: crate::choosers::Files,
+    /// Shared with the page's child frames and dedicated workers.
+    pub(crate) pickers: crate::choosers::picker::Pickers,
+    // Main's report can cross a later input from another device in flight.
+    relayed: Mutex<VecDeque<DeviceInput>>,
     active: Mutex<Option<Inputs>>,
     last: Mutex<Last>,
 }
@@ -60,6 +63,13 @@ impl Owner {
         }) {
             last.menu = None;
             last.trigger = device.filter(|input| input.is_trigger()).cloned();
+        }
+        if let Some(device) = device {
+            let mut recent = lock(&self.relayed);
+            if recent.len() == 64 {
+                recent.pop_front();
+            }
+            recent.push_back(device.clone());
         }
         last.device = device.cloned();
         last.agent = device.is_none();
@@ -88,11 +98,14 @@ impl Owner {
 
     /// Keep the original input after a disconnect. A delayed download belongs to its device.
     pub(crate) fn device(&self, message: Option<&PreviewInputMessageId>) -> Option<DeviceInput> {
-        lock(&self.last)
-            .device
-            .as_ref()
-            .filter(|device| message.is_none_or(|id| id == &device.message_id))
-            .cloned()
+        if let Some(id) = message {
+            return lock(&self.relayed)
+                .iter()
+                .rev()
+                .find(|input| &input.message_id == id)
+                .cloned();
+        }
+        lock(&self.last).device.clone()
     }
 
     /// A paired release can arrive ahead of main's report on a different IPC lane.

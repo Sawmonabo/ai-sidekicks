@@ -253,6 +253,7 @@ impl Snapshots {
         connection: &crate::cdp::Connection,
         session: &str,
         root: Option<&crate::tools::events::Events>,
+        owner: &Arc<crate::input_owner::Owner>,
     ) -> Result<()> {
         if root.is_none() {
             connection
@@ -271,8 +272,10 @@ impl Snapshots {
             .await?;
         connection.call(Some(session), "Page.addScriptToEvaluateOnNewDocument",
             json!({"source": crate::screencast::menu::LISTENER, "worldName":WORLD,"runImmediately":true})).await?;
+        crate::choosers::picker::install(connection, session, false, connection.headless(), owner)
+            .await?;
         connection.call(Some(session),"Target.setAutoAttach",json!({
-            "autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"iframe"}]
+            "autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"iframe"},{"type":"worker"}]
         })).await?;
         Ok(())
     }

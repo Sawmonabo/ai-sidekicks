@@ -72,6 +72,7 @@ use crate::validation::{
 };
 
 pub(crate) mod in_process;
+pub mod temporary;
 
 /// Keep retries across transports, never across devices or a new enrollment.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -90,6 +91,7 @@ struct StartRecord {
 }
 
 /// What a stream has written so far; taken out while a chunk is written on the blocking pool.
+#[derive(Default)]
 struct StreamProgress {
     content_hash: Sha256,
     utf8: Utf8Check,
@@ -274,14 +276,7 @@ impl ArtifactIngestService {
                 upload,
                 opened_at: self.clock.now(),
                 spool_path,
-                progress: Some(StreamProgress {
-                    content_hash: Sha256::new(),
-                    utf8: Utf8Check::default(),
-                    leading_bytes: Vec::new(),
-                    next_sequence_number: 0,
-                    received_bytes: 0,
-                    last_chunk_digest: None,
-                }),
+                progress: Some(StreamProgress::default()),
             })),
         );
         Ok(ArtifactIngestStartResponse {
@@ -353,21 +348,14 @@ impl ArtifactIngestService {
                 .set_remaining_bytes(stream.declared_size_bytes - received_bytes);
             stream.progress = Some(progress);
         }
-        let failure: ArtifactError = match outcome {
-            ChunkOutcome::Appended | ChunkOutcome::ResentLast => {
-                return Ok(ArtifactIngestWriteResponse {
-                    ingest_id: request.ingest_id,
-                    received_bytes: SafeInt::new(received_bytes)
-                        .expect("a stream holds no more than its declared safe size"),
-                });
-            }
-            ChunkOutcome::SequenceBroken => {
-                ingest_stream_invalid(&ingest_id, IngestStreamInvalidReason::SequenceBroken).into()
-            }
-            ChunkOutcome::PastDeclared => {
-                artifact_too_large_past_declared(file_name.as_str(), declared_size_bytes).into()
-            }
-            ChunkOutcome::Failed(failure) => failure.into(),
+        let failure = match outcome.reply(
+            request.ingest_id,
+            received_bytes,
+            file_name.as_str(),
+            declared_size_bytes,
+        ) {
+            Ok(reply) => return Ok(reply),
+            Err(error) => error,
         };
         Err(self.end_with(&ingest_id, failure).await)
     }
@@ -727,6 +715,35 @@ impl Registry {
         let stream = self.streams.remove(ingest_id)?;
         self.start_keys.remove(stream.start_key());
         Some(stream)
+    }
+}
+
+impl ChunkOutcome {
+    fn reply(
+        self,
+        ingest_id: NonEmptyText,
+        received_bytes: u64,
+        file_name: &str,
+        declared_size_bytes: u64,
+    ) -> Result<ArtifactIngestWriteResponse, ArtifactError> {
+        Err(match self {
+            ChunkOutcome::Appended | ChunkOutcome::ResentLast => {
+                return Ok(ArtifactIngestWriteResponse {
+                    ingest_id,
+                    received_bytes: SafeInt::new(received_bytes)
+                        .expect("a stream holds no more than its declared safe size"),
+                });
+            }
+            ChunkOutcome::SequenceBroken => ingest_stream_invalid(
+                ingest_id.as_str(),
+                IngestStreamInvalidReason::SequenceBroken,
+            )
+            .into(),
+            ChunkOutcome::PastDeclared => {
+                artifact_too_large_past_declared(file_name, declared_size_bytes).into()
+            }
+            ChunkOutcome::Failed(failure) => failure.into(),
+        })
     }
 }
 

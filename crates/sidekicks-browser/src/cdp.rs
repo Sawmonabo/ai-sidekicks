@@ -208,7 +208,12 @@ impl Routing {
             if method == "Page.frameNavigated" {
                 load.input.dismiss();
             }
-            if method == "Target.attachedToTarget" && params["targetInfo"]["type"] == "iframe" {
+            let child_attached = method == "Target.attachedToTarget"
+                && matches!(
+                    params["targetInfo"]["type"].as_str(),
+                    Some("iframe" | "worker")
+                );
+            if child_attached {
                 let child = field(&params, "sessionId")?;
                 lock(&self.loads).insert(child.to_owned(), Arc::downgrade(&load));
             } else if method == "Target.detachedFromTarget"
@@ -231,17 +236,31 @@ impl Routing {
             ) {
                 load.snapshots.observe(session, method, &params);
             }
-            if method == "Target.attachedToTarget"
-                && params["targetInfo"]["type"] == "iframe"
-                && let Some(connection) = load.connection.upgrade()
+            if let Some(connection) = load.connection.upgrade()
+                && crate::choosers::observe(&connection, session, method, &params, &load.input)?
             {
+                return Ok(());
+            }
+            if child_attached && let Some(connection) = load.connection.upgrade() {
+                let worker = params["targetInfo"]["type"] == "worker";
                 let child = field(&params, "sessionId")?.to_owned();
                 let signals = Arc::clone(&load);
                 tokio::spawn(async move {
-                    let installed = signals
-                        .snapshots
-                        .prepare_session(&connection, &child, None)
-                        .await;
+                    let installed = if worker {
+                        crate::choosers::picker::install(
+                            &connection,
+                            &child,
+                            true,
+                            connection.headless(),
+                            &signals.input,
+                        )
+                        .await
+                    } else {
+                        signals
+                            .snapshots
+                            .prepare_session(&connection, &child, None, &signals.input)
+                            .await
+                    };
                     // A failed or racing setup must never strand a frame at startup.
                     let resumed = connection
                         .call(Some(&child), "Runtime.runIfWaitingForDebugger", json!({}))
@@ -459,10 +478,29 @@ impl Connection {
         params: Value,
         device: &DeviceInput,
     ) -> Result<Value> {
+        self.device_checked(session, method, params, device, || Ok(()))
+            .await
+    }
+
+    /// A chooser reply additionally checks the originating execution context at dispatch.
+    pub(crate) async fn device_checked(
+        &self,
+        session: &str,
+        method: &str,
+        params: Value,
+        device: &DeviceInput,
+        accepted: impl FnOnce() -> Result<()> + Send,
+    ) -> Result<Value> {
         self.dispatch(Some(session), method, params, None, Some(device), || {
-            device.check()
+            device.check()?;
+            accepted()
         })
         .await
+    }
+
+    /// Only the pipe owns the browser-wide download stream.
+    pub(crate) fn headless(&self) -> bool {
+        self.routing.downloads.get().is_some()
     }
 
     async fn dispatch(
@@ -575,7 +613,7 @@ impl Connection {
         page.send("Page.setLifecycleEventsEnabled", json!({"enabled":true}))
             .await?;
         page.snapshots()
-            .prepare_session(self, &page.session, Some(page.events()))
+            .prepare_session(self, &page.session, Some(page.events()), page.input_owner())
             .await?;
         Ok(page)
     }
@@ -637,6 +675,7 @@ pub(crate) struct Page {
 impl Drop for Page {
     fn drop(&mut self) {
         self.load.events.cast.end();
+        self.input_owner().files.closed();
         let owner = Arc::downgrade(&self.load);
         lock(&self.connection.routing.loads).retain(|_, entry| !entry.ptr_eq(&owner));
     }

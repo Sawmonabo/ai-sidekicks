@@ -31,7 +31,13 @@ pub(super) async fn register(
         Arc::clone(&start.database.pool),
         Arc::clone(&start.database.writer),
     ));
-    crate::ipc::handlers::preview::register(builder, Arc::clone(&browser), page_host)?;
+    crate::ipc::handlers::preview::register(
+        builder,
+        Arc::clone(&browser),
+        page_host,
+        start.artifacts.attachments.clone(),
+        Arc::clone(&start.artifacts.pipeline),
+    )?;
     let ports = SharedPorts::open(
         &start.database.pool,
         Arc::clone(&start.database.writer),

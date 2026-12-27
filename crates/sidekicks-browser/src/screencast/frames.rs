@@ -2,7 +2,7 @@
 //! acknowledgment of it, or its replacement, returns that credit exactly once. Each viewer
 //! independently has at most one picture in flight, and never retains its bytes while waiting.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -16,19 +16,22 @@ use sidekicks_contracts::jsonrpc::framing::MAX_ONE_ATTACHMENT_BYTES;
 use sidekicks_contracts::preview::marks::PreviewPoint;
 use sidekicks_contracts::preview::page::PreviewPageId;
 use sidekicks_contracts::preview::screencast::{
-    PreviewScreencastAcknowledgmentToken as Token, PreviewScreencastElement as Element,
-    PreviewScreencastFrameMetadata as Metadata, PreviewScreencastSubscribeRequest,
+    PreviewInputMessageId, PreviewScreencastAcknowledgmentToken as Token,
+    PreviewScreencastElement as Element, PreviewScreencastFrameMetadata as Metadata,
+    PreviewScreencastSubscribeRequest,
 };
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::attachment::Bytes;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::number::Number;
 use sidekicks_std::mutex_lock::lock;
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::Viewer;
 use crate::cdp::{Connection, Result};
 use crate::pages::Refusal;
+use crate::saves::Staging;
 
 /// The view points per frame pixel and where the page begins inside the host's view.
 #[derive(Clone, Copy)]
@@ -78,15 +81,18 @@ struct Delivery {
     pending: Option<(Token, Geometry)>,
     shown: Option<Geometry>,
     menu: Option<Element>,
+    files: VecDeque<Element>,
 }
 
 /// A single subscription. Replacing even the same viewer retires its old delivery and menu.
 pub(crate) struct Watching {
-    pub(super) viewer: Viewer,
+    /// Authority proven on the channel.
+    pub(crate) viewer: Viewer,
     size: (i64, i64),
     delivery: Mutex<Delivery>,
     ready: Notify,
-    pub(super) ended: CancellationToken,
+    /// Canceled on close, replacement and disconnect.
+    pub(crate) ended: CancellationToken,
 }
 
 /// Holds this page open until the subscription is dropped or its host disappears.
@@ -95,6 +101,10 @@ pub struct Subscription {
     cast: Arc<Cast>,
     watching: Arc<Watching>,
     debugger: CancellationToken,
+    staging: Staging,
+    session: Option<SessionId>,
+    files: watch::Receiver<()>,
+    prefer_file: bool,
 }
 
 impl Cast {
@@ -127,6 +137,7 @@ impl Cast {
         viewer: Viewer,
         request: PreviewScreencastSubscribeRequest,
         lifetime: CancellationToken,
+        staging: &Staging,
     ) -> Result<Subscription> {
         let debugger = self.connection.upgrade().ok_or(Refusal::NoPage)?.lifetime();
         let watching = Arc::new(Watching {
@@ -152,6 +163,10 @@ impl Cast {
         }
         let subscription = Subscription {
             debugger,
+            files: staging.queue().changes(),
+            staging: staging.clone(),
+            session: request.session_id,
+            prefer_file: false,
             page: request.page_id,
             watching,
             cast: Arc::clone(self),
@@ -277,7 +292,33 @@ impl Cast {
 }
 
 impl Watching {
-    pub(super) fn check(&self) -> Result<()> {
+    /// Release an outstanding read after new device credit arrives.
+    pub(crate) fn wake(&self) {
+        self.ready.notify_one();
+    }
+
+    /// File prompts and disk refusals do not need frame credit.
+    pub(crate) fn file_event(&self, event: Element) -> Result<()> {
+        self.check()?;
+        let mut delivery = lock(&self.delivery);
+        if delivery.files.len() >= 64 {
+            self.ended.cancel();
+            return Err(Refusal::NoPage.into());
+        }
+        delivery.files.push_back(event);
+        self.wake();
+        Ok(())
+    }
+
+    /// Navigation can retire an input before the feed has credit for its question.
+    pub(crate) fn withdraw_chooser(&self, id: &PreviewInputMessageId) {
+        lock(&self.delivery).files.retain(
+            |event| !matches!(event, Element::FileChooser {message_id,..} if message_id == id),
+        );
+    }
+
+    /// Reject a disconnected or superseded viewer.
+    pub(crate) fn check(&self) -> Result<()> {
         if self.ended.is_cancelled() {
             return Err(Refusal::NoPage.into());
         }
@@ -300,18 +341,41 @@ impl Watching {
 
 impl Subscription {
     /// Pull only with channel credit. The feed skips superseded frames while awaiting an ack.
-    pub async fn next(&mut self) -> Option<Element> {
+    pub async fn next(&mut self) -> Result<Option<Element>> {
         loop {
             if self.debugger.is_cancelled() || self.watching.ended.is_cancelled() {
-                return None;
+                return Ok(None);
+            }
+            if !self.prefer_file
+                && let Some(element) = self.take()
+            {
+                self.prefer_file = true;
+                return Ok(Some(element));
+            }
+            self.prefer_file = false;
+            self.files.borrow_and_update();
+            if let Some(file) = self
+                .staging
+                .queue()
+                .next(
+                    self.staging.root(),
+                    &self.watching,
+                    self.session,
+                    &self.page,
+                )
+                .await?
+            {
+                return Ok(Some(file));
             }
             if let Some(element) = self.take() {
-                return Some(element);
+                self.prefer_file = true;
+                return Ok(Some(element));
             }
             tokio::select! {
                 () = self.watching.ready.notified() => {},
-                () = self.watching.ended.cancelled() => return None,
-                () = self.debugger.cancelled() => return None,
+                _ = self.files.changed() => {},
+                () = self.watching.ended.cancelled() => return Ok(None),
+                () = self.debugger.cancelled() => return Ok(None),
             }
         }
     }
@@ -319,6 +383,9 @@ impl Subscription {
     fn take(&self) -> Option<Element> {
         let state = lock(&self.cast.state);
         let mut delivery = lock(&self.watching.delivery);
+        if let Some(event) = delivery.files.pop_front() {
+            return Some(event);
+        }
         if let Some(menu) = delivery.menu.take() {
             return Some(menu);
         }
@@ -341,6 +408,7 @@ impl Subscription {
 impl Drop for Subscription {
     fn drop(&mut self) {
         self.watching.ended.cancel();
+        self.staging.queue().detached(&self.watching);
         let removed = {
             let mut state = lock(&self.cast.state);
             let key = &self.watching.viewer.peer;

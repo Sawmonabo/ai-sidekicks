@@ -24,6 +24,7 @@ use sidekicks_store::database::statement::{StatementBindings, WriteStatement, te
 use sidekicks_store::database::writer::DatabaseWriter;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, watch};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::cdp::{Commands, Page, Result, field};
@@ -67,6 +68,7 @@ pub(crate) struct LivePage {
 
 /// A session owns one serialized tab directory and its live page handles.
 pub(crate) struct Session {
+    retired: CancellationToken,
     /// Listeners and active local routes for the session.
     pub(crate) servers: crate::dev_servers::Servers,
     /// Network routes and offline emulation, shared only within this session.
@@ -83,6 +85,14 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    /// A delayed open cannot revive a session whose purge already holds its files.
+    pub(crate) fn check_active(&self) -> Result<()> {
+        if self.retired.is_cancelled() {
+            return Err(Refusal::NoSession.into());
+        }
+        Ok(())
+    }
+
     /// Copies the latest view without holding the receiver over an await.
     pub(crate) fn list(&self) -> PreviewPageListFrame {
         self.updates.borrow().clone()
@@ -91,6 +101,7 @@ impl Session {
 
 #[derive(Default)]
 struct CacheEntry {
+    retired: CancellationToken,
     session: OnceCell<Arc<Session>>,
 }
 
@@ -121,6 +132,13 @@ impl Store {
             .collect()
     }
 
+    /// Retire both an in-progress lookup and any loaded tab directory.
+    pub(crate) fn retire(&self, id: SessionId) -> Option<Arc<Session>> {
+        let entry = lock(&self.sessions).get(&id).cloned()?;
+        entry.retired.cancel();
+        entry.session.get().cloned()
+    }
+
     /// Lazily reads a session once and shares each concurrent first read.
     pub(crate) async fn session(&self, id: SessionId) -> Result<Arc<Session>> {
         let entry = {
@@ -138,23 +156,29 @@ impl Store {
             }
             Arc::clone(sessions.entry(id).or_default())
         };
-        entry
+        let session = entry
             .session
-            .get_or_try_init(|| self.load(id))
-            .await
-            .cloned()
+            .get_or_try_init(|| self.load(id, entry.retired.clone()))
+            .await?;
+        session.check_active()?;
+        Ok(Arc::clone(session))
     }
 
-    async fn load(&self, id: SessionId) -> Result<Arc<Session>> {
+    async fn load(&self, id: SessionId, retired: CancellationToken) -> Result<Arc<Session>> {
         let mut frame = self
             .pool
             .read(
                 ReadLength::Short,
                 move |connection| -> Result<PreviewPageListFrame> {
                     let (exists, stored): (bool, Option<String>) = connection.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1),
+                        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND state<>?2),
                     (SELECT frame FROM preview_pages WHERE session_id=?1)",
-                        [id.text().as_str()],
+                        [
+                            id.text().as_str(),
+                            <&'static str>::from(
+                                sidekicks_contracts::session::methods::SessionState::PurgeRequested,
+                            ),
+                        ],
                         |row| Ok((row.get(0)?, row.get(1)?)),
                     )?;
                     if !exists {
@@ -174,6 +198,7 @@ impl Store {
             page.released = true;
         }
         Ok(Arc::new(Session {
+            retired,
             servers: crate::dev_servers::Servers::default(),
             network: Arc::default(),
             id,
@@ -199,6 +224,7 @@ impl Store {
         session: &Session,
         mut frame: PreviewPageListFrame,
     ) -> Result<()> {
+        session.check_active()?;
         session.servers.retain(&mut frame);
         let written = icons::store(&mut frame)?;
         self.writer
