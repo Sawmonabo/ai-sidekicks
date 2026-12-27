@@ -20,6 +20,7 @@ use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, Callback
 use sidekicks_std::mutex_lock::lock;
 use tokio::time::timeout_at;
 
+use super::super::read::ReadError;
 use super::super::transcript::SessionReply;
 use super::{
     AgentToolError, Endpoint, RemoteControl, RemoteGrant, SessionToolExecutor, ToolResult,
@@ -382,7 +383,7 @@ impl Choice {
         &self,
         mut arguments: SessionReadArguments,
         standing: Option<&CallbackToolStanding>,
-    ) -> ToolResult<SessionReply> {
+    ) -> Result<SessionReply, ReadError> {
         let target = self.session.target;
         arguments.session =
             SessionReference::new(target.session_id.to_string()).map_err(AgentToolError::failed)?;
@@ -395,10 +396,11 @@ impl Choice {
         &self,
         request: &M::Params,
         standing: Option<&CallbackToolStanding>,
-    ) -> ToolResult<SessionReply> {
+    ) -> Result<SessionReply, ReadError> {
         match self.query::<M>(request, standing).await? {
             SessionPeerReply::Answer { words, display } => Ok(SessionReply { words, display }),
-            SessionPeerReply::Refused { words } => Err(AgentToolError::Refused(words)),
+            SessionPeerReply::Refused { words } => Err(AgentToolError::Refused(words).into()),
+            SessionPeerReply::PositionRefused { words } => Err(ReadError::Position(words)),
         }
     }
 

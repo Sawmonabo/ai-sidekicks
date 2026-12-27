@@ -5,6 +5,7 @@
 //! than a page, under a tag keyed by the tool-server key, so a cursor is taken only where it was
 //! handed out, at a later start of the daemon too.
 
+use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -23,8 +24,8 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::SessionEventReads;
 
 use super::{
-    READ_PAGE_MAX_BYTES, SessionReading, SessionReply, changed_files_text, is_patch_body,
-    message_text_of, page_cut,
+    READ_PAGE_MAX_BYTES, ReadError, SessionReading, SessionReply, changed_files_text,
+    is_patch_body, message_text_of, page_cut,
 };
 use crate::agent_tools::AgentToolError;
 
@@ -164,7 +165,7 @@ impl SessionReading<'_> {
         lines: Option<LineRange>,
         search: Option<&str>,
         cursor: Option<&PageCursor>,
-    ) -> Result<SessionReply, AgentToolError> {
+    ) -> Result<SessionReply, ReadError> {
         let from = match cursor {
             None => LineCursor {
                 line: 1,
@@ -176,7 +177,7 @@ impl SessionReading<'_> {
         if from.place == LinePlace::ChangedFiles {
             return self.read_changed_files(output, from.offset).await;
         }
-        let not_found = || AgentToolError::Refused(output_not_found(output, &self.name));
+        let not_found = || ReadError::Position(output_not_found(output, &self.name));
         let event;
         let (kind, payload) = if let Some(row) = &self.terminal_output {
             (row.kind.as_str(), &row.payload)
@@ -219,7 +220,7 @@ impl SessionReading<'_> {
         }
         let mut words = page.lines.join("\n");
         let display = match page.display {
-            Some(text) if text.is_empty() => empty().into(),
+            Some(text) if text.is_empty() => "Session details".into(),
             Some(text) => text,
             None => words.clone(),
         };
@@ -240,8 +241,8 @@ impl SessionReading<'_> {
         lines: Option<LineRange>,
         search: Option<&str>,
         tool: Option<&NestedToolText>,
-    ) -> Result<NumberedPage, AgentToolError> {
-        let not_found = || AgentToolError::Refused(output_not_found(output, &self.name));
+    ) -> Result<NumberedPage, ReadError> {
+        let not_found = || ReadError::Position(output_not_found(output, &self.name));
         let (first, last) = match lines {
             None => (1, u64::MAX),
             Some(LineRange::Span { first, last }) => (first.get(), last.get()),
@@ -256,12 +257,13 @@ impl SessionReading<'_> {
         };
         let mut pieces: Vec<String> = Vec::new();
         let mut display = tool.map(|_| String::new());
-        // A heading or status is a replacement for the source row. Its
-        // characters never share the byte positions of the original JSON.
-        let mut summary = match tool {
-            Some(NestedToolText::Display(text)) => Some((1_u64..).zip(text.lines())),
-            _ => None,
+        // A presentation with no recorded correspondence can only share
+        // complete literal lines with a partial selection.
+        let visible_lines = match tool {
+            Some(NestedToolText::Display(text)) => text.lines().collect::<HashSet<_>>(),
+            _ => HashSet::new(),
         };
+        let mut shown_item = None;
         let mut length = 0;
         let mut goes_on_at: Option<LineCursor> = None;
         // Takes one numbered line, or the page of a line that holds the search, answering whether
@@ -291,7 +293,7 @@ impl SessionReading<'_> {
             pieces.push(format!("{label}{text}"));
             if let Some(display) = &mut display {
                 match tool {
-                    Some(NestedToolText::Answer { start }) => {
+                    Some(NestedToolText::Answer { start, .. }) => {
                         let skip = start.saturating_sub(line.start);
                         if let Ok(skip) = usize::try_from(skip)
                             && let Some(visible) = text.get(skip..)
@@ -301,14 +303,26 @@ impl SessionReading<'_> {
                             append_visible(display, &label, visible);
                         }
                     }
-                    Some(NestedToolText::Display(_)) if !line.is_continued => {
-                        if let Some((_, visible)) = summary
-                            .as_mut()
-                            .and_then(|lines| lines.find(|(number, _)| *number == line.number))
-                            && search.is_none_or(|term| visible.contains(term))
+                    Some(NestedToolText::Items { body, items, .. }) => {
+                        let index =
+                            items.partition_point(|item| item.last_line.get() < line.number);
+                        if shown_item != Some(index)
+                            && let Some(item) = items.get(index)
+                            && item.first_line.get() <= line.number
+                            && let Ok(start) = usize::try_from(item.start.get())
+                            && let Ok(end) = usize::try_from(item.end.get())
+                            && let Some(visible) = body.get(start..end)
                         {
+                            shown_item = Some(index);
                             append_visible(display, &label, visible);
                         }
+                    }
+                    Some(NestedToolText::Display(_))
+                        if !line.is_continued
+                            && shown == line.text.len()
+                            && visible_lines.contains(text) =>
+                    {
+                        append_visible(display, &label, text);
                     }
                     _ => {}
                 }
@@ -345,14 +359,9 @@ impl SessionReading<'_> {
             && lines.is_none()
             && search.is_none()
             && goes_on_at.is_none()
-            && let (Some(remaining), Some(display)) = (summary, &mut display)
+            && let Some(NestedToolText::Display(text)) = tool
         {
-            for (number, visible) in remaining {
-                if display.len() >= READ_PAGE_MAX_BYTES {
-                    break;
-                }
-                append_visible(display, &line_label(number, false), visible);
-            }
+            display = Some(text[..text.floor_char_boundary(READ_PAGE_MAX_BYTES)].to_owned());
         }
         Ok(NumberedPage {
             lines: pieces,
@@ -389,8 +398,8 @@ impl SessionReading<'_> {
         &self,
         output: &str,
         offset: u64,
-    ) -> Result<SessionReply, AgentToolError> {
-        let not_found = || AgentToolError::Refused(output_not_found(output, &self.name));
+    ) -> Result<SessionReply, ReadError> {
+        let not_found = || ReadError::Position(output_not_found(output, &self.name));
         let changed = if let Some(row) = &self.terminal_output {
             changed_files_text(row.kind.as_str(), &row.payload)?
         } else {
@@ -500,8 +509,8 @@ impl SessionReading<'_> {
     }
 
     // Where a cursor handed out for `output` goes on; refused for any other text.
-    fn read_line_cursor(&self, output: &str, cursor: &str) -> Result<LineCursor, AgentToolError> {
-        let refused = || AgentToolError::Refused(position_unknown(cursor, &self.name));
+    fn read_line_cursor(&self, output: &str, cursor: &str) -> Result<LineCursor, ReadError> {
+        let refused = || ReadError::Position(position_unknown(cursor, &self.name));
         let (from, tag) = parse_line_cursor(cursor).ok_or_else(refused)?;
         // `blake3::Hash` compares in constant time.
         if self.line_cursor_tag(output, &from) != tag {

@@ -199,6 +199,7 @@ impl SessionToolExecutor {
             SessionPeerStartResponse::Created {
                 target,
                 name,
+                label,
                 provider,
                 model,
                 project,
@@ -222,7 +223,7 @@ impl SessionToolExecutor {
                         LevelOrigin::CopiedSession { name }
                     }),
                 };
-                let label = address(&started.id, &started.name);
+                let label = address(&started.id, &label);
                 (started.to_string(), Ok((target, label, *opening)))
             }
         };
@@ -423,6 +424,7 @@ impl SessionToolExecutor {
         Ok(SessionPeerStartResponse::Created {
             target: target.peer_target().ok_or_else(unavailable)?,
             name: result.name,
+            label: started.label,
             provider: result.provider,
             model: result.model,
             project: result.project,

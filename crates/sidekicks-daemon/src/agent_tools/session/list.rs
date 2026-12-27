@@ -16,6 +16,8 @@ use sidekicks_contracts::name_fold::fold_name;
 use sidekicks_contracts::session::controls::methods::TerminalProviderSessionState;
 use sidekicks_contracts::session::directory::SessionActivity;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::tool::{SessionOutputItem, SessionToolUpdatedPayload};
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::contract::params_and_results::StandaloneTerminalActivity;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::session_messages::target_unread_reason;
@@ -89,7 +91,7 @@ pub(crate) async fn list_sessions(
     caller: &SessionId,
     peers: super::remote::Reports,
     arguments: SessionListArguments,
-    row: Option<&mut sidekicks_contracts::session::tool::SessionToolUpdatedPayload>,
+    row: Option<&mut SessionToolUpdatedPayload>,
 ) -> Result<String, AgentToolError> {
     let is_archived = arguments.archived.unwrap_or(false);
     let group = arguments.group.map(|group| fold_name(group.as_str()));
@@ -120,49 +122,73 @@ pub(crate) async fn list_sessions(
     let empty = listed.iter().all(|line| line.is_calling_session)
         && unread.is_empty()
         && peers.unread.is_empty();
-    if let Some(row) = row {
-        if empty {
+    if empty {
+        if let Some(row) = row {
             row.result = Some("0 sessions".into());
             row.body = Some(EMPTY.to_owned());
-        } else {
-            show_sessions(row, listed.iter().map(|line| (line, None)));
         }
-    }
-    if empty {
         return Ok(EMPTY.to_owned());
     }
-    let lines: Vec<String> = listed
+    let lines = listed
         .iter()
-        .map(ToString::to_string)
-        .chain(unread_lines)
+        .map(|line| (line.to_string(), Some((line, None))))
+        .chain(unread_lines.map(|words| (words, None)))
         .collect();
-    Ok(lines.join("\n"))
+    Ok(show_sessions(row, lines))
 }
 
-/// One line per visible session, including the best match, when searched.
-pub(super) fn show_sessions<'a>(
-    row: &mut sidekicks_contracts::session::tool::SessionToolUpdatedPayload,
-    lines: impl Iterator<Item = (&'a SessionListLine, Option<&'a str>)> + Clone,
-) {
-    let mut counts = HashMap::new();
-    for (line, _) in lines.clone() {
-        *counts.entry(&line.name).or_insert(0usize) += 1;
-    }
-    let entries = lines
-        .map(|(line, detail)| {
-            let mut visible = line.transcript_line(counts[&line.name] > 1);
-            if let Some(words) = detail {
-                visible.push_str(" · ");
-                visible.push_str(words);
+/// Original text and the session it describes, if any, with its optional best match.
+pub(super) type Section<'a> = (String, Option<(&'a SessionListLine, Option<&'a str>)>);
+
+/// Pair each visible session with its original lines before adding the count or
+/// folding previews into a single entry. Metadata only advances the line number.
+pub(super) fn show_sessions(
+    row: Option<&mut SessionToolUpdatedPayload>,
+    sections: Vec<Section<'_>>,
+) -> String {
+    if let Some(row) = row {
+        let mut counts = HashMap::new();
+        for (_, entry) in &sections {
+            if let Some((line, _)) = entry {
+                *counts.entry(&line.name).or_insert(0usize) += 1;
             }
-            visible
-        })
-        .collect::<Vec<_>>();
-    row.result = Some(match entries.len() {
-        1 => "1 session".to_owned(),
-        n => format!("{n} sessions"),
-    });
-    row.body = Some(entries.join("\n"));
+        }
+        let mut body = String::new();
+        let mut items = Vec::new();
+        let mut first = 1;
+        for (words, entry) in &sections {
+            let last = first + words.matches('\n').count();
+            if let Some((line, detail)) = entry {
+                if !body.is_empty() {
+                    body.push('\n');
+                }
+                let start = body.len();
+                body.push_str(&line.transcript_line(counts[&line.name] > 1));
+                if let Some(words) = detail {
+                    body.push_str(" · ");
+                    body.push_str(words);
+                }
+                items.push(SessionOutputItem {
+                    first_line: SafeInt::from_usize(first),
+                    last_line: SafeInt::from_usize(last),
+                    start: SafeInt::from_usize(start),
+                    end: SafeInt::from_usize(body.len()),
+                });
+            }
+            first = last + 1;
+        }
+        row.result = Some(match items.len() {
+            1 => "1 session".to_owned(),
+            n => format!("{n} sessions"),
+        });
+        row.body = Some(body);
+        row.output_items = Some(items);
+    }
+    sections
+        .into_iter()
+        .map(|(words, _)| words)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 impl SessionLineReads {

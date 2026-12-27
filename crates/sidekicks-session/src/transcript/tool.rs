@@ -12,6 +12,7 @@ use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::SessionMessageState;
+use sidekicks_contracts::session::tool::SessionOutputItem;
 use sidekicks_contracts::transcript::row::TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE;
 use sidekicks_std::number::LocalNumberFormat;
 use sidekicks_store::database::sql_list::sql_list_of;
@@ -67,6 +68,8 @@ pub(crate) struct SessionText {
     subject: Option<String>,
     result: Option<String>,
     body: Option<String>,
+    output_items: Option<Vec<SessionOutputItem>>,
+    wait_answer_start: Option<usize>,
     #[serde(default)]
     failed: bool,
     progress: Option<Progress>,
@@ -92,11 +95,22 @@ struct Progress {
 pub enum NestedToolText {
     /// A presentation with no byte correspondence to the provider payload.
     Display(String),
+    /// A list or grouped search with a visible entry for each session.
+    Items {
+        /// The count above the entries.
+        summary: String,
+        /// Entries exactly as shown in the expanded row.
+        body: String,
+        /// Correspondence to the original lines, excluding headers and cursors.
+        items: Vec<SessionOutputItem>,
+    },
     /// A verified answer is a suffix of the original output. Keep the original
     /// line and cursor positions and omit the introduction.
     Answer {
         /// Byte offset of the answer in the original output.
         start: u64,
+        /// A settled call retains its visible heading on a read of the whole turn.
+        display: Option<String>,
     },
 }
 
@@ -478,6 +492,18 @@ impl SessionText {
         ))
     }
 
+    // A held wait includes a title in both presentations, but the provider
+    // and transcript use different introductions. Only the answer is shared.
+    fn wait_answer(&self) -> Option<String> {
+        let start = self.wait_answer_start?;
+        let mut answer = self.result.as_ref()?.get(start..)?.to_owned();
+        if let Some(rest) = &self.body {
+            answer.push('\n');
+            answer.push_str(rest);
+        }
+        Some(answer)
+    }
+
     /// Visible result and expanded body, preserving blank lines in the answer.
     pub(crate) fn output(mut self, numbers: Option<&LocalNumberFormat>) -> String {
         if let Some(progress) = self.progress
@@ -608,7 +634,7 @@ pub fn session_text(
                 let label = text_column(row, 0, |text| {
                     serde_json::from_str(&text).map_err(StoredJsonFault::from)
                 })?;
-                let ToolText::Session(call) = label else {
+                let ToolText::Session(mut call) = label else {
                     return Ok(None);
                 };
                 let kind: String = row.get(1)?;
@@ -630,7 +656,10 @@ pub fn session_text(
                             }
                         })?;
                     }
-                    return Ok(Some(NestedToolText::Answer { start }));
+                    return Ok(Some(NestedToolText::Answer {
+                        start,
+                        display: None,
+                    }));
                 }
                 if call.progress.is_none() && call.result.is_none() && call.body.is_none() {
                     return Ok(Some(NestedToolText::Display(with_subject(
@@ -638,18 +667,39 @@ pub fn session_text(
                         call.subject.as_deref().unwrap_or_default(),
                     ))));
                 }
-                let answered = kind == COMPLETED
-                    && call.word == "SessionAsk"
-                    && call.task_answer_start.is_none()
-                    && !call.failed;
+                if kind == COMPLETED
+                    && !call.failed
+                    && let Some(items) = call.output_items.take()
+                {
+                    return Ok(Some(NestedToolText::Items {
+                        summary: call.result.unwrap_or_default(),
+                        body: call.body.unwrap_or_default(),
+                        items,
+                    }));
+                }
+                // Options add a visible count and failures add a heading. Verify
+                // the literal reply before sharing protocol byte positions.
+                let question = call.word == "SessionAsk" && !call.failed;
+                let wait_answer = call.wait_answer();
+                let options = call.word == "SessionOptions" && !call.failed;
+                let failed = call.failed;
                 let display = call.output(None);
-                if answered
-                    && !display.is_empty()
+                let visible = if let Some(answer) = &wait_answer {
+                    answer.as_str()
+                } else if options || failed {
+                    display.split_once('\n').map_or("", |(_, body)| body)
+                } else {
+                    &display
+                };
+                if !visible.is_empty()
                     && row.get::<_, bool>(6)?
                     && let Some(body) = StoredBodyPlace::read(row, 2)?
-                    && let Some(start) = reply_start(reader, &body, &display)?
+                    && let Some(start) = reply_start(reader, &body, visible)?
                 {
-                    return Ok(Some(NestedToolText::Answer { start }));
+                    return Ok(Some(NestedToolText::Answer {
+                        start,
+                        display: (!question).then_some(display),
+                    }));
                 }
                 Ok(Some(NestedToolText::Display(display)))
             },

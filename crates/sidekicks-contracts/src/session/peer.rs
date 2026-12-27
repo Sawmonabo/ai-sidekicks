@@ -119,6 +119,11 @@ pub enum SessionPeerReply {
         /// The visible lines for the transcript and copy.
         display: String,
     },
+    /// Only the calling model can see the declined cursor, hit or output address.
+    PositionRefused {
+        /// The original refusal from the owner.
+        words: String,
+    },
     /// A domain refusal.
     Refused {
         /// The explanation for the caller.

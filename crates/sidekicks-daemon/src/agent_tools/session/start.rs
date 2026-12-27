@@ -56,6 +56,8 @@ mod checkout;
 pub(super) struct StartedSession {
     /// The session and branch reported when the prompt is accepted.
     pub(super) result: SessionStartResult,
+    /// The owner disambiguates against its listing after creation.
+    pub(super) label: String,
     /// The chosen checkout, including the one a fresh fork already uses.
     pub(super) checkout: Option<FirstCheckout>,
 }
@@ -131,7 +133,7 @@ impl SessionToolExecutor {
             let files = self
                 .message_files(call, request.files.take().unwrap_or_default())
                 .await?;
-            let (started, target) = if let Some(previous) = prior {
+            let (started, target, recipient) = if let Some(previous) = prior {
                 let (Some(_), Some(session), Some(result)) =
                     (previous.creation_key, previous.target, previous.created)
                 else {
@@ -162,7 +164,10 @@ impl SessionToolExecutor {
                         branch: checkout.branch,
                         fork_tree: checkout.fork_tree,
                     });
-                (Opening { result, checkout }, target.clone())
+                let recipient = listing
+                    .labels(&super::remote::Reports::default())
+                    .label(super::Selected::Local(target).title());
+                (Opening { result, checkout }, target.clone(), recipient)
             } else {
                 let source = request
                     .from_session
@@ -235,11 +240,9 @@ impl SessionToolExecutor {
                         checkout: started.checkout,
                     },
                     target,
+                    started.label,
                 )
             };
-            let recipient = listing
-                .labels(&super::remote::Reports::default())
-                .label(super::Selected::Local(&target).title());
             if let Some(row) = row.as_mut() {
                 super::transcript::address(row, recipient.clone());
                 unaddressed = None;
@@ -591,7 +594,17 @@ impl SessionToolExecutor {
             fork_tree,
         });
         authority.check()?;
-        Ok((StartedSession { result, checkout }, target.clone()))
+        let label = updated
+            .labels(&super::remote::Reports::default())
+            .label_with_id(super::Selected::Local(target).title(), &result.id);
+        Ok((
+            StartedSession {
+                result,
+                checkout,
+                label,
+            },
+            target.clone(),
+        ))
     }
 
     async fn last_message(&self, session: SessionId) -> ToolResult<EventCursor> {

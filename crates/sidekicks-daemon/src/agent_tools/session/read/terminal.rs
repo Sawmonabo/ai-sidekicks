@@ -11,7 +11,7 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::import::ConversationReader;
 use sidekicks_provider::driver::import::terminal::{TerminalRead, TerminalRow, TurnPosition};
 
-use super::{RowContent, RowParts, SessionReading, SessionReply, ShownRows};
+use super::{ReadError, RowContent, RowParts, SessionReading, SessionReply, ShownRows};
 use crate::agent_tools::AgentToolError;
 
 const PREFIX: &str = "t.";
@@ -57,14 +57,12 @@ impl SessionReading<'_> {
         reader: &dyn ConversationReader,
         arguments: SessionReadArguments,
         mut shown: ShownRows,
-    ) -> Result<SessionReply, AgentToolError> {
+    ) -> Result<SessionReply, ReadError> {
         let output = arguments.output.as_ref().map(FreeFormText::as_str);
         let token = output.or_else(|| arguments.cursor.as_ref().map(|cursor| cursor.as_str()));
         let refused = || match output {
-            Some(id) => AgentToolError::Refused(output_not_found(id, &self.name)),
-            None => {
-                AgentToolError::Refused(position_unknown(token.unwrap_or_default(), &self.name))
-            }
+            Some(id) => ReadError::Position(output_not_found(id, &self.name)),
+            None => ReadError::Position(position_unknown(token.unwrap_or_default(), &self.name)),
         };
         let (position, start, revision) = if let Some(token) = token {
             let (turn, index, detail) = self.parse_terminal_id(token).ok_or_else(refused)?;
@@ -87,7 +85,7 @@ impl SessionReading<'_> {
             }
         } else {
             if let Some(hit) = &arguments.around {
-                return Err(AgentToolError::Refused(position_unknown(
+                return Err(ReadError::Position(position_unknown(
                     hit.as_str(),
                     &self.name,
                 )));
@@ -150,7 +148,9 @@ impl SessionReading<'_> {
         let next = page
             .next
             .map(|(turn, index)| self.terminal_id(&turn, index, &selection));
-        self.render(rows, &shown, next).await
+        self.render(rows, &shown, next)
+            .await
+            .map_err(ReadError::from)
     }
 
     fn terminal_id(&self, turn: &str, index: usize, detail: &str) -> String {

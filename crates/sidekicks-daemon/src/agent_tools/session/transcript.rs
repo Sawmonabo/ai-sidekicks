@@ -49,6 +49,8 @@ impl SessionToolExecutor {
             subject: session_subject(&call.arguments),
             result: waiting.then(|| "Waiting".to_owned()),
             body: None,
+            output_items: None,
+            wait_answer_start: None,
             task_answer_start: None,
             failed: false,
         };
@@ -158,6 +160,7 @@ pub(super) fn address(row: &mut SessionToolUpdatedPayload, labels: String) {
 
 /// The first line remains visible while the rest can be opened and copied.
 pub(super) fn record_result(row: &mut SessionToolUpdatedPayload, result: &str) {
+    row.output_items = None;
     if let Some((first, rest)) = result.split_once('\n') {
         row.result = Some(first.to_owned());
         row.body = Some(rest.to_owned());

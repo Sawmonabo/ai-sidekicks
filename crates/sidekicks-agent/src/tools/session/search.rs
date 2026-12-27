@@ -116,8 +116,9 @@ pub fn cursor_unknown(cursor: &str) -> String {
 }
 
 impl SessionHit {
-    /// Adds the hit's lines at `indent` spaces, its details two more in.
-    fn push_lines(&self, lines: &mut Vec<String>, indent: usize) {
+    /// The session and its details form one selectable item.
+    fn lines(&self, indent: usize) -> String {
+        let mut lines = Vec::new();
         let detail = indent + 2;
         lines.push(format!("{:indent$}{}", "", self.line));
         if let Some(hit) = &self.hit {
@@ -131,29 +132,41 @@ impl SessionHit {
         if let Some(reason) = &self.reason {
             lines.push(format!("{:detail$}related: {reason}", ""));
         }
+        lines.join("\n")
+    }
+}
+
+impl SessionSearchResults {
+    /// Preserve the session behind each result as the model's grouped text is rendered.
+    /// Project names, group headers and the continuation have no session of their own.
+    pub fn sections(&self) -> Vec<(String, Option<&SessionHit>)> {
+        let mut lines = Vec::new();
+        for project in &self.projects {
+            lines.push((project.name.clone(), None));
+            for entry in &project.entries {
+                match entry {
+                    ProjectHitEntry::Group(group) => {
+                        lines.push((format!("  {}", group.name), None));
+                        for session in &group.sessions {
+                            lines.push((session.lines(4), Some(session)));
+                        }
+                    }
+                    ProjectHitEntry::Session(session) => {
+                        lines.push((session.lines(2), Some(session.as_ref())))
+                    }
+                }
+            }
+        }
+        if let Some(next_cursor) = &self.next_cursor {
+            lines.push((more_trailer(next_cursor), None));
+        }
+        lines
     }
 }
 
 impl fmt::Display for SessionSearchResults {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut lines = Vec::new();
-        for project in &self.projects {
-            lines.push(project.name.clone());
-            for entry in &project.entries {
-                match entry {
-                    ProjectHitEntry::Group(group) => {
-                        lines.push(format!("  {}", group.name));
-                        for session in &group.sessions {
-                            session.push_lines(&mut lines, 4);
-                        }
-                    }
-                    ProjectHitEntry::Session(session) => session.push_lines(&mut lines, 2),
-                }
-            }
-        }
-        if let Some(next_cursor) = &self.next_cursor {
-            lines.push(more_trailer(next_cursor));
-        }
+        let lines: Vec<_> = self.sections().into_iter().map(|(text, _)| text).collect();
         formatter.write_str(&lines.join("\n"))
     }
 }

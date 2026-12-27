@@ -175,6 +175,8 @@ pub enum SessionPeerStartResponse {
         target: PeerTarget,
         /// Session display name.
         name: String,
+        /// Title qualified for any duplicate on the owner using the caller's scoped id.
+        label: String,
         /// Chosen provider name.
         provider: String,
         /// Selected model or a labelled preview.

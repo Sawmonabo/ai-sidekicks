@@ -9,6 +9,7 @@ use sidekicks_ipc::registry::{MethodRegistryBuilder, RegistrationError};
 use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
 
 use super::directory::{Choice, unavailable};
+use super::read::ReadError;
 use super::{Peers, SessionReply, ToolResult, reply};
 use crate::agent_tools::session::{acting_level, send::send_error};
 use crate::orchestration::session_messages::states::StopOrigins;
@@ -29,6 +30,11 @@ impl Choice {
             call.standing.as_ref(),
         )
         .await
+        .map_err(|error| match error {
+            ReadError::Tool(error) => error,
+            // A stop has no cursor. Reject an unrelated response.
+            ReadError::Position(_) => unavailable(),
+        })
     }
 }
 

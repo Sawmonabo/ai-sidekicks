@@ -399,37 +399,35 @@ pub(super) async fn local_page<'a>(
 fn render(
     hits: Vec<(Option<String>, SessionHit)>,
     next_cursor: Option<String>,
-    mut warnings: Vec<String>,
+    warnings: Vec<String>,
     row: Option<&mut sidekicks_contracts::session::tool::SessionToolUpdatedPayload>,
 ) -> ToolResult {
-    if let Some(row) = row {
-        super::list::show_sessions(
-            row,
-            hits.iter().map(|(_, session)| {
-                (
-                    &session.line,
-                    session
-                        .hit
-                        .as_ref()
-                        .map(|hit| hit.preview.as_str())
-                        .or(session.reason.as_deref()),
-                )
-            }),
-        );
-    }
     if hits.is_empty() && next_cursor.is_none() && warnings.is_empty() {
+        if let Some(row) = row {
+            row.result = Some("0 sessions".into());
+        }
         return Ok(NO_MATCHES.to_owned());
     }
-    if !hits.is_empty() || next_cursor.is_some() {
-        warnings.push(
-            SessionSearchResults {
-                projects: grouped(hits),
-                next_cursor,
-            }
-            .to_string(),
-        );
-    }
-    let words = warnings.join("\n");
+    let results = SessionSearchResults {
+        projects: grouped(hits),
+        next_cursor,
+    };
+    let sections = warnings
+        .into_iter()
+        .map(|words| (words, None))
+        .chain(results.sections().into_iter().map(|(words, hit)| {
+            let entry = hit.map(|session| {
+                let detail = session
+                    .hit
+                    .as_ref()
+                    .map(|hit| hit.preview.as_str())
+                    .or(session.reason.as_deref());
+                (&session.line, detail)
+            });
+            (words, entry)
+        }))
+        .collect();
+    let words = super::list::show_sessions(row, sections);
     fits_one_page(&words, &()).map_err(|_budget| {
         AgentToolError::Refused("Too many matches for one reply. Narrow the search.".into())
     })?;

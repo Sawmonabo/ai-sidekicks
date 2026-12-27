@@ -6,6 +6,7 @@ use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::tool::{SessionToolUpdate, SessionToolUpdatedPayload};
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::callback_tools::tasks::ChildWaitRegistration;
 use sidekicks_provider::driver::session_messages::{
@@ -251,14 +252,17 @@ impl SessionMessageService {
     ) -> Result<(), SessionSendError> {
         let name = &target.name;
         let standalone = target.message_id.is_none();
+        let mut wait_answer_start = None;
         let result = match end {
             SessionWaitEnd::Finished { answer } => {
                 let first = answer.split('\n').next().unwrap_or_default();
-                if first.is_empty() {
-                    format!("@{name} finished")
-                } else {
-                    format!("@{name} finished · {first}")
+                let mut result = format!("@{name} finished");
+                if !first.is_empty() {
+                    result.push_str(" · ");
                 }
+                wait_answer_start = Some(SafeInt::from_usize(result.len()));
+                result.push_str(first);
+                result
             }
             SessionWaitEnd::NeedsPerson { .. } => format!("@{name} is waiting on you"),
             SessionWaitEnd::Deleted {} => format!("@{name} deleted"),
@@ -284,6 +288,8 @@ impl SessionMessageService {
                 format!("@{name}")
             },
             result: Some(result),
+            output_items: None,
+            wait_answer_start,
             task_answer_start: None,
             body: match end {
                 SessionWaitEnd::Finished { answer } => {

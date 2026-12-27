@@ -11,8 +11,8 @@ use rusqlite::params;
 use serde_json::{Map, Value};
 use sidekicks_agent::tools::session::more_trailer;
 use sidekicks_agent::tools::session::read::{
-    Include, SessionReadArguments, nothing_yet, output_not_found, position_unknown,
-    rest_of_changed_files, rest_of_row, terminal_history_unavailable,
+    Include, SessionReadArguments, nothing_yet, position_unknown, rest_of_changed_files,
+    rest_of_row, terminal_history_unavailable,
 };
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::session::event_cursor::{EventCursor, encode_event_cursor};
@@ -52,6 +52,21 @@ struct SessionReading<'read> {
     name: String,
     terminal: bool,
     terminal_output: Option<TerminalRow>,
+}
+
+/// The owner knows whether a refusal contains a protocol address. The
+/// title it saw may differ from the one the caller saw during selection.
+pub(super) enum ReadError {
+    /// Keep the original words for the model alone.
+    Position(String),
+    /// All other failures keep their ordinary treatment.
+    Tool(AgentToolError),
+}
+
+impl From<AgentToolError> for ReadError {
+    fn from(error: AgentToolError) -> Self {
+        Self::Tool(error)
+    }
 }
 
 impl SessionReply {
@@ -174,38 +189,29 @@ pub(in crate::agent_tools) async fn read_session(
     } else {
         None
     };
-    // Only a refusal naming a protocol position needs different display text.
-    // Selection and availability failures retain their own explanation.
-    let (_, name) = selected.title();
-    let unknown = arguments
-        .cursor
-        .as_ref()
-        .map(|token| token.as_str())
-        .or_else(|| arguments.around.as_ref().map(|hit| hit.as_str()))
-        .map(|token| position_unknown(token, name));
-    let missing = arguments
-        .output
-        .as_ref()
-        .map(|id| output_not_found(id.as_str(), name));
     let result = match selected {
         super::Selected::Peer(choice) => choice.read(arguments, standing).await,
         super::Selected::Local(target) => {
             read_selected(directory, sessions, cursor_key, target, arguments).await
         }
     };
-    if let Some(row) = activity.and_then(|activity| activity.row) {
-        match &result {
-            Ok(page) => super::transcript::record_result(row, &page.display),
-            Err(AgentToolError::Refused(words))
-                if unknown.as_ref() == Some(words) || missing.as_ref() == Some(words) =>
-            {
+    let row = activity.and_then(|activity| activity.row);
+    match result {
+        Ok(page) => {
+            if let Some(row) = row {
+                super::transcript::record_result(row, &page.display);
+            }
+            Ok(page.words)
+        }
+        Err(ReadError::Position(words)) => {
+            if let Some(row) = row {
                 row.failed = true;
                 super::transcript::record_result(row, "Couldn't read this part of the session");
             }
-            Err(_) => {}
+            Err(AgentToolError::Refused(words))
         }
+        Err(ReadError::Tool(error)) => Err(error),
     }
-    result.map(|page| page.words)
 }
 
 /// Read only the conversation resolved on its owning machine.
@@ -215,7 +221,7 @@ pub(super) async fn read_selected(
     cursor_key: &LineCursorKey,
     target: &super::SessionDirectoryEntry,
     arguments: SessionReadArguments,
-) -> Result<SessionReply, AgentToolError> {
+) -> Result<SessionReply, ReadError> {
     let name = target.label().to_owned();
     let include = arguments
         .include
@@ -298,13 +304,14 @@ pub(super) async fn read_selected(
             continues_after.map(|cursor| cursor.as_str().to_owned()),
         )
         .await
+        .map_err(ReadError::from)
 }
 
 impl SessionReading<'_> {
     // A cursor or hit id the model handed back, refused when it is no position at all.
-    fn event_cursor(&self, text: &str) -> Result<EventCursor, AgentToolError> {
+    fn event_cursor(&self, text: &str) -> Result<EventCursor, ReadError> {
         EventCursor::new(text.to_owned())
-            .ok_or_else(|| AgentToolError::Refused(position_unknown(text, &self.name)))
+            .ok_or_else(|| ReadError::Position(position_unknown(text, &self.name)))
     }
 
     // A position the session does not hold is refused naming the text the model passed.
@@ -314,7 +321,7 @@ impl SessionReading<'_> {
         before_cursor: Option<EventCursor>,
         around_cursor: Option<EventCursor>,
         position: &str,
-    ) -> Result<Window, AgentToolError> {
+    ) -> Result<Window, ReadError> {
         let request = TranscriptReadRequest {
             session_id: self.session_id,
             after_cursor,
@@ -331,9 +338,9 @@ impl SessionReading<'_> {
                     error,
                     TranscriptReadError::CursorUnresolvable(_) | TranscriptReadError::Refused(_)
                 ) {
-                    AgentToolError::Refused(position_unknown(position, &self.name))
+                    ReadError::Position(position_unknown(position, &self.name))
                 } else {
-                    AgentToolError::failed(error)
+                    ReadError::from(AgentToolError::failed(error))
                 }
             })?;
         Ok(match response {
@@ -352,10 +359,7 @@ impl SessionReading<'_> {
 
     // The rows of the session's latest `turns` turns, each turn starting at a message the session
     // took, read backward from its newest readable event one window at a time.
-    async fn read_latest_turns(
-        &self,
-        turns: usize,
-    ) -> Result<Vec<TranscriptReadRow>, AgentToolError> {
+    async fn read_latest_turns(&self, turns: usize) -> Result<Vec<TranscriptReadRow>, ReadError> {
         let directory = self.directory;
         let bound = session_read_bound(
             |session_id: &SessionId| (directory.read_damaged_from_sequence)(session_id),
@@ -452,10 +456,22 @@ impl SessionReading<'_> {
                         .visible_session_tool(parts.id, parts.event_type, parts.payload, inline)
                         .await?
                     {
-                        Some(NestedToolText::Display(text)) => Some(text),
-                        // A large result contributes only its size to this turn.
+                        Some(
+                            NestedToolText::Display(text)
+                            | NestedToolText::Answer {
+                                display: Some(text),
+                                ..
+                            },
+                        ) => Some(text),
+                        Some(NestedToolText::Items { summary, body, .. }) => {
+                            Some(format!("{summary}\n{body}"))
+                        }
+                        // A large reply contributes only its size to this turn.
                         // Its answer is selected by the subsequent output read.
-                        Some(NestedToolText::Answer { start }) => inline.map(|body| {
+                        Some(NestedToolText::Answer {
+                            start,
+                            display: None,
+                        }) => inline.map(|body| {
                             usize::try_from(start)
                                 .ok()
                                 .and_then(|offset| body.get(offset..))

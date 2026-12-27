@@ -137,7 +137,15 @@ pub(crate) fn register(
         }))
     })?;
     peers.method::<SessionPeerRead>(builder, |call, request| {
-        Box::pin(async move { reply(call.executor.read_local(request).await) })
+        Box::pin(async move {
+            match call.executor.read_local(request).await {
+                Ok(page) => reply(Ok(page)),
+                Err(read::ReadError::Tool(error)) => reply(Err(error)),
+                Err(read::ReadError::Position(words)) => {
+                    Ok(SessionPeerReply::PositionRefused { words })
+                }
+            }
+        })
     })
 }
 
@@ -337,12 +345,15 @@ impl SessionToolExecutor {
         })
     }
 
-    async fn read_local(&self, request: SessionPeerReadRequest) -> ToolResult<SessionReply> {
+    async fn read_local(
+        &self,
+        request: SessionPeerReadRequest,
+    ) -> Result<SessionReply, read::ReadError> {
         let unavailable = || {
             AgentToolError::Refused("This conversation is unavailable. List sessions again.".into())
         };
         if request.arguments.session.as_str() != request.target.session_id.text().as_str() {
-            return Err(unavailable());
+            return Err(unavailable().into());
         }
         let key = self.cursor_key.as_ref().ok_or_else(unavailable)?;
         let listing = self
