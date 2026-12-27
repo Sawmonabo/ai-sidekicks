@@ -29,6 +29,7 @@ const ACCOUNT_SQL: &str = "SELECT id AS userId, display_name AS displayName, \
      FROM users WHERE id = ?1";
 
 const MACHINES_SQL: &str = "SELECT machine_id, public_key, name, platform, service_version, \
+     remote_control, \
      strftime('%Y-%m-%dT%H:%M:%fZ', registered_at, 'unixepoch') AS registered_at, \
      strftime('%Y-%m-%dT%H:%M:%fZ', last_connected_at, 'unixepoch') AS last_connected_at \
      FROM machines WHERE user_id = ?1 ORDER BY machines.registered_at, machine_id";
@@ -93,6 +94,7 @@ struct Machine {
     name: TrustName,
     platform: PlatformDescription,
     service_version: AppVersion,
+    remote_control: i64,
     registered_at: WireInstant,
     last_connected_at: Option<WireInstant>,
 }
@@ -107,6 +109,7 @@ impl Machine {
             name: self.name,
             platform: self.platform,
             service_version: self.service_version,
+            remote_control: self.remote_control == 1,
             registered_at: self.registered_at,
             last_connected_at: self.last_connected_at,
         })

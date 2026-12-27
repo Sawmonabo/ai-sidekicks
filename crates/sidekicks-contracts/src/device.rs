@@ -62,6 +62,8 @@ pub struct MachineEntry {
     pub platform: PlatformDescription,
     /// Its service's version.
     pub service_version: AppVersion,
+    /// Whether the account allows Remote Control, independent of current reachability.
+    pub remote_control: bool,
     /// Whether the machine holds its relay connection now.
     pub reachable: bool,
     /// The end of its last relay connection; `null` while it has never connected.
@@ -127,6 +129,11 @@ pub struct PasskeyEntry {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeviceListSnapshot {
+    /// The latest statement reflected in these rows, `null` only before the chain opens.
+    #[serde(deserialize_with = "nullable")]
+    #[schemars(with = "NullableSchema<TrustStatementHash>")]
+    #[garde(skip)]
+    pub statement_head: Option<TrustStatementHash>,
     /// The machines.
     #[garde(dive)]
     pub machines: Vec<MachineEntry>,
@@ -180,9 +187,8 @@ pub enum DeviceListRowEvent {
     },
 }
 
-/// One change on the live read: a new statement under its kind's name, or a row's change. The
-/// generated check cannot compare a statement event's name with its statement's kind; the Rust
-/// check does.
+/// A statement or row event describes a change. A complete snapshot replaces the list
+/// after changes, including permission changes without a new statement.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(untagged)]
 pub enum DeviceListEvent {
@@ -190,6 +196,8 @@ pub enum DeviceListEvent {
     Statement(#[garde(dive)] DeviceStatementEvent),
     /// A row's change.
     Row(#[garde(dive)] DeviceListRowEvent),
+    /// The current list and the chain head it reflects.
+    Snapshot(#[garde(dive)] DeviceListSnapshot),
 }
 
 // Linking

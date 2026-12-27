@@ -297,11 +297,15 @@ refusal_codes! {
     /// `machine.register` named a machine restored with a different identity key.
     /// Linking it again gives it a key the account trusts.
     MachineKeyChanged = "machine.keyChanged" (AlreadyExists, 409);
-    /// The caller's verified principal does not own the machine named by `machineId`.
+    /// The caller has no authority over the enrolled machine named by `machineId`.
     MachinePermissionDenied = "machine.permissionDenied" (PermissionDenied, 403);
+    /// The machine tried to register or connect after the account switched Remote Control off.
+    MachineRemoteControlOff = "machine.remoteControl.off" (FailedPrecondition, 409);
     /// Only a person at the machine can turn on Remote Control.
     MachineRemoteControlOnlyAtThisComputer =
         "machine.remoteControl.onlyAtThisComputer" (PermissionDenied, 403);
+    /// The service could not reach the account to turn on Remote Control.
+    MachineRemoteControlUnavailable = "machine.remoteControl.unavailable" (Unavailable, 503);
     /// The machine's wake helper could not be installed. Wake stays off.
     MachineWakeHelperInstallFailed = "machine.wakeHelper.installFailed" (FailedPrecondition, 409);
     /// Wake is off but a booking may remain or the helper could not be removed.

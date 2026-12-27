@@ -15,6 +15,9 @@ use sidekicks_contracts::account::methods::{
 };
 use sidekicks_contracts::account::sign_in::AccountDelete;
 use sidekicks_contracts::device::DeviceStatementList;
+use sidekicks_contracts::machine::registration::{
+    MachineRegister, MachineRemoteControlRead, MachineRemoteControlUpdate,
+};
 use sidekicks_contracts::method::Method;
 use sidekicks_contracts::webauthn::ceremony::{
     WebAuthnAuthenticationOptionsIssue, WebAuthnAuthenticationVerify,
@@ -45,6 +48,7 @@ pub mod aasa;
 pub(crate) mod client_metadata;
 mod delete;
 mod export;
+mod machine;
 mod oauth;
 pub mod settings;
 mod statement_chain;
@@ -151,6 +155,9 @@ where
         (_, authorize),
         (_, code_page),
         (_, open_chain),
+        (_, permission_read),
+        (_, permission_update),
+        (_, machine_register),
     ] = list_account_route_paths();
     let router = Router::new()
         .route(
@@ -207,7 +214,13 @@ where
             &code_page,
             get(oauth::page::show_code::<S, V, L>).route_layer(count()),
         )
-        .route(&open_chain, post(statement_chain::open_chain::<S, V, L>));
+        .route(&open_chain, post(statement_chain::open_chain::<S, V, L>))
+        .route(&permission_read, post(machine::read_permission::<S, V, L>))
+        .route(
+            &permission_update,
+            post(machine::update_permission::<S, V, L>),
+        )
+        .route(&machine_register, post(machine::register::<S, V, L>));
     router.with_state(routes)
 }
 
@@ -223,7 +236,7 @@ pub fn build_stateless_routers(read: impl Fn(&'static str) -> Option<String>) ->
 }
 
 /// The methods and path of each account route, in the order [`build_account_router`] serves them.
-pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 17] {
+pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 20] {
     [
         (
             MethodFilter::POST,
@@ -260,6 +273,12 @@ pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 17] {
         ),
         (MethodFilter::GET, SIGNED_IN_CODE_PATH.to_owned()),
         (MethodFilter::POST, route_path::<AccountChainOpen>()),
+        (MethodFilter::POST, route_path::<MachineRemoteControlRead>()),
+        (
+            MethodFilter::POST,
+            route_path::<MachineRemoteControlUpdate>(),
+        ),
+        (MethodFilter::POST, route_path::<MachineRegister>()),
     ]
 }
 

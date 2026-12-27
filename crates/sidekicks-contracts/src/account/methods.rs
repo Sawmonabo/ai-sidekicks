@@ -103,6 +103,8 @@ pub struct ExportedMachine {
     pub platform: PlatformDescription,
     /// The registered service version.
     pub service_version: AppVersion,
+    /// Whether this account currently allows Remote Control for the machine.
+    pub remote_control: bool,
     /// When the machine registered.
     #[garde(dive)]
     pub registered_at: WireInstant,

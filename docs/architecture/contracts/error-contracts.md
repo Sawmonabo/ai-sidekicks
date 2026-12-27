@@ -308,8 +308,10 @@ WebAuthn-ceremony refusals (Plan-015 Phase 6). Both codes are served on **contro
 
 | Code | Description | Category | HTTP Status |
 | --- | --- | --- | --- |
-| `machine.permissionDenied` | Caller is not authorized for the machine the request names: the caller's verified principal does not own the machine the request's `machineId` names (`machines.user_id`). Another user's machine and an unknown machine collapse into this one refusal, so it never says whether the machine exists (this namespace's header). Domain authz code; deliberately never the router's 404, which on this namespace means only that the control plane has no such route. | `permissionDenied` | 403 |
+| `machine.permissionDenied` | The caller has no access to the enrolled machine. Unknown, removed and other accounts' machines give the same reply. Registration also requires the machine's own sign-in. | `permissionDenied` | 403 |
 | `machine.keyChanged` | `machine.register` named a machine id the account holds under another identity key: the machine's database was restored from before its registration, so the machine is linked again | `alreadyExists` | 409 |
+| `machine.remoteControl.off` | The account disabled Remote Control before the machine could register or connect. The service turns the switch off locally and stays signed in. | `failedPrecondition` | 409 |
+| `machine.remoteControl.unavailable` | The service could not reach the account to enable Remote Control. The switch stays off. | `unavailable` | 503 |
 | `machine.remoteControl.onlyAtThisComputer` | Another device tried to turn on Remote Control, directly or through a forwarded `machine.settings.update`. Only the computer itself can turn it on. Linked devices can turn it off. | `permissionDenied` | 403 |
 | `machine.wakeHelper.installFailed` | An explicit `machine.settings.update` could not install the wake helper. Wake stays off. The person can retry enabling it. | `failedPrecondition` | 409 |
 | `machine.wakeHelper.cleanupFailed` | `machine.settings.update` saved wake off but could not cancel outstanding wakes or remove the helper. Retrying the off change resumes cleanup. | `failedPrecondition` | 409 |

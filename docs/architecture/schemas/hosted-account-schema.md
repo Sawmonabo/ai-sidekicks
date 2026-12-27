@@ -145,7 +145,7 @@ CREATE INDEX idx_revoked_families_user ON revoked_token_families(user_id);
 CREATE TABLE refresh_token_families (
   family_id        TEXT PRIMARY KEY,              -- a UUID
   user_id          TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  machine_id       TEXT,                          -- set at a machine sign-in so key replacement ends its old families
+  machine_id       TEXT,                          -- set by machine sign-in, required to register or enable that machine
   cnf_jkt          TEXT NOT NULL,                 -- the thumbprint of the DPoP key the family is bound to
   current_jti      TEXT NOT NULL,                 -- the one refresh token of the family that may still be traded
   previous_jti     TEXT,                          -- the token the last trade replaced, traded again within 30 s of rotated_at for a copy of current_jti
@@ -257,6 +257,10 @@ CREATE TABLE devices (
 CREATE INDEX idx_devices_user ON devices(user_id);
 
 -- Owner: Plan-025 (Phase 3: the executing machine's registration, keyed by machine and owning user)
+-- Sign-in writes the initial name. Replacing a key resets Remote Control to off.
+-- Only the machine's live family can enable it. Any device signed in to that
+-- account can disable it, including while the machine is offline.
+-- Registration rechecks permission and changes only platform and service_version.
 CREATE TABLE machines (
   machine_id         TEXT PRIMARY KEY,            -- the machine's id
   user_id            TEXT NOT NULL REFERENCES users(id),
@@ -265,6 +269,7 @@ CREATE TABLE machines (
   name               TEXT NOT NULL,               -- the machine's friendly name
   platform           TEXT NOT NULL,               -- the operating system the service runs on, as registered
   service_version    TEXT NOT NULL,               -- the service's semver version, as registered
+  remote_control     INTEGER NOT NULL DEFAULT 0 CHECK(remote_control IN (0, 1)),
   registered_at      INTEGER NOT NULL DEFAULT (unixepoch()),
   last_connected_at  INTEGER
 ) STRICT;

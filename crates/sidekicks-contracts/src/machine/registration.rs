@@ -1,28 +1,24 @@
-//! A machine's registration with the control plane, and the requests that rename it, remove it and
-//! write the DNS challenge record for its wildcard certificate. The registration is only the
-//! control plane's admission record; trust is the statement chain's, so rename and remove each
-//! carry the statement a trusted key signed.
+//! Machine registration and Remote Control permission on the control plane. The statement chain
+//! establishes trust, so rename and removal each carry a statement signed by a trusted key.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::device::APP_VERSION_MAX_LEN;
+use crate::device::AppVersion;
 use crate::machine::id::MachineId;
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::trust_statement::{
-    MACHINE_OR_DEVICE_NAME_MAX_LEN, MachineIdentityKey, MachineRemovedStatement,
-    MachineRenamedStatement, PLATFORM_DESCRIPTION_MAX_LEN,
+    MachineIdentityKey, MachineRemovedStatement, MachineRenamedStatement, PlatformDescription,
 };
 use crate::typescript::{Definition, TypeScriptModule};
-use crate::wire::text::{FreeFormText, pattern_text};
+use crate::wire::text::pattern_text;
 
 /// The longest DNS name, per RFC 1035.
 const DNS_NAME_MAX_LEN: usize = 253;
 
-/// The service's registration at each start: the machine's id, identity key, own name, platform
-/// and the service's version. The control plane accepts it only for the key enrolled at sign-in,
-/// and refreshes that machine's row.
+/// The service registers only while signed in and permitted to connect. Sign-in supplies the
+/// initial name and only a signed rename can change it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -31,12 +27,39 @@ pub struct MachineRegisterRequest {
     pub machine_id: MachineId,
     /// The machine's identity key.
     pub identity_key: MachineIdentityKey,
-    /// The machine's own name.
-    pub name: FreeFormText<MACHINE_OR_DEVICE_NAME_MAX_LEN>,
     /// The machine's platform, such as `macOS 15.6`.
-    pub platform: FreeFormText<PLATFORM_DESCRIPTION_MAX_LEN>,
+    pub platform: PlatformDescription,
     /// The service's version.
-    pub service_version: FreeFormText<APP_VERSION_MAX_LEN>,
+    pub service_version: AppVersion,
+}
+
+/// Read the account's permission before resuming Remote Control on this machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct MachineRemoteControlReadRequest {
+    /// The machine to check.
+    pub machine_id: MachineId,
+}
+
+/// Only the selected machine can opt in. Any signed-in device on the account can opt it out.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct MachineRemoteControlUpdateRequest {
+    /// The machine to change.
+    pub machine_id: MachineId,
+    /// Whether to allow Remote Control.
+    pub enabled: bool,
+}
+
+/// The permission held by the account, including when the machine is offline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct MachineRemoteControlResponse {
+    /// Whether the account allows the machine to connect.
+    pub enabled: bool,
 }
 
 /// A rename, as the `machine.renamed` statement a trusted key signs.
@@ -89,12 +112,26 @@ pub struct MachineCertificateChallengeUpdateRequest {
 methods! {
     /// The machine procedures the control plane serves.
     pub const MACHINE_METHOD_DESCRIPTORS = [
-        /// Registers the machine at each start of its service.
+        /// Reads the account's switch before registration.
+        MachineRemoteControlRead = query "machine.remoteControl.read" {
+            mutating: false,
+            params: MachineRemoteControlReadRequest,
+            result: MachineRemoteControlResponse,
+            refusals: [MachinePermissionDenied],
+        },
+        /// Records an explicit change to Remote Control permission.
+        MachineRemoteControlUpdate = mutation "machine.remoteControl.update" {
+            mutating: true,
+            params: MachineRemoteControlUpdateRequest,
+            result: MachineRemoteControlResponse,
+            refusals: [MachinePermissionDenied, MachineRemoteControlOnlyAtThisComputer],
+        },
+        /// Confirms the machine's key and permission and refreshes platform and version.
         MachineRegister = mutation "machine.register" {
             mutating: true,
             params: MachineRegisterRequest,
             result: EmptyPayload,
-            refusals: [MachineKeyChanged, MachinePermissionDenied],
+            refusals: [MachineKeyChanged, MachinePermissionDenied, MachineRemoteControlOff],
         },
         /// Renames the machine.
         MachineRename = mutation "machine.rename" {
@@ -124,10 +161,12 @@ methods! {
 /// relay read them, all in Rust, so no method table is written and no definition is checked.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "machine/registration",
-    doc: "A machine's registration with the control plane, and the requests that rename it, \
-          remove it and write the DNS challenge record for its wildcard certificate.",
+    doc: "A machine's registration, Remote Control permission, name and certificate requests.",
     definitions: &[
         Definition::read::<MachineRegisterRequest>(),
+        Definition::read::<MachineRemoteControlReadRequest>(),
+        Definition::read::<MachineRemoteControlUpdateRequest>(),
+        Definition::read::<MachineRemoteControlResponse>(),
         Definition::read::<MachineRenameRequest>(),
         Definition::read::<MachineRemoveRequest>(),
         Definition::read::<CertificateChallengeName>(),

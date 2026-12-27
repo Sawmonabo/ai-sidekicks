@@ -10,7 +10,7 @@ The procedure types follow [API Payload Contracts §Procedure Types](./api-paylo
 
 ## Plan-025 — Machine Registration
 
-The machine registration methods are those of the one machine that runs the daemon. The machine registers with the control plane through `machine.register` each time its service starts, keyed by its id and its owning user and never by a session ([Plan-025](../../plans/025-remote-control.md)). Other devices read whether the machine is reachable from its relay connection, so registration has no attach, heartbeat, capability or roster method, and no session carries a machine event. This document specifies the four registration methods, `machine.register`, `machine.rename`, `machine.remove` and `machine.certificateChallenge.update`, in the §Machine Registration Method Registry below; `machine.settings.*` and `machine.folder.list` are the daemon's own and are not here.
+The machine's first sign-in enrolls its key and records its initial name with Remote Control off. An explicit opt-in at that computer records permission on the account before the local switch turns on. At startup or reconnect, a signed-in service with its local switch on reads the account's permission before registering. An off decision made while the machine was offline still applies. Reachability comes from the relay connection. Registration creates no session events ([Plan-025](../../plans/025-remote-control.md)). The daemon serves `machine.settings.*` and `machine.folder.list` locally.
 
 Method names follow [Local IPC Payload Contracts §Wire-Name Grammar](./local-ipc-payloads.md#wire-name-grammar), whose build-time check refuses an underscore in any segment.
 
@@ -20,7 +20,9 @@ The machine's own record on the control plane: the daemon registers it, and the 
 
 | Method | Procedure type | Request schema | Response schema |
 | --- | --- | --- | --- |
-| `machine.register` | `mutation` | `MachineRegisterRequest` | `EmptyPayload` (`{}`) — control-plane route ONLY, **daemon-called** each time the service starts; accepted only for the key enrolled at sign-in or a removed machine's new key at its relink, and refreshes the machine's row; refused with `machine.keyChanged` (409) when the account holds the id under another identity key, and `machine.permissionDenied` (403) for a machine the caller does not own (Plan-025 Phase 3) |
+| `machine.remoteControl.read` | `query` | `MachineRemoteControlReadRequest` | `MachineRemoteControlResponse` gives the enrolled computer's permission on the account, including while offline. |
+| `machine.remoteControl.update` | `mutation` | `MachineRemoteControlUpdateRequest` | `MachineRemoteControlResponse` gives the stored permission. Any signed-in device on that account can turn it off. Enabling requires the selected machine's own live token family, otherwise `machine.remoteControl.onlyAtThisComputer` (403). |
+| `machine.register` | `mutation` | `MachineRegisterRequest` | `EmptyPayload` (`{}`). The selected machine's own live token family and current enrolled key are required. A different key returns `machine.keyChanged` (409). The transaction checks permission again and returns `machine.remoteControl.off` (409) if disabled. Registration refreshes only platform and service version. |
 | `machine.rename` | `mutation` | `MachineRenameRequest` | `EmptyPayload` (`{}`) — control-plane route ONLY (Plan-025 Phase 3) |
 | `machine.remove` | `mutation` | `MachineRemoveRequest` | `EmptyPayload` (`{}`) — control-plane route ONLY; the removal is the `machine.removed` statement it posts to the account's chain (Plan-025 Phase 5) |
 | `machine.certificateChallenge.update` | `mutation` | `MachineCertificateChallengeUpdateRequest` | `EmptyPayload` (`{}`) — self-hosted relay ONLY, **daemon-called** while a shared-port certificate for the machine's wildcard name is being issued (Plan-025 Phase 8) |
@@ -30,10 +32,22 @@ The machine's own record on the control plane: the daemon registers it, and the 
 // refused.
 type EmptyPayload = Record<string, never>; // {}
 
+interface MachineRemoteControlReadRequest {
+  machineId: MachineId;
+}
+
+interface MachineRemoteControlUpdateRequest {
+  machineId: MachineId;
+  enabled: boolean;
+}
+
+interface MachineRemoteControlResponse {
+  enabled: boolean;
+}
+
 interface MachineRegisterRequest {
   machineId: MachineId;
   identityKey: MachineIdentityKey; // the service's Ed25519 key, the one key a machine has: `{algorithm: "ed25519", publicKey}`, the public half in base64 (32 bytes); stored as machines.public_key and key_algorithm
-  name: string; // the machine's name as the person sees it; at most 256 chars
   platform: string; // the operating system the service runs on, as the service reports it; at most 128 chars
   serviceVersion: string; // the service's version; at most 64 chars
 }
@@ -65,7 +79,7 @@ The control-plane procedures that keep the person's devices, passkeys and trust 
 
 | Method | Procedure type | Request schema | Response schema |
 | --- | --- | --- | --- |
-| `device.subscribe` | `subscription` | `EmptyPayload` (`{}`) | `DeviceListSnapshot`, then `DeviceListEvent` (stream) — the machines, devices and passkeys with each one's connected state and last-seen time and `statementHead`, the chain's newest statement; then each statement's event carrying its kind as its name, `device.forgotten` and `machine.registered`, and after every change, a statement's or any other, the whole `DeviceListSnapshot` again, which a reader that holds a list puts in its place; event-driven, no polling; keepalives and the stream's end at its token's expiry or its family's revocation per [ADR-013](../../decisions/013-control-plane-api.md) (Plan-025 Phase 5) |
+| `device.subscribe` | `subscription` | `EmptyPayload` (`{}`) | `DeviceListSnapshot`, then `DeviceListEvent` (stream). Each snapshot includes `machines`, `devices`, `passkeys` and `statementHead` (the newest statement hash or `null` before the chain opens). Each machine reports account permission (`remoteControl`) separately from its relay presence (`reachable`). Statement events carry the statement kind as their name. Row events include `device.forgotten` and `machine.registered`. Each change, including a permission change alone, delivers a whole replacement snapshot in the same shape as the first. The stream uses keepalives and ends on token expiry or family revocation per [ADR-013](../../decisions/013-control-plane-api.md) (Plan-025 Phase 5). |
 | `device.link.start` | `mutation` | `EmptyPayload` (`{}`) | `DeviceLinkStartResponse` — opens the five-minute single-use link (Plan-025 Phase 5) |
 | `device.link.redeem` | `mutation` | `DeviceLinkRedeemRequest` | `DeviceLinkRedeemResponse` — the new device redeems the link; both devices then show the six digits derived from their keys (Plan-025 Phase 5) |
 | `device.link.confirm` | `mutation` | `DeviceLinkConfirmRequest` | `EmptyPayload` (`{}`) — posts the `device.linked` statement; re-linking on the same key is refused (Plan-025 Phase 5) |
@@ -182,6 +196,8 @@ interface RelayNegotiationResponse {
 ```
 
 **The channel.** Each channel is the Noise Protocol Framework's KK handshake and transport in one of two profiles, run afresh on every connection and every 10 minutes on a long one ([Spec-027 §The encryption envelope](../../specs/027-remote-control.md#the-encryption-envelope)). The connection's first frame, before any handshake message, is `{channelVersion, profiles}`: the channel version and the profiles the connecting device runs, in its order of preference. The machine answers `{profile}`, the first of them it also runs, or closes the connection with `channel.noCommonProfile` ([Error Contracts §Relay](./error-contracts.md#relay)), with nothing to fall back to. Both ends bind the offer and the answer into the handshake's prologue. A profile is one full Noise protocol name, and there are two, `Noise_KK_25519_AESGCM_SHA256` offered first and `Noise_KK_25519_ChaChaPoly_SHA256` second, on `snow` (built with `ring-accelerated`) on the machine. The first frame's shape, the profile names and `channel.noCommonProfile` are wire, so they live in `crates/sidekicks-contracts`, and the channel's TypeScript side for the web client and the iPhone app imports their generated TypeScript.
+
+Each carrier sends whole messages of at most 65,535 bytes, in order. The prologue is the original UTF-8 JSON offer followed immediately by the original answer. Each initial handshake message is `0x00` followed by the Noise KK message with an empty payload. Thereafter the plaintext of one sealed message is exactly one lane frame, `0x81` alone for cut-over, or `0x80` followed by a fresh KK message with an empty payload. Every ten minutes the connecting device starts that exchange on the original profile and prologue. It pauses writes and continues opening earlier traffic until the reply. The machine seals its reply under the old keys before switching both directions. The device switches on opening that reply. Each carrier has its own keys and deadline, including an idle relay after cut-over.
 
 **The direct path's setup.** Two methods, served only in the channel's method table, so the local socket answers them as an unknown method ([Spec-027 §The direct path](../../specs/027-remote-control.md#the-direct-path)):
 

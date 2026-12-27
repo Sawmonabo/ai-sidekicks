@@ -163,6 +163,7 @@ CREATE TABLE machines (
   name               TEXT NOT NULL,
   platform           TEXT NOT NULL,
   service_version    TEXT NOT NULL,
+  remote_control     INTEGER NOT NULL DEFAULT 0 CHECK(remote_control IN (0, 1)),
   registered_at      INTEGER NOT NULL DEFAULT (unixepoch()),
   last_connected_at  INTEGER
 ) STRICT;

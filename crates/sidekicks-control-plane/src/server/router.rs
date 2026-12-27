@@ -11,6 +11,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
+use sidekicks_contracts::account::sign_in::ACCOUNT_MACHINE_KEY_CHANGED;
 use sidekicks_contracts::dpop::{DPOP_AUTHORIZATION_SCHEME, DPOP_PROOF_ALGORITHM};
 use sidekicks_contracts::jsonrpc::issue::Issue;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -119,6 +120,38 @@ impl ControlPlaneRefusal {
         Self::Plain(PlainRefusal {
             code: RefusalCode::AccountChainAlreadyOpen,
             message: "The account's chain is already open.".to_owned(),
+        })
+    }
+
+    /// Unknown machines and machines outside the caller's authority give the same reply.
+    pub(crate) fn refuse_machine_access() -> Self {
+        Self::Plain(PlainRefusal {
+            code: RefusalCode::MachinePermissionDenied,
+            message: "No access to this computer".to_owned(),
+        })
+    }
+
+    /// A sign-in on another device cannot enable access.
+    pub(crate) fn refuse_remote_enable() -> Self {
+        Self::Plain(PlainRefusal {
+            code: RefusalCode::MachineRemoteControlOnlyAtThisComputer,
+            message: "Turn on Remote Control at that computer".to_owned(),
+        })
+    }
+
+    /// Only a fresh opt-in on the machine can restore access.
+    pub(crate) fn refuse_remote_control_off() -> Self {
+        Self::Plain(PlainRefusal {
+            code: RefusalCode::MachineRemoteControlOff,
+            message: "Remote Control is off".to_owned(),
+        })
+    }
+
+    /// Registration cannot replace a machine's enrolled key.
+    pub(crate) fn refuse_machine_key_changed() -> Self {
+        Self::Plain(PlainRefusal {
+            code: RefusalCode::MachineKeyChanged,
+            message: ACCOUNT_MACHINE_KEY_CHANGED.to_owned(),
         })
     }
 
