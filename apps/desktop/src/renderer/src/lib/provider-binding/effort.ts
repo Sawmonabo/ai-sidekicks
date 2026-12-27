@@ -1,3 +1,4 @@
+import { AUTO_EFFORT } from "@ai-sidekicks/contracts/agent/definition";
 import type { EffortScope } from "@ai-sidekicks/contracts/agent/provider-binding";
 import type { ProviderModel } from "@ai-sidekicks/contracts/provider/driver/capabilities";
 import type { SessionMode } from "@ai-sidekicks/contracts/session/controls/methods";
@@ -14,7 +15,8 @@ export class EffortHistory {
     toggled: string,
   ): void {
     const previous = this.#for(scope);
-    if (level !== null && level !== toggled) previous[mode] = level;
+    // Auto clears the native level. It cannot replace the last concrete choice.
+    if (level !== null && level !== AUTO_EFFORT && level !== toggled) previous[mode] = level;
   }
 
   /** A model move can invalidate the old level. Only the driver supplies an alternative. */

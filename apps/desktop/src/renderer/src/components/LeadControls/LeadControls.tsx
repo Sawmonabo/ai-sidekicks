@@ -11,6 +11,7 @@ import {
 import { Menu } from "@base-ui/react/menu";
 import { useContext, type ReactNode } from "react";
 
+import { AUTO_EFFORT } from "@ai-sidekicks/contracts/agent/definition";
 import type {
   AgentBindingSwitchPending,
   EffortToggleSelection,
@@ -99,7 +100,7 @@ export interface LeadControlsProps {
 /** A draft or session's model, effort, speed, mode and permissions as its reads arrive. */
 export function LeadControls(props: LeadControlsProps): React.JSX.Element {
   const { onEffort, onSpeed, disabled, permissionLevel, sessionMode, resolved, model } = props;
-  const effort = props.effort ?? "auto";
+  const effort = props.effort ?? AUTO_EFFORT;
   const isPlan = sessionMode === "plan";
   const options = props.options;
   const available =
