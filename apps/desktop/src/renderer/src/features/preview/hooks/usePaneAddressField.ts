@@ -1,6 +1,7 @@
-// The address field's state, held for the pane it was typed for. What the field means lives in
+// The address field's state, held for the tab it was typed for. What the field means lives in
 // `address-field-model.ts`; this module owns whose it is, which a reused component instance
 // gets wrong.
+import type { PreviewPageId } from "@ai-sidekicks/contracts/preview/methods";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { FOLLOWING_ADDRESS_FIELD, type AddressFieldState } from "../address-field-model.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
@@ -12,14 +13,18 @@ export interface PaneAddressField {
 }
 
 /**
- * Hold the address field's state for one pane. The subject is `(bridge, paneId)`, resolved during
+ * Hold the address field's state for one tab. The subject is `(bridge, paneId, pageId)`, resolved during
  * render rather than in an effect, since the first pass is the one an Enter can reach. A
- * different pane reads the seed, so it has nothing of the previous pane to submit.
+ * different tab reads the seed, so it has nothing of the previous tab to submit.
  */
-export function usePaneAddressField(bridge: PlatformBridge, paneId: string): PaneAddressField {
+export function usePaneAddressField(
+  bridge: PlatformBridge,
+  paneId: string,
+  pageId: PreviewPageId | undefined,
+): PaneAddressField {
   const { value: addressField, publish: setAddressField } = useSubjectScopedState(
     bridge,
-    paneId,
+    JSON.stringify([paneId, pageId]),
     () => FOLLOWING_ADDRESS_FIELD,
   );
   return { addressField, setAddressField };

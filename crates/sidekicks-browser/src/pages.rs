@@ -1,6 +1,7 @@
 //! Session tab order and selection are committed together. The latest list is the only frame
 //! retained for a subscriber. A live page's debugger is held only in memory.
 
+mod icons;
 pub(crate) mod release;
 pub mod schema;
 
@@ -160,7 +161,7 @@ impl Store {
                         return Err(Refusal::NoSession.into());
                     }
                     Ok(match stored {
-                        Some(frame) => serde_json::from_str(&frame)?,
+                        Some(frame) => icons::read(&frame)?,
                         None => PreviewPageListFrame {
                             pages: Vec::new(),
                             active_index: active(None),
@@ -199,7 +200,7 @@ impl Store {
         mut frame: PreviewPageListFrame,
     ) -> Result<()> {
         session.servers.retain(&mut frame);
-        let written = serde_json::to_string(&frame)?;
+        let written = icons::store(&mut frame)?;
         self.writer
             .write(vec![WriteStatement {
                 sql: Cow::Borrowed(
@@ -330,6 +331,15 @@ pub(crate) fn opening(page_id: PreviewPageId, url: Url) -> Result<PreviewPage> {
     })
 }
 
+/// A reload keeps the last known icon while the same page is loading.
+pub(crate) fn replace(tab: &mut PreviewPage, mut opening: PreviewPage) {
+    opening.zoom_factor = tab.zoom_factor;
+    if opening.address == tab.address {
+        opening.favicon = tab.favicon.take();
+    }
+    *tab = opening;
+}
+
 impl Page {
     /// Collects only origins, including frames outside the page's own origin.
     pub(crate) async fn origins(&self) -> Result<Vec<String>> {
@@ -412,7 +422,11 @@ impl Commands<'_> {
         url.host_str()
             .unwrap_or_default()
             .clone_into(&mut page.host);
-        page.address = public_address(url)?;
+        let address = public_address(url)?;
+        if page.address != address {
+            page.favicon = None;
+        }
+        page.address = address;
         field(entry, "title")?.clone_into(&mut page.title);
         let blank = entries
             .first()

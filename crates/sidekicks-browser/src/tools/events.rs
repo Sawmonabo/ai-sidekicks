@@ -6,7 +6,10 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use rmcp::model::Tool;
 use serde_json::{Value, json};
-use sidekicks_contracts::preview::page::{PreviewAddress, PreviewPage, PreviewPageLoadState};
+use sidekicks_contracts::jsonrpc::framing::MAX_ONE_ATTACHMENT_BYTES;
+use sidekicks_contracts::preview::page::{
+    PreviewAddress, PreviewImageMediaType, PreviewPage, PreviewPageLoadState,
+};
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{Semaphore, broadcast, watch};
@@ -19,7 +22,8 @@ use crate::cdp::{Connection, Page, Result, field};
 use crate::pages::public_address;
 
 const RECORD_LIMIT: usize = 500;
-const TEXT_LIMIT: usize = 4096;
+/// Each debugger record keeps at most this many characters per text field.
+pub(crate) const TEXT_LIMIT: usize = 4096;
 
 // A debugger can still show its previous document after the directory has
 // committed a new destination. Keep the observed address with the approval nonce.
@@ -51,7 +55,7 @@ fn displayed_address(frame: &Value) -> Option<PreviewAddress> {
 
 /// The selected document and the debugger that can still speak for it.
 #[derive(Clone)]
-pub(super) struct Document {
+pub(crate) struct Document {
     version: watch::Receiver<MainFrame>,
     closed: CancellationToken,
 }
@@ -61,9 +65,9 @@ impl Document {
         self.version.borrow().identity
     }
 
-    // A released tab can be selected before restoration. Once attached, the
-    // selected document must show the committed address, including redirects.
-    pub(super) fn ready(tab: &PreviewPage, document: Option<&Self>) -> bool {
+    /// A released tab can be selected before restoration. Once attached, the
+    /// selected document must show the committed address, including redirects.
+    pub(crate) fn ready(tab: &PreviewPage, document: Option<&Self>) -> bool {
         matches!(tab.load_state, PreviewPageLoadState::Loaded {})
             && document.is_none_or(|document| {
                 document.version.borrow().address.as_ref() == Some(&tab.address)
@@ -71,7 +75,8 @@ impl Document {
             })
     }
 
-    pub(super) fn current(&self) -> bool {
+    /// The original debugger is still presenting the same document.
+    pub(crate) fn current(&self) -> bool {
         !self.closed.is_cancelled() && matches!(self.version.has_changed(), Ok(false))
     }
 
@@ -240,6 +245,15 @@ struct Request {
     status: String,
     headers: String,
     response_headers: String,
+    document: Option<Uuid>,
+    image: Option<Image>,
+}
+
+// Track size only. The browser owns the bytes until a page explicitly names the icon.
+struct Image {
+    media: PreviewImageMediaType,
+    bytes: u64,
+    complete: bool,
 }
 
 impl Events {
@@ -303,8 +317,23 @@ impl Events {
                 .is_some_and(|bound| !bound.host.is_cancelled())
     }
 
-    /// Records a single debugger event, without waiting on a command.
-    pub(crate) fn observe(&self, session: &str, method: &str, params: Value) -> Result<()> {
+    /// Only a complete, bounded image in the current main document can supply an icon.
+    pub(crate) fn icon_response(&self, urls: &[Value]) -> Option<(String, PreviewImageMediaType)> {
+        let document = self.document.borrow().identity;
+        let requests = lock(&self.requests);
+        requests.iter().rev().find_map(|request| {
+            let image = request.image.as_ref()?;
+            (image.complete
+                && request.document == Some(document)
+                && urls
+                    .iter()
+                    .any(|url| url.as_str() == Some(request.url.as_str())))
+            .then(|| (request.id.clone(), image.media.clone()))
+        })
+    }
+
+    /// Records one event. A late icon response asks for a tab update after the load.
+    pub(crate) fn observe(&self, session: &str, method: &str, params: Value) -> Result<bool> {
         match method {
             "WebMCP.toolsAdded" | "WebMCP.toolsRemoved" => {
                 let mut changed = false;
@@ -436,10 +465,18 @@ impl Events {
                     requests.pop_front();
                 }
                 let request = &params["request"];
+                let frame = self.document.borrow();
+                let url = field(request, "url")?;
+                let main = self.session == session
+                    && frame.id.is_some()
+                    && frame.id.as_deref() == params["frameId"].as_str()
+                    && url.len() <= TEXT_LIMIT;
                 requests.push_back(Request {
+                    document: main.then_some(frame.identity),
+                    image: None,
                     id: field(&params, "requestId")?.to_owned(),
                     method: field(request, "method")?.to_owned(),
-                    url: field(request, "url")?.chars().take(TEXT_LIMIT).collect(),
+                    url: url.chars().take(TEXT_LIMIT).collect(),
                     kind: params["type"].as_str().unwrap_or_default().to_owned(),
                     status: String::new(),
                     response_headers: String::new(),
@@ -457,6 +494,21 @@ impl Events {
                     .rev()
                     .find(|request| request.id == id)
                 {
+                    if self.session == session
+                        && request.document.is_some()
+                        && matches!(request.kind.as_str(), "Image" | "Other")
+                        && params["response"]["status"]
+                            .as_f64()
+                            .is_some_and(|status| (200.0..300.0).contains(&status))
+                        && let Ok(media) =
+                            serde_json::from_value(params["response"]["mimeType"].clone())
+                    {
+                        request.image = Some(Image {
+                            media,
+                            bytes: 0,
+                            complete: false,
+                        });
+                    }
                     request.response_headers = params["response"]["headers"]
                         .to_string()
                         .chars()
@@ -473,6 +525,26 @@ impl Events {
                                 .unwrap_or_default()
                         )
                     };
+                }
+            }
+            "Network.dataReceived" | "Network.loadingFinished" if session == self.session => {
+                let id = field(&params, "requestId")?;
+                if let Some(request) = lock(&self.requests)
+                    .iter_mut()
+                    .rev()
+                    .find(|request| request.id == id)
+                    && let Some(image) = &mut request.image
+                {
+                    if method == "Network.dataReceived" {
+                        image.bytes = image
+                            .bytes
+                            .saturating_add(params["dataLength"].as_u64().unwrap_or(u64::MAX));
+                    } else {
+                        image.complete =
+                            image.bytes > 0 && image.bytes <= MAX_ONE_ATTACHMENT_BYTES as u64;
+                        return Ok(image.complete
+                            && (request.kind == "Other" || request.url.ends_with("/favicon.ico")));
+                    }
                 }
             }
             "Fetch.requestPaused" => {
@@ -493,7 +565,7 @@ impl Events {
             }
             _ => {}
         }
-        Ok(())
+        Ok(false)
     }
 
     fn forget_document(&self, id: &str, main: Option<&Value>) {
@@ -532,7 +604,8 @@ impl Events {
         self.drag.subscribe()
     }
 
-    pub(super) fn document(&self) -> Document {
+    /// Pin the current main document for a read or an approved action.
+    pub(crate) fn document(&self) -> Document {
         Document {
             version: self.document.subscribe(),
             closed: self.closed.clone(),

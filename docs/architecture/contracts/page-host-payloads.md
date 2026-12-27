@@ -70,9 +70,12 @@ The main process attaches Electron's in-process debugger to each Preview page vi
 interface PreviewPage {
   pageId: string;
   address: string;
-  title: string; // the host until the page's own title arrives
-  favicon?: Uint8Array; // a `Bytes` attachment beside the JSON, at most the frame's 4 MiB attachment cap
-  loadState: "loading" | "loaded" | "failed";
+  devServerPort?: number; // the original port when this page follows a dev server
+  host: string;
+  title: string; // show host while the title is empty
+  // The page's own image, if available. All icons together share the frame's 4 MiB attachment cap.
+  favicon: { mediaType: string; data: Uint8Array } | null;
+  loadState: { kind: "loading"; progress: number | null } | { kind: "loaded" } | { kind: "failed" };
   // The history depth behind and ahead of where the page stands — what the back and forward controls
   // read to decide whether they can act. They are the one pair of controls the console grays in place
   // rather than hiding, because the person changes their subject by following a link.
@@ -90,7 +93,7 @@ interface PreviewPageSubscribeRequest {
   sessionId: SessionId;
 }
 // One emission of the stream: the first is the current state, then one per change. The daemon keeps each
-// session's pages — address, order, which is active, zoom — in its own per-session page store: a service
+// session's pages, including address, order, selection, zoom and icons, in its page store. A service
 // restart reconnects the page views the app still holds without reloading them, and headless pages, and
 // every page after an app restart, come back released.
 interface PreviewPageListFrame {

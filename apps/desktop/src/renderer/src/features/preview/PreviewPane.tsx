@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef } from "react";
 import {
+  PREVIEW_ADDRESS_REFUSED_CODE,
   PREVIEW_ZOOM_FACTORS,
   type PreviewPageTarget,
   type PreviewNavigationTarget,
@@ -19,11 +20,11 @@ import {
   CALL_REJECTED_FALLBACK,
 } from "#renderer/services/daemon/reply.js";
 
-import { usePreviewPaneActs } from "./hooks/usePreviewPaneActs.js";
+import { usePreviewPaneActs, type PreviewPaneActs } from "./hooks/usePreviewPaneActs.js";
 import { useNativePage } from "./hooks/useNativePage.js";
 import { PreviewPaneContent, type PreviewChromeActs } from "./components/PreviewPaneContent.js";
 import { activePageOf, type PageListReading } from "./page-list-reading.js";
-import { AddressLineButton } from "./components/AddressLineButton.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { usePageMarks } from "./hooks/usePageMarks.js";
 
 /** The page list follows its session even when a new pane takes the same position. */
@@ -66,20 +67,24 @@ function SessionPreview({
   const native = useNativePage(bridge, paneId, sessionId, visible, paneActs.refuseLocally);
   const marks = usePageMarks(bridge, session, visible, native, paneActs);
   const report = useCallback(
-    (operation: () => Promise<DaemonReply<unknown>>) => {
-      run(async () => {
-        const reply = await operation();
-        if (reply.status === "served") return undefined;
-        if (reply.refusal.code === "preview.addressRefused")
-          return {
-            ...reply.refusal,
-            detail:
-              reply.refusal.reason === "scheme"
-                ? "Preview can only open web addresses."
-                : "Preview does not search. Type an address, not words.",
-          };
-        return reply.refusal;
-      }, CALL_REJECTED_FALLBACK);
+    (operation: () => Promise<DaemonReply<unknown>>, control?: PreviewPaneActs["control"]) => {
+      run(
+        async () => {
+          const reply = await operation();
+          if (reply.status === "served") return undefined;
+          if (reply.refusal.code === PREVIEW_ADDRESS_REFUSED_CODE)
+            return {
+              ...reply.refusal,
+              detail:
+                reply.refusal.reason === "scheme"
+                  ? "Preview can only open web addresses."
+                  : "Preview does not search. Type an address, not words.",
+            };
+          return reply.refusal;
+        },
+        CALL_REJECTED_FALLBACK,
+        control,
+      );
     },
     [run],
   );
@@ -91,7 +96,7 @@ function SessionPreview({
   );
   const selectPage = useCallback(
     (id: PreviewPageId) => {
-      report(() => callDaemon(bridge, "preview.page.activate", { sessionId, pageId: id }));
+      report(() => callDaemon(bridge, "preview.page.activate", { sessionId, pageId: id }), "tab");
     },
     [bridge, report, sessionId],
   );
@@ -104,8 +109,9 @@ function SessionPreview({
   }, [releasedId, native.showing, selectPage]);
   const automatic = useRef(false);
   useEffect(() => {
-    if (reading.pages?.pages.length) automatic.current = true;
-    else if (reading.servers?.length === 0) automatic.current = false;
+    // A stopped server or an explicit close returns to the rows, even if only one is left.
+    if (reading.pages?.pages.length || (reading.servers && reading.servers.length > 1))
+      automatic.current = true;
     if (!native.showing || automatic.current || !reading.pages || reading.servers?.length !== 1)
       return;
     const server = reading.servers[0];
@@ -145,15 +151,16 @@ function SessionPreview({
     },
     selectPage,
     closePage: (id) => {
-      report(() => callDaemon(bridge, "preview.page.close", { sessionId, pageId: id }));
+      report(() => callDaemon(bridge, "preview.page.close", { sessionId, pageId: id }), "tab");
     },
-    reorderPage: async (id, toIndex) => {
-      const reply = await callDaemon(bridge, "preview.page.reorder", {
+    reorderPage: (id, toIndex) => {
+      const result = callDaemon(bridge, "preview.page.reorder", {
         sessionId,
         pageId: id,
         toIndex,
-      });
-      return reply.status === "refused" ? reply.refusal : undefined;
+      }).then((reply) => (reply.status === "refused" ? reply.refusal : undefined));
+      run(() => result, CALL_REJECTED_FALLBACK, "move");
+      return result;
     },
   };
   const zoom = (change: -1 | 0 | 1): void => {
@@ -201,16 +208,19 @@ function SessionPreview({
       marks={marks}
     >
       {page && failed ? (
-        <div className="meridian-preview-pane__body">
-          <span>{page.host} did not answer.</span>
-          <AddressLineButton label="Try again" onActivate={acts.reload} />
+        <div className="meridian-preview-pane__body meridian-preview-pane__body--failed">
+          <InlineRefusal
+            code="preview-unavailable"
+            detail={`${page.host} did not answer.`}
+            onTryAgain={acts.reload}
+          />
         </div>
       ) : visible === undefined ? (
         <div className="meridian-preview-pane__body">
           {reading.servers === null || reading.pages === null
             ? "Preview couldn’t reconnect."
             : !reading.servers || !reading.pages || (releasedId && !paneActs.refusal)
-              ? "Looking for pages…"
+              ? "Loading…"
               : reading.servers.length === 0
                 ? `No dev server is running in ${project?.name ?? "this project"}`
                 : reading.servers.map((server) => (

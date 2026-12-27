@@ -1,8 +1,7 @@
 // Decides which of the pane's acts may still render its answer. Acts overlap (reload can be
 // pending when stop is pressed), so each takes a token and a completion writes only while its
 // token is newest, else an older completion would show or clear the wrong refusal. Local refusals
-// take a token too; dismissal takes none, since an in-flight act's failure is still news. A
-// refusal belongs to the `(bridge, paneId)` it was raised under, so a swap cannot inherit it.
+// take a token too. A refusal belongs to the pane that raised it, so a swap cannot inherit it.
 
 import { useCallback } from "react";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -57,21 +56,24 @@ const PREVIEW_ACT_SEQUENCE_DISPOSAL: SubjectScopedDisposal<PreviewActSequence> =
 
 /** The pane's acts, and the one refusal they report between them. */
 export interface PreviewPaneActs {
-  /** The newest act's refusal, or `undefined` where the newest act did not refuse. */
+  /** The strip announces its own move result. Other lines speak as they appear. */
+  readonly control: "address" | "tab" | "move";
   readonly refusal: ExtendedRefusal | undefined;
   /**
    * Dispatch one act. The thunk answers with the refusal to render, or `undefined` where the act
    * was served; a rejection is normalized through the wire-rejection reader, so a code the
    * other side sent survives.
    */
-  run(act: () => Promise<ExtendedRefusal | undefined>, fallback: RejectionFallback): void;
+  run(
+    act: () => Promise<ExtendedRefusal | undefined>,
+    fallback: RejectionFallback,
+    control?: PreviewPaneActs["control"],
+  ): void;
   /**
    * Refuse here and now, without crossing the boundary. Outranks anything in flight. The code
    * is one of the pane's own closed set, so a new one is a decision.
    */
   refuseLocally(code: PreviewPaneRefusalCode, detail: string): void;
-  /** Clear what is on screen. Starts nothing, and supersedes nothing. */
-  dismiss(): void;
 }
 
 /**
@@ -86,24 +88,30 @@ export function usePreviewPaneActs(bridge: PlatformBridge, paneId: string): Prev
     () => new PreviewActSequence(),
     PREVIEW_ACT_SEQUENCE_DISPOSAL,
   );
-  const { value: refusal, publish } = useSubjectScopedState<ExtendedRefusal | undefined>(
-    bridge,
-    paneId,
-    () => undefined,
-  );
+  const { value: feedback, publish } = useSubjectScopedState<
+    Pick<PreviewPaneActs, "refusal" | "control"> | undefined
+  >(bridge, paneId, () => undefined);
 
   const run = useCallback(
-    (act: () => Promise<ExtendedRefusal | undefined>, fallback: RejectionFallback): void => {
+    (
+      act: () => Promise<ExtendedRefusal | undefined>,
+      fallback: RejectionFallback,
+      control: PreviewPaneActs["control"] = "address",
+    ): void => {
       const token = sequence.begin();
+      publish(undefined);
       void act().then(
         (outcome) => {
           if (sequence.isNewest(token)) {
-            publish(outcome);
+            publish(outcome && { refusal: outcome, control });
           }
         },
         (failure: unknown) => {
           if (sequence.isNewest(token)) {
-            publish(normalizeWireRejection(PREVIEW_PANE_REFUSAL_ORIGIN, failure, fallback));
+            publish({
+              refusal: normalizeWireRejection(PREVIEW_PANE_REFUSAL_ORIGIN, failure, fallback),
+              control,
+            });
           }
         },
       );
@@ -114,14 +122,15 @@ export function usePreviewPaneActs(bridge: PlatformBridge, paneId: string): Prev
   const refuseLocally = useCallback(
     (code: PreviewPaneRefusalCode, detail: string): void => {
       sequence.begin();
-      publish(refuse(PREVIEW_PANE_REFUSAL_ORIGIN, code, detail));
+      publish({ refusal: refuse(PREVIEW_PANE_REFUSAL_ORIGIN, code, detail), control: "address" });
     },
     [publish, sequence],
   );
 
-  const dismiss = useCallback((): void => {
-    publish(undefined);
-  }, [publish]);
-
-  return { refusal, run, refuseLocally, dismiss };
+  return {
+    refusal: feedback?.refusal,
+    control: feedback?.control ?? "address",
+    run,
+    refuseLocally,
+  };
 }

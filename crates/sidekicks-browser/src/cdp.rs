@@ -181,15 +181,6 @@ impl Routing {
                 loads.get(session).and_then(Weak::upgrade)
             }
         {
-            if matches!(
-                method,
-                "Page.frameNavigated"
-                    | "Page.navigatedWithinDocument"
-                    | "Page.loadEventFired"
-                    | "Page.frameStoppedLoading"
-            ) {
-                load.changed.send_modify(|_| {});
-            }
             let params: Value = serde_json::from_str(params.get())?;
             if method == "Target.attachedToTarget" && params["targetInfo"]["type"] == "iframe" {
                 let child = field(&params, "sessionId")?;
@@ -215,7 +206,17 @@ impl Routing {
                 load.snapshots.observe(session, method, &params);
             }
             if method != "Page.lifecycleEvent" {
-                load.events.observe(session, method, params)?;
+                if load.events.observe(session, method, params)?
+                    || matches!(
+                        method,
+                        "Page.frameNavigated"
+                            | "Page.navigatedWithinDocument"
+                            | "Page.loadEventFired"
+                            | "Page.frameStoppedLoading"
+                    )
+                {
+                    load.changed.send_modify(|_| {});
+                }
                 return Ok(());
             }
             if let (Some(loader), Some(name)) =

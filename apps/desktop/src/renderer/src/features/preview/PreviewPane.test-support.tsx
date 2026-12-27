@@ -1,4 +1,4 @@
-// Shared mounts and queries for the Preview pane suites: the pane context, the refusal banner,
+// Shared mounts and queries for the Preview pane suites: the pane context, the refusal line,
 // the address field and the fixture bridge the geometry suites share.
 
 import { act, render, screen, waitFor, type RenderResult } from "@testing-library/react";
@@ -17,6 +17,7 @@ import { RecordingPageHost } from "./geometry/publisher.test-support.js";
 import type { PageHost } from "./geometry/page-host.js";
 import type { PaneContextOf } from "#renderer/registries/panes/body-for-kind.js";
 import { paneContext } from "#test/helpers/pane-context.js";
+import { usePreviewPaneActs } from "./hooks/usePreviewPaneActs.js";
 import { PreviewPaneContent, type PreviewChromeActs } from "./components/PreviewPaneContent.js";
 
 /** The context the pane is handed, and the fixture whose window it is mounted in. */
@@ -25,12 +26,12 @@ export interface PreviewPaneSubject {
   readonly fixture: FixtureBridge;
 }
 
-/** Waits until the refusal banner is present. */
+/** Waits until the pane shows its refusal. */
 export async function findRefusalBanner(): Promise<HTMLElement> {
   return waitFor(() => {
-    const banner = queryRefusalBanner();
-    expect(banner).not.toBeNull();
-    return banner as HTMLElement;
+    const line = previewPaneRegion().querySelector<HTMLElement>("[data-refusal-code]");
+    expect(line).not.toBeNull();
+    return line as HTMLElement;
   });
 }
 
@@ -85,27 +86,32 @@ export function chromeFor(
   return (
     <FixtureBridgeProvider fixture={subject.fixture}>
       <LiveAnnouncerProvider>
-        <PreviewPaneContent
-          {...subject.context}
-          navigation={{ kind: "reading" }}
-          pages={{ kind: "reading" }}
-          acts={acts}
-          pageHost={pageHost}
-        />
+        <FixtureChrome subject={subject} acts={acts} pageHost={pageHost} />
       </LiveAnnouncerProvider>
     </FixtureBridgeProvider>
   );
 }
 
-/**
- * The refusal banner (a plain group with the banner class), or null. The port settles a refusal
- * asynchronously, so await it through `findRefusalBanner`.
- */
-function queryRefusalBanner(): HTMLElement | null {
+function FixtureChrome({
+  subject,
+  acts,
+  pageHost,
+}: {
+  subject: PreviewPaneSubject;
+  acts: PreviewChromeActs;
+  pageHost: PageHost;
+}): React.JSX.Element {
+  const { bridge, paneId } = subject.context;
+  const feedback = usePreviewPaneActs(bridge, paneId);
   return (
-    screen
-      .queryAllByRole("group")
-      .find((element) => element.classList.contains("meridian-refusal--banner")) ?? null
+    <PreviewPaneContent
+      {...subject.context}
+      navigation={{ kind: "reading" }}
+      pages={{ kind: "reading" }}
+      acts={acts}
+      pageHost={pageHost}
+      feedback={feedback}
+    />
   );
 }
 

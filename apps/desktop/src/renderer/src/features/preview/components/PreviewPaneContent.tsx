@@ -2,7 +2,10 @@ import "./PreviewPaneContent.css";
 
 import { useEffect, useCallback, useId, useRef } from "react";
 
-import type { PreviewPageId } from "@ai-sidekicks/contracts/preview/methods";
+import {
+  PREVIEW_ADDRESS_REFUSED_CODE,
+  type PreviewPageId,
+} from "@ai-sidekicks/contracts/preview/methods";
 
 import type { PageHost } from "../geometry/page-host.js";
 import {
@@ -24,12 +27,9 @@ import { useViewDismissal } from "#renderer/hooks/useViewDismissal.js";
 import { isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
 import { PREVIEW_ZOOM_KEYS } from "../handback/chord/mirror.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
-import { RefusalBanner } from "#renderer/components/Refusal/RefusalBanner.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
-import { useAnnounceBannerRefusal } from "#renderer/hooks/announce/useAnnounceBannerRefusal.js";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
-import { usePreviewPaneActs } from "../hooks/usePreviewPaneActs.js";
 import { useGeometryPublisher } from "../hooks/useGeometryPublisher.js";
 import { usePaneAddressField } from "../hooks/usePaneAddressField.js";
 import type { PreviewConditions, PreviewPicture } from "#shared/preview.js";
@@ -72,7 +72,7 @@ export interface PreviewPaneContentProps extends PaneContextOf<"browser"> {
   readonly acts: PreviewChromeActs;
   /** Where the pane's rectangle goes. */
   readonly pageHost: PageHost;
-  readonly feedback?: PreviewPaneActs;
+  readonly feedback: PreviewPaneActs;
   readonly root?: React.RefObject<HTMLDivElement | null>;
   readonly inspect?: () => void;
   readonly zoom?: (change: -1 | 0 | 1) => void;
@@ -84,20 +84,26 @@ export interface PreviewPaneContentProps extends PaneContextOf<"browser"> {
   readonly children?: React.ReactNode;
 }
 
-/** The pane body: tab strip, address line, and the viewport a native view is placed over. */
+/** The address line, tab strip and viewport a native view is placed over. */
 export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.Element {
   const { bridge, paneId, navigation, pages, acts, pageHost } = props;
   const geometry = useGeometryPublisher(bridge, paneId, pageHost);
-  const { addressField, setAddressField } = usePaneAddressField(bridge, paneId);
-  const paneActs = usePreviewPaneActs(bridge, paneId);
-  const { refusal: actRefusal, run: runAct, refuseLocally, dismiss: dismissActRefusal } = paneActs;
-  useAnnounceBannerRefusal(actRefusal);
+  const { refusal, run: runAct, refuseLocally, control } = props.feedback;
+  const line = refusal && (
+    <InlineRefusal
+      {...refusal}
+      attempt={refusal}
+      isQuiet={refusal.code === PREVIEW_ADDRESS_REFUSED_CODE}
+      isStanding={control === "move"}
+    />
+  );
   const addressFieldId = useId();
   const address = useRef<HTMLInputElement>(null);
   // Only a served reading reports a page; any other arm leaves the history controls disabled
   // and the address field with nothing to follow.
   const reported = navigation.kind === "served" ? navigation.state : undefined;
   const reportedUrl = reported?.address;
+  const { addressField, setAddressField } = usePaneAddressField(bridge, paneId, reported?.pageId);
 
   const { root, inspect } = props;
   useEffect(() => {
@@ -157,13 +163,6 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
   return (
     <PaneFrame kind="browser" onKeyDownCapture={onKeyDown}>
       <div className="meridian-preview-pane" ref={root} data-preview-pane="" tabIndex={-1}>
-        <PageTabStrip
-          reading={pages}
-          onSelect={acts.selectPage}
-          onClose={acts.closePage}
-          onReorder={acts.reorderPage}
-        />
-
         <form onSubmit={submitDestination} className="meridian-preview-chrome">
           <AddressLineButton
             label="Back"
@@ -231,6 +230,15 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
             />
           ) : null}
         </form>
+        {control === "address" && line}
+
+        <PageTabStrip
+          reading={pages}
+          onSelect={acts.selectPage}
+          onClose={acts.closePage}
+          onReorder={acts.reorderPage}
+        />
+        {control !== "address" && line}
 
         {props.marks?.saveRefusal && (
           <InlineRefusal
@@ -238,12 +246,6 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
             detail={refusedActWords("save draft", props.marks.saveRefusal)}
             attempt={props.marks.saveRefusal}
           />
-        )}
-        {props.feedback?.refusal ? (
-          <RefusalBanner {...props.feedback.refusal} onDismiss={props.feedback.dismiss} />
-        ) : null}
-        {actRefusal === undefined ? null : (
-          <RefusalBanner {...actRefusal} onDismiss={dismissActRefusal} />
         )}
 
         <div

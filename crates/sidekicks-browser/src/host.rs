@@ -305,11 +305,10 @@ impl<L: PageLink + 'static> Browser<L> {
         } else {
             None
         };
-        let mut opening = destination.opening(id.clone())?;
+        let opening = destination.opening(id.clone())?;
         let existing = frame.pages.iter().position(|page| page.page_id == id);
         let at = if let Some(at) = existing {
-            opening.zoom_factor = frame.pages[at].zoom_factor;
-            frame.pages[at] = opening;
+            pages::replace(&mut frame.pages[at], opening);
             at
         } else {
             frame.pages.push(opening);
@@ -572,9 +571,10 @@ impl<L: PageLink + 'static> Browser<L> {
             if let Some(admission) = admission {
                 admission.check()?;
             }
-            let mut opening = destination.opening(request.page_id.clone())?;
-            opening.zoom_factor = current.zoom_factor;
-            frame.pages[at] = opening;
+            pages::replace(
+                &mut frame.pages[at],
+                destination.opening(request.page_id.clone())?,
+            );
             destination.keep(session, &request.page_id, &self.inner.discovery);
             self.inner.pages.save(session, frame.clone()).await?;
             self.selection_changed(session.id);
@@ -697,6 +697,7 @@ impl<L: PageLink + 'static> Browser<L> {
                     tracing::debug!(error = error.as_ref(), "Couldn't read the changed page");
                     continue;
                 }
+                view.page.refresh_icon(&mut frame.pages[at]).await;
                 if let Err(error) =
                     async { runtime.pages.visit(view.page.origins().await?).await }.await
                 {
