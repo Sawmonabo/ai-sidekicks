@@ -8,17 +8,15 @@ use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use sidekicks_provider::wsl::GuestHome;
+use sidekicks_std::file::run_on_blocking_thread;
 
 use super::account_home_read::HeldServiceOnHome;
-use super::{
-    CODEX_CAPABILITY_READ_FOLDER, CODEX_MCP_SIGN_IN_FOLDER, CodexServiceRegistry,
-    home_config_overrides, home_socket_path,
-};
-use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
-use crate::service::process::LaunchFolders;
-use crate::service::supervisor::{
-    CodexProgramResolver, CodexService, CodexServiceDependencies, CodexServiceSocket,
-};
+use super::transient::TransientUse;
+use super::{CODEX_CAPABILITY_READ_FOLDER, CODEX_MCP_SIGN_IN_FOLDER, CodexServiceRegistry};
+use crate::config_read::CODEX_CONFIG_FILE_NAME;
+use crate::service::home::{CodexHomeKind, CodexServiceHome};
+use crate::service::supervisor::{CodexProgramResolver, CodexServiceDependencies};
+use crate::session::errors::CodexError;
 
 impl CodexServiceRegistry {
     /// Start the probe on its own disk without waking a distribution. Refuse a changed
@@ -46,48 +44,59 @@ impl CodexServiceRegistry {
             .map_err(DriverError::from)
     }
 
-    /// Starts no process until the caller requests a login. On WSL, keep the private
-    /// sign-in folder on Windows and the socket and SQLite database on Linux.
-    /// Fails if the mount or database directory cannot be prepared.
+    /// Start one isolated MCP login. Hold its exact private configuration through
+    /// launch. A failed start or a dropped login retires the service before cleanup.
     pub(crate) async fn mcp_sign_in_service(
         &self,
-        codex_home: PathBuf,
-        guest: Option<Arc<GuestHome>>,
-    ) -> Result<(Arc<CodexService>, Option<ReadFolder>), DriverError> {
-        let (dependencies, sqlite) = if let Some(guest) = guest {
+        guest: Option<&Arc<GuestHome>>,
+        settings: String,
+    ) -> Result<HeldServiceOnHome, DriverError> {
+        let folder =
+            ReadFolder::create(self.data_folder(), None, &[CODEX_MCP_SIGN_IN_FOLDER]).await?;
+        let folder = run_on_blocking_thread(move || {
+            folder.selection().prepare_private_inputs(vec![(
+                CODEX_CONFIG_FILE_NAME.to_owned(),
+                settings.into_bytes(),
+            )])?;
+            Ok::<_, std::io::Error>(folder)
+        })
+        .await
+        .map_err(|error| DriverError::Internal(Box::new(error)))?;
+        self.hold_read_service(folder, guest, CodexHomeKind::McpSignIn)
+            .await
+            .map_err(DriverError::from)
+    }
+
+    /// A WSL sign-in reads a mounted private configuration and writes SQLite locally.
+    /// Other temporary services keep both on the executable's disk. Reject a lost mount.
+    pub(super) async fn temporary_home(
+        &self,
+        folder: ReadFolder,
+        guest: Option<&Arc<GuestHome>>,
+        kind: &CodexHomeKind,
+    ) -> Result<(PathBuf, TransientUse<'static>), CodexError> {
+        if let Some(guest) = guest
+            && *kind == CodexHomeKind::McpSignIn
+        {
             let local = guest
-                .mounted_path(self.data_folder(), &codex_home)
-                .map_err(|error| DriverError::Internal(Box::new(error)))?;
+                .mounted_path(self.data_folder(), folder.path())
+                .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
             let sqlite = ReadFolder::create(
                 self.data_folder(),
-                Some((&guest, &self.dependencies.spawner)),
+                Some((guest, &self.dependencies.spawner)),
                 &[crate::DESCRIPTOR.id, "mcp"],
             )
-            .await?;
-            (
-                self.distribution_dependencies(guest, local, Some(sqlite.path().to_owned())),
-                Some(sqlite),
-            )
-        } else {
-            (Arc::clone(&self.dependencies), None)
-        };
-        let home_socket = home_socket_path(&codex_home);
-        let kind = CodexHomeKind::McpSignIn;
-        let config_overrides = home_config_overrides(&kind);
-        let service = CodexService::new(
-            CodexServiceHome { codex_home, kind },
-            CodexServiceSocket {
-                path: home_socket.clone(),
-                home_socket,
-            },
-            CodexServiceKind::Account,
-            dependencies,
-            config_overrides,
-        );
-        if let Some(sqlite) = &sqlite {
-            service.bind_folders(LaunchFolders::Read(sqlite.selection()))?;
+            .await
+            .map_err(CodexError::Driver)?;
+            return Ok((
+                local,
+                TransientUse::MountedSignIn {
+                    home: folder,
+                    sqlite,
+                },
+            ));
         }
-        Ok((service, sqlite))
+        Ok((folder.path().to_owned(), TransientUse::Temporary(folder)))
     }
 
     /// The folder under the data folder each MCP sign-in's own folder is made in.

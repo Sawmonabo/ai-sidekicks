@@ -249,7 +249,9 @@ impl CodexProcessLaunch {
             if let Some(check) = &check
                 && matches!(
                     check.folders,
-                    LaunchFolders::Account(_, None) | LaunchFolders::Removed(_)
+                    LaunchFolders::Account(_, None)
+                        | LaunchFolders::Removed(_)
+                        | LaunchFolders::MountedSignIn(..)
                 )
             {
                 check.folders.verify().await?;

@@ -270,7 +270,8 @@ pub(crate) fn read_codex_server_entry(
     let sign_in_settings = entry
         .oauth
         .as_ref()
-        .filter(|oauth| oauth.client_id.is_some() || oauth.callback_url.is_some())
+        // Callback settings without an issued client belong to Codex's own flow.
+        .filter(|oauth| oauth.client_id.as_deref().is_some_and(is_owner_id))
         .map(|oauth| McpServerSignInSettings {
             client_id: oauth.client_id.clone(),
             callback_url: oauth.callback_url.clone(),
@@ -358,24 +359,31 @@ pub(crate) fn read_codex_server_entry(
     })
 }
 
+fn is_owner_id(id: &str) -> bool {
+    !id.trim().is_empty()
+}
+
+/// The registered client in a provider entry, using the spelling sent to Codex.
+/// A blank id takes the same unregistered path as an absent one.
+pub(crate) fn owner_client_id(entry: &Map<String, Value>) -> Option<&str> {
+    entry
+        .get(OAUTH_MEMBER)?
+        .get(OAUTH_CLIENT_ID_MEMBER)?
+        .as_str()
+        .filter(|id| is_owner_id(id))
+}
+
 /// The secret `entry`'s sign-in client holds, which Codex sends at the token exchange and at each
 /// renewal of a client its owner issued; `None` where the entry names no non-empty id and secret,
 /// both of which Codex requires of it. A plugin's camel-case spelling is read once its entry is
 /// composed in Codex's.
 pub(crate) fn read_owner_client_secret(entry: &Map<String, Value>) -> Option<SecretString> {
-    let oauth = entry.get(OAUTH_MEMBER)?;
-    let is_named = |member: &str| {
-        oauth
-            .get(member)
-            .and_then(Value::as_str)
-            .is_some_and(|value| !value.trim().is_empty())
-    };
-    if !is_named(OAUTH_CLIENT_ID_MEMBER) || !is_named(OAUTH_CLIENT_SECRET_MEMBER) {
-        return None;
-    }
-    oauth
+    owner_client_id(entry)?;
+    entry
+        .get(OAUTH_MEMBER)?
         .get(OAUTH_CLIENT_SECRET_MEMBER)
         .and_then(Value::as_str)
+        .filter(|secret| !secret.trim().is_empty())
         .map(SecretString::from)
 }
 

@@ -222,7 +222,7 @@ impl RedirectListener {
     /// Binds the listener. With no owner-issued `callback` it takes a free port on `127.0.0.1`, or
     /// on `[::1]` when IPv4 loopback is unusable; an owner-issued address sets the host, port and
     /// path, a loopback name binding `127.0.0.1`, and is sent as its text writes it, except that
-    /// one naming no port takes a free one, which the redirect then carries (RFC 8252 §7.3). Fails
+    /// a portless IP literal takes a free port (RFC 8252 §7.3). A name uses the HTTP default. Fails
     /// with `NotHttp` or `NotLoopback` for an owner address the receiver must not bind,
     /// `UnusablePath` for a path it cannot route, `UnreadablePort` for an address whose port it
     /// cannot read, and `Bind` when the system refuses.
@@ -335,7 +335,7 @@ async fn bind_free_loopback_port() -> io::Result<TcpListener> {
 
 /// The socket an owner-issued callback address binds: its loopback host as the sign-in judges
 /// loopback, a name (`localhost`, a name under it) as `127.0.0.1` and an IPv4 address an IPv6 one
-/// carries as that address, on its port, or on port 0, a free one, where it names no port. Refuses
+/// carries as that address. Only a portless IP literal requests a free port. Refuses
 /// an address whose written text `http` cannot read, since its port could be one it drops.
 fn owner_issued_address(callback: &RedirectAddress) -> Result<SocketAddr, RedirectReceiverError> {
     let callback_url = callback.url();
@@ -368,8 +368,18 @@ fn owner_issued_address(callback: &RedirectAddress) -> Result<SocketAddr, Redire
                 source,
             })?
             .port_u16()
+            .or_else(|| {
+                callback_url
+                    .domain()
+                    .and_then(|_| callback_url.port_or_known_default())
+            })
             .unwrap_or(0),
     };
+    if callback_url.port() == Some(0) {
+        return Err(RedirectReceiverError::Bind(
+            io::ErrorKind::InvalidInput.into(),
+        ));
+    }
     Ok(SocketAddr::new(host, port))
 }
 

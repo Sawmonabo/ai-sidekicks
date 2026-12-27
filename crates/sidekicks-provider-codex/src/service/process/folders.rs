@@ -35,6 +35,8 @@ pub(crate) enum LaunchFolders {
     Switching(ReadFolderSelection),
     /// A temporary home on the same disk as the process.
     Read(ReadFolderSelection),
+    /// A private sign-in on a host mount and the temporary database on the guest disk.
+    MountedSignIn(ReadFolderSelection, ReadFolderSelection),
     /// A retained conversation home with no login or cleanup authority.
     Removed(RemovedHome),
 }
@@ -119,7 +121,7 @@ impl LaunchFolders {
     pub(in crate::service) fn private_read(&self) -> Option<&ReadFolderSelection> {
         match self {
             Self::Account(_, sqlite) => sqlite.as_ref(),
-            Self::Read(home) => Some(home),
+            Self::Read(home) | Self::MountedSignIn(_, home) => Some(home),
             Self::Switching(_) | Self::Removed(_) => None,
         }
     }
@@ -128,12 +130,16 @@ impl LaunchFolders {
     pub(super) fn guest_check(&self) -> wsl::GuestLaunchCheck<'_> {
         let account = match self {
             Self::Account(folders, Some(_)) => Some((&crate::DESCRIPTOR, folders)),
-            Self::Account(_, None) | Self::Read(_) | Self::Switching(_) | Self::Removed(_) => None,
+            Self::Account(_, None)
+            | Self::Read(_)
+            | Self::MountedSignIn(..)
+            | Self::Switching(_)
+            | Self::Removed(_) => None,
         };
         let temporary = match self {
             Self::Switching(home) => Some(home),
             Self::Removed(home) => Some(home.target()),
-            Self::Account(_, _) | Self::Read(_) => self.private_read(),
+            Self::Account(_, _) | Self::Read(_) | Self::MountedSignIn(..) => self.private_read(),
         };
         wsl::GuestLaunchCheck {
             account,
@@ -152,6 +158,10 @@ impl LaunchFolders {
                 }
                 Ok(())
             }
+            Self::MountedSignIn(home, sqlite) => {
+                home.verify_entry()?;
+                sqlite.verify_entry()
+            }
             Self::Read(home) | Self::Switching(home) => home.verify_entry(),
             Self::Removed(home) => home.verify_entry(),
         }
@@ -165,6 +175,10 @@ impl LaunchFolders {
                     sqlite.verify().await?;
                 }
                 folders.verify().await.map_err(io::Error::from)
+            }
+            Self::MountedSignIn(home, sqlite) => {
+                sqlite.verify().await?;
+                home.verify().await
             }
             Self::Read(home) | Self::Switching(home) => home.verify().await,
             Self::Removed(home) => {

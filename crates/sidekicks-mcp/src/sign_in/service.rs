@@ -4,7 +4,7 @@
 //!   connector of a provider account is refused before anything is sent or bound. Then, in order:
 //!   the server's metadata is read at the address its entry names, with no protected-resource
 //!   request, and discovered where it names none or that read fails; the scopes are chosen; the
-//!   redirect receiver is bound so the redirect carries its port, the client is chosen, a `DPoP`
+//!   admitted client is checked, a daemon flow binds its redirect before registration, a `DPoP`
 //!   key is made for this attempt when the server takes `DPoP` proofs, and the authorization
 //!   address is built, naming the resource the entry names beside the server's own, and pushed
 //!   where the server takes pushed requests. The address goes back to the caller and nothing here
@@ -67,7 +67,7 @@ use crate::sign_in::oauth_http_client::{
 use crate::sign_in::provider_flow::{ProviderFlowStart, ProviderFlowsTried};
 use crate::sign_in::redemption::{AttemptRedemption, ExpectedIssuer};
 use crate::sign_in::registration::{
-    ClientRequest, RelayAddress, SignInClient, choose_client, classify_pushed_authorization_refusal,
+    RelayAddress, SignInClient, choose_client, classify_pushed_authorization_refusal,
 };
 use crate::sign_in::server::OwnerClientSecretReads;
 use crate::sign_in::service::redirect::SignInRedirect;
@@ -150,9 +150,8 @@ pub(crate) struct OwnerIssuedClient {
     /// The secret issued with `client_id`, as the provider's driver read it for this sign-in; held
     /// only in memory for the attempt, and read again at each renewal and revocation.
     pub(crate) client_secret: Option<SecretString>,
-    /// The callback the provider's own client sends, in the form for a server that returns `iss`
-    /// and the one for a server that does not, each taken whole; `None` listens on the daemon's
-    /// own loopback address.
+    /// The callback as declared or reported by the provider. Without one the daemon
+    /// listens on its own loopback address.
     pub(crate) callback: Option<McpSignInCallback>,
 }
 
@@ -401,20 +400,9 @@ impl SignInService {
         );
         let owner = server.owner_client.as_ref();
         let redirect = SignInRedirect::choose(owner, is_issuer_in_response, &digest);
-        let (mut listener, mut redirect_address) = redirect
-            .bind()
-            .await
-            .map_err(|error| failed(Box::new(error)))?;
-        let owner_client_id = owner.and_then(|owner| owner.client_id.as_deref());
-        let owner_client_secret = owner.and_then(|owner| owner.client_secret.as_ref());
+        let mut listener = None;
         let mut client = choose_client(
-            &ClientRequest {
-                server_digest: &digest,
-                redirect_address: &redirect_address,
-                owner_client_id,
-                owner_client_secret,
-                scopes: &scopes,
-            },
+            redirect.request(&scopes, &mut listener),
             &self.admitted_clients,
             self.relay,
             &mut manager,
@@ -425,8 +413,6 @@ impl SignInService {
         .await;
         let mut tried = ProviderFlowsTried::No;
         if matches!(client, SignInClient::OwnClientUnfinished) {
-            // A provider's own client may listen on the same fixed port, so it is let go first.
-            drop(listener.take());
             match self
                 .run_provider_flow(target, server, &digest, None, provider_accounts, false)
                 .await?
@@ -437,18 +423,8 @@ impl SignInService {
                         .clear_own_client_unfinished(&digest)
                         .await
                         .map_err(|error| failed(Box::new(error)))?;
-                    (listener, redirect_address) = redirect
-                        .bind()
-                        .await
-                        .map_err(|error| failed(Box::new(error)))?;
                     client = choose_client(
-                        &ClientRequest {
-                            server_digest: &digest,
-                            redirect_address: &redirect_address,
-                            owner_client_id,
-                            owner_client_secret,
-                            scopes: &scopes,
-                        },
+                        redirect.request(&scopes, &mut listener),
                         &self.admitted_clients,
                         self.relay,
                         &mut manager,
@@ -512,7 +488,9 @@ impl SignInService {
         http_client.set_dpop_key(dpop_key.clone());
         let client_secret = own_client.client_secret.map(SecretString::from);
         // The owner's client is the one signed in as wherever the entry names its id.
-        let owner_client_binding = owner_client_id.is_some().then_some(&target.binding);
+        let owner_client_binding = owner
+            .is_some_and(|owner| owner.client_id.is_some())
+            .then_some(&target.binding);
         manager.set_credential_store(
             self.custody
                 .attempt_credential_store(

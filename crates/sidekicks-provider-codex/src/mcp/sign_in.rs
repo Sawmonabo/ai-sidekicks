@@ -1,14 +1,6 @@
-//! Native sign-ins stay on the selected account. For daemon-owned sign-ins Codex supplies
-//! the client. The server's entry, the person's as
-//! Codex's config read merges it or a plugin's as its file declares it, is copied into a folder of
-//! the daemon's own, made for this sign-in alone, beside a setting that keeps Codex's saved
-//! sign-ins in a file there; a throwaway Codex service runs on that folder as its home, starts the
-//! login, and the caller opens its authorization address. Once Codex reports the login done, the
-//! saved sign-in is read back from the folder's file; the service is stopped and the folder
-//! removed whatever the outcome, a dropped sign-in's included. The person's own Codex home is only
-//! read, for the entry, through Codex's config read; no sign-in of theirs is read or written. The
-//! same entry read answers the whole address the entry declares and the redirect Codex's own
-//! client sends for it.
+//! Use a selected account for native sign-ins. A daemon sign-in through Codex's own
+//! client takes the credentials from a private service. An owner-issued client can
+//! ask the same kind of service for just its redirect, without opening a browser.
 
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
@@ -23,6 +15,7 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::sign_in::{
     BEARER_TOKEN_TYPE, McpServerAddressRead, McpServerAddressReading, McpSignInEntryReading,
@@ -32,32 +25,30 @@ use sidekicks_provider::driver::contract::sign_in::{
 use sidekicks_provider::driver::error_causes::provider_failure_refusal;
 use sidekicks_provider::driver::mcp_server::address::names_server_at;
 use sidekicks_provider::driver::mcp_server::read::binding_project;
-use sidekicks_provider::driver::mcp_server::sign_in_folder::SignInFolder;
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 use sidekicks_provider::driver::saved_secret::{read_optional_secret, read_secret};
+use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::missing_entry::MissingEntry as _;
+use tokio::sync::OnceCell;
 use tokio::sync::oneshot;
 use url::Url;
 
-use self::callback::{CodexCallbackSettings, resolve_codex_sign_in_callback};
+use self::callback::{CodexCallbackSettings, reported_callback};
 use self::login_failure::read_codex_login_failure;
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{
     MCP_SERVER_OAUTH_LOGIN_COMPLETED_METHOD, MCP_SERVER_OAUTH_LOGIN_METHOD,
-    McpServerOauthLoginParams,
+    McpServerOauthClientRegistration, McpServerOauthLoginParams,
 };
 use crate::config_read::read_codex_config;
 use crate::mcp::config::plugins::{CodexPluginServer, read_plugin_server_entries};
-use crate::mcp::config::server_entry::{URL_MEMBER, read_owner_client_secret};
+use crate::mcp::config::server_entry::{URL_MEMBER, owner_client_id, read_owner_client_secret};
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::service::supervisor::CodexService;
 use crate::thread::settings::MCP_SERVERS_KEY;
-use crate::transport::connection::read_codex_object;
+use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
 use crate::transport::login_notices::{LoginNotice, LoginNotices};
-use sidekicks_contracts::place::WslPlace;
-use sidekicks_provider::wsl::GuestHome;
-use tokio::sync::OnceCell;
 
 mod callback;
 mod login_failure;
@@ -67,19 +58,12 @@ mod native;
 /// keeps them in a file under its home.
 const CREDENTIALS_STORE_SETTING: (&str, &str) = ("mcp_oauth_credentials_store", "file");
 
-/// The home's settings file Codex reads.
-const CODEX_CONFIG_FILE: &str = "config.toml";
-
 /// The file under its home Codex saves MCP sign-ins in when told to keep them in a file.
 pub(crate) const CODEX_CREDENTIALS_FILE: &str = ".credentials.json";
 
 /// The prefix Codex gives the saved name of a server whose own name starts with one of its
 /// reserved prefixes.
 const CODEX_LOCAL_NAME_PREFIX: &str = "local:";
-
-/// The random bytes in one sign-in's folder name, kept short since Codex's control socket lives
-/// under it.
-const SIGN_IN_FOLDER_NAME_BYTES: usize = 4;
 
 /// How long past the sign-in's lifetime the wait for Codex's own end of the login runs, since
 /// Codex ends a login that outlived its timeout itself.
@@ -216,47 +200,26 @@ pub(crate) async fn sign_in_with_codex_client(
     let callback_settings = entries
         .read_callback_settings(&request.binding, request.root_folder.as_deref())
         .await?;
-    let settings = compose_sign_in_settings(&name, entry, callback_settings)
-        .map_err(|error| CodexSignInError::FolderUnmade(Box::new(error)))?;
-    let folder = SignInFolder::make(
-        &registry.mcp_sign_in_folder(),
-        SIGN_IN_FOLDER_NAME_BYTES,
-        CODEX_CONFIG_FILE,
-        settings,
-    )
-    .await
-    .map_err(CodexSignInError::FolderUnmade)?;
-    let (service, sqlite) = registry
-        .mcp_sign_in_service(folder.path().to_owned(), guest)
+    let settings = compose_sign_in_settings(&name, entry, callback_settings)?;
+    let held = registry
+        .mcp_sign_in_service(guest.as_ref(), settings)
         .await?;
-    let signed_in = run_login(
-        &service,
-        &name,
-        None,
-        request.lifetime,
-        request.authorization_url,
-    )
-    .await;
-    service.stop().await?;
-    if let Some(sqlite) = sqlite {
-        sqlite.remove().await;
-    }
-    let read = match signed_in {
-        Ok(()) => read_saved_sign_in(folder.path(), &name, &request.server_address).await,
-        Err(error) => Err(error),
-    };
-    match (read, folder.remove().await) {
-        (read, Ok(())) => read,
-        (Ok(_takeover), Err(removal)) => Err(DriverError::Internal(Box::new(removal))),
-        (Err(error), Err(removal)) => {
-            // The sign-in's own failure is the one the caller acts on.
-            tracing::warn!(
-                error = &removal as &(dyn Error + 'static),
-                "the folder of a Codex MCP sign-in was not removed"
-            );
-            Err(error)
-        }
-    }
+    let result = held
+        .access(|service| async move {
+            run_login(
+                &service,
+                &name,
+                None,
+                request.lifetime,
+                request.authorization_url,
+            )
+            .await?;
+            // Codex reports success only after it has saved the credentials.
+            read_saved_sign_in(&service.home().codex_home, &name, &request.server_address).await
+        })
+        .await;
+    held.release().await?;
+    result
 }
 
 /// Reads the whole address each of `requests`' server entries declares, in the requests' order:
@@ -301,36 +264,51 @@ pub(crate) async fn read_codex_owner_client_secret(
     Ok(read_owner_client_secret(&entry))
 }
 
-/// What a sign-in to `request`'s server reads from the entry Codex's config or the plugin's file
-/// declares, Codex's config read once at the binding's root, else at `home_folder`: the entry's
-/// whole address, the redirect Codex's own client sends with the global callback settings that
-/// config sets, `None` where Codex listens on a free port at a path it registers itself, and,
-/// where `is_owner_client_secret_read`, the secret the entry's client holds. Fails with
-/// [`DriverError::NoPersonServerEntry`] for a connector and an entry that is gone or names no
-/// `url`, and as a config read fails.
+/// Reads the entry once at the selected installation. Only an issued client carries
+/// a deferred redirect read. Refuse a missing entry or a change of registration kind.
 pub(crate) async fn read_codex_sign_in_entry(
-    registry: &CodexServiceRegistry,
+    registry: &Arc<CodexServiceRegistry>,
     home_folder: &Path,
     request: McpServerAddressRead,
     is_owner_client_secret_read: bool,
 ) -> Result<McpSignInEntryReading, DriverError> {
-    let mut entries = CodexServerEntryReader::new(registry, home_folder);
+    let guest = registry.mcp_guest(&request.binding, None).await?;
+    let mut entries = CodexServerEntryReader::new(registry, home_folder).for_session(guest.clone());
     let entry = entries
         .read(&request.binding, request.root_folder.as_deref())
         .await?;
     let address = read_entry_address(entry.as_ref(), &request.binding)?;
     let entry = entry.expect("an entry whose address read is present");
-    let settings = entries
-        .read_callback_settings(&request.binding, request.root_folder.as_deref())
-        .await?;
+    let client_id = owner_client_id(&entry).map(str::to_owned);
+    if client_id.is_some() != is_owner_client_secret_read {
+        return Err(NoPersonServerEntry {
+            binding: request.binding,
+        }
+        .into());
+    }
+    let owner_client_secret = read_owner_client_secret(&entry);
+    let callback = match (client_id, &address) {
+        (Some(client_id), McpServerAddressReading::Declared(server)) => {
+            let settings = entries
+                .read_callback_settings(&request.binding, request.root_folder.as_deref())
+                .await?;
+            let name = request.binding.server_name();
+            Some(reported_callback(
+                Arc::clone(registry),
+                guest,
+                name.clone(),
+                server.clone(),
+                client_id,
+                entry,
+                settings.clone(),
+            ))
+        }
+        _ => None,
+    };
     Ok(McpSignInEntryReading {
         address,
-        callback: resolve_codex_sign_in_callback(&entry, settings),
-        owner_client_secret: if is_owner_client_secret_read {
-            read_owner_client_secret(&entry)
-        } else {
-            None
-        },
+        callback,
+        owner_client_secret,
     })
 }
 
@@ -557,16 +535,20 @@ fn compose_sign_in_settings(
     name: &McpServerName,
     entry: Map<String, Value>,
     callback_settings: &CodexCallbackSettings,
-) -> Result<String, toml::ser::Error> {
+) -> Result<String, CodexSignInError> {
     let entry = drop_nulls(Value::Object(entry));
     let mut servers = toml::Table::new();
-    servers.insert(name.as_str().to_owned(), toml::Value::try_from(entry)?);
+    let unmade = |error| CodexSignInError::FolderUnmade(Box::new(error));
+    servers.insert(
+        name.as_str().to_owned(),
+        toml::Value::try_from(entry).map_err(unmade)?,
+    );
     let mut settings = toml::Table::new();
     let (store_setting, store_value) = CREDENTIALS_STORE_SETTING;
     settings.insert(store_setting.to_owned(), toml::Value::from(store_value));
     callback_settings.write_into(&mut settings);
     settings.insert(MCP_SERVERS_KEY.to_owned(), toml::Value::Table(servers));
-    toml::to_string(&settings)
+    toml::to_string(&settings).map_err(unmade)
 }
 
 // `value` with every `null` member and item removed, at every depth.
@@ -590,6 +572,53 @@ fn drop_nulls(value: Value) -> Value {
     }
 }
 
+// A redirect read uses the issued client and must never permit dynamic registration.
+// Full logins use Codex's own strategy and await the matching completion.
+enum LoginPurpose {
+    ReadRedirect,
+    Complete {
+        thread_id: Option<String>,
+        lifetime: Duration,
+    },
+}
+
+// The transport excludes this method from recordings and removes private refusal details.
+async fn request_login(
+    connection: &CodexAppServerConnection,
+    name: &McpServerName,
+    purpose: LoginPurpose,
+) -> Result<(Option<String>, Url), DriverError> {
+    let (thread_id, client_registration, timeout_secs) = match purpose {
+        LoginPurpose::ReadRedirect => (None, Some(McpServerOauthClientRegistration::Cimd), None),
+        LoginPurpose::Complete {
+            thread_id,
+            lifetime,
+        } => (
+            thread_id,
+            None,
+            Some(i64::try_from(lifetime.as_secs()).unwrap_or(i64::MAX)),
+        ),
+    };
+    let reply = connection
+        .request(
+            MCP_SERVER_OAUTH_LOGIN_METHOD,
+            &McpServerOauthLoginParams {
+                name: name.as_str().to_owned(),
+                thread_id,
+                client_registration,
+                environment_id: None,
+                scopes: None,
+                timeout_secs,
+            },
+        )
+        .await?;
+    let reply = read_codex_object::<LoginReply>(reply.get())
+        .ok_or(CodexSignInError::LoginReplyUnreadable)?;
+    let browser_url = Url::parse(&reply.authorization_url)
+        .map_err(|_unparsed| CodexSignInError::LoginReplyUnreadable)?;
+    Ok((reply.login_id, browser_url))
+}
+
 // Starts the login to `name` on `service`, hands its authorization address out through
 // `authorization_url` and waits, within `lifetime` and a margin, for Codex's notice that this
 // login ended; Codex's own listener takes the browser's return. Fails as the start or the request
@@ -611,23 +640,15 @@ async fn run_login(
             ),
             None => None,
         };
-        let reply = connection
-            .request(
-                MCP_SERVER_OAUTH_LOGIN_METHOD,
-                &McpServerOauthLoginParams {
-                    name: name.as_str().to_owned(),
-                    thread_id: thread_id.clone(),
-                    client_registration: None,
-                    environment_id: None,
-                    scopes: None,
-                    timeout_secs: Some(i64::try_from(lifetime.as_secs()).unwrap_or(i64::MAX)),
-                },
-            )
-            .await?;
-        let reply = read_codex_object::<LoginReply>(reply.get())
-            .ok_or(CodexSignInError::LoginReplyUnreadable)?;
-        let browser_url = Url::parse(&reply.authorization_url)
-            .map_err(|_unparsed| CodexSignInError::LoginReplyUnreadable)?;
+        let (login_id, browser_url) = request_login(
+            &connection,
+            name,
+            LoginPurpose::Complete {
+                thread_id: thread_id.clone(),
+                lifetime,
+            },
+        )
+        .await?;
         authorization_url
             .send(browser_url)
             .map_err(|_unsent| CodexSignInError::CallerGone)?;
@@ -641,7 +662,7 @@ async fn run_login(
                         };
                         if identity.name == name.as_str()
                             && identity.thread_id == thread_id
-                            && identity.login_id == reply.login_id
+                            && identity.login_id == login_id
                         {
                             return read_codex_object::<LoginCompleted>(params.get())
                                 .ok_or(CodexSignInError::LoginReplyUnreadable);

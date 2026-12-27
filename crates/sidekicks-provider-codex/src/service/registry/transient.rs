@@ -53,6 +53,11 @@ pub(super) enum TransientUse<'a> {
     Private,
     /// A probe or key check in a temporary home owned until the service stops.
     Temporary(ReadFolder),
+    /// An MCP login with a mounted private configuration and guest-local database.
+    MountedSignIn {
+        home: ReadFolder,
+        sqlite: ReadFolder,
+    },
     /// An exclusive conversation purge. No folder belongs to the service.
     Removed(&'a RemovedHome, &'a HomeLookup<'a>),
     /// Shared by readers on the same home, possibly with a temporary database.
@@ -71,6 +76,8 @@ pub(super) struct HeldTransientService {
     service: Arc<CodexService>,
     /// A mounted sign-in's database or a private read's temporary home.
     pub(super) read_folder: Option<ReadFolder>,
+    /// The second folder only a mounted temporary login needs.
+    mounted_home: Option<ReadFolder>,
     // Taken only by the drop, which hands it to the retirement.
     hold: Option<KeyHold<'static, CodexServiceHome>>,
     // Set once it is withdrawn from a removed account's home, after which no holder starts it.
@@ -95,6 +102,7 @@ pub(super) struct SharedTransients {
 }
 
 struct ReleasedTransient {
+    mounted_home: Option<ReadFolder>,
     is_own_folder: bool,
     read_folder: Option<ReadFolder>,
     // Only the task that claims cleanup can confirm retirement to a waiting reader.
@@ -104,7 +112,10 @@ struct ReleasedTransient {
 impl CodexHomeKind {
     /// Whether each operation owns a fresh home until its private service stops.
     pub(in crate::service) fn is_temporary_read(&self) -> bool {
-        matches!(self, Self::TokenStatusRead | Self::CapabilityRead)
+        matches!(
+            self,
+            Self::TokenStatusRead | Self::CapabilityRead | Self::McpSignIn
+        )
     }
 }
 
@@ -211,6 +222,7 @@ impl CodexServiceRegistry {
         );
         let is_own_folder = matches!(usage, TransientUse::StandIn(_));
         let sqlite_home = match &usage {
+            TransientUse::MountedSignIn { sqlite, .. } => Some(sqlite.path().to_owned()),
             TransientUse::Shared { sqlite, .. } => {
                 sqlite.as_ref().map(|folder| folder.path().to_owned())
             }
@@ -258,7 +270,16 @@ impl CodexServiceRegistry {
             };
             service.bind_personal_read(source);
         }
+        let mut mounted_home = None;
         let (read_folder, lookup) = match usage {
+            TransientUse::MountedSignIn { home, sqlite } => {
+                service.bind_folders(LaunchFolders::MountedSignIn(
+                    home.selection(),
+                    sqlite.selection(),
+                ))?;
+                mounted_home = Some(home);
+                (Some(sqlite), None)
+            }
             TransientUse::Shared {
                 sqlite,
                 lookup,
@@ -288,6 +309,7 @@ impl CodexServiceRegistry {
         services.transient.push(Arc::clone(&service));
         let transient = Arc::new(HeldTransientService {
             service,
+            mounted_home,
             read_folder,
             hold: Some(hold),
             is_withdrawn: AtomicBool::new(false),
@@ -511,6 +533,7 @@ impl Drop for HeldTransientService {
             registered.shared_transients.released.insert(
                 service.id(),
                 ReleasedTransient {
+                    mounted_home: self.mounted_home.take(),
                     is_own_folder,
                     read_folder,
                     retired: Some(self.retired.clone()),
@@ -597,6 +620,7 @@ impl ReleasedTransient {
     // Only a confirmed stop and the last holder's release together authorize cleanup.
     async fn cleanup(self, service: &Arc<CodexService>) -> Result<(), CodexError> {
         let Self {
+            mounted_home,
             is_own_folder,
             read_folder,
             retired,
@@ -622,6 +646,9 @@ impl ReleasedTransient {
             } else {
                 folder.remove().await;
             }
+        }
+        if let Some(home) = mounted_home {
+            home.try_remove().await.map_err(CodexError::Driver)?;
         }
         if let Some(retired) = retired {
             retired.send_replace(true);

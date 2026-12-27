@@ -5,6 +5,7 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use futures::future::BoxFuture;
@@ -179,17 +180,21 @@ pub struct McpSignInEntryReading {
     pub owner_client_secret: Option<SecretString>,
 }
 
-/// The redirect a provider's own client sends at a sign-in to one server, in the two forms its
-/// rule picks between by whether the authorization server says it returns `iss` (RFC 9207), so
-/// an owner who registered the provider's redirect finds the daemon's identical. A form on a
-/// loopback IP literal with no port is sent with the port of a free loopback listener in it, as
-/// RFC 8252 §7.3 has a server accept.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct McpSignInCallback {
-    /// The redirect sent where the server returns `iss`.
-    pub with_issuer: RedirectAddress,
-    /// The redirect sent where it does not.
-    pub without_issuer: RedirectAddress,
+/// A callback carried by the entry or read after client selection. A provider may
+/// briefly bind the actual port to report the address it sends for an issued client.
+#[derive(Clone)]
+pub enum McpSignInCallback {
+    /// A complete callback specified by the server owner.
+    Declared(RedirectAddress),
+    /// Only for the matching client and only when the daemon handles the return.
+    Reported {
+        /// The exact owner-issued client from this same read of the provider's entry.
+        client_id: String,
+        /// Returns one redirect after the provider has released its listener. Fails
+        /// on a changed client, unreadable response or unconfirmed shutdown.
+        read:
+            Arc<dyn Fn() -> BoxFuture<'static, Result<RedirectAddress, DriverError>> + Send + Sync>,
+    },
 }
 
 /// A redirect address as a sign-in sends it: its text byte for byte, which a server that matches
@@ -241,7 +246,7 @@ impl fmt::Debug for McpSignInEntryReading {
         formatter
             .debug_struct("McpSignInEntryReading")
             .field("address", &self.address)
-            .field("callback", &self.callback)
+            .field("has_callback", &self.callback.is_some())
             .field(
                 "has_owner_client_secret",
                 &self.owner_client_secret.is_some(),

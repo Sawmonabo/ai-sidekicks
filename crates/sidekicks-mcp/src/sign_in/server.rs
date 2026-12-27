@@ -91,7 +91,7 @@ struct EnvironmentRowReads {
     project_rows: HashMap<ProjectId, Vec<EnvironmentRow>>,
 }
 
-/// An owner's callback that does not parse as an address.
+/// An owner's callback cannot be used with the declared client.
 struct OwnerCallbackUnparsed;
 
 impl SignInTargetReads {
@@ -727,10 +727,8 @@ impl EnvironmentRowReads {
     }
 }
 
-// The owner's client, built from whichever of its id and its callback the entry gives: the
-// callback the provider's own client sends where its driver read one, else the entry's whole one
-// in both forms. An entry that gives neither builds none, and a callback that does not parse is
-// refused.
+// A provider's callback belongs only to the client read with it. Never use an older
+// declaration's client id with the new client's redirect or secret.
 fn owner_client_of(
     sign_in_settings: Option<McpServerSignInSettings>,
     provider_callback: Option<McpSignInCallback>,
@@ -738,15 +736,16 @@ fn owner_client_of(
     let (client_id, callback_url) =
         sign_in_settings.map_or_default(|settings| (settings.client_id, settings.callback_url));
     let callback = match provider_callback {
+        Some(McpSignInCallback::Reported {
+            client_id: ref reported,
+            ..
+        }) if client_id.as_ref() != Some(reported) => return Err(OwnerCallbackUnparsed),
         Some(callback) => Some(callback),
         None => callback_url
             .map(|callback_url| RedirectAddress::parse(&callback_url))
             .transpose()
             .map_err(|_error| OwnerCallbackUnparsed)?
-            .map(|callback_url| McpSignInCallback {
-                with_issuer: callback_url.clone(),
-                without_issuer: callback_url,
-            }),
+            .map(McpSignInCallback::Declared),
     };
     if client_id.is_none() && callback.is_none() {
         return Ok(None);

@@ -1,74 +1,87 @@
-//! Where a sign-in's browser comes back: the callback form chosen for the server and the receiver
-//! bound at it. A provider's own callback is sent whole, as its text writes it, in the form its
-//! rule gives for whether the server returns `iss`; the daemon's own loopback address takes the
-//! server's id unless it does.
+//! Bind once the client is known. A provider can briefly own the same port while
+//! reporting its redirect, so wait for the full read before opening our listener.
 
-use sidekicks_provider::driver::contract::sign_in::RedirectAddress;
+use std::error::Error;
+
+use sidekicks_provider::driver::contract::sign_in::{McpSignInCallback, RedirectAddress};
 
 use crate::oauth::redirect_receiver::{CallbackPath, RedirectListener, RedirectReceiverError};
 use crate::sign_in::address_digest::ServerAddressDigest;
+use crate::sign_in::registration::ClientRequest;
 use crate::sign_in::service::OwnerIssuedClient;
 
-/// The redirect a sign-in to one server binds: an owner's or a provider's callback, else the
-/// daemon's own loopback address at the path the server's `iss` support picks.
-#[derive(Clone, Copy)]
+/// The redirect selected by the server owner, or the daemon's own address.
 pub(super) struct SignInRedirect<'a> {
-    owner_callback: Option<&'a RedirectAddress>,
-    callback_path: CallbackPath<'a>,
+    owner: Option<&'a OwnerIssuedClient>,
+    digest: &'a ServerAddressDigest,
+    is_issuer_in_response: bool,
 }
 
 impl<'a> SignInRedirect<'a> {
-    /// The redirect for a server whose owner's client is `owner`, `is_issuer_in_response` where
-    /// its metadata says it returns `iss`, and whose keyed digest is `digest`.
+    /// Keep the issuer decision for the daemon's own path only.
     pub(super) fn choose(
         owner: Option<&'a OwnerIssuedClient>,
         is_issuer_in_response: bool,
         digest: &'a ServerAddressDigest,
     ) -> Self {
-        let owner_callback = owner
-            .and_then(|owner| owner.callback.as_ref())
-            .map(|callback| {
-                if is_issuer_in_response {
-                    &callback.with_issuer
-                } else {
-                    &callback.without_issuer
-                }
-            });
-        let callback_path = if owner_callback.is_some() || is_issuer_in_response {
-            CallbackPath::Shared
-        } else {
-            CallbackPath::PerServer(digest.as_str())
-        };
         Self {
-            owner_callback,
-            callback_path,
+            owner,
+            digest,
+            is_issuer_in_response,
         }
     }
 
-    /// Binds the receiver at this redirect and answers it with the redirect address the client is
-    /// chosen with; an owner's callback the receiver never binds answers no receiver and that
-    /// callback, so the client's order sends it to a provider's flow. Fails as the system refuses
-    /// the listener.
-    pub(super) async fn bind(
-        self,
-    ) -> Result<(Option<RedirectListener>, RedirectAddress), RedirectReceiverError> {
-        match RedirectListener::bind(self.owner_callback, self.callback_path).await {
-            Ok(listener) => {
-                let redirect_address = listener.redirect_address().clone();
-                Ok((Some(listener), redirect_address))
+    /// A previously admitted provider or native account needs no extra login or listener.
+    pub(super) fn request<'request>(
+        &'request self,
+        scopes: &'request [String],
+        listener: &'request mut Option<RedirectListener>,
+    ) -> ClientRequest<'request> {
+        ClientRequest {
+            server_digest: self.digest,
+            redirect_address: Box::pin(self.bind(listener)),
+            owner_client_id: self.owner.and_then(|owner| owner.client_id.as_deref()),
+            owner_client_secret: self.owner.and_then(|owner| owner.client_secret.as_ref()),
+            scopes,
+        }
+    }
+
+    async fn bind(
+        &self,
+        listener: &mut Option<RedirectListener>,
+    ) -> Result<Option<RedirectAddress>, Box<dyn Error + Send + Sync>> {
+        let selected = self.owner.and_then(|owner| owner.callback.as_ref());
+        let callback = match selected {
+            Some(McpSignInCallback::Reported { read, .. }) => Some(read().await?),
+            Some(McpSignInCallback::Declared(address)) => Some(address.clone()),
+            None => None,
+        };
+        let path = if callback.is_some() || self.is_issuer_in_response {
+            CallbackPath::Shared
+        } else {
+            CallbackPath::PerServer(self.digest.as_str())
+        };
+        match RedirectListener::bind(callback.as_ref(), path).await {
+            // A declared IP callback can request a free port. A reported redirect
+            // already includes the provider's port and must be served verbatim.
+            Ok(bound)
+                if matches!(selected, Some(McpSignInCallback::Reported { .. }))
+                    && callback.as_ref() != Some(bound.redirect_address()) =>
+            {
+                Ok(None)
             }
-            Err(error @ RedirectReceiverError::Bind(_)) => Err(error),
+            Ok(bound) => {
+                let address = bound.redirect_address().clone();
+                *listener = Some(bound);
+                Ok(Some(address))
+            }
+            Err(error @ RedirectReceiverError::Bind(_)) => Err(Box::new(error)),
             Err(
                 RedirectReceiverError::NotHttp { .. }
                 | RedirectReceiverError::NotLoopback { .. }
                 | RedirectReceiverError::UnusablePath { .. }
                 | RedirectReceiverError::UnreadablePort { .. },
-            ) => Ok((
-                None,
-                self.owner_callback
-                    .expect("the receiver refuses only an owner-issued callback")
-                    .clone(),
-            )),
+            ) => Ok(None),
         }
     }
 }

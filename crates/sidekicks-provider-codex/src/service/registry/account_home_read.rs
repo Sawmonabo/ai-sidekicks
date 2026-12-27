@@ -368,18 +368,13 @@ impl CodexServiceRegistry {
         if !kind.is_temporary_read() {
             return Err(withdrawn_refusal());
         }
-        let path = folder.path().to_owned();
-        let home = CodexServiceHome {
-            kind,
-            codex_home: folder.selection().host_path().to_owned(),
-        };
+        let codex_home = folder.selection().host_path().to_owned();
+        let (path, usage) = self.temporary_home(folder, guest, &kind).await?;
+        let home = CodexServiceHome { kind, codex_home };
         let hold = TRANSIENT_HOLDS.acquire(home).await;
         let hold = self.settle_prior_transient(hold).await?;
-        let transient = self.transient_service(
-            hold,
-            guest.map(|guest| (guest, path.as_path())),
-            TransientUse::Temporary(folder),
-        )?;
+        let transient =
+            self.transient_service(hold, guest.map(|guest| (guest, path.as_path())), usage)?;
         self.start_hold(HeldService::Transient(transient), guest, None)
             .await
     }

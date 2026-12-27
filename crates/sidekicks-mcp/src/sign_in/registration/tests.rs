@@ -212,13 +212,13 @@ async fn each_registration_row_ends_in_its_arm(
     let redirect_address = RedirectAddress::parse(row.redirect_address).expect("a URL");
     let request = ClientRequest {
         server_digest: &server_digest,
-        redirect_address: &redirect_address,
+        redirect_address: Box::pin(async move { Ok(Some(redirect_address)) }),
         owner_client_id: row.owner_client_id,
         owner_client_secret: None,
         scopes: &[],
     };
     let mut client = choose_client(
-        &request,
+        request,
         &admitted_clients,
         &relay,
         &mut manager,

@@ -17,6 +17,7 @@
 
 use std::error::Error;
 
+use futures::future::BoxFuture;
 use reqwest::StatusCode;
 use rmcp::transport::auth::{AuthorizationManager, AuthorizationMetadata, OAuthClientConfig};
 use secrecy::{ExposeSecret as _, SecretString};
@@ -64,8 +65,9 @@ pub struct RelayAddress(Url);
 pub(crate) struct ClientRequest<'a> {
     /// The digest the server's sign-in and admitted client are kept under.
     pub(crate) server_digest: &'a ServerAddressDigest,
-    /// The redirect address registered and listened on, whose text is sent.
-    pub(crate) redirect_address: &'a RedirectAddress,
+    /// Resolve and bind the redirect only for a client the daemon can use.
+    pub(crate) redirect_address:
+        BoxFuture<'a, Result<Option<RedirectAddress>, Box<dyn Error + Send + Sync>>>,
     /// The `client_id` the server's owner issued, when the entry names one.
     pub(crate) owner_client_id: Option<&'a str>,
     /// The secret issued with `owner_client_id`, which the token exchange and each renewal send.
@@ -125,7 +127,7 @@ impl RelayAddress {
 /// or read at the address its entry names) rather than rmcp making its endpoints up. The relay's
 /// client metadata document is offered only when `relay` holds the relay's address.
 pub(crate) async fn choose_client(
-    request: &ClientRequest<'_>,
+    request: ClientRequest<'_>,
     admitted_clients: &AdmittedClientStore,
     relay: &PortRegistration<RelayAddress>,
     manager: &mut AuthorizationManager,
@@ -160,9 +162,6 @@ pub(crate) async fn choose_client(
             reason: McpServerSignInUnsupportedReason::NoSignInRoute,
         };
     }
-    if !is_loopback_address(request.redirect_address.url()) {
-        return provider_flow();
-    }
     // A server that does not list `S256` may ignore the challenge, so the daemon's own client never
     // opens a browser for it, the field's absence included; a provider's own flow may still admit
     // it.
@@ -176,21 +175,32 @@ pub(crate) async fn choose_client(
             refusal_if_none_admits: McpServerSignInUnsupportedReason::NoS256Challenge,
         };
     }
+    let redirect = match request.redirect_address.await {
+        Ok(Some(address)) => address,
+        Ok(None) => return provider_flow(),
+        Err(source) => return SignInClient::Failed { source },
+    };
+    if !is_loopback_address(redirect.url()) {
+        return provider_flow();
+    }
     let has_registration_endpoint = metadata.registration_endpoint.is_some();
-    let document_client_id = relay.port().and_then(|relay| {
-        client_document_address(&metadata, relay, request.redirect_address.url())
-    });
+    let document_client_id = relay
+        .port()
+        .and_then(|relay| client_document_address(&metadata, relay, redirect.url()));
     manager.set_metadata(metadata);
     if let Some(client_id) = request.owner_client_id {
-        let mut config = own_client_config(client_id, request);
+        let mut config = own_client_config(client_id, &redirect, request.scopes);
         if let Some(secret) = request.owner_client_secret {
             config = config.with_client_secret(secret.expose_secret());
         }
         configure(manager, config)
     } else if has_registration_endpoint {
-        register(manager, http_client, request).await
+        register(manager, http_client, redirect.as_str(), request.scopes).await
     } else if let Some(client_id) = document_client_id {
-        configure(manager, own_client_config(&client_id, request))
+        configure(
+            manager,
+            own_client_config(&client_id, &redirect, request.scopes),
+        )
     } else {
         provider_flow()
     }
@@ -244,10 +254,10 @@ impl std::fmt::Debug for SignInClient {
 async fn register(
     manager: &mut AuthorizationManager,
     http_client: &ServerOAuthHttpClient,
-    request: &ClientRequest<'_>,
+    redirect_address: &str,
+    scopes: &[String],
 ) -> SignInClient {
-    let redirect_address = request.redirect_address.as_str();
-    let scopes: Vec<&str> = request.scopes.iter().map(String::as_str).collect();
+    let scopes: Vec<&str> = scopes.iter().map(String::as_str).collect();
     let mut registered = manager
         .register_client(CLIENT_NAME, redirect_address, &scopes)
         .await;
@@ -313,10 +323,12 @@ fn configure(manager: &mut AuthorizationManager, config: OAuthClientConfig) -> S
     }
 }
 
-// The configuration of the daemon's own client named `client_id` for `request`.
-fn own_client_config(client_id: &str, request: &ClientRequest<'_>) -> OAuthClientConfig {
-    OAuthClientConfig::new(client_id, request.redirect_address.as_str())
-        .with_scopes(request.scopes.to_vec())
+fn own_client_config(
+    client_id: &str,
+    redirect: &RedirectAddress,
+    scopes: &[String],
+) -> OAuthClientConfig {
+    OAuthClientConfig::new(client_id, redirect.as_str()).with_scopes(scopes.to_vec())
 }
 
 // Whether the registration's answer earns the one adjusted retry.
