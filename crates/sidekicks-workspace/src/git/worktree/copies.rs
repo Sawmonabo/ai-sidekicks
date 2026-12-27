@@ -53,6 +53,8 @@ static NAMES: LazyLock<Arc<PathHolds>> = LazyLock::new(Arc::default);
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Task {
     Exists(PathBuf),
+    SetupDigest(PathBuf),
+    FinishCleanup(Box<WorktreeSource>, PathBuf),
     Clean(Box<WorktreeSource>, PathBuf, Option<String>),
     Measure(PathBuf),
     Delete(PathBuf, Option<PathBuf>, RemovedWorktreeId, KeptDeletion),
@@ -241,6 +243,20 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
                 .await
                 .map_err(|failure| describe_error(&failure));
             stream.reply(&outcome).await
+        }
+        Task::SetupDigest(tree) => {
+            check_tree(&root, &tree)?;
+            let digest = super::risks::setup_digest(git, None, &tree)
+                .await
+                .map_err(io::Error::other)?;
+            stream.reply(&digest).await
+        }
+        Task::FinishCleanup(source, tree) => {
+            check_tree(&root, &tree)?;
+            require_absolute(&source.registered.common)?;
+            require_absolute(&source.record)?;
+            super::service::cleanup::finish_cleanup(*source, tree, Vec::new()).await?;
+            stream.reply(&()).await
         }
         Task::Clean(source, tree, digest) => {
             check_tree(&root, &tree)?;

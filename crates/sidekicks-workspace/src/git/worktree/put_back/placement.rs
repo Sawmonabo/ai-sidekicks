@@ -38,6 +38,7 @@ use crate::git::worktree::tree_records::links::read_link;
 use crate::git::worktree::tree_records::ownership::link_facts;
 use crate::git::worktree::tree_records::publication::staged_matches;
 
+mod checkout;
 mod record;
 
 /// Ownership after the database acknowledges the reservation.
@@ -555,7 +556,7 @@ impl Placement {
 
 /// A selection from one sorted record walk. Persist its digest, never
 /// names from Git. Keep the individual stamps during checked removal.
-pub(super) struct Payload {
+pub(in super::super) struct Payload {
     folder: HeldFolder,
     identity: DirectoryIdentity,
     entries: Vec<Child>,
@@ -567,6 +568,7 @@ struct Child {
     relative: PathBuf,
     stamp: EntryStamp,
     prefix: [u8; 32],
+    bytes: Option<[u8; 32]>,
 }
 
 impl Pointer {
@@ -603,6 +605,8 @@ enum Contents {
     BeforeUnlock(bool),
     BeforeRemoval(bool),
     Refs,
+    Checkout,
+    CleanupRecord,
 }
 
 impl Payload {
@@ -644,8 +648,16 @@ impl Payload {
             let path = item.path();
             let relative = path.strip_prefix(root).map_err(io::Error::other)?;
             if item.depth() == 1 {
-                if matches!(contents, Contents::BeforeRemoval(_))
-                    && is_watch_entry(root, item.file_name())?
+                if matches!(contents, Contents::Checkout)
+                    && checkout::is_pointer(root, item.file_name())?
+                {
+                    // Cleanup keeps the reciprocal link until the children are gone.
+                    continue;
+                }
+                if matches!(
+                    contents,
+                    Contents::BeforeRemoval(_) | Contents::CleanupRecord
+                ) && is_watch_entry(root, item.file_name())?
                 {
                     if omitted_record_name(root, item.file_name())? != Some(FILE_WATCH_FOLDER) {
                         return Err(changed());
@@ -658,10 +670,11 @@ impl Payload {
                         relative: relative.to_owned(),
                         stamp: EntryStamp::folder(path)?,
                         prefix: digest.clone().finalize().into(),
+                        bytes: None,
                     });
                     continue;
                 }
-                if !matches!(contents, Contents::Refs)
+                if !matches!(contents, Contents::Refs | Contents::Checkout)
                     && (relative == Path::new(INDEX_FILE_NAME) || relative == index_lock)
                 {
                     let selected = read_selection(root, relative)?.ok_or_else(changed)?;
@@ -670,7 +683,7 @@ impl Payload {
                         return Err(changed());
                     }
                     index = Some((relative == index_lock, selected));
-                    index_entry = Some((relative.to_owned(), stamp));
+                    index_entry = Some((relative.to_owned(), stamp, selected.digest));
                     continue;
                 }
                 if matches!(
@@ -687,6 +700,7 @@ impl Payload {
             digest.update(bytes);
             let entry = entry_identity(path)?;
             let stamp = EntryStamp::read(&entry)?;
+            let mut expected_bytes = None;
             if entry.metadata.is_file() {
                 let parent = path.parent().ok_or_else(changed)?;
                 let held = HeldFolder::open_stored(root, parent)?;
@@ -699,13 +713,17 @@ impl Payload {
                 let mode = file_mode_of(&file)?;
                 digest.update(mode.to_le_bytes());
                 let shared_index = item.depth() == 1
-                    && !matches!(contents, Contents::Refs)
+                    && !matches!(contents, Contents::Refs | Contents::Checkout)
                     && relative
                         .to_str()
                         .and_then(|name| name.strip_prefix("sharedindex."))
                         .and_then(|suffix| GitObjectId::new(suffix.to_owned()))
                         .is_some();
-                if shared_index || entry.metadata.permissions().readonly() {
+                if matches!(contents, Contents::Checkout | Contents::CleanupRecord) {
+                    let selected = selected_file(path, &file, facts)?;
+                    digest.update(selected.digest);
+                    expected_bytes = Some(selected.digest);
+                } else if shared_index || entry.metadata.permissions().readonly() {
                     // Flushing a read-only file can change its attribute time.
                     // Git can touch a shared index just by reading it. Bind
                     // the bytes, mode and identity through either change.
@@ -725,6 +743,16 @@ impl Payload {
                 }
                 digest.update(serde_json::to_vec(&directory).map_err(io::Error::other)?);
             } else if entry.metadata.is_symlink() {
+                if matches!(contents, Contents::Checkout | Contents::CleanupRecord) {
+                    let target = std::fs::read_link(path)?;
+                    if EntryStamp::read(&entry_identity(path)?)? != stamp {
+                        return Err(changed());
+                    }
+                    let bytes = target.as_os_str().as_encoded_bytes();
+                    let target = Sha256::digest(bytes);
+                    digest.update(target);
+                    expected_bytes = Some(target.into());
+                }
                 digest.update(serde_json::to_vec(&stamp).map_err(io::Error::other)?);
             } else {
                 return Err(changed());
@@ -733,15 +761,17 @@ impl Payload {
                 relative: relative.to_owned(),
                 stamp,
                 prefix,
+                bytes: expected_bytes,
             });
         }
         folder.require_identity(root, identity)?;
         let digest = digest.finalize().into();
-        if let Some((relative, stamp)) = index_entry {
+        if let Some((relative, stamp, bytes)) = index_entry {
             entries.push(Child {
                 relative,
                 stamp,
                 prefix: digest,
+                bytes: Some(bytes),
             });
         }
         Ok(Self {
@@ -756,19 +786,14 @@ impl Payload {
     /// Recheck every selected child under the same parent on the owning
     /// disk. Any extra child prevents the final empty-directory removal.
     pub(super) fn remove(
-        self,
+        mut self,
         root: &Path,
         kept: &Path,
         copy: &mut CopyIdentity,
         refs: bool,
     ) -> io::Result<()> {
         let mut before = self.digest;
-        for Child {
-            relative,
-            stamp,
-            prefix,
-        } in self.entries.into_iter().rev()
-        {
+        self.remove_children(root, |prefix| {
             let mut next = *copy;
             let state = next
                 .names
@@ -783,6 +808,24 @@ impl Payload {
             next.update(kept, copy)?;
             *copy = next;
             before = prefix;
+            Ok(())
+        })?;
+        self.folder.remove_empty(root)
+    }
+
+    fn remove_children(
+        &mut self,
+        root: &Path,
+        mut authorize: impl FnMut([u8; 32]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        for Child {
+            relative,
+            stamp,
+            prefix,
+            bytes,
+        } in self.entries.drain(..).rev()
+        {
+            authorize(prefix)?;
             self.folder.require_identity(root, self.identity)?;
             let path = root.join(&relative);
             let entry = entry_identity(&path)?;
@@ -798,12 +841,25 @@ impl Payload {
             } else if EntryStamp::read(&entry)? != stamp {
                 return Err(changed());
             } else if entry.metadata.is_symlink() {
+                if let Some(expected) = bytes {
+                    let target = std::fs::read_link(&path)?;
+                    if Sha256::digest(target.as_os_str().as_encoded_bytes())[..] != expected
+                        || EntryStamp::read(&entry_identity(&path)?)? != stamp
+                    {
+                        return Err(changed());
+                    }
+                }
                 held.require_named_entry(parent)?;
                 remove_link(&path)?;
             } else {
                 let (file, facts) = held.open_isolated_file(parent, name)?.ok_or_else(changed)?;
                 if facts.identity != stamp.identity
                     || !held.remove_regular_file_while(parent, name, &file, || {
+                        if let Some(expected) = bytes
+                            && selected_file(&path, &file, facts)?.digest != expected
+                        {
+                            return Ok(false);
+                        }
                         Ok(EntryStamp::regular(&path)? == stamp)
                     })?
                 {
@@ -811,7 +867,7 @@ impl Payload {
                 }
             }
         }
-        self.folder.remove_empty(root)
+        self.folder.require_identity(root, self.identity)
     }
 }
 

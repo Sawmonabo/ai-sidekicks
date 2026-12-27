@@ -1,6 +1,7 @@
 //! What removing a tree would lose, read from git in the tree: its uncommitted entries, its
 //! ignored entries (an `.env`, say), and the commits no remote-tracking branch reaches.
 
+use std::io;
 use std::num::ParseIntError;
 use std::path::Path;
 
@@ -12,14 +13,27 @@ use sidekicks_contracts::worktree::lifecycle::WorktreeRemovalRisks;
 
 use crate::git::process::{GitCall, GitError, GitRunner, background_read};
 use crate::git::turn_snapshot::capture_steps::UNRESOLVED_NAME_EXIT_CODE;
+use crate::git::worktree::copies::{self, Task};
+use crate::git::worktree::put_back::placement::Payload;
 use crate::git::worktree::reads::commit_count;
+use crate::wsl::distribution_place;
 
 // The status code porcelain v1 gives an ignored entry.
 const IGNORED_STATUS: &str = "!!";
+const STATUS: &[&str] = &[
+    "status",
+    "--porcelain=v1",
+    "-z",
+    "--ignored=matching",
+    "--untracked-files=all",
+];
 
 /// Why a tree's risks could not be read.
 #[derive(Debug, thiserror::Error)]
 pub enum RemovalRiskReadError {
+    /// The checkout could not be selected on its own disk.
+    #[error("the worktree contents could not be verified")]
+    Checkout(#[source] io::Error),
     /// A git read failed.
     #[error("reading what removing the tree would lose failed")]
     Git(#[from] GitError),
@@ -32,17 +46,6 @@ pub enum RemovalRiskReadError {
         #[source]
         source: ParseIntError,
     },
-}
-
-/// What the risk read shows in a tree, and a digest of every entry and commit behind it.
-#[derive(Clone, Debug)]
-pub(crate) struct RemovalRiskReading {
-    /// What removing the tree would lose.
-    pub(crate) risks: WorktreeRemovalRisks,
-    /// Equal for two reads that show the same uncommitted and ignored entries, the same `HEAD` and
-    /// the same count of unpushed commits; a change inside a file git already lists leaves it
-    /// equal. SHA-256 in lowercase hex.
-    pub(crate) digest: String,
 }
 
 /// The tree's risks as git reads them now, with the sessions standing in it. Uncommitted entries
@@ -66,35 +69,77 @@ pub(crate) async fn read_removal_risks(
     ))
 }
 
-/// The risk read with its digest, for a tree no session stands in. Fails with the first git read's
-/// failure, a tree whose `HEAD` names no commit among them.
-pub(crate) async fn read_removal_risk_reading(
+/// Snapshot the failed setup on its owning filesystem. Only the digest
+/// crosses a distribution boundary. Fail if any entry cannot be verified.
+pub(super) async fn setup_digest(
     git: &GitRunner,
     place: Option<&Place>,
     folder: &Path,
-) -> Result<RemovalRiskReading, RemovalRiskReadError> {
-    let mut entries = read_status_entries(git, place, folder).await?;
-    let unpushed_commit_count = read_unpushed_commit_count(git, place, folder).await?;
+) -> Result<String, RemovalRiskReadError> {
+    if let Some(distribution) = distribution_place(place) {
+        return copies::request(git, distribution, Task::SetupDigest(folder.into()))
+            .await
+            .map_err(RemovalRiskReadError::Checkout);
+    }
+    let path = folder.to_path_buf();
+    let checkout =
+        sidekicks_std::file::run_on_blocking_thread(move || Ok(Payload::checkout(&path)?.digest()))
+            .await
+            .map_err(|error| RemovalRiskReadError::Checkout(error.into()))?;
+    selected_digest(git, place, folder, checkout).await
+}
+
+/// Bind the checkout bytes to Git's raw staged names, modes, stages and
+/// object IDs, including split indexes and conflict resolution history.
+/// Stream large indexes. A failed Git read never authorizes deletion.
+pub(super) async fn selected_digest(
+    git: &GitRunner,
+    place: Option<&Place>,
+    folder: &Path,
+    checkout: [u8; 32],
+) -> Result<String, RemovalRiskReadError> {
+    let unpushed = read_unpushed_commit_count(git, place, folder).await?;
     let head = git
         .run(
             place,
             GitCall::read(background_read(folder, &["rev-parse", "--verify", "HEAD"])),
         )
         .await?;
-    // Hashed in JavaScript's sort order, by UTF-16 units.
-    entries.sort_by(|left, right| left.encode_utf16().cmp(right.encode_utf16()));
     let mut digest = Sha256::new();
-    for entry in &entries {
-        digest.update(entry.as_bytes());
-        digest.update(b"\0");
+    digest.update(checkout);
+    digest.update(unpushed.get().to_le_bytes());
+    digest.update(head.stdout);
+    for args in [STATUS, &["ls-files", "--stage", "--resolve-undo", "-z"]] {
+        let mut entries = Sha256::new();
+        git.run_by_entry(
+            place,
+            GitCall::read(background_read(folder, args)),
+            0,
+            |entry| {
+                entries.update(entry);
+                entries.update([0]);
+            },
+        )
+        .await?;
+        digest.update(entries.finalize());
     }
-    digest.update(String::from_utf8_lossy(&head.stdout).trim().as_bytes());
-    digest.update(b"\0");
-    digest.update(unpushed_commit_count.get().to_string().as_bytes());
-    Ok(RemovalRiskReading {
-        risks: risks_of(&entries, unpushed_commit_count, Vec::new()),
-        digest: base16ct::lower::encode_string(&digest.finalize()),
-    })
+    Ok(base16ct::lower::encode_string(&digest.finalize()))
+}
+
+/// A retired tree must stay clean even after the file watch has stopped.
+/// Fail on an unreadable index or history, without restarting the watch.
+pub(super) async fn has_new_work(
+    git: &GitRunner,
+    place: Option<&Place>,
+    folder: &Path,
+) -> Result<bool, RemovalRiskReadError> {
+    let status = git
+        .run(place, GitCall::read(background_read(folder, STATUS)))
+        .await?;
+    Ok(
+        !status.stdout.is_empty()
+            || read_unpushed_commit_count(git, place, folder).await?.get() > 0,
+    )
 }
 
 /// Whether a plain removal would discard work or move a session.
@@ -106,26 +151,14 @@ pub(crate) fn has_something_to_lose(risks: &WorktreeRemovalRisks) -> bool {
 }
 
 // Each porcelain entry with its status code, a rename's or copy's source path joined to it after
-// a NUL. Only counted and hashed, never handed back to git, so a path is read as text.
+// a NUL. Only counted, never handed back to git, so a path is read as text.
 async fn read_status_entries(
     git: &GitRunner,
     place: Option<&Place>,
     folder: &Path,
 ) -> Result<Vec<String>, GitError> {
     let status = git
-        .run(
-            place,
-            GitCall::live_index_read(
-                folder,
-                &[
-                    "status",
-                    "--porcelain=v1",
-                    "-z",
-                    "--ignored=matching",
-                    "--untracked-files=all",
-                ],
-            ),
-        )
+        .run(place, GitCall::live_index_read(folder, STATUS))
         .await?;
     let listing = String::from_utf8_lossy(&status.stdout);
     let mut fields = listing.split('\0');

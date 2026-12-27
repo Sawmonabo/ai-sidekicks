@@ -41,12 +41,15 @@ use crate::git::worktree::tree_records::INDEX_FILE_NAME;
 use crate::git::worktree::tree_records::ownership::{RegisteredWorktree, link_facts};
 use crate::wsl::distribution_place;
 
+pub(in super::super) mod cleanup;
+
 /// The verified checkout before its processes and file watch are stopped.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WorktreeSource {
     /// The registration checked again when the copy's state is recorded.
     pub(crate) registered: RegisteredWorktree,
-    record: PathBuf,
+    /// The verified location before any unregister step.
+    pub(in super::super) record: PathBuf,
     original: Original,
 }
 

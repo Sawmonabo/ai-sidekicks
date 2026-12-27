@@ -47,7 +47,7 @@ use crate::git::process::GitRunner;
 use crate::git::worktree::errors::WorktreeRefusal;
 use crate::git::worktree::event_emitter::{EmitWorktreeEventInput, WorktreeEventEmitter};
 use crate::git::worktree::occupancy::MountOccupancyReader;
-use crate::git::worktree::risks::{RemovalRiskReadError, read_removal_risk_reading};
+use crate::git::worktree::risks::{RemovalRiskReadError, setup_digest};
 use crate::git::worktree::rows::{
     AttachedMountRow, MARK_READY_SQL, NewWorktreeRow, UNRELEASED_RUN_IN_WORKTREE_SQL,
     UNRELEASED_RUNS_STATEMENT_CAPACITY, WorktreeRow, WorktreeRowChange, WorktreeRowRefusal,
@@ -611,11 +611,7 @@ impl WorktreeService {
         {
             return Ok(None);
         }
-        Ok(Some(
-            read_removal_risk_reading(&self.deps.git, place, folder)
-                .await?
-                .digest,
-        ))
+        Ok(Some(setup_digest(&self.deps.git, place, folder).await?))
     }
 
     // The write found no unretired row: retired is terminal and no path deletes a row, so the row

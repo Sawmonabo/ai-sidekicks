@@ -96,6 +96,7 @@ impl Placement {
                     relative: RECORD_LOCK_FILE_NAME.into(),
                     stamp,
                     prefix: Sha256::digest([]).into(),
+                    bytes: None,
                 },
             );
         }

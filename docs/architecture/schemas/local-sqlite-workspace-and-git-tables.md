@@ -174,8 +174,14 @@ CREATE TABLE worktrees (
   created_at            TEXT NOT NULL,
   updated_at            TEXT NOT NULL,
   own_work_commit       TEXT,                       -- the commit that holds the branch's own work: the newest commit the working-folder watch saw on the branch that changes a path, is no merge commit, and neither the base nor its upstream holds, or the tip where that commit lacks some of the branch's own work; while none is recorded and the tip is contained, the newest commit, amend or pick in the branch's reflog that changes a path and that the base or its upstream holds; a reopen records the same; the merged checks run on it once the tip holds no work of its own; NULL while none was seen, so a branch that only caught up with its base never reads 'merged'
-  retired_risk_digest   TEXT,                       -- digest of what the risk read showed when the daemon retired a tree it made and could not hand over; NULL for any other retirement, whose removal showed nothing to lose. The sweep deletes the folder only while a read shows nothing to lose or this same digest, and keeps any other tree aside as a kept copy
-  cleanup_started_at    TEXT,                       -- set once the sweep has decided to delete the folder, before git's record of it goes, so a pass after a crash finishes the removal without reading a tree git no longer knows
+  -- Failed setup binds every checkout entry, staged object, HEAD and unpushed count.
+  -- Other retirements require a clean risk read before deletion.
+  retired_risk_digest   TEXT,
+  -- The cleanup decision and original registration, checkout and Git links are
+  -- written together before deletion. A retry can finish only those same entries.
+  cleanup_started_at    TEXT,
+  cleanup_source        TEXT CHECK (cleanup_source IS NULL OR
+                                   (cleanup_started_at IS NOT NULL AND json_valid(cleanup_source))),
   cleaned_at            TEXT                        -- async disk-cleanup stamp (retire records state; the sweep stamps the folder gone, kept aside or left on disk)
 ) STRICT;
 

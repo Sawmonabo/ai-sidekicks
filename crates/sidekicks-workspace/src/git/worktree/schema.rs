@@ -106,13 +106,14 @@ CREATE TABLE worktrees (
   -- or its upstream holds. The merged checks run on it once the tip holds no work of its own. NULL
   -- while none was seen, so a branch that only caught up with its base never reads merged.
   own_work_commit       TEXT,
-  -- What the risk read showed when the daemon retired a tree it made and could not hand over, as
-  -- a digest; NULL for any other retirement, whose removal showed nothing to lose. The sweep
-  -- deletes the folder only while a read shows nothing to lose or this same digest.
+  -- Failed setup binds every checkout entry, staged object, HEAD and unpushed count.
+  -- Other retirements require a clean risk read before deletion.
   retired_risk_digest   TEXT,
-  -- Set once the sweep has decided to delete the folder, before git's record of it goes, so a pass
-  -- after a crash finishes the removal without reading a tree git no longer knows.
+  -- The cleanup decision and original registration, checkout and Git links are
+  -- written together before deletion. A retry can finish only those same entries.
   cleanup_started_at    TEXT,
+  cleanup_source        TEXT CHECK (cleanup_source IS NULL OR
+                                   (cleanup_started_at IS NOT NULL AND json_valid(cleanup_source))),
   -- Stamped once the folder is gone, kept aside, or left on disk for good.
   cleaned_at            TEXT
 ) STRICT;

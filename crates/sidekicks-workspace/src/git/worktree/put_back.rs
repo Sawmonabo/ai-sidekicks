@@ -55,7 +55,7 @@ use crate::git::worktree::tree_records::ownership::{
 pub(crate) mod branch;
 mod flush;
 mod objects;
-mod placement;
+pub(super) mod placement;
 mod record;
 pub(crate) mod undo;
 pub(crate) mod unmarked_names;
