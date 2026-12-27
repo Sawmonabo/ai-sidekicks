@@ -4,7 +4,6 @@ import type {
   SessionMention,
 } from "@ai-sidekicks/contracts/run/queue";
 import type { SessionDraftExtras } from "@ai-sidekicks/contracts/session/draft";
-import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
 import {
   matchesMention,
   matchedMentions,
@@ -100,7 +99,10 @@ function hasUnresolvedAddress(text: string, best: SessionMention | undefined): b
   const [opening] = tail.split(/[\r\n]|\s@/u, 1);
   if (!opening) return false;
   for (const [word] of opening.matchAll(/(?<= · )[^\s,;:!?)]+/gu)) {
-    if (readSessionId(word.replace(/\.$/u, ""))) return true;
+    const id = word.replace(/\.$/u, "");
+    // Pasted text has no saved pick. The first UUID group and dash distinguish
+    // an address, even if unfinished, from ordinary words after a separator.
+    if (/^[\da-f]{8}-[\da-f-]*$/iu.test(id)) return true;
   }
   return false;
 }
