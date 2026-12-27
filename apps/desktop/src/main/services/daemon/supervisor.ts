@@ -102,7 +102,7 @@ export class DaemonSupervisor implements ClientHelperListener {
     }
     this.#unwatchLogin = this.#status.watchLogin(
       this.#canRefresh,
-      () => !this.#isStopRequested,
+      () => !this.#isStopRequested && !this.#releaseWait,
       () => {
         this.#link.report({ ...this.#link.state, whileSignedOut: this.#status.whileSignedOut });
         if (
@@ -498,6 +498,7 @@ export class DaemonSupervisor implements ClientHelperListener {
     }
     await this.#status.readSetting();
     try {
+      await this.#options.loginAgent?.recheckTakeover(this.#canRefresh);
       handshake = opening.current(handshake);
     } catch (readFailure) {
       this.#helper.closeLink();
@@ -520,8 +521,9 @@ export class DaemonSupervisor implements ClientHelperListener {
     this.#current = { identity };
     this.#cannotStart = undefined;
     const startedByApp = this.#startedByApp(identity);
-    if (restartOnly || !initializeResponse.compatible) {
-      if (startedByApp || handshake.verifiedLaunch) {
+    const mismatch = restartOnly || !initializeResponse.compatible;
+    if (mismatch || this.#options.loginAgent?.takeoverPending) {
+      if (mismatch && (startedByApp || handshake.verifiedLaunch)) {
         this.#helper.closeLink();
         this.#current = undefined;
         this.#phase = "starting";

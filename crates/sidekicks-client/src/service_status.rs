@@ -5,14 +5,16 @@
 use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use sidekicks_contracts::daemon::data::DAEMON_LOCK_FILE_NAME;
 use sidekicks_contracts::daemon::service_status::{DaemonCannotStart, ServiceStatusFile};
 use sidekicks_platforms::{
-    DaemonRunFolder, HeldFolder, ManualStopSource, RunFile, create_private_run_folder,
-    open_file_identity, pin_identified_process,
+    DaemonRunFolder, HeldFolder, ManualStopSource, PrivateFileLock, RunFile,
+    create_private_run_folder, open_file_identity, pin_identified_process, wsl,
 };
 use sidekicks_std::file::bounded_read::FileSnapshot;
+use tokio_util::sync::CancellationToken;
 
 /// Room for a full repair path even if each code point needs a JSON surrogate pair,
 /// plus the status fields. The other records hold only short identifiers and a timestamp.
@@ -190,6 +192,17 @@ pub fn is_data_folder_held(data_folder: &Path) -> io::Result<bool> {
         Err(TryLockError::WouldBlock) => Ok(true),
         Err(TryLockError::Error(failure)) => Err(unreadable(failure)),
     }
+}
+
+/// Exclude a service start while replacing a stopped service's program or registration.
+/// Blocks for up to a second on contention. Refuse unsafe storage or a still-held lock.
+pub fn hold_stopped_data_folder(data_folder: &Path) -> io::Result<PrivateFileLock> {
+    wsl::check_native_storage(data_folder)?;
+    PrivateFileLock::acquire(
+        &data_folder.join(DAEMON_LOCK_FILE_NAME),
+        Instant::now() + Duration::from_secs(1),
+        &CancellationToken::new(),
+    )
 }
 
 /// Record revoked login consent only in an empty slot. When consent returns,

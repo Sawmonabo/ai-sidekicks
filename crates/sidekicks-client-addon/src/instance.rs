@@ -18,7 +18,8 @@ use sidekicks_client::daemon_ending::{
 };
 use sidekicks_client::error::ClientError;
 use sidekicks_client::service_status::{
-    is_data_folder_held, observe_manual_stop, read_service_status, record_login_consent,
+    hold_stopped_data_folder, is_data_folder_held, observe_manual_stop, read_service_status,
+    record_login_consent,
 };
 use sidekicks_contracts::daemon::data::DAEMON_DATA_FOLDER_NAME;
 use sidekicks_contracts::daemon::recovery::DaemonRepairingDetails;
@@ -299,6 +300,12 @@ impl DaemonInstance {
         blocking(move || {
             let registration = service_registration().ok_or(io::ErrorKind::Unsupported)?;
             let mut held = lock(&hold);
+            let data_folder = || {
+                registration
+                    .account_home()
+                    .map(|home| home.join(DAEMON_DATA_FOLDER_NAME))
+                    .map_err(io::Error::other)
+            };
             let installed = || -> io::Result<bool> {
                 Ok(matches!(
                     registration
@@ -338,8 +345,7 @@ impl DaemonInstance {
                         .then(|| registration.select_login_agent())
                         .transpose()
                         .map_err(io::Error::other)?;
-                    let home = registration.account_home().map_err(io::Error::other)?;
-                    let running = is_data_folder_held(&home.join(DAEMON_DATA_FOLDER_NAME))?;
+                    let running = is_data_folder_held(&data_folder()?)?;
                     *held = Some(LoginAgentHold {
                         _guard: guard,
                         selected,
@@ -375,6 +381,9 @@ impl DaemonInstance {
                             .as_mut()
                             .and_then(|hold| hold.selected.take())
                             .ok_or(io::ErrorKind::Interrupted)?;
+                        // A launch can race inspection. Exclude it through bootout and removal,
+                        // then release the data folder before Electron registers the new agent.
+                        let _stopped = hold_stopped_data_folder(&data_folder()?)?;
                         if registration.is_turned_off().map_err(io::Error::other)? {
                             return Err(io::ErrorKind::PermissionDenied.into());
                         }

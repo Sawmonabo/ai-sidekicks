@@ -6,10 +6,9 @@ use std::fs::File;
 use std::io::{self, Read as _, Seek as _};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use sidekicks_contracts::daemon::data::{DAEMON_DATA_FOLDER_NAME, DAEMON_LOCK_FILE_NAME};
+use sidekicks_contracts::daemon::data::DAEMON_DATA_FOLDER_NAME;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_platforms::service::ServiceHold;
@@ -24,9 +23,9 @@ use sidekicks_std::file::checked_file_digest;
 use sidekicks_std::file::hashing_copy::copy_with_sha256;
 use sidekicks_std::outbound_http::download::ExpectedDigest;
 use sidekicks_std::random_hex::random_hex;
-use tokio_util::sync::CancellationToken;
 
 use super::{MAX_PROGRAM_BYTES, PreparedUpdate, RuntimePair, archive_key, installed_version};
+use crate::service_status::hold_stopped_data_folder;
 
 const RECEIPT: &str = ".sidekicks-daemon-release.json";
 const CHANGED: &str = "The installed service changed. Check for updates again.";
@@ -497,14 +496,7 @@ fn open(parent: &HeldFolder, path: &Path) -> io::Result<(File, FileFacts)> {
 
 fn hold_stopped() -> io::Result<(ServiceHold, PrivateFileLock)> {
     let service = ServiceHold::take(&DaemonInstance::Account)?.ok_or_else(changed)?;
-    let data = service_data()?;
-    wsl::check_native_storage(&data)?;
-    let path = data.join(DAEMON_LOCK_FILE_NAME);
-    let lock = PrivateFileLock::acquire(
-        &path,
-        Instant::now() + Duration::from_secs(1),
-        &CancellationToken::new(),
-    )?;
+    let lock = hold_stopped_data_folder(&service_data()?)?;
     Ok((service, lock))
 }
 

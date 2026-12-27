@@ -77,6 +77,10 @@ export const WAKE_HELPER = {
 export interface LoginAgent {
   readonly whileSignedOut: WhileSignedOut | undefined;
   readonly denied: boolean;
+  /** Registration must wait for the running service to restart, even on the same release. */
+  readonly takeoverPending: boolean;
+  /** Confirm ownership after connecting, before asking the service to restart. */
+  recheckTakeover(canStart: () => boolean): Promise<void>;
   observe(canStart: () => boolean): Promise<void>;
   start(canStart: () => boolean): Promise<StartedService | undefined>;
   onActive(refresh: () => void): () => void;
