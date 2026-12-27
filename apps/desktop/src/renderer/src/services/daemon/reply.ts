@@ -15,6 +15,7 @@
 // (whose numeric `code` hides the dotted code at `data.type`) and turn `session.notFound` into
 // `call-rejected`.
 
+import { CONNECTION_UNAVAILABLE_CODE } from "@ai-sidekicks/contracts/jsonrpc/message";
 import type { Issue } from "@ai-sidekicks/contracts/jsonrpc/issue";
 
 import {
@@ -113,6 +114,16 @@ export function abandonedReadRefusal(): Refusal {
     DAEMON_REPLY_REFUSAL_ORIGIN,
     "read-abandoned" satisfies DaemonReplyRefusalCode,
     "This read was closed before it finished.",
+  );
+}
+
+/** A mutation may have reached the service. Follow its id before offering another press. */
+export function answerLost(reply: DaemonReply<unknown>): boolean {
+  return (
+    reply.status === "refused" &&
+    (reply.refusal.code === CONNECTION_UNAVAILABLE_CODE ||
+      reply.refusal.code === "call-rejected" ||
+      reply.refusal.code === "reply-unreadable")
   );
 }
 

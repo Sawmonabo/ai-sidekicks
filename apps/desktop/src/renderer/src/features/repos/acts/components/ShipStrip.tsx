@@ -246,7 +246,7 @@ function ShipButton({
 }): React.JSX.Element {
   const { preview, failure, retry } = usePreview(bridge, context, isCurrent ? request : undefined);
   const canOpen = open !== undefined;
-  const waiting = !canOpen && waitReason !== undefined;
+  const waiting = waitReason !== undefined;
   return (
     <>
       <HoverLabel text={waiting ? waitReason : undefined} textRole="description">
@@ -256,9 +256,10 @@ function ShipButton({
           disabled={!isCurrent || (!canOpen && !waiting && preview === undefined)}
           aria-disabled={waiting}
           onClick={() => {
+            if (waiting) return;
             if (canOpen) open();
-            else if (request !== undefined && preview !== undefined && !waiting)
-              progress.execute({ ...request, previewKey: preview.previewKey });
+            else if (request !== undefined && preview !== undefined)
+              progress.execute({ ...request, previewKey: preview.previewKey }, preview.commands);
           }}
         >
           {label}
@@ -302,7 +303,7 @@ function Commands({
           <div className="meridian-ship__line">
             <code>
               {command.state === "done" ? "✓ " : command.state === "failed" ? "✗ " : ""}
-              {command.text}
+              {progress.commands?.[command.index]}
             </code>
             {command.state === "running" && "running"}
             {command.state === "failed" && progress.retry !== undefined && (

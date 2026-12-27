@@ -98,6 +98,18 @@ CREATE TABLE session_staged_attachments (
 CREATE INDEX idx_session_staged_attachments_staging_id
   ON session_staged_attachments(session_id, client_staging_id);
 
+-- One press is reserved before Git runs. Progress recovers a lost reply. Only the
+-- session event log records the outcome for the conversation.
+CREATE TABLE session_git_actions (
+  session_id    TEXT NOT NULL,
+  act_id        TEXT NOT NULL,
+  preview_key   TEXT NOT NULL,
+  expected_key  TEXT NOT NULL,
+  progress      TEXT NOT NULL CHECK (json_valid(progress)),
+  retried       INTEGER NOT NULL DEFAULT 0 CHECK (retried IN (0, 1)),
+  PRIMARY KEY (session_id, act_id)
+) STRICT, WITHOUT ROWID;
+
 -- A pending receipt owns the selected note ids and the original request until settlement.
 -- Only the request digest and response are retained for an idempotent replay.
 CREATE TABLE session_review_submissions (

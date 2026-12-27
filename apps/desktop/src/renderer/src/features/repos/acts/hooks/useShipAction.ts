@@ -15,10 +15,12 @@ import { refusalCause } from "#renderer/lib/code-words.js";
 import { REFRESH_DEBOUNCE_MS } from "#renderer/lib/reads/refresh/caps.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import {
+  answerLost,
   callDaemon,
   unwrapDaemonReply,
   type DaemonReply,
 } from "#renderer/services/daemon/reply.js";
+import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { openReopeningSubscription } from "#renderer/services/transport/reopening-subscription.js";
@@ -69,7 +71,8 @@ export function useShipAction(
   sessionId: SessionId,
   settled: (success: boolean) => void,
 ): {
-  readonly execute: (request: GitActionExecuteRequest) => void;
+  readonly execute: (request: Submission, commands: GitActionPreviewResponse["commands"]) => void;
+  readonly commands: GitActionPreviewResponse["commands"] | undefined;
   readonly active: boolean;
   readonly frame: GitActFrame | undefined;
   readonly streamFailed: boolean;
@@ -92,14 +95,18 @@ export function useShipAction(
   useEffect(() => {
     if (started === undefined || failed !== undefined) return;
     const { actId } = started;
+    const current = () => !controller.isDisposed && controller.snapshot === started;
     return openReopeningSubscription<GitActFrame>({
       signal: bridge.transportReconnect,
       subject: GIT_ACTION_STREAM,
       firstOpenFailure: "refuseAndRetry",
       open: (deliver, ended) =>
-        bridge.daemon.subscribe(GIT_ACTION_STREAM, { actId }, deliver, ended),
-      onReopenRefusal: (refusal) => setStreamFailed(refusal !== undefined),
+        bridge.daemon.subscribe(GIT_ACTION_STREAM, { sessionId, actId }, deliver, ended),
+      onReopenRefusal: (refusal) => {
+        if (current()) setStreamFailed(refusal !== undefined);
+      },
       onFrame: (progress) => {
+        if (!current() || progress.actId !== actId) return;
         setFrame(progress);
         setStreamFailed(false);
         if (progress.commands.some((command) => command.state === "running")) return;
@@ -111,19 +118,25 @@ export function useShipAction(
         }
       },
     });
-  }, [bridge, controller, started, failed, settled, revision]);
+  }, [bridge, controller, started, failed, sessionId, settled, revision]);
 
-  function execute(request: GitActionExecuteRequest): void {
+  function execute(request: Submission, commands: GitActionPreviewResponse["commands"]): void {
     setFrame(undefined);
     setStreamFailed(false);
+    const actId = heldIdAsWireId<GitActId>(crypto.randomUUID());
     void controller.act(
-      async () => unwrapDaemonReply(await callDaemon(bridge, "git.action.execute", request)),
-      ({ actId }) => ({ status: "started", actId, request }),
+      async () => {
+        const reply = await callDaemon(bridge, "git.action.execute", { ...request, actId });
+        // Follow the reserved id even if the acknowledgement never made it back.
+        return answerLost(reply) ? commands : unwrapDaemonReply(reply).commands;
+      },
+      (labels) => ({ status: "started", actId, request, commands: labels }),
     );
   }
 
   return {
     execute,
+    commands: started?.commands,
     active: started !== undefined || reading.status === "sending",
     frame,
     streamFailed,
@@ -132,10 +145,13 @@ export function useShipAction(
       started === undefined || failed?.retryable !== true
         ? undefined
         : () =>
-            execute({
-              ...started.request,
-              retryFromCommand: { actId: started.actId, commandIndex: failed.index },
-            }),
+            execute(
+              {
+                ...started.request,
+                retryFromCommand: { actId: started.actId, commandIndex: failed.index },
+              },
+              started.commands,
+            ),
     follow: () => setRevision((n) => n + 1),
     close: () => {
       controller.clearAct();
@@ -151,8 +167,12 @@ function actionFailure(refusal: ExtendedRefusal, fallback?: string): string {
     : (fallback ?? refusalCause(refusal.code, refusal.reason, refusal.detail));
 }
 
+type Submission = GitActionPreviewRequest &
+  Pick<GitActionExecuteRequest, "previewKey" | "retryFromCommand">;
+
 interface Started {
   readonly status: "started";
-  readonly request: GitActionExecuteRequest;
+  readonly request: Submission;
+  readonly commands: GitActionPreviewResponse["commands"];
   readonly actId: GitActId;
 }

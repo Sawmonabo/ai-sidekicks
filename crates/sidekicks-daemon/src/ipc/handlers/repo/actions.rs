@@ -1,9 +1,9 @@
 //! Session Git reads and writes. The action owns the write independently of the pane that
 //! requested it. A subscriber always gets the current frame, even after a fast command exits.
 
-use std::collections::VecDeque;
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use futures::FutureExt as _;
 use sidekicks_contracts::git::hosting::{
@@ -20,9 +20,7 @@ use sidekicks_contracts::git::methods::{
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
-use sidekicks_contracts::place::Place;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::text::NonEmptyText;
@@ -33,47 +31,47 @@ use sidekicks_ipc::registry::{
 };
 use sidekicks_ipc::stream::latest_value::watch_values;
 use sidekicks_session::review_note::store::SessionReviewNoteStore;
+use sidekicks_session::run::folders::SessionLiveRunFolders;
 use sidekicks_session::run::read::RunStateReader;
-use sidekicks_std::mutex_lock::lock;
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::retry::read::read_with_one_retry;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
+use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::session::appender::SessionEventAppender;
 use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
-use sidekicks_workspace::git::actions::{ActionError, Checkout, Plan, Settlement};
+use sidekicks_workspace::folder::canonical_path::folder_key;
+use sidekicks_workspace::git::actions::{ActionError, Checkout, CommandFailure, Plan, Settlement};
 use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::process::hosting::HostingError;
+use sidekicks_workspace::git::worktree::creation::LiveRunFolderReader as _;
 use sidekicks_workspace::working_folder::WorkingFolderReadError;
-use tokio::sync::watch;
+use tokio::sync::{Mutex, oneshot, watch};
+
+mod receipts;
 
 mod requests;
 mod review;
 mod settlements;
 
-const RECENT_ACTIONS: usize = 32;
-
 struct Actions {
     git: GitRunner,
     reads: Arc<DatabaseReadPool>,
     appender: Arc<SessionEventAppender>,
-    recent: Mutex<VecDeque<Progress>>,
+    writer: Arc<DatabaseWriter>,
+    live_folders: Arc<SessionLiveRunFolders>,
+    checkout_lock: Arc<KeyedLock<PathBuf>>,
+    active: Mutex<HashMap<(SessionId, GitActId), watch::Receiver<GitActFrame>>>,
     requests: requests::Readers,
     _hosting: FollowerAttachment,
-}
-
-struct Progress {
-    session: SessionId,
-    place: Option<Place>,
-    root: PathBuf,
-    key: NonEmptyText,
-    latest: watch::Receiver<GitActFrame>,
 }
 
 /// Attaches the branch, candidate and action handlers to the session services.
 pub(crate) fn register(
     builder: &mut MethodRegistryBuilder,
     git: GitRunner,
-    reads: Arc<DatabaseReadPool>,
+    (reads, writer): (&Arc<DatabaseReadPool>, &Arc<DatabaseWriter>),
+    (live_folders, checkout_lock): (Arc<SessionLiveRunFolders>, &Arc<KeyedLock<PathBuf>>),
     appender: Arc<SessionEventAppender>,
     notes: Arc<SessionReviewNoteStore>,
     (followers, damage): (&Arc<SessionEventFollowers>, &Arc<DamagedFromSequenceReader>),
@@ -81,9 +79,12 @@ pub(crate) fn register(
     let service = Arc::new_cyclic(|weak| Actions {
         _hosting: settlements::follow(followers, weak.clone(), Arc::clone(damage)),
         git,
-        reads,
+        reads: Arc::clone(reads),
+        writer: Arc::clone(writer),
+        checkout_lock: Arc::clone(checkout_lock),
+        live_folders,
         appender,
-        recent: Mutex::default(),
+        active: Mutex::default(),
         requests: requests::Readers::default(),
     });
     requests::register(builder, &service, Arc::clone(followers))?;
@@ -157,12 +158,7 @@ pub(crate) fn register(
               subscription_id: SubscriptionId| {
             let service = Arc::clone(&service);
             async move {
-                let latest = lock(&service.recent)
-                    .iter()
-                    .find(|entry| entry.latest.borrow().act_id == request.act_id)
-                    .ok_or_else(|| unavailable("Git action no longer available"))?
-                    .latest
-                    .clone();
+                let latest = service.progress(request.session_id, request.act_id).await?;
                 let feed = watch_values(latest);
                 Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed))
             }
@@ -206,12 +202,7 @@ impl Actions {
         request: &GitActionPreviewRequest,
         original_steps: Option<usize>,
     ) -> Result<Plan, HandlerError> {
-        let session = match request {
-            GitActionPreviewRequest::Commit { session_id, .. }
-            | GitActionPreviewRequest::Push { session_id }
-            | GitActionPreviewRequest::Pull { session_id }
-            | GitActionPreviewRequest::OpenChangeRequest { session_id, .. } => *session_id,
-        };
+        let session = session_of(request);
         self.checkout(session)
             .await?
             .plan(request, original_steps)
@@ -230,7 +221,7 @@ impl Actions {
         action: &GitActionPreviewRequest,
         key: &NonEmptyText,
         original_steps: Option<usize>,
-    ) -> Result<Plan, HandlerError> {
+    ) -> Result<(Plan, PathBuf), HandlerError> {
         let plan = self.plan(action, original_steps).await?;
         if &plan.preview().preview_key != key {
             return Err(changed());
@@ -250,150 +241,159 @@ impl Actions {
         if busy {
             return Err(unavailable("Wait for the run to finish"));
         }
-        Ok(plan)
+        let (place, root) = plan.folder();
+        let checkout = folder_key(&self.git, place, root)
+            .await
+            .map_err(read_failure)?;
+        for run in self
+            .live_folders
+            .read_other_sessions_live_runs(&session)
+            .await
+            .map_err(read_failure)?
+        {
+            if run
+                .overlaps(&self.git, place, &checkout)
+                .await
+                .map_err(read_failure)?
+            {
+                return Err(unavailable("Wait for the run to finish"));
+            }
+        }
+        Ok((plan, checkout))
     }
 
     async fn execute(
         self: Arc<Self>,
         request: GitActionExecuteRequest,
     ) -> Result<GitActionExecuteResponse, HandlerError> {
-        let (action, key, retry) = split_request(request);
-        let previous =
-            retry
-                .as_ref()
-                .map(|point| {
-                    let recent = lock(&self.recent);
-                    let entry = recent
-                        .iter()
-                        .find(|entry| entry.latest.borrow().act_id == point.act_id)
-                        .ok_or_else(changed)?;
-                    let frame = entry.latest.borrow();
-                    if entry.key != key
-                        || !frame.commands.as_slice().iter().any(|command| {
-                            command.index == point.command_index && command.retryable
-                        })
-                    {
-                        return Err(changed());
-                    }
-                    Ok((entry.session, frame.clone()))
+        let (act_id, action, key, retry) = split_request(request);
+        let session = session_of(&action);
+        let previous = if let Some(point) = &retry {
+            let prior = self.receipt(session, point.act_id).await?;
+            if prior.preview_key != key
+                || !prior.frame.commands.as_slice().iter().any(|command| {
+                    command.index == point.command_index
+                        && command.retryable
+                        && command.state == GitActCommandState::Failed
                 })
-                .transpose()?;
-        let plan = self
+            {
+                return Err(changed());
+            }
+            Some(prior)
+        } else {
+            None
+        };
+        let start = retry.as_ref().map_or(0, |point| {
+            usize::try_from(point.command_index.get()).expect("the checked command index fits")
+        });
+        let (plan, checkout) = self
             .checked_plan(
                 &action,
-                &key,
+                previous.as_ref().map_or(&key, |p| &p.expected_key),
                 previous
                     .as_ref()
-                    .map(|(_, frame)| frame.commands.as_slice().len()),
+                    .filter(|_| start > 0)
+                    .map(|p| p.frame.commands.as_slice().len()),
             )
             .await?;
-        let session = plan.session();
-        if previous.as_ref().is_some_and(|(old, _)| *old != session) {
+        let commands = plan.preview().commands.clone();
+        if previous
+            .as_ref()
+            .is_some_and(|prior| prior.frame.commands.as_slice().len() != commands.as_slice().len())
+        {
             return Err(changed());
         }
-        let act_id = GitActId::new(mint_uuid_v7().to_string()).expect("a nonempty UUID");
-        let commands = plan.preview().commands.clone();
         let mut steps = previous.map_or_else(
             || {
-                commands
-                    .as_slice()
-                    .iter()
-                    .enumerate()
-                    .map(|(index, text)| GitActCommand {
+                (0..commands.as_slice().len())
+                    .map(|index| GitActCommand {
                         index: SafeInt::from_usize(index),
-                        text: text.clone(),
                         state: GitActCommandState::Pending,
                         output: None,
                         retryable: false,
                     })
                     .collect::<Vec<_>>()
             },
-            |(_, frame)| frame.commands.into_vec(),
+            |prior| prior.frame.commands.into_vec(),
         );
-        let start = retry.as_ref().map_or(0, |point| {
-            usize::try_from(point.command_index.get()).expect("the checked command index fits")
-        });
         steps[start].state = GitActCommandState::Running;
         steps[start].output = None;
         steps[start].retryable = false;
-        let (sender, latest) = watch::channel(frame(&act_id, &steps));
-        let (place, root) = plan.folder();
-        {
-            let mut recent = lock(&self.recent);
-            if recent.iter().any(|existing| {
-                existing.place.as_ref() == place
-                    && existing.root == root
-                    && existing.latest.has_changed().is_ok()
-            }) {
-                return Err(unavailable(
-                    "A Git action is running in this working folder",
-                ));
-            }
-            if let Some(point) = retry {
-                let index = recent
-                    .iter()
-                    .position(|item| item.latest.borrow().act_id == point.act_id)
-                    .ok_or_else(changed)?;
-                recent.remove(index);
-            }
-            while recent.len() >= RECENT_ACTIONS {
-                let Some(index) = recent
-                    .iter()
-                    .position(|item| item.latest.has_changed().is_err())
-                else {
-                    break;
-                };
-                recent.remove(index);
-            }
-            recent.push_back(Progress {
-                session,
-                key,
-                root: root.to_owned(),
-                place: place.cloned(),
-                latest,
-            });
-        }
-        let response = GitActionExecuteResponse {
-            act_id: act_id.clone(),
-            commands,
-        };
+        let (answer, response) = oneshot::channel();
+        // This task owns the checkout across reservation and all commands, even after
+        // the caller disconnects. No reservation, no side effect.
         tokio::spawn(async move {
-            self.run(action, plan, act_id, start, steps, sender).await;
+            let Ok(held) = self.checkout_lock.try_acquire(checkout) else {
+                let _ = answer.send(Err(unavailable("The working folder is busy")));
+                return;
+            };
+            let initial = frame(act_id, &steps);
+            let sender = {
+                let mut active = self.active.lock().await;
+                if let Err(error) = self
+                    .reserve(session, &key, &plan.preview().preview_key, &initial, retry)
+                    .await
+                {
+                    let _ = answer.send(Err(error));
+                    return;
+                }
+                let (sender, latest) = watch::channel(initial);
+                active.insert((session, act_id), latest);
+                sender
+            };
+            let _ = answer.send(Ok(GitActionExecuteResponse { act_id, commands }));
+            self.run(action, plan, held.key(), start, steps, sender)
+                .await;
+            self.active.lock().await.remove(&(session, act_id));
         });
-        Ok(response)
+        response.await.map_err(read_failure)?
     }
 
     async fn run(
         &self,
         action: GitActionPreviewRequest,
         plan: Plan,
-        act_id: GitActId,
+        checkout: &std::path::Path,
         start: usize,
         mut steps: Vec<GitActCommand>,
         sender: watch::Sender<GitActFrame>,
     ) {
+        let act_id = sender.borrow().act_id;
+        let mut expected = plan.preview().preview_key.clone();
         for index in start..steps.len() {
-            // A hook, another terminal or a new run can change the checkout during add or push.
-            let check = if index == start {
-                Ok(())
-            } else {
-                self.checked_plan(&action, &plan.preview().preview_key, Some(steps.len()))
-                    .await
-                    .map(|_| ())
-            };
-            let attempted = check.is_ok();
+            // A hook, another terminal or a new run can change the checkout during
+            // admission, staging or a push. Check even the first step and every retry.
+            // Only a completed first push may change which commands a fresh
+            // preview offers. Before it runs, rebuild the entire current plan.
+            let check = self
+                .checked_plan(&action, &expected, (index > 0).then_some(steps.len()))
+                .await;
             let result = match check {
-                Ok(()) => plan.run(index).await,
-                Err(HandlerError::Refused(error)) => Err(error.message),
-                Err(error) => {
-                    tracing::error!(%error, "could not confirm the Git action");
-                    Err("Couldn't confirm git status".to_owned())
+                Ok((current, key))
+                    if key == checkout
+                        && current.preview().commands.as_slice().len() == steps.len() =>
+                {
+                    current.run(index).await
                 }
+                Ok(_) => Err(CommandFailure {
+                    text: ActionError::Unavailable.to_string(),
+                    retryable: false,
+                }),
+                Err(error) => Err(CommandFailure {
+                    text: match error {
+                        HandlerError::Refused(error) => error.message,
+                        error => {
+                            tracing::error!(%error, "could not confirm the Git action");
+                            "Couldn't confirm git status".to_owned()
+                        }
+                    },
+                    retryable: false,
+                }),
             };
             let success = result.is_ok();
             let raw = match &result {
                 Ok(output) => &output.text,
-                Err(text) => text,
+                Err(error) => &error.text,
             };
             let mut output = strip_url_queries(&scrub_credentials(&raw.replace('\0', "")));
             if !success && output.trim().is_empty() {
@@ -416,14 +416,29 @@ impl Actions {
                     },
                 )))
             };
+            let next = if success {
+                plan.after_success(index).await
+            } else {
+                Ok(None)
+            };
+            steps[index].output = (!success).then(|| output.clone());
+            steps[index].state = if success {
+                GitActCommandState::Done
+            } else {
+                GitActCommandState::Failed
+            };
+            steps[index].retryable = result.as_ref().is_err_and(|error| error.retryable);
+            if success && let Some(command) = steps.get_mut(index + 1) {
+                command.state = GitActCommandState::Running;
+            }
             let stored = async {
-                if let Some(outcome) = event? {
-                    outcome.publish(&self.appender, Vec::new()).await?;
+                if let Some(key) = next? {
+                    expected = key;
                 }
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+                self.save_progress(plan.session(), &expected, &frame(act_id, &steps), event?)
+                    .await
             }
             .await;
-            let done = success && stored.is_ok();
             if let Err(error) = stored {
                 tracing::error!(
                     error = &*error as &(dyn std::error::Error + 'static),
@@ -436,19 +451,15 @@ impl Actions {
                 };
                 output.push('\n');
                 output.push_str(message);
+                steps[index].output = Some(output);
+                steps[index].state = GitActCommandState::Failed;
+                steps[index].retryable = false;
+                if let Some(command) = steps.get_mut(index + 1) {
+                    command.state = GitActCommandState::Pending;
+                }
             }
-            steps[index].output = (!output.is_empty()).then_some(output);
-            steps[index].state = if done {
-                GitActCommandState::Done
-            } else {
-                GitActCommandState::Failed
-            };
-            steps[index].retryable = attempted && !success;
-            if done && let Some(next) = steps.get_mut(index + 1) {
-                next.state = GitActCommandState::Running;
-            }
-            sender.send_replace(frame(&act_id, &steps));
-            if !done {
+            sender.send_replace(frame(act_id, &steps));
+            if steps[index].state == GitActCommandState::Failed {
                 break;
             }
         }
@@ -456,9 +467,9 @@ impl Actions {
     }
 }
 
-fn frame(act_id: &GitActId, steps: &[GitActCommand]) -> GitActFrame {
+fn frame(act_id: GitActId, steps: &[GitActCommand]) -> GitActFrame {
     GitActFrame {
-        act_id: act_id.clone(),
+        act_id,
         commands: BoundedVec::new(steps.to_vec()).expect("the preview has a command"),
     }
 }
@@ -477,9 +488,19 @@ fn read_failure(error: impl std::error::Error + Send + Sync + 'static) -> Handle
         .into()
 }
 
+fn session_of(request: &GitActionPreviewRequest) -> SessionId {
+    match request {
+        GitActionPreviewRequest::Commit { session_id, .. }
+        | GitActionPreviewRequest::Push { session_id }
+        | GitActionPreviewRequest::Pull { session_id }
+        | GitActionPreviewRequest::OpenChangeRequest { session_id, .. } => *session_id,
+    }
+}
+
 fn split_request(
     request: GitActionExecuteRequest,
 ) -> (
+    GitActId,
     GitActionPreviewRequest,
     NonEmptyText,
     Option<GitActRetryPoint>,
@@ -490,9 +511,11 @@ fn split_request(
         Execute::Commit {
             session_id,
             form_values,
+            act_id,
             preview_key,
             retry_from_command,
         } => (
+            act_id,
             Preview::Commit {
                 session_id,
                 form_values,
@@ -503,9 +526,11 @@ fn split_request(
         Execute::OpenChangeRequest {
             session_id,
             form_values,
+            act_id,
             preview_key,
             retry_from_command,
         } => (
+            act_id,
             Preview::OpenChangeRequest {
                 session_id,
                 form_values,
@@ -515,18 +540,22 @@ fn split_request(
         ),
         Execute::Push {
             session_id,
+            act_id,
             preview_key,
             retry_from_command,
         } => (
+            act_id,
             Preview::Push { session_id },
             preview_key,
             retry_from_command,
         ),
         Execute::Pull {
             session_id,
+            act_id,
             preview_key,
             retry_from_command,
         } => (
+            act_id,
             Preview::Pull { session_id },
             preview_key,
             retry_from_command,

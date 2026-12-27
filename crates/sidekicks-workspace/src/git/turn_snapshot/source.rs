@@ -232,6 +232,20 @@ impl CheckoutSource {
     /// changing the commit. Evaluate only on the owning filesystem. Verified
     /// moves can change the root, never the execution folder within it.
     pub(super) fn snapshot_binding(&self, lineage: RepoMountId) -> Option<Sha256Hex> {
+        let execution = self.execution_root.strip_prefix(&self.checkout_root).ok()?;
+        if !execution.as_os_str().is_empty() && !crate::git::is_checkout_path(execution) {
+            return None;
+        }
+        self.identity_binding(lineage, execution)
+    }
+
+    /// Hash the recorded identity with its execution path. A preview binds the full
+    /// path reported by the guest. Only a movable snapshot uses a relative path.
+    pub(in crate::git) fn identity_binding(
+        &self,
+        lineage: RepoMountId,
+        execution: &Path,
+    ) -> Option<Sha256Hex> {
         let Repository::Project {
             identity,
             worktree_id,
@@ -240,10 +254,6 @@ impl CheckoutSource {
         else {
             return None;
         };
-        let execution = self.execution_root.strip_prefix(&self.checkout_root).ok()?;
-        if !execution.as_os_str().is_empty() && !crate::git::is_checkout_path(execution) {
-            return None;
-        }
         let context = (lineage, worktree_id, execution, identity.nested);
         let bytes = match &identity.root {
             CheckoutRoot::Folder(folder) => serde_json::to_vec(&(context, folder)),

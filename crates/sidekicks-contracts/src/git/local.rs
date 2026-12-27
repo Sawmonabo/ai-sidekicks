@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::free_form_string::FilesystemPath;
 use crate::git::hosting::{ChangeRequestSummary, GitHostKind, ReviewSubmitVerdict};
 use crate::git::shared::{ChangeRequestNumber, GitRefName, GitShortObjectId, HostingAddress};
+use crate::internal::branded::branded_uuid_id;
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use crate::release_manifest::Sha256Hex;
 use crate::repo::git_reads::{
@@ -20,7 +21,7 @@ use crate::wire::Never;
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
 use crate::wire::list::BoundedVec;
-use crate::wire::text::{FreeFormText, NonEmptyText, branded_text};
+use crate::wire::text::{FreeFormText, NonEmptyText};
 use crate::workflow::run::id::WorkflowRunId;
 use crate::workflow::run::snapshot::{WorkflowRunEpoch, WorkflowRunPauseNumber};
 pub mod pages;
@@ -28,9 +29,9 @@ pub mod summary;
 
 pub use pages::{DiffCommit, DiffCommitAgent, DiffFileStep};
 
-branded_text! {
-    /// The id of one running or finished git act, which the daemon mints.
-    pub struct GitActId(1..=usize::MAX);
+branded_uuid_id! {
+    /// One press, identified before submission so the same progress can be read on reconnect.
+    GitActId
 }
 
 /// The half-finished git operations that stop a commit until they are ended.
@@ -628,7 +629,9 @@ git_act_request! {
     /// `git.action.execute`: the act, and with `retryFromCommand` the earlier act's failed
     /// command it resumes at instead of starting over.
     pub enum GitActionExecuteRequest {
-        /// Pins the preview's checkout, tip and arguments across the confirmation.
+        /// The caller's id for this press, including a new id for an explicit retry.
+        act_id: GitActId,
+        /// Pins the preview's checkout, tip, index and arguments across the confirmation.
         preview_key: NonEmptyText,
         /// The failed command to resume at.
         #[serde(
@@ -670,6 +673,8 @@ pub struct GitActionExecuteResponse {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct GitActionSubscribeRequest {
+    /// The session that accepted the act.
+    pub session_id: SessionId,
     /// The act.
     pub act_id: GitActId,
 }
@@ -678,10 +683,8 @@ pub struct GitActionSubscribeRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GitActCommand {
-    /// Its place, from 0.
+    /// Its place in the exact preview, from 0. The pane keeps those labels.
     pub index: SafeInt<0>,
-    /// The command.
-    pub text: NonEmptyText,
     /// Where it stands.
     pub state: GitActCommandState,
     /// A failed command can run again only when the write itself failed.
@@ -838,7 +841,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "git/local",
     doc: "Local Git facts, Review, ship actions, Generate and git.settled.",
     definitions: &[
-        Definition::read::<GitActId>(),
+        Definition::read::<GitActId>().checked(),
         Definition::read::<PendingGitOperationKind>(),
         Definition::read::<GitActCommandState>(),
         Definition::read::<DiffFileUnreadableReason>(),

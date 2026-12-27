@@ -111,6 +111,22 @@ pub struct LiveRunFolder {
     pub folder: PathBuf,
 }
 
+impl LiveRunFolder {
+    /// Carry and Git actions both protect the same checkout, including nested folders.
+    pub async fn overlaps(
+        &self,
+        git: &GitRunner,
+        place: Option<&Place>,
+        base_key: &Path,
+    ) -> std::io::Result<bool> {
+        if self.place.as_ref() != place {
+            return Ok(false);
+        }
+        let key = folder_key(git, place, &self.folder).await?;
+        Ok(is_contained_within(&key, base_key) || is_contained_within(base_key, &key))
+    }
+}
+
 /// Why the live runs' folders could not be read; the implementation's own failure is the cause.
 #[derive(Debug, thiserror::Error)]
 #[error("the folders other sessions' runs are live in could not be read")]
@@ -434,13 +450,10 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
             .read_other_sessions_live_runs(session_id)
             .await?;
         for live_run in live_runs {
-            if live_run.place.as_ref() != place {
-                continue;
-            }
-            let run_key = folder_key(&self.deps.git, place, &live_run.folder)
+            if live_run
+                .overlaps(&self.deps.git, place, &base_key)
                 .await
-                .map_err(WorktreeCreationError::Folder)?;
-            if is_contained_within(&run_key, &base_key) || is_contained_within(&base_key, &run_key)
+                .map_err(WorktreeCreationError::Folder)?
             {
                 return Err(refused(WorktreeCreateFailureReason::CarryCheckoutRunning {
                     running_session_id: live_run.session_id,

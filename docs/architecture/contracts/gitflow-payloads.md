@@ -327,12 +327,13 @@ type GitActionPreviewRequest = GitSessionRequest &
     | { act: "openChangeRequest"; formValues: ChangeRequestFormValues }
   );
 interface GitActionPreviewResponse {
-  previewKey: string; // binds the checkout, branch tip, destinations and exact arguments
+  previewKey: string; // binds the checkout, branch tip, index, destinations and exact arguments
   commands: string[];
 }
 
 // A retry resumes at the failed command of the previous act.
 type GitActionExecuteRequest = GitActionPreviewRequest & {
+  actId: string; // one caller UUID per press, including a retry
   previewKey: string;
   retryFromCommand?: { actId: string; commandIndex: number };
 };
@@ -341,16 +342,16 @@ interface GitActionExecuteResponse {
   commands: string[];
 }
 
-// GitActionSubscribe — the per-command progress of one running act, caught up, then followed. The durable
-// record is `git.settled`; this stream lives only as long as the act.
+// GitActionSubscribe — catch up on one act and follow it while it runs. A missing
+// acknowledgement resumes here. The conversation reads its result from `git.settled`.
 interface GitActionSubscribeRequest {
+  sessionId: string;
   actId: string;
 }
 interface GitActFrame {
   actId: string;
   commands: Array<{
-    index: number;
-    text: string;
+    index: number; // into the commands the pane holds from the exact preview
     state: "pending" | "running" | "done" | "failed";
     retryable: boolean; // a successful write is never repeated if recording it failed
     output?: string;

@@ -220,7 +220,6 @@ pub(crate) async fn register_method_inputs(
         git: git.clone(),
         spawner: spawner.clone(),
     });
-    let checkout_lock = Arc::clone(&repo.checkout_lock);
     let preparation_lock = Arc::new(KeyedLock::new());
     let project_list_feed = Arc::new(ProjectListFeed::new(
         Arc::clone(&port.project_records),
@@ -234,8 +233,8 @@ pub(crate) async fn register_method_inputs(
         repo,
         creator: Arc::clone(&worktree_creator),
         setup: Arc::clone(&worktree_setup),
-        live_run_folders,
-        checkout_lock,
+        live_run_folders: Arc::clone(&live_run_folders),
+        checkout_lock: Arc::clone(&repo.checkout_lock),
         preparation_lock: Arc::clone(&preparation_lock),
         project_list_feed: Arc::clone(&project_list_feed),
         data_folder: data_folder.to_path_buf(),
@@ -331,7 +330,8 @@ pub(crate) async fn register_method_inputs(
     crate::ipc::handlers::repo::actions::register(
         builder,
         git.clone(),
-        Arc::clone(&reads),
+        (&reads, &writer),
+        (live_run_folders, &repo.checkout_lock),
         Arc::clone(&session.appender),
         Arc::clone(&repo.review_notes),
         (&database.followers, &read_damaged_from_sequence),

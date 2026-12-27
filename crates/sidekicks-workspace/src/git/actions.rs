@@ -17,7 +17,7 @@ use sidekicks_contracts::wire::text::{NonEmptyText, TextError};
 use sidekicks_store::database::connection::read_pool::DatabaseReadError;
 
 use crate::git::process::hosting::HostingError;
-use crate::git::process::{GitCall, GitError, in_folder};
+use crate::git::process::{GitCall, GitError, background_read, in_folder};
 use crate::working_folder::WorkingFolderReadError;
 
 mod branch;
@@ -70,6 +70,7 @@ pub struct Plan {
     branch: GitRefName,
     tracking: Option<String>,
     steps: Vec<Step>,
+    checkout_and_commands: Sha256,
     preview: GitActionPreviewResponse,
 }
 
@@ -96,6 +97,7 @@ impl Checkout {
         request: &GitActionPreviewRequest,
         original_steps: Option<usize>,
     ) -> Result<Plan, ActionError> {
+        let binding = self.binding().await?;
         let (branch, pending) = tokio::try_join!(self.branch(), self.pending())?;
         if pending.is_some() || branch.head == "HEAD" {
             return Err(ActionError::Unavailable);
@@ -165,6 +167,9 @@ impl Checkout {
             .collect::<Result<Vec<_>, _>>()?;
         let mut digest = Sha256::new();
         digest.update(serde_json::to_vec(&self.place).map_err(|_| ActionError::Invalid)?);
+        digest.update(self.mount.text().as_str().as_bytes());
+        digest.update(binding.as_str().as_bytes());
+        digest.update([0]);
         digest.update(self.root.as_os_str().as_encoded_bytes());
         // A redirected remote must invalidate consent even when its short name stays the same.
         if let Some(remote) = remote
@@ -193,9 +198,9 @@ impl Checkout {
             digest.update([0]);
             digest.update(field.as_bytes());
         }
-        let preview_key = NonEmptyText::new(base16ct::lower::encode_string(&digest.finalize()))
-            .expect("a SHA-256 digest has hex digits");
+        let preview_key = self.preview_key(digest.clone()).await?;
         Ok(Plan {
+            checkout_and_commands: digest,
             checkout: self,
             tracking: remote.map(|remote| format!("refs/remotes/{remote}/{}", branch.head)),
             branch: GitRefName::new(branch.head)?,
@@ -205,6 +210,46 @@ impl Checkout {
                 preview_key,
             },
         })
+    }
+
+    // Git's stage, mode, object, index flags and raw path survive stat-cache refreshes.
+    // Stream NUL records so neither unusual paths nor a large index alter the comparison.
+    async fn preview_key(&self, mut digest: Sha256) -> Result<NonEmptyText, ActionError> {
+        self.git
+            .run_by_entry(
+                self.place.as_ref(),
+                GitCall::read(background_read(
+                    &self.root,
+                    &["ls-files", "--stage", "-v", "-z"],
+                )),
+                0,
+                |entry| {
+                    digest.update([0]);
+                    digest.update(entry);
+                },
+            )
+            .await?;
+        Ok(
+            NonEmptyText::new(base16ct::lower::encode_string(&digest.finalize()))
+                .expect("a SHA-256 digest has hex digits"),
+        )
+    }
+}
+
+/// A command stopped. Only a confirmed failed Git invocation can retry at this step.
+pub struct CommandFailure {
+    /// Raw output, scrubbed by the same owner as successful output.
+    pub text: String,
+    /// A host interruption or unconfirmed exit cannot prove a write did not land.
+    pub retryable: bool,
+}
+
+impl CommandFailure {
+    fn unconfirmed(error: impl ToString) -> Self {
+        Self {
+            text: error.to_string(),
+            retryable: false,
+        }
     }
 }
 
@@ -243,8 +288,21 @@ impl Plan {
         NonEmptyText::new(action.to_owned()).expect("every action has a name")
     }
 
+    /// Staging intentionally changed the index. Bind its result to the original
+    /// checkout and commands, without accepting a changed branch, tip or remote.
+    pub async fn after_success(&self, index: usize) -> Result<Option<NonEmptyText>, ActionError> {
+        if matches!(self.steps[index].kind, Kind::Stage) {
+            return self
+                .checkout
+                .preview_key(self.checkout_and_commands.clone())
+                .await
+                .map(Some);
+        }
+        Ok(None)
+    }
+
     /// Runs one previewed command. The caller scrubs either output before publishing it.
-    pub async fn run(&self, index: usize) -> Result<CommandOutput, String> {
+    pub async fn run(&self, index: usize) -> Result<CommandOutput, CommandFailure> {
         let step = &self.steps[index];
         let args = step.command[1..]
             .iter()
@@ -255,21 +313,29 @@ impl Plan {
             let host = checkout
                 .hosting()
                 .await
-                .map_err(|error| error.to_string())?;
-            return host.create(&args).await.map(|text| CommandOutput {
-                text,
-                previous: None,
-            });
+                .map_err(CommandFailure::unconfirmed)?;
+            return host
+                .create(&args)
+                .await
+                .map_err(|error| {
+                    CommandFailure::unconfirmed(format!(
+                        "Check the request on the host before trying again.\n{error}"
+                    ))
+                })
+                .map(|text| CommandOutput {
+                    text,
+                    previous: None,
+                });
         }
         let previous = if matches!(step.kind, Kind::Push) {
             let reference = self
                 .tracking
                 .as_deref()
-                .ok_or_else(|| ActionError::Unavailable.to_string())?;
+                .ok_or_else(|| CommandFailure::unconfirmed(ActionError::Unavailable))?;
             Logs::from_plan(self)
                 .latest(reference)
                 .await
-                .map_err(|error| error.to_string())?
+                .map_err(CommandFailure::unconfirmed)?
         } else {
             None
         };
@@ -283,10 +349,11 @@ impl Plan {
                     output.stderr
                 ),
             }),
-            Err(GitError::Exited { stderr, stdout, .. }) => {
-                Err(format!("{}{}", String::from_utf8_lossy(&stdout), stderr))
-            }
-            Err(error) => Err(error.to_string()),
+            Err(GitError::Exited { stderr, stdout, .. }) => Err(CommandFailure {
+                text: format!("{}{}", String::from_utf8_lossy(&stdout), stderr),
+                retryable: true,
+            }),
+            Err(error) => Err(CommandFailure::unconfirmed(error)),
         }
     }
 

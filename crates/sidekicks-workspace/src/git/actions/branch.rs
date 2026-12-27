@@ -10,6 +10,7 @@ use sidekicks_contracts::git::local::{
 };
 use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::mount::{RepoMountId, VcsType};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -21,13 +22,14 @@ use super::ActionError;
 use crate::git::operations::{MERGE_HEAD, REBASE_FOLDER_NAMES};
 use crate::git::process::hosting::{GitHosting, HostingError, preferred_remote};
 use crate::git::process::{GitCall, GitRunner, background_read, strip_line_end};
+use crate::git::turn_snapshot::source::CheckoutSource;
 use crate::git::worktree::fetch::read_counts_as_of;
 use crate::git::worktree::reads::{
     UpstreamDistanceRead, commit_count, read_current_branch, read_ref_heads,
     read_remote_default_branch, read_tree_git_folder,
 };
 use crate::git::worktree::uncommitted::count_changes;
-use crate::working_folder::read_working_folder;
+use crate::working_folder::{SessionWorkingFolder, read_working_folder};
 
 /// One session's attached checkout, resolved afresh before each write.
 pub struct Checkout {
@@ -37,7 +39,7 @@ pub struct Checkout {
     pub(super) session: SessionId,
     pub(super) mount: RepoMountId,
     pool: Arc<DatabaseReadPool>,
-    main: PathBuf,
+    folder: SessionWorkingFolder,
     base: Option<String>,
     counts_as_of: Option<WireInstant>,
 }
@@ -67,6 +69,7 @@ impl Checkout {
             let folder = read_working_folder(reader, &session)?;
             let repo = folder
                 .repository
+                .as_ref()
                 .filter(|repo| repo.is_project() && repo.vcs_type == VcsType::Git)
                 .ok_or(ActionError::Unavailable)?;
             let base = reader
@@ -86,10 +89,10 @@ impl Checkout {
                 pool: reads,
                 mount: repo.repo_mount_id,
                 root: repo.checkout().to_owned(),
-                main: repo.repository_root,
-                place: folder.place,
+                place: folder.place.clone(),
                 base,
                 counts_as_of: read_counts_as_of(reader, &repo.repo_mount_id)?,
+                folder,
             })
         })
         .await
@@ -178,23 +181,41 @@ impl Checkout {
         Ok(String::from_utf8_lossy(&strip_line_end(output.stdout)).into_owned())
     }
 
+    pub(super) async fn binding(&self) -> Result<Sha256Hex, ActionError> {
+        let source = CheckoutSource::project(&self.git, &self.pool, &self.folder)
+            .await?
+            .ok_or(ActionError::Unavailable)?;
+        let repo = self
+            .folder
+            .repository
+            .as_ref()
+            .ok_or(ActionError::Unavailable)?;
+        source
+            .identity_binding(repo.lineage_id, &source.execution_root)
+            .ok_or(ActionError::Unavailable)
+    }
+
     pub(super) async fn branch(&self) -> Result<Branch, ActionError> {
+        let main = &self
+            .folder
+            .repository
+            .as_ref()
+            .ok_or(ActionError::Unavailable)?
+            .repository_root;
         let place = self.place.as_ref();
         let (head, remote_default, remotes) = tokio::try_join!(
             async {
                 Ok::<_, ActionError>(read_current_branch(&self.git, place, &self.root).await?)
             },
             async {
-                Ok::<_, ActionError>(
-                    read_remote_default_branch(&self.git, place, &self.main).await?,
-                )
+                Ok::<_, ActionError>(read_remote_default_branch(&self.git, place, main).await?)
             },
             self.read(&["remote"]),
         )?;
         let head = head.unwrap_or_else(|| "HEAD".into());
         let default = match remote_default {
             Some(default) => default,
-            None if self.root != self.main => read_current_branch(&self.git, place, &self.main)
+            None if &self.root != main => read_current_branch(&self.git, place, main)
                 .await?
                 .unwrap_or_else(|| head.clone()),
             None => head.clone(),

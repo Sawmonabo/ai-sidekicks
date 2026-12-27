@@ -90,12 +90,13 @@ impl Settlement {
     }
 
     /// Append once under any checkout guards. A repeated receipt is already durable.
+    /// Returns false if another observer published first and no guards were applied.
     /// A refused ownership guard, draft or append fails the caller.
     pub async fn publish(
         self,
         appender: &SessionEventAppender,
         mut guards: Vec<WriteStatement>,
-    ) -> Result<(), SessionEventEmitError> {
+    ) -> Result<bool, SessionEventEmitError> {
         let draft =
             SessionEventDraft::of_session(self.session, &SessionEvent::GitSettled(self.payload))?;
         let identified = self.correlation.is_some();
@@ -118,8 +119,8 @@ impl Settlement {
             ..SessionEventLinkage::default()
         };
         match appender.append(draft, linkage).await {
-            Ok(_) => Ok(()),
-            Err(error) if identified && error.refused_statement_index() == Some(0) => Ok(()),
+            Ok(_) => Ok(true),
+            Err(error) if identified && error.refused_statement_index() == Some(0) => Ok(false),
             Err(error) => Err(error.into()),
         }
     }

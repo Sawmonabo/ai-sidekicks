@@ -1,4 +1,3 @@
-import { CONNECTION_UNAVAILABLE_CODE } from "@ai-sidekicks/contracts/jsonrpc/message";
 import type { ProjectId } from "@ai-sidekicks/contracts/project";
 import {
   PROJECT_CLONE_REFUSED_CODE,
@@ -10,7 +9,7 @@ import { lastPathSegment } from "#renderer/lib/path-segment.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import type { SessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
-import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
+import { answerLost, callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { projectLists } from "#renderer/store/projects/list.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
@@ -175,15 +174,6 @@ async function withdraw(pending: PendingClone): Promise<string | undefined> {
     clientIdempotencyKey: pending.clientIdempotencyKey,
   });
   return canceled.status === "refused" ? refusedActWords("cancel", canceled.refusal) : undefined;
-}
-
-function answerLost(reply: DaemonReply<unknown>): boolean {
-  return (
-    reply.status === "refused" &&
-    (reply.refusal.code === CONNECTION_UNAVAILABLE_CODE ||
-      reply.refusal.code === "call-rejected" ||
-      reply.refusal.code === "reply-unreadable")
-  );
 }
 
 function startFailure(refusal: ExtendedRefusal, destination: string | undefined): string {

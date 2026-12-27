@@ -71,10 +71,11 @@ export class ActController<TSettlement extends ActSettlementArm> {
     try {
       const value = await send();
       round.settle(() => {
-        this.#publish(settle(value));
+        if (!this.#disposed && this.#reading.status === "sending") this.#publish(settle(value));
       });
     } catch (rejection) {
-      // Nothing is on the wire any more, so the dialog stops saying it is sending and says why.
+      // Closing clears presentation without freeing the in-flight key.
+      if (this.#reading.status !== "sending") return;
       this.#publish({
         status: "refused",
         refusal: coerceToRefusal(
