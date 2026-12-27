@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId, WorkspaceId};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::UuidText;
@@ -15,9 +16,11 @@ use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEvent
 use super::checkout::owner_bindings;
 use super::{
     AttachedMount, BIND_WORKSPACE_SQL, WorkspaceBindTarget, WorkspaceService,
-    WorkspaceServiceError, new_workspace_id, prelude,
+    WorkspaceServiceError, new_workspace_id, prelude, root_mismatch,
 };
 use crate::event_emitter::{EmitWorkspaceEventInput, preparing_draft};
+use crate::git::turn_snapshot::capture_steps::CaptureStepError;
+use crate::git::turn_snapshot::source::CheckoutSource;
 use crate::git::worktree::occupancy::FolderWriteHold;
 use crate::repo::errors::RepoRefusal;
 use crate::trust_envelope::{AdmittedExecutionRoot, same_location};
@@ -47,6 +50,32 @@ impl WorkspaceService {
         let mount = self.require_attached_mount(repo_mount_id).await?;
         let (_, path) = self.resolve_binding(&mount, directory).await?;
         Ok(path)
+    }
+
+    /// Reusing an earlier run's folder requires the same attached mount and the same
+    /// checkout on its disk. Refuse a replacement even if it occupies the same path.
+    pub async fn check_recorded_binding(
+        &self,
+        repo_mount_id: RepoMountId,
+        place: Option<&Place>,
+        source: &CheckoutSource,
+    ) -> Result<(), WorkspaceServiceError> {
+        let mount = self.require_attached_mount(repo_mount_id).await?;
+        if mount.place.as_ref() != place {
+            return Err(root_mismatch().into());
+        }
+        source
+            .verify_bound(&self.resolver.git, place)
+            .await
+            .map_err(|error| {
+                match error
+                    .get_ref()
+                    .and_then(|cause| cause.downcast_ref::<CaptureStepError>())
+                {
+                    Some(CaptureStepError::CheckoutMismatch) => root_mismatch().into(),
+                    _ => WorkspaceServiceError::Folder(error),
+                }
+            })
     }
 
     // A linked checkout can have a different root from the main repository.

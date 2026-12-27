@@ -104,6 +104,8 @@ impl SessionDirectoryProviderPort {
                     return Err(SessionDirectoryProviderPortError::NoWorkingFolder { session_id });
                 };
                 let folder = RunFolder {
+                    workspace_id: repository.workspace_id,
+                    repo_mount_id: repository.repo_mount_id,
                     place: working_folder.place,
                     vcs_type: repository.vcs_type,
                     path,

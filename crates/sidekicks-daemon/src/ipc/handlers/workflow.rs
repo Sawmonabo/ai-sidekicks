@@ -6,7 +6,6 @@ use futures::FutureExt as _;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::method::Method;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
-use sidekicks_contracts::run::queue::AgentQueueItemCreateRequest;
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::text::NonEmptyText;
@@ -211,29 +210,11 @@ async fn open_fix_session(
             } else {
                 None
             };
-            let (session_id, key) = sessions.start_repair(&fix, default_provider).await?;
-            queue
-                .create(
-                    AgentQueueItemCreateRequest {
-                        session_id,
-                        retry_turn: None,
-                        first_send: None,
-                        to: None,
-                        mentions: Vec::new(),
-                        file_mentions: Vec::new(),
-                        agents: Vec::new(),
-                        workspace_id: None,
-                        client_idempotency_key: key,
-                        content: fix.message,
-                        attachments: None,
-                        skills: None,
-                        replaces_queue_item_id: None,
-                        answers_question_id: None,
-                        output_speed_for_turn: None,
-                    },
-                    device,
-                )
+            let send = sessions
+                .start_repair(step.workflow_run_id, fix, default_provider)
                 .await?;
+            let session_id = send.session_id;
+            queue.create(send, device).await?;
             session_id
         }
     };

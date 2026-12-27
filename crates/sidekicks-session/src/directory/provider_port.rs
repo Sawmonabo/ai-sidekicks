@@ -20,7 +20,9 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::repo::mount::{RepoMountState, VcsType, WorkspaceState};
+use sidekicks_contracts::repo::mount::{
+    RepoMountId, RepoMountState, VcsType, WorkspaceId, WorkspaceState,
+};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::methods::{AutoCompactPercent, SessionMode};
 use sidekicks_contracts::session::id::SessionId;
@@ -76,32 +78,40 @@ mod spawn;
 /// step bound, advisor, auto-memory switch, run ids and bindings.
 pub const SESSION_DIRECTORY_PROVIDER_PORT_STATEMENT_CAPACITY: usize = 11;
 
-// The place the session works in and the folder its runs work in: its newest live own workspace's
-// prepared root, else, before its first run prepares one, the folder that workspace was bound to,
-// or the checkout that holds it.
-static RUN_FOLDER_SQL: LazyLock<String> = LazyLock::new(|| {
+static RUN_FOLDER_SQL: LazyLock<String> = LazyLock::new(|| run_folder_sql("?1", "?2"));
+
+/// A workflow keeps its admitted root even if its session moves. Other runs use the newest
+/// live workspace's prepared root, or the folder it was bound to before its first preparation.
+pub(crate) fn run_folder_sql(session: &str, workflow: &str) -> String {
     let archived = <&'static str>::from(WorkspaceState::Archived);
     let attached = <&'static str>::from(RepoMountState::Attached);
     format!(
         "SELECT COALESCE(mount.place, sessions.place) AS place, mount.vcs_type,
-                COALESCE(workspace.fs_root,
+                COALESCE(context.execution_root, workspace.fs_root,
                          json_extract(workspace.metadata, '{BOUND_ROOT_METADATA_PATH}'),
-                         json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}')) AS root
+                         json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}')) AS root,
+                workspace.id AS workspace_id, mount.id AS repo_mount_id, mount.project_id
            FROM sessions
            JOIN workspaces AS workspace ON workspace.session_id = sessions.id
            JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
-          WHERE sessions.id = ?1 AND workspace.state <> '{archived}'
-            AND mount.state = '{attached}' AND (
-                (?2 IS NULL AND workspace.workflow_run_id IS NULL)
-                OR workspace.id = (SELECT workspace_id FROM run_execution_contexts
-                    WHERE run_id = ?2 AND session_id = ?1))
+           LEFT JOIN run_execution_contexts AS context
+             ON context.run_id = {workflow} AND context.session_id = sessions.id
+            AND context.workspace_id = workspace.id
+          WHERE sessions.id = {session} AND mount.state = '{attached}' AND (
+                ({workflow} IS NULL AND workspace.workflow_run_id IS NULL
+                 AND workspace.state <> '{archived}')
+                OR (context.run_id IS NOT NULL AND context.released_at IS NULL))
           ORDER BY workspace.created_at DESC, workspace.id DESC
           LIMIT 1"
     )
-});
+}
 
 /// The run's execution place and folder, including before its first turn prepares a workspace.
 pub(crate) struct RunFolder {
+    /// The workspace to name on a send that must keep this selection.
+    pub(crate) workspace_id: WorkspaceId,
+    /// The mount currently holding the workspace.
+    pub(crate) repo_mount_id: RepoMountId,
     /// The installation place of this run.
     pub(crate) place: Option<Place>,
     vcs_type: VcsType,
@@ -149,7 +159,11 @@ pub(crate) fn read_run_folder_on(
             |row| {
                 let place = place_column(row, 0)?;
                 let vcs_type = text_column(row, 1, closed_word)?;
+                let workspace_id = text_column(row, 3, |id| WorkspaceId::new(&id))?;
+                let repo_mount_id = text_column(row, 4, |id| RepoMountId::new(&id))?;
                 Ok(row.get::<_, Option<String>>(2)?.map(|path| RunFolder {
+                    workspace_id,
+                    repo_mount_id,
                     place,
                     vcs_type,
                     path: PathBuf::from(path),

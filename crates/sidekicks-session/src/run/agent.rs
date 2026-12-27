@@ -35,6 +35,7 @@ use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql
 
 use crate::agent_tree::store::read_child_handle;
 use crate::agents::projection::{AgentRow, read_agent_row};
+use crate::directory::provider_port::run_folder_sql;
 use crate::run::stored_leg::read_agent_runtime_binding;
 
 mod opening;
@@ -324,6 +325,7 @@ pub enum FirstSendAction<'a> {
 /// A draft may spend time verifying its session and copying files. Require its lead, pending
 /// move, access choice (including temporarily constrained Reviewed) and mode for each edit
 /// and at enqueue. A conversion reserves this chat before changing its working folder.
+/// A workflow repair requires its original project directory even on a retried first send.
 pub fn first_send_guard(
     session_id: &SessionId,
     expected: &FirstSendDestination,
@@ -346,8 +348,14 @@ pub fn first_send_guard(
                          THEN session.permission_level
                          ELSE COALESCE(session.requested_permission_level, session.permission_level)
                     END = COALESCE(@level, draft.permission_level)
-                AND controls.session_mode = COALESCE(@mode, draft.session_mode)",
-            *SELECT_SESSION_LEAD_SQL
+                AND controls.session_mode = COALESCE(@mode, draft.session_mode)
+                AND (NOT @enqueue OR NOT draft.directory_required OR (
+                    session.pending_working_folder IS NULL AND EXISTS (
+                        SELECT 1 FROM ({}) AS folder
+                        WHERE folder.root = draft.directory AND folder.project_id = draft.project_id
+                          AND folder.place IS session.place)))",
+            *SELECT_SESSION_LEAD_SQL,
+            run_folder_sql("@session_id", "NULL")
         )
     });
     let bound = session_read_bound(|_| None, session_id, None);

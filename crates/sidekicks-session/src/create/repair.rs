@@ -6,10 +6,12 @@ use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::run::queue::{AgentQueueItemCreateRequest, FirstSendDestination};
 use sidekicks_contracts::session::directory::SessionLead;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
+use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::account::resolver::{credential_guard, current_registered_account};
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -23,22 +25,25 @@ use super::{
     CreateTarget, NewSession, ResolvedAccount, SessionCreateError, SessionCreation,
     project_folder_not_attached,
 };
+use crate::directory::provider_port::read_run_folder_on;
 use crate::run::agent::read_session_lead;
+use crate::run::checkout::read_run_checkout;
 
 impl SessionCreation {
-    /// Creates or finishes the repair session under the caller's run lock. The first queue item
-    /// must use the returned key so a retry can tell whether that message was already sent.
+    /// Prepare the first send under the caller's run lock. A retry completes an interrupted
+    /// create with the same key and refuses to send the failure to a different lead or folder.
     pub async fn start_repair(
         &self,
-        fix: &WorkflowFix,
+        run: WorkflowRunId,
+        fix: WorkflowFix,
         default_provider: Option<ProviderId>,
-    ) -> Result<(SessionId, ClientUuid), SessionCreateError> {
+    ) -> Result<AgentQueueItemCreateRequest, SessionCreateError> {
         let key = fix.pending.clone().unwrap_or_else(|| {
             ClientUuid::new(mint_uuid_v7().to_string()).expect("a minted UUID is a client key")
         });
         let _held = self.key_lock.acquire(key.clone()).await;
         if fix.pending.is_none() {
-            self.create_repair(fix, &key, default_provider).await?;
+            self.create_repair(&fix, &key, default_provider).await?;
         }
         // Re-read the durable target on both paths, including its required directory.
         let recorded = self.read_recorded(key.clone()).await?.ok_or_else(|| {
@@ -47,8 +52,86 @@ impl SessionCreation {
                 RefusalCode::WorkflowInvalidTransition,
             )
         })?;
+        let changed = || {
+            DomainError::new(
+                "The fix session's Sidekick or working folder changed.",
+                RefusalCode::WorkflowInvalidTransition,
+            )
+        };
+        let agent = recorded.session.agent_id;
+        let lead = recorded.session.lead.clone();
+        let shape = match &fix.project {
+            Some((project, root))
+                if recorded.session.project_id == Some(*project)
+                    && recorded.session.directory.as_ref() == Some(root) =>
+            {
+                SessionShape::Project
+            }
+            None if recorded.session.project_id.is_none() => SessionShape::Chat,
+            _ => return Err(changed().into()),
+        };
         let created = self.answer_recorded(recorded).await?;
-        Ok((created.session_id, key))
+        if created.shape != shape
+            || created.agent_id != agent
+            || created.lead != lead
+            || created.pending_switch_id.is_some()
+        {
+            return Err(changed().into());
+        }
+        let session_id = created.session_id;
+        let (folder, checkout) = self
+            .reads
+            .read(ReadLength::Short, move |reader| {
+                let snapshot = reader.unchecked_transaction()?;
+                let folder =
+                    read_run_folder_on(&snapshot, session_id, None)?.ok_or_else(changed)?;
+                let checkout = if let Some((_, root)) = fix.project {
+                    let checkout = read_run_checkout(&snapshot, run.into())?.ok_or_else(changed)?;
+                    if checkout.repo_mount_id != folder.repo_mount_id
+                        || checkout.place != folder.place
+                        || checkout.source.execution_root != folder.path
+                        || folder.path.as_os_str() != root.as_str()
+                    {
+                        return Err(changed().into());
+                    }
+                    Some(checkout)
+                } else {
+                    None
+                };
+                Ok::<_, SessionCreateError>((folder, checkout))
+            })
+            .await?;
+        if let Some(checkout) = checkout {
+            self.workspaces
+                .check_recorded_binding(
+                    folder.repo_mount_id,
+                    folder.place.as_ref(),
+                    &checkout.source,
+                )
+                .await?;
+        }
+        Ok(AgentQueueItemCreateRequest {
+            session_id,
+            retry_turn: None,
+            first_send: Some(FirstSendDestination {
+                lead_sequence: created.lead_sequence,
+                pending_switch_id: None,
+                permission_level: None,
+                session_mode: None,
+            }),
+            to: None,
+            mentions: Vec::new(),
+            file_mentions: Vec::new(),
+            agents: Vec::new(),
+            workspace_id: Some(folder.workspace_id),
+            client_idempotency_key: key,
+            content: fix.message,
+            attachments: None,
+            skills: None,
+            replaces_queue_item_id: None,
+            answers_question_id: None,
+            output_speed_for_turn: None,
+        })
     }
 
     // Prefer the invoking session's lead. An unattended workflow has no lead of its own.
