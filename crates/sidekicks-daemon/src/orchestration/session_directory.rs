@@ -207,8 +207,8 @@ impl SessionDirectory {
     /// each driver's sessions typed in a terminal in the drivers' order, those its shared service
     /// holds before those that run on their own. A hosted session whose readable log names no lead
     /// is bound to no provider here and is left out. A driver's terminal list that cannot be read
-    /// is named among the unread beside the entries, so a provider's failing service leaves every
-    /// hosted session reachable; a service on its way back lists none of its own accord. Fails
+    /// is named among the unread beside the entries. An incomplete list can still
+    /// resolve displayed ids and the calling session, but cannot prove a name unique. Fails
     /// when a read of the daemon's own rows fails.
     pub(crate) async fn read_entries(
         &self,
@@ -515,6 +515,10 @@ impl SessionDirectoryLookup for SessionDirectory {
     ) -> BoxFuture<'_, Result<Vec<DirectoryMatch>, Box<dyn Error + Send + Sync>>> {
         async move {
             let listing = self.read_entries().await?;
+            identity::require_unique_reference(
+                listing.unread.is_empty(),
+                listing.entries.iter().any(|entry| entry.id == target),
+            )?;
             Ok(listing
                 .entries
                 .into_iter()

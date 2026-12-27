@@ -7,6 +7,7 @@ use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::peer::{PeerTarget, ReportedSession};
 
+use super::identity::require_unique_reference;
 use super::{NO_PROJECT, SessionDirectoryEntry, SessionDirectoryListing};
 
 impl SessionDirectoryEntry {
@@ -58,6 +59,7 @@ impl SessionDirectoryListing {
             })
             .peekable();
         let choice = matches.peek().copied();
+        let complete = complete && self.unread.is_empty();
         if choice.is_none() && complete {
             return Ok(None);
         }
@@ -88,9 +90,7 @@ impl SessionDirectoryListing {
         if holders.len() > 1 {
             return Err(shared_name(text, &holders));
         }
-        if !by_id && (!complete || !self.unread.is_empty()) {
-            return Err("Some sessions could not be listed. Use the id from session_list.".into());
-        }
+        require_unique_reference(complete, holders.first().is_some_and(|row| row.id == text))?;
         Ok(choice)
     }
 }

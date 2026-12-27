@@ -157,6 +157,19 @@ impl CallerReference {
     }
 }
 
+/// A partial directory can prove a displayed id, but cannot establish that
+/// a name, terminal alias or provider-native id is unique.
+pub(super) fn require_unique_reference(
+    complete: bool,
+    displayed_id: bool,
+) -> Result<(), &'static str> {
+    if complete || displayed_id {
+        Ok(())
+    } else {
+        Err("Some sessions could not be listed. Use the id from session_list.")
+    }
+}
+
 /// Resolve a caller rule and both forms of id before considering a name. No choice
 /// between multiple records can depend on the order in which providers answered.
 pub(crate) fn resolve_session_reference<'directory>(
@@ -197,11 +210,8 @@ pub(crate) fn resolve_session_reference<'directory>(
     }
     match matches.as_slice() {
         [only] => {
-            if !this && only.id != reference && !unread.is_empty() && only.matches_id(reference) {
-                return Err(
-                    "The native id may belong to another session. Use its id from session_list."
-                        .into(),
-                );
+            if !this {
+                require_unique_reference(unread.is_empty(), only.id == reference)?;
             }
             if only.conflicting_owners {
                 return Err("More than one process or session claims this conversation.".into());
