@@ -404,10 +404,15 @@ impl EventWatch {
     pub async fn next_event(&mut self) -> io::Result<notify::Event> {
         match &mut self.events {
             Events::Native(watch) => watch.next().await,
-            Events::Distribution(stream) => match stream.read_reply().await? {
-                Notice::Changed(event) => Ok(event),
-                Notice::Failed(message) => Err(io::Error::other(message)),
-                Notice::Incomplete | Notice::Removed(_) => Err(io::ErrorKind::InvalidData.into()),
+            Events::Distribution(stream) => loop {
+                match stream.read_reply().await? {
+                    Notice::Changed(event) => return Ok(event),
+                    Notice::Failed(message) => return Err(io::Error::other(message)),
+                    Notice::Incomplete => tracing::warn!(
+                        "a workflow watch skipped distribution paths that were not UTF-8"
+                    ),
+                    Notice::Removed(_) => return Err(io::ErrorKind::InvalidData.into()),
+                }
             },
         }
     }
@@ -422,7 +427,19 @@ async fn serve_events(path: PathBuf, mut stream: WslStream) -> io::Result<()> {
         tokio::select! {
             result = owner.read(&mut closed) => return result.map(|_| ()),
             result = watch.next_event() => match result {
-                Ok(event) => sender.reply(&Notice::Changed(event)).await?,
+                Ok(mut event) => {
+                    // The guest can observe byte names that JSON cannot carry. Never turn
+                    // one into a different path or sacrifice the rest of its batch.
+                    let count = event.paths.len();
+                    event.paths.retain(|path| path.to_str().is_some());
+                    let incomplete = event.paths.len() != count;
+                    if !event.paths.is_empty() {
+                        sender.reply(&Notice::Changed(event)).await?;
+                    }
+                    if incomplete {
+                        sender.reply(&Notice::<notify::Event>::Incomplete).await?;
+                    }
+                }
                 // A transport reset could discard the frames already sent. Finish normally
                 // after the ordered failure notice so the host drains them before reopening.
                 Err(error) => {
