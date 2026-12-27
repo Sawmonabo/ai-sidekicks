@@ -9,10 +9,11 @@ import type {
   AgentQueueItemCreateResponse,
 } from "@ai-sidekicks/contracts/run/queue";
 
+import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import {
   callDaemon,
   unwrapDaemonReply,
-  type DaemonReply,
+  type DaemonCallOptions,
 } from "#renderer/services/daemon/reply.js";
 import type { UnansweredSend } from "#renderer/store/session/sent-messages.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -36,24 +37,32 @@ export async function dispatchQueuedMessage(
   return { status: "sent", queueItemId: created.queueItemId };
 }
 
-/** Check each original press, including addressed messages, without replaying any of them. */
+/** A refused lookup blocks replay without hiding another press's confirmed receipt. */
 export async function readSendReceipts(
   bridge: PlatformBridge,
   unanswered: readonly UnansweredSend[],
-): Promise<DaemonReply<ReadonlyMap<string, string>>> {
+  options?: DaemonCallOptions,
+): Promise<{
+  confirmed: ReadonlyMap<string, string>;
+  refusal: ExtendedRefusal | undefined;
+}> {
   const confirmed = new Map<string, string>();
+  let refusal: ExtendedRefusal | undefined;
   for (const { request } of unanswered) {
     const reply = await callDaemon(
       bridge,
       "agent.queueItem.receipt",
       "childHandle" in request ? { kind: "steer", request } : { kind: "message", request },
+      options,
     );
-    if (reply.status === "refused") return reply;
-    if (reply.value.queueItemId !== null) {
+    if (reply.status === "refused") {
+      refusal ??= reply.refusal;
+      if (options?.signal?.aborted) break;
+    } else if (reply.value.queueItemId !== null) {
       confirmed.set(request.clientIdempotencyKey, reply.value.queueItemId);
     }
   }
-  return { status: "served", value: confirmed };
+  return { confirmed, refusal };
 }
 
 /** The send call over the daemon; a refused send rejects with the daemon's refusal. */

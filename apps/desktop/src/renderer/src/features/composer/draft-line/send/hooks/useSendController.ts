@@ -373,12 +373,8 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
       const identity = issueSettlementIdentity("send");
       publishStatus("sending");
       try {
-        const reply = await readSendReceipts(bridge, unanswered);
+        const { confirmed, refusal } = await readSendReceipts(bridge, unanswered);
         if (!claim.isCurrent || !isCurrent(identity)) {
-          return;
-        }
-        if (reply.status === "refused") {
-          settle(identity, reply.refusal);
           return;
         }
         const unchanged =
@@ -386,7 +382,11 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
           heldDraft.snapshot().extras === picks &&
           pending === staging?.snapshot().pending &&
           sessionStore.composerRequests.editSnapshot() === editing;
-        sessionStore.sentMessages.confirm(reply.value);
+        sessionStore.sentMessages.confirm(confirmed);
+        if (refusal) {
+          settle(identity, refusal);
+          return;
+        }
         if (!unchanged || isBlocked() || staging?.picking !== undefined) {
           return;
         }
@@ -440,17 +440,19 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
       return;
     }
     const draftExtras = heldDraft.extrasFor(body);
+    const target = readTarget();
     // A returned message already has a destination and an effect, even if its slash
     // word now names a command. Ask for that receipt before resolving a new press.
     const retry =
-      copies.length === 0 && edit === undefined ? heldDraft.unansweredRetry() : undefined;
+      copies.length === 0 && edit === undefined
+        ? heldDraft.unansweredRetry(target.sessionId)
+        : undefined;
     if (retry !== undefined && !("childHandle" in retry.request)) {
       await sendMessage(body, retry.request, draftExtras, retry.rowKey);
       return;
     }
     const extras = extrasWithEdit(draftExtras, edit);
     // Where the composer is addressed at the press is where this message goes.
-    const target = readTarget();
     const resolution =
       edit !== undefined && (!carriesNothing(body, extras) || copies.length > 0)
         ? router.resolveAsTyped(body, target, extras)

@@ -17,6 +17,7 @@ import { readSendReceipts } from "../../draft-line/send/dispatch.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { mountedTranscript } from "#renderer/registries/transcript/registry.js";
 import { TextBox } from "#renderer/components/TextBox/TextBox.js";
+import { useReadScope } from "#renderer/hooks/useReadScope.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { DraftStore } from "#renderer/store/drafts.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
@@ -71,6 +72,7 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
   const label = agentName === null ? "Steer" : `Steer ${agentName}`;
   const editing = useSyncExternalStore(composerRequests.subscribe, composerRequests.editSnapshot);
   const draftKey = steerDraftKey(sessionId, childHandle);
+  const receiptReads = useReadScope(heldDraft, draftKey);
   const activeDraft = props.editor ?? draftStore;
   const input = useDraftInput(activeDraft, draftKey);
   const { text: body } = useComposerDraftText(activeDraft, draftKey);
@@ -85,14 +87,18 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
       const awaiting = current === undefined ? heldDraft.unanswered : [];
       if (awaiting.length > 0) {
         const entry = activeDraft.read(draftKey);
-        const receipts = await readSendReceipts(bridge, awaiting);
-        if (receipts.status === "refused") {
-          forms.refuse(childHandle, receipts.refusal);
-          return;
-        }
+        const round = receiptReads.openRound();
+        const { confirmed, refusal } = await readSendReceipts(bridge, awaiting, {
+          signal: round.signal,
+        });
+        if (!round.isCurrent) return;
         const unchanged =
           activeDraft.read(draftKey) === entry && composerRequests.editSnapshot() === current;
-        sentMessages.confirm(receipts.value);
+        sentMessages.confirm(confirmed);
+        if (refusal) {
+          forms.refuse(childHandle, refusal);
+          return;
+        }
         if (!unchanged) return;
       }
       // Read from the draft at the press, not this render, so a second press before the next
@@ -102,33 +108,37 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
       if (content.trim().length === 0) {
         return;
       }
-      const retry = current === undefined ? heldDraft.unansweredRetry() : undefined;
+      const retry =
+        current === undefined ? heldDraft.unansweredRetry(sessionId, childHandle) : undefined;
       const prior = retry && "childHandle" in retry.request ? retry.request : undefined;
       const clientIdempotencyKey = prior?.clientIdempotencyKey ?? crypto.randomUUID();
       const edit = current?.queueItemId === undefined ? undefined : current;
       const replacesQueueItemId = edit?.queueItemId ?? prior?.replacesQueueItemId;
-      const blocked = blockedSecondaryCommand(
-        content,
-        provider,
-        edit ? "Finish editing the message first" : "Use the main composer for session controls",
-      );
-      if (blocked !== undefined) {
-        forms.refuse(childHandle, blocked);
-        return;
-      }
-      if (edit !== undefined || agent === undefined) {
-        const refusal = blockedGoalCommand(
+      // The original steer stays a message even if its slash word now names a command.
+      if (!prior) {
+        const blocked = blockedSecondaryCommand(
           content,
-          edit !== undefined ? "editing" : "shared",
           provider,
+          edit ? "Finish editing the message first" : "Use the main composer for session controls",
         );
-        if (refusal !== undefined) {
-          forms.refuse(childHandle, refusal);
+        if (blocked !== undefined) {
+          forms.refuse(childHandle, blocked);
           return;
+        }
+        if (edit !== undefined || agent === undefined) {
+          const refusal = blockedGoalCommand(
+            content,
+            edit !== undefined ? "editing" : "shared",
+            provider,
+          );
+          if (refusal !== undefined) {
+            forms.refuse(childHandle, refusal);
+            return;
+          }
         }
       }
       const command =
-        agent === undefined
+        prior || agent === undefined
           ? undefined
           : goalCommand(agent.bridge, sessionStore, agent.id, content, provider);
       const key = edit?.rowKey ?? retry?.rowKey ?? clientIdempotencyKey;
@@ -210,6 +220,7 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
       provider,
       activeDraft,
       heldDraft,
+      receiptReads,
       lineCaret,
       sentMessages,
       composerRequests,

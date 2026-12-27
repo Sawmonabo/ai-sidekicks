@@ -414,7 +414,7 @@ export class ComposerStaging {
     if (this.#calls === undefined || !this.#heldDraft.hasAttachment(artifactId)) {
       return;
     }
-    this.#heldDraft.removeFile(artifactId);
+    const mayHaveSent = this.#heldDraft.removeFile(artifactId);
     // Until the file read identifies the owner, remove only the draft reference.
     if (file === undefined) return;
     if (!belongsToQueue && this.#resending.has(artifactId)) {
@@ -425,7 +425,8 @@ export class ComposerStaging {
       this.#setRemoval({ kind: "staged", artifactId });
       return;
     }
-    this.#remove(file, () => this.#heldDraft.addFiles([file]));
+    // Retry the removal separately if a lost send reply left ownership uncertain.
+    this.#remove(file, mayHaveSent ? undefined : () => this.#heldDraft.addFiles([file]));
   }
 
   /** Start just the copies that do not already have an outstanding request. */

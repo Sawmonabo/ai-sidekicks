@@ -41,7 +41,7 @@ import {
   withPickedMentions,
   unsentMentions,
 } from "./merge.js";
-import { DraftReturns, withoutPress } from "./returns.js";
+import { DraftReturns } from "./returns.js";
 import type { HeldDraftReading } from "./files.js";
 
 /** How a holder saves: the daemon call, and the clock the pause is timed on. */
@@ -79,7 +79,6 @@ export class ComposerHeldDraft {
   /** A command keeps its receipt only on the draft entry from that press. */
   public unansweredWorkflow: { entry: DraftEntry; request: WorkflowRunStartRequest } | undefined;
   #pendingCaret: DraftHandBack["caret"];
-  #returnedExtras: SessionDraftExtras | undefined;
   #beforeReturns: SessionDraftExtras | undefined;
   #isRestoring = false;
   /** The newest revision taken or saved here: the one the next save is typed over. */
@@ -379,8 +378,9 @@ export class ComposerHeldDraft {
     this.#armPause();
   }
 
-  /** A press on × removes the file from the next message immediately. */
-  public removeFile(artifactId: string): void {
+  /** Remove a chip immediately and tell staging if an unresolved send could have taken it. */
+  public removeFile(artifactId: string): boolean {
+    const mayHaveSent = this.#returns.mayHaveSent(artifactId);
     const { attachments = [], ...rest } = this.#reading.extras;
     const kept = attachments.filter((id) => id !== artifactId);
     this.#publish({
@@ -389,6 +389,7 @@ export class ComposerHeldDraft {
       files: this.#reading.files.filter((file) => file.artifactId !== artifactId),
     });
     this.#armPause();
+    return mayHaveSent;
   }
 
   /** Set the output speed the next turn alone runs at, or drop it back to the agent's own. */
@@ -444,22 +445,24 @@ export class ComposerHeldDraft {
 
   /** Only presses still represented in this draft can affect its next save or send. */
   public get unanswered(): readonly UnansweredSend[] {
-    return this.#returns.parts.flatMap((part) => part.unanswered ?? []);
+    this.#checkReturnedWords();
+    return this.#returns.unanswered;
   }
 
   /** Only an untouched return of one unanswered press can replay that press's exact request. */
-  public unansweredRetry(): UnansweredSend | undefined {
-    const [part, other] = this.#returns.parts;
-    return part?.unanswered !== undefined &&
-      other === undefined &&
-      this.#draftStore.read(this.#draftKey) === this.#returnedEntry &&
-      this.#reading.extras === this.#returnedExtras &&
-      sameDraft(this.#current(), {
-        text: part.words,
-        extras: "childHandle" in part.unanswered.request ? {} : part.unanswered.request,
-      })
-      ? part.unanswered
-      : undefined;
+  public unansweredRetry(sessionId: string, childHandle?: string): UnansweredSend | undefined {
+    this.#checkReturnedWords();
+    return this.#returns.retry(this.#current(), sessionId, childHandle);
+  }
+
+  /** Equal words and picks can belong to different presses while a receipt read is in flight. */
+  public matchesSave(draft: SessionDraft, unanswered: readonly UnansweredSend[]): boolean {
+    const current = this.unanswered;
+    return (
+      sameDraft(this.#current(), draft) &&
+      current.length === unanswered.length &&
+      current.every((send, index) => unanswered[index] === send)
+    );
   }
 
   /** Insert a failed press after earlier returns and before the next draft, then save it. */
@@ -501,17 +504,17 @@ export class ComposerHeldDraft {
       }
     }
     const typed = this.#draftStore.read(this.#draftKey)?.text ?? "";
-    const previous = this.#returns.parts;
+    const previous = this.#returns.extras;
     const { extras, files } = this.#reading;
     const { sent } = handBack;
     const attachments = returnedPicks(
-      previous.flatMap((part) => part.sent?.extras.attachments ?? []),
+      previous.flatMap((part) => part.attachments ?? []),
       sent?.extras.attachments,
       extras.attachments,
       (id) => id,
     );
     const skills = returnedPicks(
-      previous.flatMap((part) => part.sent?.extras.skills ?? []),
+      previous.flatMap((part) => part.skills ?? []),
       sent?.extras.skills,
       extras.skills,
       skillPickKey,
@@ -546,7 +549,7 @@ export class ComposerHeldDraft {
     } else {
       this.#pendingCaret = undefined;
     }
-    this.#returnedExtras = {
+    const returnedExtras = {
       ...withPickedMentions({}, this.#returnedEntry?.text ?? "", sent?.extras, extras),
       ...(attachments.length === 0 ? {} : { attachments }),
       ...(skills.length === 0 ? {} : { skills }),
@@ -555,7 +558,7 @@ export class ComposerHeldDraft {
     };
     this.#publish({
       ...this.#reading,
-      extras: this.#returnedExtras,
+      extras: returnedExtras,
       files: attachments.flatMap((id) => available.get(id) ?? []),
     });
     return this.flush(saveFailureOwner, handBack.reviewNotes ? handBack.words : undefined);
@@ -574,21 +577,18 @@ export class ComposerHeldDraft {
     }
     this.#hold();
     this.#cancelPause(saving);
-    const draft = this.#current();
-    const unanswered = this.unanswered;
     const pending = this.#inFlight;
     if (pending) {
       // Share a save and its refusal only when the same presses still own these words.
-      this.#saveAgain =
-        !sameDraft(pending.draft, draft) ||
-        pending.unanswered.length !== unanswered.length ||
-        unanswered.some((send, index) => pending.unanswered[index] !== send);
+      this.#saveAgain = !this.matchesSave(pending.draft, pending.unanswered);
       if (!this.#saveAgain) {
         pending.watchers.push(...this.#saveWatchers);
         this.#saveWatchers = [];
       }
       return;
     }
+    const draft = this.#current();
+    const unanswered = this.unanswered;
     if (unanswered.length === 0 && sameDraft(draft, this.#synced)) {
       this.#publishRefusal(undefined);
       this.#answerSaveWatchers(this.#saveWatchers, undefined);
@@ -718,41 +718,35 @@ export class ComposerHeldDraft {
     if (entry !== this.unansweredWorkflow?.entry) this.unansweredWorkflow = undefined;
     if (entry === this.#returnedEntry) return;
     this.#returns.edited(entry?.text ?? "", entry?.replaced);
-    if (this.#returns.parts.length === 0) this.#forgetReturns();
+    this.#pendingCaret = undefined;
+    if (this.#returns.isEmpty) this.#forgetReturns();
+    else this.#returnedEntry = entry;
   }
 
   #forgetReturns(): void {
     this.#pendingCaret = undefined;
     this.#returns.clear();
     this.#returnedEntry = undefined;
-    this.#returnedExtras = undefined;
     this.#beforeReturns = undefined;
   }
 
-  // A delayed receipt owns only the untouched range of its original press.
+  // A delayed receipt can own just the files if the person changed the words.
   #withdraw(part: DraftHandBack): void {
     if (this.#discarded) return;
     this.#hold();
     this.#checkReturnedWords();
-    const before = this.#beforeReturns;
-    const text = this.#returns.withdraw(part);
-    if (!before || text === undefined) {
+    const remaining =
+      this.#beforeReturns &&
+      this.#returns.withdraw(part, this.#reading.extras, this.#beforeReturns, this.#callFormByPick);
+    if (!remaining) {
       this.#releaseIdle();
       return;
     }
     this.#pendingCaret = undefined;
-    const others = this.#returns.parts;
-    if (others.length === 0) this.#beforeReturns = undefined;
-    this.#writeReturns(text);
-    this.#returnedExtras = withoutPress(
-      text,
-      this.#reading.extras,
-      before,
-      others,
-      part.sent?.extras,
-      this.#callFormByPick,
-    );
-    this.#showFiles(this.#returnedExtras, { files: [], retryFiles: this.#reading.retryFiles });
+    if (this.#returns.isEmpty) this.#beforeReturns = undefined;
+    if (remaining.text !== (this.#draftStore.read(this.#draftKey)?.text ?? ""))
+      this.#writeReturns(remaining.text);
+    this.#showFiles(remaining.extras, { files: [], retryFiles: this.#reading.retryFiles });
     this.saveNow();
   }
 
@@ -879,6 +873,10 @@ export class ComposerHeldDraft {
   }
 
   #publish(reading: HeldDraftReading): void {
+    if (this.#beforeReturns && this.#reading.extras.attachments !== reading.extras.attachments) {
+      this.#returns.retainFiles(reading.extras.attachments);
+      if (this.#returns.isEmpty) this.#forgetReturns();
+    }
     this.#reading = reading;
     this.#changes.emit();
   }

@@ -64,15 +64,14 @@ export function sessionComposition(
                 // A reopened draft has no local press history. Never persist a confirmed
                 // message as fresh input while reconnecting or closing the window.
                 if (unanswered.length > 0) {
-                  const receipts = await readSendReceipts(bridge, unanswered);
-                  if (receipts.status === "refused") return receipts;
-                  if (receipts.value.size > 0) {
-                    sessionStore.sentMessages.confirm(receipts.value);
+                  const { confirmed, refusal } = await readSendReceipts(bridge, unanswered);
+                  if (confirmed.size > 0) {
+                    sessionStore.sentMessages.confirm(confirmed);
                     return undefined;
                   }
                   // A second press or a draft stream update may have changed ownership.
-                  if (!heldDraft.matches({ content: draft.text, ...draft.extras }))
-                    return undefined;
+                  if (!heldDraft.matchesSave(draft, unanswered)) return undefined;
+                  if (refusal) return { status: "refused", refusal };
                 }
                 return callDaemon(bridge, "session.draft.update", {
                   sessionId,
