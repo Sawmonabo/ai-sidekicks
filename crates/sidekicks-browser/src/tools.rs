@@ -54,7 +54,7 @@ impl Cleanup {
         press: Value,
         release: Value,
         admission: &Admission<'_>,
-    ) -> Result<Cleanup> {
+    ) -> Result<(Cleanup, Value)> {
         let mut cleanup = None;
         let result = page
             .connection
@@ -68,13 +68,15 @@ impl Cleanup {
                 Ok(())
             })
             .await;
-        if let Err(error) = result {
-            if let Some(guard) = cleanup {
-                guard.finish().await?;
+        match result {
+            Ok(reply) => Ok((cleanup.expect("an accepted change owns its release"), reply)),
+            Err(error) => {
+                if let Some(guard) = cleanup {
+                    guard.finish().await?;
+                }
+                Err(error)
             }
-            return Err(error);
         }
-        Ok(cleanup.expect("an accepted change owns its release"))
     }
 
     fn new(page: &Page, session: String, method: &'static str, params: Value) -> Self {
@@ -91,23 +93,23 @@ impl Cleanup {
     }
 
     // An accepted drop finishes the drag. A refused drop still owes dragCancel.
-    async fn end(&mut self, params: Value, admission: Option<&Admission<'_>>) -> Result<()> {
+    async fn end(&mut self, params: Value, admission: Option<&Admission<'_>>) -> Result<Value> {
         self.connection
             .call_checked(Some(&self.session), self.method, params, admission, || {
                 self.parameters = None;
                 Ok(())
             })
-            .await?;
-        Ok(())
+            .await
     }
 
     // An explicit failure settles its release before giving up the page lock.
     // Drop only has to recover an abandoned future or unsubmitted release.
-    async fn finish(mut self) -> Result<()> {
+    async fn finish(mut self) -> Result<Value> {
         if let Some(params) = self.parameters.clone() {
-            self.end(params, None).await?;
+            self.end(params, None).await
+        } else {
+            Ok(Value::Null)
         }
-        Ok(())
     }
 }
 
@@ -742,7 +744,7 @@ impl<L: PageLink + 'static> Browser<L> {
                         None
                     };
                     let action = actions::perform(page, name, &args, &paths, admission).await;
-                    if let Some(guard) = intercept {
+                    if let Some((guard, _)) = intercept {
                         guard.finish().await?;
                     }
                     output.code(action?);

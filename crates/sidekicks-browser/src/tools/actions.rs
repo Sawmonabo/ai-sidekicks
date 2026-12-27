@@ -1,6 +1,9 @@
 //! Resolve a snapshot reference in its original frame or an unambiguous selector in the main
 //! document. Only `browser_evaluate` runs a supplied function, in the page's own JavaScript world.
 
+mod target;
+
+use std::fmt::Write as _;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -10,22 +13,11 @@ use serde_json::{Value, json};
 use super::output::{Output, quoted};
 use super::{Admission, Cleanup};
 use crate::cdp::{Connection, Page, Result, field};
+use crate::snapshot::ResolvedRef;
+use target::Action;
 
 const ACTION_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_WAIT_SECONDS: f64 = 30.0;
-
-const HIT_TARGET: &str = r"async function(){
-    if (!this.isConnected || this.matches(':disabled,[aria-disabled=true]')) return null;
-    this.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
-    const before=this.getBoundingClientRect();
-    await new Promise(resolve=>requestAnimationFrame(resolve));
-    const rect=this.getBoundingClientRect();
-    if (before.x!==rect.x || before.y!==rect.y || !rect.width || !rect.height) return null;
-    const x=(Math.max(0,rect.left)+Math.min(innerWidth,rect.right))/2;
-    const y=(Math.max(0,rect.top)+Math.min(innerHeight,rect.bottom))/2;
-    if (!this.contains(this.getRootNode().elementFromPoint(x,y))) return null;
-    return {x,y,width:rect.width,height:rect.height,left:rect.left+scrollX,top:rect.top+scrollY};
-}";
 
 const FILL: &str = r"function(value){
     if(!this.isConnected || this.disabled || this.readOnly) throw Error('Field is not editable');
@@ -69,15 +61,14 @@ static EDITING: LazyLock<Value> = LazyLock::new(|| {
 struct Element<'a> {
     admission: &'a Admission<'a>,
     connection: Arc<Connection>,
-    session: String,
-    object: String,
+    reference: ResolvedRef,
 }
 
 impl Drop for Element<'_> {
     fn drop(&mut self) {
         let connection = Arc::clone(&self.connection);
-        let session = self.session.clone();
-        let object = std::mem::take(&mut self.object);
+        let session = self.reference.session.clone();
+        let object = std::mem::take(&mut self.reference.object_id);
         tokio::spawn(async move {
             if let Err(error) = connection
                 .call(
@@ -105,46 +96,24 @@ impl<'a> Element<'a> {
         Ok(Self {
             admission,
             connection: Arc::clone(&page.connection),
-            session: reference.session,
-            object: reference.object_id,
+            reference,
         })
     }
 
     async fn call(&self, page: &Page, function: &str, args: Value) -> Result<Value> {
         let params = json!({
-            "objectId":self.object, "functionDeclaration":function, "arguments":[{"value":args}],
+            "objectId":self.reference.object_id, "functionDeclaration":function, "arguments":[{"value":args}],
             "returnByValue":true, "awaitPromise":true, "userGesture":true
         });
         let answer = page
             .commands(Some(self.admission))
-            .call(Some(&self.session), "Runtime.callFunctionOn", params)
+            .call(
+                Some(&self.reference.session),
+                "Runtime.callFunctionOn",
+                params,
+            )
             .await?;
         value(answer)
-    }
-
-    async fn point(&self, page: &Page) -> Result<Value> {
-        let wait = async {
-            for pause in [0, 20, 100, 100].into_iter().chain(std::iter::repeat(500)) {
-                self.admission
-                    .wait(tokio::time::sleep(Duration::from_millis(pause)))
-                    .await?;
-                let point = self.call(page, HIT_TARGET, Value::Null).await?;
-                if point.is_object() {
-                    return Ok(point);
-                }
-            }
-            Err("The selected element is not actionable.".into())
-        };
-        tokio::time::timeout(ACTION_TIMEOUT, wait)
-            .await
-            .map_err(|_elapsed| "The element did not become actionable in time.")?
-    }
-
-    async fn send(&self, page: &Page, method: &str, params: Value) -> Result<()> {
-        page.commands(Some(self.admission))
-            .call(Some(&self.session), method, params)
-            .await?;
-        Ok(())
     }
 
     async fn move_mouse(
@@ -155,12 +124,13 @@ impl<'a> Element<'a> {
         modifiers: u8,
     ) -> Result<()> {
         let button = if dragging { "left" } else { "none" };
-        self.send(
-            page,
-            "Input.dispatchMouseEvent",
-            mouse_event(point, "mouseMoved", button, 0, modifiers),
-        )
-        .await
+        page.commands(Some(self.admission))
+            .send(
+                "Input.dispatchMouseEvent",
+                mouse_event(point, "mouseMoved", button, 0, modifiers),
+            )
+            .await?;
+        Ok(())
     }
 
     async fn press(
@@ -173,13 +143,14 @@ impl<'a> Element<'a> {
     ) -> Result<Cleanup> {
         Cleanup::with_release(
             page,
-            &self.session,
+            &page.session,
             "Input.dispatchMouseEvent",
             mouse_event(point, "mousePressed", button, count, modifiers),
             mouse_event(point, "mouseReleased", button, count, modifiers),
             self.admission,
         )
         .await
+        .map(|(guard, _)| guard)
     }
 
     async fn click(&self, page: &Page, point: &Value, args: &Value) -> Result<()> {
@@ -202,11 +173,13 @@ impl<'a> Element<'a> {
     }
 
     async fn fill(&self, page: &Page, text: &str) -> Result<()> {
+        self.point(page, Action::Edit).await?;
         if self.call(page, FILL, json!(text)).await? == true {
             if text.is_empty() {
                 key(page, "Backspace", self.admission).await?;
             } else {
-                self.send(page, "Input.insertText", json!({"text":text}))
+                page.commands(Some(self.admission))
+                    .send("Input.insertText", json!({"text":text}))
                     .await?;
             }
         }
@@ -240,9 +213,9 @@ fn value(mut reply: Value) -> Result<Value> {
 pub(super) async fn bounds(page: &Page, target: &str, admission: &Admission<'_>) -> Result<Value> {
     let point = Element::resolve(page, target, admission)
         .await?
-        .point(page)
+        .point(page, Action::Inspect)
         .await?;
-    Ok(json!({"x":point["left"],"y":point["top"],"width":point["width"],"height":point["height"]}))
+    Ok(point.data)
 }
 
 pub(super) async fn evaluate(
@@ -364,7 +337,7 @@ async fn key(page: &Page, chord: &str, admission: &Admission<'_>) -> Result<()> 
     params["type"] = "keyUp".into();
     params["text"] = "".into();
     params["commands"] = json!([]);
-    let release = Cleanup::with_release(
+    let (release, _) = Cleanup::with_release(
         page,
         &page.session,
         "Input.dispatchKeyEvent",
@@ -381,7 +354,6 @@ async fn field_value(page: &Page, args: &Value, admission: &Admission<'_>) -> Re
     let target = field(args, "target")?;
     let locator = page.commands(Some(admission)).locator(target).await?;
     let element = Element::resolve(page, target, admission).await?;
-    let point = element.point(page).await?;
     let text = field(args, "value")?;
     let action = match field(args, "type")? {
         "checkbox" | "radio" => {
@@ -391,7 +363,9 @@ async fn field_value(page: &Page, args: &Value, admission: &Admission<'_>) -> Re
                 .await?
                 != checked
             {
-                element.click(page, &point, args).await?;
+                let point = element.point(page, Action::Click).await?;
+                element.click(page, &point.data, args).await?;
+                point.finish(page, admission).await?;
             }
             if checked {
                 "check()".to_owned()
@@ -400,6 +374,7 @@ async fn field_value(page: &Page, args: &Value, admission: &Admission<'_>) -> Re
             }
         }
         "combobox" => {
+            element.point(page, Action::Edit).await?;
             element.call(page, SELECT, json!([text])).await?;
             format!("selectOption({})", quoted(text))
         }
@@ -528,14 +503,17 @@ pub(super) async fn perform(
     )?;
     let locator = page.commands(Some(admission)).locator(target).await?;
     let element = Element::resolve(page, target, admission).await?;
-    let point = element.point(page).await?;
     let action = match name {
         "browser_hover" => {
-            element.move_mouse(page, &point, false, 0).await?;
+            let point = element.point(page, Action::Hover).await?;
+            element.move_mouse(page, &point.data, false, 0).await?;
+            point.finish(page, admission).await?;
             "hover()".to_owned()
         }
         "browser_click" => {
-            element.click(page, &point, args).await?;
+            let point = element.point(page, Action::Click).await?;
+            element.click(page, &point.data, args).await?;
+            point.finish(page, admission).await?;
             if args["doubleClick"] == true {
                 "dblclick()".to_owned()
             } else {
@@ -543,27 +521,35 @@ pub(super) async fn perform(
             }
         }
         "browser_select_option" => {
+            element.point(page, Action::Edit).await?;
             element.call(page, SELECT, args["values"].clone()).await?;
             format!("selectOption({})", args["values"])
         }
         "browser_type" => {
             let text = field(args, "text")?;
-            if args["slowly"] == true {
+            let action = if args["slowly"] == true {
+                element.point(page, Action::Edit).await?;
                 element
                     .call(page, "function(){ this.focus(); }", Value::Null)
                     .await?;
                 for character in text.chars() {
                     key(page, &character.to_string(), admission).await?;
                 }
+                "pressSequentially"
             } else {
                 element.fill(page, text).await?;
-            }
+                "fill"
+            };
+            let mut code = format!("await page.{locator}.{action}({});", quoted(text));
             if args["submit"] == true {
                 key(page, "Enter", admission).await?;
+                write!(code, "\nawait page.{locator}.press('Enter');")?;
             }
-            format!("fill({})", quoted(text))
+            return Ok(code);
         }
         "browser_drop" => {
+            let hit = element.point(page, Action::Drag).await?;
+            let point = &hit.data;
             let items = args["data"]
                 .as_object()
                 .into_iter()
@@ -574,9 +560,9 @@ pub(super) async fn perform(
                 json!({"type":phase, "x":point["x"], "y":point["y"],
                 "data":{"items":items,"files":paths,"dragOperationsMask":1}})
             };
-            let mut cancel = Cleanup::with_release(
+            let (mut cancel, _) = Cleanup::with_release(
                 page,
-                &element.session,
+                &page.session,
                 "Input.dispatchDragEvent",
                 event("dragEnter"),
                 json!({"type":"dragCancel","x":point["x"],"y":point["y"],
@@ -585,8 +571,8 @@ pub(super) async fn perform(
             )
             .await?;
             let result = async {
-                element
-                    .send(page, "Input.dispatchDragEvent", event("dragOver"))
+                page.commands(Some(admission))
+                    .send("Input.dispatchDragEvent", event("dragOver"))
                     .await?;
                 cancel.end(event("drop"), Some(admission)).await
             }
@@ -598,12 +584,14 @@ pub(super) async fn perform(
         "browser_drag" => {
             let end = field(args, "endTarget")?;
             let destination = Element::resolve(page, end, admission).await?;
-            let to = destination.point(page).await?;
-            element.move_mouse(page, &point, false, 0).await?;
-            let mut release = element.press(page, &point, "left", 1, 0).await?;
+            let hit = element.point(page, Action::Click).await?;
+            element.move_mouse(page, &hit.data, false, 0).await?;
+            let mut release = element.press(page, &hit.data, "left", 1, 0).await?;
+            hit.finish(page, admission).await?;
             let result = async {
+                let hit = destination.point(page, Action::Drag).await?;
+                let to = hit.data;
                 destination.move_mouse(page, &to, true, 0).await?;
-                release.session.clone_from(&destination.session);
                 release.parameters = Some(mouse_event(&to, "mouseReleased", "left", 1, 0));
                 destination.move_mouse(page, &to, true, 0).await
             }

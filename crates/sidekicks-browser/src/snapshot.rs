@@ -63,6 +63,7 @@ struct FrameTree {
 
 #[derive(Default)]
 struct Frame {
+    parent: Option<String>,
     seq: u64,
     session: String,
     context: Option<i64>,
@@ -71,16 +72,33 @@ struct Frame {
 
 #[derive(Clone)]
 struct Script {
+    frame: String,
+    context: i64,
     session: String,
     object_id: String,
 }
 
 /// An object handle in the target where the referenced element lives.
 pub(crate) struct ResolvedRef {
+    /// Frame and utility script that resolved this element.
+    pub(crate) frame: String,
+    /// Object id of the Playwright utility in that same context.
+    pub(crate) utility: String,
     /// `DevTools` id of the element.
     pub(crate) object_id: String,
     /// The session in which to use the handle.
     pub(crate) session: String,
+}
+
+impl Script {
+    fn reference(&self, object_id: &str) -> ResolvedRef {
+        ResolvedRef {
+            object_id: object_id.to_owned(),
+            frame: self.frame.clone(),
+            utility: self.object_id.clone(),
+            session: self.session.clone(),
+        }
+    }
 }
 
 impl Frame {
@@ -116,7 +134,11 @@ impl FrameTree {
         if main && self.main_loaded {
             self.frames.remove(id);
         }
-        self.frame(id, session, main).reset(session, None);
+        let frame = self.frame(id, session, main);
+        frame.reset(session, None);
+        if let Some(parent) = page["parentId"].as_str() {
+            frame.parent = Some(parent.to_owned());
+        }
         if main {
             self.main_loaded = page["url"]
                 .as_str()
@@ -150,7 +172,8 @@ impl Snapshots {
         match method {
             "Page.frameAttached" => {
                 if let Some(id) = params["frameId"].as_str() {
-                    tree.frame(id, session, false);
+                    tree.frame(id, session, false).parent =
+                        params["parentFrameId"].as_str().map(str::to_owned);
                 }
             }
             "Page.frameNavigated" => tree.navigation(session, &params["frame"]),
@@ -414,6 +437,9 @@ impl Commands<'_> {
             .await?;
         let id = field(&describe?["node"], "frameId")?.to_owned();
         let child = self.injected(&id).await?;
+        if let Some(frame) = lock(&self.snapshots().frames).frames.get_mut(&id) {
+            frame.parent = Some(parent.frame.clone());
+        }
         self.frame_snapshot(&child, "body,frameset", depth, boxes)
             .await
     }
@@ -452,6 +478,8 @@ impl Commands<'_> {
             )
             .await?;
         let script = Script {
+            frame: id.to_owned(),
+            context,
             session,
             object_id: field(&reply["result"], "objectId")?.to_owned(),
         };
@@ -492,6 +520,33 @@ impl Commands<'_> {
         self.element(&script, &selector).await
     }
 
+    /// Resolve a child frame's owner inside its own parent utility world.
+    pub(crate) async fn frame_owner(&self, child: &str) -> Result<ResolvedRef> {
+        let parent = {
+            let tree = lock(&self.snapshots().frames);
+            tree.frames
+                .get(child)
+                .and_then(|frame| frame.parent.as_ref())
+                .and_then(|id| tree.frames.get(id))
+                .and_then(|frame| frame.script.clone())
+                .ok_or("The enclosing frame is no longer in the page snapshot.")?
+        };
+        let owner = self
+            .call(
+                Some(&parent.session),
+                "DOM.getFrameOwner",
+                json!({"frameId": child}),
+            )
+            .await?;
+        let node = owner["backendNodeId"]
+            .as_u64()
+            .ok_or("The frame has no enclosing element.")?;
+        let result = self.call(Some(&parent.session), "DOM.resolveNode", json!({
+            "backendNodeId":node, "executionContextId":parent.context, "objectGroup":"sidekicks-action"
+        })).await?;
+        Ok(parent.reference(field(&result["object"], "objectId")?))
+    }
+
     /// The Playwright expression for reproducing an action against this element.
     pub(crate) async fn locator(&self, target: &str) -> Result<String> {
         let (script, selector) = self.selection(target).await?;
@@ -508,10 +563,7 @@ impl Commands<'_> {
         let id = result["objectId"]
             .as_str()
             .ok_or("The referenced element is no longer on the page.")?;
-        Ok(ResolvedRef {
-            object_id: id.to_owned(),
-            session: script.session.clone(),
-        })
+        Ok(script.reference(id))
     }
 
     async fn function(
