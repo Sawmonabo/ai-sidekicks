@@ -28,7 +28,7 @@ interprocess.workspace = true
 keepawake.workspace = true
 keyring-core.workspace = true
 memmap2.workspace = true
-# Interface events after wake, with no poll or network probe.
+# Interface events and address prefixes without polling or probing the network.
 netwatcher.workspace = true
 notify.workspace = true
 polling.workspace = true
@@ -61,6 +61,7 @@ tree-sitter.workspace = true
 # Maps the background browser's pipe to descriptors 3 and 4 on Linux.
 command-fds.workspace = true
 procfs-core.workspace = true
+rtnetlink.workspace = true
 zbus.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -112,6 +113,7 @@ windows-sys.features = [
   "Win32_Globalization",
   "Win32_Graphics_Gdi",
   "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
   "Win32_Networking_WinSock",
   "Win32_Security",
   "Win32_Security_Authorization",

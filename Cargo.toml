@@ -167,6 +167,7 @@ instant-acme = "0.8.5"
 interprocess = { version = "2.4.6", features = ["tokio"] }
 jsonschema = { version = "0.58.6", default-features = false }
 # Wire, contracts and network.
+# netwatcher's Tokio notifications and prefix lengths serve both one-shot and live reads.
 netwatcher = { version = "0.8.0", features = ["tokio"] }
 # rmcp's token responses are its types, read through its `TokenResponse` trait.
 oauth2 = { version = "5.0.0", default-features = false }
@@ -183,6 +184,9 @@ rmcp.features = [
   "transport-streamable-http-client",
   "transport-streamable-http-server",
 ]
+# Linux only. rtnetlink drives RTM_GETROUTE on Tokio and maintains packet decoding.
+# netdev's gateway feature repeats interface discovery and Windows already has GetBestRoute2.
+rtnetlink = "0.24.0"
 rustls = "0.23.45"
 rustls-platform-verifier = "0.7.1"
 ryu-js = "1.0.3"

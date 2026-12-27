@@ -49,7 +49,8 @@
               wrapper's read of its standard input's window size (`TIOCGWINSZ`), a released \
               terminal's wait for its program (`waitid`, and its exit event's registration), \
               mimalloc's `mi_collect`, tree-sitter's `set_allocator`, and the power notifications \
-              and wall-clock timers of macOS and Windows are C interfaces, and tokio's watch of \
+              and wall-clock timers of macOS and Windows, NWPathMonitor on macOS and \
+              GetBestRoute2 on Windows are C interfaces, and tokio's watch of \
               the Linux timer's, the terminal poller's and macOS's folder and file watch queue's \
               descriptors trusts each to stay open while it watches, and the Windows Ctrl-C \
               ending's `ExitProcess`, the user's locale reads (Windows' `GetLocaleInfoEx`, macOS's \
@@ -129,6 +130,7 @@ mod macos;
 mod managed_preference;
 mod memory;
 mod network_route;
+mod network_watch;
 mod own_root;
 mod path;
 mod pinned_process;
@@ -325,6 +327,8 @@ pub use macos::memory::{
     available_memory, read_process_peak_bytes, turn_off_transparent_huge_pages,
 };
 #[cfg(target_os = "macos")]
+pub(crate) use macos::network_watch::NetworkEvents;
+#[cfg(target_os = "macos")]
 pub use macos::pinned_process::{PinnedProcess, pin_child_process, pin_running_process};
 #[cfg(target_os = "macos")]
 pub use macos::pipe_child::start_pipe_child;
@@ -366,7 +370,10 @@ pub use macos::{wake_watch::WakeWatch, wall_clock_timer::WallClockTimer};
 #[cfg(not(target_os = "macos"))]
 pub use managed_preference::read_managed_preference;
 pub use memory::physical_memory;
+#[cfg(not(target_os = "macos"))]
+pub(crate) use network_route::NetworkEvents;
 pub use network_route::{has_network_route, is_no_route, wait_for_network_address};
+pub use network_watch::{NetworkAddress, NetworkPathStatus, NetworkReading, NetworkWatch};
 pub use own_root::OwnRootError;
 #[cfg(not(target_os = "macos"))]
 pub use own_root::become_own_root;

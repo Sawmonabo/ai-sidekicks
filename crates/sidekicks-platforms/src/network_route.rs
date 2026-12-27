@@ -18,6 +18,23 @@ const NO_ROUTE_KINDS: [io::ErrorKind; 4] = [
     io::ErrorKind::AddrNotAvailable,
 ];
 
+/// Interface notifications for systems without a native path monitor.
+#[cfg(not(target_os = "macos"))]
+pub(crate) struct NetworkEvents(netwatcher::AsyncWatch);
+
+#[cfg(not(target_os = "macos"))]
+impl NetworkEvents {
+    /// Open the system's interface feed, propagating registration failures.
+    pub(crate) fn new() -> io::Result<Self> {
+        address_watch().map(Self)
+    }
+
+    /// Get the current interfaces or wait for an update. This source cannot fail after opening.
+    pub(crate) async fn next(&mut self) -> io::Result<netwatcher::Update> {
+        Ok(self.0.changed().await)
+    }
+}
+
 /// Whether this machine's route table holds a route to `address`, read from a datagram socket's
 /// connect, which sends no packet; an address family the system has turned off has none. Fails
 /// with the socket's own error, or the connect's for any answer but no route.
@@ -49,19 +66,39 @@ pub fn is_no_route(error: &io::Error) -> bool {
 /// Waits for a non-local address without opening a network service or testing connectivity.
 /// An existing address returns at once. Dropping the future releases the system watch.
 pub async fn wait_for_network_address() -> io::Result<()> {
-    let mut watch = netwatcher::watch_interfaces_async::<netwatcher::async_adapter::Tokio>()
-        .map_err(io::Error::other)?;
+    let mut watch = address_watch()?;
     loop {
         let update = watch.changed().await;
-        if update
-            .interfaces
-            .values()
-            .flat_map(|interface| &interface.ips)
-            .any(|record| usable(record.ip.to_canonical()))
+        if usable_addresses(update.interfaces.into_values())
+            .next()
+            .is_some()
         {
             return Ok(());
         }
     }
+}
+
+fn address_watch() -> io::Result<netwatcher::AsyncWatch> {
+    netwatcher::watch_interfaces_async::<netwatcher::async_adapter::Tokio>()
+        .map_err(io::Error::other)
+}
+
+/// Interface addresses in canonical IP form, with the corresponding network prefixes.
+pub(crate) fn usable_addresses(
+    interfaces: impl IntoIterator<Item = netwatcher::Interface>,
+) -> impl Iterator<Item = netwatcher::IpRecord> {
+    interfaces
+        .into_iter()
+        .flat_map(|interface| interface.ips)
+        .filter_map(|mut record| {
+            let ip = record.ip.to_canonical();
+            if record.ip != ip {
+                // An IPv4-mapped IPv6 address loses the 96-bit mapping prefix.
+                record.ip = ip;
+                record.prefix_len = record.prefix_len.saturating_sub(96);
+            }
+            usable(ip).then_some(record)
+        })
 }
 
 /// A unicast address that can identify a local interface outside loopback.
@@ -77,11 +114,8 @@ pub(crate) fn usable(ip: IpAddr) -> bool {
 
 /// Addresses actually assigned to this machine, using the network watch's own source.
 pub(crate) fn interface_addresses() -> io::Result<std::collections::HashSet<IpAddr>> {
-    Ok(netwatcher::list_interfaces()
-        .map_err(io::Error::other)?
-        .into_values()
-        .flat_map(|interface| interface.ips)
-        .map(|record| record.ip.to_canonical())
-        .filter(|ip| usable(*ip))
+    let interfaces = netwatcher::list_interfaces().map_err(io::Error::other)?;
+    Ok(usable_addresses(interfaces.into_values())
+        .map(|record| record.ip)
         .collect())
 }

@@ -48,6 +48,7 @@ pub(crate) mod login_agent;
 pub(crate) mod login_items;
 pub(crate) mod managed_preference;
 pub(crate) mod memory;
+pub(crate) mod network_watch;
 pub(crate) mod pinned_process;
 pub(crate) mod pipe_child;
 pub(crate) mod power_source;

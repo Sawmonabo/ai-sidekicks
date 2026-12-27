@@ -36,6 +36,7 @@ pub(crate) mod machine_name;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod measurement;
 pub(crate) mod memory;
+pub(crate) mod network_watch;
 pub(crate) mod null_device;
 pub(crate) mod os_text;
 pub(crate) mod pinned_process;
