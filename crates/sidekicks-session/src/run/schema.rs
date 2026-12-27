@@ -92,7 +92,7 @@ CREATE TABLE queue_items (
   -- and an edit takes the place of the item it supersedes.
   position               INTEGER NOT NULL CHECK(position BETWEEN 0 AND {MAX_SAFE_INTEGER}),
   -- The send's own key, so a retried send returns the saved item; NULL on the system's own.
-  client_idempotency_key TEXT,
+  client_idempotency_key TEXT COLLATE NOCASE,
   request_digest         TEXT, -- original lead or bridge request before admission
   -- The mark of the `Send now` in force that handed the item ahead of what its provider held: the
   -- id its answer carries. NULL on every other item, and once a later order moves the item off

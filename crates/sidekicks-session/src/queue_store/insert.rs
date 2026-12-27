@@ -34,6 +34,11 @@ static INSERT_SQL: LazyLock<String> = LazyLock::new(|| {
         WHERE id = @replaces_id AND target_run_id = @target_run_id), @now, @now
   WHERE NOT EXISTS (SELECT 1 FROM session_local_receipts
       WHERE message_id = @client_idempotency_key AND source_session_id = @session_id)
+    AND NOT EXISTS (SELECT 1 FROM session_restore_resends
+      WHERE session_id = @session_id AND client_idempotency_key = @client_idempotency_key
+        AND (returned_at IS NOT NULL OR request_digest IS NULL
+          OR request_digest IS NOT @request_digest OR device_id IS NOT @device_id
+          OR @child_handle IS NOT NULL))
   ON CONFLICT (session_id, client_idempotency_key) DO NOTHING RETURNING position",
         <&'static str>::from(QueueItemState::Queued),
         *DELIVERY_TARGET_SQL

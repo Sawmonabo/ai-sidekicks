@@ -109,7 +109,7 @@ CREATE INDEX idx_peer_deliveries_session ON session_peer_deliveries(session_id);
 -- An unfinished start already owns its creation key. The original checkout
 -- is needed only until the first prompt commits.
 CREATE TABLE session_local_receipts (
-  message_id         TEXT PRIMARY KEY,
+  message_id         TEXT COLLATE NOCASE PRIMARY KEY,
   source_session_id  TEXT NOT NULL,
   target_session_id  TEXT,
   request_digest     TEXT NOT NULL,

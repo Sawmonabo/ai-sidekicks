@@ -18,7 +18,6 @@ use crate::delivery::{LeadHoldId, reordered_of};
 use crate::error::QueueError;
 use crate::read;
 use crate::service::RunQueue;
-use crate::service::receipts::MessageSource;
 
 impl RunQueue {
     /// Lets go the undo's `hold`. With `resend`, the edited message is first sent from `device_id`
@@ -105,17 +104,17 @@ impl RunQueue {
                 mentions: Vec::new(),
                 workspace_id: None,
                 client_idempotency_key: undo_key.clone(),
-                content: resend.content,
-                file_mentions: resend.file_mentions,
+                content: resend.content.clone(),
+                file_mentions: resend.file_mentions.clone(),
                 agents: Vec::new(),
-                attachments: resend.attachments,
-                skills: resend.skills,
+                attachments: resend.attachments.clone(),
+                skills: resend.skills.clone(),
                 replaces_queue_item_id: None,
                 answers_question_id: None,
-                output_speed_for_turn: resend.output_speed_for_turn,
+                output_speed_for_turn: resend.output_speed_for_turn.clone(),
             };
             match self
-                .create_message(request, device_id.clone(), MessageSource::Undo)
+                .create_message(request, device_id.clone(), Some(&resend))
                 .await
             {
                 Ok(AgentQueueItemCreateResponse::Queued { queue_item_id, .. }) => {

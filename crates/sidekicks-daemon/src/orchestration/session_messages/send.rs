@@ -557,14 +557,15 @@ impl SessionMessageService {
             .pool
             .read(ReadLength::Short, move |reader| {
                 let saved = receipts::submission(reader, id)?;
+                let key = sidekicks_contracts::wire::id::ClientUuid::new(id.to_string())
+                    .expect("a message id is a client UUID");
                 if saved.is_none()
-                    && sidekicks_session::queue_store::QueueItemReader::new(reader)
-                        .receipt(
-                            &source,
-                            &sidekicks_contracts::wire::id::ClientUuid::new(id.to_string())
-                                .expect("a message id is a client UUID"),
-                        )?
+                    && (sidekicks_session::queue_store::QueueItemReader::new(reader)
+                        .receipt(&source, &key)?
                         .is_some()
+                        || sidekicks_session::checkpoints::resends::reserved(
+                            reader, source, &key, None,
+                        )?)
                 {
                     return Err(SessionSendError::Refused(
                         "This message ID already belongs to another delivery.".into(),

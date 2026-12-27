@@ -230,7 +230,7 @@ CREATE INDEX idx_checkpoint_versions_moving ON checkpoint_versions(checkpoint_id
 -- The result can also be recorded directly when no conversation cut applied.
 CREATE TABLE session_restores (
   session_id              TEXT NOT NULL,
-  client_idempotency_key  TEXT NOT NULL,
+  client_idempotency_key  TEXT COLLATE NOCASE NOT NULL,
   request_digest          TEXT NOT NULL,        -- request, device and any recovery run and consent
   recovery_request        TEXT,                 -- reviewed inputs on a committed recovery cut only
   outcome                 TEXT,                 -- JSON result, NULL while the cut awaits completion
@@ -241,7 +241,7 @@ CREATE TABLE session_restores (
 -- A retry resumes the file restore and resend at the same conversation cut.
 CREATE TABLE session_restore_cuts (
   session_id              TEXT NOT NULL,
-  client_idempotency_key  TEXT NOT NULL,
+  client_idempotency_key  TEXT COLLATE NOCASE NOT NULL,
   checkpoint              TEXT NOT NULL,        -- saved point including its turn boundary
   draft                   TEXT NOT NULL,
   resend                  TEXT,
@@ -255,10 +255,13 @@ CREATE TABLE session_restore_cuts (
 -- so a later retry cannot send the same words again.
 CREATE TABLE session_restore_resends (
   session_id              TEXT NOT NULL,
-  client_idempotency_key  TEXT NOT NULL,
+  client_idempotency_key  TEXT COLLATE NOCASE NOT NULL,
   resend                  TEXT NOT NULL,
+  device_id               TEXT,                 -- bound at release, before the queue takes the edit
+  request_digest          TEXT,                 -- the actual composed undo send, including its origin
   created_at              TEXT NOT NULL,
   returned_at             TEXT,
+  CHECK ((device_id IS NULL) = (request_digest IS NULL)),
   PRIMARY KEY (session_id, client_idempotency_key)
 ) STRICT;
 ```

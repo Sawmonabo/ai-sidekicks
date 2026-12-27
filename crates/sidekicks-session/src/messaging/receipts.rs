@@ -98,6 +98,8 @@ pub fn claim(
           SELECT @id,@source,@target,@digest,@key,@target IS NOT NULL
           WHERE NOT EXISTS (SELECT 1 FROM queue_items
              WHERE session_id=@source AND client_idempotency_key=@id)
+          AND NOT EXISTS (SELECT 1 FROM session_restore_resends
+             WHERE session_id=@source AND client_idempotency_key=@id)
           AND NOT EXISTS (SELECT 1 FROM session_peer_deliveries WHERE message_id=@id)",
         ),
         bindings: StatementBindings::Named(vec![

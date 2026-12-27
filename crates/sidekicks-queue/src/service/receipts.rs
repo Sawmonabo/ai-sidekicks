@@ -106,7 +106,14 @@ impl SendKey {
         pool.read(ReadLength::Short, move |reader| {
             let Some((item, digest)) = QueueItemReader::new(reader).receipt(&session, &key.id)?
             else {
-                if sidekicks_session::messaging::receipts::addressed(reader, session, &key.id)? {
+                if sidekicks_session::messaging::receipts::addressed(reader, session, &key.id)?
+                    || sidekicks_session::checkpoints::resends::reserved(
+                        reader,
+                        session,
+                        &key.id,
+                        key.digest.as_ref(),
+                    )?
+                {
                     let id = sidekicks_contracts::run::queue::QueueItemId::new(key.id.as_str())
                         .expect("a client UUID is a queue id");
                     return Err(queue_item_not_found(id).into());

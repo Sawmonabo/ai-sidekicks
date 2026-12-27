@@ -275,7 +275,7 @@ CREATE TABLE queue_items (
                                               -- verbs name it by; NULL on the lead's queue
   -- The insert returns the assigned position. Edits keep the prior item's place.
   position        INTEGER NOT NULL CHECK(position BETWEEN 0 AND 9007199254740991),
-  client_idempotency_key TEXT,                -- the send's own key, so a retried send returns the saved item;
+  client_idempotency_key TEXT COLLATE NOCASE, -- preserve the client spelling and compare UUIDs in either case
                                               -- NULL on an orchestration-authored item
   request_digest  TEXT,                       -- lead request, method and caller before skill resolution
   send_now_id     TEXT,                       -- the mark of the `Send now` in force that handed the item ahead

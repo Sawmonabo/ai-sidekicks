@@ -7,8 +7,10 @@ use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use rusqlite::Connection;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::SessionRestoreResend;
+use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_store::database::statement::{
@@ -19,13 +21,19 @@ use sidekicks_store::database::stored_column::text_column;
 use crate::draft_store::returned_messages_statement;
 use crate::queue_store::QueueMessageBody;
 
-// A retried undo under the same key keeps its newest edit, and a resend returned stays returned.
+// Reserve against both queue routes before the cut. The cut can then replace the
+// preview with its final composition until the release binds the actual send.
 static STAGE_RESEND_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO session_restore_resends
     (session_id, client_idempotency_key, resend, created_at)
-  VALUES (@sessionId, @key, @resend, {DATABASE_NOW_SQL})
-  ON CONFLICT (session_id, client_idempotency_key) DO UPDATE SET resend = excluded.resend"
+  SELECT @sessionId, @key, @resend, {DATABASE_NOW_SQL}
+  WHERE NOT EXISTS (SELECT 1 FROM queue_items
+      WHERE session_id = @sessionId AND client_idempotency_key = @key)
+    AND NOT EXISTS (SELECT 1 FROM session_local_receipts
+      WHERE source_session_id = @sessionId AND message_id = @key)
+  ON CONFLICT (session_id, client_idempotency_key) DO UPDATE SET resend = excluded.resend
+  WHERE request_digest IS NULL OR returned_at IS NOT NULL"
     )
 });
 
@@ -33,19 +41,28 @@ static STAGE_RESEND_SQL: LazyLock<String> = LazyLock::new(|| {
 const UNSTAGE_RESEND_SQL: &str = "DELETE FROM session_restore_resends
   WHERE session_id = @sessionId AND client_idempotency_key = @key AND returned_at IS NULL";
 
+// A matching key alone cannot prove the release sent this edit. Its digest
+// includes the undo origin, unexpanded edit, target session and exact device.
+const SENT: &str = "EXISTS (SELECT 1 FROM queue_items AS sent
+      WHERE sent.session_id = kept.session_id
+        AND sent.client_idempotency_key = kept.client_idempotency_key
+        AND sent.child_handle IS NULL AND sent.device_id = kept.device_id
+        AND sent.request_digest = kept.request_digest)";
+
 static MARK_RETURNED_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "UPDATE session_restore_resends SET returned_at = {DATABASE_NOW_SQL}
-  WHERE session_id = @sessionId AND client_idempotency_key = @key"
+        "UPDATE session_restore_resends AS kept SET returned_at = {DATABASE_NOW_SQL}
+  WHERE session_id = @sessionId AND client_idempotency_key = @key
+    AND returned_at IS NULL AND NOT {SENT}"
     )
 });
 
-// A resend the release already sent stands as a queue item under the undo's key.
-const STAGED_RESENDS_SQL: &str = "SELECT session_id, client_idempotency_key, resend,
-    EXISTS (SELECT 1 FROM queue_items AS sent
-      WHERE sent.session_id = kept.session_id
-        AND sent.client_idempotency_key = kept.client_idempotency_key)
-  FROM session_restore_resends AS kept WHERE returned_at IS NULL ORDER BY created_at, rowid";
+static STAGED_RESENDS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT session_id, client_idempotency_key, resend, {SENT}
+  FROM session_restore_resends AS kept WHERE returned_at IS NULL ORDER BY created_at, rowid"
+    )
+});
 
 const IS_RETURNED_SQL: &str = "SELECT EXISTS (SELECT 1 FROM session_restore_resends
   WHERE session_id = ?1 AND client_idempotency_key = ?2 AND returned_at IS NOT NULL)";
@@ -82,6 +99,58 @@ pub fn stage_resend_statement(
     }
 }
 
+/// Only the release can bind its reserved key. A previously dispatched or returned
+/// edit stays unchanged, so the insert must match the first dispatch or fail.
+pub fn bind_resend_statement(
+    session: SessionId,
+    key: &ClientUuid,
+    edit: &SessionRestoreResend,
+    device: &DeviceId,
+    digest: &Sha256Hex,
+) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(
+            "UPDATE session_restore_resends SET device_id=@device, request_digest=@digest
+          WHERE session_id=@session AND client_idempotency_key=@key
+            AND resend=@edit AND returned_at IS NULL AND request_digest IS NULL",
+        ),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@session", session.text().as_str()),
+            text_binding("@key", key.as_str()),
+            text_binding(
+                "@edit",
+                &serde_json::to_string(edit).expect("an undo edit is JSON"),
+            ),
+            text_binding("@device", device.as_str()),
+            text_binding("@digest", digest.as_str()),
+        ]),
+        expected_row_count: None,
+    }
+}
+
+/// A held or returned edit excludes ordinary, child and addressed sends.
+pub fn reserved(
+    reader: &Connection,
+    session: SessionId,
+    key: &ClientUuid,
+    digest: Option<&Sha256Hex>,
+) -> rusqlite::Result<bool> {
+    reader
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM session_restore_resends
+        WHERE session_id=?1 AND client_idempotency_key=?2
+          AND (returned_at IS NOT NULL OR request_digest IS NULL OR request_digest IS NOT ?3))",
+        )?
+        .query_row(
+            rusqlite::params![
+                session.text().as_str(),
+                key.as_str(),
+                digest.map(Sha256Hex::as_str)
+            ],
+            |row| row.get(0),
+        )
+}
+
 /// The statement that drops what `session_id`'s undo `undo_key` kept; none kept, or one a start
 /// returned to the draft, drops nothing.
 pub fn unstage_resend_statement(session_id: SessionId, undo_key: &ClientUuid) -> WriteStatement {
@@ -99,7 +168,7 @@ pub fn unstage_resend_statement(session_id: SessionId, undo_key: &ClientUuid) ->
 /// column does not read.
 pub fn read_staged_resends(connection: &Connection) -> rusqlite::Result<Vec<StagedResend>> {
     connection
-        .prepare_cached(STAGED_RESENDS_SQL)?
+        .prepare_cached(&STAGED_RESENDS_SQL)?
         .query_map([], |row| {
             Ok(StagedResend {
                 session_id: text_column(row, 0, |text| SessionId::new(&text))?,

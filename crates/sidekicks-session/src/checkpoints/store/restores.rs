@@ -146,9 +146,13 @@ impl RestoreIdentity {
                     // already using a fresh edit's key belongs to another send.
                     if pending
                         || (self.resends
-                            && QueueItemReader::new(reader)
+                            && (crate::messaging::receipts::addressed(
+                                reader,
+                                self.session_id,
+                                &self.key,
+                            )? || QueueItemReader::new(reader)
                                 .get_by_idempotency_key(&self.session_id, &self.key)?
-                                .is_some())
+                                .is_some()))
                     {
                         return Ok(RestoreReceipt::Conflict);
                     }

@@ -38,7 +38,7 @@ use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_provider::process_identity::ProviderProcessIds;
 use sidekicks_session::changes::refuse_unchangeable_session;
 use sidekicks_session::checkpoints::resends::{
-    read_staged_resends, return_staged_resend_statements,
+    bind_resend_statement, read_staged_resends, return_staged_resend_statements,
 };
 use sidekicks_session::interventions::store::read_sessions_with_unreleased_interrupts;
 use sidekicks_session::queue_store::plan_message::PlanPrompt;
@@ -443,21 +443,36 @@ impl RunQueue {
         request: AgentQueueItemCreateRequest,
         device_id: DeviceId,
     ) -> Result<AgentQueueItemCreateResponse, QueueError> {
-        self.create_message(request, device_id, MessageSource::Person)
-            .await
+        self.create_message(request, device_id, None).await
     }
 
     async fn create_message(
         &self,
         mut request: AgentQueueItemCreateRequest,
         device_id: DeviceId,
-        source: MessageSource,
+        staged_edit: Option<&sidekicks_contracts::session::restore::SessionRestoreResend>,
     ) -> Result<AgentQueueItemCreateResponse, QueueError> {
         let session_id = request.session_id;
+        let source = if staged_edit.is_some() {
+            MessageSource::Undo
+        } else {
+            MessageSource::Person
+        };
         let key = SendKey::new(
             request.client_idempotency_key.clone(),
             SendRequest::Message(&request, &device_id, source),
         );
+        if let Some(edit) = staged_edit {
+            self.writer
+                .write(vec![bind_resend_statement(
+                    session_id,
+                    &key.id,
+                    edit,
+                    &device_id,
+                    key.digest.as_ref().expect("a message has a request digest"),
+                )])
+                .await?;
+        }
         let read = if matches!(source, MessageSource::Undo)
             || request.replaces_queue_item_id.is_some()
             || request.retry_turn.is_some()
