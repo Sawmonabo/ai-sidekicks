@@ -10,8 +10,8 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_platforms::{
-    DirectoryIdentity, EntryIdentity, FileFacts, HeldFolder, HeldTemporary, RegularFileChange,
-    ReplacementMode, file_facts_of, retain_file_attributes,
+    ConditionalWrite, DirectoryIdentity, EntryIdentity, FileFacts, HeldFolder, HeldTemporary,
+    file_facts_of, is_regular_write_stage, retain_file_attributes, write_file_atomically_while,
 };
 use sidekicks_provider::driver::session_control::CopiedPrompts;
 use sidekicks_std::file::run_on_blocking_thread;
@@ -19,6 +19,8 @@ use sidekicks_std::file::run_on_blocking_thread;
 use super::super::chain::{ChainLinks, scan};
 use super::super::{ConversationEntry, find_claude_conversation_file, read_conversation_lines};
 use super::{Claim, CopyReply, Cut, Operation, Source, rewrite};
+
+const MAX_RECEIPT_BYTES: u64 = 128 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,9 +34,17 @@ struct Receipt {
     original: FileFacts,
     copy: EntryIdentity,
     created: Option<SystemTime>,
-    digest: [u8; 32],
+    proof: Proof,
     temporary: PathBuf,
     stage: Option<DirectoryIdentity>,
+}
+
+// The initial claim authorizes only the locked private stage. No final name
+// belongs to this operation until its digest has been durably recorded.
+#[derive(Serialize, Deserialize)]
+enum Proof {
+    Pending,
+    Complete([u8; 32]),
 }
 
 fn invalid() -> io::Error {
@@ -64,9 +74,7 @@ fn digest(mut file: &File) -> io::Result<blake3::Hash> {
     Ok(hasher.finalize())
 }
 
-// Keep proof even if a write stops halfway through an entry. Losing power
-// before the receipt lands can leave an unpublished private stage, which
-// must then be preserved because it no longer has a provable owner.
+// Check the digest of the bytes actually written against the held file.
 struct Staging<'a> {
     file: &'a File,
     hash: blake3::Hasher,
@@ -147,9 +155,6 @@ pub(super) async fn publish(
         let native = claim.native.to_string();
         let target = name(&native);
         check(parent.open_isolated_file(&directory, &target)?.is_none())?;
-        let record = marker(&source);
-        root.verify_record_target(&source.home, &record, None)?;
-        check(root.open_isolated_file(&source.home, &record)?.is_none())?;
         let root_id = DirectoryIdentity::read(&source.home)?;
         let directory_id = DirectoryIdentity::read(&directory)?;
         root.require_identity(&source.home, root_id)?;
@@ -168,53 +173,23 @@ pub(super) async fn publish(
             original,
             copy: file_facts_of(output)?.identity,
             created: output.metadata()?.created().ok(),
-            digest: [0; 32],
+            proof: Proof::Pending,
             temporary,
             stage,
         };
+        let pending = receipt.save(&source, &root, &parent, None)?;
         let output = copy.begin_copy()?;
         let mut writer = Staging {
             file: output,
             hash: blake3::Hasher::new(),
         };
-        let prepare = (|| {
-            rewrite::write(&input, &mut writer, &chain, &source.native, &native, &title)?;
-            output.sync_all()?;
-            receipt.digest = *writer.hash.finalize().as_bytes();
-            let held = retain_file_attributes(output)?;
-            let ready = file_facts_of(&held)?;
-            receipt.check_bytes(output, ready)?;
-            root.require_identity(&source.home, root_id)?;
-            parent.require_identity(&directory, directory_id)?;
-            let saved = root.write_regular_file_while(
-                &source.home,
-                &record,
-                ReplacementMode::Exact(0o600),
-                |file| {
-                    serde_json::to_writer(file, &receipt)?;
-                    Ok(())
-                },
-                || Ok(RegularFileChange::Create),
-            )?;
-            if !saved {
-                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
-            }
-            Ok((held, ready))
-        })();
-        let (held, ready) = match prepare {
-            Ok(proof) => proof,
-            Err(error) => {
-                receipt.digest = *writer.hash.finalize().as_bytes();
-                drop(copy);
-                if let Err(why) = receipt.retire_stage(&root, &parent) {
-                    tracing::warn!(%why, "could not retire a private Claude fork stage");
-                }
-                return Err(error);
-            }
-        };
-        root.flush(&source.home)?;
-        let saved = select(&source, &Operation::Pending)?.ok_or_else(invalid)?;
-        check(saved.bytes == serde_json::to_vec(&receipt)?)?;
+        rewrite::write(&input, &mut writer, &chain, &source.native, &native, &title)?;
+        output.sync_all()?;
+        receipt.proof = Proof::Complete(*writer.hash.finalize().as_bytes());
+        let held = retain_file_attributes(output)?;
+        let ready = file_facts_of(&held)?;
+        receipt.check_bytes(output, ready)?;
+        let saved = receipt.save(&source, &root, &parent, Some(&pending))?;
         copy.publish_copy_while(&parent, &target, || {
             saved.current()?;
             parent.require_identity(&directory, receipt.directory)?;
@@ -232,12 +207,13 @@ pub(super) async fn publish(
         let (published, facts) = parent
             .open_isolated_file(&directory, &target)?
             .ok_or_else(invalid)?;
+        // The prompt scan below checks the digest as it reads this handle.
         receipt.check_identity(&published, facts)?;
         Ok((published, facts, receipt))
     })
     .await
     .map_err(io::Error::from)?;
-    let digest = receipt.digest;
+    let digest = receipt.digest()?;
     let prompts = published_prompts(published, facts, &receipt.source, claim, digest).await?;
     Ok(CopyReply::Published {
         claim,
@@ -314,6 +290,45 @@ async fn published_prompts(
 }
 
 impl Receipt {
+    fn save(
+        &self,
+        source: &Source,
+        root: &HeldFolder,
+        parent: &HeldFolder,
+        previous: Option<&Settlement>,
+    ) -> io::Result<Settlement> {
+        let bytes = serde_json::to_vec(self)?;
+        check(bytes.len() as u64 <= MAX_RECEIPT_BYTES)?;
+        let identity = write_file_atomically_while(
+            &self.home.join(marker(source)),
+            &bytes,
+            root,
+            ConditionalWrite::Private(previous.map(|saved| &saved.file)),
+            || {
+                root.require_identity(&self.home, self.root)?;
+                parent.require_identity(&self.project, self.directory)?;
+                if let Some(saved) = previous {
+                    saved.current()?;
+                }
+                Ok(true)
+            },
+            |_| true,
+        )
+        .map_err(io::Error::other)?
+        .ok_or(io::ErrorKind::AlreadyExists)?;
+        root.flush(&self.home)?;
+        let saved = select(source, &Operation::Pending)?.ok_or_else(invalid)?;
+        check(saved.facts.identity == identity && saved.bytes == bytes)?;
+        Ok(saved)
+    }
+
+    fn digest(&self) -> io::Result<[u8; 32]> {
+        match self.proof {
+            Proof::Pending => Err(invalid()),
+            Proof::Complete(digest) => Ok(digest),
+        }
+    }
+
     fn check_identity(&self, file: &File, facts: FileFacts) -> io::Result<()> {
         check(
             facts.identity == self.copy
@@ -324,11 +339,11 @@ impl Receipt {
 
     fn check_bytes(&self, file: &File, facts: FileFacts) -> io::Result<()> {
         self.check_identity(file, facts)?;
-        check(digest(file)?.as_bytes() == &self.digest && file_facts_of(file)? == facts)
+        check(self.digest()? == *digest(file)?.as_bytes() && file_facts_of(file)? == facts)
     }
 
     // A content or generation change is not permission to discard user work.
-    fn select(&self, root: &HeldFolder) -> io::Result<Option<(HeldFolder, File, FileFacts)>> {
+    fn select(&self, marker: &Settlement) -> io::Result<Option<(HeldFolder, File, FileFacts)>> {
         check(
             !self.root.is_ambiguous() && !self.directory.is_ambiguous() && self.created.is_some(),
         )?;
@@ -346,21 +361,29 @@ impl Receipt {
         }
         // Pre-publication failure, or an interrupted cleanup. A missing copy
         // never permits deleting an unverified staging payload.
-        self.retire_stage(root, &parent)?;
+        self.retire_stage(marker, &parent)?;
         Ok(None)
     }
 
-    fn retire_stage(&self, root: &HeldFolder, parent: &HeldFolder) -> io::Result<()> {
-        check(
-            !self.root.is_ambiguous() && !self.directory.is_ambiguous() && self.created.is_some(),
-        )?;
+    fn retire_stage(&self, marker: &Settlement, parent: &HeldFolder) -> io::Result<()> {
         let project = &self.project;
-        root.require_identity(&self.home, self.root)?;
+        marker.current()?;
+        check(self.temporary.to_str().is_some_and(is_regular_write_stage))?;
         parent.require_identity(project, self.directory)?;
         match parent.retire_copy_while(project, &self.temporary, self.stage, |file, facts| {
-            root.require_identity(&self.home, self.root)?;
+            marker.current()?;
             parent.require_identity(project, self.directory)?;
-            self.check_bytes(file, facts)
+            match self.proof {
+                Proof::Complete(_) => self.check_bytes(file, facts),
+                Proof::Pending => {
+                    // Directory stages are private and generation-checked by the platform.
+                    // A standalone stage must have private access on the file itself.
+                    if self.stage.is_none() {
+                        parent.verify_record_target(project, &self.temporary, Some(file))?;
+                    }
+                    self.check_identity(file, facts)
+                }
+            }
         }) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 parent.require_identity(project, self.directory)?;
@@ -452,7 +475,7 @@ fn select(source: &Source, operation: &Operation) -> io::Result<Option<Settlemen
         return Ok(None);
     };
     root.verify_record_target(&source.home, &record, Some(&file))?;
-    check(facts.size <= 128 * 1024)?;
+    check(facts.size <= MAX_RECEIPT_BYTES)?;
     let mut bytes = Vec::new();
     (&mut file).take(facts.size + 1).read_to_end(&mut bytes)?;
     let saved: Receipt = serde_json::from_slice(&bytes)?;
@@ -464,20 +487,26 @@ fn select(source: &Source, operation: &Operation) -> io::Result<Option<Settlemen
             && file_facts_of(&file)? == facts,
     )?;
     root.require_identity(&source.home, saved.root)?;
-    let copy = match operation {
-        Operation::Settle { claim, .. } if saved.claim != *claim => return Ok(None),
-        Operation::Settle { keep: false, .. } => saved.select(&root)?,
-        _ => None,
-    };
-    Ok(Some(Settlement {
+    let mut settlement = Settlement {
         saved,
         root,
         record,
         file,
         facts,
         bytes,
-        copy,
-    }))
+        copy: None,
+    };
+    if let Operation::Settle { claim, keep } = operation {
+        if settlement.saved.claim != *claim {
+            return Ok(None);
+        }
+        if *keep {
+            settlement.saved.digest()?;
+        } else {
+            settlement.copy = settlement.saved.select(&settlement)?;
+        }
+    }
+    Ok(Some(settlement))
 }
 
 // A guest file can be listed through a host spelling. Only publication and
@@ -487,7 +516,7 @@ pub(super) fn pending(source: &Source, native: &str) -> io::Result<bool> {
     let Some((file, facts)) = root.open_isolated_file(&source.home, &marker(source))? else {
         return Ok(false);
     };
-    check(facts.size <= 128 * 1024)?;
+    check(facts.size <= MAX_RECEIPT_BYTES)?;
     let saved: Receipt = serde_json::from_reader(file.take(facts.size + 1))?;
     check(saved.source == source.native)?;
     Ok(saved.claim.native.to_string() == native)
