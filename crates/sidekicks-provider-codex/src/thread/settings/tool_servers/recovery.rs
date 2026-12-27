@@ -1,5 +1,5 @@
 //! The original local listener of a conversation that survived a restart.
-//! Only its public location is kept. A client must still present its own secret.
+//! Its public address and native tool spellings do not replace a client secret.
 
 use std::path::{Path, PathBuf};
 
@@ -30,6 +30,7 @@ struct Listener {
     port: u16,
     conversation: String,
     daemon_only: Option<DaemonTable>,
+    collaboration: Option<crate::hooks::collaboration::CollaborationTools>,
 }
 
 /// Only the daemon's own standard entries can be compared without keeping private
@@ -90,6 +91,7 @@ pub(crate) fn opening(
     service: &CodexService,
     directory: &Path,
     port: Option<u16>,
+    proxy: &crate::mcp::proxy::CodexProxy,
 ) -> (ToolServerOpening<'static>, Option<DaemonTable>) {
     let switching =
         CodexConversationHome::of_service(service.home()) == CodexConversationHome::Switching;
@@ -105,6 +107,7 @@ pub(crate) fn opening(
         && Some(listener.port) == port
         && let Ok(prior) = listener.conversation.parse::<ToolServerConversation>()
     {
+        *lock(&proxy.collaboration) = listener.collaboration;
         return (ToolServerOpening::Adopt(prior), listener.daemon_only);
     }
     (ToolServerOpening::New, None)
@@ -142,6 +145,7 @@ pub(crate) fn live_route(
         port: servers.port,
         conversation: route.adopted.unwrap_or(route.conversation).to_string(),
         daemon_only: DaemonTable::installed(servers),
+        collaboration: lock(&proxy.collaboration).clone(),
     };
     serde_json::to_value(listener)
         .map(LiveRoutePatch::set)

@@ -19,6 +19,7 @@ use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAMES;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::config_read::{CodexConfigLayerSource, read_codex_config, unreadable_config_reply};
+use crate::hooks::collaboration::CollaborationTools;
 use crate::mcp::proxy::RoutingPolicy;
 use crate::mcp::sandbox_wrap::compose_codex_sandbox_wrap;
 use crate::mcp::session_table::{
@@ -75,7 +76,13 @@ pub(crate) async fn read_codex_loaded_servers(
     purpose: CodexServerRead,
 ) -> Result<CodexLoadedServers, CodexError> {
     let trusts_project = !matches!(purpose, CodexServerRead::UntrustedCopy { .. });
-    let mut read = read_codex_config::<Value>(connection, Some(worktree), trusts_project).await?;
+    let mut read = read_codex_config::<Value>(connection, Some(worktree), true).await?;
+    let copy_names = (!trusts_project).then(|| {
+        let names = CollaborationTools::without_project(&read);
+        // The untrusted copy does not admit any project layer into its server table.
+        read.layers = None;
+        names
+    });
     let with_plugins = read.config["features"]["plugins"] != Value::Bool(false);
     let copy_override = matches!(
         purpose,
@@ -93,6 +100,9 @@ pub(crate) async fn read_codex_loaded_servers(
         None
     };
     let mut loaded = CodexLoadedServers::of_read(read);
+    if let Some(names) = copy_names {
+        loaded.collaboration = names;
+    }
     loaded.developer_instructions = instructions;
     if purpose != CodexServerRead::Session {
         loaded.disable_apps();
@@ -110,6 +120,9 @@ pub(crate) async fn read_codex_loaded_servers(
         return Ok(loaded);
     }
     let mut without_project = read_codex_config::<Value>(connection, None, false).await?;
+    if !trusts_project {
+        loaded.collaboration = CollaborationTools::read(&without_project);
+    }
     if needs_home_text {
         loaded.developer_instructions = take_developer_instructions(&mut without_project.config)?;
     }
@@ -215,6 +228,7 @@ pub(in crate::session) enum CallTable<'a> {
     Loaded {
         retained: bool,
         previous: Option<&'a crate::mcp::proxy::CodexProxy>,
+        retain_search: bool,
     },
     /// A helper or a history read shares the live route without replacing its grants.
     Subscription,
@@ -483,18 +497,22 @@ pub(in crate::session) async fn compose_codex_call_table(
         let proxy = &opened.callback_tools.proxy;
         match usage {
             CallTable::NewThread { .. } => {
-                *lock(&proxy.collaboration) = loaded.collaboration.clone();
+                *lock(&proxy.collaboration) = Some(loaded.collaboration.clone());
                 proxy
                     .install_search_guard(settings, &loaded.helper_search, connection)
                     .await;
             }
-            CallTable::Loaded { previous, .. } => {
-                let names = previous.map_or_else(
-                    || loaded.collaboration.clone(),
-                    |prior| lock(&prior.collaboration).clone(),
-                );
-                *lock(&proxy.collaboration) = names;
-                proxy.retain_search_guard(settings, previous);
+            CallTable::Loaded {
+                previous,
+                retain_search,
+                ..
+            } => {
+                // Adoption can restore the same proxy's launch names without its grants.
+                let names = previous
+                    .and_then(|prior| lock(&prior.collaboration).clone())
+                    .unwrap_or_else(|| loaded.collaboration.clone());
+                *lock(&proxy.collaboration) = Some(names);
+                proxy.retain_search_guard(settings, previous.filter(|_| retain_search));
             }
             CallTable::Subscription => {}
         }

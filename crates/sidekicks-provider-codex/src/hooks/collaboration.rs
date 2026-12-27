@@ -1,8 +1,6 @@
 //! Codex flattens native tool namespaces for hooks. Keep the original spelling for all
 //! other hook consumers and resolve collaboration names against this launch only.
 
-use std::sync::{Arc, LazyLock};
-
 use serde_json::Value;
 
 use crate::config_read::{CodexConfigLayerSource, CodexConfigRead};
@@ -20,8 +18,7 @@ pub(crate) const CODEX_FOLLOWUP_TASK_TOOL: &str = "followup_task";
 /// Interrupt a worker's current turn.
 pub(crate) const CODEX_INTERRUPT_AGENT_TOOL: &str = "interrupt_agent";
 
-const V1: [&str; 4] = [
-    CODEX_SPAWN_TOOL,
+const V1: [&str; 3] = [
     CODEX_SEND_INPUT_TOOL,
     CODEX_RESUME_AGENT_TOOL,
     "multi_agent_v1close_agent",
@@ -36,15 +33,12 @@ const SHARED: [&str; 5] = [
 const DEFAULT_NAMESPACE: &str = "collaboration";
 
 /// Only namespaces selected by Codex or a project layer enabled at launch.
-#[derive(Clone, Debug)]
-pub(crate) struct CollaborationTools(Arc<[(String, &'static str)]>);
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub(crate) struct CollaborationTools(Vec<String>);
 
-impl Default for CollaborationTools {
-    fn default() -> Self {
-        static DEFAULT: LazyLock<CollaborationTools> =
-            LazyLock::new(|| CollaborationTools::new(std::iter::empty()));
-        DEFAULT.clone()
-    }
+fn namespace(config: &Value) -> Option<&str> {
+    config["features"]["multi_agent_v2"]["tool_namespace"].as_str()
 }
 
 impl CollaborationTools {
@@ -59,54 +53,77 @@ impl CollaborationTools {
                     && layer.disabled_reason.is_some()
             })
             .map(|layer| &layer.config);
-        let names = std::iter::once(&read.config)
-            .chain(project)
-            .filter_map(|config| config["features"]["multi_agent_v2"]["tool_namespace"].as_str());
-        let mut names = names.peekable();
-        if names.peek().is_none() {
-            Self::default()
-        } else {
-            Self::new(names)
+        Self::new(
+            std::iter::once(&read.config)
+                .chain(project)
+                .filter_map(namespace),
+        )
+    }
+
+    /// A copy forces project trust off even when the parent read a trusted project.
+    /// Walk the remaining layers highest first. A boolean replaces the whole table.
+    pub(crate) fn without_project(read: &CodexConfigRead<Value>) -> Self {
+        if read
+            .origins
+            .get("features.multi_agent_v2.tool_namespace")
+            .is_some_and(|origin| origin.name.kind != CodexConfigLayerSource::PROJECT_KIND)
+        {
+            return Self::new(namespace(&read.config).into_iter());
         }
+        for layer in read.layers.iter().flatten() {
+            if layer.name.kind == CodexConfigLayerSource::PROJECT_KIND
+                || layer.disabled_reason.is_some()
+            {
+                continue;
+            }
+            if let Some(prefix) = namespace(&layer.config) {
+                return Self::new(std::iter::once(prefix));
+            }
+            if layer.config["features"]["multi_agent_v2"].is_boolean() {
+                break;
+            }
+        }
+        Self::default()
     }
 
     fn new<'a>(names: impl Iterator<Item = &'a str>) -> Self {
-        let mut tools: Vec<_> = V1.into_iter().map(|name| (name.to_owned(), name)).collect();
-        // Codex treats the empty and functions namespaces as bare. V1's spawn is
-        // special even when the shared runtime uses the V1 namespace.
-        for prefix in ["", DEFAULT_NAMESPACE].into_iter().chain(names) {
-            if prefix == "functions" {
-                continue;
-            }
-            for tool in SHARED {
-                if prefix == "multi_agent_v1" && tool == CODEX_SPAWN_TOOL {
-                    continue;
-                }
-                let name = format!("{prefix}{tool}");
-                if !tools.iter().any(|(raw, _)| raw == &name) {
-                    tools.push((name, tool));
-                }
-            }
-        }
-        Self(tools.into())
+        let mut custom = names
+            .filter(|prefix| !matches!(*prefix, "" | "functions" | DEFAULT_NAMESPACE))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        custom.sort_unstable();
+        custom.dedup();
+        Self(custom)
+    }
+
+    fn tools(&self) -> impl Iterator<Item = (&str, &'static str)> {
+        // V1's spawn is bare even when the shared runtime uses the V1 namespace.
+        let shared = ["", DEFAULT_NAMESPACE]
+            .into_iter()
+            .chain(self.0.iter().map(String::as_str))
+            .flat_map(|prefix| {
+                SHARED.into_iter().filter_map(move |tool| {
+                    (prefix != "multi_agent_v1" || tool != CODEX_SPAWN_TOOL)
+                        .then_some((prefix, tool))
+                })
+            });
+        shared.chain(V1.into_iter().map(|tool| ("", tool)))
     }
 
     /// Resolve only an exact spelling from this launch.
     pub(crate) fn name(&self, raw: &str) -> Option<&'static str> {
-        self.0
-            .iter()
-            .find(|(name, _)| name == raw)
-            .map(|(_, tool)| *tool)
+        self.tools()
+            .find_map(|(prefix, tool)| (raw.strip_prefix(prefix) == Some(tool)).then_some(tool))
     }
 
     /// Escape custom namespaces as literal code points in Codex's Rust regex syntax.
     pub(crate) fn copy_matcher(&self) -> String {
         let names = self
-            .0
-            .iter()
-            .map(|(name, _)| {
+            .tools()
+            .map(|(prefix, tool)| {
+                let name = format!("{prefix}{tool}");
                 if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                    name.clone()
+                    name
                 } else {
                     name.chars().flat_map(char::escape_unicode).collect()
                 }

@@ -130,14 +130,13 @@ impl CodexSessionEstablishment {
                             ResumeKind::Cold | ResumeKind::Reopen => {
                                 CallTable::NewThread { retained }
                             }
-                            ResumeKind::Held => CallTable::Loaded {
-                                retained,
-                                previous: record.mcp_proxy().map(AsRef::as_ref),
-                            },
-                            ResumeKind::LoadedAdoption { .. } => CallTable::Loaded {
-                                retained,
-                                previous: None,
-                            },
+                            ResumeKind::Held | ResumeKind::LoadedAdoption { .. } => {
+                                CallTable::Loaded {
+                                    retained,
+                                    previous: record.mcp_proxy().map(AsRef::as_ref),
+                                    retain_search: matches!(kind, ResumeKind::Held),
+                                }
+                            }
                         },
                     )
                     .await?;

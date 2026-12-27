@@ -149,18 +149,6 @@ impl CodexSessionEstablishment {
         let loaded = read_codex_loaded_threads(&connection).await?;
         let thread_id = params.resume_handle.clone();
         let is_loaded = loaded.contains(&thread_id);
-        let (opening, prior_table) = if is_loaded {
-            let route = self.dependencies.tool_server_route.port();
-            recovery::opening(
-                params,
-                &service,
-                &composed.thread_settings.working_directory,
-                route.map(|route| route.listen_port()),
-            )
-        } else {
-            (ToolServerOpening::New, None)
-        };
-        let is_moved = is_loaded && matches!(opening, ToolServerOpening::New);
         let callbacks = crate::agent_list::CodexCallbackTools::new(
             params.callback_tools.as_deref(),
             &params.agent_pack,
@@ -168,6 +156,19 @@ impl CodexSessionEstablishment {
             params.agent_settings.as_ref(),
             params.on_mcp_server_status.clone(),
         );
+        let (opening, prior_table) = if is_loaded {
+            let route = self.dependencies.tool_server_route.port();
+            recovery::opening(
+                params,
+                &service,
+                &composed.thread_settings.working_directory,
+                route.map(|route| route.listen_port()),
+                &callbacks.proxy,
+            )
+        } else {
+            (ToolServerOpening::New, None)
+        };
+        let is_moved = is_loaded && matches!(opening, ToolServerOpening::New);
         let daemon_tool_servers = self
             .open_tool_servers(&service, session_id, params.agent_id, callbacks, opening)
             .await?;

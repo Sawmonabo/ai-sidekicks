@@ -530,7 +530,7 @@ impl CodexRunRoutes {
             .get(&session)
             .and_then(|(_, route)| route.upgrade());
         proxy
-            .map(|proxy| lock(&proxy.collaboration).clone())
+            .and_then(|proxy| lock(&proxy.collaboration).clone())
             .unwrap_or_default()
     }
 
