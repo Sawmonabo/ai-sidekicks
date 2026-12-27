@@ -36,7 +36,7 @@ pub(crate) fn read_claude_patch_file(
     }
     let path = tool.result_path(result)?;
     let path = FilesystemPath::new(path.to_owned()).ok()?;
-    if let Some(git_diff) = result.get("gitDiff") {
+    if let Some(git_diff) = result.get("gitDiff").filter(|diff| !diff.is_null()) {
         let Some(patch_value) = git_diff.get("patch") else {
             return Some(unreadable(
                 path,
