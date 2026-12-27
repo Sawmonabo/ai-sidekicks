@@ -66,15 +66,14 @@ export function WebSignIn({
               show({ kind: "linked", digits: comparison(bytes), account });
             } else show({ kind: "active", account });
           },
-          ended: (failed) =>
+          ended({ failed, revoked }) {
+            const messages = [];
+            if (revoked) messages.push("Access for this device was revoked.");
+            if (failed) messages.push("Couldn’t clear this browser’s saved sign-in.");
             show(
-              failed
-                ? {
-                    kind: "start",
-                    message: "Couldn’t clear this browser’s saved sign-in.",
-                  }
-                : { kind: "start" },
-            ),
+              messages.length ? { kind: "start", message: messages.join(" ") } : { kind: "start" },
+            );
+          },
           failed: (unverified) => show({ kind: "waiting", unverified }),
         });
       } catch (error) {

@@ -30,7 +30,11 @@ export class Refused extends Error {
   }
 }
 
-export class SignedOut extends Error {}
+export class SignedOut extends Error {
+  constructor(readonly revoked = false) {
+    super();
+  }
+}
 export class Expired extends Error {}
 
 export async function startRequest<M extends keyof Procedures>(
@@ -72,7 +76,8 @@ export async function refresh(keys: BrowserKeys, token: string, signal: AbortSig
     signal,
   );
   const value = await readJson(response);
-  if (validateOAuthErrorResponse(value) && value.error === "invalid_grant") throw new SignedOut();
+  if (validateOAuthErrorResponse(value) && value.error === "invalid_grant")
+    throw new SignedOut(response.status === 400 && value.error_description === "deviceRevoked");
   if (!response.ok || !validateOAuthRefreshTokenResponse(value)) throw new Refused(response.status);
   return value;
 }

@@ -253,7 +253,9 @@ fn issuer_sign_out(error: &RelayOAuthError) -> Option<SignOut> {
             Some(AccountSignOutCause::MachineKeyChanged)
         }
         Some(OAuthErrorDescription::ClockSkewed | OAuthErrorDescription::Declined) => return None,
-        None => None,
+        // An enrolled device is distinct from this machine. End the invalid grant
+        // without attributing a machine removal to it.
+        Some(OAuthErrorDescription::DeviceRevoked) | None => None,
     };
     Some(SignOut::Revoked(cause))
 }

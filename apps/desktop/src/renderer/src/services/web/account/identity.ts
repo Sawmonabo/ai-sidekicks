@@ -24,12 +24,12 @@ import {
 export class Access {
   readonly #keys: BrowserKeys;
   readonly #signal: AbortSignal;
-  readonly #expired: () => Promise<void>;
+  readonly #expired: (reason: SignedOut) => Promise<void>;
   #token: string | undefined;
   constructor(
     keys: BrowserKeys,
     signal: AbortSignal,
-    expired: () => Promise<void>,
+    expired: (reason: SignedOut) => Promise<void>,
     accessToken?: string,
   ) {
     this.#keys = keys;
@@ -77,15 +77,18 @@ export class Access {
         return result.access_token;
       })
       .catch(async (error: unknown) => {
-        if (error instanceof SignedOut) await this.#expired();
+        if (error instanceof SignedOut) await this.#expired(error);
         throw error;
       });
   }
 }
 
-export function watchIdentity(onEnd: (id: DeviceId) => void): () => void {
+export function watchIdentity(id: DeviceId, onEnd: (reason: SignedOut) => void): () => void {
   const channel = new BroadcastChannel(DATABASE);
-  channel.onmessage = (message: MessageEvent<DeviceId>) => onEnd(message.data);
+  channel.onmessage = ({ data }: MessageEvent<unknown>) => {
+    if (!data || typeof data !== "object" || !("id" in data) || data.id !== id) return;
+    if ("revoked" in data && typeof data.revoked === "boolean") onEnd(new SignedOut(data.revoked));
+  };
   return () => channel.close();
 }
 
@@ -121,14 +124,19 @@ export async function whileLinked<T>(
   });
 }
 
-export async function forget(id: DeviceId): Promise<void> {
+export async function forget(id: DeviceId, reason: SignedOut): Promise<void> {
   await navigator.locks.request(DATABASE, async () => {
     const identity = await saved();
     if (identity?.keys.deviceId !== id) return;
     await save(undefined);
     const notify = new BroadcastChannel(DATABASE);
-    notify.postMessage(id);
+    notify.postMessage({ id, revoked: reason.revoked } satisfies IdentityEnded);
     notify.close();
     await forgetNotifications(id);
   });
+}
+
+interface IdentityEnded {
+  id: DeviceId;
+  revoked: boolean;
 }

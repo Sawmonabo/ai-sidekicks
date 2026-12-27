@@ -292,6 +292,8 @@ pub enum OAuthErrorDescription {
     ReusedSignIn,
     /// The machine was removed from the account.
     MachineRemoved,
+    /// A signed revocation ended this linked device's sign-in.
+    DeviceRevoked,
     /// The account was deleted.
     AccountDeleted,
     /// The family went unused for 90 days, so it is revoked.

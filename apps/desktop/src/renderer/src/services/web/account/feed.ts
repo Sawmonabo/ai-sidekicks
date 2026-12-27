@@ -10,7 +10,7 @@ import { Unverified } from "./trust.js";
 export interface Follower {
   snapshot(value: DeviceListSnapshot): Promise<void>;
   interrupted(cause: "offline" | "unverified"): void;
-  revoked(): Promise<void>;
+  signedOut(reason: SignedOut): Promise<void>;
 }
 
 /** A subscription starts with one complete list. Smaller events describe a
@@ -72,7 +72,7 @@ export function follow(access: Access, signal: AbortSignal, follower: Follower):
     } catch (error) {
       if (stream !== controller) return;
       if (error instanceof SignedOut) {
-        await follower.revoked();
+        await follower.signedOut(error);
         return;
       }
       follower.interrupted(error instanceof Unverified ? "unverified" : "offline");

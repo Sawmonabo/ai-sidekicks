@@ -86,7 +86,7 @@ export class Trust {
       !sameKey(keys.identityKey, own.identityKey) ||
       keys.channelKey.publicKey !== own.channelKey.publicKey
     )
-      throw new SignedOut();
+      throw new SignedOut(next.#revoked.has(keys.identityKey.publicKey));
     return next;
   }
 

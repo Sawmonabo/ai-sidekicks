@@ -21,7 +21,7 @@ import { Trust, Unverified } from "./trust.js";
 
 export interface SessionEvents {
   ready(account: WebAccount): void;
-  ended(failed: boolean): void;
+  ended(result: { failed: boolean; revoked: boolean }): void;
   failed(unverified: boolean): void;
 }
 
@@ -171,18 +171,18 @@ export function connect(
     for (const listener of listeners) listener();
   }
 
-  async function end() {
+  async function end(reason: SignedOut) {
     if (ended.signal.aborted) return;
     session.abort();
     ended.abort();
     publish();
     let failed = false;
     try {
-      await forget(deviceId);
+      await forget(deviceId, reason);
     } catch {
       failed = true;
     }
-    if (!lifetime.aborted) events.ended(failed);
+    if (!lifetime.aborted) events.ended({ failed, revoked: reason.revoked });
   }
 
   async function extend(signal: AbortSignal) {
@@ -223,7 +223,7 @@ export function connect(
         await work();
       })
       .catch(async (error: unknown) => {
-        if (error instanceof SignedOut) await end();
+        if (error instanceof SignedOut) await end(error);
         if (error instanceof Unverified) interrupted("unverified");
         throw error;
       });
@@ -285,13 +285,11 @@ export function connect(
     }
     publish();
   }
-  const close = watchIdentity((id) => {
-    if (id === deviceId) void end();
-  });
+  const close = watchIdentity(deviceId, (reason) => void end(reason));
   bound.addEventListener("abort", close, { once: true });
   const retry = follow(access, bound, {
     snapshot: (list) => serialized(() => snapshot(list)),
     interrupted,
-    revoked: end,
+    signedOut: end,
   });
 }

@@ -308,7 +308,8 @@ pub(in crate::account) fn revoke_family<S: AccountStore>(
 /// The cause a refused trade names for a family revoked as `reason`; a sign-out names none.
 fn describe_revoke_reason(reason: FamilyRevokeReason) -> Option<OAuthErrorDescription> {
     match reason {
-        FamilyRevokeReason::SignOut | FamilyRevokeReason::DeviceRevoked => None,
+        FamilyRevokeReason::SignOut => None,
+        FamilyRevokeReason::DeviceRevoked => Some(OAuthErrorDescription::DeviceRevoked),
         FamilyRevokeReason::RefreshReuse | FamilyRevokeReason::CodeReuse => {
             Some(OAuthErrorDescription::ReusedSignIn)
         }
